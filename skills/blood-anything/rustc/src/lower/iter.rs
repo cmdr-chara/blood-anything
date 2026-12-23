@@ -64,6 +64,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         names: &[&str],
         setup: &mut Vec<String>,
     ) -> Code {
+        let expr = match expr.kind {
+            E::Path(ref path)
+                if let Res::Local(key) = self.check.qpath_res(path, expr.hir_id)
+                    && let Some(&local) = self.local_closures.get(&key) =>
+            {
+                local
+            }
+            _ => expr,
+        };
+        if let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind()
+            && id.is_local()
+        {
+            return self.callback(id, args.skip_binder(), names);
+        }
         let E::Closure(closure) = expr.kind else {
             return Err("iterator callback is not a closure".into());
         };
@@ -110,6 +124,89 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         locals.push(result?);
         Ok(block(&locals))
+    }
+
+    // Call a local function passed by name with scalar values.
+    fn callback(&mut self, id: DefId, args: ty::GenericArgsRef<'tcx>, names: &[&str]) -> Code {
+        let key = Key::original(id);
+        let sig = normalized_signature(self.tcx, key)?;
+        if self.tcx.trait_of_assoc(id).is_some()
+            || args.iter().any(|arg| arg.as_region().is_none())
+            || sig.inputs().len() != names.len()
+            || !sig
+                .inputs()
+                .iter()
+                .all(|ty| ty.is_primitive() && !wide_int(*ty))
+            || result_parts(self.tcx, sig.output()).is_some()
+        {
+            return Err("unsupported function callback".into());
+        }
+        let function = self
+            .program
+            .functions
+            .get(&key)
+            .ok_or("function callback")?;
+        self.calls.push(Call {
+            target: key,
+            handles_error: false,
+            origins: vec![None; names.len()],
+        });
+        Ok(format!("{}({})", function.name, names.join(", ")))
+    }
+
+    // Search a half-open integer range from its end.
+    fn reverse_find(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        range: &'tcx Expr<'tcx>,
+        predicate: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let mut lines = Vec::new();
+        let Some((start, end, false)) = self.range_bounds(range, &mut lines)? else {
+            return Err("rfind source".into());
+        };
+        let n = e.hir_id.local_id.as_u32();
+        let found = self.unique_local(format!("baFound{n}"));
+        let item = self.unique_local(format!("baItem{n}"));
+        let test = self.closure(predicate, &[&item], &mut lines)?;
+        lines.push(format!(
+            "let {found}: {} = .None",
+            self.ty(self.check.expr_ty(e))?
+        ));
+        lines.push(format!(
+            "while {end} > {start} {}",
+            block(&[
+                format!("{end} -= 1"),
+                format!("let {item} = {end}"),
+                format!("if {test} {{\n    {found} = .Some({item})\n    break\n}}"),
+            ])
+        ));
+        lines.push(found);
+        Ok(block(&lines))
+    }
+
+    pub(super) fn range_contains(
+        &mut self,
+        range: &'tcx Expr<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let ty = self.check.expr_ty(value).peel_refs();
+        if !ty.is_primitive() || wide_int(ty) {
+            return Err("range contains value".into());
+        }
+        let mut lines = Vec::new();
+        let (start, end, inclusive) = self
+            .range_bounds(range, &mut lines)?
+            .ok_or("range contains source")?;
+        let name = self.unique_local(format!("baValue{}", value.hir_id.local_id.as_u32()));
+        lines.push(format!(
+            "let {name}: {} = {}",
+            self.ty(ty)?,
+            self.expr(value)?
+        ));
+        let op = if inclusive { "<=" } else { "<" };
+        lines.push(format!("{start} <= {name} && {name} {op} {end}"));
+        Ok(block(&lines))
     }
 
     fn captures_by_value(&self, args: &[Expr<'tcx>]) -> bool {
@@ -436,6 +533,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         name: &str,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let ("rfind", [predicate]) = (name, args) {
+            return self.reverse_find(e, recv, predicate);
+        }
         let n = e.hir_id.local_id.as_u32();
         let binder = self.unique_local(format!("baItem{n}"));
         let acc = self.unique_local(format!("baAcc{n}"));
@@ -510,6 +610,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                         "if ({test}) == {} {{\n    {acc} = {}\n    break\n}}",
                         !flag, !flag
                     ),
+                )
+            }
+            ("find", [f]) => {
+                let found = self.check.expr_ty(e);
+                if !self.plain_copy_data(found) || self.program.types.borrowed(found) {
+                    return Err("find item".into());
+                }
+                let test = self.closure(f, &[&item], &mut captures)?;
+                (
+                    ".None".into(),
+                    format!("if {test} {{\n    {acc} = .Some({item})\n    break\n}}"),
                 )
             }
             ("nth", [count]) => {

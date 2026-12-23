@@ -478,6 +478,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(body);
             return Ok(block(&lines));
         }
+        if let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
+            && matches!(fun.kind, E::Path(_))
+            && self.program.functions[&self.key]
+                .callables
+                .contains_key(&param.index)
+        {
+            let args = args
+                .iter()
+                .map(|arg| self.expr(arg))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(format!("{}({})", self.expr(fun)?, args.join(", ")));
+        }
         let ty::FnDef(id, generic_args) = *self.check.expr_ty(fun).kind() else {
             return Err("indirect call".into());
         };
@@ -816,9 +828,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.expr(arg)?
             ));
             (subject.clone(), fallback)
+        } else if matches!(name, "or_else" | "unwrap_or_else") {
+            let body = self.closure(arg, &[], &mut lines)?;
+            let some = if name == "or_else" {
+                &subject
+            } else {
+                &payload
+            };
+            (some.clone(), body)
         } else {
             let body = self.closure(arg, &[&payload], &mut lines)?;
             match name {
+                "filter" => (
+                    format!("(if {body} {{ {subject} }} else {{ .None }})"),
+                    ".None".into(),
+                ),
+                "is_none_or" => (body, "true".into()),
                 "map" => (format!("{}.Some({body})", self.ty(output)?), ".None".into()),
                 "and_then" => (body, ".None".into()),
                 _ => (body, "false".into()),
@@ -857,10 +882,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.trait_operation(e, false) {
             return code;
         }
-        if tcx
-            .trait_of_assoc(id)
-            .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
-        {
+        if tcx.trait_of_assoc(id).is_some_and(|tr| {
+            tcx.is_lang_item(tr, LangItem::Iterator)
+                || (name == "rfind"
+                    && tcx.crate_name(tr.krate).as_str() == "core"
+                    && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
+        }) {
             return self.reduce(e, receiver, name, args);
         }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
@@ -875,6 +902,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.type_of(imp).instantiate_identity().skip_normalization() == ty
         {
             return self.float_sign(ty, receiver, name);
+        }
+        if ty.is_floating_point()
+            && !id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+            && let Some(code) = self.float_method(e, ty, receiver, name, args)
+        {
+            return code;
+        }
+        if name == "contains"
+            && let [value] = args
+            && let ty::Adt(def, _) = ty.kind()
+            && (tcx.is_lang_item(def.did(), LangItem::Range)
+                || tcx.is_lang_item(def.did(), LangItem::RangeInclusiveStruct))
+        {
+            return self.range_contains(receiver, value);
+        }
+        if let ty::Array(element, _) = *ty.kind()
+            && name == "map"
+            && let [callback] = args
+            && !self.check.expr_ty_adjusted(receiver).is_ref()
+            && !id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            return self.array_map(e, receiver, element, callback);
         }
         if (ty.is_char() || ty == tcx.types.u8)
             && args.is_empty()
@@ -976,7 +1027,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let option = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::Option));
         if option
-            && matches!(name, "map" | "and_then" | "is_some_and" | "or")
+            && matches!(
+                name,
+                "map"
+                    | "and_then"
+                    | "is_some_and"
+                    | "is_none_or"
+                    | "or"
+                    | "or_else"
+                    | "unwrap_or_else"
+                    | "filter"
+            )
             && let [arg] = args
             && tcx.trait_of_assoc(id).is_none()
             && tcx.crate_name(id.krate).as_str() == "core"
@@ -1176,6 +1237,99 @@ impl<'tcx> Lower<'_, 'tcx> {
             .collect::<Result<Vec<_>, _>>()?
             .join(", ");
         Ok(format!("{recv}.{name}({values})"))
+    }
+
+    fn float_method(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Option<Code> {
+        let blood = match (name, args.len()) {
+            ("min" | "max", 1) | ("round" | "ceil" | "trunc", 0) => name,
+            ("powf", 1) => "pow",
+            ("rem_euclid", 1) | ("clamp", 2) => "",
+            _ => return None,
+        };
+        Some(self.float_operation(e, ty, receiver, name, blood, args))
+    }
+
+    fn float_operation(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        blood: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let mapped = self.ty(ty)?;
+        let mut lines = Vec::new();
+        let mut names = Vec::new();
+        for (i, arg) in std::iter::once(receiver).chain(args).enumerate() {
+            let var = self.unique_local(format!("baFloat{}_{i}", e.hir_id.local_id.as_u32()));
+            lines.push(format!("let {var}: {mapped} = {}", self.expr(arg)?));
+            names.push(var);
+        }
+        let result = match (name, names.as_slice()) {
+            ("clamp", [x, low, high]) => {
+                lines.push(format!("assert {low} <= {high}"));
+                format!(
+                    "if {x} < {low} {{ {low} }} else if {x} > {high} {{ {high} }} else {{ {x} }}"
+                )
+            }
+            ("rem_euclid", [x, y]) => {
+                let rem = self.unique_local(format!("baRem{}", e.hir_id.local_id.as_u32()));
+                lines.push(format!("let {rem}: {mapped} = {x} % {y}"));
+                format!("if {rem} < 0.0{mapped} {{ {rem} + {y}.abs() }} else {{ {rem} }}")
+            }
+            (_, [x, rest @ ..]) => format!("{x}.{blood}({})", rest.join(", ")),
+            _ => return Err("float operation arguments".into()),
+        };
+        lines.push(result);
+        Ok(block(&lines))
+    }
+
+    // Unroll short arrays. Each call then keeps Rust's element order and effects.
+    fn array_map(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        element: Ty<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let ty::Array(output, len) = *self.check.expr_ty(e).kind() else {
+            return Err("array map result".into());
+        };
+        let len = crate::types::array_len(self.tcx, len).ok_or("array map length")?;
+        if len > 16 || !self.plain_copy_data(element) || self.program.types.borrowed(output) {
+            return Err("array map element".into());
+        }
+        let suffix = e.hir_id.local_id.as_u32();
+        let source = self.unique_local(format!("baArray{suffix}"));
+        let mapped = self.ty(element)?;
+        let mut lines = vec![format!(
+            "let {source}: [{mapped}; {len}] = {}",
+            self.expr(receiver)?
+        )];
+        let mut items = Vec::new();
+        for i in 0..len {
+            let item = self.unique_local(format!("baItem{suffix}_{i}"));
+            let result = self.unique_local(format!("baMapped{suffix}_{i}"));
+            let mut body = vec![format!("let {item}: {mapped} = {source}[{i}]")];
+            let value = self.closure(callback, &[item.as_str()], &mut body)?;
+            body.push(value);
+            lines.push(format!(
+                "let {result}: {} = {}",
+                self.ty(output)?,
+                block(&body)
+            ));
+            items.push(result);
+        }
+        lines.push(format!("[{}]", items.join(", ")));
+        Ok(block(&lines))
     }
 
     // Keep pairs in ascending key order, as BTreeMap iteration requires.

@@ -45,6 +45,8 @@ pub struct Function<'tcx> {
     // Traits whose associated types are passed as extra parameters.
     pub traits: Vec<(DefId, u32)>,
     pub projections: BTreeSet<String>,
+    // Fn parameters become Blood function values.
+    pub callables: HashMap<u32, String>,
     pub operations: Vec<Operation>,
     pub output: String,
     pub snapshot_text: bool,
@@ -76,6 +78,55 @@ pub fn normalized_signature<'tcx>(
     Ok(tcx.instantiate_bound_regions_with_erased(sig))
 }
 
+// Describe a parameter bounded only by Fn with scalar inputs and a Copy result.
+fn callable<'tcx>(
+    types: &Types<'tcx>,
+    id: DefId,
+    param: &ty::GenericParamDef,
+) -> Result<Option<String>, String> {
+    let tcx = types.tcx;
+    let is_param = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Param(p) if p.index == param.index);
+    let mut inputs = None;
+    let mut output = None;
+    for clause in tcx.param_env(id).caller_bounds() {
+        if let Some(bound) = clause.as_trait_clause()
+            && let bound = bound.skip_binder()
+            && is_param(bound.self_ty())
+            && tcx.fn_trait_kind_from_def_id(bound.def_id()) == Some(ty::ClosureKind::Fn)
+        {
+            inputs = Some(bound.trait_ref.args.type_at(1));
+        }
+        if let Some(bound) = clause.as_projection_clause()
+            && let bound = bound.skip_binder()
+            && is_param(bound.projection_term.self_ty())
+            && tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
+        {
+            output = bound.term.as_type();
+        }
+    }
+    let (Some(inputs), Some(output)) = (inputs, output) else {
+        return Ok(None);
+    };
+    let ty::Tuple(inputs) = inputs.kind() else {
+        return Ok(None);
+    };
+    if inputs
+        .iter()
+        .any(|ty| !ty.is_primitive() || crate::types::wide_int(ty))
+        || !types.is_copy(output)
+        || output.has_non_region_param()
+        || types.borrowed(output)
+    {
+        return Err("unsupported function parameter".into());
+    }
+    let inputs = inputs
+        .iter()
+        .map(|ty| types.blood(ty))
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    Ok(Some(format!("({inputs}) -> {}", types.blood(output)?)))
+}
+
 impl<'tcx> Function<'tcx> {
     fn signature(
         &mut self,
@@ -96,6 +147,11 @@ impl<'tcx> Function<'tcx> {
             let param = generics.param_at(i, tcx);
             match param.kind {
                 ty::GenericParamDefKind::Type { .. } if key.args.is_some() => (),
+                ty::GenericParamDefKind::Type { .. }
+                    if let Some(callable) = callable(types, id, param)? =>
+                {
+                    self.callables.insert(param.index, callable);
+                }
                 ty::GenericParamDefKind::Type { .. } => {
                     // Blood requires separate bounds for ordering and equality.
                     let ordered = tcx.param_env(id).caller_bounds().any(|clause| {
@@ -145,7 +201,12 @@ impl<'tcx> Function<'tcx> {
                 }
                 _ => return Err("destructuring parameter".into()),
             };
-            let mapped = types.signature_type(ty)?;
+            let mapped = match ty.peel_refs().kind() {
+                ty::Param(p) if let Some(callable) = self.callables.get(&p.index) => {
+                    callable.clone()
+                }
+                _ => types.signature_type(ty)?,
+            };
             if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                 self.effects.mutable.insert(index);
             } else if !ty.is_ref() && !types.is_copy(ty) {

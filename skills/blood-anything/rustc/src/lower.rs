@@ -265,7 +265,58 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // Read each part of an irrefutable pattern from one evaluated value.
+    fn bind_parts(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+        base: &str,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let ty = self.check.pat_ty(pat);
+        match pat.kind {
+            PatKind::Wild => Ok(()),
+            PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None)
+                if self.program.types.is_copy(ty) && !self.program.types.borrowed(ty) =>
+            {
+                let local = self.local_name(key);
+                lines.push(format!("let {local}: {} = {base}", self.ty(ty)?));
+                self.bindings.insert(key, local);
+                Ok(())
+            }
+            PatKind::Slice(parts, None, []) if matches!(ty.kind(), ty::Array(..)) => {
+                for (index, part) in parts.iter().enumerate() {
+                    self.bind_parts(part, &format!("{base}[{index}]"), lines)?;
+                }
+                Ok(())
+            }
+            PatKind::Struct(_, fields, _)
+                if ty
+                    .ty_adt_def()
+                    .is_some_and(|d| d.is_struct() && d.did().is_local()) =>
+            {
+                for field in fields {
+                    self.bind_parts(field.pat, &format!("{base}.{}", ident(field.ident)), lines)?;
+                }
+                Ok(())
+            }
+            _ => Err("destructuring binding".into()),
+        }
+    }
+
+    fn float_literal(&self, pat: &Pat<'_>) -> bool {
+        matches!(pat.kind, PatKind::Expr(_)) && self.check.pat_ty(pat).is_floating_point()
+    }
+
     fn arm_pattern(&self, pat: &'tcx Pat<'tcx>) -> Code {
+        if self.float_literal(pat)
+            && let PatKind::Expr(value) = pat.kind
+            && let PatExprKind::Lit { ref lit, negated } = value.kind
+        {
+            // Blood has no float literal patterns. Rust compares them with ==.
+            let name = self.unique_local(format!("baFloat{}", pat.hir_id.local_id.as_u32()));
+            let sign = if negated { "-" } else { "" };
+            return Ok(format!("{name} if {name} == {sign}{}", literal(lit)?));
+        }
         let PatKind::Range(lo, hi, end) = pat.kind else {
             return self.pattern(pat);
         };
@@ -417,7 +468,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
                             local.pat.kind
                         && self.check.expr_ty(init) == ty
-                        && self.tcx.closure_captures(closure.def_id).is_empty()
+                        && self
+                            .tcx
+                            .closure_captures(closure.def_id)
+                            .iter()
+                            .all(|capture| {
+                                // The shared borrow keeps these places unchanged
+                                // until the last call, so each call can read them.
+                                matches!(
+                                    capture.info.capture_kind,
+                                    ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)
+                                )
+                            })
                         && local.els.is_none()
                     {
                         self.local_closures.insert(key, init);
@@ -503,6 +565,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             self.aliases.insert(key, root);
                         }
                         self.bindings.insert(key, value);
+                        continue;
+                    }
+                    if local.els.is_none()
+                        && matches!(local.pat.kind, PatKind::Struct(..) | PatKind::Slice(..))
+                    {
+                        let base = self
+                            .unique_local(format!("baParts{}", local.pat.hir_id.local_id.as_u32()));
+                        lines.push(format!("let {base}: {} = {value}", self.ty(ty)?));
+                        self.bind_parts(local.pat, &base, &mut lines)?;
                         continue;
                     }
                     let pat = match local.pat.kind {
@@ -1106,7 +1177,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return Err("array repeat type".into());
                 };
                 let len = crate::types::array_len(self.tcx, len).ok_or("array repeat length")?;
-                if !((self.plain_copy_data(item) && !self.program.types.borrowed(item))
+                let local_copy = item.ty_adt_def().is_some_and(|def| def.did().is_local())
+                    && self.program.types.is_copy(item);
+                if !(((self.plain_copy_data(item) || local_copy)
+                    && !self.program.types.borrowed(item))
                     || item.ty_adt_def().is_some_and(|def| {
                         self.tcx
                             .is_lang_item(def.did(), crate::LangItem::MaybeUninit)
@@ -1190,9 +1264,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 };
                 let mut cases = Vec::new();
                 for arm in arms {
-                    if arm.guard.is_some() {
-                        return Err("match guard".into());
-                    }
                     if result && let PatKind::TupleStruct(ref path, [inner], _) = arm.pat.kind {
                         let ctor = self
                             .check
@@ -1215,11 +1286,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     } else if result && !matches!(arm.pat.kind, PatKind::Wild) {
                         return Err("Result pattern".into());
                     }
-                    cases.push(format!(
-                        "{} => {}",
-                        self.arm_pattern(arm.pat)?,
-                        self.direct_value(arm.body)?
-                    ));
+                    let mut pattern = self.arm_pattern(arm.pat)?;
+                    if let Some(guard) = arm.guard {
+                        if result || matches!(guard.kind, E::Let(_)) {
+                            return Err("match guard".into());
+                        }
+                        let joint = if self.float_literal(arm.pat)
+                            || matches!(arm.pat.kind, PatKind::Range(..))
+                        {
+                            "&&"
+                        } else {
+                            "if"
+                        };
+                        pattern = format!("{pattern} {joint} ({})", self.expr(guard)?);
+                    }
+                    cases.push(format!("{pattern} => {}", self.direct_value(arm.body)?));
                 }
                 Ok(format!("match {subject} {{ {} }}", cases.join(", ")))
             }
