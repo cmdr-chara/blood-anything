@@ -1132,6 +1132,264 @@ pub fn nested(x: u32) -> u32 { NESTED_REF[(x % 2) as usize] + x }
         report, _ = self.translate(source, self.root / "port", "--verify")
         self.assertCountEqual(report["verified_symbols"], ["computed", "nested"])
 
+    def test_enumerate_zip_and_tuple_patterns_differentially(self):
+        source = self.root / "iterators.rs"
+        source.write_text("""
+use std::cell::Cell;
+
+fn zip_slices(a: &[i32], b: &[i32]) -> i32 {
+    a.iter().zip(b.iter()).map(|(x, y)| *x * 10 + *y).sum()
+}
+pub fn zip_slices_export(n: i32) -> i32 {
+    let a = [n, 2, 3];
+    let b = [4, 5];
+    zip_slices(&a, &b)
+}
+
+pub fn enumerate_tuple(n: i32) -> i32 {
+    (0..4).enumerate().map(|(i, x)| i as i32 * 10 + x + n).sum()
+}
+pub fn enumerate_effect_order(n: i32) -> i32 {
+    let filters = Cell::new(0);
+    let maps = Cell::new(0);
+    let sum = (0..5)
+        .enumerate()
+        .filter(|(i, x)| {
+            filters.set(filters.get() + 1);
+            (*x + *i as i32) % 2 == 0
+        })
+        .map(|(i, x)| {
+            maps.set(maps.get() + 1);
+            i as i32 * 10 + x + n
+        })
+        .sum::<i32>();
+    filters.get() * 1000 + maps.get() * 100 + sum
+}
+pub fn enumerate_after_filter(n: i32) -> i32 {
+    (0..5)
+        .filter(|x| x % 2 == 0)
+        .enumerate()
+        .map(|(i, x)| i as i32 * 10 + x + n)
+        .sum()
+}
+pub fn enumerate_wildcard(n: i32) -> i32 {
+    (0..4).enumerate().map(|(_, x)| x + n).sum()
+}
+pub fn tuple_rest(n: i32) -> i32 {
+    (0..3).enumerate().map(|(i, ..)| i as i32 + n).sum()
+}
+pub fn zip_nested_tuple(n: i32) -> i32 {
+    let a = [n, 2, 3];
+    let b = [4, 5];
+    a.iter()
+        .zip(b.iter())
+        .enumerate()
+        .map(|(i, (x, y))| i as i32 * 100 + *x * 10 + *y)
+        .sum()
+}
+pub fn zip_short_left(n: i32) -> i32 {
+    let a = [n, 2];
+    let b = [4, 5, 6, 7];
+    a.iter().zip(b.iter()).map(|(x, y)| *x * 10 + *y).sum()
+}
+pub fn zip_borrowed_slice(n: i32) -> i32 {
+    let a = [n, 2, 3];
+    let b = [4, 5];
+    a.iter().zip(&b[..]).map(|(x, y)| *x * 10 + *y).sum()
+}
+pub fn zip_evaluation_order(n: i32) -> i32 {
+    let log = Cell::new(0);
+    let a = [n, 1, 2];
+    let b = [4, 5];
+    let total = ({ log.set(1); a })
+        .into_iter()
+        .zip({ log.set(log.get() * 10 + 2); b })
+        .fold({ log.set(log.get() * 10 + 3); 0 }, |acc, (x, y)| acc + x * 10 + y);
+    total * 1000 + log.get()
+}
+pub fn zip_any_short(n: i32) -> i32 {
+    let calls = Cell::new(0);
+    let found = [0, 2, 3]
+        .iter()
+        .zip([4, 5].iter())
+        .any(|(x, y)| {
+            calls.set(calls.get() + 1);
+            *x + *y >= n
+        });
+    calls.get() * 10 + if found { 1 } else { 0 }
+}
+pub fn zip_all_short(n: i32) -> i32 {
+    let calls = Cell::new(0);
+    let yes = [0, 2, 3]
+        .iter()
+        .zip([4, 5].iter())
+        .all(|(x, y)| {
+            calls.set(calls.get() + 1);
+            *x + *y < n
+        });
+    calls.get() * 10 + if yes { 1 } else { 0 }
+}
+pub fn zip_wildcard(n: i32) -> i32 {
+    [n, 2].iter().zip([4, 5].iter()).map(|(x, _)| *x).sum()
+}
+pub fn zip_empty(n: i32) -> i32 {
+    let empty: [i32; 0] = [];
+    (empty.iter().zip([n].iter()).count() + [n].iter().zip(empty.iter()).count()) as i32 + n
+}
+pub fn zip_tuple_items(n: i32) -> i32 {
+    let a = [(n, 1), (2, 3)];
+    let b = [4, 5];
+    a.iter().zip(b.iter()).map(|((x, y), z)| x * 100 + y * 10 + z).sum()
+}
+pub fn zip_move_capture(n: i32) -> i32 {
+    let mut offset = n;
+    let total = [1, 2]
+        .iter()
+        .zip([3, 4].iter())
+        .map(move |(x, y)| {
+            offset += 1;
+            *x + *y + offset
+        })
+        .sum::<i32>();
+    total * 10 + offset
+}
+pub fn zip_capture_after_argument(n: i32) -> i32 {
+    let mut value = n;
+    let total = [1]
+        .into_iter()
+        .zip({ value += 7 - n; [2] })
+        .map(move |(x, y)| x + y + value)
+        .sum::<i32>();
+    total * 10 + value
+}
+pub fn for_tuple_patterns(n: i32) -> i32 {
+    let mut total = n;
+    for (i, (x, y)) in [n, 2, 3].iter().zip([4, 5].iter()).enumerate() {
+        total += i as i32 * 100 + *x * 10 + *y;
+    }
+    total
+}
+pub fn for_wildcard(n: i32) -> i32 {
+    let mut total = n;
+    for (_, y) in [n, 2].iter().zip([4, 5].iter()) {
+        total += *y;
+    }
+    total
+}
+pub fn nested_tuple_rest(n: i32) -> i32 {
+    let data = [(n, 1, 2), (3, 4, 5)];
+    let mut total = 0;
+    for (x, .., z) in data {
+        total += x * 10 + z;
+    }
+    total
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(
+            report["verified_symbols"],
+            [
+                "zip_slices_export",
+                "enumerate_tuple",
+                "enumerate_effect_order",
+                "enumerate_after_filter",
+                "enumerate_wildcard",
+                "tuple_rest",
+                "zip_nested_tuple",
+                "zip_short_left",
+                "zip_borrowed_slice",
+                "zip_evaluation_order",
+                "zip_any_short",
+                "zip_all_short",
+                "zip_wildcard",
+                "zip_empty",
+                "zip_tuple_items",
+                "zip_move_capture",
+                "zip_capture_after_argument",
+                "for_tuple_patterns",
+                "for_wildcard",
+                "nested_tuple_rest",
+            ],
+        )
+        self.assertEqual(report["verified_samples"], 640)
+
+    def test_zip_rejects_adapted_or_mutable_iterables(self):
+        source = self.root / "zip_limits.rs"
+        source.write_text("""
+use std::cell::Cell;
+
+pub fn zip_after_map(n: i32) -> i32 {
+    [n, 2].iter().map(|x| *x).zip([4, 5].iter()).count() as i32
+}
+pub fn zip_mutable(n: i32) -> i32 {
+    let mut a = [n, 2];
+    let b = [4, 5];
+    a.iter_mut().zip(b.iter()).count() as i32
+}
+pub fn zip_range(n: i32) -> i32 {
+    (0..3).zip(4..6).count() as i32 + n
+}
+pub fn zip_adapted_right(n: i32) -> i32 {
+    [n, 2].iter().zip([4, 5].iter().map(|x| *x)).count() as i32
+}
+pub fn zip_interior_mutability(n: i32) -> i32 {
+    let a = [Cell::new(n)];
+    let b = [4];
+    a.iter().zip(b.iter()).map(|(x, y)| {
+        x.set(*y);
+        0
+    }).sum()
+}
+pub fn enumerate_interior_mutability(n: i32) -> i32 {
+    [Cell::new(n)].iter().enumerate().map(|(_, x)| {
+        x.set(4);
+        0
+    }).sum()
+}
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["symbols"], [])
+        self.assertEqual(report["blocked"], 6)
+        self.assertIn("zip source", items["zip_after_map"]["todo"])
+        self.assertIn("zip source", items["zip_mutable"]["todo"])
+        self.assertIn("zip source", items["zip_range"]["todo"])
+        self.assertIn("zip iterable", items["zip_adapted_right"]["todo"])
+        self.assertIn("non-scalar iterator tuple", items["zip_interior_mutability"]["todo"])
+        self.assertIn("non-scalar iterator tuple", items["enumerate_interior_mutability"]["todo"])
+
+    def test_mutable_tuple_bindings_and_float_identities(self):
+        source = self.root / "tuple_items.rs"
+        source.write_text("""
+pub fn by_value(n: i32) -> i32 {
+    let rows = [(n, 1)];
+    let mut total = 0;
+    for &(mut x, y) in rows.iter() {
+        x += 5;
+        total += x + y;
+    }
+    total + rows[0].0
+}
+pub fn by_reference(n: i32) -> i32 {
+    let mut rows = [(n, 1)];
+    for (x, y) in rows.iter_mut() { *x += *y; }
+    rows[0].0
+}
+pub fn mapped(n: i32) -> i32 {
+    [(n, 2)].iter().map(|&(mut x, y)| { x += y; x }).sum()
+}
+pub fn sum_bits(n: u32) -> u64 {
+    [1.0f64].iter().zip([2.0f64]).filter(|_| n != 0)
+        .map(|(x, y)| *x * y).sum::<f64>().to_bits()
+}
+pub fn product_bits(n: u32) -> u32 {
+    [1.0f32].iter().filter(|_| n != 0).product::<f32>().to_bits()
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_samples"], 160)
+
     def test_nested_and_empty_arrays_remain_todo(self):
         source = self.root / "unsupported.rs"
         source.write_text("""

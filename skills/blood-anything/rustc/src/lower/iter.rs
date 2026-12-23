@@ -2,6 +2,72 @@ use super::*;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    fn plain_copy_data(ty: Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => Self::plain_copy_data(*inner),
+            ty::Ref(..) => false,
+            ty::Tuple(fields) => fields.iter().all(Self::plain_copy_data),
+            _ => ty.is_primitive(),
+        }
+    }
+
+    fn bind_pattern(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+        base: &str,
+        locals: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let root = pat;
+        let mut pat = pat;
+        while let PatKind::Ref(inner, ..) = pat.kind {
+            pat = inner;
+        }
+        // Blood tuples are materialized values. Copying references to interior-
+        // mutable or otherwise non-scalar elements would detach them from the source.
+        let ty = self.check.pat_ty(root);
+        if matches!(ty.peel_refs().kind(), ty::Tuple(_)) && !Self::plain_copy_data(ty) {
+            return Err("non-scalar iterator tuple".into());
+        }
+        match pat.kind {
+            PatKind::Binding(hir::BindingMode::MUT, key, _, None) => {
+                // A mutable by-value binding can be reassigned without writing
+                // back to the source, even under a shared reference pattern.
+                let ty = self.check.pat_ty(pat);
+                if !ty.is_primitive() {
+                    return Err("non-scalar mutable iterator binding".into());
+                }
+                let local = self.local_name(key);
+                locals.push(format!("let {local}: {} = {base}", self.ty(ty)?));
+                self.bindings.insert(key, local);
+                Ok(())
+            }
+            PatKind::Binding(_, key, _, None) => {
+                self.bindings.insert(key, base.into());
+                Ok(())
+            }
+            PatKind::Wild => Ok(()),
+            PatKind::Tuple(parts, dots) => {
+                let ty::Tuple(fields) = ty.peel_refs().kind() else {
+                    return Err("iterator tuple pattern type".into());
+                };
+                let index = |position| {
+                    if let Some(split) = dots.as_opt_usize()
+                        && position >= split
+                    {
+                        fields.len() - (parts.len() - position)
+                    } else {
+                        position
+                    }
+                };
+                for (position, part) in parts.iter().enumerate() {
+                    self.bind_pattern(part, &format!("{base}.{}", index(position)), locals)?;
+                }
+                Ok(())
+            }
+            _ => Err("iterator destructuring pattern".into()),
+        }
+    }
+
     fn closure(&mut self, expr: &'tcx Expr<'tcx>, names: &[&str], setup: &mut Vec<String>) -> Code {
         let E::Closure(closure) = expr.kind else {
             return Err("iterator callback is not a closure".into());
@@ -35,25 +101,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             setup.push(format!("let {name}: {} = {source}", self.ty(ty)?));
             self.bindings.insert(key, name);
         }
+        let mut locals = Vec::new();
         for (param, name) in body.params.iter().zip(names) {
-            let mut pat = param.pat;
-            while let PatKind::Ref(inner, ..) = pat.kind {
-                pat = inner;
-            }
-            match pat.kind {
-                PatKind::Binding(_, key, _, None) => {
-                    self.bindings.insert(key, (*name).into());
-                }
-                PatKind::Wild => (),
-                _ => return Err("destructuring closure".into()),
-            }
+            self.bind_pattern(param.pat, name, &mut locals)?;
         }
         let previous = self.in_closure;
         self.in_closure = true;
         let result = self.expr(body.value);
         self.in_closure = previous;
         self.bindings = outer;
-        result
+        if locals.is_empty() {
+            return result;
+        }
+        locals.push(result?);
+        Ok(block(&locals))
     }
 
     fn captures_by_value(&self, args: &[Expr<'tcx>]) -> bool {
@@ -61,6 +122,29 @@ impl<'tcx> Lower<'_, 'tcx> {
             matches!(arg.kind, E::Closure(c) if self.tcx.closure_captures(c.def_id)
                 .iter().any(|capture| !capture.is_by_ref()))
         })
+    }
+
+    fn range_full(&self, x: &'tcx Expr<'tcx>) -> bool {
+        let E::Struct(path, [], hir::StructTailExpr::None) = x.kind else {
+            return false;
+        };
+        let Some(id) = self.check.qpath_res(path, x.hir_id).opt_def_id() else {
+            return false;
+        };
+        self.tcx.is_lang_item(id, crate::LangItem::RangeFull)
+    }
+
+    fn full_slice(&mut self, x: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let mut base = x;
+        while let E::AddrOf(_, _, inner) = base.kind {
+            base = inner;
+        }
+        if let E::Index(base, index, _) = base.kind
+            && self.range_full(index)
+        {
+            return Ok(Some(format!("{}[..]", self.expr(base)?)));
+        }
+        Ok(None)
     }
 
     fn collection(
@@ -78,10 +162,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         let borrowed = self.check.expr_ty_adjusted(recv).is_ref();
         // A plain loop can evaluate its borrow directly, even for adj[v].
         // Iterating an owned Copy array still needs an independent snapshot.
-        if !before_args && (borrowed || !ty.is_array()) {
+        // Give literal elements (including tuple fields) a typed slot.
+        if !before_args && (borrowed || !ty.is_array()) && !matches!(recv.kind, E::Array(_)) {
             return self.expr(recv);
         }
         if borrowed && (ty.is_ref() || recv.is_syntactic_place_expr()) {
+            // A slice already carries its base and bounds. Bind it once before
+            // later arguments instead of re-evaluating an index expression.
+            if before_args
+                && ty.peel_refs().is_slice()
+                && let Some(value) = self.full_slice(recv)?
+            {
+                let name = format!("baSource{}", recv.hir_id.local_id.as_u32());
+                setup.push(format!("let {name}: {} = {value}", self.ty(ty)?));
+                return Ok(name);
+            }
             // Keep a borrow of the same storage. An index or computed reference
             // could select a different place after evaluating later arguments.
             let mut base = recv;
@@ -116,7 +211,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         setup: &mut Vec<String>,
         steps: &mut Vec<String>,
         item: &mut String,
-    ) -> Code {
+    ) -> Result<(String, bool), String> {
         if let E::MethodCall(_, recv, args, _) = x.kind {
             let id = self
                 .check
@@ -141,29 +236,67 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ""
                 };
                 let source = self.collection(recv, before_args, setup)?;
-                return Ok(format!("{mode}{source}"));
+                return Ok((format!("{mode}{source}"), mode.is_empty()));
             }
             if self
                 .tcx
                 .trait_of_assoc(id)
                 .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
             {
-                let before_args = before_args || self.captures_by_value(args);
-                let source = self.pipeline(recv, before_args, setup, steps, item)?;
+                let before_args =
+                    before_args || op.as_str() == "zip" || self.captures_by_value(args);
+                let (source, indexable) = self.pipeline(recv, before_args, setup, steps, item)?;
                 match (op.as_str(), args) {
-                    ("copied", []) => (),
+                    ("copied", []) => return Ok((source, indexable)),
                     ("map", [f]) => {
                         let mapped = self.closure(f, &[item], setup)?;
                         *item = format!("baMapped{}", x.hir_id.local_id.as_u32());
                         steps.push(format!("let {item} = {mapped}"));
                     }
-                    ("filter", [f]) => steps.push(format!(
-                        "if !({}) {{ continue }}",
-                        self.closure(f, &[item], setup)?
-                    )),
+                    ("filter", [f]) => {
+                        steps.push(format!(
+                            "if !({}) {{ continue }}",
+                            self.closure(f, &[item], setup)?
+                        ));
+                    }
+                    ("enumerate", []) => {
+                        let n = x.hir_id.local_id.as_u32();
+                        let count = format!("baEnumerate{n}");
+                        let pair = format!("baEnumerated{n}");
+                        setup.push(format!("let {count}: u64 = 0"));
+                        steps.push(format!("let {pair} = ({count}, {item})"));
+                        // Advance before downstream adapters, even if one rejects the pair.
+                        steps.push(format!("{count} += 1"));
+                        *item = pair;
+                    }
+                    ("zip", [other]) => {
+                        if !indexable {
+                            return Err("zip source".into());
+                        }
+                        let left = source;
+                        let (right, indexable) = self.pipeline(other, true, setup, steps, item)?;
+                        if !indexable {
+                            return Err("zip iterable".into());
+                        }
+                        // Direct collections have no per-item effects. A shared
+                        // index is valid up to the shorter collection's length.
+                        let n = x.hir_id.local_id.as_u32();
+                        let len = format!("baZipLen{n}");
+                        let left_item = format!("baZipLeft{n}");
+                        let right_item = format!("baZipRight{n}");
+                        let pair = format!("baZipPair{n}");
+                        setup.push(format!(
+                            "let {len} = if {left}.len() < {right}.len() {{ {left}.len() }} else {{ {right}.len() }}"
+                        ));
+                        steps.push(format!("let {left_item} = {left}[{item}]"));
+                        steps.push(format!("let {right_item} = {right}[{item}]"));
+                        steps.push(format!("let {pair} = ({left_item}, {right_item})"));
+                        *item = pair;
+                        return Ok((format!("0..{len}"), false));
+                    }
                     _ => return Err(format!("iterator adapter {op}")),
                 }
-                return Ok(source);
+                return Ok((source, false));
             }
         }
         let ty = self.check.expr_ty(x).peel_refs();
@@ -180,7 +313,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let value = self.expr(field.expr)?;
                 setup.push(format!("let baRange{n}_{bound}: {ty} = {value}"));
             }
-            return Ok(format!("baRange{n}_start..baRange{n}_end"));
+            return Ok((format!("baRange{n}_start..baRange{n}_end"), false));
         }
         if let E::Call(fun, [lo, hi]) = x.kind
             && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
@@ -192,7 +325,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty = self.ty(self.check.expr_ty(lo))?;
             setup.push(format!("let baRange{n}_start: {ty} = {}", self.expr(lo)?));
             setup.push(format!("let baRange{n}_end: {ty} = {}", self.expr(hi)?));
-            return Ok(format!("baRange{n}_start..=baRange{n}_end"));
+            return Ok((format!("baRange{n}_start..=baRange{n}_end"), false));
         }
         if ty.is_array()
             || ty.is_slice()
@@ -208,7 +341,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 ""
             };
-            return Ok(format!("{mode}{}", self.collection(x, before_args, setup)?));
+            let source = self.collection(x, before_args, setup)?;
+            return Ok((format!("{mode}{source}"), mode.is_empty()));
         }
         Err(format!("iterator source {ty}"))
     }
@@ -227,10 +361,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut steps = Vec::new();
         let mut setup = Vec::new();
         let before_args = name == "fold" || self.captures_by_value(args);
-        let source = self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)?;
+        let (source, _) = self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)?;
         let ty = self.ty(self.check.expr_ty(e))?;
         let mut captures = Vec::new();
         let (init, update) = match (name, args) {
+            // Rust's floating-point Sum preserves -0.0 for empty iterators.
+            ("sum", []) if self.check.expr_ty(e).is_floating_point() => {
+                (format!("-0.0{ty}"), format!("{acc} += {item}"))
+            }
+            ("product", []) if self.check.expr_ty(e).is_floating_point() => {
+                (format!("1.0{ty}"), format!("{acc} *= {item}"))
+            }
             ("sum", []) => ("0".into(), format!("{acc} += {item}")),
             ("product", []) => ("1".into(), format!("{acc} *= {item}")),
             ("count", []) => ("0".into(), format!("{acc} += 1")),
@@ -293,18 +434,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
-        let source = self.pipeline(source, false, &mut setup, &mut steps, &mut item)?;
-        let mut pat = field.pat;
-        while let PatKind::Ref(inner, ..) = pat.kind {
-            pat = inner;
-        }
-        match pat.kind {
-            PatKind::Binding(_, key, _, None) => {
-                self.bindings.insert(key, item);
-            }
-            PatKind::Wild => (),
-            _ => return Err("destructuring loop".into()),
-        }
+        let (source, _) = self.pipeline(source, false, &mut setup, &mut steps, &mut item)?;
+        self.bind_pattern(field.pat, &item, &mut steps)?;
         let mut body = self.expr(some.body)?;
         if !steps.is_empty() {
             steps.push(body);

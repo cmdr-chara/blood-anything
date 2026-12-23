@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries it emitted 1,006 of 6,696 active function bodies (15.02%) and left 5,690 TODOs (84.98%). All ten partial packages passed `blood check`, including regex with zero generated functions. All ten still require manual work. A separate benchmark compared 26,449 results from 334 functions in seven partial packages.
+`translate --rustc` is experimental. On ten Rust libraries it emitted 1,021 of 6,696 active function bodies (15.25%) and left 5,675 TODOs (84.75%). All ten partial packages passed `blood check`, including regex with zero generated functions. All ten still require manual work. A separate benchmark compared 26,583 results from 348 functions in nine partial packages.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 
@@ -28,7 +28,7 @@ Pass a Rust crate root (`--edition 2018`, `2021` or the default `2024`) or a pac
 
 Inspect `translation.json` alongside `port.blood`. Each function records its Rust path, location, generated name, calls, zero-based mutable parameter indices, required services, failures and any blocking reason. The source hash covers the input file, which for Cargo is the manifest. A blocked function produces a TODO comment and blocks its callers. Type diagnostics appear separately in the report. Check `needs_port` even after a successful command.
 
-The driver lowers local structs and enums, generic functions and local data types with Copy parameters, non-escaping borrows, primitive Cell updates, Option, direct Result calls, matching and compatible `?` propagation. Errors use nominal wrappers with a `value` field. It propagates `mut`, `fails` and service requirements such as `std.sys.Env` through calls. Dispatch on `dyn Trait` uses a closed enum of concrete local implementors. Iteration covers ranges, slices, arrays and vectors with selected adapters and reductions including `filter`, `map`, `sum`, `fold`, `any` and `all`.
+The driver lowers local structs and enums, generic functions and local data types with Copy parameters, non-escaping borrows, primitive Cell updates, Option, direct Result calls, matching and compatible `?` propagation. Errors use nominal wrappers with a `value` field. It propagates `mut`, `fails` and service requirements such as `std.sys.Env` through calls. Dispatch on `dyn Trait` uses a closed enum of concrete local implementors. Iteration covers ranges, slices, arrays and vectors with selected adapters and reductions including `filter`, `map`, `enumerate`, `sum`, `fold`, `any` and `all`. Direct collections support `zip` up to the shorter length. Tuple patterns support nested scalar elements, wildcards and rest patterns. Mutable iterators in `zip` and tuples containing `Cell` require manual work.
 
 The driver evaluates scalar numeric and boolean constants with rustc. Floating-point constants use exact bit patterns. It also lowers deferred scalar initialization, boolean-to-integer casts, checked and wrapping integer arithmetic, overflow flags, bit counts, rotations and masked shifts.
 

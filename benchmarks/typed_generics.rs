@@ -31,6 +31,23 @@ fn either_or_both() {
 }
 
 fn points() {
+    use imageproc::union_find::DisjointSetForest;
+
+    let mut forest = DisjointSetForest::new(4);
+    for i in 0..4 {
+        forest.union(0, i);
+        let parents = [0, 1, 2, 3].map(|n| if n <= i { 0 } else { n });
+        let sizes = [i + 1, 1, 1, 1];
+        println!("test \"Forest {i}\" {{");
+        println!(
+            "    let f = DisjointSetForest {{ count: 4, parent: {parents:?}, tree_size: {sizes:?} }}"
+        );
+        println!(
+            "    assert union_find__DisjointSetForest_num_trees(f) == {}",
+            forest.num_trees()
+        );
+        println!("}}");
+    }
     for (x, y) in [(0, 1), (123, 456), (u32::MAX, 0)] {
         let p = Point::new(x, y);
         let q = Point::from(Corner::new(y, x, 0.5));
@@ -47,6 +64,49 @@ fn algorithms() {
     use the_algorithms_rust::dynamic_programming::{
         catalan_numbers, last_digit_of_the_sum_of_nth_fibonacci_number as fibonacci_digit,
     };
+    use the_algorithms_rust::{
+        financial::payback,
+        machine_learning::{classify, mae_loss, mse_loss},
+        math::lagrange_polynomial_interpolation,
+        sorting::counting_sort,
+    };
+    let points = vec![(0.0, 1.0), (1.0, 3.0), (2.0, 9.0)];
+    for n in -8i32..=8 {
+        let x = n as f64;
+        let a = [-6.0, x, 2.0];
+        let b = [1.0, -1.0, 3.0];
+        println!("test \"Iterators {n}\" {{");
+        println!("    let a: [f64; 3] = {a:?}");
+        println!("    let b: [f64; 3] = {b:?}");
+        println!(
+            "    assert mae_loss(a, b).to_bits() == {}",
+            mae_loss(&a, &b).to_bits()
+        );
+        println!(
+            "    assert mse_loss(a, b).to_bits() == {}",
+            mse_loss(&a, &b).to_bits()
+        );
+        let class = classify(&a, 0.0, &b).unwrap();
+        println!("    assert classify(a, 0.0, b).unwrap_or(0.0f64) == {class:?}f64");
+        match payback(&a) {
+            Some(year) => println!("    assert payback(a).unwrap_or(99) == {year}"),
+            None => println!("    assert payback(a).is_none()"),
+        }
+        let y = lagrange_polynomial_interpolation(x, &points);
+        println!("    let points: Vec<(f64, f64)> = {points:?}");
+        println!(
+            "    assert lagrange_polynomial_interpolation({x:?}, points).to_bits() == {}",
+            y.to_bits()
+        );
+        let mut data = [n.unsigned_abs(), 3, 1, 0, 3];
+        println!("    let data: [u32; 5] = {data:?}");
+        println!("    counting_sort(mut data, 8)");
+        counting_sort(&mut data, 8);
+        for (index, expected) in data.iter().enumerate() {
+            println!("    assert data[{index}] == {expected}");
+        }
+        println!("}}");
+    }
     for n in [0, 1, 2, 5, 12, 20] {
         let expected = catalan_numbers(n);
         println!("test \"Sequences {n}\" {{");
@@ -231,6 +291,65 @@ fn integers() {
     floats();
 }
 
+fn json_numbers() {
+    use serde_json::Number;
+    for (i, n) in [0, 1, i64::MAX as u64, 1 << 63, u64::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        let number = Number::from(n);
+        println!("test \"JSON unsigned {i}\" {{");
+        println!("    let v = number__Number_from_5({n})");
+        let expected = number.as_u64().unwrap();
+        println!("    assert match v.n {{ .PosInt(u) => u == {expected}, _ => false }}");
+        println!("    assert number__Number_is_i64(v) == {}", number.is_i64());
+        match number.as_i64() {
+            Some(expected) => {
+                println!("    assert number__Number_as_i64(v).unwrap_or(-1) == {expected}")
+            }
+            None => println!("    assert number__Number_as_i64(v).is_none()"),
+        }
+        let bits = number.as_f64().unwrap().to_bits();
+        println!("    assert number__Number_as_f64(v).unwrap_or(-1.0f64).to_bits() == {bits}");
+        println!("}}");
+    }
+    for (i, f) in [
+        -0.0,
+        1.5,
+        f64::MAX,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::NAN,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("test \"JSON float {i}\" {{");
+        println!(
+            "    let v = number__Number_from_f64(f64.from_bits({}))",
+            f.to_bits()
+        );
+        if let Some(number) = Number::from_f64(f) {
+            let bits = number.as_f64().unwrap().to_bits();
+            println!(
+                "    assert match v {{ .Some(n) => number__Number_as_f64(n).unwrap_or(-1.0f64).to_bits() == {bits}, .None => false }}"
+            );
+        } else {
+            println!("    assert v.is_none()");
+        }
+        println!("}}");
+    }
+}
+
+fn levels() {
+    let level = log::Level::max();
+    let filter = log::LevelFilter::max();
+    println!("test \"Maximum logging levels\" {{");
+    println!("    assert match Level_max() {{ .{level:?} => true, _ => false }}");
+    println!("    assert match LevelFilter_max() {{ .{filter:?} => true, _ => false }}");
+    println!("}}");
+}
+
 fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
@@ -238,6 +357,8 @@ fn main() {
         Some("imageproc") => points(),
         Some("Rust") => algorithms(),
         Some("libm") => integers(),
-        _ => panic!("expected itertools, imageproc, Rust or libm"),
+        Some("log") => levels(),
+        Some("json") => json_numbers(),
+        _ => panic!("expected itertools, imageproc, Rust, libm, log or json"),
     }
 }
