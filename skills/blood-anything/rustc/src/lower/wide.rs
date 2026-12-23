@@ -48,6 +48,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn wide_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
         let dest = self.check.expr_ty(expr);
         match expr.kind {
+            E::Block(..) | E::If(..) | E::Match(..) => self.expr(expr),
             E::Path(ref path)
                 if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)) =>
             {

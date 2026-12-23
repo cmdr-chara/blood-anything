@@ -373,8 +373,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     let ty = self.check.pat_ty(local.pat);
                     if wide_int(ty)
                         && let Some(init) = local.init
-                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
-                            local.pat.kind
+                        && let PatKind::Binding(
+                            hir::BindingMode::NONE | hir::BindingMode::MUT,
+                            key,
+                            _,
+                            None,
+                        ) = local.pat.kind
                         && local.els.is_none()
                         && self.check.expr_ty(init) == ty
                     {
@@ -503,7 +507,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             {
                 lines.push(self.return_value(tail)?);
             } else {
-                lines.push(self.expr(tail)?);
+                lines.push(self.direct_value(tail)?);
             }
         }
         Ok(block(&lines))
@@ -718,6 +722,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(e);
         if wide_int(ty)
+            && !matches!(e.kind, E::Block(..) | E::If(..) | E::Match(..))
             && e.hir_id
                 != self
                     .tcx
@@ -806,6 +811,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Assign(x, ..) | E::AssignOp(_, x, _) if self.contains_partial_slice(x) => {
                 Err("assignment through partial slice".into())
+            }
+            E::Assign(x, y, _)
+                if wide_int(self.check.expr_ty(x))
+                    && let E::Path(path) = &x.kind
+                    && matches!(self.check.qpath_res(path, x.hir_id), Res::Local(_)) =>
+            {
+                Ok(format!("{} = {}", self.path(x, path)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => Ok(format!("{} = {}", self.expr(x)?, self.value(y)?)),
             E::AssignOp(op, x, y) => {
@@ -1057,7 +1069,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     cases.push(format!(
                         "{} => {}",
                         self.arm_pattern(arm.pat)?,
-                        self.expr(arm.body)?
+                        self.direct_value(arm.body)?
                     ));
                 }
                 Ok(format!("match {subject} {{ {} }}", cases.join(", ")))

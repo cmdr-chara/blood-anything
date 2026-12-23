@@ -653,7 +653,37 @@ fn check_row(name: &str, args: &str, expected: &[i32], pivot: Option<usize>) {
     println!("    }}");
 }
 
+fn wide_fibonacci() {
+    use the_algorithms_rust::dynamic_programming::{
+        classical_fibonacci, fibonacci, logarithmic_fibonacci, recursive_fibonacci,
+    };
+    for n in 0..=186 {
+        if n % 10 == 0 {
+            println!("test \"Fibonacci from {n}\" {{");
+        }
+        check_words(&format!("classical_fibonacci({n})"), classical_fibonacci(n));
+        check_words(&format!("logarithmic_fibonacci({n})"), logarithmic_fibonacci(n));
+        // These four functions also compute F(n + 1), which overflows at n = 186.
+        if n < 186 {
+            check_words(&format!("fibonacci({n})"), fibonacci(n));
+            check_words(&format!("recursive_fibonacci({n})"), recursive_fibonacci(n));
+            check_words(
+                &format!("_recursive_fibonacci({n}, {}, {})", words(0), words(1)),
+                _recursive_fibonacci(n, 0, 1),
+            );
+            let (first, second) = _logarithmic_fibonacci(n);
+            println!("    let consecutive = _logarithmic_fibonacci({n})");
+            check_words("consecutive.0", first);
+            check_words("consecutive.1", second);
+        }
+        if n % 10 == 9 || n == 186 {
+            println!("}}");
+        }
+    }
+}
+
 fn algorithms() {
+    wide_fibonacci();
     let words = ["", "a", "aa", "kitten", "sitting", "café", "東京", "e\u{301}"];
     println!("test \"Optimized Levenshtein distance\" {{");
     for left in words {
