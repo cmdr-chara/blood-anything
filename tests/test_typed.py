@@ -118,6 +118,38 @@ pub fn convert_alias_ok(n: i32) -> i32 {
         self.assertEqual(items["convert_alias"]["fails"], [])
         self.assertEqual(items["convert_alias_ok"]["fails"], [])
 
+    def test_dyn_coercion_preserves_reference_implementer(self):
+        source = self.root / "reference_impl.rs"
+        source.write_text("""
+trait Id { fn id(&self) -> i32; }
+#[derive(Clone, Copy)]
+struct Item(i32);
+impl Id for Item { fn id(&self) -> i32 { self.0 } }
+impl Id for &Item { fn id(&self) -> i32 { 2 } }
+fn call(x: &dyn Id) -> i32 { x.id() }
+pub fn alias(n: i32) -> i32 {
+    let item = Item(n);
+    let reference = &item;
+    let object: &dyn Id = &reference;
+    object.id()
+}
+pub fn argument(n: i32) -> i32 {
+    let item = Item(n);
+    let reference = &item;
+    call(&reference)
+}
+pub fn single(n: i32) -> i32 {
+    let item = Item(n);
+    let reference = &item;
+    call(reference)
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        for name in ("alias", "argument"):
+            self.assertIn("missing dispatch variant for &Item", items[name]["todo"])
+        self.assertEqual(report["verified_symbols"], ["single"])
+        self.assertEqual(report["verified_samples"], 32)
+
     def test_non_copy_dyn_alias_with_cell_mutation_is_blocked(self):
         source = self.root / "alias_cell.rs"
         source.write_text("""

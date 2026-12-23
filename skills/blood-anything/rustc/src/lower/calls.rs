@@ -15,6 +15,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         id
     }
 
+    // Unsize &U to &dyn Trait. U can itself be a reference with a
+    // different trait implementation from the value it points to.
+    pub(super) fn trait_receiver(actual: Ty<'tcx>) -> Result<Ty<'tcx>, String> {
+        match *actual.kind() {
+            ty::Ref(_, receiver, _) => Ok(receiver),
+            _ => Err("unsupported trait object coercion".into()),
+        }
+    }
+
     pub(super) fn trait_object(&self, tr: DefId, receiver: Ty<'tcx>, value: &str) -> Code {
         let name = self.program.types.name(tr)?;
         let implementations = self.program.types.implementations.get(&tr);
@@ -74,7 +83,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if function.effects.mutable.contains(&index) {
                     return Err("mutable trait object coercion".into());
                 }
-                value = self.trait_object(tr, actual.peel_refs(), &value)?;
+                value = self.trait_object(tr, Self::trait_receiver(actual)?, &value)?;
             }
             if function.effects.mutable.contains(&index) {
                 value = format!("mut {value}");

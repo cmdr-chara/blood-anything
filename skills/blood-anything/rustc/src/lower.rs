@@ -238,7 +238,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         {
                             // The enum owns its payload. Only snapshot a shared
                             // borrow when a copy cannot detach writes to it.
-                            let receiver = actual.peel_refs();
+                            let receiver = Self::trait_receiver(actual)?;
                             let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                             if !self.tcx.type_is_copy_modulo_regions(env, receiver) {
                                 return Err("non-Copy local trait object coercion".into());
