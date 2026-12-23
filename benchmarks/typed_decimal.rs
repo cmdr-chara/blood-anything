@@ -24,6 +24,55 @@ fn multipliers(name: &str, length: usize, reference: fn(u32, u32, i32) -> u32) {
     }
 }
 
+fn check_float<T: Sealed>(ty: &str, bits: impl std::fmt::Display, value: T) {
+    let input = format!("{ty}.from_bits({bits})");
+    println!(
+        "    assert {ty}_is_nonfinite({input}) == {}",
+        value.is_nonfinite()
+    );
+    if value.is_nonfinite() {
+        println!(
+            "    assert {ty}_format_nonfinite({input}) == {:?}",
+            value.format_nonfinite()
+        );
+    }
+}
+
+fn nonfinite() {
+    println!("test \"infinities and NaN payloads\" {{");
+    for sign in [0, 1u32 << 31] {
+        for bits in [
+            0,
+            1,
+            0x3f80_0000,
+            0x7f7f_ffff,
+            0x7f80_0000,
+            0x7f80_0001,
+            0x7fc0_0000,
+            0x7fff_ffff,
+        ] {
+            let bits = bits | sign;
+            check_float("f32", bits, f32::from_bits(bits));
+        }
+    }
+    for sign in [0, 1u64 << 63] {
+        for bits in [
+            0,
+            1,
+            0x3ff0_0000_0000_0000,
+            0x7fef_ffff_ffff_ffff,
+            0x7ff0_0000_0000_0000,
+            0x7ff0_0000_0000_0001,
+            0x7ff8_0000_0000_0000,
+            0x7fff_ffff_ffff_ffff,
+        ] {
+            let bits = bits | sign;
+            check_float("f64", bits, f64::from_bits(bits));
+        }
+    }
+    println!("}}");
+}
+
 fn main() {
     println!("namespace baport");
     match std::env::args().nth(1).as_deref() {
@@ -43,6 +92,7 @@ fn main() {
             println!("    }}\n}}");
         }
         Some("ryu") => {
+            nonfinite();
             multipliers(
                 "mul_pow5_inv_div_pow2",
                 d2s::DOUBLE_POW5_INV_SPLIT.len(),

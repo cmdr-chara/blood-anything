@@ -30,6 +30,13 @@ fn block(lines: &[String]) -> String {
     format!("{{\n    {}\n}}", lines.join("\n").replace('\n', "\n    "))
 }
 
+fn string_literal(text: &str) -> Code {
+    if text.contains('$') {
+        return Err("string interpolation".into());
+    }
+    Ok(format!("{text:?}"))
+}
+
 fn literal(lit: &hir::Lit) -> Code {
     match lit.node {
         LitKind::Int(n, _) => Ok(n.get().to_string()),
@@ -46,7 +53,7 @@ fn literal(lit: &hir::Lit) -> Code {
         LitKind::Byte(n) => Ok(n.to_string()),
         LitKind::Char(c) => Ok((c as u32).to_string()),
         LitKind::Bool(b) => Ok(b.to_string()),
-        LitKind::Str(s, _) if !s.as_str().contains('$') => Ok(format!("{:?}", s.as_str())),
+        LitKind::Str(s, _) => string_literal(s.as_str()),
         _ => Err("literal".into()),
     }
 }

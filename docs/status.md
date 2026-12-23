@@ -19,9 +19,9 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 15.28% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,673 bodies (84.72%) as TODOs, including callers of blocked functions. `regex` produced only TODOs for functions.
+**The experimental driver generated 15.31% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,671 bodies (84.69%) as TODOs, including callers of blocked functions. `regex` produced only TODOs for functions.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **29,255 Rust/Blood comparisons passed on 350 functions across nine partial Cargo packages.** Only `regex` has no runtime coverage. In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **29,303 Rust/Blood comparisons passed on 354 functions across nine partial Cargo packages.** Only `regex` has no runtime coverage. In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
@@ -29,13 +29,13 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | imageproc | 504 | 70 | 434 | 13.89% |
 | itertools | 914 | 42 | 872 | 4.60% |
 | itoa | 26 | 1 | 25 | 3.85% |
-| ryu | 40 | 21 | 19 | 52.50% |
+| ryu | 40 | 23 | 17 | 57.50% |
 | regex | 311 | 0 | 311 | 0.00% |
 | log | 81 | 5 | 76 | 6.17% |
 | json | 1,009 | 25 | 984 | 2.48% |
 | image | 1,441 | 125 | 1,316 | 8.67% |
 | libm | 1,033 | 507 | 526 | 49.08% |
-| **Total** | **6,696** | **1,023** | **5,673** | **15.28%** |
+| **Total** | **6,696** | **1,025** | **5,671** | **15.31%** |
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -85,7 +85,7 @@ for name in itertools imageproc Rust libm log json; do
 done
 ~~~
 
-The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. These two packages account for 27,558 of the 29,255 comparisons.
+The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. One test checks `is_nonfinite` on 32 inputs and `format_nonfinite` on the 16 infinities and NaNs across `f32` and `f64`. These two packages account for 27,606 of the 29,303 comparisons.
 
 ~~~sh
 set -e
@@ -97,6 +97,8 @@ echo 'mod d2s {' >> "$probe/decimal.rs"
 cat ../clones/ryu/src/d2s_full_table.rs >> "$probe/decimal.rs"
 echo '}' >> "$probe/decimal.rs"
 sed -n '/^fn mul_shift_32(/,$p' ../clones/ryu/src/f2s_intrinsics.rs >> "$probe/decimal.rs"
+sed -n '/^const .*: &str = /p; /^pub trait Sealed:/,$p' ../clones/ryu/src/buffer/mod.rs |
+    sed '/^    unsafe fn write_to_ryu_buffer.*;/d; /^    #\[inline\]$/d; /^    unsafe fn write_to_ryu_buffer/,/^    }/d' >> "$probe/decimal.rs"
 rustc +nightly-2026-10-01 --edition=2024 "$probe/decimal.rs" -o "$probe/decimal"
 for name in itoa ryu; do
     "$probe/decimal" "$name" > "port-$name/decimal_test.blood"

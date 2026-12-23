@@ -921,17 +921,18 @@ pub fn neg_mid(x: i16) -> i16 { if x == NEG_MID { 0 } else { x } }
             report["verified_symbols"], ["small", "neg_small", "mid", "neg_mid"]
         )
 
-    def test_non_scalar_constants_remain_todo(self):
-        source = self.root / "unsupported.rs"
+    def test_string_constants(self):
+        source = self.root / "text.rs"
         source.write_text("""
-const TEXT: &str = "hello";
-pub fn textual(x: i32) -> i32 { if TEXT.len() == 5 { x } else { 0 } }
-pub fn free(x: i32) -> i32 { x }
+const TEXT: &str = concat!("caf", "é");
+const EMPTY: &str = "";
+const TEMPLATE: &str = "$name";
+pub fn textual(x: i32) -> i32 { if TEXT.len() == 5 && EMPTY.is_empty() { x } else { 0 } }
+pub fn template() -> &'static str { TEMPLATE }
 """)
-        report, items = self.translate(source, self.root / "port")
-        self.assertIn("textual", items)
-        self.assertIsNotNone(items["textual"]["todo"])
-        self.assertEqual(report["symbols"], ["free"])
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["verified_symbols"], ["textual"])
+        self.assertIn("string interpolation", items["template"]["todo"])
 
     def test_deferred_scalar_initialization_matches_rust(self):
         source = self.root / "locals.rs"

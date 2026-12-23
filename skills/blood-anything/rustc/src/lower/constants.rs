@@ -1,6 +1,7 @@
 use super::*;
-use rustc_abi::Endian;
+use rustc_abi::{Endian, Size};
 use rustc_middle::mir::ConstValue;
+use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
 
 impl<'tcx> Lower<'_, 'tcx> {
     // rustc evaluates numeric and boolean constants exactly. Integers inline
@@ -23,6 +24,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty = tcx.type_of(id).instantiate_identity().skip_normalization();
         // Reject types Blood cannot represent before evaluating anything.
         self.ty(ty)?;
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && inner.is_str()
+            && !matches!(tcx.def_kind(id), hir::def::DefKind::Static { .. })
+        {
+            let Ok(ConstValue::Slice { alloc_id, meta }) = tcx.const_eval_poly(id) else {
+                return Err("indirect string constant".into());
+            };
+            let GlobalAlloc::Memory(memory) = tcx.global_alloc(alloc_id) else {
+                return Err("non-memory string constant".into());
+            };
+            let bytes = memory
+                .inner()
+                .get_bytes_strip_provenance(&tcx, alloc_range(Size::ZERO, Size::from_bytes(meta)))
+                .map_err(|_| "unreadable string constant")?;
+            return string_literal(std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8")?);
+        }
         if self.scalar_width(ty).is_none() && self.array_shape(ty).is_none() {
             return Err(format!("constant type {ty}"));
         }
@@ -52,9 +69,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ConstValue::Indirect { alloc_id, offset } = value else {
             return Err(format!("aggregate constant {}", tcx.def_path_str(id)));
         };
-        let rustc_middle::mir::interpret::GlobalAlloc::Memory(allocation) =
-            tcx.global_alloc(alloc_id)
-        else {
+        let GlobalAlloc::Memory(allocation) = tcx.global_alloc(alloc_id) else {
             return Err(format!("unshared constant {}", tcx.def_path_str(id)));
         };
         self.render_allocation(ty, allocation.inner(), offset.bytes_usize())
