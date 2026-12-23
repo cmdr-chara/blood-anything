@@ -438,6 +438,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{}.from_bits({value})", self.ty(dest)?)
             });
         }
+        if !id.is_local()
+            && tcx.item_name(id).as_str() == "uninit"
+            && args.is_empty()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "core::mem::MaybeUninit::<T>::uninit" | "std::mem::MaybeUninit::<T>::uninit"
+            )
+        {
+            return Ok(format!("{}.None", self.ty(self.check.expr_ty(e))?));
+        }
         // The pinned vec! expansion writes the entire array into a fresh
         // uninitialized box, then immediately converts that box to a vector.
         if !id.is_local()

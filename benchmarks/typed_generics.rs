@@ -2046,17 +2046,79 @@ fn byte_search() {
     }
 }
 
+fn lookup_tables() {
+    let ramp = std::array::from_fn(|i| i as u32);
+    let step = std::array::from_fn(|i| if i < 120 { 0 } else { u32::MAX });
+    for (case, (a, b)) in [([0; 256], ramp), (ramp, [0; 256]), (ramp, ramp), (ramp, step), (step, ramp)]
+        .into_iter().enumerate()
+    {
+        println!("test \"histogram lookup {case}\" {{");
+        println!("    let source: [u32; 256] = {a:?}");
+        println!("    let target: [u32; 256] = {b:?}");
+        println!("    let expected: [u64; 256] = {:?}", histogram_lut(&a, &b));
+        println!("    let actual = histogram_lut(source, target)");
+        println!("    for i in 0u64..256 {{ assert actual[i] == expected[i] }}\n}}");
+    }
+}
+
+fn array_results() {
+    fn check_state(label: &str, state: &State) {
+        println!("    let cells_{label}: [[[bool; 64]; 5]; 5] = {state:?}");
+        println!("    for x in 0u64..5 {{ for y in 0u64..5 {{ for z in 0u64..64 {{");
+        println!("        assert state[x][y][z] == cells_{label}[x][y][z]");
+        println!("    }} }} }}");
+        println!("    let expected_{label}: [bool; 1600] = {:?}", state_dump(state));
+        println!("    let actual_{label} = state_dump(state)");
+        println!("    for i in 0u64..1600 {{ assert actual_{label}[i] == expected_{label}[i] }}");
+    }
+    println!("test \"empty block\" {{");
+    println!("    let expected: [u64; 16] = {:?}", blank_block());
+    println!("    let actual = blank_block()");
+    println!("    for i in 0u64..16 {{ assert actual[i] == expected[i] }}\n}}");
+    let mut state = state_new();
+    println!("test \"nested boolean arrays\" {{");
+    println!("    let state = state_new()");
+    check_state("initial", &state);
+    for (x, y, z) in [(1, 0, 7), (4, 3, 63), (0, 4, 12), (2, 0, 7)] {
+        state[x][y][z] = true;
+        println!("    state[{x}][{y}][{z}] = true");
+    }
+    for (name, op) in [("pi", pi as fn(&mut State)), ("chi", chi)] {
+        op(&mut state);
+        println!("    {name}(mut state)");
+        check_state(name, &state);
+    }
+    println!("}}");
+}
+
+fn buffer_sizes<T: Clone + Default>(prefix: &str, new: T) {
+    // Both pinned buffers contain a single byte array. Compare its length
+    // without inspecting any uninitialized Rust storage.
+    let cloned = new.clone();
+    println!("test \"fresh buffer storage\" {{");
+    for (name, arg, value) in [("new", "", new), ("default", "", T::default()), ("clone", "fresh_new", cloned)] {
+        println!("    let fresh_{name} = {prefix}Buffer_{name}({arg})");
+        println!("    assert fresh_{name}.bytes.len() == {}", std::mem::size_of_val(&value));
+        println!("    for i in 0u64..fresh_{name}.bytes.len() {{ assert fresh_{name}.bytes[i].is_none() }}");
+    }
+    println!("}}");
+}
+
 fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
         Some("itertools") => either_or_both(),
+        Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
+        Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
         Some("imageproc") => {
+            lookup_tables();
             points();
             forest::constructors();
         }
         Some("image") => colors(),
         Some("regex") => byte_search(),
         Some("Rust") => {
+            array_results();
             algorithms();
             bit_manipulation();
             matrix_and_strings();
@@ -2068,7 +2130,15 @@ fn main() {
         }
         Some("libm") => integers(),
         Some("log") => levels(),
-        Some("json") => json_numbers(),
-        _ => panic!("expected itertools, imageproc, image, regex, Rust, libm, log or json"),
+        Some("json") => {
+            json_numbers();
+            for shift in [0, 4] {
+                println!("test \"hex table shift {shift}\" {{");
+                println!("    let expected: [i16; 256] = {:?}", build_hex_table(shift));
+                println!("    let actual = build_hex_table({shift})");
+                println!("    for i in 0u64..256 {{ assert actual[i] == expected[i] }}\n}}");
+            }
+        }
+        _ => panic!("expected a pinned library name"),
     }
 }

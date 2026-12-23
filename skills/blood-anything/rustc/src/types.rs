@@ -193,6 +193,12 @@ impl<'tcx> Types<'tcx> {
             // The enclosing ADT retains its generic arguments. The marker
             // itself has one possible value and carries no runtime data.
             ty::Adt(def, _) if def.is_phantom_data() => Ok("()".into()),
+            ty::Adt(def, args)
+                if tcx.is_lang_item(def.did(), crate::LangItem::MaybeUninit)
+                    && args.type_at(0) == tcx.types.u8 =>
+            {
+                Ok("Option<u8>".into())
+            }
             ty::Adt(def, args) => {
                 let id = def.did();
                 if tcx.is_lang_item(id, crate::LangItem::String) {

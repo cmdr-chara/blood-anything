@@ -868,6 +868,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     self.expr(y)?
                 };
+                if ty.is_bool() && matches!(op.node.as_str(), "&" | "|") {
+                    // Rust evaluates both operands before applying the operator.
+                    let suffix = e.hir_id.local_id.as_u32();
+                    let a = self.unique_local(format!("baLeft{suffix}"));
+                    let b = self.unique_local(format!("baRight{suffix}"));
+                    let operator = if op.node.as_str() == "&" { "&&" } else { "||" };
+                    return Ok(block(&[
+                        format!("let {a}: bool = {lhs}"),
+                        format!("let {b}: bool = {rhs}"),
+                        format!("{a} {operator} {b}"),
+                    ]));
+                }
                 let operator = if op.node.as_str() == "^" && ty.is_bool() {
                     "!="
                 } else {
@@ -1050,6 +1062,30 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     || (ty.is_char() && self.check.expr_ty(x) == self.tcx.types.u8) =>
             {
                 self.scalar_conversion(x, ty)
+            }
+            E::Repeat(value, _) => {
+                let ty::Array(item, len) = *ty.kind() else {
+                    return Err("array repeat type".into());
+                };
+                let len = crate::types::array_len(self.tcx, len).ok_or("array repeat length")?;
+                if !((self.plain_copy_data(item) && !self.program.types.borrowed(item))
+                    || item.ty_adt_def().is_some_and(|def| {
+                        self.tcx
+                            .is_lang_item(def.did(), crate::LangItem::MaybeUninit)
+                    }))
+                {
+                    return Err("array repeat element".into());
+                }
+                let name = self.unique_local(format!("baElement{}", e.hir_id.local_id.as_u32()));
+                let init = format!("let {name}: {} = {}", self.ty(item)?, self.expr(value)?);
+                // Blood requires a positive count for repeat syntax. Rust
+                // still evaluates the operand once for a zero-length array.
+                let array = if len == 0 {
+                    "[]".into()
+                } else {
+                    format!("[{name}; {len}]")
+                };
+                Ok(block(&[init, array]))
             }
             E::Array(xs) | E::Tup(xs) => {
                 let values = xs

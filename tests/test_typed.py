@@ -35,6 +35,39 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_array_repeat_evaluates_once(self):
+        source = self.root / "repeated.rs"
+        source.write_text("""
+pub fn once(x: i32) -> i32 {
+    let mut n = x % 10;
+    let mut data = [[{ n += 1; n }; 3]; 2];
+    data[1][0] += 2;
+    data[0][0] + data[1][0] + n
+}
+pub fn empty(x: i32) -> i32 {
+    let mut n = x % 7;
+    let _empty = [{ n += 1; n }; 0];
+    n
+}
+pub fn eager(x: i32) -> i32 {
+    let mut n = x % 7;
+    let a = { n += 1; n > 0 } & { n *= 3; n < 2 };
+    let b = { n -= 2; n < 0 } | { n *= 2; n == 0 };
+    n + a as i32 + 2 * b as i32
+}
+pub fn capacity(x: u32) -> u32 {
+    let data = [std::mem::MaybeUninit::<u8>::uninit(); 24];
+    x % data.len() as u32
+}
+pub fn unsupported() -> std::mem::MaybeUninit<String> {
+    std::mem::MaybeUninit::uninit()
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["once", "empty", "capacity", "eager"])
+        self.assertEqual(report["verified_samples"], 128)
+        self.assertEqual(report["blocked"], 1)
+
     def test_phantom_fields_keep_the_enclosing_type(self):
         source = self.root / "markers.rs"
         source.write_text("""
