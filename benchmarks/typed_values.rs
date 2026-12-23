@@ -1,6 +1,7 @@
 use serde_core::de::IntoDeserializer;
 use serde_core::ser::{
-    SerializeMap, SerializeSeq, SerializeStruct, SerializeTuple, SerializeTupleStruct, Serializer,
+    SerializeMap, SerializeSeq, SerializeStruct, SerializeStructVariant, SerializeTuple,
+    SerializeTupleStruct, SerializeTupleVariant, Serializer,
 };
 use serde_json::{Map, Number, Value, value::Serializer as Encoder};
 
@@ -165,6 +166,59 @@ fn objects() {
     println!("}}");
 }
 
+fn insertion() {
+    let mut map = Map::new();
+    println!("test \"JSON map insertion\" {{");
+    println!("    let m = {MAP}new()");
+    for (key, n) in [("z", 1u64), ("a", 2), ("é", 3), ("z", 4), ("", 5)] {
+        let old = map.insert(key.into(), Value::from(n));
+        let call = format!(
+            "{MAP}insert(mut m, {key:?}, Value.Number {{ field0: number__Number_from_5({n}) }})"
+        );
+        match old {
+            None => println!("    assert {call}.is_none()"),
+            Some(old) => println!(
+                "    assert match {call} {{ .Some(v) => value__Value_as_u64(v).unwrap_or(0) == {old}, .None => false }}"
+            ),
+        }
+    }
+    println!("    assert m.map.len() == {}", map.len());
+    for (i, (key, value)) in map.iter().enumerate() {
+        println!(
+            "    assert m.map[{i}].0 == {key:?} && value__Value_as_u64(m.map[{i}].1).unwrap_or(0) == {value}"
+        );
+    }
+    println!("}}");
+}
+
+fn variants() {
+    let array = Encoder.serialize_tuple_variant("T", 0, "V", 0).unwrap();
+    let array = SerializeTupleVariant::end(array).unwrap();
+    let object = Encoder.serialize_struct_variant("T", 0, "V", 0).unwrap();
+    let object = SerializeStructVariant::end(object).unwrap();
+    for (name, fields, kind, inner, value) in [
+        ("Tuple", "vec: []", "Array", "a.len()", array),
+        (
+            "Struct",
+            "map: Map<str, Value> { map: [] }",
+            "Object",
+            "a.map.len()",
+            object,
+        ),
+    ] {
+        let (key, content) = value.as_object().unwrap().iter().next().unwrap();
+        let len = content
+            .as_array()
+            .map_or_else(|| content.as_object().unwrap().len(), Vec::len);
+        println!("test \"JSON {name} variant\" {{");
+        println!("    let s = Serialize{name}Variant {{ name: \"V\", {fields} }}");
+        println!(
+            "    assert match (try value__ser__Serialize{name}Variant_end(move s)) {{ .Ok(v) => match v {{ .Object {{ field0: o }} => o.map.len() == 1 && o.map[0].0 == {key:?} && (match o.map[0].1 {{ .{kind} {{ field0: a }} => {inner} == {len}, _ => false }}), _ => false }}, _ => false }}"
+        );
+        println!("}}");
+    }
+}
+
 pub fn compare() {
     let cases = [
         (Value::Null, "Value.Null"),
@@ -228,4 +282,6 @@ pub fn compare() {
     println!("}}");
     sequences();
     objects();
+    insertion();
+    variants();
 }

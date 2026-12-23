@@ -68,20 +68,39 @@ pub fn empty(x: i32) -> i32 {
     if t.map.is_empty() && d.len() == 0 { x } else { 0 }
 }
 fn clear(t: &mut Table) { t.map.clear() }
-fn insert(t: &mut Table) { t.map.insert(String::new(), 1); }
+fn put(t: &mut Table, k: String, v: i32) -> Option<i32> { t.map.insert(k, v) }
+fn take(t: &mut Table, k: &str) -> Option<i32> { t.map.remove(k) }
+fn get(t: &Table) -> bool { t.map.get("a").is_some() }
+pub fn edits(x: i32) -> i32 {
+    let mut m: BTreeMap<i32, i32> = BTreeMap::new();
+    let mut n = x % 5;
+    let a = m.insert({ n += 1; n }, { n *= 2; n }).unwrap_or(-1);
+    let b = m.insert(n, 7).unwrap_or(-2);
+    let c = m.insert(n, 9).unwrap_or(-3);
+    let d = m.remove(&n).unwrap_or(-4);
+    let e = m.remove(&99).unwrap_or(-5);
+    a + 3 * b + 5 * c + 7 * d + 11 * e
+        + 13 * m.contains_key(&(n / 2)) as i32 + 17 * m.len() as i32
+}
 fn lookup(t: &BTreeMap<usize, i32>) -> i32 { t[&1] }
 """)
         out = self.root / "port"
         report, functions = self.translate(source, out, "--verify", "--edges")
-        self.assertEqual(report["verified_symbols"], ["empty"])
-        self.assertEqual(report["verified_samples"], 32)
-        self.assertTrue(functions["insert"]["todo"])
+        self.assertCountEqual(report["verified_symbols"], ["empty", "edits"])
+        self.assertEqual(report["verified_samples"], 64)
+        self.assertTrue(functions["get"]["todo"])
         self.assertEqual(functions["lookup"]["todo"], "overloaded index")
         (out / "map_test.blood").write_text("""
 namespace baport
 test "Map clear" {
     let pairs: Vec<(str, i32)> = [("a", 1), ("b", 2)]
     let t = Table { map: move pairs }
+    assert put(mut t, "é", 3).is_none()
+    assert put(mut t, "aa", 4).is_none()
+    assert put(mut t, "b", 5).unwrap_or(0) == 2
+    assert t.map[1].0 == "aa" && t.map[3].0 == "é"
+    assert take(mut t, "a").unwrap_or(0) == 1
+    assert take(mut t, "a").is_none()
     clear(mut t)
     assert t.map.len() == 0
 }

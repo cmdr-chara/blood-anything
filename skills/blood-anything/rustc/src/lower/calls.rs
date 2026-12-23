@@ -1106,6 +1106,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
+        if self.program.types.tree_map(ty)
+            && matches!(name, "insert" | "remove" | "contains_key")
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            return self.edit_map(receiver, ty, name, args);
+        }
         let map = self.program.types.tree_map(ty)
             && args.is_empty()
             && tcx.crate_name(id.krate).as_str() == "alloc"
@@ -1152,6 +1159,70 @@ impl<'tcx> Lower<'_, 'tcx> {
             .collect::<Result<Vec<_>, _>>()?
             .join(", ");
         Ok(format!("{recv}.{name}({values})"))
+    }
+
+    // Keep pairs in ascending key order, as BTreeMap iteration requires.
+    fn edit_map(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        map: Ty<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let mut root = receiver;
+        while let E::Field(base, _) = root.kind {
+            root = base;
+        }
+        let ty::Adt(_, params) = map.kind() else {
+            return Err("map edit receiver".into());
+        };
+        let (key, value) = (params.type_at(0), params.type_at(1));
+        let ordered = key.is_integral()
+            || key.is_bool()
+            || key.is_char()
+            || key.is_str()
+            || key
+                .ty_adt_def()
+                .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
+            || matches!(key.kind(), ty::Param(p)
+                if self.program.functions[&self.key].ordered.contains(&p.index));
+        if !matches!(root.kind, E::Path(_)) || !ordered || wide_int(key) {
+            return Err("map edit requires a direct receiver and an ordered scalar key".into());
+        }
+        let query = self.check.expr_ty_adjusted(&args[0]).peel_refs();
+        let (key_ty, value_ty) = (self.ty(key)?, self.ty(value)?);
+        if self.ty(query)? != key_ty {
+            return Err("map key type".into());
+        }
+        let recv = self.expr(receiver)?;
+        let suffix = receiver.hir_id.local_id.as_u32();
+        let [k, v, at, old, pair] = ["Key", "Value", "At", "Old", "Pair"]
+            .map(|part| self.unique_local(format!("baMap{part}{suffix}")));
+        let mut lines = vec![format!("let {k}: {key_ty} = {}", self.expr(&args[0])?)];
+        if let Some(value) = args.get(1) {
+            lines.push(format!("let {v}: {value_ty} = {}", self.expr(value)?));
+        }
+        lines.push(format!("let {at}: u64 = 0"));
+        lines.push(format!(
+            "while {at} < {recv}.len() && {recv}[{at}].0 < {k} {{ {at} = {at} + 1 }}"
+        ));
+        let found = format!("{at} < {recv}.len() && {recv}[{at}].0 == {k}");
+        if name == "contains_key" {
+            lines.push(found);
+            return Ok(block(&lines));
+        }
+        lines.push(format!("let {old} = Option<{value_ty}>.None"));
+        lines.push(format!(
+            "if {found} {{
+    let {pair} = match (try {recv}.remove({at})) {{ .Ok(p) => p, .Err(_) => {{ assert false }} }}
+    {old} = Option<{value_ty}>.Some({pair}.1)
+}}"
+        ));
+        if name == "insert" {
+            lines.push(format!("match (try {recv}.insert({at}, ({k}, move {v}))) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"));
+        }
+        lines.push(old);
+        Ok(block(&lines))
     }
 
     fn edit_string(
