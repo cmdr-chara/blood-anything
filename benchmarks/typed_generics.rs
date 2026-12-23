@@ -354,7 +354,8 @@ fn ordering() {
         bitonic_sort, bubble_sort, comb_sort, exchange_sort, insertion_sort, selection_sort,
         stooge_sort,
     };
-    let sorts: [(&str, fn(&mut [i32])); 7] = [
+    let sorts: [(&str, fn(&mut [i32])); 8] = [
+        ("heap_sort_2", heap_sort),
         ("bubble_sort", bubble_sort),
         ("comb_sort", comb_sort),
         ("exchange_sort", exchange_sort),
@@ -387,6 +388,31 @@ fn ordering() {
             let mut row = input.clone();
             sort(&mut row);
             check_row(name, "", &row, None);
+        }
+        let seed = i as u64;
+        let mut rng = PCG32::new_default(seed);
+        let mut shuffled = input.clone();
+        permute_randomly(&mut shuffled, n, &mut rng);
+        println!("    let rng = math__random__PCG32_new_default({seed})");
+        check_row(
+            "permute_randomly",
+            &format!(", {n}, mut rng"),
+            &shuffled,
+            None,
+        );
+        println!(
+            "    assert math__random__PCG32_get_u64(mut rng) == {}u64",
+            rng.get_u64()
+        );
+        let mut beads: Vec<_> = input
+            .iter()
+            .map(|x| (x.unsigned_abs() % 10) as usize)
+            .collect();
+        println!("    let beads: Vec<u64> = {beads:?}");
+        the_algorithms_rust::sorting::bead_sort(&mut beads);
+        println!("    bead_sort(mut beads)");
+        for (i, value) in beads.iter().enumerate() {
+            println!("    assert beads[{i}] == {value}");
         }
         let mut row = input.clone();
         let pivot = partition(&mut row, 0, n - 1, n / 2);
@@ -866,6 +892,10 @@ fn levels() {
     println!("}}");
     println!("test \"Severity steps and cross-type comparisons\" {{");
     for level in log::Level::iter() {
+        println!(
+            "    assert Level_as_str(Level.{level:?}) == {:?}",
+            level.as_str()
+        );
         let converted = level.to_level_filter();
         println!(
             "    assert match Level_to_level_filter(Level.{level:?}) {{ .{converted:?} => true, _ => false }}"
@@ -890,6 +920,10 @@ fn levels() {
         }
     }
     for filter in log::LevelFilter::iter() {
+        println!(
+            "    assert LevelFilter_as_str(LevelFilter.{filter:?}) == {:?}",
+            filter.as_str()
+        );
         let up = filter.increment_severity();
         let down = filter.decrement_severity();
         println!(
@@ -905,6 +939,25 @@ fn levels() {
             );
         } else {
             println!("    assert {call}.is_none()");
+        }
+    }
+    println!("}}");
+    println!("test \"Parse levels and filters\" {{");
+    for input in [
+        "OFF", "ERROR", "WARN", "INFO", "DEBUG", "TRACE", "off", "error", "warn", "info", "debug",
+        "trace", "oFf", "eRrOr", "wArN", "inFo", "DeBuG", "tRacE", "", "inf", " INFO", "WARN ",
+        "ERRÖR", "İnfo",
+    ] {
+        let parsed = input.parse::<log::Level>().map(|x| format!("{x:?}"));
+        let filtered = input.parse::<log::LevelFilter>().map(|x| format!("{x:?}"));
+        for (name, result) in [("Level", parsed), ("LevelFilter", filtered)] {
+            let pattern = match result {
+                Ok(value) => format!(".Ok(.{value})"),
+                Err(_) => ".Err(_)".into(),
+            };
+            println!(
+                "    assert match (try {name}_from_str({input:?})) {{ {pattern} => true, _ => false }}"
+            );
         }
     }
     println!("}}");

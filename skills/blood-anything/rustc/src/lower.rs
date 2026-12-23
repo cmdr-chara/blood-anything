@@ -687,7 +687,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 };
                 Ok(format!("{}.{name}", self.expr(x)?))
             }
-            E::Index(x, index, _) => Ok(format!("{}[{}]", self.expr(x)?, self.expr(index)?)),
+            E::Index(x, index, _) => {
+                let element = format!("{}[{}]", self.expr(x)?, self.expr(index)?);
+                // A string read from a literal table must outlive the temporary array.
+                if ty.peel_refs().is_str()
+                    && let E::Path(path) = &x.kind
+                    && matches!(
+                        self.check.qpath_res(path, x.hir_id),
+                        Res::Def(
+                            hir::def::DefKind::Const | hir::def::DefKind::Static { .. },
+                            _
+                        )
+                    )
+                {
+                    return Ok(format!("{element}.clone()"));
+                }
+                Ok(element)
+            }
             E::Cast(x, _) if ty.is_integral() && self.check.expr_ty(x).is_enum() => {
                 self.enum_cast(x, ty)
             }

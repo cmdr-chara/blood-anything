@@ -248,6 +248,20 @@ fn cycles() {
 }
 
 pub fn compare() {
+    let cipher = HillCipher {
+        encrypt_key: vec![],
+        break_key: 0,
+    };
+    println!("test \"Hill alphabet positions\" {{");
+    println!("    let cipher = HillCipher {{ encrypt_key: [], break_key: 0 }}");
+    for ch in KEY_STRING.chars().chain(['a', '!', '水', '🦀']) {
+        let expected = cipher.replace_letter(ch).unwrap_or(99);
+        println!(
+            "    assert ciphers__hill_cipher__HillCipher_replace_letter(cipher, {}).unwrap_or(99) == {expected}",
+            ch as u32
+        );
+    }
+    println!("}}");
     cycles();
     skipped_values();
     copies();
@@ -272,14 +286,21 @@ pub fn compare() {
         println!("    let matrix: Vec<Vec<f32>> = {matrix:?}");
         echelon(&mut matrix, 0, 0);
         println!("    echelon(mut matrix, 0, 0)");
-        for (j, row) in matrix.iter().enumerate() {
-            for (k, value) in row.iter().enumerate() {
-                println!(
-                    "    assert matrix[{j}][{k}].to_bits() == {}",
-                    value.to_bits()
-                );
-            }
-        }
+        check_matrix(&matrix);
+        eliminate(&mut matrix, 1);
+        println!("    eliminate(mut matrix, 1)");
+        check_matrix(&matrix);
         println!("}}");
+    }
+}
+
+fn check_matrix(matrix: &[Vec<f32>]) {
+    for (j, row) in matrix.iter().enumerate() {
+        for (k, value) in row.iter().enumerate() {
+            println!(
+                "    assert matrix[{j}][{k}].to_bits() == {}",
+                value.to_bits()
+            );
+        }
     }
 }

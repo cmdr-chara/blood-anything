@@ -1736,6 +1736,91 @@ pub fn mixed(x: u64) -> i64 {
         report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertEqual(report["verified_symbols"], ["mixed"])
 
+    def test_position_and_reverse_ranges(self):
+        source = self.root / "scans.rs"
+        source.write_text("""
+pub fn forward(n: u32) -> u32 {
+    let mut seen = 0;
+    let pos = [3, 1, 4, 1, 5, 9].iter().copied()
+        .filter(|x| *x < 5).skip(1).position(|x| {
+            seen = seen * 10 + x;
+            x == n % 5
+        });
+    seen * 100 + pos.unwrap_or(99) as u32
+}
+pub fn backward(n: u32) -> u32 {
+    let mut seen = 0;
+    let pos = [3, 1, 4, 1].iter().rposition(|x| {
+        seen = seen * 10 + *x;
+        *x == n % 5
+    });
+    seen * 100 + pos.unwrap_or(99) as u32
+}
+pub fn snapshot(n: u32) -> u32 {
+    let mut data = [1, 2, 1, 3];
+    let pos = data.into_iter().rposition(|x| {
+        data[2] = 4;
+        x == n % 5
+    });
+    data[2] * 100 + pos.unwrap_or(99) as u32
+}
+pub fn reverse(n: u32) -> u32 {
+    let mut trace = 0;
+    let range_end = n % 6;
+    for i in (std::ops::Range {
+        end: { trace += 1; range_end },
+        start: { trace *= 2; 1 },
+    }).rev() {
+        if i == 2 { continue; }
+        trace = trace * 10 + i;
+    }
+    for i in (0..=range_end).rev() {
+        if i == 1 { continue; }
+        trace = trace * 10 + i;
+    }
+    trace
+}
+pub fn edges(n: u32) -> u32 {
+    let mut count = n % 10;
+    for _ in (i32::MIN..=i32::MIN).rev() { count += 1; }
+    for _ in (u32::MAX..=u32::MAX).rev() { count += 1; }
+    for _ in (4..=0).rev() { count += 1; }
+    count
+}
+fn shared(x: &[std::cell::Cell<i32>]) -> Option<usize> {
+    x.iter().position(|c| c.get() == 1)
+}
+fn mutable(x: &mut [i32]) -> Option<usize> {
+    x.iter_mut().rposition(|c| *c == 1)
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        for name in ["forward", "backward", "snapshot", "reverse", "edges"]:
+            self.assertIsNone(items[name]["todo"], name)
+        self.assertEqual(report["verified_samples"], 160)
+        for name in ["shared", "mutable"]:
+            self.assertTrue(items[name]["todo"], name)
+
+    def test_string_tables(self):
+        source = self.root / "names.rs"
+        source.write_text("""
+const WORDS: [&str; 3] = ["", "Éa", "aBc"];
+static OTHER: [&str; 3] = ["", "éA", "AbC"];
+static INDIRECT: [&str; 1] = [WORDS[2]];
+static ESCAPED: [&str; 1] = ["$value"];
+fn word(i: usize) -> &'static str { WORDS[i] }
+fn indirect() -> &'static str { INDIRECT[0] }
+fn escaped() -> &'static str { ESCAPED[0] }
+pub fn compare(x: u32) -> u32 {
+    let i = (x % 3) as usize;
+    word(i).eq_ignore_ascii_case(OTHER[i]) as u32
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertIn("nonliteral string table", items["indirect"]["todo"])
+        self.assertIn("string interpolation", items["escaped"]["todo"])
+
     def test_iteration_over_constant_table(self):
         source = self.root / "iterate.rs"
         source.write_text("""

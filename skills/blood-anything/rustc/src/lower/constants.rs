@@ -53,6 +53,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty = tcx.type_of(id).instantiate_identity().skip_normalization();
         // Reject types Blood cannot represent before evaluating anything.
         self.ty(ty)?;
+        // Read literal string tables from expanded HIR. Each entry is a
+        // reference, so decoding the array as raw scalar bytes would lose
+        // the allocation backing each string.
+        if let Some(local) = id.as_local()
+            && matches!(
+                tcx.def_kind(id),
+                hir::def::DefKind::Const | hir::def::DefKind::Static { .. }
+            )
+            && !tcx.is_foreign_item(id)
+            && !tcx.is_mutable_static(id)
+            && let ty::Array(element, _) = ty.kind()
+            && matches!(element.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
+            && let E::Array(entries) = tcx.hir_body_owned_by(local).value.kind
+            && !entries.is_empty()
+        {
+            let mut values = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let E::Lit(lit) = entry.kind else {
+                    return Err("nonliteral string table".into());
+                };
+                values.push(literal(&lit)?);
+            }
+            return Ok(format!("[{}]", values.join(", ")));
+        }
         if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
             && inner.is_str()
             && !matches!(tcx.def_kind(id), hir::def::DefKind::Static { .. })

@@ -633,6 +633,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && matches!(receiver.kind, E::Path(_))
                     && tcx.def_path_str(id) == "core::slice::<impl [T]>::swap"
             }
+            "eq_ignore_ascii_case" => {
+                text && tcx.crate_name(id.krate).as_str() == "core"
+                    && tcx.trait_of_assoc(id).is_none()
+                    && matches!(args, [other] if self.check.expr_ty(other).peel_refs().is_str())
+            }
             "starts_with" | "ends_with" | "trim" => text,
             "is_none" | "is_some" | "unwrap_or" => option,
             "abs" => ty.is_floating_point(),

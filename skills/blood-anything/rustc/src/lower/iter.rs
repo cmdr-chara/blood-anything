@@ -325,32 +325,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let ty = self.check.expr_ty(x).peel_refs();
-        if let ty::Adt(def, _) = ty.kind()
-            && self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
-            && let E::Struct(_, fields, hir::StructTailExpr::None) = x.kind
-        {
-            // HIR preserves the written order, even for Range { end, start }.
-            // Evaluate both expressions once, then use the named bounds.
-            let n = x.hir_id.local_id.as_u32();
-            for field in fields {
-                let bound = field.ident.name;
-                let ty = self.ty(self.check.expr_ty(field.expr))?;
-                let value = self.expr(field.expr)?;
-                setup.push(format!("let baRange{n}_{bound}: {ty} = {value}"));
-            }
-            return Ok((format!("baRange{n}_start..baRange{n}_end"), false));
-        }
-        if let E::Call(fun, [lo, hi]) = x.kind
-            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
-            && self
-                .tcx
-                .is_lang_item(id, crate::LangItem::RangeInclusiveNew)
-        {
-            let n = x.hir_id.local_id.as_u32();
-            let ty = self.ty(self.check.expr_ty(lo))?;
-            setup.push(format!("let baRange{n}_start: {ty} = {}", self.expr(lo)?));
-            setup.push(format!("let baRange{n}_end: {ty} = {}", self.expr(hi)?));
-            return Ok((format!("baRange{n}_start..=baRange{n}_end"), false));
+        if let Some((start, end, inclusive)) = self.range_bounds(x, setup)? {
+            let op = if inclusive { "..=" } else { ".." };
+            return Ok((format!("{start}{op}{end}"), false));
         }
         if ty.is_array()
             || ty.is_slice()
@@ -372,6 +349,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         Err(format!("iterator source {ty}"))
     }
 
+    fn range_bounds(
+        &mut self,
+        x: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+    ) -> Result<Option<(String, String, bool)>, String> {
+        let n = x.hir_id.local_id.as_u32();
+        let start = self.unique_local(format!("baRange{n}_start"));
+        let end = self.unique_local(format!("baRange{n}_end"));
+        if let ty::Adt(def, _) = self.check.expr_ty(x).kind()
+            && self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+            && let E::Struct(_, fields, hir::StructTailExpr::None) = x.kind
+        {
+            // Evaluate bounds in written order, even for Range { end, start }.
+            for field in fields {
+                let bound = match field.ident.name.as_str() {
+                    "start" => &start,
+                    "end" => &end,
+                    _ => return Err("unknown range field".into()),
+                };
+                let ty = self.ty(self.check.expr_ty(field.expr))?;
+                let value = self.expr(field.expr)?;
+                setup.push(format!("let {bound}: {ty} = {value}"));
+            }
+            return Ok(Some((start, end, false)));
+        }
+        if let E::Call(fun, [lo, hi]) = x.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self
+                .tcx
+                .is_lang_item(id, crate::LangItem::RangeInclusiveNew)
+        {
+            let ty = self.ty(self.check.expr_ty(lo))?;
+            let low = self.with_callee(fun, |lower| lower.expr(lo))?;
+            setup.push(format!("let {start}: {ty} = {low}"));
+            setup.push(format!("let {end}: {ty} = {}", self.expr(hi)?));
+            return Ok(Some((start, end, true)));
+        }
+        Ok(None)
+    }
+
     pub(super) fn reduce(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -380,13 +397,44 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
         let n = e.hir_id.local_id.as_u32();
-        let binder = format!("baItem{n}");
-        let acc = format!("baAcc{n}");
+        let binder = self.unique_local(format!("baItem{n}"));
+        let acc = self.unique_local(format!("baAcc{n}"));
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
-        let before_args = name == "fold" || self.captures_by_value(args);
-        let (source, _) = self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)?;
+        let before_args = matches!(name, "fold" | "rposition") || self.captures_by_value(args);
+        let (source, indexable) =
+            self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)?;
+        if let ("position" | "rposition", [f]) = (name, args) {
+            let E::Closure(closure) = f.kind else {
+                return Err("position predicate".into());
+            };
+            let input = self.tcx.hir_body(closure.body).params[0].pat;
+            if !self.plain_copy_data(self.check.pat_ty(input)) {
+                return Err("position item".into());
+            }
+            let index = self.unique_local(format!("baPosition{n}"));
+            let test = self.closure(f, &[&item], &mut setup)?;
+            let found = format!("if {test} {{\n    {acc} = .Some({index})\n    break\n}}");
+            setup.push(format!("let {acc}: Option<u64> = .None"));
+            if name == "rposition" {
+                if !indexable {
+                    return Err("rposition source".into());
+                }
+                setup.push(format!("let {index}: u64 = {source}.len()"));
+                steps.push(format!("{index} -= 1"));
+                steps.push(format!("let {binder} = {source}[{index}]"));
+                steps.push(found);
+                setup.push(format!("while {index} > 0 {}", block(&steps)));
+            } else {
+                setup.push(format!("let {index}: u64 = 0"));
+                steps.push(found);
+                steps.push(format!("{index} += 1"));
+                setup.push(format!("for {binder} in {source} {}", block(&steps)));
+            }
+            setup.push(acc);
+            return Ok(block(&setup));
+        }
         if let ("for_each", [callback]) = (name, args) {
             steps.push(self.closure(callback, &[&item], &mut setup)?);
             setup.push(format!("for {binder} in {source} {}", block(&steps)));
@@ -474,10 +522,45 @@ impl<'tcx> Lower<'_, 'tcx> {
         let PatKind::Struct(_, [field], _) = some.pat.kind else {
             return Err("for pattern".into());
         };
-        let binder = format!("baItem{}", head.hir_id.local_id.as_u32());
+        let binder = self.unique_local(format!("baItem{}", head.hir_id.local_id.as_u32()));
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
+        if let E::MethodCall(_, range, [], _) = source.kind
+            && let Some(id) = self.check.type_dependent_def_id(source.hir_id)
+            && self.tcx.item_name(id).as_str() == "rev"
+            && self
+                .tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
+            && let Some((start, end, inclusive)) = self.range_bounds(range, &mut setup)?
+        {
+            let ty::Adt(_, args) = self.check.expr_ty(range).kind() else {
+                return Err("reverse range type".into());
+            };
+            if !args.type_at(0).is_integral() {
+                return Err("reverse range element".into());
+            }
+            // Advance before the body so continue cannot skip the update.
+            // The inclusive case never decrements the smallest representable value.
+            let condition = if inclusive {
+                let more = self.unique_local(format!("baMore{}", head.hir_id.local_id.as_u32()));
+                setup.push(format!("let {more} = {end} >= {start}"));
+                steps.push(format!("let {binder} = {end}"));
+                steps.push(format!(
+                    "if {end} == {start} {{ {more} = false }} else {{ {end} -= 1 }}"
+                ));
+                more
+            } else {
+                steps.push(format!("{end} -= 1"));
+                steps.push(format!("let {binder} = {end}"));
+                format!("{end} > {start}")
+            };
+            self.bind_pattern(field.pat, &binder, &mut steps)?;
+            steps.push(self.expr(some.body)?);
+            setup.push(format!("while {condition} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         let (source, _) = self.pipeline(source, false, &mut setup, &mut steps, &mut item)?;
         self.bind_pattern(field.pat, &item, &mut steps)?;
         let mut body = self.expr(some.body)?;
