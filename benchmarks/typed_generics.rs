@@ -2104,6 +2104,84 @@ fn buffer_sizes<T: Clone + Default>(prefix: &str, new: T) {
     println!("}}");
 }
 
+fn checked_algorithms() {
+    use the_algorithms_rust::ciphers::theoretical_rot13;
+    use the_algorithms_rust::math::{
+        Matrix, aliquot_sum, combinations, leaky_relu, mod_inverse, modular_exponential,
+    };
+    println!("test \"valid integer arguments\" {{");
+    for n in 1..=64 {
+        println!("    assert aliquot_sum({n}) == {}", aliquot_sum(n));
+    }
+    for n in 0..=12 {
+        for k in 0..=n {
+            println!("    assert combinations({n}, {k}) == {}", combinations(n, k));
+        }
+    }
+    for a in 0..17 {
+        println!("    assert legendre_symbol({a}, 17) == {}", legendre_symbol(a, 17));
+    }
+    for x in 1..17 {
+        println!("    assert mod_inverse_3({x}, 17) == {}", mod_inverse(x, 17));
+        for power in [-3, -1, 0, 1, 6] {
+            let value = modular_exponential(x, power, 17);
+            println!("    assert modular_exponential({x}, {power}, 17) == {value}");
+        }
+    }
+    println!("}}");
+
+    println!("test \"owned text and matrix data\" {{");
+    for text in ["", "aMz z!", "éü水abc"] {
+        println!("    assert theoretical_rot13({text:?}) == {:?}", theoretical_rot13(text));
+    }
+    let data = vec![0, 1, 2, -3, 4, 5];
+    let matrix = Matrix::new(data.clone(), 2, 3);
+    println!("    let data: Vec<i32> = {data:?}");
+    println!("    let m = math__matrix_ops__Matrix_T__new(move data, 2, 3)");
+    println!("    assert m.rows == 2 && m.cols == 3 && m.data.len() == 6");
+    for i in 0..6 {
+        println!("    assert m.data[{i}] == {}", matrix[[i / 3, i % 3]]);
+    }
+    println!("}}");
+    let input = vec![-5.0, -0.0, 0.0, 1.0, 3.5];
+    for (i, alpha) in [0.0, 0.125, 1.0].into_iter().enumerate() {
+        let actual = leaky_relu(&input, alpha);
+        println!("test \"leaky relu {i}\" {{");
+        println!("    let input: Vec<f64> = {input:?}");
+        println!("    let output = leaky_relu(input, {alpha:?})");
+        println!("    assert output.len() == {}", actual.len());
+        for (j, value) in actual.iter().enumerate() {
+            println!("    assert output[{j}].to_bits() == {}", value.to_bits());
+            println!("    assert input[{j}].to_bits() == {}", input[j].to_bits());
+        }
+        println!("}}");
+    }
+}
+
+fn segments() {
+    use the_algorithms_rust::geometry::{Point, Segment};
+    let line = Segment::new(0., 0., 3., 3.);
+    let prefix = "geometry__segment__Segment_";
+    println!("test \"segment endpoints and crossings\" {{");
+    println!("    let line = {prefix}new(0.0, 0.0, 3.0, 3.0)");
+    for (i, x) in [-1., 0., 1., 3., 4., 2.].into_iter().enumerate() {
+        let y = if i == 5 { -1. } else { x };
+        let point = Point::new(x, y);
+        println!("    let p{i} = geometry__point__Point_new({x:?}, {y:?})");
+        println!("    assert {prefix}on_segment(line, p{i}) == {}", line.on_segment(&point));
+        if line.is_colinear(&point) {
+            let expected = line.colinear_point_on_segment(&point);
+            println!("    assert {prefix}colinear_point_on_segment(line, p{i}) == {expected}");
+        }
+    }
+    for (a, b, c, d) in [(0., 3., 3., 0.), (3., 3., 4., 5.), (1., 1., 2., 2.), (0., 2., 1., 3.)] {
+        let expected = line.intersects(&Segment::new(a, b, c, d));
+        let other = format!("{prefix}new({a:?}, {b:?}, {c:?}, {d:?})");
+        println!("    assert {prefix}intersects(line, {other}) == {expected}");
+    }
+    println!("}}");
+}
+
 fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
@@ -2111,6 +2189,14 @@ fn main() {
         Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
         Some("imageproc") => {
+            for (x, y, w, h) in [(0, 0, 1, 1), (-4, 2, 5, 7), (3, -3, 8, 1)] {
+                let rect = imageproc::rect::Rect::at(x, y).of_size(w, h);
+                println!("test \"rectangle {x} {y}\" {{");
+                println!("    let r = rect__RectPosition_of_size(rect__Rect_at({x}, {y}), {w}, {h})");
+                println!("    assert r.left == {} && r.top == {}", rect.left(), rect.top());
+                println!("    assert r.width == {} && r.height == {}", rect.width(), rect.height());
+                println!("}}");
+            }
             lookup_tables();
             points();
             forest::constructors();
@@ -2118,6 +2204,8 @@ fn main() {
         Some("image") => colors(),
         Some("regex") => byte_search(),
         Some("Rust") => {
+            checked_algorithms();
+            segments();
             array_results();
             algorithms();
             bit_manipulation();

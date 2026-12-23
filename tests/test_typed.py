@@ -1407,18 +1407,37 @@ pub fn checked(x: u32) -> u64 {
 }
 fn formatted(x: i32) { assert!(x > 0, "bad value: {}", x); }
 fn fail_at_zero(x: i32) { assert!(x != 0); }
+fn literal(x: i32) { if x == 0 { panic!("zero input") } }
+fn diagnostic(x: i32) { assert!(x > 0, "positive input required"); }
+pub fn copies(x: i32) -> i32 {
+    let values = [x % 7, 2];
+    let mut v = values[..].to_owned();
+    let old = v.to_owned();
+    v[0] += 1;
+    let text = "abc".to_owned();
+    literal(v[1]);
+    diagnostic(old[1]);
+    old[0] + v[0] + text.len() as i32
+}
+fn effect(x: i32) {
+    let mut count = x;
+    panic!("input {}", {count += 1; count});
+}
 """)
         port = self.root / "port"
         report, items = self.translate(source, port, "--verify")
-        self.assertEqual(report["verified_symbols"], ["checked"])
+        self.assertCountEqual(report["verified_symbols"], ["checked", "copies"])
+        self.assertTrue(items["effect"]["todo"])
         self.assertTrue(items["formatted"]["todo"])
         self.assertIsNone(items["fail_at_zero"]["todo"])
         (port / "negative_test.blood").write_text('''namespace baport
 test "zero must fail" { fail_at_zero(0) }
+test "literal panic" { literal(0) }
+test "assert with literal" { diagnostic(-1) }
 ''')
         failed = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertNotEqual(failed.returncode, 0)
-        self.assertIn("failed=1", failed.stderr + failed.stdout)
+        self.assertIn("failed=3", failed.stderr + failed.stdout)
 
     def test_signed_byte_order_and_small_magnitudes(self):
         source = self.root / "signed.rs"

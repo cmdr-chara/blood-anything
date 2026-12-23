@@ -62,6 +62,8 @@ For calls with concrete type and const arguments, the driver specializes local f
 
 For standard `From` and `Into` calls between supported primitive scalars, the driver uses the source and destination types resolved by rustc. It evaluates the operand once, including boolean conversions to integers and floats. A local trait with the same method names follows normal call resolution.
 
+Literal panic messages and assertions with literal text lower to Blood assertions. The failure stops execution and omits the diagnostic text. Formatted arguments with side effects remain TODOs. Standard `to_owned` copies strings, primitive slices and primitive vectors. Slice copies also accept a full range such as `values[..]`.
+
 Array repeats evaluate the element once, including for zero-length arrays. Eager boolean `&` and `|` evaluate both operands left to right. `MaybeUninit<u8>` maps to `Option<u8>` with an empty slot for `uninit()`. Pointer access and unchecked initialization still require manual work.
 
 The driver evaluates scalar numeric and boolean constants with rustc. Floating-point constants use exact bit patterns. It also lowers deferred scalar initialization, boolean-to-integer casts, checked and wrapping integer arithmetic, overflow flags, bit counts, lowest-set-bit isolation, integer minima and maxima, rotations and masked shifts. Standard Rust `to_string()` on `str` and `String` copies the text.

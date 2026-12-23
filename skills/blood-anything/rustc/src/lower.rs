@@ -746,6 +746,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         let source = self.expr(base)?;
         let (start, end) = match fields {
+            [] if self.range_full(index) => (String::new(), String::new()),
             [field] if field.ident.name.as_str() == "start" => {
                 (self.slice_bound(field.expr)?, String::new())
             }

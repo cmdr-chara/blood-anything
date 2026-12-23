@@ -491,6 +491,13 @@ fn compression() {
 }
 
 pub fn compare() {
+    println!("test \"LZ77 search buffers\" {{");
+    let prefix = "compression__lz77__LZ77Compressor_";
+    let custom = LZ77Compressor::new(21, 4);
+    let default = LZ77Compressor::default();
+    println!("    assert {prefix}new(21, 4).search_buffer_size == {}", custom.search_buffer_size);
+    println!("    assert {prefix}default().search_buffer_size == {}", default.search_buffer_size);
+    println!("}}");
     subslices();
     compression();
     for (i, text) in ["a", "aba", "abc", "ababaca", "aaaa", "é水é", "aéa水"]

@@ -430,6 +430,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // Only omit a literal diagnostic. Formatted arguments can invoke
+        // user code or mutate state before unwinding.
+        if tcx.is_lang_item(id, LangItem::PanicFmt)
+            && let [message] = args
+            && let E::Call(constructor, [literal]) = message.kind
+            && matches!(constructor.kind, E::Path(_))
+            && let ty::FnDef(make, _) = *self.check.expr_ty(constructor).kind()
+            && !make.is_local()
+            && tcx.crate_name(make.krate).as_str() == "core"
+            && tcx.item_name(make).as_str() == "from_str"
+            && let E::Lit(lit) = literal.kind
+            && matches!(lit.node, LitKind::Str(..))
+        {
+            return Ok("{ assert false }".into());
+        }
         if let Some((arg, source, dest)) = self.float_bit_transmute(e) {
             let value = self.expr(arg)?;
             return Ok(if source.is_floating_point() {
@@ -950,17 +965,33 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(block(&lines));
         }
-        if name == "to_vec"
+        let to_owned = name == "to_owned"
+            && args.is_empty()
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "std::borrow::ToOwned::to_owned" | "alloc::borrow::ToOwned::to_owned"
+            );
+        let slice_copy = name == "to_vec"
             && args.is_empty()
             && !id.is_local()
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
-            && let Some(imp) = tcx.impl_of_assoc(id)
-            && tcx
-                .type_of(imp)
-                .instantiate_identity()
-                .skip_normalization()
-                .is_slice()
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                tcx.type_of(imp)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .is_slice()
+            });
+        if slice_copy
+            || (to_owned
+                && (ty.is_slice() || vector)
+                && self
+                    .check
+                    .expr_ty(e)
+                    .ty_adt_def()
+                    .is_some_and(|d| tcx.is_diagnostic_item(sym::Vec, d.did())))
         {
             let (element, method) = match ty.kind() {
                 ty::Slice(elem) | ty::Array(elem, _) => (*elem, "to_vec"),
@@ -984,9 +1015,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else if !element.is_numeric() && !element.is_bool() && !element.is_char() {
                 return Err("to_vec element".into());
             }
-            return Ok(format!("({}).{method}()", self.expr(receiver)?));
+            let source = match receiver.kind {
+                E::Index(base, index, _) if self.range_full(index) => {
+                    self.partial_slice(base, index)?
+                }
+                _ => self.expr(receiver)?,
+            };
+            return Ok(format!("({source}).{method}()"));
         }
         let text = ty.is_str() || string;
+        if to_owned
+            && text
+            && self
+                .check
+                .expr_ty(e)
+                .ty_adt_def()
+                .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
+        {
+            return Ok(format!("({}).clone()", self.expr(receiver)?));
+        }
         if text
             && name == "repeat"
             && let [count] = args

@@ -83,11 +83,14 @@ img="$src/image/src"
   sed -n '/^fn max_min(/,/^}/p' "$alg/sorting/bingo_sort.rs"
   sed -n '/^fn deflate_matrix(/,/^}/p' "$alg/machine_learning/principal_component_analysis.rs"
   sed -n '/^pub struct Node {/,/^}/p; /^impl Node {/,/^}/p' "$alg/string/suffix_tree.rs"
-  echo 'struct LZ77Compressor; impl LZ77Compressor {'
-  sed -n '/^    fn match_length_from_index(/,/^    }$/p' "$alg/compression/lz77.rs"
+  sed -n '/^pub struct LZ77Compressor {/,/^}/p; /^impl Default for LZ77Compressor {/,/^}/p' "$alg/compression/lz77.rs"
+  echo 'impl LZ77Compressor {'
+  sed -n '/^    pub fn new(window_size:/,/^    }$/p; /^    fn match_length_from_index(/,/^    }$/p' "$alg/compression/lz77.rs"
   echo '}'
 } >> "$probe/src/typed_vectors.rs"
 {
+  echo 'use the_algorithms_rust::math::fast_power;'
+  sed -n '/^fn is_residue(/,/^}/p; /^pub fn legendre_symbol(/,/^}/p' "$alg/math/quadratic_residue.rs"
   sed -n '/^fn is_asc_arr</,/^}/p' "$alg/searching/binary_search.rs"
   sed -n '/^fn is_asc_arr</,/^}/p' "$alg/searching/ternary_search.rs" | sed 's/fn is_asc_arr/fn ternary_asc/'
   sed -n '/^fn partition(/,/^}/p' "$alg/searching/quick_select.rs"

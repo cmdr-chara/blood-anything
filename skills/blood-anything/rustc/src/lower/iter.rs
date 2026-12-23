@@ -119,7 +119,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
-    fn range_full(&self, x: &'tcx Expr<'tcx>) -> bool {
+    pub(super) fn range_full(&self, x: &'tcx Expr<'tcx>) -> bool {
         let E::Struct(path, [], hir::StructTailExpr::None) = x.kind else {
             return false;
         };
