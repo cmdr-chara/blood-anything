@@ -134,6 +134,11 @@ impl<'tcx> Types<'tcx> {
             return Ok(format!("pub enum {name} {{ {} }}", variants.join(", ")));
         }
         let def = tcx.adt_def(id);
+        // Rust inserts destructor calls outside the source-level call graph.
+        // Prune the type and its dependents until those calls can be lowered.
+        if def.has_dtor(tcx) {
+            return Err(format!("custom Drop for {name}"));
+        }
         if tcx
             .generics_of(id)
             .own_params

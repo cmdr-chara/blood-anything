@@ -116,6 +116,23 @@ pub fn ref_alias(x: i32) -> i32 {
         report, _ = self.translate(source, self.root / "port", "--verify")
         self.assertCountEqual(report["verified_symbols"], ["hygiene", "ref_alias"])
 
+    def test_custom_drop_blocks_implicit_calls(self):
+        source = self.root / "guard.rs"
+        source.write_text("""
+struct Guard(i32);
+impl Drop for Guard {
+    fn drop(&mut self) { assert!(self.0 >= 0); }
+}
+fn guarded(x: i32) -> i32 { let _guard = Guard(x); x }
+pub fn caller(x: i32) -> i32 { guarded(x) }
+pub fn independent(x: i32) -> i32 { x }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertTrue(any("custom Drop for Guard" in d for d in report["diagnostics"]))
+        self.assertIn("Guard", items["guarded"]["todo"])
+        self.assertIn("blocked by guarded", items["caller"]["todo"])
+        self.assertEqual(report["symbols"], ["independent"])
+
     def test_mutable_dispatch_restores_payload_on_error(self):
         source = self.root / "dispatch.rs"
         source.write_text("""
