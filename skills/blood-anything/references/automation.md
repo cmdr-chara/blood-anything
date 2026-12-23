@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries it emitted 1,113 of 6,696 active function bodies (16.62%) and left 5,583 TODOs (83.38%). All ten partial packages passed `blood check`. The two translated bodies in `regex` implement byte search. All ten still require manual work. A separate benchmark compared 32,935 results from 412 functions in all ten partial packages.
+`translate --rustc` is experimental. On ten Rust libraries it emitted 1,122 of 6,696 active function bodies (16.76%) and left 5,574 TODOs (83.24%). All ten partial packages passed `blood check`. The two translated bodies in `regex` implement byte search. All ten still require manual work. A separate benchmark compared 33,122 results from 421 functions in all ten partial packages.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 

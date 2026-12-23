@@ -338,6 +338,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                 found,
             ]));
         }
+        if let [count] = args
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "std::vec::Vec::<T>::with_capacity" | "alloc::vec::Vec::<T>::with_capacity"
+            )
+            && let ty::Adt(def, types) = self.check.expr_ty(e).kind()
+            && tcx.is_diagnostic_item(sym::Vec, def.did())
+        {
+            if self.program.types.recursive_generic(types.type_at(0)) {
+                return Err("recursive generic vector capacity".into());
+            }
+            let element = self.ty(types.type_at(0))?;
+            return Ok(format!(
+                "Vec.with_capacity<{element}>({})",
+                self.expr(count)?
+            ));
+        }
         if let [value, count] = args
             && !id.is_local()
             && tcx.item_name(id).as_str() == "from_elem"
@@ -440,6 +459,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         if target.is_local() {
             self.check_ordering(target, self.check.node_args(e.hir_id))?;
             return self.invoke(target, &all, None);
+        }
+        if (ty.is_char() || ty == tcx.types.u8)
+            && args.is_empty()
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+            && let Some(predicate) = ascii_predicate(name)
+        {
+            let value = self.unique_local(format!("baAscii{}", e.hir_id.local_id.as_u32()));
+            return Ok(block(&[
+                format!("let {value}: {} = {}", self.ty(ty)?, self.expr(receiver)?),
+                ascii_ranges(&value, predicate),
+            ]));
         }
         if let Some(integer) = self.integer_impl(id) {
             return self.integer(e, integer, id, receiver, args);
@@ -546,4 +578,40 @@ impl<'tcx> Lower<'_, 'tcx> {
             .join(", ");
         Ok(format!("{recv}.{name}({values})"))
     }
+}
+
+fn ascii_predicate(name: &str) -> Option<fn(&u8) -> bool> {
+    Some(match name {
+        "is_ascii" => u8::is_ascii,
+        "is_ascii_digit" => u8::is_ascii_digit,
+        "is_ascii_uppercase" => u8::is_ascii_uppercase,
+        "is_ascii_lowercase" => u8::is_ascii_lowercase,
+        "is_ascii_alphabetic" => u8::is_ascii_alphabetic,
+        "is_ascii_alphanumeric" => u8::is_ascii_alphanumeric,
+        "is_ascii_hexdigit" => u8::is_ascii_hexdigit,
+        "is_ascii_whitespace" => u8::is_ascii_whitespace,
+        "is_ascii_control" => u8::is_ascii_control,
+        "is_ascii_punctuation" => u8::is_ascii_punctuation,
+        "is_ascii_graphic" => u8::is_ascii_graphic,
+        _ => return None,
+    })
+}
+
+// Derive contiguous intervals from Rust's own ASCII tables at translation
+// time. Compare the full scalar so a non-ASCII char cannot match by truncation.
+fn ascii_ranges(value: &str, predicate: fn(&u8) -> bool) -> String {
+    let accepted: Vec<_> = (0..=127).filter(predicate).collect();
+    let mut tests = Vec::new();
+    for range in accepted.chunk_by(|a, b| *a + 1 == *b) {
+        let lo = range[0];
+        let hi = range[range.len() - 1];
+        tests.push(if lo == hi {
+            format!("{value} == {lo}")
+        } else if lo == 0 {
+            format!("{value} <= {hi}")
+        } else {
+            format!("({value} >= {lo} && {value} <= {hi})")
+        });
+    }
+    tests.join(" || ")
 }

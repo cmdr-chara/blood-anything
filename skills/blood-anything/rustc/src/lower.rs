@@ -695,7 +695,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     self.expr(x)?
                 ))
             }
-            E::Cast(x, _) if ty.is_numeric() && self.check.expr_ty(x).is_numeric() => {
+            E::Cast(x, _)
+                if (ty.is_numeric() && self.check.expr_ty(x).is_numeric())
+                    || (ty.is_integral() && self.check.expr_ty(x).is_char())
+                    || (ty.is_char() && self.check.expr_ty(x) == self.tcx.types.u8) =>
+            {
                 let value = self.expr(x)?;
                 let source = self.ty(self.check.expr_ty(x))?;
                 if self.ty(ty)? == source {

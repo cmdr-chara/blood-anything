@@ -1,0 +1,34 @@
+#!/bin/sh
+# Run from the repository root with the pinned checkouts and an oracle crate.
+set -eu
+src=$1
+probe=$2
+mkdir -p "$probe/src"
+cp benchmarks/typed_generics.rs "$probe/src/main.rs"
+cp "$src"/regex/src/find_byte.rs "$probe/src/"
+sed -n '/^pub fn binary_count_trailing_zeros_bitwise(/,/^}/p' "$src"/Rust/src/bit_manipulation/binary_count_trailing_zeros.rs >> "$probe/src/main.rs"
+sed -n '/^fn initialize_z_array_from_previous_match(/,/^}/p' "$src"/Rust/src/string/z_algorithm.rs >> "$probe/src/main.rs"
+alg="$src/Rust/src"
+{
+  sed -n '/^fn is_asc_arr</,/^}/p' "$alg/searching/binary_search.rs"
+  sed -n '/^fn is_asc_arr</,/^}/p' "$alg/searching/ternary_search.rs" | sed 's/fn is_asc_arr/fn ternary_asc/'
+  sed -n '/^fn partition(/,/^}/p' "$alg/searching/quick_select.rs"
+  sed -n '/^fn _binary_search</,/^}/p' "$alg/sorting/binary_insertion_sort.rs"
+  sed -n '/^fn is_sorted</,/^}/p' "$alg/sorting/bogo_sort.rs"
+  sed -n '/^fn _stooge_sort</,/^}/p' "$alg/sorting/stooge_sort.rs"
+  sed -n '/^fn _comp_and_swap</,/^}/p; /^fn _bitonic_merge</,/^}/p' "$alg/sorting/bitonic_sort.rs"
+  sed -n '/^fn insertion_sort</,/^}/p; /^fn heapify</,/^}/p; /^    fn partition</,/^    }$/p' "$alg/sorting/intro_sort.rs" | sed 's/fn insertion_sort/fn intro_insertion_sort/; s/fn partition/fn intro_partition/'
+} >> "$probe/src/main.rs"
+sed -n '/^const fn dec_digit(/,/^}/p; /^const fn hex_digit(/,/^}/p' "$src"/libm/libm/src/math/support/hex_float.rs >> "$probe/src/main.rs"
+sed -n '/^const fn decode_hex_val_slow(/,/^}/p' "$src"/json/src/read.rs >> "$probe/src/main.rs"
+{
+  sed -n '/^const ALPHABET_LENGTH:/p; /^fn shift_char(/,/^}/p' "$alg/ciphers/caesar.rs"
+  sed -n '/^const ALPHABET_LEN:/p; /^fn shift_char(/,/^}/p' "$alg/ciphers/gronsfeld.rs" | sed 's/fn shift_char/fn shift_char_2/'
+  sed -n '/^fn _check_part(/,/^}/p' "$alg/ciphers/morse_code.rs"
+  sed -n '/^pub fn xor_bytes(/,/^}/p' "$alg/ciphers/xor.rs"
+  sed -n '/^fn blank_char_table(/,/^}/p' "$alg/compression/move_to_front.rs"
+} >> "$probe/src/main.rs"
+
+# Include the original modules inside the probe to inspect private fields.
+sed '/^\/\/!/d' "$alg/graph/disjoint_set_union.rs" > "$probe/src/disjoint_set_union.rs"
+sed '/^\/\/!/d' "$src/imageproc/src/union_find.rs" > "$probe/src/union_find.rs"

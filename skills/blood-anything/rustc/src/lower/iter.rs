@@ -209,6 +209,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
+            if op.as_str() == "chars"
+                && args.is_empty()
+                && !id.is_local()
+                && self.tcx.crate_name(id.krate).as_str() == "core"
+                && self.tcx.trait_of_assoc(id).is_none()
+                && (ty.is_str()
+                    || ty
+                        .ty_adt_def()
+                        .is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String)))
+            {
+                // Snapshot the text before fold seeds or move captures run.
+                let n = x.hir_id.local_id.as_u32();
+                let text = self.unique_local(format!("baText{n}"));
+                let scalar = self.unique_local(format!("baChar{n}"));
+                setup.push(format!("let {text}: str = {}", self.expr(recv)?));
+                steps.push(format!("let {scalar}: u32 = {item}"));
+                *item = scalar;
+                return Ok((format!("std.text.chars({text})"), false));
+            }
             if !id.is_local()
                 && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")
                 && (ty.is_array()
@@ -382,6 +401,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                         !flag, !flag
                     ),
                 )
+            }
+            ("collect", []) => {
+                let ty::Adt(def, args) = self.check.expr_ty(e).kind() else {
+                    return Err("collect target".into());
+                };
+                if !self.tcx.is_diagnostic_item(sym::Vec, def.did()) {
+                    return Err("collect target".into());
+                }
+                // Blood push copies the value. Restrict it to alias-free scalars.
+                let element = args.type_at(0);
+                if !element.is_numeric() && !element.is_bool() && !element.is_char() {
+                    return Err("collect element".into());
+                }
+                ("[]".into(), format!("{acc}.push({item})"))
             }
             _ => return Err(format!("iterator terminal {name}")),
         };

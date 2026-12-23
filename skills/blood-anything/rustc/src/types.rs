@@ -97,6 +97,29 @@ impl<'tcx> Types<'tcx> {
             })
     }
 
+    // Blood 0.0.19 accepts Vec.with_capacity<Node<T>> during checking but
+    // fails to link it when Node<T> recursively contains itself.
+    pub fn recursive_generic(&self, element: Ty<'tcx>) -> bool {
+        element.walk().filter_map(|a| a.as_type()).any(|ty| {
+            let ty::Adt(def, args) = ty.kind() else {
+                return false;
+            };
+            def.did().is_local()
+                && args.types().next().is_some()
+                && def.all_fields().any(|field| {
+                    let field_ty = self
+                        .tcx
+                        .type_of(field.did)
+                        .instantiate_identity()
+                        .skip_normalization();
+                    field_ty
+                        .walk()
+                        .filter_map(|a| a.as_type())
+                        .any(|t| t.ty_adt_def() == Some(*def))
+                })
+        })
+    }
+
     // Static string literals can outlive any caller. Other references,
     // including ones hidden in Option or tuples, need a lifetime contract.
     pub fn borrowed(&self, ty: Ty<'tcx>) -> bool {

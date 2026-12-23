@@ -96,6 +96,134 @@ fn colors() {
     println!("}}");
 }
 
+#[allow(dead_code)]
+mod forest {
+    include!("union_find.rs");
+
+    pub fn constructors() {
+        println!("test \"Singleton forests\" {{");
+        for n in [0, 1, 2, 17] {
+            let f = DisjointSetForest::new(n);
+            println!("    let f{n} = union_find__DisjointSetForest_new({n})");
+            println!("    assert f{n}.count == {}", f.count);
+            println!("    assert f{n}.parent.len() == {}", f.parent.len());
+            println!("    assert f{n}.tree_size.len() == {}", f.tree_size.len());
+            for (i, (p, size)) in f.parent.iter().zip(f.tree_size).enumerate() {
+                println!("    assert f{n}.parent[{i}] == {p} && f{n}.tree_size[{i}] == {size}");
+            }
+        }
+        println!("}}");
+    }
+}
+
+#[allow(dead_code)]
+mod sets {
+    include!("disjoint_set_union.rs");
+
+    pub fn constructors() {
+        for n in [0, 1, 2, 17] {
+            let sets = DisjointSetUnion::new(n);
+            println!("test \"Disjoint sets {n}\" {{");
+            println!("    let d = graph__disjoint_set_union__DisjointSetUnion_new({n})");
+            println!("    assert d.nodes.len() == {}", sets.nodes.len());
+            for (i, node) in sets.nodes.iter().enumerate() {
+                println!("    assert d.nodes[{i}].parent == {}", node.parent);
+                println!("    assert d.nodes[{i}].size == {}", node.size);
+            }
+            println!("}}");
+        }
+    }
+}
+
+fn text_and_bytes() {
+    println!("test \"Character transformations\" {{");
+    for (i, c) in ('a'..='z').chain('A'..='Z').enumerate() {
+        let shift = (i % 26) as u8;
+        let expected = shift_char(c, shift as isize);
+        println!(
+            "    assert shift_char({}, {shift}) == {}",
+            c as u32, expected as u32
+        );
+        for forward in [false, true] {
+            let expected = shift_char_2(c, shift, forward);
+            println!(
+                "    assert shift_char_2({}, {shift}, {forward}) == {}",
+                c as u32, expected as u32
+            );
+        }
+    }
+    for s in ["", ".- -", " ", "a", "é", ".-𝕊"] {
+        println!("    assert _check_part({s:?}) == {}", _check_part(s));
+    }
+    println!("}}");
+    println!("test \"Collected scalar vectors\" {{");
+    let codes: Vec<_> = blank_char_table().into_iter().map(u32::from).collect();
+    println!("    let expected: Vec<u32> = {codes:?}");
+    println!("    let table = blank_char_table()");
+    println!("    assert table.len() == expected.len()");
+    println!("    for i in 0u64..expected.len() {{ assert table[i] == expected[i] }}");
+    for (i, input) in [b"".as_slice(), b"a", b"aa", &[0, 1, 127, 128, 255]]
+        .iter()
+        .enumerate()
+    {
+        let key = (i * 85) as u8;
+        let bytes = xor_bytes(input, key);
+        println!("    let text{i}: Vec<u8> = {input:?}");
+        println!("    let bytes{i} = xor_bytes(text{i}, {key})");
+        println!("    assert bytes{i}.len() == {}", bytes.len());
+        for (j, byte) in bytes.iter().enumerate() {
+            println!("    assert bytes{i}[{j}] == {byte}");
+        }
+    }
+    println!("}}");
+}
+
+fn schedules() {
+    use the_algorithms_rust::financial::{
+        straight_line_depreciation, sum_of_years_digits_depreciation,
+    };
+    for (i, (years, price, residual)) in [
+        (1, 100.0, 0.0),
+        (3, 999.0, 10.0),
+        (10, 5.0, 5.0),
+        (0, 10.0, 1.0),
+        (2, -1.0, 0.0),
+        (2, 1.0, 5.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("test \"Depreciation {i}\" {{");
+        for (name, f) in [
+            (
+                "straight_line_depreciation",
+                straight_line_depreciation as fn(_, _, _) -> _,
+            ),
+            (
+                "sum_of_years_digits_depreciation",
+                sum_of_years_digits_depreciation,
+            ),
+        ] {
+            println!("    match (try {name}({years}, {price:?}, {residual:?})) {{");
+            match f(years, price, residual) {
+                Ok(values) => {
+                    println!("        .Ok(v) => {{");
+                    println!("            assert v.len() == {}", values.len());
+                    for (j, v) in values.iter().enumerate() {
+                        println!("            assert v[{j}].to_bits() == {}", v.to_bits());
+                    }
+                    println!("        }},");
+                }
+                Err(error) => println!(
+                    "        .Err(e) => {{ match e.value {{ .{error:?} => {{}}, _ => {{ assert false }} }} }},"
+                ),
+            }
+            println!("        _ => {{ assert false }}\n    }}");
+        }
+        println!("}}");
+    }
+}
+
 fn points() {
     use imageproc::local_binary_patterns::min_shift;
     use imageproc::union_find::DisjointSetForest;
@@ -766,7 +894,10 @@ fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
         Some("itertools") => either_or_both(),
-        Some("imageproc") => points(),
+        Some("imageproc") => {
+            points();
+            forest::constructors();
+        }
         Some("image") => colors(),
         Some("regex") => byte_search(),
         Some("Rust") => {
@@ -774,6 +905,9 @@ fn main() {
             bit_manipulation();
             matrix_and_strings();
             ordering();
+            sets::constructors();
+            text_and_bytes();
+            schedules();
         }
         Some("libm") => integers(),
         Some("log") => levels(),

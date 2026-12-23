@@ -919,6 +919,79 @@ pub fn checked_product(x: i16, y: i16) -> i16 { x.checked_mul(y).unwrap_or(17) }
         self.assertEqual(report["blocked"], 0)
         self.assertEqual(report["verified_samples"], 384)
 
+    def test_scalar_collections_and_unicode(self):
+        source = self.root / "scalars.rs"
+        source.write_text(r"""
+fn score(s: &str) -> u32 {
+    let chars: Vec<char> = s.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    let mut score = 0u32;
+    for c in chars { score = score.wrapping_mul(31).wrapping_add(c as u32); }
+    score.wrapping_add(s.chars().count() as u32)
+}
+pub fn unicode(x: u32) -> u32 {
+    score(if x & 1 == 0 { "e\u{301} é𝕊\t€" } else { "" })
+}
+pub fn order(x: u32) -> u32 {
+    let mut calls = 0;
+    let n = ({ calls += 1; if x > 0 { "é" } else { "" } })
+        .chars().fold({ calls *= 2; calls }, |a, c| a + c as u32);
+    let mut v = ({ calls += 1; Vec::<u32>::with_capacity })({ calls *= 2; (x % 2) as usize });
+    v.push(n);
+    v.push(calls);
+    v[0] * 10 + v[1]
+}
+pub fn values(x: u32) -> u32 {
+    let v: Vec<u8> = (0..4).map(|i| x.wrapping_add(i) as u8).collect();
+    v[0] as u32 + v[3] as u32
+}
+pub fn nested(x: &[u32]) -> Vec<Vec<u32>> {
+    x.iter().map(|c| vec![*c; 2]).collect()
+}
+pub fn unsupported(s: &str) -> bool { s.chars().all(|c| c.is_alphabetic()) }
+pub fn other(s: &str) -> String { s.chars().collect() }
+struct Branch<T> { key: T, children: Vec<Branch<T>> }
+fn children<T>(n: usize) -> Vec<Branch<T>> { Vec::with_capacity(n) }
+pub fn recursive(n: u32) -> u32 { children::<u8>(n as usize).len() as u32 }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["unicode", "order", "values"])
+        self.assertEqual(report["verified_samples"], 96)
+        self.assertEqual(items["nested"]["todo"], "collect element")
+        self.assertIn("is_alphabetic", items["unsupported"]["todo"])
+        self.assertEqual(items["other"]["todo"], "collect target")
+        self.assertEqual(items["children"]["todo"], "recursive generic vector capacity")
+        self.assertEqual(items["recursive"]["todo"], "blocked by children")
+
+    def test_ascii_predicates(self):
+        source = self.root / "ascii.rs"
+        methods = [
+            "is_ascii", "is_ascii_digit", "is_ascii_uppercase", "is_ascii_lowercase",
+            "is_ascii_alphabetic", "is_ascii_alphanumeric", "is_ascii_hexdigit",
+            "is_ascii_whitespace", "is_ascii_control", "is_ascii_punctuation", "is_ascii_graphic",
+        ]
+        flags = " | ".join(f"((c.{method}() as u32) << {i})" for i, method in enumerate(methods))
+        source.write_text(f"""
+fn byte(c: u8) -> u32 {{ {flags} }}
+fn scalar(c: char) -> u32 {{ {flags} }}
+pub fn flags(seed: u32) -> u32 {{
+    let mut h = seed;
+    for i in 0u32..256 {{
+        let c = i as u8;
+        h = h.wrapping_mul(31).wrapping_add(byte(c));
+        h = h.wrapping_mul(31).wrapping_add(scalar(c as char));
+    }}
+    h.wrapping_add(scalar('Ł')).wrapping_add(scalar('𝕊'))
+}}
+pub fn boundaries(x: u32) -> u32 {{
+    let mut count = 0;
+    let ws = ({{ count += 1; if x == 0 {{ '\\x0b' }} else {{ '\\x0c' }} }}).is_ascii_whitespace();
+    count * 10 + ws as u32
+}}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["flags", "boundaries"])
+        self.assertEqual(report["verified_samples"], 64)
+
     def test_ordered_generics_and_slice_swap(self):
         source = self.root / "order.rs"
         source.write_text("""
