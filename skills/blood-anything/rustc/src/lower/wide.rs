@@ -17,6 +17,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             E::Cast(arg, _) => self.wide_cast(arg, dest),
             E::Binary(op, lhs, rhs)
+                if matches!(op.node.as_str(), "+" | "-" | "*")
+                    && matches!(dest.kind(), ty::Uint(ty::UintTy::U128))
+                    && self.check.expr_ty(lhs) == dest
+                    && self.check.expr_ty(rhs) == dest
+                    && self.check.type_dependent_def_id(expr.hir_id).is_none() =>
+            {
+                self.unsigned_arithmetic(lhs, rhs, op.node.as_str())
+            }
+            E::Binary(op, lhs, rhs)
                 if matches!(op.node.as_str(), "<<" | ">>")
                     && self.check.expr_ty(lhs) == dest
                     && self.check.expr_ty(rhs).is_integral()
@@ -42,6 +51,61 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => Err("unsupported 128-bit expression".into()),
         }
+    }
+
+    fn unsigned_arithmetic(
+        &mut self,
+        lhs: &'tcx Expr<'tcx>,
+        rhs: &'tcx Expr<'tcx>,
+        op: &str,
+    ) -> Code {
+        let left = self.wide_value(lhs)?;
+        let right = self.wide_value(rhs)?;
+        let x = self.unique_local(format!("baLhs{}", lhs.hir_id.local_id.as_u32()));
+        let y = self.unique_local(format!("baRhs{}", rhs.hir_id.local_id.as_u32()));
+        let mut lines = vec![
+            format!("let {x}: (u64, u64) = {left}"),
+            format!("let {y}: (u64, u64) = {right}"),
+        ];
+        let checked = self.tcx.sess.overflow_checks();
+        if op == "*" {
+            // Split the low words into 32-bit halves. The two middle
+            // products each have room for one previous half-word carry.
+            lines.extend([
+                format!("let a = {x}.0 & 4294967295u64"),
+                format!("let b = {x}.0 >> 32"),
+                format!("let c = {y}.0 & 4294967295u64"),
+                format!("let d = {y}.0 >> 32"),
+                "let mid = b * c + ((a * c) >> 32)".into(),
+                "let upper = a * d + (mid & 4294967295u64)".into(),
+                "let carry = b * d + (mid >> 32) + (upper >> 32)".into(),
+                format!("let low = {x}.0.wrapping_mul({y}.0)"),
+            ]);
+            if checked {
+                // A high-high product lies entirely above bit 127. Blood
+                // checks overflow of the remaining high word operations.
+                lines.push(format!("assert {x}.1 == 0 || {y}.1 == 0"));
+                lines.push(format!("(low, carry + {x}.1 * {y}.0 + {x}.0 * {y}.1)"));
+            } else {
+                lines.push(format!("(low, carry.wrapping_add({x}.1.wrapping_mul({y}.0)).wrapping_add({x}.0.wrapping_mul({y}.1)))"));
+            }
+        } else {
+            let (method, comparison) = if op == "+" {
+                ("wrapping_add", "<")
+            } else {
+                ("wrapping_sub", ">")
+            };
+            lines.push(format!("let low = {x}.0.{method}({y}.0)"));
+            lines.push(format!(
+                "let carry = if low {comparison} {x}.0 {{ 1u64 }} else {{ 0u64 }}"
+            ));
+            if checked {
+                lines.push(format!("(low, {x}.1 {op} {y}.1 {op} carry)"));
+            } else {
+                lines.push(format!("(low, {x}.1.{method}({y}.1).{method}(carry))"));
+            }
+        }
+        Ok(block(&lines))
     }
 
     pub(super) fn wide_method(

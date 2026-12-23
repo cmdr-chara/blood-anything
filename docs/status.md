@@ -19,23 +19,23 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 20.59% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,317 bodies (79.41%) as TODOs, including callers of blocked functions. `regex` generated only the private byte search and its helper.
+**The experimental driver generated 20.62% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,315 bodies (79.38%) as TODOs, including callers of blocked functions. `regex` generated only the private byte search and its helper.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **38,396 Rust/Blood comparisons passed on 678 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **41,168 Rust/Blood comparisons passed on 680 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 323 | 1,014 | 24.16% |
 | imageproc | 504 | 72 | 432 | 14.29% |
 | itertools | 914 | 48 | 866 | 5.25% |
-| itoa | 26 | 1 | 25 | 3.85% |
-| ryu | 40 | 24 | 16 | 60.00% |
+| itoa | 26 | 2 | 24 | 7.69% |
+| ryu | 40 | 25 | 15 | 62.50% |
 | regex | 311 | 2 | 309 | 0.64% |
 | log | 81 | 23 | 58 | 28.40% |
 | json | 1,009 | 29 | 980 | 2.87% |
 | image | 1,441 | 153 | 1,288 | 10.62% |
 | libm | 1,033 | 704 | 329 | 68.15% |
-| **Total** | **6,696** | **1,379** | **5,317** | **20.59%** |
+| **Total** | **6,696** | **1,381** | **5,315** | **20.62%** |
 
 The report lists 69 local specializations under `instances`. The driver emitted 52 of them and recorded a TODO for 17. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
@@ -131,14 +131,16 @@ for name in itertools imageproc image regex Rust libm log json; do
 done
 ~~~
 
-The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. One test checks `is_nonfinite` on 32 inputs and `format_nonfinite` on the 16 infinities and NaNs across `f32` and `f64`. Four tests compare the mantissa and exponent returned by `f2d` on 1,019 nonzero inputs spanning every finite binary32 exponent and four significand patterns. These two packages account for 28,625 of the 38,396 comparisons.
+The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. One test checks `is_nonfinite` on 32 inputs and `format_nonfinite` on the 16 infinities and NaNs across `f32` and `f64`. Four tests compare the mantissa and exponent returned by `f2d` on 1,019 nonzero inputs spanning every finite binary32 exponent and four significand patterns. The high-product tests compare both words of `itoa::mulhi` on 100 pairs and check `ryu::mul_shift_64` on all 668 table rows at shifts 64, 127, 128 and 191. These two packages account for 31,397 of the 41,168 comparisons.
 
 ~~~sh
 set -e
 probe=$(mktemp -d)
 cp benchmarks/typed_decimal.rs "$probe/decimal.rs"
 sed -n '/^fn divmod100(/,/^}/p' ../clones/itoa/src/lib.rs >> "$probe/decimal.rs"
+sed -n '/^pub(crate) fn mulhi(/,/^}/p' ../clones/itoa/src/u128_ext.rs >> "$probe/decimal.rs"
 ryu=../clones/ryu/src
+sed -n '/^pub fn mul_shift_64(/,/^}/p' "$ryu/d2s_intrinsics.rs" >> "$probe/decimal.rs"
 cp "$ryu/common.rs" "$ryu/f2s.rs" "$ryu/f2s_intrinsics.rs" "$probe/"
 echo 'mod common; mod f2s; mod f2s_intrinsics; mod d2s {' >> "$probe/decimal.rs"
 sed -n '/^pub const DOUBLE_POW5.*BITCOUNT:/p' "$ryu/d2s.rs" >> "$probe/decimal.rs"

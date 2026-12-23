@@ -1199,6 +1199,49 @@ test "high overflow" { let ignored = narrow((0u64, 1u64)) }
         self.assertIn("passed=1 failed=2", result.stdout + result.stderr)
         self.assertIn("assertion_failed", result.stdout + result.stderr)
 
+    def test_wide_unsigned_arithmetic(self):
+        source = self.root / "arithmetic128.rs"
+        source.write_text("""
+pub fn product(a: u64, b: u64) -> u64 {
+    let p = u128::from(a) * u128::from(b);
+    (p >> 64) as u64 ^ p as u64
+}
+pub fn order(n: u64) -> u64 {
+    let mut k = 1u64;
+    let z = ({ k += 3; n } as u128) * ({ k *= 5; k } as u128);
+    z as u64 ^ k
+}
+pub fn add(a: u128, b: u128) -> u128 { a + b }
+pub fn sub(a: u128, b: u128) -> u128 { a - b }
+pub fn mul(a: u128, b: u128) -> u128 { a * b }
+pub fn signed(a: i128, b: i128) -> i128 { a * b }
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["product", "order"])
+        self.assertEqual(report["verified_samples"], 64)
+        self.assertIn("128-bit", items["signed"]["todo"])
+        (port / "arithmetic_test.blood").write_text("""namespace baport
+test "carry, borrow and cross products" {
+    let ones = 18446744073709551615u64
+    let sum = add((ones, 2u64), (1u64, 3u64))
+    assert sum.0 == 0 && sum.1 == 6
+    let difference = sub(sum, (1u64, 3u64))
+    assert difference.0 == ones && difference.1 == 2
+    let square = mul((ones, 0u64), (ones, 0u64))
+    assert square.0 == 1 && square.1 == ones - 1
+    let cross = mul((ones, 1u64), (2u64, 0u64))
+    assert cross.0 == ones - 1 && cross.1 == 3
+}
+test "carry overflow" { let ignored = add((18446744073709551615u64, 18446744073709551615u64), (1u64, 0u64)) }
+test "borrow overflow" { let ignored = sub((0u64, 0u64), (1u64, 0u64)) }
+test "high product overflow" { let ignored = mul((0u64, 1u64), (0u64, 1u64)) }
+test "cross product overflow" { let ignored = mul((0u64, 9223372036854775808u64), (2u64, 0u64)) }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=4", result.stdout + result.stderr)
+
     def test_wide_shifts(self):
         source = self.root / "shifts128.rs"
         source.write_text("""

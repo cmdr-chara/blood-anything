@@ -371,6 +371,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             match stmt.kind {
                 StmtKind::Let(local) => {
                     let ty = self.check.pat_ty(local.pat);
+                    if wide_int(ty)
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && local.els.is_none()
+                        && self.check.expr_ty(init) == ty
+                    {
+                        let value = self.wide_value(init)?;
+                        lines.push(format!(
+                            "let {}: (u64, u64) = {value}",
+                            self.local_name(key)
+                        ));
+                        continue;
+                    }
                     if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                         return Err("local mutable reference alias".into());
                     }

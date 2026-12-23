@@ -4,6 +4,60 @@ use common::*;
 use f2s_intrinsics::{mul_pow5_div_pow2, mul_pow5_inv_div_pow2};
 use std::fmt::Debug;
 
+fn high_products() {
+    let inputs = [
+        0,
+        1,
+        (1 << 32) - 1,
+        1 << 32,
+        u64::MAX as u128,
+        1 << 64,
+        (1 << 96) + 1,
+        1 << 127,
+        u128::MAX - 1,
+        u128::MAX,
+    ];
+    let words = |n: u128| format!("({}u64, {}u64)", n as u64, n >> 64);
+    for x in inputs {
+        println!("test \"mulhi {x}\" {{");
+        for (i, y) in inputs.into_iter().enumerate() {
+            let expected = mulhi(x, y);
+            println!("    let p{i} = mulhi({}, {})", words(x), words(y));
+            println!(
+                "    assert p{i}.0 == {} && p{i}.1 == {}",
+                expected as u64,
+                expected >> 64
+            );
+        }
+        println!("}}");
+    }
+}
+
+fn shifted_products() {
+    for (name, factors) in [
+        ("direct", &d2s::DOUBLE_POW5_SPLIT[..]),
+        ("inverse", &d2s::DOUBLE_POW5_INV_SPLIT[..]),
+    ] {
+        let low: Vec<_> = factors.iter().map(|p| p.0).collect();
+        let high: Vec<_> = factors.iter().map(|p| p.1).collect();
+        for (m, shift) in [
+            (1, 64),
+            ((1 << 53) - 1, 127),
+            (u64::MAX, 128),
+            (u64::MAX, 191),
+        ] {
+            let expected: Vec<_> = factors.iter().map(|p| mul_shift_64(m, p, shift)).collect();
+            println!("test \"mul_shift_64 {name} shift {shift}\" {{");
+            println!("    let low: Vec<u64> = {low:?}");
+            println!("    let high: Vec<u64> = {high:?}");
+            println!("    let expected: Vec<u64> = {expected:?}");
+            println!("    for i in 0u64..expected.len() {{");
+            println!("        assert mul_shift_64({m}, (low[i], high[i]), {shift}) == expected[i]");
+            println!("    }}\n}}");
+        }
+    }
+}
+
 fn decimal32() {
     // Zero and non-finite values bypass f2d in the Rust formatter.
     for mantissa in [0, 1, 0x40_0000, 0x7f_ffff] {
@@ -97,6 +151,7 @@ fn main() {
     println!("namespace baport");
     match std::env::args().nth(1).as_deref() {
         Some("itoa") => {
+            high_products();
             let expected: Vec<u32> = (0..10_000)
                 .map(|i| {
                     let (q, r) = divmod100(i);
@@ -112,6 +167,7 @@ fn main() {
             println!("    }}\n}}");
         }
         Some("ryu") => {
+            shifted_products();
             decimal32();
             nonfinite();
             multipliers(
