@@ -19,13 +19,13 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 8.05% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 6,157 bodies (91.95%) as TODOs, including callers of blocked functions. Both `itoa` and `regex` produced only TODOs for functions.
+**The experimental driver generated 8.33% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 6,138 bodies (91.67%) as TODOs, including callers of blocked functions. Both `itoa` and `regex` produced only TODOs for functions.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **18 Rust/Blood comparisons passed on six methods across two partial Cargo packages.** The other eight packages have no runtime coverage. In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **30 Rust/Blood comparisons passed on eight functions across three partial Cargo packages.** The other seven packages have no runtime coverage. In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 149 | 1,188 | 11.14% |
+| Rust | 1,337 | 168 | 1,169 | 12.57% |
 | imageproc | 504 | 51 | 453 | 10.12% |
 | itertools | 914 | 41 | 873 | 4.49% |
 | itoa | 26 | 0 | 26 | 0.00% |
@@ -35,7 +35,7 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | json | 1,009 | 22 | 987 | 2.18% |
 | image | 1,441 | 110 | 1,331 | 7.63% |
 | libm | 1,033 | 157 | 876 | 15.20% |
-| **Total** | **6,696** | **539** | **6,157** | **8.05%** |
+| **Total** | **6,696** | **558** | **6,138** | **8.33%** |
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -51,9 +51,9 @@ for name in Rust imageproc itertools itoa ryu regex log json image libm; do
 done
 ~~~
 
-### Generic methods in Cargo packages
+### Runtime comparisons in Cargo packages
 
-The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The six tests compare 18 results. For `itertools`, they exercise `is_left`, `is_right`, `just_left` and `just_right` on all three variants of `EitherOrBoth<i32, u32>`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. This benchmark runs separately from the standalone CLI verifier.
+The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The twelve tests compare 30 results. For `itertools`, they exercise `is_left`, `is_right`, `just_left` and `just_right` on all three variants of `EitherOrBoth<i32, u32>`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes. This benchmark runs separately from the standalone CLI verifier.
 
 ~~~sh
 set -e
@@ -68,8 +68,9 @@ edition = "2024"
 [dependencies]
 itertools = { path = "$PWD/../clones/itertools" }
 imageproc = { path = "$PWD/../clones/imageproc" }
+the_algorithms_rust = { path = "$PWD/../clones/Rust" }
 EOF
-for name in itertools imageproc; do
+for name in itertools imageproc Rust; do
     cargo +nightly-2026-10-01 run --quiet --manifest-path "$probe/Cargo.toml" -- "$name" > "port-$name/generic_test.blood"
     (cd "port-$name" && blood test)
 done

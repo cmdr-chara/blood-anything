@@ -63,6 +63,40 @@ test "translated values and mutation" {
 ''')
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_vector_repetition(self):
+        source = self.root / "repeated.rs"
+        source.write_text("""
+pub fn repeated(n: i32) -> i32 {
+    let mut step = n;
+    let mut data = vec![{ step += 1; step }; { step += 2; 3 }];
+    data[0] = step;
+    data[0] + data[1] + data[2]
+}
+pub fn empty(n: i32) -> i32 {
+    let mut count = n;
+    let data = vec![{ count += 1; 3 }; 0];
+    count + data.len() as i32
+}
+pub fn matrix(n: i32) -> i32 {
+    let mut rows = vec![vec![n; 2]; 3];
+    rows[0][1] = 19;
+    rows[1][1] + rows[0][1]
+}
+pub fn options(n: i32) -> i32 {
+    let mut data = vec![Some(n); 3];
+    data[1] = None;
+    data[2].unwrap_or(5)
+}
+struct Special(i32);
+impl Clone for Special {
+    fn clone(&self) -> Self { Special(self.0 + 1) }
+}
+pub fn custom(n: i32) -> i32 { vec![Special(n); 3][0].0 }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertCountEqual(report["verified_symbols"], ["repeated", "empty", "matrix", "options"])
+        self.assertIn("vector repetition requires Clone", items["custom"]["todo"])
+
     def test_local_generic_structs_and_enums(self):
         source = self.root / "generic.rs"
         source.write_text("""

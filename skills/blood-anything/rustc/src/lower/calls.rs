@@ -170,6 +170,40 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("{name}{variant} {{ {} }}", fields.join(", ")));
         }
+        if let [value, count] = args
+            && !id.is_local()
+            && tcx.item_name(id).as_str() == "from_elem"
+            && let ty::Adt(def, types) = self.check.expr_ty(e).kind()
+            && tcx.is_diagnostic_item(sym::Vec, def.did())
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "std::vec::from_elem" | "alloc::vec::from_elem"
+            )
+        {
+            // vec![expr; n] evaluates expr once, before n, even for n == 0.
+            // User-defined Clone implementations may have observable effects.
+            let element = types.type_at(0);
+            let container = matches!(element.kind(), ty::Adt(inner, args)
+                if (tcx.is_diagnostic_item(sym::Vec, inner.did())
+                    || tcx.is_lang_item(inner.did(), LangItem::Option))
+                    && args.type_at(0).is_primitive());
+            if !element.is_primitive() && !container {
+                return Err(format!("vector repetition requires Clone for {element}"));
+            }
+            let ty = self.ty(element)?;
+            let suffix = e.hir_id.local_id.as_u32();
+            let item = format!("baElement{suffix}");
+            let length = format!("baLength{suffix}");
+            let output = format!("baVector{suffix}");
+            let copy = if container { ".clone()" } else { "" };
+            return Ok(block(&[
+                format!("let {item}: {ty} = {}", self.expr(value)?),
+                format!("let {length}: u64 = {}", self.expr(count)?),
+                format!("let {output}: Vec<{ty}> = []"),
+                format!("while {output}.len() < {length} {{ {output}.push({item}{copy}) }}"),
+                output,
+            ]));
+        }
         if let [arg] = args
             && !id.is_local()
             && let Some(imp) = tcx.impl_of_assoc(id)

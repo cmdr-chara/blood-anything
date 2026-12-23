@@ -43,11 +43,30 @@ fn points() {
     }
 }
 
+fn algorithms() {
+    use the_algorithms_rust::dynamic_programming::{
+        catalan_numbers, last_digit_of_the_sum_of_nth_fibonacci_number as fibonacci_digit,
+    };
+    for n in [0, 1, 2, 5, 12, 20] {
+        let expected = catalan_numbers(n);
+        println!("test \"Sequences {n}\" {{");
+        println!("    let values = catalan_numbers({n})");
+        println!("    assert values.len() == {}", expected.len());
+        for (i, value) in expected.iter().enumerate() {
+            println!("    assert values[{i}] == {value}");
+        }
+        let digit = fibonacci_digit(n as i64);
+        println!("    assert last_digit_of_the_sum_of_nth_fibonacci_number({n}) == {digit}");
+        println!("}}");
+    }
+}
+
 fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
         Some("itertools") => either_or_both(),
         Some("imageproc") => points(),
-        _ => panic!("expected itertools or imageproc"),
+        Some("Rust") => algorithms(),
+        _ => panic!("expected itertools, imageproc or Rust"),
     }
 }
