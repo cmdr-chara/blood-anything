@@ -439,6 +439,62 @@ pub fn unsupported(n: i32) -> i32 { unsafe { std::ptr::read(&n) } }
             self.assertIn("blocked by unsupported", items["caller"]["todo"])
             self.assertIn("// TODO inner::unsupported", (port / "port.blood").read_text())
 
+    def test_step_by(self):
+        source = self.root / "stride.rs"
+        source.write_text("""
+pub fn pipeline(n: u32) -> u32 {
+    let mut order = 0;
+    let mut visited = 0;
+    let sum = ({ order += 1; 0 }..{ order *= 3; 10 })
+        .map(|x| { visited += 1; x })
+        .filter(|x| x % 3 != 1)
+        .step_by({ order += 2; (n % 5 + 1) as usize })
+        .enumerate()
+        .map(|(i,x)| x + i as u32)
+        .sum::<u32>();
+    order * 10000 + visited * 100 + sum
+}
+pub fn large(n: u32) -> u32 {
+    let mut sum = 0;
+    for value in [n, 2, 3].into_iter().step_by(usize::MAX) {
+        sum ^= value;
+    }
+    sum
+}
+pub fn nested(n: u32) -> u32 {
+    let mut sum = 0;
+    for x in (0..=n % 32).step_by(2).skip(1).step_by(3) {
+        if x == 8 { continue; }
+        sum += x;
+    }
+    sum
+}
+pub fn bounds(n: u32) -> u32 {
+    let mut count = n % 5;
+    for value in (0..=usize::MAX).step_by(usize::MAX) {
+        count += 1;
+        if value == 0 { continue; }
+        count += 2;
+    }
+    for _ in (1..usize::MAX).step_by(usize::MAX) {
+        count += 10;
+    }
+    count
+}
+fn empty(step: usize) -> usize { (0..0).step_by(step).count() }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["verified_samples"], 128)
+        (port / "step_test.blood").write_text("""namespace baport
+test "nonzero" { assert empty(1) == 0 }
+test "zero even on empty input" { let ignored = empty(0) }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=1", result.stdout + result.stderr)
+        self.assertIn("assertion_failed", result.stdout + result.stderr)
+
     def test_copy_and_skip(self):
         source = self.root / "copy_skip.rs"
         source.write_text("""

@@ -253,7 +253,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
             {
                 let before_args = before_args
-                    || matches!(op.as_str(), "zip" | "skip")
+                    || matches!(op.as_str(), "zip" | "skip" | "step_by")
                     || self.captures_by_value(args);
                 let (source, indexable) = self.pipeline(recv, before_args, setup, steps, item)?;
                 match (op.as_str(), args) {
@@ -285,6 +285,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                         // Advance before downstream adapters, even if one rejects the pair.
                         steps.push(format!("{count} += 1"));
                         *item = pair;
+                    }
+                    ("step_by", [stride]) => {
+                        let n = x.hir_id.local_id.as_u32();
+                        let step = self.stride(stride, setup)?;
+                        let remaining = self.unique_local(format!("baRemaining{n}"));
+                        setup.push(format!("let {remaining}: u64 = 0"));
+                        steps.push(format!(
+                            "if {remaining} > 0 {{\n    {remaining} -= 1\n    continue\n}}\n{remaining} = {step} - 1"
+                        ));
                     }
                     ("skip", [count]) => {
                         let n = x.hir_id.local_id.as_u32();
@@ -347,6 +356,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok((format!("{mode}{source}"), mode.is_empty()));
         }
         Err(format!("iterator source {ty}"))
+    }
+
+    fn stride(&mut self, count: &'tcx Expr<'tcx>, setup: &mut Vec<String>) -> Code {
+        let step = self.unique_local(format!("baStep{}", count.hir_id.local_id.as_u32()));
+        // Rust rejects zero when constructing the adapter, even on empty inputs.
+        setup.push(format!("let {step}: u64 = {}", self.expr(count)?));
+        setup.push(format!("assert {step} > 0"));
+        Ok(step)
     }
 
     fn range_bounds(
@@ -526,25 +543,41 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
-        if let E::MethodCall(_, range, [], _) = source.kind
+        if let E::MethodCall(_, range, args, _) = source.kind
             && let Some(id) = self.check.type_dependent_def_id(source.hir_id)
-            && self.tcx.item_name(id).as_str() == "rev"
             && self
                 .tcx
                 .trait_of_assoc(id)
                 .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
+            && let ty::Adt(_, params) = self.check.expr_ty(range).kind()
+            && let Some(element) = params.types().next()
+            && let op = self.tcx.item_name(id)
+            && (op.as_str() == "rev"
+                || (op.as_str() == "step_by"
+                    && matches!(
+                        element.kind(),
+                        ty::Uint(ty::UintTy::Usize | ty::UintTy::U64)
+                    )))
             && let Some((start, end, inclusive)) = self.range_bounds(range, &mut setup)?
         {
-            let ty::Adt(_, args) = self.check.expr_ty(range).kind() else {
-                return Err("reverse range type".into());
-            };
-            if !args.type_at(0).is_integral() {
+            if !element.is_integral() {
                 return Err("reverse range element".into());
             }
             // Advance before the body so continue cannot skip the update.
-            // The inclusive case never decrements the smallest representable value.
-            let condition = if inclusive {
-                let more = self.unique_local(format!("baMore{}", head.hir_id.local_id.as_u32()));
+            let more = self.unique_local(format!("baMore{}", head.hir_id.local_id.as_u32()));
+            let condition = if let [stride] = args {
+                // Jump directly on usize/u64 ranges. Test the distance first
+                // so the final increment cannot wrap, even for usize::MAX.
+                let step = self.stride(stride, &mut setup)?;
+                let cmp = if inclusive { "<=" } else { "<" };
+                setup.push(format!("let {more} = {start} {cmp} {end}"));
+                steps.push(format!("let {binder} = {start}"));
+                steps.push(format!(
+                    "if {step} {cmp} ({end} - {start}) {{ {start} += {step} }} else {{ {more} = false }}"
+                ));
+                more
+            } else if inclusive {
+                // Never decrement the smallest representable value.
                 setup.push(format!("let {more} = {end} >= {start}"));
                 steps.push(format!("let {binder} = {end}"));
                 steps.push(format!(

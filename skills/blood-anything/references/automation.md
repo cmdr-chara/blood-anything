@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries it emitted 1,159 of 6,696 active function bodies (17.31%) and left 5,537 TODOs (82.69%). All ten partial packages passed `blood check`. The two translated bodies in `regex` implement byte search. All ten still require manual work. A separate benchmark compared 33,427 results from 458 functions in all ten partial packages.
+`translate --rustc` is experimental. On ten Rust libraries it emitted 1,165 of 6,696 active function bodies (17.40%) and left 5,531 TODOs (82.60%). All ten partial packages passed `blood check`. The two translated bodies in `regex` implement byte search. All ten still require manual work. A separate benchmark compared 33,729 results from 464 functions in all ten partial packages.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 
@@ -35,6 +35,8 @@ The driver maps Rust `char` to `u32`, iterates Unicode scalars with `std.text.ch
 For `Option::unwrap` on supported `Copy` payloads, the driver matches the receiver once and traps on `None`, omitting the Rust panic text. It accepts direct `map(Option::unwrap)` callbacks. `skip` evaluates its count once before iteration. Slice `to_vec` copies primitive elements from slices, arrays and vectors. Custom dereference and clone behavior require manual work.
 
 `position` stops at the first matching item. `rposition` scans direct immutable collections from the end. Integer `for` loops over direct `.rev()` ranges evaluate bounds in written order, including inclusive ranges. The driver copies strings indexed from literal `const` and immutable `static` tables and supports `str::eq_ignore_ascii_case`.
+
+`step_by` evaluates its stride once and traps on zero, including empty sources. Direct `for` loops over `usize` and `u64` ranges jump by the stride after checking the remaining distance. Other supported pipelines count down skipped items so earlier adapters retain their effects.
 
 Matches and simple `if let` expressions support alternative patterns, including shared bindings across local tuple variants. Top-level integer and character ranges with literal bounds in a `match` use guards and require an unconditional fallback. Tuple bindings in parameters and local declarations support nested scalar data, shared references to that data and wildcards. Mutable aliases require manual translation. The driver qualifies `Option` constructors before method calls and evaluates the right-hand side of boolean compound assignments before reading the local destination.
 

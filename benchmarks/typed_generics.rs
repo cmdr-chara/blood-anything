@@ -351,10 +351,12 @@ fn matrix_and_strings() {
 fn ordering() {
     use the_algorithms_rust::searching::jump_search;
     use the_algorithms_rust::sorting::{
-        bitonic_sort, bubble_sort, comb_sort, exchange_sort, insertion_sort, selection_sort,
-        stooge_sort,
+        bitonic_sort, bubble_sort, comb_sort, exchange_sort, insertion_sort, odd_even_sort,
+        selection_sort, shell_sort, stooge_sort,
     };
-    let sorts: [(&str, fn(&mut [i32])); 8] = [
+    let sorts: [(&str, fn(&mut [i32])); 10] = [
+        ("odd_even_sort", odd_even_sort),
+        ("shell_sort", shell_sort),
         ("heap_sort_2", heap_sort),
         ("bubble_sort", bubble_sort),
         ("comb_sort", comb_sort),
@@ -390,6 +392,11 @@ fn ordering() {
             check_row(name, "", &row, None);
         }
         let seed = i as u64;
+        let gap = 1 + i % 3;
+        let start = i % gap;
+        let mut gapped = input.clone();
+        insertion(&mut gapped, start, gap);
+        check_row("insertion", &format!(", {start}, {gap}"), &gapped, None);
         let mut rng = PCG32::new_default(seed);
         let mut shuffled = input.clone();
         permute_randomly(&mut shuffled, n, &mut rng);

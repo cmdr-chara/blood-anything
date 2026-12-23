@@ -247,7 +247,35 @@ fn cycles() {
     }
 }
 
+fn primes() {
+    use the_algorithms_rust::math::{prime_check, prime_numbers};
+    println!("test \"Primality\" {{");
+    for n in 0..=255 {
+        println!("    assert prime_check({n}) == {}", prime_check(n));
+    }
+    println!("}}");
+    for n in [0, 1, 2, 3, 4, 9, 16, 25, 31, 64, 97, 128] {
+        println!("test \"Primes through {n}\" {{");
+        println!("    let primes = prime_numbers({n})");
+        vector("primes", &prime_numbers(n));
+        if n >= 2 {
+            let mut sieve = vec![true; n + 1];
+            sieve[..2].fill(false);
+            let mut result = vec![];
+            let end = (n as f64).sqrt() as usize;
+            println!("    let sieve: Vec<bool> = {sieve:?}");
+            println!("    let result: Vec<u64> = []");
+            println!("    update_sieve(mut sieve, {end}, {n}, mut result)");
+            update_sieve(&mut sieve, end, n, &mut result);
+            vector("sieve", &sieve);
+            vector("result", &result);
+        }
+        println!("}}");
+    }
+}
+
 pub fn compare() {
+    primes();
     let cipher = HillCipher {
         encrypt_key: vec![],
         break_key: 0,

@@ -12,6 +12,7 @@ sed -n '/^fn initialize_z_array_from_previous_match(/,/^}/p' "$src"/Rust/src/str
 alg="$src/Rust/src"
 {
   sed -n '/^fn echelon(/,/^}/p; /^fn eliminate(/,/^}/p' "$alg/math/gaussian_elimination.rs"
+  sed -n '/^fn update_sieve(/,/^}/p' "$alg/math/sieve_of_eratosthenes.rs"
   sed -n '/^const KEY_STRING:/p; /^pub struct HillCipher {/,/^}/p' "$alg/ciphers/hill_cipher.rs"
   echo 'impl HillCipher {'
   sed -n '/^    fn replace_letter(/,/^    }$/p' "$alg/ciphers/hill_cipher.rs"
@@ -33,6 +34,7 @@ alg="$src/Rust/src"
   echo 'use the_algorithms_rust::math::PCG32;'
   sed -n '/^fn is_sorted</,/^}/p; /^#\[cfg(target_pointer_width = "64")\]/,/^}/p; /^fn permute_randomly</,/^}/p' "$alg/sorting/bogo_sort.rs"
   sed -n '/^fn heap_sort</,/^}/p' "$alg/sorting/intro_sort.rs"
+  sed -n '/^    fn insertion</,/^    }$/p' "$alg/sorting/shell_sort.rs"
   sed -n '/^fn _stooge_sort</,/^}/p' "$alg/sorting/stooge_sort.rs"
   sed -n '/^fn _comp_and_swap</,/^}/p; /^fn _bitonic_merge</,/^}/p' "$alg/sorting/bitonic_sort.rs"
   sed -n '/^fn insertion_sort</,/^}/p; /^fn heapify</,/^}/p; /^    fn partition</,/^    }$/p' "$alg/sorting/intro_sort.rs" | sed 's/fn insertion_sort/fn intro_insertion_sort/; s/fn partition/fn intro_partition/'
