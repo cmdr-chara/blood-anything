@@ -246,7 +246,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Ok(format!("fail {wrapper} {{ value: {} }}", self.expr(arg)?));
                 }
                 if tcx.is_lang_item(parent, LangItem::OptionSome) {
-                    return Ok(format!(".Some({})", self.expr(arg)?));
+                    let option = self.ty(self.check.expr_ty(e))?;
+                    return Ok(format!("{option}.Some({})", self.expr(arg)?));
                 }
             }
             let name = self.ty(self.check.expr_ty(e))?;

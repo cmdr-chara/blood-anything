@@ -345,9 +345,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             Res::Def(hir::def::DefKind::Ctor(..), id) => {
                 let parent = self.tcx.parent(id);
                 let name = self.ty(self.check.expr_ty(e))?;
-                if self.tcx.is_lang_item(parent, crate::LangItem::OptionNone) {
-                    return Ok(".None".into());
-                }
                 if self.tcx.def_kind(parent) == hir::def::DefKind::Variant {
                     Ok(format!("{name}.{}", ident(self.tcx.item_name(parent))))
                 } else {
@@ -376,15 +373,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(format!("({code}).clone()"));
         }
         Ok(code)
-    }
-
-    fn match_subject(&mut self, head: &'tcx Expr<'tcx>) -> Code {
-        let subject = self.value(head)?;
-        // A leading-dot constructor has no expected type in this position.
-        if subject.starts_with('.') {
-            return Ok(format!("{}{subject}", self.ty(self.check.expr_ty(head))?));
-        }
-        Ok(subject)
     }
 
     // A debug assertion can format an integer local without invoking user
@@ -520,7 +508,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
                     return Err("conditional Result binding".into());
                 }
-                let subject = self.match_subject(local.init)?;
+                let subject = self.value(local.init)?;
                 let pattern = self.pattern(local.pat)?;
                 let yes = self.expr(yes)?;
                 let no = no
@@ -547,7 +535,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 Ok(format!(
                     "{} is {}",
-                    self.match_subject(local.init)?,
+                    self.value(local.init)?,
                     self.pattern(local.pat)?
                 ))
             }
@@ -647,7 +635,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let subject = if result {
                     self.capture_result(head)?
                 } else {
-                    self.match_subject(head)?
+                    self.value(head)?
                 };
                 let mut cases = Vec::new();
                 for arm in arms {

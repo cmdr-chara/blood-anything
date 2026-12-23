@@ -1001,6 +1001,23 @@ pub fn neg_mid(x: i16) -> i16 { if x == NEG_MID { 0 } else { x } }
             report["verified_symbols"], ["small", "neg_small", "mid", "neg_mid"]
         )
 
+    def test_option_constructor_type_before_method_call(self):
+        source = self.root / "option_method.rs"
+        source.write_text("""
+pub fn present(n: i32) -> i32 {
+    match Some(n).unwrap_or(0) { 0 => 7, x => x }
+}
+pub fn absent(n: i32) -> i32 {
+    match None::<i32>.unwrap_or(n) { 0 => 7, x => x }
+}
+pub fn nested(n: i32) -> i32 {
+    match Some(Some(n)).unwrap_or(None) { Some(v) => v, None => 7 }
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["verified_symbols"], ["present", "absent", "nested"])
+        self.assertEqual(report["verified_samples"], 96)
+
     def test_enum_alternatives_share_bindings(self):
         source = self.root / "alternatives.rs"
         source.write_text("""
