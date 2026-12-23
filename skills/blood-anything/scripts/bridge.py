@@ -328,10 +328,13 @@ def build(target):
             raise ValueError(f"{filename} changed; regenerate instead of linking stale bindings")
     if sys.platform not in ("linux", "darwin"):
         raise ValueError("native build helper supports Linux and macOS")
-    ext = "so" if sys.platform == "linux" else "dylib"
+    # Darwin's -l search can prefer a same-name dylib even for a static Rust link.
+    shared = "libba_bridge.so" if sys.platform == "linux" else "libba_bridge_shared.dylib"
+    if sys.platform == "darwin" and (target / "libba_bridge.dylib").exists():
+        raise ValueError("use a fresh directory without the old same-name dylib")
     with tempfile.TemporaryDirectory(dir=target.parent) as temp:
         stage = Path(temp).resolve()
-        for kind, suffix in (("staticlib", "a"), ("cdylib", ext)):
+        for kind, filename in (("staticlib", "libba_bridge.a"), ("cdylib", shared)):
             subprocess.run(
                 [
                     "blood",
@@ -343,7 +346,7 @@ def build(target):
                     "--emit-header",
                     str(stage / "bridge.h"),
                     "-o",
-                    str(stage / ("libba_bridge." + suffix)),
+                    str(stage / filename),
                 ],
                 cwd=target,
                 timeout=120,
@@ -354,7 +357,7 @@ def build(target):
             file.replace(target / file.name)
     return {
         "header": "bridge.h",
-        "libraries": ["libba_bridge.a", "libba_bridge." + ext],
+        "libraries": ["libba_bridge.a", shared],
     }
 
 

@@ -64,7 +64,9 @@ class Workflow(unittest.TestCase):
         cfg.write_text('{"min_cases":2,"max_median_ratio":1000}')
         self.call("go", "--runs", "2")
         self.assertIn("speedup", self.call("report"))
-        (self.root / "blood.py").write_text("import sys; data=sys.stdin.buffer.read(); sys.stdout.buffer.write(data)")
+        (self.root / "blood.py").write_text(
+            "import sys; data=sys.stdin.buffer.read(); sys.stdout.buffer.write(data)"
+        )
         self.assertIn("stale benchmark", self.call("gate", fail=True))
         cfg.write_text('{"min_cases":3}')
         self.call("gate", fail=True)
@@ -104,7 +106,14 @@ class Workflow(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform in ("linux", "darwin"), "requires POSIX")
     def test_handoff_profile(self):
-        self.unit["blood"] = ["/bin/cat"]
+        # Test our own executable. macOS can restrict copies of signed system binaries.
+        source = self.root / "echo.c"
+        source.write_text(
+            "#include <stdio.h>\nint main(void){int c;while((c=getchar())!=EOF)putchar(c);return ferror(stdin);}"
+        )
+        binary = self.root / "echo-test"
+        subprocess.run(["cc", source, "-o", binary], check=True)
+        self.unit["blood"] = [str(binary)]
         self.save()
         self.call("record")
         self.call("profile")

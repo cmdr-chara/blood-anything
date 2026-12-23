@@ -496,7 +496,8 @@ def run(a, root, state, units):
             budget(state, name, u, fingerprint(root, state, name, u))
             with tempfile.TemporaryDirectory(dir=a.output.parent) as tmp:
                 stage = Path(tmp)
-                binary = shutil.copy2(root / u["blood"][0], stage / "candidate")
+                binary = shutil.copyfile(root / u["blood"][0], stage / "candidate")
+                binary.chmod(0o700)
                 for c in u["cases"]:
                     actual, _ = execute(stage, ["./candidate"], c, a.timeout)
                     require(

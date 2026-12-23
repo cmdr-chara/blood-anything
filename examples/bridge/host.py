@@ -2,7 +2,7 @@ import sys
 from pathlib import Path
 from generated.bindings import Bridge
 
-lib = "libba_bridge.dylib" if sys.platform == "darwin" else "libba_bridge.so"
+lib = "libba_bridge_shared.dylib" if sys.platform == "darwin" else "libba_bridge.so"
 port = Bridge(Path(__file__).parent / "generated" / lib)
 assert port.add(-1, 43) == 42
 out = bytearray(3)

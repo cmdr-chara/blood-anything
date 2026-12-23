@@ -58,7 +58,7 @@ fn main() {
         from bindings import Bridge
 
         lib = Bridge(
-            pkg / ("libba_bridge.dylib" if sys.platform == "darwin" else "libba_bridge.so")
+            pkg / ("libba_bridge_shared.dylib" if sys.platform == "darwin" else "libba_bridge.so")
         )
         source = start(ThreadingHTTPServer(("127.0.0.1", 0), Endpoint))
         target = start(ThreadingHTTPServer(("127.0.0.1", 0), Endpoint))
