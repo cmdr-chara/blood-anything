@@ -1,0 +1,202 @@
+use super::*;
+use rustc_span::sym;
+
+impl<'tcx> Lower<'_, 'tcx> {
+    fn closure(&mut self, expr: &'tcx Expr<'tcx>, names: &[&str]) -> Code {
+        let E::Closure(closure) = expr.kind else {
+            return Err("iterator callback is not a closure".into());
+        };
+        let body = self.tcx.hir_body(closure.body);
+        if body.params.len() != names.len() {
+            return Err("closure arity".into());
+        }
+        for (param, name) in body.params.iter().zip(names) {
+            let mut pat = param.pat;
+            while let PatKind::Ref(inner, ..) = pat.kind {
+                pat = inner;
+            }
+            match pat.kind {
+                PatKind::Binding(_, key, _, None) => {
+                    self.bindings.insert(key, (*name).into());
+                }
+                PatKind::Wild => (),
+                _ => return Err("destructuring closure".into()),
+            }
+        }
+        let previous = self.in_closure;
+        self.in_closure = true;
+        let result = self.expr(body.value);
+        self.in_closure = previous;
+        result
+    }
+
+    // Peel only compiler-resolved standard adapters. Preserve their order and
+    // evaluate each map once, including when the following filter rejects it.
+    fn pipeline(
+        &mut self,
+        x: &'tcx Expr<'tcx>,
+        steps: &mut Vec<String>,
+        item: &mut String,
+    ) -> Code {
+        if let E::MethodCall(_, recv, args, _) = x.kind {
+            let id = self
+                .check
+                .type_dependent_def_id(x.hir_id)
+                .ok_or("iterator method")?;
+            let op = self.tcx.item_name(id);
+            let ty = self.check.expr_ty(recv).peel_refs();
+            if !id.is_local()
+                && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")
+                && (ty.is_array()
+                    || ty.is_slice()
+                    || ty
+                        .ty_adt_def()
+                        .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+            {
+                let mode = if op.as_str() == "iter_mut" {
+                    "mut "
+                } else {
+                    ""
+                };
+                return Ok(format!("{mode}{}", self.expr(recv)?));
+            }
+            if self
+                .tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
+            {
+                let source = self.pipeline(recv, steps, item)?;
+                match (op.as_str(), args) {
+                    ("copied", []) => (),
+                    ("map", [f]) => {
+                        let mapped = self.closure(f, &[item])?;
+                        *item = format!("baMapped{}", x.hir_id.local_id.as_u32());
+                        steps.push(format!("let {item} = {mapped}"));
+                    }
+                    ("filter", [f]) => steps.push(format!(
+                        "if !({}) {{ continue }}",
+                        self.closure(f, &[item])?
+                    )),
+                    _ => return Err(format!("iterator adapter {op}")),
+                }
+                return Ok(source);
+            }
+        }
+        let ty = self.check.expr_ty(x).peel_refs();
+        if ty.is_array()
+            || ty.is_slice()
+            || ty.ty_adt_def().is_some_and(|def| {
+                self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    || self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+                    || self
+                        .tcx
+                        .is_lang_item(def.did(), crate::LangItem::RangeInclusiveStruct)
+            })
+        {
+            let mode = if matches!(
+                self.check.expr_ty(x).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            ) {
+                "mut "
+            } else {
+                ""
+            };
+            return Ok(format!("{mode}{}", self.expr(x)?));
+        }
+        Err(format!("iterator source {ty}"))
+    }
+
+    pub(super) fn reduce(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let n = e.hir_id.local_id.as_u32();
+        let binder = format!("baItem{n}");
+        let acc = format!("baAcc{n}");
+        let mut item = binder.clone();
+        let mut steps = Vec::new();
+        let source = self.pipeline(recv, &mut steps, &mut item)?;
+        let ty = self.ty(self.check.expr_ty(e))?;
+        let (init, update) = match (name, args) {
+            ("sum", []) => ("0".into(), format!("{acc} += {item}")),
+            ("product", []) => ("1".into(), format!("{acc} *= {item}")),
+            ("count", []) => ("0".into(), format!("{acc} += 1")),
+            ("fold", [init, f]) => (
+                self.expr(init)?,
+                format!("{acc} = {}", self.closure(f, &[&acc, &item])?),
+            ),
+            ("any" | "all", [f]) => {
+                let flag = name == "all";
+                let test = self.closure(f, &[&item])?;
+                (
+                    flag.to_string(),
+                    format!(
+                        "if ({test}) == {} {{\n    {acc} = {}\n    break\n}}",
+                        !flag, !flag
+                    ),
+                )
+            }
+            _ => return Err(format!("iterator terminal {name}")),
+        };
+        steps.push(update);
+        Ok(block(&[
+            format!("let {acc}: {ty} = {init}"),
+            format!("for {binder} in {source} {}", block(&steps)),
+            acc,
+        ]))
+    }
+
+    pub(super) fn for_loop(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> Code {
+        // rustc expands for to match IntoIterator::into_iter(source) { iter =>
+        // loop { match Iterator::next(&mut iter) { None => break, Some(p) => body } } }
+        let E::Call(_, [source]) = head.kind else {
+            return Err("for source".into());
+        };
+        let [outer] = arms else {
+            return Err("for iterator".into());
+        };
+        let E::Loop(b, None, LoopSource::ForLoop, _) = outer.body.kind else {
+            return Err("labeled for loop".into());
+        };
+        let [stmt] = b.stmts else {
+            return Err("for statements".into());
+        };
+        let StmtKind::Expr(next) = stmt.kind else {
+            return Err("for next".into());
+        };
+        let E::Match(_, [_, some], MatchSource::ForLoopDesugar) = next.kind else {
+            return Err("for arms".into());
+        };
+        let PatKind::Struct(_, [field], _) = some.pat.kind else {
+            return Err("for pattern".into());
+        };
+        let binder = format!("baItem{}", head.hir_id.local_id.as_u32());
+        let mut item = binder.clone();
+        let mut steps = Vec::new();
+        let source = self.pipeline(source, &mut steps, &mut item)?;
+        let mut pat = field.pat;
+        while let PatKind::Ref(inner, ..) = pat.kind {
+            pat = inner;
+        }
+        match pat.kind {
+            PatKind::Binding(_, key, _, None) => {
+                self.bindings.insert(key, item);
+            }
+            PatKind::Wild => (),
+            _ => return Err("destructuring loop".into()),
+        }
+        let body = self.expr(some.body)?;
+        if steps.is_empty() {
+            return Ok(format!("for {binder} in {source} {body}"));
+        }
+        steps.push(body);
+        Ok(format!("for {binder} in {source} {}", block(&steps)))
+    }
+}

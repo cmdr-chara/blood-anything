@@ -1,0 +1,115 @@
+"""Run the pinned compiler in a subprocess. Cargo inputs are trusted code."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import subprocess
+import sys
+import tempfile
+
+import bridge
+from ba import require
+
+DRIVER = Path(__file__).resolve().parent.parent / "rustc"
+TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").read_text())[1]
+
+
+def analyze(source, stage, edition):
+    rustup = ["rustup", "run", TOOLCHAIN]
+    sysroot = subprocess.check_output(
+        [*rustup, "rustc", "--print", "sysroot"], cwd=DRIVER, text=True, timeout=30
+    ).strip()
+    target = DRIVER / "target"
+    subprocess.run(
+        [*rustup, "cargo", "build", "--locked", "--quiet", "--target-dir", target],
+        cwd=DRIVER, check=True, timeout=180,
+    )
+    driver = target / "debug" / ("ba-rustc.exe" if os.name == "nt" else "ba-rustc")
+    report = stage / "hir.json"
+    env = dict(os.environ, BA_SYSROOT=sysroot, BA_REPORT=str(report))
+    env.pop("BA_CARGO", None)
+    loader = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
+    lib = Path(sysroot) / ("bin" if os.name == "nt" else "lib")
+    env[loader] = os.pathsep.join(filter(None, [str(lib), env.get(loader)]))
+    if source.name == "Cargo.toml":
+        # A unique extra argument invalidates Cargo's cached target even on repeated runs.
+        marker = "--cfg=ba_translate_" + secrets.token_hex(8)
+        env.update(RUSTC_WORKSPACE_WRAPPER=str(driver), BA_CARGO=marker)
+        cmd = [*rustup, "cargo", "rustc", "--quiet", "--lib", "--manifest-path",
+               source, "--profile", "check", "--", marker]
+    else:
+        cmd = [driver, source, "--crate-type=lib", "--crate-name=ba_input",
+               "--edition=" + edition, "--emit=metadata", "--out-dir", stage]
+    subprocess.run(cmd, cwd=source.parent, env=env, check=True, timeout=600)
+    require(report.is_file(), "rustc did not analyze a library target")
+    return json.loads(report.read_text())
+
+
+def translate(args, verify):
+    source = args.source.resolve()
+    require(
+        source.is_file() and (source.suffix == ".rs" or source.name == "Cargo.toml"),
+        "expected a Rust crate root or Cargo.toml",
+    )
+    require(not args.implementation and not args.ast, "--rustc is a separate translation mode")
+    require(not args.batch or args.verify, "--rustc --batch requires --verify")
+    require(not args.verify or source.suffix == ".rs", "verification requires a standalone .rs file")
+    with tempfile.TemporaryDirectory(dir=args.target.parent) as tmp:
+        stage = Path(tmp).resolve()
+        pkg = stage / "port"
+        original = source.read_bytes()
+        digest = hashlib.sha256(original).hexdigest()
+        result = analyze(source, stage, args.edition)
+        require(digest == hashlib.sha256(source.read_bytes()).hexdigest(), "source changed")
+        items = result["functions"]
+        translated = [item for item in items if not item["todo"]]
+        header = "namespace baport\n\n"
+        definitions = result.pop("definitions")
+        exports = {}
+        public = []
+        for item in items:
+            code = item.pop("code")
+            if args.verify and item["verifiable"]:
+                try:
+                    interface = bridge.signatures(code, False)
+                except ValueError as error:
+                    # Rust and Blood identifiers can exceed the host ABI grammar.
+                    item.update(verifiable=False, verification_skip=str(error))
+                else:
+                    exports.update(interface)
+                    public.append(code)
+                    continue
+            definitions.append(code)
+        if args.verify:
+            require(exports, "no public root functions with a numeric verification ABI")
+            require(
+                1 <= args.count <= 1000 and args.count * len(exports) <= 5000,
+                "invalid verification size",
+            )
+            bridge.generate(source, pkg, interface=exports, batch=args.batch or args.bench)
+            (pkg / "module.blood").write_text(header + "\n\n".join(definitions) + "\n")
+            (pkg / "port.blood").write_text(header + "\n\n".join(public) + "\n")
+            verify(
+                pkg, original.decode(), exports, args.count, args.seed,
+                bench=args.bench, edges=args.edges, workspace=True, edition=args.edition,
+                compiler=("rustup", "run", TOOLCHAIN, "rustc"),
+            )
+        else:
+            pkg.mkdir()
+            (pkg / "package.blood").write_text('Package {\n    name: "baport"\n    version: "0.1.0"\n}\n')
+            (pkg / "port.blood").write_text(header + "\n\n".join(definitions) + "\n")
+        result.update(
+            parser="rustc_driver", toolchain=TOOLCHAIN, source_sha256=digest, origin=source.name,
+            directory=str(args.target), symbols=[item["name"] for item in translated],
+            translated=len(translated), blocked=len(items) - len(translated),
+            needs_port=len(items) != len(translated) or bool(result["diagnostics"]),
+            verified_symbols=list(exports), verified_samples=args.count * len(exports),
+            seed=args.seed, edges=args.edges, edition=args.edition if source.suffix == ".rs" else None,
+        )
+        (pkg / "translation.json").write_text(json.dumps(result, indent=2) + "\n")
+        require(not args.target.exists() and not args.target.is_symlink(), "target exists")
+        pkg.rename(args.target)
+        print(json.dumps({key: value for key, value in result.items() if key != "functions"}))

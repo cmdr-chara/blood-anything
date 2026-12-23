@@ -1,0 +1,138 @@
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class TypedTranslation(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def translate(self, source, output, *flags):
+        subprocess.run([*CLI, source, output, *flags], check=True)
+        subprocess.run(["blood", "check"], cwd=output, check=True)
+        report = json.loads((output / "translation.json").read_text())
+        self.assertEqual(report["parser"], "rustc_driver")
+        return report, {f["name"]: f for f in report["functions"]}
+
+    def test_expanded_hir_and_differential_verification(self):
+        port = self.root / "port"
+        report, items = self.translate(ROOT / "examples/translate/typed.rs", port, "--verify")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_samples"], 192)
+        self.assertCountEqual(
+            report["verified_symbols"], ["square", "twice", "dispatch", "total", "recover", "recurse"]
+        )
+        self.assertEqual(items["update"]["mut_params"], [0])
+        self.assertEqual(items["twice"]["mut_params"], [])
+        self.assertEqual(items["checked_next"]["fails"], ["BaError0"])
+        self.assertEqual(items["recover"]["fails"], [])
+        self.assertCountEqual(items["apply"]["calls"], ["Offset_score", "Scale_score"])
+        (port / "behavior.blood").write_text('''namespace baport
+
+test "translated values and mutation" {
+    assert (try checked_next(2)).ok().unwrap_or(0) == 5
+    assert (try checked_next(-7)).is_err()
+    assert choose(.Some(42)) == 42
+    assert choose(.None) == -1
+    let data: [i32; 2] = [4, 7]
+    bump(mut data)
+    assert data[0] == 5
+    assert data[1] == 8
+}
+''')
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
+    def test_cargo_modules_effects_and_blocked_callers(self):
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text('[package]\nname="example"\nversion="0.1.0"\nedition="2021"\n')
+        src = self.root / "src"
+        src.mkdir()
+        (src / "lib.rs").write_text("""
+mod inner;
+use inner::lookup;
+pub fn outer() -> Option<String> { lookup() }
+pub fn caller(n: i32) -> i32 { inner::unsupported(n) }
+pub fn independent(n: i32) -> i32 { (0..n).fold(0, |a, b| a + b) }
+""")
+        (src / "inner.rs").write_text("""
+pub fn lookup() -> Option<String> { std::env::var("BA_TEST").ok() }
+pub fn unsupported(n: i32) -> i32 { unsafe { std::ptr::read(&n) } }
+""")
+        for name in ("first", "cached"):
+            port = self.root / name
+            report, items = self.translate(manifest, port)
+            self.assertEqual(report["blocked"], 2)
+            self.assertTrue(report["needs_port"])
+            self.assertIn("independent", report["symbols"])
+            self.assertIn("inner.rs", items["unsupported"]["location"])
+            self.assertEqual(items["outer"]["needs"], ["std.sys.Env"])
+            self.assertIn("blocked by unsupported", items["caller"]["todo"])
+            self.assertIn("// TODO inner::unsupported", (port / "port.blood").read_text())
+
+    def test_partial_port_verifies_only_supported_exports(self):
+        source = self.root / "partial.rs"
+        source.write_text("""
+pub fn broken(x: i32) -> i32 { x.checked_add(1).unwrap() }
+pub fn good(mut x: i32) -> i32 { x += 1; x }
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edition", "2021")
+        self.assertEqual(report["verified_symbols"], ["good"])
+        self.assertTrue(report["needs_port"])
+
+    def test_mutable_dispatch_restores_payload_on_error(self):
+        source = self.root / "dispatch.rs"
+        source.write_text("""
+pub trait Update { fn add(&mut self, n: i32) -> Result<i32, i32>; }
+pub struct Store(i32);
+impl Update for Store {
+    fn add(&mut self, n: i32) -> Result<i32, i32> {
+        self.0 += n;
+        if n < 0 { Err(n) } else { Ok(self.0) }
+    }
+}
+pub fn change(store: &mut dyn Update, n: i32) -> Result<i32, i32> {
+    store.add(n)
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port)
+        self.assertEqual(report["blocked"], 0)
+        (port / "behavior.blood").write_text('''namespace baport
+
+test "failed mutation remains visible" {
+    let d = DynUpdate.AsStore(Store { field0: 3 })
+    assert (try change(mut d, -1)).is_err()
+    assert (try change(mut d, 2)).ok().unwrap_or(0) == 4
+}
+''')
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
+    def test_invalid_input_is_not_published(self):
+        source = self.root / "bad.rs"
+        source.write_text("pub fn bad() -> i32 { false }")
+        port = self.root / "port"
+        result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("mismatched types", result.stderr)
+        self.assertFalse(port.exists())

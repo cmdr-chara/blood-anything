@@ -1,0 +1,186 @@
+use hir::def_id::DefId;
+use rustc_middle::ty::{self, Ty, TyCtxt, consts::ConstExt};
+use rustc_span::sym;
+use std::collections::HashMap;
+
+pub type Code = Result<String, String>;
+
+pub fn ident(raw: impl ToString) -> String {
+    let name = raw.to_string();
+    if name.starts_with(|c: char| c.is_ascii_digit()) {
+        return format!("field{name}");
+    }
+    match name.as_str() {
+        "self" => "this".into(),
+        "namespace" | "recur" | "region" | "fn" | "pub" | "priv" | "move" | "mut" | "view"
+        | "let" | "test" | "type" | "match" | "is" | "in" | "as" | "fail" | "fails" | "try"
+        | "catch" | "service" | "needs" | "provide" | "defer" | "assert" | "requires"
+        | "ensures" | "dyn" | "impl" | "trait" | "const" | "struct" | "enum" | "for" | "loop"
+        | "return" | "break" | "continue" | "if" | "else" | "while" | "true" | "false" => {
+            format!("r#{name}")
+        }
+        _ => name,
+    }
+}
+
+pub fn result_parts<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, Ty<'tcx>)> {
+    if let ty::Adt(def, args) = ty.kind()
+        && tcx.is_diagnostic_item(sym::Result, def.did())
+    {
+        return Some((args.type_at(0), args.type_at(1)));
+    }
+    None
+}
+
+pub fn dynamic(ty: Ty<'_>) -> Option<DefId> {
+    if let ty::Dynamic(preds, ..) = ty.peel_refs().kind() {
+        return preds.principal().map(|p| p.def_id());
+    }
+    None
+}
+
+pub struct Types<'tcx> {
+    pub tcx: TyCtxt<'tcx>,
+    pub names: HashMap<DefId, String>,
+    pub implementations: HashMap<DefId, Vec<DefId>>,
+}
+
+impl<'tcx> Types<'tcx> {
+    // Static string literals can outlive any caller. Other references,
+    // including ones hidden in Option or tuples, need a lifetime contract.
+    pub fn borrowed(&self, ty: Ty<'tcx>) -> bool {
+        ty.walk().filter_map(|arg| arg.as_type()).any(|t| {
+            matches!(*t.kind(), ty::Ref(region, inner, _) if region != self.tcx.lifetimes.re_static || !inner.is_str())
+        })
+    }
+
+    pub fn name(&self, id: DefId) -> Code {
+        self.names
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| format!("unsupported item {}", self.tcx.def_path_str(id)))
+    }
+
+    pub fn blood(&self, ty: Ty<'tcx>) -> Code {
+        let tcx = self.tcx;
+        match *ty.kind() {
+            ty::Bool => Ok("bool".into()),
+            ty::Char => Ok("u32".into()),
+            ty::Str => Ok("str".into()),
+            ty::Int(_) | ty::Uint(_) | ty::Float(_) => match ty.to_string().as_str() {
+                "usize" => Ok("u64".into()),
+                "isize" => Ok("i64".into()),
+                "u128" | "i128" | "f128" | "f16" => Err(format!("unsupported width {ty}")),
+                _ => Ok(ty.to_string()),
+            },
+            ty::Ref(_, inner, _) => self.blood(inner),
+            ty::Slice(inner) => Ok(format!("[{}]", self.blood(inner)?)),
+            ty::Array(inner, size) => {
+                let n = size
+                    .try_to_target_usize(tcx)
+                    .ok_or("non-literal array length")?;
+                Ok(format!("[{}; {n}]", self.blood(inner)?))
+            }
+            ty::Tuple(fields) if fields.len() != 1 => {
+                let fields = fields
+                    .iter()
+                    .map(|t| self.blood(t))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("({})", fields.join(", ")))
+            }
+            ty::Param(p) if p.name != rustc_span::kw::SelfUpper => Ok(ident(p.name)),
+            ty::Adt(def, args) => {
+                let id = def.did();
+                if tcx.is_lang_item(id, crate::LangItem::String) {
+                    return Ok("str".into());
+                }
+                if tcx.is_diagnostic_item(sym::Cell, id) && args.type_at(0).is_primitive() {
+                    return self.blood(args.type_at(0));
+                }
+                if tcx.is_diagnostic_item(sym::Vec, id)
+                    || tcx.is_lang_item(id, crate::LangItem::Option)
+                {
+                    return Ok(format!(
+                        "{}<{}>",
+                        tcx.item_name(id),
+                        self.blood(args.type_at(0))?
+                    ));
+                }
+                if args.types().next().is_some() {
+                    return Err(format!("generic type {ty}"));
+                }
+                self.name(id)
+            }
+            ty::Dynamic(..) => self.name(dynamic(ty).ok_or("auto trait object")?),
+            _ => Err(format!("unsupported type {ty}")),
+        }
+    }
+
+    pub fn declaration(&self, id: DefId) -> Code {
+        let tcx = self.tcx;
+        let name = self.name(id)?;
+        if let Some(impls) = self.implementations.get(&id) {
+            let variants = impls
+                .iter()
+                .map(|&item| {
+                    let ty = self.blood(
+                        tcx.type_of(item)
+                            .instantiate_identity()
+                            .skip_normalization(),
+                    )?;
+                    Ok(format!("As{ty} {{ value: {ty} }}"))
+                })
+                .collect::<Result<Vec<_>, String>>()?;
+            return Ok(format!("pub enum {name} {{ {} }}", variants.join(", ")));
+        }
+        let def = tcx.adt_def(id);
+        if tcx
+            .generics_of(id)
+            .own_params
+            .iter()
+            .any(|p| !matches!(p.kind, ty::GenericParamDefKind::Lifetime))
+        {
+            return Err(format!("generic type {name}"));
+        }
+        let derive = if tcx.type_is_copy_modulo_regions(
+            ty::TypingEnv::post_analysis(tcx, id),
+            tcx.type_of(id).instantiate_identity().skip_normalization(),
+        ) {
+            "@derive(Copy)\n"
+        } else {
+            ""
+        };
+        let mut variants = Vec::new();
+        for variant in def.variants() {
+            let mut fields = Vec::new();
+            for field in &variant.fields {
+                let ty = tcx
+                    .type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization();
+                // Even a static reference is Copy in Rust, while a Blood
+                // struct containing text cannot derive Copy.
+                if ty
+                    .walk()
+                    .any(|arg| arg.as_type().is_some_and(|t| t.is_ref()))
+                {
+                    return Err(format!("borrowed field {}.{}", name, field.name));
+                }
+                fields.push(format!("{}: {}", ident(field.name), self.blood(ty)?));
+            }
+            let fields = fields.join(", ");
+            if def.is_struct() {
+                return Ok(format!("{derive}pub struct {name} {{ {fields} }}"));
+            }
+            let mut variant_name = ident(variant.name);
+            if !fields.is_empty() {
+                variant_name.push_str(&format!(" {{ {fields} }}"));
+            }
+            variants.push(variant_name);
+        }
+        Ok(format!(
+            "{derive}pub enum {name} {{ {} }}",
+            variants.join(", ")
+        ))
+    }
+}

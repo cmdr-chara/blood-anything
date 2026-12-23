@@ -1,4 +1,4 @@
-"""Translate standalone Rust numeric functions into a Blood FFI package."""
+"""Translate Rust to Blood with optional native differential verification."""
 
 import argparse
 import json
@@ -162,6 +162,8 @@ def verify(
     bench=False,
     edges=False,
     workspace=False,
+    edition="2024",
+    compiler=("rustc",),
 ):
     bridge.build(pkg)
     rng = random.Random(seed)
@@ -205,9 +207,9 @@ bindings::{name}_batch(&[],&mut []).unwrap();""")
         binary = str(Path(tmp) / "verify")
         subprocess.run(
             [
-                "rustc",
+                *compiler,
                 "--edition",
-                "2024",
+                edition,
                 "-C",
                 "overflow-checks=yes",
                 "verify.rs",
@@ -224,7 +226,7 @@ bindings::{name}_batch(&[],&mut []).unwrap();""")
     if bench:
         from performance import measure
 
-        measure(pkg, source, functions, prefix, vectors, workspace)
+        measure(pkg, source, functions, prefix, vectors, workspace, edition, compiler)
 
 
 def main():
@@ -246,15 +248,26 @@ def main():
         help="translate numeric Rust modules using Tree-sitter",
     )
     p.add_argument("--count", type=int, default=32)
+    p.add_argument(
+        "--rustc", action="store_true", help="translate a trusted crate using typed, expanded HIR"
+    )
+    p.add_argument(
+        "--edition", choices=("2018", "2021", "2024"), default="2024",
+        help="edition for standalone --rustc input",
+    )
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args()
     a.verify = a.verify or a.bench or a.edges
     try:
+        require(not a.target.exists() and not a.target.is_symlink(), "target exists")
+        if a.rustc:
+            import typed
+
+            return typed.translate(a, verify)
         require(
             a.source.suffix == ".rs" and a.source.stat().st_size <= 1024**2,
             "expected Rust source up to 1 MiB",
         )
-        require(not a.target.exists() and not a.target.is_symlink(), "target exists")
         text = a.source.read_text(encoding="utf-8")
         prefix = ""
         if a.implementation:

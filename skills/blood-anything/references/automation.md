@@ -8,6 +8,28 @@ python3 "$BA" translate examples/translate/math.rs math-port --verify --count 32
 python3 examples/translate/live.py
 ~~~
 
+## Typed Rust translation
+
+Use trusted inputs. Cargo resolves dependencies, writes build artifacts and can execute build scripts and procedural macros. The driver uses private compiler APIs pinned by `rustc/rust-toolchain.toml`. Its first build needs Cargo access to the locked dependencies.
+
+~~~sh
+rustup toolchain install nightly-2026-10-01 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt
+BA=skills/blood-anything/scripts/ba.py
+python3 "$BA" translate examples/translate/typed.rs typed-port --rustc --verify
+python3 "$BA" translate ../my-library/Cargo.toml library-port --rustc
+(cd library-port && blood check)
+~~~
+
+Pass a Rust crate root (`--edition 2018`, `2021` or the default `2024`) or a package manifest with a library target. Cargo selects the package's edition and default features. The driver analyzes one target after expansion and type checking. It follows module imports and resolves local trait implementations. Generated names flatten Rust modules and distinguish collisions. The input must compile with the pinned nightly.
+
+Inspect `translation.json` alongside `port.blood`. Each function records its Rust path, location, generated name, calls, zero-based mutable parameter indices, required services, failures and any blocking reason. The source hash covers the input file, which for Cargo is the manifest. A blocked function produces a TODO comment and blocks its callers. Type diagnostics appear separately in the report. Check `needs_port` even after a successful command.
+
+The driver lowers local structs and enums, simple generic functions restricted to Copy, non-escaping borrows, primitive Cell updates, Option, direct Result calls, matching and compatible `?` propagation. Errors use nominal wrappers with a `value` field. It propagates `mut`, `fails` and service requirements such as `std.sys.Env` through calls. Dispatch on `dyn Trait` uses a closed enum of concrete local implementors. Iteration covers ranges, slices, arrays and vectors with selected adapters and reductions including `filter`, `map`, `sum`, `fold`, `any` and `all`.
+
+Expect manual work for complex aliasing, escaping references, open trait objects, generic data types, async, unsafe code, indirect calls and external APIs. Review ownership, casts, overflow and iterator semantics for the target program. The current integer mapping assumes a 64-bit host.
+
+Without `--verify`, run `blood check` in the generated package. With `--verify`, use a self-contained Rust file. The harness builds the package and compares eligible numeric public functions at the crate root. Helpers and TODO comments go into `module.blood`. Only `verified_symbols` and `verified_samples` count toward differential coverage. A partial port can pass these comparisons.
+
 ## Translation contract
 
 The following describes the built-in parser. For structured Rust modules see [Tree-sitter translation](advanced.md).

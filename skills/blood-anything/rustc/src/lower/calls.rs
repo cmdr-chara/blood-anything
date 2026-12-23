@@ -1,0 +1,282 @@
+use super::*;
+use crate::LangItem;
+use crate::types::dynamic;
+use hir::def::DefKind;
+use rustc_span::sym;
+
+impl<'tcx> Lower<'_, 'tcx> {
+    fn resolve(&self, id: DefId, site: hir::HirId) -> DefId {
+        if self.tcx.trait_of_assoc(id).is_some() {
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            let args = self.check.node_args(site);
+            if let Ok(Some(instance)) = ty::Instance::try_resolve(self.tcx, env, id, args) {
+                return instance.def_id();
+            }
+        }
+        id
+    }
+
+    fn invoke(&mut self, id: DefId, args: &[&'tcx Expr<'tcx>], payload: Option<&str>) -> Code {
+        let function = self
+            .program
+            .functions
+            .get(&id)
+            .ok_or_else(|| format!("call to {}", self.tcx.def_path_str(id)))?;
+        let mut values = Vec::new();
+        for (index, &arg) in args.iter().enumerate() {
+            let mut value = if index == 0
+                && let Some(binding) = payload
+            {
+                binding.to_owned()
+            } else {
+                self.expr(arg)?
+            };
+            let actual = self.check.expr_ty(arg);
+            let expected = self.check.expr_ty_adjusted(arg);
+            if let Some(tr) = dynamic(expected)
+                && dynamic(actual).is_none()
+            {
+                if function.effects.mutable.contains(&index) {
+                    return Err("mutable trait object coercion".into());
+                }
+                let name = self.program.types.name(tr)?;
+                let concrete = self.ty(actual.peel_refs())?;
+                value = format!("{name}.As{concrete}({value})");
+            }
+            if function.effects.mutable.contains(&index) {
+                value = format!("mut {value}");
+            } else if function.owned.contains(&index)
+                && matches!(arg.kind, E::Path(_) | E::Field(..))
+            {
+                value = format!("move {value}");
+            }
+            values.push(value);
+        }
+        self.calls.push(Call {
+            target: id,
+            handles_error: false,
+            origins: args.iter().map(|x| self.origin(x)).collect(),
+        });
+        let name = self.program.types.name(id)?;
+        let suffix = if function.effects.fails.is_empty() {
+            ""
+        } else {
+            "?"
+        };
+        Ok(format!("{name}({}){suffix}", values.join(", ")))
+    }
+
+    // A local Result call normally propagates with '?'. When the caller
+    // inspects it, capture only that call's failure, preserving argument effects.
+    pub(super) fn capture_result(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if !matches!(expr.kind, E::Call(..) | E::MethodCall(..)) {
+            return Err("stored Result".into());
+        }
+        let start = self.calls.len();
+        let code = self.expr(expr)?;
+        let call = self.calls[start..].last_mut().ok_or("non-local Result")?;
+        let invocation = code.strip_suffix('?').ok_or("indirect Result")?;
+        if self.program.functions[&call.target].error.is_none() {
+            return Err("non-Result call".into());
+        }
+        call.handles_error = true;
+        Ok(format!("(try {invocation})"))
+    }
+
+    fn dispatch(&mut self, tr: DefId, method: DefId, args: &[&'tcx Expr<'tcx>]) -> Code {
+        let name = self.program.types.name(tr)?;
+        let receiver = self.expr(args[0])?;
+        let mut cases = Vec::new();
+        let mut targets = Vec::new();
+        for &imp in &self.program.types.implementations[&tr] {
+            let target = *self
+                .tcx
+                .impl_item_implementor_ids(imp)
+                .get(&method)
+                .ok_or("default trait method")?;
+            targets.push((imp, target));
+        }
+        // Moving the enum requires restoring its payload on every branch,
+        // even when just one implementor uses interior mutability.
+        let mutable = targets.iter().any(|(_, target)| {
+            self.program
+                .functions
+                .get(target)
+                .is_some_and(|f| f.effects.mutable.contains(&0))
+        });
+        for (imp, target) in targets {
+            let variant = self.ty(self
+                .tcx
+                .type_of(imp)
+                .instantiate_identity()
+                .skip_normalization())?;
+            let mut call = self.invoke(target, args, Some("baPayload"))?;
+            let effects = &self.program.functions[&target].effects;
+            if mutable {
+                let restore = format!("{receiver} = {name}.As{variant}(move baPayload)");
+                let on_error = if effects.fails.is_empty() {
+                    String::new()
+                } else {
+                    format!("errdefer {{ {restore} }}\n")
+                };
+                call = block(&[
+                    format!("{on_error}let baReturn = {call}"),
+                    restore,
+                    "baReturn".into(),
+                ]);
+            }
+            cases.push(format!(".As{variant}(baPayload) => {call}"));
+        }
+        let mode = if mutable { "move " } else { "" };
+        Ok(format!("match {mode}{receiver} {{ {} }}", cases.join(", ")))
+    }
+
+    pub(super) fn call(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        fun: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return Err("indirect call".into());
+        };
+        let tcx = self.tcx;
+        if matches!(tcx.def_kind(id), DefKind::Ctor(..)) {
+            let parent = tcx.parent(id);
+            if let [arg] = args {
+                if tcx.is_lang_item(parent, LangItem::ResultOk) {
+                    return self.expr(arg);
+                }
+                if tcx.is_lang_item(parent, LangItem::ResultErr) {
+                    let wrapper = self.program.functions[&self.id]
+                        .error
+                        .as_ref()
+                        .ok_or("Err outside Result function")?;
+                    return Ok(format!("fail {wrapper} {{ value: {} }}", self.expr(arg)?));
+                }
+                if tcx.is_lang_item(parent, LangItem::OptionSome) {
+                    return Ok(format!(".Some({})", self.expr(arg)?));
+                }
+            }
+            let name = self.ty(self.check.expr_ty(e))?;
+            let mut fields = Vec::new();
+            for (i, arg) in args.iter().enumerate() {
+                fields.push(format!("field{i}: {}", self.expr(arg)?));
+            }
+            let variant = if tcx.def_kind(parent) == DefKind::Variant {
+                format!(".{}", tcx.item_name(parent))
+            } else {
+                String::new()
+            };
+            return Ok(format!("{name}{variant} {{ {} }}", fields.join(", ")));
+        }
+        if tcx.is_lang_item(id, LangItem::RangeInclusiveNew)
+            && let [lo, hi] = args
+        {
+            return Ok(format!("{}..={}", self.expr(lo)?, self.expr(hi)?));
+        }
+        if !id.is_local()
+            && tcx.item_name(id).as_str() == "new"
+            && let ty::Adt(def, _) = self.check.expr_ty(e).kind()
+        {
+            if tcx.is_diagnostic_item(sym::Cell, def.did())
+                && let [x] = args
+            {
+                return self.expr(x);
+            }
+            if tcx.is_diagnostic_item(sym::Vec, def.did()) && args.is_empty() {
+                return Ok("[]".into());
+            }
+            if tcx.is_lang_item(def.did(), LangItem::String) && args.is_empty() {
+                return Ok("\"\"".into());
+            }
+        }
+        let target = self.resolve(id, fun.hir_id);
+        self.invoke(target, &args.iter().collect::<Vec<_>>(), None)
+    }
+
+    pub(super) fn method(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let id = self
+            .check
+            .type_dependent_def_id(e.hir_id)
+            .ok_or("unresolved method")?;
+        let tcx = self.tcx;
+        let name = tcx.item_name(id);
+        let name = name.as_str();
+        let ty = self.check.expr_ty(receiver).peel_refs();
+        let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
+        if let Some(tr) = dynamic(ty) {
+            return self.dispatch(tr, id, &all);
+        }
+        if tcx
+            .trait_of_assoc(id)
+            .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
+        {
+            return self.reduce(e, receiver, name, args);
+        }
+        let target = self.resolve(id, e.hir_id);
+        if target.is_local() {
+            return self.invoke(target, &all, None);
+        }
+        if name == "ok"
+            && result_parts(tcx, ty).is_some()
+            && let E::Call(fun, [key]) = receiver.kind
+            && let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind()
+            && !callee.is_local()
+            && tcx.def_path_str(callee) == "std::env::var"
+        {
+            self.effects.needs.insert("std.sys.Env".into());
+            return Ok(format!("std.sys.Env.var({})", self.expr(key)?));
+        }
+        let adt = ty.ty_adt_def().map(|def| def.did());
+        if result_parts(tcx, ty).is_some() && matches!(name, "ok" | "is_err" | "is_ok") {
+            return Ok(format!("{}.{name}()", self.capture_result(receiver)?));
+        }
+        let is = |sym| adt.is_some_and(|id| tcx.is_diagnostic_item(sym, id));
+        if is(sym::Cell) {
+            match (name, args) {
+                ("get", []) => return self.expr(receiver),
+                ("set", [value]) => {
+                    if let Some(param) = self.origin(receiver) {
+                        self.effects.mutable.insert(param);
+                    }
+                    return Ok(format!("{} = {}", self.expr(receiver)?, self.expr(value)?));
+                }
+                _ => (),
+            }
+        }
+        let option = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::Option));
+        let vector = is(sym::Vec);
+        let text = ty.is_str() || adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::String));
+        let sequence = vector || text || ty.is_slice() || ty.is_array();
+        let supported = match name {
+            "len" | "is_empty" => sequence,
+            "push" | "clear" => vector,
+            "starts_with" | "ends_with" | "trim" => text,
+            "is_none" | "is_some" | "unwrap_or" => option,
+            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+            | "saturating_sub" => ty.is_integral(),
+            "unsigned_abs" => ty.is_integral() && ty.is_signed(),
+            "abs" => ty.is_signed() || ty.is_floating_point(),
+            "is_nan" | "is_infinite" | "is_finite" | "floor" | "sqrt" | "to_bits" => {
+                ty.is_floating_point()
+            }
+            _ => false,
+        };
+        if !supported {
+            return Err(format!("method {}", tcx.def_path_str(id)));
+        }
+        let recv = self.expr(receiver)?;
+        let values = args
+            .iter()
+            .map(|x| self.expr(x))
+            .collect::<Result<Vec<_>, _>>()?
+            .join(", ");
+        Ok(format!("{recv}.{name}({values})"))
+    }
+}

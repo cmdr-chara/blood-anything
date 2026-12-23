@@ -1,0 +1,444 @@
+mod calls;
+mod iter;
+
+use crate::program::{Call, Effects, Program};
+use crate::types::{Code, ident, result_parts};
+use hir::{
+    Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
+    def::Res, def_id::DefId,
+};
+use rustc_ast::LitKind;
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeckResults};
+use std::collections::HashMap;
+
+pub struct Lower<'a, 'tcx> {
+    program: &'a Program<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    check: &'tcx TypeckResults<'tcx>,
+    pub effects: Effects,
+    pub calls: Vec<Call>,
+    bindings: HashMap<hir::HirId, String>,
+    origins: HashMap<hir::HirId, usize>,
+    in_closure: bool,
+}
+
+fn block(lines: &[String]) -> String {
+    format!("{{\n    {}\n}}", lines.join("\n").replace('\n', "\n    "))
+}
+
+fn literal(lit: &hir::Lit) -> Code {
+    match lit.node {
+        LitKind::Int(n, _) => Ok(n.get().to_string()),
+        LitKind::Float(n, _) => {
+            let mut value = n.to_string().replace('_', "");
+            if value.ends_with('.') {
+                value.push('0');
+            }
+            if !value.contains(['.', 'e', 'E']) {
+                value.push_str(".0");
+            }
+            Ok(value)
+        }
+        LitKind::Byte(n) => Ok(n.to_string()),
+        LitKind::Char(c) => Ok((c as u32).to_string()),
+        LitKind::Bool(b) => Ok(b.to_string()),
+        LitKind::Str(s, _) if !s.as_str().contains('$') => Ok(format!("{:?}", s.as_str())),
+        _ => Err("literal".into()),
+    }
+}
+
+impl<'a, 'tcx> Lower<'a, 'tcx> {
+    pub fn new(program: &'a Program<'tcx>, id: DefId) -> Self {
+        let tcx = program.types.tcx;
+        let mut origins = HashMap::new();
+        let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+        for (i, param) in tcx
+            .hir_body_owned_by(id.expect_local())
+            .params
+            .iter()
+            .enumerate()
+        {
+            if let PatKind::Binding(_, key, _, _) = param.pat.kind
+                && sig.inputs()[i].is_ref()
+            {
+                origins.insert(key, i);
+            }
+        }
+        Self {
+            program,
+            tcx,
+            id,
+            check: tcx.typeck(id.expect_local()),
+            effects: program.functions[&id].effects.clone(),
+            bindings: HashMap::new(),
+            origins,
+            calls: Vec::new(),
+            in_closure: false,
+        }
+    }
+
+    fn ty(&self, ty: Ty<'tcx>) -> Code {
+        self.program.types.blood(ty)
+    }
+
+    fn origin(&self, expr: &Expr<'_>) -> Option<usize> {
+        match expr.kind {
+            E::Path(ref path) => match self.check.qpath_res(path, expr.hir_id) {
+                Res::Local(id) => self.origins.get(&id).copied(),
+                _ => None,
+            },
+            E::AddrOf(_, _, x) | E::Unary(UnOp::Deref, x) | E::Field(x, _) | E::Index(x, ..) => {
+                self.origin(x)
+            }
+            _ => None,
+        }
+    }
+
+    fn pattern(&self, pat: &'tcx Pat<'tcx>) -> Code {
+        match pat.kind {
+            PatKind::Binding(_, _, name, None) => Ok(ident(name)),
+            PatKind::Wild => Ok("_".into()),
+            PatKind::Ref(p, ..) => self.pattern(p),
+            PatKind::TupleStruct(ref path, [inner], _) => {
+                let id = self
+                    .check
+                    .qpath_res(path, pat.hir_id)
+                    .opt_def_id()
+                    .ok_or("pattern constructor")?;
+                let variant = self.tcx.item_name(self.tcx.parent(id));
+                Ok(format!(".{variant}({})", self.pattern(inner)?))
+            }
+            PatKind::Expr(p) => match p.kind {
+                PatExprKind::Lit { ref lit, negated } => Ok(format!(
+                    "{}{}",
+                    if negated { "-" } else { "" },
+                    literal(lit)?
+                )),
+                PatExprKind::Path(ref path) => {
+                    let id = self
+                        .check
+                        .qpath_res(path, pat.hir_id)
+                        .opt_def_id()
+                        .ok_or("pattern path")?;
+                    if !matches!(self.tcx.def_kind(id), hir::def::DefKind::Ctor(..)) {
+                        return Err("constant pattern".into());
+                    }
+                    Ok(format!(".{}", self.tcx.item_name(self.tcx.parent(id))))
+                }
+            },
+            _ => Err("pattern".into()),
+        }
+    }
+
+    fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
+        if !matches!(b.rules, hir::BlockCheckMode::DefaultBlock) {
+            return Err("unsafe block".into());
+        }
+        let mut lines = Vec::new();
+        let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+        if let E::Block(root, _) = body.value.kind
+            && b.hir_id == root.hir_id
+        {
+            for (index, param) in body.params.iter().enumerate() {
+                if let PatKind::Binding(hir::BindingMode::MUT, key, name, _) = param.pat.kind
+                    && !self.check.pat_ty(param.pat).is_ref()
+                {
+                    let local = format!("baLocal{index}");
+                    lines.push(format!("let {local} = {}", ident(name)));
+                    self.bindings.insert(key, local);
+                }
+            }
+        }
+        for stmt in b.stmts {
+            match stmt.kind {
+                StmtKind::Let(local) => {
+                    let init = local.init.ok_or("uninitialized local")?;
+                    let pat = self.pattern(local.pat)?;
+                    let ty = self.check.pat_ty(local.pat);
+                    if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                        return Err("local mutable reference alias".into());
+                    }
+                    let value = self.expr(init)?;
+                    // Reuse the original place for shared aliases, especially
+                    // Cell and structs containing Cell. Copying loses writes.
+                    if ty.is_ref()
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && local.els.is_none()
+                    {
+                        let place = match init.kind {
+                            E::AddrOf(_, _, x) => x,
+                            _ => init,
+                        };
+                        if !matches!(place.kind, E::Path(_)) {
+                            return Err("borrowed place alias".into());
+                        }
+                        if let Some(origin) = self.origin(init) {
+                            self.origins.insert(key, origin);
+                        }
+                        self.bindings.insert(key, value);
+                        continue;
+                    }
+                    let mut line = if let Some(else_block) = local.els {
+                        format!("let {pat} = {value} else {}", self.statements(else_block)?)
+                    } else {
+                        format!("let {pat}: {} = {value}", self.ty(ty)?)
+                    };
+                    if pat == "_" {
+                        line = format!("let ignored{} = {value}", stmt.hir_id.local_id.as_u32());
+                    }
+                    lines.push(line);
+                }
+                StmtKind::Expr(x) | StmtKind::Semi(x) => {
+                    let ty = self.check.expr_ty(x);
+                    if result_parts(self.tcx, ty).is_some() {
+                        return Err("discarded Result".into());
+                    }
+                    let value = self.expr(x)?;
+                    if !ty.is_unit() && !ty.is_never() {
+                        lines.push(format!(
+                            "let ignored{} = {value}",
+                            stmt.hir_id.local_id.as_u32()
+                        ));
+                    } else {
+                        lines.push(value);
+                    }
+                }
+                StmtKind::Item(_) => (),
+            }
+        }
+        if let Some(tail) = b.expr {
+            lines.push(self.expr(tail)?);
+        }
+        Ok(block(&lines))
+    }
+
+    fn path(&self, e: &Expr<'_>, path: &hir::QPath<'_>) -> Code {
+        match self.check.qpath_res(path, e.hir_id) {
+            Res::Local(id) => Ok(self
+                .bindings
+                .get(&id)
+                .cloned()
+                .unwrap_or_else(|| ident(self.tcx.hir_name(id)))),
+            Res::Def(hir::def::DefKind::Ctor(..), id) => {
+                let parent = self.tcx.parent(id);
+                let name = self.ty(self.check.expr_ty(e))?;
+                if self.tcx.is_lang_item(parent, crate::LangItem::OptionNone) {
+                    return Ok(".None".into());
+                }
+                if self.tcx.def_kind(parent) == hir::def::DefKind::Variant {
+                    Ok(format!("{name}.{}", self.tcx.item_name(parent)))
+                } else {
+                    Ok(format!("{name} {{}}"))
+                }
+            }
+            Res::Def(_, id) => Err(format!("value {}", self.tcx.def_path_str(id))),
+            _ => Err("unresolved value".into()),
+        }
+    }
+
+    pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        let ty = self.check.expr_ty(e);
+        match e.kind {
+            E::Block(b, None) => self.statements(b),
+            E::Lit(ref lit) => literal(lit),
+            E::Path(ref path) => self.path(e, path),
+            E::DropTemps(x) | E::AddrOf(_, _, x) | E::Use(x, _) => self.expr(x),
+            E::Unary(UnOp::Deref, x) if self.check.expr_ty(x).is_ref() => self.expr(x),
+            E::Unary(UnOp::Deref, _) => Err("overloaded dereference".into()),
+            E::Unary(op, x) => {
+                let op = if op == UnOp::Not && ty.is_integral() {
+                    "~"
+                } else {
+                    op.as_str()
+                };
+                Ok(format!("({op}{})", self.expr(x)?))
+            }
+            E::Binary(op, x, y) => {
+                if self.check.type_dependent_def_id(e.hir_id).is_some()
+                    && !self.check.expr_ty(x).peel_refs().is_primitive()
+                    && !self.check.expr_ty(x).peel_refs().is_str()
+                {
+                    return Err("overloaded binary operation".into());
+                }
+                let lhs = self.expr(x)?;
+                let mut rhs = self.expr(y)?;
+                if matches!(op.node.as_str(), "<<" | ">>")
+                    && self.check.expr_ty(y) != ty
+                    && !matches!(y.kind, E::Lit(_))
+                {
+                    rhs = format!("({rhs}).to_{}()", self.ty(ty)?);
+                }
+                Ok(format!("({lhs} {} {rhs})", op.node.as_str()))
+            }
+            E::Assign(x, y, _) => Ok(format!("{} = {}", self.expr(x)?, self.expr(y)?)),
+            E::AssignOp(op, x, y) => Ok(format!(
+                "{} {} {}",
+                self.expr(x)?,
+                op.node.as_str(),
+                self.expr(y)?
+            )),
+            E::If(cond, yes, no) => {
+                let mut code = format!("if {} {}", self.expr(cond)?, self.expr(yes)?);
+                if let Some(no) = no {
+                    code.push_str(&format!(" else {}", self.expr(no)?));
+                }
+                Ok(code)
+            }
+            E::Let(local) => {
+                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                    return Err("conditional Result binding".into());
+                }
+                Ok(format!(
+                    "{} is {}",
+                    self.expr(local.init)?,
+                    self.pattern(local.pat)?
+                ))
+            }
+            E::Loop(b, None, LoopSource::While, _) => {
+                let E::If(cond, body, _) = b.expr.ok_or("while condition")?.kind else {
+                    return Err("while".into());
+                };
+                Ok(format!("while {} {}", self.expr(cond)?, self.expr(body)?))
+            }
+            E::Loop(b, None, LoopSource::Loop, _) => Ok(format!("loop {}", self.statements(b)?)),
+            E::Break(dest, None) if dest.label.is_none() => Ok("break".into()),
+            E::Continue(dest) if dest.label.is_none() => Ok("continue".into()),
+            E::Ret(_) if self.in_closure => Err("early return from iterator closure".into()),
+            E::Ret(None) => Ok("return".into()),
+            E::Ret(Some(x)) => {
+                let value = self.expr(x)?;
+                if value.starts_with("fail ") {
+                    Ok(value)
+                } else {
+                    Ok(format!("return {value}"))
+                }
+            }
+            E::Field(x, field) => {
+                let name = if matches!(self.check.expr_ty(x).peel_refs().kind(), ty::Tuple(_)) {
+                    field.to_string()
+                } else {
+                    ident(field)
+                };
+                Ok(format!("{}.{name}", self.expr(x)?))
+            }
+            E::Index(x, index, _) => Ok(format!("{}[{}]", self.expr(x)?, self.expr(index)?)),
+            E::Cast(x, _) if ty.is_numeric() && self.check.expr_ty(x).is_numeric() => {
+                let value = self.expr(x)?;
+                if self.ty(ty)? == self.ty(self.check.expr_ty(x))? {
+                    return Ok(value);
+                }
+                Ok(format!("({value}).to_{}()", self.ty(ty)?))
+            }
+            E::Array(xs) | E::Tup(xs) => {
+                let values = xs
+                    .iter()
+                    .map(|x| self.expr(x))
+                    .collect::<Result<Vec<_>, _>>()?
+                    .join(", ");
+                if matches!(e.kind, E::Array(_)) {
+                    Ok(format!("[{values}]"))
+                } else {
+                    Ok(format!("({values})"))
+                }
+            }
+            E::Struct(path, fields, hir::StructTailExpr::None) => {
+                if let ty::Adt(def, _) = ty.kind()
+                    && self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+                    && let [start, end] = fields
+                {
+                    return Ok(format!(
+                        "{}..{}",
+                        self.expr(start.expr)?,
+                        self.expr(end.expr)?
+                    ));
+                }
+                let mut name = self.ty(ty)?;
+                if let Res::Def(hir::def::DefKind::Variant, id) =
+                    self.check.qpath_res(path, e.hir_id)
+                {
+                    name.push_str(&format!(".{}", self.tcx.item_name(id)));
+                }
+                let mut entries = Vec::new();
+                for field in fields {
+                    entries.push(format!(
+                        "{}: {}",
+                        ident(field.ident),
+                        self.expr(field.expr)?
+                    ));
+                }
+                Ok(format!("{name} {{ {} }}", entries.join(", ")))
+            }
+            E::Call(fun, args) => self.call(e, fun, args),
+            E::MethodCall(_, receiver, args, _) => self.method(e, receiver, args),
+            E::Match(head, arms, MatchSource::ForLoopDesugar) => self.for_loop(head, arms),
+            E::Match(head, _, MatchSource::TryDesugar(_)) => {
+                let E::Call(_, [value]) = head.kind else {
+                    return Err("try desugaring".into());
+                };
+                let (_, error) =
+                    result_parts(self.tcx, self.check.expr_ty(value)).ok_or("non-Result ?")?;
+                let ret = self
+                    .tcx
+                    .fn_sig(self.id)
+                    .instantiate_identity()
+                    .skip_binder()
+                    .output();
+                if result_parts(self.tcx, ret).map(|pair| pair.1) != Some(error) {
+                    return Err("implicit error conversion".into());
+                }
+                self.expr(value)
+            }
+            E::Match(head, arms, MatchSource::Normal) => {
+                let result = result_parts(self.tcx, self.check.expr_ty(head)).is_some();
+                let subject = if result {
+                    self.capture_result(head)?
+                } else {
+                    self.expr(head)?
+                };
+                let mut cases = Vec::new();
+                for arm in arms {
+                    if arm.guard.is_some() {
+                        return Err("match guard".into());
+                    }
+                    if result && let PatKind::TupleStruct(ref path, [inner], _) = arm.pat.kind {
+                        let ctor = self
+                            .check
+                            .qpath_res(path, arm.pat.hir_id)
+                            .opt_def_id()
+                            .ok_or("Result pattern")?;
+                        if self
+                            .tcx
+                            .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
+                        {
+                            match inner.kind {
+                                PatKind::Binding(hir::BindingMode::NONE, key, name, None) => {
+                                    self.bindings.insert(key, format!("{}.value", ident(name)));
+                                }
+                                PatKind::Wild => (),
+                                _ => return Err("destructured error".into()),
+                            }
+                        }
+                    } else if result && !matches!(arm.pat.kind, PatKind::Wild) {
+                        return Err("Result pattern".into());
+                    }
+                    cases.push(format!(
+                        "{} => {}",
+                        self.pattern(arm.pat)?,
+                        self.expr(arm.body)?
+                    ));
+                }
+                Ok(format!("match {subject} {{ {} }}", cases.join(", ")))
+            }
+            E::Closure(_) => Err("escaping closure".into()),
+            _ => Err(format!(
+                "unsupported expression at {}",
+                self.tcx
+                    .sess
+                    .source_map()
+                    .span_to_diagnostic_string(e.span.source_callsite())
+            )),
+        }
+    }
+}

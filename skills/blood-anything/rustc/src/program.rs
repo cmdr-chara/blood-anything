@@ -1,0 +1,360 @@
+use crate::lower::Lower;
+use crate::types::{Code, Types, ident, result_parts};
+use hir::{PatKind, def::DefKind, def_id::DefId};
+use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+#[derive(Default, Clone)]
+pub struct Effects {
+    pub mutable: BTreeSet<usize>,
+    pub needs: BTreeSet<String>,
+    pub fails: BTreeSet<String>,
+}
+
+pub struct Call {
+    pub target: DefId,
+    pub handles_error: bool,
+    // Which argument refers to which parameter of the caller?
+    pub origins: Vec<Option<usize>>,
+}
+
+#[derive(Default)]
+pub struct Function {
+    pub params: Vec<(String, String)>,
+    pub owned: BTreeSet<usize>,
+    pub generics: Vec<String>,
+    pub output: String,
+    pub error: Option<String>,
+    pub effects: Effects,
+    pub calls: Vec<Call>,
+    pub todo: Option<String>,
+    pub verifiable: bool,
+}
+
+impl Function {
+    fn signature(
+        &mut self,
+        types: &Types<'_>,
+        id: DefId,
+        errors: &mut BTreeMap<String, String>,
+    ) -> Result<(), String> {
+        let tcx = types.tcx;
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(id).instantiate_identity().skip_normalization(),
+        );
+        if sig.safety().is_unsafe() || sig.c_variadic() {
+            return Err("unsafe or variadic function".into());
+        }
+        let body = tcx.hir_body_owned_by(id.expect_local());
+        let generics = tcx.generics_of(id);
+        for i in 0..generics.count() {
+            let param = generics.param_at(i, tcx);
+            match param.kind {
+                ty::GenericParamDefKind::Type { .. } => {
+                    self.generics.push(format!("{}: Copy", ident(param.name)))
+                }
+                ty::GenericParamDefKind::Lifetime => (),
+                _ => return Err("const generic".into()),
+            }
+        }
+        if sig.inputs().len() != body.params.len() {
+            return Err("desugared signature".into());
+        }
+        for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
+            let name = match param.pat.kind {
+                PatKind::Binding(hir::BindingMode::MUT, _, _, _) if ty.is_ref() => {
+                    return Err("reassignable reference".into());
+                }
+                PatKind::Binding(_, _, name, None) => ident(name),
+                PatKind::Wild => format!("unused{index}"),
+                _ => return Err("destructuring parameter".into()),
+            };
+            let mapped = types.blood(ty)?;
+            if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                self.effects.mutable.insert(index);
+            } else if !ty.is_ref()
+                && !ty.has_non_region_param()
+                && !tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, id), ty)
+            {
+                self.owned.insert(index);
+            }
+            self.params.push((name, mapped));
+        }
+        let mut output = sig.output();
+        if let Some((value, error)) = result_parts(tcx, output) {
+            if error.has_non_region_param() || types.borrowed(error) {
+                return Err("generic or borrowed error type".into());
+            }
+            let ty = types.blood(error)?;
+            let wrapper = format!("BaError{}", errors.len());
+            let wrapper = errors.entry(ty).or_insert(wrapper).clone();
+            self.error = Some(wrapper.clone());
+            self.effects.fails.insert(wrapper);
+            output = value;
+        }
+        if types.borrowed(output) {
+            return Err("escaping borrow".into());
+        }
+        self.output = types.blood(output)?;
+        let numeric =
+            |t: ty::Ty<'_>| t.is_numeric() && !matches!(t.to_string().as_str(), "usize" | "isize");
+        self.verifiable = tcx.parent(id).is_crate_root()
+            && tcx.visibility(id).is_public()
+            && self.generics.is_empty()
+            && numeric(sig.output())
+            && sig.inputs().iter().copied().all(numeric)
+            && types.names[&id] == tcx.item_name(id).to_string();
+        Ok(())
+    }
+
+    fn code(&self, name: &str, body: &str, public: bool) -> String {
+        let vis = if public { "pub" } else { "priv" };
+        let mut head = format!("{vis} fn {name}");
+        if !self.generics.is_empty() {
+            head.push_str(&format!("<{}>", self.generics.join(", ")));
+        }
+        let args = self
+            .params
+            .iter()
+            .enumerate()
+            .map(|(i, (param, ty))| {
+                let mode = if self.effects.mutable.contains(&i) {
+                    "mut "
+                } else if self.owned.contains(&i) {
+                    "move "
+                } else {
+                    ""
+                };
+                format!("{mode}{param}: {ty}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        head.push_str(&format!("({args})"));
+        if self.output != "()" {
+            head.push_str(&format!(" -> {}", self.output));
+        }
+        for (kind, effects) in [
+            ("needs", &self.effects.needs),
+            ("fails", &self.effects.fails),
+        ] {
+            if !effects.is_empty() {
+                head.push_str(&format!(
+                    " {kind} {{ {} }}",
+                    effects.iter().cloned().collect::<Vec<_>>().join(", ")
+                ));
+            }
+        }
+        format!("{head} {body}")
+    }
+}
+
+pub struct Program<'tcx> {
+    pub types: Types<'tcx>,
+    pub functions: HashMap<DefId, Function>,
+}
+
+impl<'tcx> Program<'tcx> {
+    fn body(&self, id: DefId) -> (Code, Effects, Vec<Call>) {
+        let mut lower = Lower::new(self, id);
+        let body = self.types.tcx.hir_body_owned_by(id.expect_local());
+        let code = lower.expr(body.value);
+        (code, lower.effects, lower.calls)
+    }
+
+    // Work backwards from changed callees. Recursion terminates because each set
+    // can only grow and a blocked function can never become ready again.
+    fn propagate(&mut self, ids: &[DefId]) {
+        let mut callers: HashMap<_, Vec<_>> = HashMap::new();
+        for &id in ids {
+            for (index, call) in self.functions[&id].calls.iter().enumerate() {
+                callers.entry(call.target).or_default().push((id, index));
+            }
+        }
+        let mut queue = ids.to_vec();
+        while let Some(target) = queue.pop() {
+            for &(id, index) in callers.get(&target).into_iter().flatten() {
+                let callee = &self.functions[&target];
+                let effects = callee.effects.clone();
+                let blocked = callee.todo.is_some();
+                let caller = self.functions.get_mut(&id).unwrap();
+                if caller.todo.is_some() {
+                    continue;
+                }
+                if blocked {
+                    caller.todo = Some(format!("blocked by {}", self.types.names[&target]));
+                    queue.push(id);
+                    continue;
+                }
+                let call = &caller.calls[index];
+                let origins = &call.origins;
+                let out = &mut caller.effects;
+                let before = out.mutable.len() + out.needs.len() + out.fails.len();
+                out.mutable.extend(
+                    effects
+                        .mutable
+                        .iter()
+                        .filter_map(|&i| origins.get(i).copied().flatten()),
+                );
+                out.needs.extend(effects.needs);
+                if !call.handles_error {
+                    out.fails.extend(effects.fails);
+                }
+                if before != out.mutable.len() + out.needs.len() + out.fails.len() {
+                    queue.push(id);
+                }
+            }
+        }
+    }
+}
+
+pub fn translate(tcx: TyCtxt<'_>) -> Value {
+    let mut types = Types {
+        tcx,
+        names: HashMap::new(),
+        implementations: HashMap::new(),
+    };
+    let ids: Vec<_> = tcx
+        .hir_body_owners()
+        .map(|id| id.to_def_id())
+        .filter(|&id| {
+            matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
+                && !tcx
+                    .impl_of_assoc(id)
+                    .is_some_and(|imp| tcx.is_automatically_derived(imp))
+        })
+        .collect();
+    let mut data = Vec::new();
+    for item in tcx.hir_free_items() {
+        let id = item.owner_id.to_def_id();
+        match tcx.def_kind(id) {
+            DefKind::Enum | DefKind::Struct => data.push(id),
+            DefKind::Impl { of_trait: true } => {
+                let tr = tcx
+                    .impl_trait_ref(id)
+                    .instantiate_identity()
+                    .skip_normalization();
+                if tr.def_id.is_local()
+                    && tr.args.len() == 1
+                    && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
+                {
+                    types.implementations.entry(tr.def_id).or_default().push(id);
+                }
+            }
+            _ => (),
+        }
+    }
+    let mut traits: Vec<_> = types.implementations.keys().copied().collect();
+    traits.sort_by_key(|&id| tcx.def_path_str(id));
+    data.extend(traits);
+    let mut used = HashSet::new();
+    for &id in data.iter().chain(&ids) {
+        let base = ident(tcx.item_name(id));
+        let base = if types.implementations.contains_key(&id) {
+            format!("Dyn{base}")
+        } else if let Some(imp) = tcx.impl_of_assoc(id) {
+            let receiver = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            format!(
+                "{}_{}",
+                receiver
+                    .to_string()
+                    .replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
+                base
+            )
+        } else {
+            base
+        };
+        // Reserve names used by nominal Result error wrappers.
+        let base = if base.starts_with("BaError") {
+            format!("rust_{base}")
+        } else {
+            base
+        };
+        let mut name = base.clone();
+        let mut n = 1;
+        while !used.insert(name.clone()) {
+            n += 1;
+            name = format!("{base}_{n}");
+        }
+        types.names.insert(id, name);
+    }
+    let mut diagnostics = Vec::new();
+    let mut definitions = Vec::new();
+    // Remove unavailable field types transitively before lowering any signatures.
+    loop {
+        let size = data.len();
+        data.retain(|&id| match types.declaration(id) {
+            Ok(_) => true,
+            Err(reason) => {
+                diagnostics.push(format!("{}: {reason}", tcx.def_path_str(id)));
+                types.names.remove(&id);
+                false
+            }
+        });
+        if size == data.len() {
+            break;
+        }
+    }
+    for id in data {
+        definitions.push(types.declaration(id).unwrap());
+    }
+    let mut errors = BTreeMap::new();
+    let mut functions = HashMap::new();
+    for &id in &ids {
+        let mut f = Function::default();
+        f.todo = f.signature(&types, id, &mut errors).err();
+        functions.insert(id, f);
+    }
+    for (ty, name) in errors {
+        definitions.push(format!("pub struct {name} {{ value: {ty} }}"));
+    }
+    let mut program = Program { types, functions };
+    for &id in &ids {
+        if program.functions[&id].todo.is_some() {
+            continue;
+        }
+        let (body, effects, calls) = program.body(id);
+        let f = program.functions.get_mut(&id).unwrap();
+        f.todo = body.err();
+        f.effects = effects;
+        f.calls = calls;
+    }
+    program.propagate(&ids);
+    // Inferred mutability can invalidate a previously legal coercion. Recheck
+    // call sites with final effects before committing any generated body.
+    let mut bodies = HashMap::new();
+    for &id in &ids {
+        if program.functions[&id].todo.is_none() {
+            match program.body(id).0 {
+                Ok(body) => {
+                    bodies.insert(id, body);
+                }
+                Err(reason) => program.functions.get_mut(&id).unwrap().todo = Some(reason),
+            }
+        }
+    }
+    program.propagate(&ids);
+    let mut items = Vec::new();
+    for &id in &ids {
+        let f = &program.functions[&id];
+        let name = &program.types.names[&id];
+        let path = tcx.def_path_str(id);
+        let loc = tcx
+            .sess
+            .source_map()
+            .span_to_diagnostic_string(tcx.def_span(id).source_callsite());
+        let code = match &f.todo {
+            Some(reason) => format!("// TODO {path} at {loc}: {reason}").replace(['\n', '\r'], " "),
+            None => f.code(name, &bodies[&id], tcx.visibility(id).is_public()),
+        };
+        let calls: Vec<_> = f
+            .calls
+            .iter()
+            .map(|c| &program.types.names[&c.target])
+            .collect();
+        items.push(json!({"name":name, "rust":path, "location":loc, "code":code, "todo":f.todo,
+            "calls":calls, "needs":f.effects.needs, "fails":f.effects.fails, "mut_params":f.effects.mutable,
+            "verifiable":f.todo.is_none() && f.verifiable && f.effects.needs.is_empty() && f.effects.fails.is_empty()}));
+    }
+    json!({"functions":items, "definitions":definitions, "diagnostics":diagnostics})
+}

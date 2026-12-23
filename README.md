@@ -83,7 +83,14 @@ Look for **`"verified_samples": 128`**. That means all four functions matched on
 
 ### Rust functions and modules
 
-Start with arithmetic, comparisons and small helper functions. The [module translator](skills/blood-anything/references/advanced.md) also handles some loops, structs and enums. Code that relies on borrowing, async or external crates usually needs manual work.
+Use `translate --rustc` for trusted Rust files or Cargo libraries. It reads the compiler's typed, macro-expanded code, follows local calls and lowers supported borrows, iterator chains, trait methods and `Result` errors. Unsupported functions and their callers get source-located `TODO` comments. Cargo can run build scripts and procedural macros.
+
+~~~sh
+rustup toolchain install nightly-2026-10-01 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt
+python3 skills/blood-anything/scripts/ba.py translate examples/translate/typed.rs typed-port --rustc --verify
+~~~
+
+The [typed example](examples/translate/typed.rs) generates 16 functions. Six numeric exports exercise macro expansion, recursion, interior mutation, trait dispatch, iteration and error recovery across 192 Rust/Blood comparisons. For small standalone inputs, the default numeric parser and [Tree-sitter mode](skills/blood-anything/references/advanced.md) work without the nightly compiler.
 
 [Supported Rust syntax](skills/blood-anything/references/automation.md) · [Multiple Rust files](skills/blood-anything/references/workspace.md) · [Guides for other languages](skills/blood-anything/references/languages/index.md)
 
