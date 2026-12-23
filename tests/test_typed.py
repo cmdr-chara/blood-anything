@@ -439,6 +439,51 @@ pub fn unsupported(n: i32) -> i32 { unsafe { std::ptr::read(&n) } }
             self.assertIn("blocked by unsupported", items["caller"]["todo"])
             self.assertIn("// TODO inner::unsupported", (port / "port.blood").read_text())
 
+    def test_vector_edits(self):
+        source = self.root / "edit.rs"
+        source.write_text("""
+pub fn edit(n: u32) -> u32 {
+    let mut order = 0;
+    let mut values = vec![1u32, 2, 3];
+    values.insert({ order += 1; (n % 4) as usize }, { order *= 3; values[0] + order });
+    let value = values.remove({ order += 5; values.len() - 1 });
+    order * 10000 + value * 1000 + values[0] * 100 + values[1] * 10 + values[2]
+}
+fn remove(index: usize) -> u32 {
+    let mut data = vec![1, 2];
+    data.remove(index)
+}
+fn insert(index: usize) -> u32 {
+    let mut data = vec![1, 2];
+    data.insert(index, 3);
+    data[2]
+}
+fn rotate(v: &mut Vec<u32>, index: usize) -> u32 {
+    let old = v.remove(index);
+    v.insert(0, old);
+    old
+}
+pub fn through_mut(n: u32) -> u32 {
+    let mut data = vec![1, 2, 3];
+    let old = rotate(&mut data, (n % 3) as usize);
+    old * 1000 + data[0] * 100 + data[1] * 10 + data[2]
+}
+fn owned(data: &mut Vec<String>) -> String { data.remove(0) }
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["verified_samples"], 64)
+        self.assertIn("vector edit", items["owned"]["todo"])
+        (port / "edits_test.blood").write_text("""namespace baport
+test "valid" { assert remove(1) == 2 && insert(2) == 3 }
+test "missing" { let ignored = remove(2) }
+test "past end" { let ignored = insert(3) }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=2", result.stdout + result.stderr)
+        self.assertIn("assertion_failed", result.stdout + result.stderr)
+
     def test_step_by(self):
         source = self.root / "stride.rs"
         source.write_text("""
@@ -479,6 +524,9 @@ pub fn bounds(n: u32) -> u32 {
     for _ in (1..usize::MAX).step_by(usize::MAX) {
         count += 10;
     }
+    for _ in (1u8..=255).step_by(256) { count += 1; }
+    for _ in (0u16..=65535).step_by(65535) { count += 2; }
+    for _ in (1u32..=u32::MAX).step_by(usize::MAX) { count += 3; }
     count
 }
 fn empty(step: usize) -> usize { (0..0).step_by(step).count() }

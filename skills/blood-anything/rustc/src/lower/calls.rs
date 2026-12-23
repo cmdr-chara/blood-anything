@@ -589,6 +589,41 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.unwrap_option(self.check.expr_ty(e), &recv);
         }
         let vector = is(sym::Vec);
+        if vector
+            && matches!(name, "remove" | "insert")
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+            && let ty::Adt(_, params) = ty.kind()
+        {
+            let element = params.type_at(0);
+            if !self.plain_copy_data(element)
+                || self.program.types.borrowed(element)
+                || !matches!(receiver.kind, E::Path(_))
+            {
+                return Err("vector edit requires a direct receiver and scalar data".into());
+            }
+            let recv = self.expr(receiver)?;
+            let mut lines = Vec::new();
+            let mut values = Vec::new();
+            for arg in args {
+                let var = self.unique_local(format!("baArg{}", arg.hir_id.local_id.as_u32()));
+                let ty = self.ty(self.check.expr_ty_adjusted(arg))?;
+                lines.push(format!("let {var}: {ty} = {}", self.expr(arg)?));
+                values.push(var);
+            }
+            // Blood reports invalid indices through NotFound. Rust panics.
+            let values = values.join(", ");
+            let ok = if name == "remove" {
+                ".Ok(v) => v"
+            } else {
+                ".Ok(_) => ()"
+            };
+            lines.push(format!(
+                "match (try {recv}.{name}({values})) {{ {ok}, .Err(_) => {{ assert false }} }}"
+            ));
+            return Ok(block(&lines));
+        }
         if name == "to_vec"
             && args.is_empty()
             && !id.is_local()

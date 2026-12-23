@@ -553,11 +553,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(element) = params.types().next()
             && let op = self.tcx.item_name(id)
             && (op.as_str() == "rev"
-                || (op.as_str() == "step_by"
-                    && matches!(
-                        element.kind(),
-                        ty::Uint(ty::UintTy::Usize | ty::UintTy::U64)
-                    )))
+                || (op.as_str() == "step_by" && matches!(element.kind(), ty::Uint(_))))
             && let Some((start, end, inclusive)) = self.range_bounds(range, &mut setup)?
         {
             if !element.is_integral() {
@@ -566,14 +562,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             // Advance before the body so continue cannot skip the update.
             let more = self.unique_local(format!("baMore{}", head.hir_id.local_id.as_u32()));
             let condition = if let [stride] = args {
-                // Jump directly on usize/u64 ranges. Test the distance first
-                // so the final increment cannot wrap, even for usize::MAX.
+                // Compare at the stride's full width. Narrow only when the
+                // increment fits in the remaining distance.
                 let step = self.stride(stride, &mut setup)?;
+                let ty = self.ty(element)?;
+                let distance = format!("({end} - {start})");
+                let (distance, increment) = if ty == "u64" {
+                    (distance, step.clone())
+                } else {
+                    (format!("{distance}.to_u64()"), format!("{step}.to_{ty}()"))
+                };
                 let cmp = if inclusive { "<=" } else { "<" };
                 setup.push(format!("let {more} = {start} {cmp} {end}"));
                 steps.push(format!("let {binder} = {start}"));
                 steps.push(format!(
-                    "if {step} {cmp} ({end} - {start}) {{ {start} += {step} }} else {{ {more} = false }}"
+                    "if {step} {cmp} {distance} {{ {start} += {increment} }} else {{ {more} = false }}"
                 ));
                 more
             } else if inclusive {

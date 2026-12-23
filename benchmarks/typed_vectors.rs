@@ -247,6 +247,42 @@ fn cycles() {
     }
 }
 
+fn vector_edits() {
+    use the_algorithms_rust::{compression::move_to_front_encode, math::amicable_pairs_under_n};
+    for (i, text) in [
+        "",
+        "aaaa",
+        "banana",
+        "abracadabra",
+        "ÿéAÿ",
+        "水abc水",
+        "abcabcabc",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("test \"Move to front {i}\" {{");
+        println!("    let encoded = move_to_front_encode({text:?})");
+        vector("encoded", &move_to_front_encode(text));
+        println!("}}");
+    }
+    for n in [0, 1, 6, 219, 220, 284, 285, 1211, 1300] {
+        println!("test \"Amicable numbers below {n}\" {{");
+        if let Some(pairs) = amicable_pairs_under_n(n) {
+            println!("    match amicable_pairs_under_n({n}) {{");
+            println!("    .Some(pairs) => {{");
+            println!("        assert pairs.len() == {}", pairs.len());
+            for (i, (a, b)) in pairs.iter().enumerate() {
+                println!("        assert pairs[{i}].0 == {a} && pairs[{i}].1 == {b}");
+            }
+            println!("    }}, .None => {{ assert false }} }}");
+        } else {
+            println!("    assert amicable_pairs_under_n({n}).is_none()");
+        }
+        println!("}}");
+    }
+}
+
 fn primes() {
     use the_algorithms_rust::math::{prime_check, prime_numbers};
     println!("test \"Primality\" {{");
@@ -275,6 +311,7 @@ fn primes() {
 }
 
 pub fn compare() {
+    vector_edits();
     primes();
     let cipher = HillCipher {
         encrypt_key: vec![],
