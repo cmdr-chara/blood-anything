@@ -52,6 +52,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     pub fn new(program: &'a Program<'tcx>, id: DefId) -> Self {
         let tcx = program.types.tcx;
         let mut origins = HashMap::new();
+        let mut bindings = HashMap::new();
         let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
         for (i, param) in tcx
             .hir_body_owned_by(id.expect_local())
@@ -59,10 +60,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .iter()
             .enumerate()
         {
-            if let PatKind::Binding(_, key, _, _) = param.pat.kind
-                && sig.inputs()[i].is_ref()
-            {
-                origins.insert(key, i);
+            if let PatKind::Binding(_, key, _, _) = param.pat.kind {
+                bindings.insert(key, program.functions[&id].params[i].0.clone());
+                if sig.inputs()[i].is_ref() {
+                    origins.insert(key, i);
+                }
             }
         }
         Self {
@@ -71,7 +73,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             id,
             check: tcx.typeck(id.expect_local()),
             effects: program.functions[&id].effects.clone(),
-            bindings: HashMap::new(),
+            bindings,
             origins,
             calls: Vec::new(),
             in_closure: false,
@@ -95,9 +97,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // Expanded macros can have distinct bindings with identical spelling.
+    // Use the resolved binding id for both declarations and their uses.
+    fn local_name(&self, key: hir::HirId) -> String {
+        let mut name = format!("{}_ba{}", self.tcx.hir_name(key), key.local_id.as_u32());
+        while self.program.functions[&self.id]
+            .params
+            .iter()
+            .any(|(p, _)| *p == name)
+        {
+            name.push('_');
+        }
+        name
+    }
+
     fn pattern(&self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
-            PatKind::Binding(_, _, name, None) => Ok(ident(name)),
+            PatKind::Binding(_, key, _, None) => Ok(self.local_name(key)),
             PatKind::Wild => Ok("_".into()),
             PatKind::Ref(p, ..) => self.pattern(p),
             PatKind::TupleStruct(ref path, [inner], _) => {
@@ -220,7 +236,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .bindings
                 .get(&id)
                 .cloned()
-                .unwrap_or_else(|| ident(self.tcx.hir_name(id)))),
+                .unwrap_or_else(|| self.local_name(id))),
             Res::Def(hir::def::DefKind::Ctor(..), id) => {
                 let parent = self.tcx.parent(id);
                 let name = self.ty(self.check.expr_ty(e))?;
@@ -413,8 +429,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
                         {
                             match inner.kind {
-                                PatKind::Binding(hir::BindingMode::NONE, key, name, None) => {
-                                    self.bindings.insert(key, format!("{}.value", ident(name)));
+                                PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
+                                    self.bindings
+                                        .insert(key, format!("{}.value", self.local_name(key)));
                                 }
                                 PatKind::Wild => (),
                                 _ => return Err("destructured error".into()),

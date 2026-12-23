@@ -101,6 +101,15 @@ pub fn good(x: i32) -> i32 { crate::helper(x) }
         self.assertEqual(report["verified_symbols"], ["good"])
         self.assertTrue(report["needs_port"])
 
+    def test_hygienic_locals(self):
+        source = self.root / "locals.rs"
+        source.write_text("""
+macro_rules! add { ($v:expr) => {{ let x = 2; x + $v }}; }
+pub fn hygiene(x: i32) -> i32 { add!(x) }
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["verified_symbols"], ["hygiene"])
+
     def test_mutable_dispatch_restores_payload_on_error(self):
         source = self.root / "dispatch.rs"
         source.write_text("""
