@@ -94,7 +94,8 @@ pub fn unsupported(n: i32) -> i32 { unsafe { std::ptr::read(&n) } }
         source = self.root / "partial.rs"
         source.write_text("""
 pub fn broken(x: i32) -> i32 { x.checked_add(1).unwrap() }
-pub fn good(mut x: i32) -> i32 { x += 1; x }
+fn helper(mut x: i32) -> i32 { x += 1; x }
+pub fn good(x: i32) -> i32 { crate::helper(x) }
 """)
         report, _ = self.translate(source, self.root / "port", "--verify", "--edition", "2021")
         self.assertEqual(report["verified_symbols"], ["good"])

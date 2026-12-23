@@ -92,10 +92,20 @@ def translate(args, verify):
             bridge.generate(source, pkg, interface=exports, batch=args.batch or args.bench)
             (pkg / "module.blood").write_text(header + "\n\n".join(definitions) + "\n")
             (pkg / "port.blood").write_text(header + "\n\n".join(public) + "\n")
+            # Compile the same crate root used for HIR analysis. Nesting it in
+            # the harness changes crate:: paths and macro visibility.
+            compiler = ("rustup", "run", TOOLCHAIN, "rustc")
+            library = stage / "libba_input.rlib"
+            subprocess.run(
+                [*compiler, "--edition", args.edition, "--crate-name", "ba_input",
+                 "--crate-type", "rlib", "-C", "overflow-checks=yes",
+                 *(["-O"] if args.bench else []), "-", "-o", library],
+                input=original, cwd=source.parent, check=True, timeout=120,
+            )
             verify(
-                pkg, original.decode(), exports, args.count, args.seed,
-                bench=args.bench, edges=args.edges, workspace=True, edition=args.edition,
-                compiler=("rustup", "run", TOOLCHAIN, "rustc"),
+                pkg, "pub use ba_input::*;", exports, args.count, args.seed,
+                bench=args.bench, edges=args.edges, edition=args.edition,
+                compiler=(*compiler, "--extern", f"ba_input={library}"),
             )
         else:
             pkg.mkdir()
