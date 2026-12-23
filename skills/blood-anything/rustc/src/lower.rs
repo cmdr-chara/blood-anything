@@ -169,7 +169,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
-    fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
+    fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
         if !matches!(b.rules, hir::BlockCheckMode::DefaultBlock) {
             return Err("unsafe block".into());
         }
@@ -258,6 +258,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 StmtKind::Item(_) => (),
             }
         }
+        Ok(lines)
+    }
+
+    fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
+        let mut lines = self.statement_lines(b)?;
         if let Some(tail) = b.expr {
             lines.push(self.expr(tail)?);
         }
@@ -526,7 +531,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 Ok(format!("{name} {{ {} }}", entries.join(", ")))
             }
-            E::Call(fun, args) => self.call(e, fun, args),
+            E::Call(fun, args) => self.with_callee(fun, |lower| lower.call(e, fun, args)),
             E::MethodCall(_, receiver, args, _) => self.method(e, receiver, args),
             E::Match(head, arms, MatchSource::ForLoopDesugar) => self.for_loop(head, arms),
             E::Match(head, _, MatchSource::TryDesugar(_)) => {

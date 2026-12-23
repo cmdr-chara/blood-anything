@@ -161,6 +161,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("match {mode}{receiver} {{ {} }}", cases.join(", ")))
     }
 
+    // A resolved FnDef identifies the target, but evaluating its expression
+    // can still have effects. Rust runs those before evaluating any argument.
+    pub(super) fn with_callee(
+        &mut self,
+        mut fun: &'tcx Expr<'tcx>,
+        emit: impl FnOnce(&mut Self) -> Code,
+    ) -> Code {
+        let mut lines = Vec::new();
+        while let E::Block(body, None) = fun.kind {
+            lines.extend(self.statement_lines(body)?);
+            fun = body.expr.ok_or("missing callee")?;
+        }
+        if !matches!(fun.kind, E::Path(_)) {
+            return Err("computed callee".into());
+        }
+        let call = emit(self)?;
+        if lines.is_empty() {
+            return Ok(call);
+        }
+        lines.push(call);
+        Ok(block(&lines))
+    }
+
     pub(super) fn call(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -317,7 +340,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.def_path_str(callee) == "std::env::var"
         {
             self.effects.needs.insert("std.sys.Env".into());
-            return Ok(format!("std.sys.Env.var({})", self.expr(key)?));
+            return self.with_callee(fun, |lower| {
+                Ok(format!("std.sys.Env.var({})", lower.expr(key)?))
+            });
         }
         let adt = ty.ty_adt_def().map(|def| def.did());
         if matches!(name, "is_ok" | "is_err")
@@ -330,7 +355,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(tr) = tcx.trait_of_assoc(callee)
             && tcx.is_diagnostic_item(sym::TryFrom, tr)
         {
-            let fits = self.integer_fits(value, dest)?;
+            let fits = self.with_callee(fun, |lower| lower.integer_fits(value, dest))?;
             return Ok(if name == "is_err" {
                 format!("!({fits})")
             } else {

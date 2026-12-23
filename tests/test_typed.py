@@ -538,6 +538,33 @@ fn side_effect(x: i32) {
         self.assertTrue(items["side_effect"]["todo"])
         self.assertIn("assert ", (port / "port.blood").read_text())
 
+    def test_callee_effects_before_conversion_arguments(self):
+        source = self.root / "callee.rs"
+        source.write_text("""
+pub fn ok(n: i32) -> i32 {
+    let mut k = 1;
+    let fits = ({ k += 10; u8::try_from })(n).is_ok();
+    k + fits as i32
+}
+pub fn err(n: i32) -> i32 {
+    let mut k = 1;
+    let failed = ({ k += 2; { k *= 3; i8::try_from } })({ k += 1; n }).is_err();
+    k + failed as i32
+}
+fn identity(n: i32) -> i32 { n }
+pub fn direct(n: i32) -> i32 {
+    let mut k = n & 15;
+    ({ k += 1; identity })(k)
+}
+fn computed(n: i32) -> bool {
+    let mut k = 0;
+    (if n > 0 { k += 1; i8::try_from } else { i8::try_from })(k).is_ok()
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["ok", "err", "direct"])
+        self.assertIn("computed callee", items["computed"]["todo"])
+
     def test_assertions_and_pointer_width_shifts(self):
         source = self.root / "assertions.rs"
         source.write_text("""
