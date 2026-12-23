@@ -1,4 +1,5 @@
 // The helper script adds the private algorithms from the pinned Rust checkout.
+use std::cmp::{max, min};
 use the_algorithms_rust::{
     conversions::{PressureUnit, WeightUnit},
     general::HuffmanEncoding,
@@ -76,14 +77,180 @@ fn patterns() {
         println!("test \"Pattern {i}\" {{");
         println!("    let text: Vec<u32> = {:?}", codes(text));
         println!("    let needle: Vec<u32> = {:?}", codes(needle));
-        println!("    let table: Vec<u64> = {table:?}");
+        println!("    let table = build_partial_match_table(needle)");
+        vector("table", &table);
         println!("    let actual = find_pattern(text, needle, table)");
         vector("actual", &expected);
+        let offsets = the_algorithms_rust::string::knuth_morris_pratt(s, pattern);
+        println!("    let offsets = knuth_morris_pratt({s:?}, {pattern:?})");
+        vector("offsets", &offsets);
+        println!("}}");
+    }
+}
+
+fn skipped_values() {
+    for (i, values) in [
+        vec![],
+        vec![42],
+        vec![-4, -1, -8],
+        vec![4, -5, 2, 3, -6, 4],
+        vec![0, 7, 0, 7, -1],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut low = values.first().copied().unwrap_or(0);
+        let mut high = low;
+        println!("test \"Skip first {i}\" {{");
+        println!("    let values: Vec<i32> = {values:?}");
+        println!("    let low: i32 = {low}\n    let high: i32 = {high}");
+        max_min(&values, &mut low, &mut high);
+        println!("    max_min(values, mut low, mut high)");
+        println!("    assert low == {low} && high == {high}");
+        let best = the_algorithms_rust::general::max_sub_array(values);
+        println!("    assert max_sub_array(move values) == {best}");
+        println!("}}");
+    }
+}
+
+fn copies() {
+    for (i, (sub, children)) in [("", vec![]), ("a", vec![1]), ("é𝕊", vec![1, 4, 1])]
+        .into_iter()
+        .enumerate()
+    {
+        println!("test \"Suffix node {i}\" {{");
+        println!("    let children: Vec<u64> = {children:?}");
+        println!("    let node = string__suffix_tree__Node_new({sub:?}, move children)");
+        let node = Node::new(sub.into(), children);
+        println!("    assert node.sub == {:?}", node.sub);
+        vector("node.ch", &node.ch);
+        println!("}}");
+    }
+    for (i, (s, w, a, b)) in [
+        ("", "", 0, 0),
+        ("a", "", 0, 0),
+        ("b", "a", 0, 0),
+        ("aaaaab", "a", 0, 0),
+        ("xé𝕊é𝕊", "yé𝕊", 1, 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let text: Vec<_> = s.chars().collect();
+        let window: Vec<_> = w.chars().collect();
+        let len = LZ77Compressor::match_length_from_index(&text, &window, a, b);
+        let codes = |chars: Vec<char>| chars.into_iter().map(u32::from).collect::<Vec<_>>();
+        println!("test \"LZ77 window {i}\" {{");
+        println!("    let text: Vec<u32> = {:?}", codes(text));
+        println!("    let window: Vec<u32> = {:?}", codes(window));
+        println!(
+            "    assert compression__lz77__LZ77Compressor_match_length_from_index(text, window, {a}, {b}) == {len}"
+        );
+        println!("}}");
+    }
+    for n in 0..=3 {
+        let matrix: Vec<_> = (0..n * n).map(|i| i as f64 - 1.25).collect();
+        let eigen: Vec<_> = (0..n).map(|i| i as f64 + 0.5).collect();
+        let actual = deflate_matrix(&matrix, &eigen, 1.5, n);
+        println!("test \"Deflate matrix {n}\" {{");
+        println!("    let matrix: Vec<f64> = {matrix:?}");
+        println!("    let eigen: Vec<f64> = {eigen:?}");
+        println!("    let result = deflate_matrix(matrix, eigen, 1.5, {n})");
+        println!("    assert result.len() == {}", actual.len());
+        for (j, value) in actual.iter().enumerate() {
+            println!("    assert result[{j}].to_bits() == {}", value.to_bits());
+            println!(
+                "    assert matrix[{j}].to_bits() == {}",
+                matrix[j].to_bits()
+            );
+        }
+        println!("}}");
+    }
+}
+
+fn cycles() {
+    let graph = "backtracking__hamiltonian_cycle__Graph";
+    for (i, (matrix, start)) in [
+        (vec![], 0),
+        (vec![vec![true, false]], 0),
+        (vec![vec![true]], 1),
+        (vec![vec![false]], 0),
+        (vec![vec![true]], 0),
+        (vec![vec![false, true], vec![false, false]], 0),
+        (vec![vec![false, true], vec![true, false]], 1),
+        (
+            vec![
+                vec![false, true, true],
+                vec![true, false, false],
+                vec![false, true, false],
+            ],
+            0,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("test \"Hamiltonian cycle {i}\" {{");
+        println!("    let matrix: Vec<Vec<bool>> = {matrix:?}");
+        let expected =
+            the_algorithms_rust::backtracking::find_hamiltonian_cycle(matrix.clone(), start);
+        println!("    match (try find_hamiltonian_cycle(move matrix, {start})) {{");
+        match expected {
+            Ok(Some(path)) => {
+                println!("        .Ok(.Some(path)) => {{");
+                vector("path", &path);
+                println!("        }},");
+            }
+            Ok(None) => println!("        .Ok(.None) => {{}},"),
+            Err(error) => println!(
+                "        .Err(e) => {{ match e.value {{ .{error:?} => {{}}, _ => {{ assert false }} }} }},"
+            ),
+        }
+        println!("        _ => {{ assert false }}\n    }}");
+        if let Ok(g) = Graph::new(matrix)
+            && start < g.num_vertices()
+        {
+            println!(
+                "    let g = Graph {{ adjacency_matrix: {:?} }}",
+                g.adjacency_matrix
+            );
+            let mut path = vec![None; g.num_vertices()];
+            let mut visited = vec![false; g.num_vertices()];
+            path[0] = Some(start);
+            visited[start] = true;
+            println!("    let visited: Vec<bool> = {visited:?}");
+            println!(
+                "    let path: Vec<Option<u64>> = [{}]",
+                path.iter()
+                    .map(|v| format!("Option<u64>.{v:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            for v in 0..g.num_vertices() {
+                let safe = g.is_safe(v, &visited, &path, 1);
+                println!("    assert {graph}_is_safe(g, {v}, visited, path, 1) == {safe}");
+            }
+            let found = g.hamiltonian_cycle_util(&mut path, &mut visited, 1);
+            println!(
+                "    assert {graph}_hamiltonian_cycle_util(g, mut path, mut visited, 1) == {found}"
+            );
+            vector("visited", &visited);
+            for (j, step) in path.iter().enumerate() {
+                if let Some(vertex) = step {
+                    println!("    assert path[{j}].unwrap_or(999) == {vertex}");
+                } else {
+                    println!("    assert path[{j}].is_none()");
+                }
+            }
+        }
         println!("}}");
     }
 }
 
 pub fn compare() {
+    cycles();
+    skipped_values();
+    copies();
     constructors();
     patterns();
     println!("test \"Harmonic series\" {{");

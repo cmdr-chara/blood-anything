@@ -336,6 +336,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("if {x} {op} {y} {{ {x} }} else {{ {y} }}"),
             ]));
         }
+        if let [arg] = args
+            && self.is_option_unwrap(id)
+        {
+            let recv = self.expr(arg)?;
+            return self.unwrap_option(self.check.expr_ty(e), &recv);
+        }
         if let [needle, haystack] = args
             && !id.is_local()
             && tcx.crate_name(id.krate).as_str() == "memchr"
@@ -457,6 +463,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.invoke(target, &args.iter().collect::<Vec<_>>(), None)
     }
 
+    pub(super) fn is_option_unwrap(&self, id: DefId) -> bool {
+        let tcx = self.tcx;
+        !id.is_local()
+            && tcx.item_name(id).as_str() == "unwrap"
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                tcx.type_of(imp)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::Option))
+            })
+    }
+
+    pub(super) fn unwrap_option(&self, value: Ty<'tcx>, receiver: &str) -> Code {
+        if self.program.types.borrowed(value) || !self.program.types.is_copy(value) {
+            return Err("non-Copy or borrowed Option payload".into());
+        }
+        // Match evaluates the receiver once. A missing value traps in Blood.
+        Ok(format!(
+            "(match {receiver} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
+        ))
+    }
+
     pub(super) fn method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -554,7 +584,33 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let option = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::Option));
+        if option && self.is_option_unwrap(id) {
+            let recv = self.expr(receiver)?;
+            return self.unwrap_option(self.check.expr_ty(e), &recv);
+        }
         let vector = is(sym::Vec);
+        if name == "to_vec"
+            && args.is_empty()
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+            && let Some(imp) = tcx.impl_of_assoc(id)
+            && tcx
+                .type_of(imp)
+                .instantiate_identity()
+                .skip_normalization()
+                .is_slice()
+        {
+            let (element, method) = match ty.kind() {
+                ty::Slice(elem) | ty::Array(elem, _) => (*elem, "to_vec"),
+                ty::Adt(_, params) if vector => (params.type_at(0), "clone"),
+                _ => return Err("custom to_vec receiver".into()),
+            };
+            if !element.is_numeric() && !element.is_bool() && !element.is_char() {
+                return Err("to_vec element".into());
+            }
+            return Ok(format!("({}).{method}()", self.expr(receiver)?));
+        }
         let text = ty.is_str() || adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::String));
         if text
             && name == "to_string"

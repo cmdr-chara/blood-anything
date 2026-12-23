@@ -252,13 +252,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .trait_of_assoc(id)
                 .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
             {
-                let before_args =
-                    before_args || op.as_str() == "zip" || self.captures_by_value(args);
+                let before_args = before_args
+                    || matches!(op.as_str(), "zip" | "skip")
+                    || self.captures_by_value(args);
                 let (source, indexable) = self.pipeline(recv, before_args, setup, steps, item)?;
                 match (op.as_str(), args) {
                     ("copied", []) => return Ok((source, indexable)),
                     ("map", [f]) => {
-                        let mapped = self.closure(f, &[item], setup)?;
+                        let mapped = if let E::Path(_) = f.kind
+                            && let ty::FnDef(fun, params) = *self.check.expr_ty(f).kind()
+                            && self.is_option_unwrap(fun)
+                        {
+                            self.unwrap_option(params.skip_binder().type_at(0), item)?
+                        } else {
+                            self.closure(f, &[item], setup)?
+                        };
                         *item = format!("baMapped{}", x.hir_id.local_id.as_u32());
                         steps.push(format!("let {item} = {mapped}"));
                     }
@@ -277,6 +285,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                         // Advance before downstream adapters, even if one rejects the pair.
                         steps.push(format!("{count} += 1"));
                         *item = pair;
+                    }
+                    ("skip", [count]) => {
+                        let n = x.hir_id.local_id.as_u32();
+                        let remaining = self.unique_local(format!("baSkip{n}"));
+                        setup.push(format!("let {remaining}: u64 = {}", self.expr(count)?));
+                        steps.push(format!(
+                            "if {remaining} > 0 {{\n    {remaining} -= 1\n    continue\n}}"
+                        ));
                     }
                     ("zip", [other]) => {
                         if !indexable {

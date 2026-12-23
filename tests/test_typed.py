@@ -439,10 +439,89 @@ pub fn unsupported(n: i32) -> i32 { unsafe { std::ptr::read(&n) } }
             self.assertIn("blocked by unsupported", items["caller"]["todo"])
             self.assertIn("// TODO inner::unsupported", (port / "port.blood").read_text())
 
+    def test_copy_and_skip(self):
+        source = self.root / "copy_skip.rs"
+        source.write_text("""
+fn copy_slice(x: &[u32]) -> Vec<u32> { x.to_vec() }
+pub fn copies(x: u32) -> u32 {
+    let mut calls = 0;
+    let original = ({ calls += 1; [x, calls] }).to_vec();
+    let mut a = original.to_vec();
+    let mut b = copy_slice(&original);
+    a[0] = 0;
+    b[1] = 0;
+    b.push(x);
+    original[0].wrapping_add(b[2]) ^ (original[1] * 10 + calls * 100 + a[1])
+}
+pub fn skipped(x: u32) -> u32 {
+    let mut state = 1;
+    let total = ({ state += 2; [state, 4, 5, 6] }).into_iter()
+        .skip({ state *= 3; (x % 6) as usize })
+        .enumerate().map(|(i, v)| v + i as u32).sum::<u32>();
+    state * 100 + total
+}
+pub fn filtered(x: u32) -> u32 {
+    let mut seen = 0;
+    let count = (0..8).map(|n| { seen += 1; n }).filter(|n| n % 2 == 0)
+        .skip(x as usize).skip(1).count();
+    seen * 100 + count as u32
+}
+fn generic<T: Copy>(x: &[T]) -> Vec<T> { x.to_vec() }
+fn strings(x: &[String]) -> Vec<String> { x.to_vec() }
+struct Data([u32; 2]);
+impl std::ops::Deref for Data {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] { &self.0 }
+}
+fn custom(x: Data) -> Vec<u32> { x.to_vec() }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["copies", "skipped", "filtered"])
+        self.assertEqual(report["verified_samples"], 96)
+        for name in ["strings", "generic", "custom"]:
+            self.assertIn("to_vec", items[name]["todo"])
+
+    def test_option_unwrap(self):
+        source = self.root / "unwrap.rs"
+        source.write_text("""
+pub fn present(x: u32) -> u32 {
+    let mut n = 0;
+    let item = ({ n += 1; Some(x) }).unwrap();
+    item ^ n
+}
+pub fn mapped(x: u32) -> u32 {
+    [Some(x), Some(1)].into_iter().map(Option::unwrap).fold(0, |a,b| a ^ b)
+}
+pub fn direct(x: u32) -> u32 {
+    let mut order = 0;
+    let v = ({ order += 1; Option::unwrap })({ order *= 3; Some(x) });
+    order ^ v
+}
+fn callback(x: u32) -> u32 {
+    [Some(x)].into_iter().map({ let _ = x; Option::unwrap }).sum()
+}
+fn increment(x: u32) -> u32 { x.checked_add(1).unwrap() }
+fn missing(x: Option<Vec<u32>>) -> Vec<u32> { x.unwrap() }
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["present", "mapped", "direct"])
+        self.assertEqual(report["verified_samples"], 96)
+        self.assertIn("iterator callback", items["callback"]["todo"])
+        self.assertIn("non-Copy", items["missing"]["todo"])
+        (port / "unwrap_test.blood").write_text("""namespace baport
+test "some" { assert increment(0) == 1 }
+test "none" { let ignored = increment(4294967295) }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=1", result.stdout + result.stderr)
+        self.assertIn("assertion_failed", result.stdout + result.stderr)
+
     def test_partial_port_verifies_only_supported_exports(self):
         source = self.root / "partial.rs"
         source.write_text("""
-pub fn broken(x: i32) -> i32 { x.checked_add(1).unwrap() }
+pub fn broken(x: i32) -> i32 { x.checked_add(1).expect("overflow") }
 fn helper(mut x: i32) -> i32 { x += 1; x }
 pub fn good(x: i32) -> i32 { crate::helper(x) }
 """)

@@ -13,6 +13,13 @@ alg="$src/Rust/src"
 {
   sed -n '/^fn echelon(/,/^}/p' "$alg/math/gaussian_elimination.rs"
   sed -n '/^fn build_partial_match_table(/,/^}/p; /^fn find_pattern(/,/^}/p' "$alg/string/knuth_morris_pratt.rs"
+  sed '/^#\[cfg(test)\]/,$d; /^\/\/!/d' "$alg/backtracking/hamiltonian_cycle.rs"
+  sed -n '/^fn max_min(/,/^}/p' "$alg/sorting/bingo_sort.rs"
+  sed -n '/^fn deflate_matrix(/,/^}/p' "$alg/machine_learning/principal_component_analysis.rs"
+  sed -n '/^pub struct Node {/,/^}/p; /^impl Node {/,/^}/p' "$alg/string/suffix_tree.rs"
+  echo 'struct LZ77Compressor; impl LZ77Compressor {'
+  sed -n '/^    fn match_length_from_index(/,/^    }$/p' "$alg/compression/lz77.rs"
+  echo '}'
 } >> "$probe/src/typed_vectors.rs"
 {
   sed -n '/^fn is_asc_arr</,/^}/p' "$alg/searching/binary_search.rs"

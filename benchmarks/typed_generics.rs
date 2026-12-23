@@ -866,6 +866,10 @@ fn levels() {
     println!("}}");
     println!("test \"Severity steps and cross-type comparisons\" {{");
     for level in log::Level::iter() {
+        let converted = level.to_level_filter();
+        println!(
+            "    assert match Level_to_level_filter(Level.{level:?}) {{ .{converted:?} => true, _ => false }}"
+        );
         let up = level.increment_severity();
         let down = level.decrement_severity();
         println!(
