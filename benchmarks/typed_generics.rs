@@ -50,7 +50,21 @@ fn size_hints() {
     }
 }
 
+mod marker {
+    include!("marker.rs");
+
+    pub fn compare() {
+        let marker = MapSpecialCaseFnInto::<i32>(PhantomData).clone();
+        let PhantomData = marker.0;
+        println!("test \"Cloned conversion marker\" {{");
+        println!("    let marker = MapSpecialCaseFnInto<i32> {{ field0: () }}");
+        println!("    assert adaptors__map__MapSpecialCaseFnInto_U__clone(marker).field0 == ()");
+        println!("}}");
+    }
+}
+
 fn either_or_both() {
+    marker::compare();
     size_hints();
     let cases: [EitherOrBoth<i32, u32>; 3] = [Left(-7), Right(42), Both(1, 2)];
     let prefix = "either_or_both__EitherOrBoth_A__B__";
@@ -107,7 +121,84 @@ fn either_or_both() {
 
 #[allow(dead_code)]
 mod pixels {
+    fn image_buffers() {
+        use image::{GenericImageView, ImageBuffer, metadata::Cicp};
+        let prefix = "images__buffer__ImageBuffer_P__Container__";
+        for (width, height) in [(1, 2), (2, 1)] {
+            let data = [1u8, 2, 3, 4, 5, 6];
+            let mut image = ImageBuffer::<Rgb<u8>, _>::from_raw(width, height, &data[..]).unwrap();
+            println!("test \"RGB buffer {width} by {height}\" {{");
+            println!("    let srgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+            println!("    let img = ImageBuffer<Rgb<u8>, [u8; 6]> {{ width: {width}, height: {height}, color: srgb, data: {data:?}, _phantom: () }}");
+            println!("    assert {prefix}width(img) == {}", image.width());
+            println!("    assert {prefix}height(img) == {}", image.height());
+            for (suffix, (w, h)) in [("", image.dimensions()), ("_2", GenericImageView::dimensions(&image))] {
+                println!("    let dims{suffix} = {prefix}dimensions{suffix}(img)");
+                println!("    assert dims{suffix}.0 == {w} && dims{suffix}.1 == {h}");
+            }
+            image.set_rgb_primaries(CicpColorPrimaries::Rgb2020);
+            println!("    {prefix}set_rgb_primaries(mut img, .Rgb2020)");
+            println!("    assert match img.color.primaries {{ .{:?} => true, _ => false }}", image.color_space().primaries);
+            image.set_transfer_function(CicpTransferCharacteristics::Linear);
+            println!("    {prefix}set_transfer_function(mut img, .Linear)");
+            println!("    assert match img.color.transfer {{ .{:?} => true, _ => false }}", image.color_space().transfer);
+            let color = |c: Cicp| CicpRgb {
+                primaries: c.primaries,
+                transfer: c.transfer,
+                luminance: DerivedLuminance::NonConstant,
+            };
+            let mut buffer = ColorBuffer { color: color(image.color_space()) };
+            buffer.set_rgb_color_space(color(Cicp::SRGB));
+            println!("    {prefix}set_rgb_color_space(mut img, srgb)");
+            println!("    assert match img.color.primaries {{ .{:?} => true, _ => false }}", buffer.color.primaries);
+            println!("    assert match img.color.transfer {{ .{:?} => true, _ => false }}", buffer.color.transfer);
+            let DerivedLuminance::NonConstant = buffer.color.luminance else { unreachable!() };
+            println!("    assert match img.color.luminance {{ .NonConstant => true, _ => false }}");
+            println!("    let raw = {prefix}into_raw(move img)");
+            for (i, value) in image.into_raw().iter().enumerate() {
+                println!("    assert raw[{i}] == {value}");
+            }
+            println!("}}");
+            let layout = image::flat::SampleLayout::row_major_packed(3, width, height);
+            let mut flat = image::FlatSamples { samples: data, layout, color_hint: None };
+            for name in ["View", "ViewMut"] {
+                let prefix = format!("images__flat__{name}_Buffer__P__");
+                println!("test \"{name} {width} by {height}\" {{");
+                println!("    let layout = SampleLayout {{ channels: 3, channel_stride: 1, width: {width}, width_stride: 3, height: {height}, height_stride: {} }}", layout.height_stride);
+                println!("    let flat = FlatSamples_2<[u8; 6]> {{ samples: {data:?}, layout: layout, color_hint: .None }}");
+                println!("    let v = {name}<[u8; 6], Rgb<u8>> {{ inner: flat, phantom: () }}");
+                let ((w, h), length, inner) = if name == "View" {
+                    let v = flat.as_view::<Rgb<u8>>().unwrap();
+                    let (sx, sy) = ViewLayout { inner: flat.clone() }.strides_wh();
+                    println!("    let strides = {prefix}strides_wh(v)");
+                    println!("    assert strides.0 == {sx} && strides.1 == {sy}");
+                    (v.dimensions(), v.min_length(), v.into_inner())
+                } else {
+                    let v = flat.as_view_mut::<Rgb<u8>>().unwrap();
+                    let dims = v.dimensions();
+                    let len = v.min_length();
+                    let inner = v.into_inner();
+                    (dims, len, image::FlatSamples { samples: &*inner.samples, layout: inner.layout, color_hint: inner.color_hint })
+                };
+                println!("    let dims = {prefix}dimensions(v)");
+                println!("    assert dims.0 == {w} && dims.1 == {h}");
+                println!("    assert {prefix}min_length(v) == {length}");
+                println!("    let inner = {prefix}into_inner(move v)");
+                assert!(inner.color_hint.is_none());
+                println!("    assert inner.color_hint.is_none()");
+                for (i, value) in inner.samples.iter().enumerate() {
+                    println!("    assert inner.samples[{i}] == {value}");
+                }
+                let l = inner.layout;
+                println!("    assert inner.layout.width == {} && inner.layout.height == {} && inner.layout.channels == {}", l.width, l.height, l.channels);
+                println!("    assert inner.layout.width_stride == {} && inner.layout.height_stride == {} && inner.layout.channel_stride == {}", l.width_stride, l.height_stride, l.channel_stride);
+                println!("}}");
+            }
+        }
+    }
+
     fn layouts() {
+        image_buffers();
         use image::{flat::SampleLayout, FlatSamples};
         for (i, (width, stride)) in [(3, 9), (0, 0), (2, 0), (1, usize::MAX - 2), (2, usize::MAX)].into_iter().enumerate() {
             let layout = SampleLayout {
@@ -460,7 +551,43 @@ fn schedules() {
     }
 }
 
+mod haar {
+    include!("haar.rs");
+
+    pub fn compare() {
+        use HaarFeatureType::*;
+        for feature_type in [TwoRegionHorizontal, TwoRegionVertical, ThreeRegionHorizontal, ThreeRegionVertical, FourRegion] {
+            let shape = feature_type.shape();
+            let block_size = Size::<Pixels>::new(4, 7);
+            let size = feature_size(feature_type, block_size);
+            let feature = HaarFeature { sign: Sign::Positive, feature_type, block_size, left: 10, top: 20 };
+            let (x, y) = feature.block_boundary(shape.width, shape.height);
+            println!("test \"Haar geometry {feature_type:?}\" {{");
+            println!("    let kind = HaarFeatureType.{feature_type:?}");
+            println!("    let block = haar__Size_T__new<Pixels>(4, 7)");
+            println!("    let shape = haar__HaarFeatureType_shape(kind)");
+            println!("    let size = feature_size(kind, block)");
+            for (name, w, h) in [("block", block_size.width, block_size.height), ("shape", shape.width, shape.height), ("size", size.width, size.height)] {
+                println!("    assert {name}.width == {w} && {name}.height == {h}");
+            }
+            println!("    let f = HaarFeature {{ sign: .Positive, feature_type: kind, block_size: block, left: 10, top: 20 }}");
+            for (method, expected) in [
+                ("blocks_wide", feature.blocks_wide()),
+                ("blocks_high", feature.blocks_high()),
+                ("block_width", feature.block_width()),
+                ("block_height", feature.block_height()),
+            ] {
+                println!("    assert haar__HaarFeature_{method}(f) == {expected}");
+            }
+            println!("    let point = haar__HaarFeature_block_boundary(f, shape.width, shape.height)");
+            println!("    assert point.0 == {x} && point.1 == {y}");
+            println!("}}");
+        }
+    }
+}
+
 fn points() {
+    haar::compare();
     use imageproc::local_binary_patterns::min_shift;
     use imageproc::union_find::DisjointSetForest;
 

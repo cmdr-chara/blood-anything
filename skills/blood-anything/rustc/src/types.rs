@@ -190,6 +190,9 @@ impl<'tcx> Types<'tcx> {
                 Ok(format!("({})", fields.join(", ")))
             }
             ty::Param(p) if p.name != rustc_span::kw::SelfUpper => Ok(ident(p.name)),
+            // The enclosing ADT retains its generic arguments. The marker
+            // itself has one possible value and carries no runtime data.
+            ty::Adt(def, _) if def.is_phantom_data() => Ok("()".into()),
             ty::Adt(def, args) => {
                 let id = def.did();
                 if tcx.is_lang_item(id, crate::LangItem::String) {

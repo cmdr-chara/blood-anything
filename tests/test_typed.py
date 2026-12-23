@@ -35,6 +35,32 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_phantom_fields_keep_the_enclosing_type(self):
+        source = self.root / "markers.rs"
+        source.write_text("""
+use std::marker::PhantomData;
+struct Quantity<Unit> { value: i32, unit: PhantomData<Unit> }
+fn quantity<T>(value: i32) -> Quantity<T> {
+    Quantity { value, unit: PhantomData }
+}
+pub fn units(x: i32) -> i32 {
+    let a = quantity::<u8>(x);
+    let b = quantity::<u16>(42);
+    a.value ^ b.value
+}
+mod custom {
+    pub struct PhantomData(pub i32);
+}
+pub fn ordinary(x: i32) -> i32 { custom::PhantomData(x).0 }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["units", "ordinary"])
+        self.assertEqual(report["verified_samples"], 64)
+        code = (port / "port.blood").read_text()
+        self.assertIn("Quantity<u8>", code)
+        self.assertIn("Quantity<u16>", code)
+
     def test_transitive_specializations_and_recursion(self):
         source = self.root / "instances.rs"
         source.write_text("""

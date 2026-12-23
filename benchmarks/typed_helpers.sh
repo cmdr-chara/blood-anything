@@ -8,6 +8,18 @@ cp benchmarks/typed_generics.rs "$probe/src/main.rs"
 cp benchmarks/typed_vectors.rs "$probe/src/"
 cp "$src"/regex/src/find_byte.rs "$probe/src/"
 cp "$src"/itertools/src/size_hint.rs "$probe/src/"
+{
+  echo 'use std::marker::PhantomData;'
+  sed -n '/^pub struct MapSpecialCaseFnInto</p; /^impl<U> Clone for MapSpecialCaseFnInto<U>/,/^}/p' "$src/itertools/src/adaptors/map.rs"
+} > "$probe/src/marker.rs"
+{
+  echo 'use std::marker::PhantomData;'
+  haar="$src/imageproc/src/haar.rs"
+  sed -n '/^#\[derive/,$p' "$haar" | sed '/^impl HaarFeature {$/,$d'
+  echo 'impl HaarFeature {'
+  sed -n '/^    fn block_boundary(/,/^}$/p; /^fn feature_size(/,/^}$/p' "$haar"
+  sed -n '/^#\[derive(.*PartialOrd, Ord)/,$p' "$haar" | sed '/^fn block_sizes(/,$d'
+} > "$probe/src/haar.rs"
 awk '
   /^    fn size_hint\(left: SizeHint, right: SizeHint\) -> SizeHint \{/ {
     sub(/fn size_hint/, "fn merge_hint_" ++count)
@@ -27,6 +39,14 @@ sed -n '/^pub fn compute_suffix(/,/^}/p; /^pub fn compute_prefix_match(/,/^}/p' 
 img="$src/image/src"
 {
   echo 'use image::{ColorType, ExtendedColorType, Rgb};'
+  echo 'struct ViewLayout { inner: image::FlatSamples<[u8; 6]> } impl ViewLayout {'
+  sed -n '/^    pub(crate) fn strides_wh(/,/^    }/p' "$img/images/flat.rs"
+  echo '}'
+  echo 'use image::metadata::{CicpColorPrimaries, CicpTransferCharacteristics};'
+  sed -n '/^pub(crate) struct CicpRgb {/,/^}/p; /^pub(crate) enum DerivedLuminance {/,/^}/p' "$img/metadata/cicp.rs"
+  echo 'struct ColorBuffer { color: CicpRgb } impl ColorBuffer {'
+  sed -n '/^    pub(crate) fn set_rgb_color_space(/,/^    }/p' "$img/images/buffer.rs"
+  echo '}'
   sed -n '/^fn overlay_bounds_ext(/,/^}/p' "$img/imageops/mod.rs"
   sed -n '/^pub trait FromPrimitive</,/^}/p; /^impl FromPrimitive<u8> for u16 {/,/^}/p; /^impl FromPrimitive<u16> for u8 {/,/^}/p' "$img/color.rs"
   sed -n '/^pub(crate) fn expand_bits(/,/^}/p' "$img/utils/mod.rs"

@@ -541,6 +541,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .cloned()
                 .unwrap_or_else(|| self.local_name(id))),
             Res::Def(hir::def::DefKind::Ctor(..), id) => {
+                if self.check.expr_ty(e).is_phantom_data() {
+                    return Ok("()".into());
+                }
                 let parent = self.tcx.parent(id);
                 let name = self.ty(self.check.expr_ty(e))?;
                 if self.tcx.def_kind(parent) == hir::def::DefKind::Variant {
