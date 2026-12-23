@@ -63,6 +63,40 @@ test "translated values and mutation" {
 ''')
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_local_generic_structs_and_enums(self):
+        source = self.root / "generic.rs"
+        source.write_text("""
+#[derive(Clone, Copy)]
+struct Point<T> { x: T, y: T }
+#[derive(Clone, Copy)]
+struct Pair { a: Point<i32>, b: Point<i32> }
+#[derive(Clone, Copy)]
+enum Choice<A, B> { Left(A), Right(B) }
+fn replace<T: Copy>(dst: &mut Point<T>, src: &Point<T>) { *dst = *src; }
+fn left<A, B>(item: Choice<A, B>) -> Option<A> {
+    match item { Choice::Left(x) => Some(x), _ => None }
+}
+pub fn points(n: i32) -> i32 {
+    let p = Point { x: n, y: 3 };
+    let mut pair = Pair { a: p, b: Point { x: 1, y: 2 } };
+    replace(&mut pair.b, &p);
+    pair.b.x + pair.a.y
+}
+pub fn choose(n: i32) -> i32 {
+    let item = if n < 0 { Choice::Left(n) } else { Choice::Right(1u32) };
+    left(item).unwrap_or(42)
+}
+fn text(p: Point<String>) -> String { p.x }
+fn borrowed(p: Point<&i32>) -> i32 { *p.x }
+fn add<T: std::ops::AddAssign>(p: &mut Point<T>, x: T) { p.x += x; }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertCountEqual(report["verified_symbols"], ["points", "choose"])
+        self.assertEqual(report["verified_samples"], 64)
+        self.assertIn("non-Copy generic argument", items["text"]["todo"])
+        self.assertIn("borrowed generic argument", items["borrowed"]["todo"])
+        self.assertIn("overloaded compound assignment", items["add"]["todo"])
+
     def test_float_bits_preserve_payloads(self):
         source = self.root / "bits.rs"
         source.write_text("""

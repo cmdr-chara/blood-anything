@@ -19,23 +19,23 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 6.94% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 6,231 bodies (93.06%) as TODOs, including callers of blocked functions. Both `itoa` and `regex` produced only TODOs for functions.
+**The experimental driver generated 8.05% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 6,157 bodies (91.95%) as TODOs, including callers of blocked functions. Both `itoa` and `regex` produced only TODOs for functions.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **We ran zero differential comparisons on the Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **18 Rust/Blood comparisons passed on six methods across two partial Cargo packages.** The other eight packages have no runtime coverage. In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 146 | 1,191 | 10.92% |
-| imageproc | 504 | 45 | 459 | 8.93% |
-| itertools | 914 | 19 | 895 | 2.08% |
+| Rust | 1,337 | 149 | 1,188 | 11.14% |
+| imageproc | 504 | 51 | 453 | 10.12% |
+| itertools | 914 | 41 | 873 | 4.49% |
 | itoa | 26 | 0 | 26 | 0.00% |
 | ryu | 40 | 4 | 36 | 10.00% |
 | regex | 311 | 0 | 311 | 0.00% |
 | log | 81 | 5 | 76 | 6.17% |
-| json | 1,009 | 15 | 994 | 1.49% |
-| image | 1,441 | 75 | 1,366 | 5.20% |
-| libm | 1,033 | 156 | 877 | 15.10% |
-| **Total** | **6,696** | **465** | **6,231** | **6.94%** |
+| json | 1,009 | 22 | 987 | 2.18% |
+| image | 1,441 | 110 | 1,331 | 7.63% |
+| libm | 1,033 | 157 | 876 | 15.20% |
+| **Total** | **6,696** | **539** | **6,157** | **8.05%** |
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -48,6 +48,30 @@ for name in Rust imageproc itertools itoa ryu regex log json image libm; do
     if [ "$name" = libm ]; then crate="$crate/libm"; fi
     python3 skills/blood-anything/scripts/ba.py translate "$crate/Cargo.toml" "port-$name" --rustc
     (cd "port-$name" && blood check)
+done
+~~~
+
+### Generic methods in Cargo packages
+
+The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The six tests compare 18 results. For `itertools`, they exercise `is_left`, `is_right`, `just_left` and `just_right` on all three variants of `EitherOrBoth<i32, u32>`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. This benchmark runs separately from the standalone CLI verifier.
+
+~~~sh
+set -e
+probe=$(mktemp -d)
+mkdir "$probe/src"
+cp benchmarks/typed_generics.rs "$probe/src/main.rs"
+cat > "$probe/Cargo.toml" <<EOF
+[package]
+name = "ba-generics"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+itertools = { path = "$PWD/../clones/itertools" }
+imageproc = { path = "$PWD/../clones/imageproc" }
+EOF
+for name in itertools imageproc; do
+    cargo +nightly-2026-10-01 run --quiet --manifest-path "$probe/Cargo.toml" -- "$name" > "port-$name/generic_test.blood"
+    (cd "port-$name" && blood test)
 done
 ~~~
 

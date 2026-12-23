@@ -261,6 +261,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // A read parameter in Blood is a view. Explicitly copy generic
+    // aggregates before storing them or taking ownership of a match payload.
+    fn value(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        let code = self.expr(e)?;
+        let ty = self.check.expr_ty(e);
+        if let ty::Adt(def, args) = ty.kind()
+            && def.did().is_local()
+            && args.types().next().is_some()
+            && self.program.types.is_copy(ty)
+        {
+            return Ok(format!("({code}).clone()"));
+        }
+        Ok(code)
+    }
+
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(e);
         match e.kind {
@@ -298,7 +313,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 Ok(format!("({lhs} {} {rhs})", op.node.as_str()))
             }
-            E::Assign(x, y, _) => Ok(format!("{} = {}", self.expr(x)?, self.expr(y)?)),
+            E::Assign(x, y, _) => Ok(format!("{} = {}", self.expr(x)?, self.value(y)?)),
+            E::AssignOp(..) if self.check.type_dependent_def_id(e.hir_id).is_some() => {
+                Err("overloaded compound assignment".into())
+            }
             E::AssignOp(op, x, y) => Ok(format!(
                 "{} {} {}",
                 self.expr(x)?,
@@ -411,7 +429,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let subject = if result {
                     self.capture_result(head)?
                 } else {
-                    self.expr(head)?
+                    self.value(head)?
                 };
                 let mut cases = Vec::new();
                 for arm in arms {

@@ -73,10 +73,7 @@ impl Function {
             let mapped = types.blood(ty)?;
             if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                 self.effects.mutable.insert(index);
-            } else if !ty.is_ref()
-                && !ty.has_non_region_param()
-                && !tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, id), ty)
-            {
+            } else if !ty.is_ref() && !types.is_copy(ty) {
                 self.owned.insert(index);
             }
             self.params.push((name, mapped));

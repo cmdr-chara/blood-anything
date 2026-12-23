@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries it emitted 465 of 6,696 active function bodies (6.94%) and left 6,231 TODOs (93.06%). All ten partial packages passed `blood check`, including two with zero generated functions. All ten still require manual work. Runtime equivalence on those libraries remains untested.
+`translate --rustc` is experimental. On ten Rust libraries it emitted 539 of 6,696 active function bodies (8.05%) and left 6,157 TODOs (91.95%). All ten partial packages passed `blood check`, including two with zero generated functions. All ten still require manual work. A separate benchmark compared 18 results from six methods in two partial packages.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 
@@ -28,11 +28,11 @@ Pass a Rust crate root (`--edition 2018`, `2021` or the default `2024`) or a pac
 
 Inspect `translation.json` alongside `port.blood`. Each function records its Rust path, location, generated name, calls, zero-based mutable parameter indices, required services, failures and any blocking reason. The source hash covers the input file, which for Cargo is the manifest. A blocked function produces a TODO comment and blocks its callers. Type diagnostics appear separately in the report. Check `needs_port` even after a successful command.
 
-The driver lowers local structs and enums, simple generic functions restricted to Copy, non-escaping borrows, primitive Cell updates, Option, direct Result calls, matching and compatible `?` propagation. Errors use nominal wrappers with a `value` field. It propagates `mut`, `fails` and service requirements such as `std.sys.Env` through calls. Dispatch on `dyn Trait` uses a closed enum of concrete local implementors. Iteration covers ranges, slices, arrays and vectors with selected adapters and reductions including `filter`, `map`, `sum`, `fold`, `any` and `all`.
+The driver lowers local structs and enums, generic functions and local data types with Copy parameters, non-escaping borrows, primitive Cell updates, Option, direct Result calls, matching and compatible `?` propagation. Errors use nominal wrappers with a `value` field. It propagates `mut`, `fails` and service requirements such as `std.sys.Env` through calls. Dispatch on `dyn Trait` uses a closed enum of concrete local implementors. Iteration covers ranges, slices, arrays and vectors with selected adapters and reductions including `filter`, `map`, `sum`, `fold`, `any` and `all`.
 
 The driver blocks local types with custom `Drop` implementations and types that contain them. Rust can run these destructors on scope exit or early return. Iterator callbacks that produce `Result` also get a TODO because an `Err` can be a regular item in the stream. The driver snapshots owned arrays and scalar `move` captures when constructing an iterator. It evaluates a `fold` seed after the source and adapters, before the final callback. By-value captures of fields and non-scalars, computed borrows that could change before iteration, and reassignable references get TODOs.
 
-Expect manual work for complex aliasing, escaping references, open trait objects, generic data types, async, unsafe code, indirect calls and external APIs. Review ownership, casts, overflow and iterator semantics for the target program. The current integer mapping assumes a 64-bit host.
+Expect manual work for complex aliasing, escaping references, open trait objects, borrowed or non-Copy type arguments, async, unsafe code, indirect calls and external APIs. Review ownership, casts, overflow and iterator semantics for the target program. The current integer mapping assumes a 64-bit host.
 
 Without `--verify`, run `blood check` in the generated package. With `--verify`, use a self-contained Rust file. The harness builds the package and compares eligible numeric public functions at the crate root. Helpers and TODO comments go into `module.blood`. Only `verified_symbols` and `verified_samples` count toward differential coverage. A partial port can pass these comparisons.
 

@@ -1,5 +1,5 @@
 use hir::def_id::DefId;
-use rustc_middle::ty::{self, Ty, TyCtxt, consts::ConstExt};
+use rustc_middle::ty::{self, Ty, TyCtxt, Upcast, consts::ConstExt};
 use rustc_span::sym;
 use std::collections::HashMap;
 
@@ -46,6 +46,28 @@ pub struct Types<'tcx> {
 }
 
 impl<'tcx> Types<'tcx> {
+    // Blood declarations require Copy for each type parameter. Ask rustc
+    // whether the aggregate also implements Copy under those assumptions.
+    pub fn is_copy(&self, value: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let mut env = ty::TypingEnv::fully_monomorphized();
+        if let Some(copy) = tcx.lang_items().copy_trait() {
+            let params = value
+                .walk()
+                .filter_map(|arg| arg.as_type())
+                .filter(|t| matches!(t.kind(), ty::Param(_)));
+            let bounds = params.flat_map(|param| {
+                [Some(copy), tcx.lang_items().sized_trait()]
+                    .into_iter()
+                    .flatten()
+                    .map(move |id| ty::TraitRef::new(tcx, id, [param]).upcast(tcx))
+            });
+            env.param_env =
+                ty::ParamEnv::new(tcx, rustc_infer::traits::util::elaborate(tcx, bounds));
+        }
+        tcx.type_is_copy_modulo_regions(env, value)
+    }
+
     // Static string literals can outlive any caller. Other references,
     // including ones hidden in Option or tuples, need a lifetime contract.
     pub fn borrowed(&self, ty: Ty<'tcx>) -> bool {
@@ -107,7 +129,21 @@ impl<'tcx> Types<'tcx> {
                     ));
                 }
                 if args.types().next().is_some() {
-                    return Err(format!("generic type {ty}"));
+                    if !id.is_local() {
+                        return Err(format!("generic type {ty}"));
+                    }
+                    let name = self.name(id)?;
+                    let mut params = Vec::new();
+                    for arg in args.types() {
+                        if arg.walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())) {
+                            return Err(format!("borrowed generic argument {arg}"));
+                        }
+                        if !self.is_copy(arg) {
+                            return Err(format!("non-Copy generic argument {arg}"));
+                        }
+                        params.push(self.blood(arg)?);
+                    }
+                    return Ok(format!("{name}<{}>", params.join(", ")));
                 }
                 self.name(id)
             }
@@ -139,18 +175,24 @@ impl<'tcx> Types<'tcx> {
         if def.has_dtor(tcx) {
             return Err(format!("custom Drop for {name}"));
         }
-        if tcx
-            .generics_of(id)
-            .own_params
-            .iter()
-            .any(|p| !matches!(p.kind, ty::GenericParamDefKind::Lifetime))
-        {
-            return Err(format!("generic type {name}"));
+        let mut params = Vec::new();
+        for param in &tcx.generics_of(id).own_params {
+            match param.kind {
+                ty::GenericParamDefKind::Lifetime => (),
+                ty::GenericParamDefKind::Type { .. } => {
+                    params.push(format!("{}: Copy", ident(param.name)))
+                }
+                ty::GenericParamDefKind::Const { .. } => {
+                    return Err(format!("const generic {name}"));
+                }
+            }
         }
-        let derive = if tcx.type_is_copy_modulo_regions(
-            ty::TypingEnv::post_analysis(tcx, id),
-            tcx.type_of(id).instantiate_identity().skip_normalization(),
-        ) {
+        let name = if params.is_empty() {
+            name
+        } else {
+            format!("{name}<{}>", params.join(", "))
+        };
+        let derive = if self.is_copy(tcx.type_of(id).instantiate_identity().skip_normalization()) {
             "@derive(Copy)\n"
         } else {
             ""
