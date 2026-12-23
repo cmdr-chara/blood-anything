@@ -231,6 +231,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.plain_copy_data(args.type_at(0))
             }
             ty::Array(inner, _) => self.plain_copy_data(*inner),
+            ty::Adt(def, _) => Some(def.did()) == self.tcx.lang_items().ordering_enum(),
             _ => ty.is_primitive(),
         }
     }

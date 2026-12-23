@@ -209,6 +209,34 @@ mod pixels {
             println!("}}");
             let layout = image::flat::SampleLayout::row_major_packed(3, width, height);
             let mut flat = image::FlatSamples { samples: data, layout, color_hint: None };
+            println!("test \"Shrink {width} by {height}\" {{");
+            println!("    let layout = SampleLayout {{ channels: 3, channel_stride: 1, width: {width}, width_stride: 3, height: {height}, height_stride: {} }}", layout.height_stride);
+            println!("    let flat = FlatSamples_2<[u8; 6]> {{ samples: {data:?}, layout: layout, color_hint: .None }}");
+            let mut smaller = layout;
+            smaller.shrink_to(2, 1, 1);
+            let mut cropped = flat.clone();
+            cropped.shrink_to(4, 1, 1);
+            println!("    images__flat__SampleLayout_shrink_to(mut layout, 2, 1, 1)");
+            println!("    assert layout.channels == {} && layout.width == {} && layout.height == {}", smaller.channels, smaller.width, smaller.height);
+            for name in ["View", "ViewMut"] {
+                let dims = if name == "View" {
+                    let mut view = flat.as_view::<Rgb<u8>>().unwrap();
+                    view.shrink_to(1, 1);
+                    view.dimensions()
+                } else {
+                    let mut view = flat.as_view_mut::<Rgb<u8>>().unwrap();
+                    view.shrink_to(1, 1);
+                    view.dimensions()
+                };
+                println!("    let v{name} = {name}<[u8; 6], Rgb<u8>> {{ inner: flat.clone(), phantom: () }}");
+                println!("    images__flat__{name}_Buffer__P__shrink_to(mut v{name}, 1, 1)");
+                println!("    assert v{name}.inner.layout.width == {} && v{name}.inner.layout.height == {}", dims.0, dims.1);
+                println!("    assert v{name}.inner.layout.channels == 3");
+            }
+            println!("    images__flat__FlatSamples_Buffer__shrink_to(mut flat, 4, 1, 1)");
+            let small = cropped.layout;
+            println!("    assert flat.layout.channels == {} && flat.layout.width == {} && flat.layout.height == {}", small.channels, small.width, small.height);
+            println!("}}");
             for name in ["View", "ViewMut"] {
                 let prefix = format!("images__flat__{name}_Buffer__P__");
                 println!("test \"{name} {width} by {height}\" {{");
@@ -284,6 +312,23 @@ mod pixels {
 
     pub fn compare() {
         layouts();
+        println!("test \"Storage conversions and geometry\" {{");
+        for n in [0u32, 16383, 16384, 32768, 255 << 15, 256 << 15, 1 << 31, u32::MAX - 16384] {
+            let byte: u8 = n.to_();
+            let word: u16 = n.to_();
+            println!("    assert u32_to_({n}) == {byte}");
+            println!("    assert u32_to__2({n}) == {word}");
+        }
+        for (x, y) in [(0, 0), (3, 5), (10, 7), (u32::MAX, 12)] {
+            let (w, h) = image::imageops::overlay_bounds((10, 9), (8, 7), x, y);
+            println!("    let pair{x} = overlay_bounds((10, 9), (8, 7), {x}, {y})");
+            println!("    assert pair{x}.0 == {w} && pair{x}.1 == {h}");
+        }
+        for a in 0..=4 {
+            let expected = compare_fraction((a, 4), (1, 2));
+            println!("    assert match compare_fraction(({a}, 4), (1, 2)) {{ .{expected:?} => true, _ => false }}");
+        }
+        println!("}}");
         println!("test \"Clipped overlay coordinates\" {{");
         for x in [i64::MIN, -8, -2, 0, 3, 10, i64::MAX] {
             for y in [-7, -1, 0, 1, 9] {
@@ -332,6 +377,10 @@ mod pixels {
                 "    assert codecs__ico__decoder__DirEntry_real_height(entry) == {}",
                 entry.real_height()
             );
+            for (w, h) in [(1, 256), (512, 255), (255, 128), (256, 256)] {
+                let expected = entry.matches_dimensions(w, h);
+                println!("    assert codecs__ico__decoder__DirEntry_matches_dimensions(entry, {w}, {h}) == {expected}");
+            }
             println!("}}");
         }
         for e in [0, 1, 2, 127, 128, 255] {
@@ -636,6 +685,20 @@ mod haar {
 
 fn points() {
     haar::compare();
+    println!("test \"Orientation and approximate exponent\" {{");
+    for y in [-1, 0, 1] {
+        let expected = orientation(Point::new(0, 0), Point::new(1, 0), Point::new(2, y));
+        println!("    let p = Point<i32> {{ x: 0, y: 0 }}");
+        println!("    let q = Point<i32> {{ x: 1, y: 0 }}");
+        println!("    let r = Point<i32> {{ x: 2, y: {y} }}");
+        println!("    assert match orientation(p, q, r) {{ .{expected:?} => true, _ => false }}");
+    }
+    for x in [-1000.0, -88.0, -87.0, -1.0, -0.1, 0.0, f32::NEG_INFINITY] {
+        let bits = x.to_bits();
+        let expected = fast_exp_negative(x).to_bits();
+        println!("    assert fast_exp_negative(f32.from_bits({bits})).to_bits() == {expected}");
+    }
+    println!("}}");
     use imageproc::local_binary_patterns::min_shift;
     use imageproc::union_find::DisjointSetForest;
 
@@ -1954,6 +2017,12 @@ fn levels() {
             "    assert match Level_decrement_severity(Level.{level:?}) {{ .{down:?} => true, _ => false }}"
         );
         for filter in log::LevelFilter::iter() {
+            let forward = level.partial_cmp(&filter).unwrap();
+            let backward = filter.partial_cmp(&level).unwrap();
+            let left = format!("Level.{level:?}");
+            let right = format!("LevelFilter.{filter:?}");
+            println!("    assert match Level_partial_cmp({left}, {right}) {{ .Some(.{forward:?}) => true, _ => false }}");
+            println!("    assert match LevelFilter_partial_cmp({right}, {left}) {{ .Some(.{backward:?}) => true, _ => false }}");
             println!(
                 "    assert Level_eq(Level.{level:?}, LevelFilter.{filter:?}) == {}",
                 level == filter
@@ -2104,6 +2173,132 @@ fn buffer_sizes<T: Clone + Default>(prefix: &str, new: T) {
     println!("}}");
 }
 
+fn ordered_searches() {
+    use the_algorithms_rust::searching::{
+        binary_search, binary_search_rec, exponential_search, fibonacci_search,
+        interpolation_search, saddleback_search, ternary_search_rec,
+    };
+    for (i, row) in [vec![], vec![2], vec![1, 2, 2, 4, 8], vec![8, 4, 2, 2, 1]]
+        .into_iter().enumerate()
+    {
+        println!("test \"Ordered search row {i}\" {{");
+        println!("    let row: Vec<i32> = {row:?}");
+        for x in 0..=9 {
+            check_index(&format!("binary_search({x}i32, row)"), binary_search(&x, &row));
+            check_index(
+                &format!("binary_search_rec({x}i32, row, 0, row.len())"),
+                binary_search_rec(&x, &row, 0, row.len()),
+            );
+            if !row.is_empty() {
+                let (mut left, mut right) = (0, row.len());
+                let asc = is_asc_arr(&row);
+                let found = match_compare(&x, &row, &mut left, &mut right, asc);
+                println!("    let left{x}: u64 = 0");
+                println!("    let right{x} = row.len()");
+                println!("    assert match_compare({x}i32, row, mut left{x}, mut right{x}, {asc}) == {found}");
+                println!("    assert left{x} == {left} && right{x} == {right}");
+            }
+            if row.is_sorted() {
+                check_index(&format!("exponential_search({x}i32, row)"), exponential_search(&x, &row));
+                check_index(&format!("fibonacci_search({x}i32, row)"), fibonacci_search(&x, &row));
+                if row.is_empty() || x >= row[0] {
+                    let end = row.len().saturating_sub(1);
+                    check_index(
+                        &format!("ternary_search_rec({x}i32, row, 0, {end})"),
+                        ternary_search_rec(&x, &row, 0, end),
+                    );
+                }
+            }
+        }
+        println!("}}");
+    }
+    println!("test \"Interpolation and saddleback searches\" {{");
+    let nums = [1, 2, 3, 4, 5];
+    let table = [vec![1, 3, 5], vec![2, 4, 6]];
+    println!("    let nums: Vec<i32> = {nums:?}");
+    println!("    let table: Vec<Vec<i32>> = {table:?}");
+    for x in 0..=7 {
+        let (row, col) = saddleback_search(&table, x);
+        println!("    let pos{x} = saddleback_search(table, {x})");
+        println!("    assert pos{x}.0 == {row} && pos{x}.1 == {col}");
+        let expected = match interpolation_search::<i32>(&nums, &x) {
+            Ok(n) => format!(".Ok(v) => v == {n}"),
+            Err(n) => format!(".Err(e) => e.value == {n}"),
+        };
+        println!("    assert match (try interpolation_search<i32>(nums, {x})) {{ {expected}, _ => false }}");
+    }
+    println!("}}");
+}
+
+fn comparison_results() {
+    use the_algorithms_rust::dynamic_programming::{maximum_subarray, minimum_palindrome_partitions};
+    use the_algorithms_rust::math::perfect_cube_binary_search;
+    println!("test \"Cubes and palindrome cuts\" {{");
+    for x in -65..=65 {
+        let cube = perfect_cube_binary_search(x);
+        println!("    assert perfect_cube_binary_search({x}) == {cube}");
+    }
+    for s in ["", "a", "aabb", "racecar", "a水aé"] {
+        let cuts = minimum_palindrome_partitions(s);
+        println!("    assert minimum_palindrome_partitions({s:?}) == {cuts}");
+    }
+    println!("}}");
+    for (i, data) in [vec![], vec![-4], vec![-3, 4, -1, 3], vec![-5, -2, -7]].into_iter().enumerate() {
+        let expected = match maximum_subarray(&data) {
+            Ok(n) => format!(".Ok(v) => v == {n}"),
+            Err(e) => format!(".Err(e) => match e.value {{ .{e:?} => true }}"),
+        };
+        println!("test \"Maximum subarray {i}\" {{");
+        println!("    let data: Vec<i64> = {data:?}");
+        println!("    assert match (try maximum_subarray(data)) {{ {expected}, _ => false }}\n}}");
+    }
+    println!("test \"Dynamic programming tables\" {{");
+    let weights = [1, 2];
+    let table = [vec![0, 0, 0, 0], vec![0, 3, 3, 3], vec![0, 3, 5, 8]];
+    println!("    let weights: Vec<u64> = {weights:?}");
+    println!("    let table: Vec<Vec<u64>> = {table:?}");
+    for cap in 0..4 {
+        let expected = retrieve_knapsack_items(&weights, &table, 2, cap);
+        println!("    let result{cap} = retrieve_knapsack_items(weights, table, 2, {cap})");
+        println!("    assert result{cap}.len() == {}", expected.len());
+        for (j, v) in expected.iter().enumerate() {
+            println!("    assert result{cap}[{j}] == {v}");
+        }
+    }
+    let a = ['a', 'b', '水'];
+    let b = ['b', '水', 'b', 'a'];
+    println!("    let a: Vec<u32> = {:?}", a.map(u32::from));
+    println!("    let b: Vec<u32> = {:?}", b.map(u32::from));
+    println!("    let lengths = initialize_lcs_lengths(a, b)");
+    let lengths = initialize_lcs_lengths(&a, &b);
+    println!("    assert lengths.len() == {}", lengths.len());
+    for (i, row) in lengths.iter().enumerate() {
+        println!("    assert lengths[{i}].len() == {}", row.len());
+        for (j, v) in row.iter().enumerate() {
+            println!("    assert lengths[{i}][{j}] == {v}");
+        }
+    }
+    println!("}}");
+    for (i, (x, y)) in [(1, 2), (2, 1), (1, 1)].into_iter().enumerate() {
+        println!("test \"Candidate and suffix comparison {i}\" {{");
+        let candidate = |weight| Candidate { estimated_weight: weight, real_weight: 0, state: 3 };
+        let (a, b) = (candidate(x), candidate(y));
+        for (name, weight) in [("a", x), ("b", y)] {
+            println!("    let {name} = Candidate<i32, i32> {{ estimated_weight: {weight}, real_weight: 0, state: 3 }}");
+        }
+        let prefix = "graph__astar__Candidate_V__E__";
+        println!("    assert match {prefix}cmp(a, b) {{ .{:?} => true, _ => false }}", a.cmp(&b));
+        let partial = a.partial_cmp(&b).unwrap();
+        println!("    assert match {prefix}partial_cmp(a, b) {{ .Some(.{partial:?}) => true, _ => false }}");
+        let s = Suffix { index: 0, rank: (x, 2) };
+        let t = Suffix { index: 1, rank: (y, 4) };
+        println!("    let s = Suffix {{ index: 0, rank: ({x}, 2) }}");
+        println!("    let t = Suffix {{ index: 1, rank: ({y}, 4) }}");
+        println!("    assert match string__suffix_array__Suffix_cmp(s, t) {{ .{:?} => true, _ => false }}", s.cmp(&t));
+        println!("}}");
+    }
+}
+
 fn checked_algorithms() {
     use the_algorithms_rust::ciphers::theoretical_rot13;
     use the_algorithms_rust::math::{
@@ -2204,6 +2399,8 @@ fn main() {
         Some("image") => colors(),
         Some("regex") => byte_search(),
         Some("Rust") => {
+            ordered_searches();
+            comparison_results();
             checked_algorithms();
             segments();
             array_results();

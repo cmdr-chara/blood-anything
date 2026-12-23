@@ -53,11 +53,15 @@ img="$src/image/src"
   sed -n '/^    pub(crate) fn set_rgb_color_space(/,/^    }/p' "$img/images/buffer.rs"
   echo '}'
   sed -n '/^fn overlay_bounds_ext(/,/^}/p' "$img/imageops/mod.rs"
+  echo 'use std::cmp::Ordering;'
+  sed -n '/^        fn compare_fraction(/,/^        }/p' "$img/animation.rs"
+  sed -n '/^trait ToStorage</,/^}/p; /^const Q0_15:/p; /^impl ToStorage<.*> for u32 {/,/^}/p' "$img/imageops/filter_1d.rs"
   sed -n '/^pub trait FromPrimitive</,/^}/p; /^impl FromPrimitive<u8> for u16 {/,/^}/p; /^impl FromPrimitive<u16> for u8 {/,/^}/p' "$img/color.rs"
   sed -n '/^pub(crate) fn expand_bits(/,/^}/p' "$img/utils/mod.rs"
   sed -n '/^pub(crate) struct Rgbe8Pixel {/,/^}/p; /^impl Rgbe8Pixel {/,/^}/p' "$img/codecs/hdr/decoder.rs"
   sed -n '/^struct DirEntry {/,/^}/p' "$img/codecs/ico/decoder.rs"
   echo 'impl DirEntry {'
+  sed -n '/^    fn matches_dimensions(/,/^    }/p' "$img/codecs/ico/decoder.rs"
   sed -n '/^    fn real_width(/,/^    }/p; /^    fn real_height(/,/^    }/p' "$img/codecs/ico/decoder.rs"
   echo '}'
   sed -n '/^struct ImageInfo {/,/^}/p' "$img/codecs/tiff.rs"
@@ -69,6 +73,17 @@ img="$src/image/src"
   sed -n '/^    fn is_in_bounds(/,/^    }/p' "$img/math/rect.rs"
   echo '}'
 } > "$probe/src/image_helpers.rs"
+{
+  echo 'use std::cmp::Ordering;'
+  sed -n '/^fn match_compare</,/^}/p' "$alg/searching/binary_search.rs"
+  sed -n '/^fn retrieve_knapsack_items(/,/^}/p' "$alg/dynamic_programming/knapsack.rs"
+  sed -n '/^fn initialize_lcs_lengths(/,/^}/p' "$alg/dynamic_programming/longest_common_subsequence.rs"
+  sed -n '/^#\[derive(Clone, Debug, Eq, PartialEq)\]/,/^pub fn astar</{ /^pub fn astar</!p; }' "$alg/graph/astar.rs"
+  sed -n '/^struct Suffix {/,/^}/p; /^impl Suffix {/,/^}/p' "$alg/string/suffix_array.rs"
+  echo '#[derive(Debug)]'
+  sed -n '/^enum Orientation {/,/^}/p; /^fn orientation(/,/^}/p' "$src/imageproc/src/geometry.rs"
+  sed -n '/^fn fast_exp_negative(/,/^}/p' "$src/imageproc/src/filter/bilateral.rs"
+} >> "$probe/src/main.rs"
 {
   sed -n '/^fn echelon(/,/^}/p; /^fn eliminate(/,/^}/p' "$alg/math/gaussian_elimination.rs"
   sed -n '/^fn update_sieve(/,/^}/p' "$alg/math/sieve_of_eratosthenes.rs"

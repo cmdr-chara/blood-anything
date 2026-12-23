@@ -291,6 +291,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     let mut types = Types {
         tcx,
         names: HashMap::new(),
+        ordering_used: Default::default(),
         implementations: HashMap::new(),
     };
     let ids: Vec<_> = tcx
@@ -352,6 +353,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         types.names.insert(id, unique_name(base, &mut used));
     }
     let mut diagnostics = Vec::new();
+    if let Some(ordering) = tcx.lang_items().ordering_enum() {
+        types
+            .names
+            .insert(ordering, unique_name("BaOrdering".into(), &mut used));
+    }
     let mut definitions = Vec::new();
     // Remove unavailable field types transitively before lowering any signatures.
     loop {
@@ -479,6 +485,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             item["code"] = json!(code);
             items.push(item);
         }
+    }
+    if program.types.ordering_used.get()
+        && let Some(ordering) = tcx.lang_items().ordering_enum()
+    {
+        definitions.insert(0, program.types.declaration(ordering).unwrap());
     }
     json!({"functions":items, "instances":instances, "definitions":definitions, "diagnostics":diagnostics})
 }

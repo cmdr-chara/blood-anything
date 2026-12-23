@@ -65,6 +65,7 @@ pub fn dynamic(ty: Ty<'_>) -> Option<DefId> {
 }
 
 pub struct Types<'tcx> {
+    pub ordering_used: std::cell::Cell<bool>,
     pub tcx: TyCtxt<'tcx>,
     pub names: HashMap<DefId, String>,
     pub implementations: HashMap<DefId, Vec<DefId>>,
@@ -140,6 +141,9 @@ impl<'tcx> Types<'tcx> {
     }
 
     pub fn name(&self, id: DefId) -> Code {
+        if self.tcx.lang_items().ordering_enum() == Some(id) {
+            self.ordering_used.set(true);
+        }
         self.names
             .get(&id)
             .cloned()

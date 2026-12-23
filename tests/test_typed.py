@@ -1900,6 +1900,39 @@ pub fn custom(a: i32, b: i32) -> bool {
         self.assertCountEqual(report["verified_symbols"], ["first", "flags", "indices"])
         self.assertEqual(report["verified_samples"], 96)
 
+    def test_ordering_methods_evaluate_once(self):
+        source = self.root / "comparison.rs"
+        source.write_text("""
+struct BaOrdering { code: i32 }
+fn sign<T: Ord>(x: &T, y: &T) -> i32 {
+    match x.cmp(y) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+pub fn order(x: i32, y: i32) -> i32 {
+    let mut n = 1;
+    let low = { n += 1; x }.min({ n *= 3; y });
+    let high = { n -= 1; x }.max({ n *= 2; y });
+    let cmp = { n += 2; low }.cmp(&{ n *= 3; high });
+    let code = match cmp {
+        std::cmp::Ordering::Less => 1,
+        std::cmp::Ordering::Equal => 2,
+        std::cmp::Ordering::Greater => 3,
+    };
+    BaOrdering { code }.code + 10 * n + sign(&x, &y)
+}
+pub fn flags(x: u8, y: u8) -> i32 { sign(&(x > 0), &(y > 0)) }
+pub fn custom(x: i32, y: i32) -> i32 {
+    sign(&std::cmp::Reverse(x), &std::cmp::Reverse(y))
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertIn("unsupported ordering", items["custom"]["todo"])
+        self.assertCountEqual(report["verified_symbols"], ["order", "flags"])
+        self.assertEqual(report["verified_samples"], 64)
+
     def test_integer_selection_and_text_ownership(self):
         source = self.root / "selection.rs"
         source.write_text("""

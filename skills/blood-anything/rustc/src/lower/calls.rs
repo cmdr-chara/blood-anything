@@ -5,6 +5,44 @@ use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    fn ordered_pair(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        name: &str,
+        left: &'tcx Expr<'tcx>,
+        right: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let ty = self.check.expr_ty(left).peel_refs();
+        let generic = matches!(ty.kind(), ty::Param(p)
+            if self.program.functions[&self.key].ordered.contains(&p.index));
+        if !(ty.is_integral() || ty.is_char() || ty.is_bool() || generic)
+            || self.check.expr_ty(right).peel_refs() != ty
+            || (name != "cmp" && self.check.expr_ty(e) != ty)
+        {
+            return Err("unsupported ordering operands".into());
+        }
+        let mapped = self.ty(ty)?;
+        let suffix = e.hir_id.local_id.as_u32();
+        let x = self.unique_local(format!("baLeft{suffix}"));
+        let y = self.unique_local(format!("baRight{suffix}"));
+        let result = match name {
+            "min" => format!("if {x} <= {y} {{ {x} }} else {{ {y} }}"),
+            "max" => format!("if {x} > {y} {{ {x} }} else {{ {y} }}"),
+            "cmp" => {
+                let order = self.ty(self.check.expr_ty(e))?;
+                format!(
+                    "if {x} < {y} {{ {order}.Less }} else if {x} > {y} {{ {order}.Greater }} else {{ {order}.Equal }}"
+                )
+            }
+            _ => return Err("unsupported ordering method".into()),
+        };
+        Ok(block(&[
+            format!("let {x}: {mapped} = {}", self.expr(left)?),
+            format!("let {y}: {mapped} = {}", self.expr(right)?),
+            result,
+        ]))
+    }
+
     pub(super) fn float_bit_transmute(
         &self,
         e: &'tcx Expr<'tcx>,
@@ -538,20 +576,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "std::cmp::min" | "std::cmp::max" | "core::cmp::min" | "core::cmp::max"
             )
         {
-            let ty = self.ty(self.check.expr_ty(e))?;
-            let suffix = e.hir_id.local_id.as_u32();
-            let x = self.unique_local(format!("baLeft{suffix}"));
-            let y = self.unique_local(format!("baRight{suffix}"));
-            let op = if tcx.item_name(id).as_str() == "min" {
-                "<="
-            } else {
-                ">"
-            };
-            return Ok(block(&[
-                format!("let {x}: {ty} = {}", self.expr(left)?),
-                format!("let {y}: {ty} = {}", self.expr(right)?),
-                format!("if {x} {op} {y} {{ {x} }} else {{ {y} }}"),
-            ]));
+            return self.ordered_pair(e, tcx.item_name(id).as_str(), left, right);
         }
         if let [arg] = args
             && self.is_option_unwrap(id)
@@ -833,6 +858,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let Some(integer) = self.integer_impl(id) {
             return self.integer(e, integer, id, receiver, args);
+        }
+        if matches!(name, "min" | "max" | "cmp")
+            && let [right] = args
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Ord, tr))
+        {
+            return self.ordered_pair(e, name, receiver, right);
         }
         if name == "clamp"
             && let [low, high] = args
