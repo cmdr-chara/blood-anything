@@ -14,7 +14,7 @@ const TRIM_START: &str = "fn baTrimStart(s: str) -> u64 {
         if !baWhitespace(c) {
             break
         }
-        at += if c < 128 { 1 } else if c < 2048 { 2 } else { 3 }
+        at += baCharWidth(c)
     }
     at
 }";
@@ -23,7 +23,7 @@ const TRIM_END: &str = "fn baTrimEnd(s: str) -> u64 {
     let at: u64 = 0
     let end: u64 = 0
     for c in s.chars() {
-        at += if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+        at += baCharWidth(c)
         if !baWhitespace(c) {
             end = at
         }
@@ -97,9 +97,69 @@ const PARSE_UNSIGNED: &str = "fn baParseUnsigned(s: str, max: u64) -> Option<u64
     .Some(value)
 }";
 
+const CHAR_WIDTH: &str = "fn baCharWidth(c: u32) -> u64 {
+    if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}";
+
+const SPLIT_WHITESPACE: &str = "fn baSplitWhitespace(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let next: u64 = at + baCharWidth(c)
+        if baWhitespace(c) {
+            if from < at {
+                parts.push((s[from..at]).clone())
+            }
+            from = next
+        }
+        at = next
+    }
+    if from < at {
+        parts.push((s[from..at]).clone())
+    }
+    parts
+}";
+
+const SPLIT_AFTER_WHITESPACE: &str = "fn baSplitAfterWhitespace(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        at += baCharWidth(c)
+        if baWhitespace(c) {
+            parts.push((s[from..at]).clone())
+            from = at
+        }
+    }
+    if from < at {
+        parts.push((s[from..at]).clone())
+    }
+    parts
+}";
+
+const MATCH_CHARS: &str = "fn baMatchChars(s: str, set: [u32]) -> Vec<(u64, str)> {
+    let found: Vec<(u64, str)> = []
+    let at: u64 = 0
+    for c in s.chars() {
+        let next: u64 = at + baCharWidth(c)
+        for wanted in set {
+            if c == wanted {
+                found.push((at, (s[at..next]).clone()))
+                break
+            }
+        }
+        at = next
+    }
+    found
+}";
+
 pub fn sources(name: &str) -> &'static [&'static str] {
     match name {
-        "baTrim" => &[WHITESPACE, TRIM_START, TRIM_END, TRIM],
+        "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
+        "baSplitWhitespace" => &[WHITESPACE, CHAR_WIDTH, SPLIT_WHITESPACE],
+        "baSplitAfterWhitespace" => &[WHITESPACE, CHAR_WIDTH, SPLIT_AFTER_WHITESPACE],
+        "baMatchChars" => &[CHAR_WIDTH, MATCH_CHARS],
         "baSplitOnce" => &[SPLIT_ONCE],
         "baParseSigned" => &[PARSE_SIGNED],
         "baParseUnsigned" => &[PARSE_UNSIGNED],

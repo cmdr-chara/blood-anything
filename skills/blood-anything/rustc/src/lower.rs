@@ -202,6 +202,49 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn fixed_local(&self, expr: &Expr<'tcx>) -> bool {
+        if let E::Path(ref path) = expr.kind
+            && let Res::Local(id) = self.check.qpath_res(path, expr.hir_id)
+            && let hir::Node::Pat(pat) = self.tcx.hir_node(id)
+            && let PatKind::Binding(mode, ..) = pat.kind
+        {
+            return mode.1.is_not();
+        }
+        false
+    }
+
+    // A place that names the same storage each time it is evaluated. Rust
+    // checks the indices when the borrow is taken, so test them right there.
+    fn stable_place(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        checks: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        match place.kind {
+            E::Path(_) => Ok(self.fixed_local(place)
+                && !matches!(
+                    self.check.expr_ty(place).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                )),
+            E::Field(base, _) => self.stable_place(base, checks),
+            E::Index(base, index, _)
+                if self.builtin_index(base, index)
+                    && (matches!(index.kind, E::Lit(_)) || self.fixed_local(index)) =>
+            {
+                if !self.stable_place(base, checks)? {
+                    return Ok(false);
+                }
+                checks.push(format!(
+                    "assert {} < {}.len()",
+                    self.expr(index)?,
+                    self.expr(base)?
+                ));
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
     fn origin(&self, expr: &Expr<'_>) -> Option<usize> {
         self.origins.get(&self.place_root(expr)?).copied()
     }
@@ -680,7 +723,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             _ => init,
                         };
                         if !matches!(place.kind, E::Path(_)) {
-                            return Err("borrowed place alias".into());
+                            let shared = matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not));
+                            if !shared || !self.stable_place(place, &mut lines)? {
+                                return Err("borrowed place alias".into());
+                            }
                         }
                         let actual = self.check.expr_ty(init);
                         if let Some(tr) = dynamic(self.check.expr_ty_adjusted(init))
@@ -1393,8 +1439,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Array(xs) | E::Tup(xs) => {
                 let values = xs
                     .iter()
-                    .map(|x| self.direct_value(x))
-                    .collect::<Result<Vec<_>, _>>()?
+                    .map(|x| {
+                        let value = self.direct_value(x)?;
+                        // A literal owns its items, and str items are read views.
+                        Ok(if crate::types::shared_str(self.check.expr_ty(x)) {
+                            format!("({value}).clone()")
+                        } else {
+                            value
+                        })
+                    })
+                    .collect::<Result<Vec<_>, String>>()?
                     .join(", ");
                 if matches!(e.kind, E::Array(_)) {
                     Ok(format!("[{values}]"))

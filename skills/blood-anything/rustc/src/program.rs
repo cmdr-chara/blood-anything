@@ -646,8 +646,13 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             operations.join("\n    ")
         ));
     }
+    let mut emitted = BTreeSet::new();
     for name in program.types.helpers.borrow().iter() {
-        definitions.extend(crate::helpers::sources(name).iter().map(|s| s.to_string()));
+        for source in crate::helpers::sources(name) {
+            if emitted.insert(source) {
+                definitions.push(source.to_string());
+            }
+        }
     }
     if program.types.ordering_used.get()
         && let Some(ordering) = tcx.lang_items().ordering_enum()

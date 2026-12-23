@@ -157,6 +157,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let op = name.strip_prefix("overflowing_").unwrap();
                 format!("({x}.wrapping_{op}({y}), (try {x}.checked_{op}({y})).is_err())")
             }
+            ("pow", [_]) => {
+                // Skip the final square, which can overflow when the power fits.
+                let power = format!("baPower{suffix}");
+                lines.push(format!("let {power}: {ty} = 1"));
+                lines.push(format!("while {y} > 0 {{\n    if ({y} & 1) == 1 {{ {power} = {power} * {x} }}\n    {y} = {y} >> 1\n    if {y} > 0 {{ {x} = {x} * {x} }}\n}}"));
+                power
+            }
             ("saturating_sub", [_]) => {
                 let min = if integer.is_signed() {
                     -(1i128 << (width - 1))

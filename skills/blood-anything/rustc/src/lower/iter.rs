@@ -154,6 +154,60 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{}({})", function.name, names.join(", ")))
     }
 
+    // Splitting has no side effects, so collecting the pieces first is exact.
+    fn text_parts(
+        &mut self,
+        id: rustc_span::def_id::DefId,
+        recv: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+        setup: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
+        let owner = self.check.expr_ty_adjusted(recv).peel_refs();
+        if !owner.is_str()
+            || self.tcx.crate_name(id.krate).as_str() != "core"
+            || self.tcx.trait_of_assoc(id).is_some()
+        {
+            return Ok(None);
+        }
+        let name = self.tcx.item_name(id);
+        let (helper, set) = match (name.as_str(), args) {
+            ("split_whitespace", []) => ("baSplitWhitespace", None),
+            ("split_inclusive", [by])
+                if let ty::FnDef(fun, _) = *self.check.expr_ty(by).kind()
+                    && self
+                        .tcx
+                        .def_path_str(fun)
+                        .ends_with("char::methods::<impl char>::is_whitespace") =>
+            {
+                ("baSplitAfterWhitespace", None)
+            }
+            ("match_indices", [by])
+                if let E::Array(chars) = by.kind
+                    && chars.iter().all(|c| self.check.expr_ty(c).is_char()) =>
+            {
+                ("baMatchChars", Some(by))
+            }
+            _ => return Ok(None),
+        };
+        let n = recv.hir_id.local_id.as_u32();
+        let parts = self.unique_local(format!("baParts{n}"));
+        let text = self.expr(recv)?;
+        let call = match set {
+            Some(set) => {
+                let ty = self.ty(self.check.expr_ty(set))?;
+                let copy = self.unique_local(format!("baOwned{n}"));
+                let chars = self.unique_local(format!("baSet{n}"));
+                setup.push(format!("let {copy}: str = ({text}).clone()"));
+                setup.push(format!("let {chars}: {ty} = {}", self.expr(set)?));
+                format!("{helper}({copy}, {chars})")
+            }
+            None => format!("{helper}({text})"),
+        };
+        self.program.types.helpers.borrow_mut().insert(helper);
+        setup.push(format!("let {parts} = {call}"));
+        Ok(Some(parts))
+    }
+
     // Probe the same elements as the standard library, so a slice that is not
     // partitioned gives the same index and a predicate runs as many times.
     pub(super) fn partition_point(
@@ -347,7 +401,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
-            if op.as_str() == "chars"
+            let bytes = op.as_str() == "bytes";
+            if (bytes || op.as_str() == "chars")
                 && args.is_empty()
                 && !id.is_local()
                 && self.tcx.crate_name(id.krate).as_str() == "core"
@@ -361,10 +416,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let n = x.hir_id.local_id.as_u32();
                 let text = self.unique_local(format!("baText{n}"));
                 let scalar = self.unique_local(format!("baChar{n}"));
+                if bytes {
+                    // The view borrows the copy, not a place a closure edits.
+                    let copy = self.unique_local(format!("baOwned{n}"));
+                    setup.push(format!("let {copy}: str = ({}).clone()", self.expr(recv)?));
+                    setup.push(format!("let {text}: [u8] = {copy}"));
+                    return Ok((text, true));
+                }
                 setup.push(format!("let {text}: str = {}", self.expr(recv)?));
                 steps.push(format!("let {scalar}: u32 = {item}"));
                 *item = scalar;
                 return Ok((format!("std.text.chars({text})"), false));
+            }
+            if let Some(parts) = self.text_parts(id, recv, args, setup)? {
+                let part = self.unique_local(format!("baPart{}", x.hir_id.local_id.as_u32()));
+                steps.push(format!("let {part} = ({item}).clone()"));
+                *item = part;
+                return Ok((parts, false));
             }
             if !id.is_local()
                 && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")
@@ -410,6 +478,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                         };
                         *item = format!("baMapped{}", x.hir_id.local_id.as_u32());
                         steps.push(format!("let {item} = {mapped}"));
+                    }
+                    ("flatten", []) => {
+                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                        let inner = recv_item(self.tcx, env, self.check.expr_ty(recv))
+                            .ok_or("flatten item")?;
+                        if !inner.ty_adt_def().is_some_and(|def| {
+                            self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                        }) || !self.plain_copy_data(inner)
+                        {
+                            return Err("flatten item".into());
+                        }
+                        let flat =
+                            self.unique_local(format!("baFlat{}", x.hir_id.local_id.as_u32()));
+                        let some = self.unique_local(format!("{flat}Some"));
+                        steps.push(format!(
+                            "let {flat} = match {item} {{ .Some({some}) => {some}, .None => continue }}"
+                        ));
+                        *item = flat;
                     }
                     ("filter", [f]) => {
                         steps.push(format!(
@@ -662,6 +748,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ),
                 )
             }
+            ("min" | "max", [])
+                if let ty::Adt(_, types) = self.check.expr_ty(e).kind()
+                    && types.type_at(0).is_integral()
+                    && !wide_int(types.type_at(0)) =>
+            {
+                let best = self.unique_local(format!("baBest{n}"));
+                let op = if name == "min" { "<" } else { ">" };
+                (
+                    ".None".into(),
+                    format!(
+                        "{acc} = match {acc} {{ .Some({best}) => if {item} {op} {best} {{ .Some({item}) }} else {{ .Some({best}) }}, .None => .Some({item}) }}"
+                    ),
+                )
+            }
             ("find", [f]) => {
                 let found = self.check.expr_ty(e);
                 if !self.plain_copy_data(found) || self.program.types.borrowed(found) {
@@ -844,4 +944,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         setup.push(code);
         Ok(block(&setup))
     }
+}
+
+fn recv_item<'tcx>(
+    tcx: rustc_middle::ty::TyCtxt<'tcx>,
+    env: ty::TypingEnv<'tcx>,
+    iterator: Ty<'tcx>,
+) -> Option<Ty<'tcx>> {
+    let item = tcx.get_diagnostic_item(sym::IteratorItem)?;
+    tcx.try_normalize_erasing_regions(
+        env,
+        ty::Unnormalized::new_wip(Ty::new_projection(tcx, ty::IsRigid::No, item, [iterator])),
+    )
+    .ok()
 }
