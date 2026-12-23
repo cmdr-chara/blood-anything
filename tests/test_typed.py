@@ -2131,6 +2131,24 @@ pub fn blocked(xs: &mut [u8]) { indexed(xs, 10) }
         instances = {f["name"]: f for f in report["instances"]}
         self.assertEqual(instances["indexed__u8"]["todo"], "overloaded compound assignment")
 
+    def test_deferred_wide_locals(self):
+        source = self.root / "wide_locals.rs"
+        source.write_text("""
+pub fn wide_local(n: i32) -> i32 {
+    let x: u128;
+    x = n as u128;
+    x as i32
+}
+pub fn signed_high(n: i32) -> i32 {
+    let x: i128;
+    if n < 0 { x = n as i128; } else { x = (n as i128) << 64; }
+    (x >> 64) as i32
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["wide_local", "signed_high"])
+        self.assertEqual(report["verified_samples"], 64)
+
     def test_deferred_non_scalars_stay_blocked(self):
         source = self.root / "blocked.rs"
         source.write_text("""
@@ -2151,18 +2169,12 @@ pub fn reference_local(n: i32) -> i32 {
     r = &x;
     *r
 }
-pub fn wide_local(n: i32) -> i32 {
-    let x: u128;
-    x = n as u128;
-    x as i32
-}
 """)
         report, items = self.translate(source, self.root / "port")
         self.assertEqual(report["translated"], 0)
         self.assertIn("uninitialized non-scalar", items["struct_local"]["todo"])
         self.assertIn("uninitialized non-scalar", items["vec_local"]["todo"])
         self.assertIn("uninitialized non-scalar", items["reference_local"]["todo"])
-        self.assertIn("unsupported width u128", items["wide_local"]["todo"])
 
     def test_numeric_tables_verify_bitwise(self):
         source = self.root / "tables.rs"

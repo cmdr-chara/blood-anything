@@ -109,6 +109,7 @@ fn literal(lit: &hir::Lit) -> Code {
 fn scalar_default(ty: Ty<'_>) -> Option<&'static str> {
     match ty.kind() {
         ty::Bool => Some("false"),
+        _ if wide_int(ty) => Some("(0u64, 0u64)"),
         ty::Char | ty::Int(_) | ty::Uint(_) => Some("0"),
         ty::Float(_) => Some("0.0"),
         _ => None,
