@@ -320,6 +320,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("std.sys.Env.var({})", self.expr(key)?));
         }
         let adt = ty.ty_adt_def().map(|def| def.did());
+        if matches!(name, "is_ok" | "is_err")
+            && args.is_empty()
+            && let Some((dest, _)) = result_parts(tcx, ty)
+            && dest.is_integral()
+            && let E::Call(fun, [value]) = receiver.kind
+            && self.check.expr_ty(value).is_integral()
+            && let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind()
+            && let Some(tr) = tcx.trait_of_assoc(callee)
+            && tcx.is_diagnostic_item(sym::TryFrom, tr)
+        {
+            let fits = self.integer_fits(value, dest)?;
+            return Ok(if name == "is_err" {
+                format!("!({fits})")
+            } else {
+                fits
+            });
+        }
         if result_parts(tcx, ty).is_some() && matches!(name, "ok" | "is_err" | "is_ok") {
             return Ok(format!("{}.{name}()", self.capture_result(receiver)?));
         }

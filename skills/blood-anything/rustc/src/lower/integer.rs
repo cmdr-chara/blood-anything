@@ -2,6 +2,41 @@ use super::*;
 use hir::def::DefKind;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Compare in the original type. Only bounds strictly inside its range
+    // need a check, so each emitted constant is representable in Blood.
+    pub(super) fn integer_fits(&mut self, value: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+        let source = self.check.expr_ty(value);
+        let source_name = self.ty(source)?;
+        self.ty(dest)?;
+        let bounds = |ty: Ty<'tcx>| {
+            let (size, signed) = ty.int_size_and_signed(self.tcx);
+            if signed {
+                (size.signed_int_min(), size.signed_int_max())
+            } else {
+                (0, size.unsigned_int_max() as i128)
+            }
+        };
+        let (min, max) = bounds(source);
+        let (lower, upper) = bounds(dest);
+        let temp = format!("baInput{}", value.hir_id.local_id.as_u32());
+        let mut checks = Vec::new();
+        if min < lower {
+            checks.push(format!("{temp} >= {lower}"));
+        }
+        if max > upper {
+            checks.push(format!("{temp} <= {upper}"));
+        }
+        // Even an infallible conversion must evaluate its argument once.
+        Ok(block(&[
+            format!("let {temp}: {source_name} = {}", self.expr(value)?),
+            if checks.is_empty() {
+                "true".into()
+            } else {
+                checks.join(" && ")
+            },
+        ]))
+    }
+
     // Validate before narrowing the count to Blood's same-width RHS.
     // For unchecked shifts, Rust masks the count to the operand width.
     pub(super) fn shift_count(&mut self, target: Ty<'tcx>, expr: &'tcx Expr<'tcx>) -> Code {

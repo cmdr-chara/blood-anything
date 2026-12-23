@@ -178,7 +178,34 @@ fn floats() {
     println!("}}");
 }
 
+fn checked_casts() {
+    use libm::support::CastInto;
+    // The suffixes follow CastInto's destination order in the pinned crate.
+    macro_rules! cases {
+        ($src:ty, $($dest:ty => $suffix:literal),*) => {
+            println!("test \"{} checked casts\" {{", stringify!($src));
+            $(
+                let lo = (<$src>::MIN as i128).max(<$dest>::MIN as i128);
+                let hi = (<$src>::MAX as i128).min(<$dest>::MAX as i128);
+                for input in [lo, lo + 1, hi - 1, hi] {
+                    let expected: $dest = (input as $src).cast();
+                    println!("    assert {}_cast{}({input}) == {expected}", stringify!($src), $suffix);
+                }
+            )*
+            println!("}}");
+        };
+    }
+    macro_rules! sources {
+        ($($src:ty),*) => {
+            $(cases!($src, usize => "", isize => "_2", u8 => "_3", i8 => "_4",
+                u16 => "_5", i16 => "_6", u32 => "_7", i32 => "_8", u64 => "_9", i64 => "_10");)*
+        };
+    }
+    sources!(usize, isize, u8, i8, u16, i16, u32, i32, u64, i64);
+}
+
 fn integers() {
+    checked_casts();
     macro_rules! check {
         ($($ty:ty),*) => {
             $(integer_cases(stringify!($ty), <$ty>::MAX, <$ty>::MIN, <$ty>::BITS);)*

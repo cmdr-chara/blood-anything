@@ -511,6 +511,33 @@ pub fn recover(n: i32) -> i32 { match i32::checked(n) { Ok(x) => x, Err(_) => 42
         self.assertEqual(items["i32_checked"]["fails"], ["BaError0"])
         self.assertCountEqual(report["verified_symbols"], ["read", "recover"])
 
+    def test_integer_try_from_predicates(self):
+        source = self.root / "bounds.rs"
+        source.write_text("""
+pub fn narrow(x: i64) -> i32 { i8::try_from(x).is_ok() as i32 }
+pub fn unsigned(x: i32) -> i32 { u8::try_from(x).is_err() as i32 }
+pub fn sign(x: u64) -> i32 { i64::try_from(x).is_ok() as i32 }
+pub fn once(x: i32) -> i32 {
+    let mut calls = 0;
+    if i64::try_from({ calls += 1; x }).is_ok() { calls } else { 0 }
+}
+pub fn guarded(x: i32) -> u8 {
+    let n = x & 255;
+    debug_assert!(u8::try_from(n).is_ok(), "invalid {n}");
+    n as u8
+}
+fn side_effect(x: i32) {
+    debug_assert!(x > 0, "{}", { panic!("side effect"); 1 });
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(
+            report["verified_symbols"], ["narrow", "unsigned", "sign", "once", "guarded"]
+        )
+        self.assertTrue(items["side_effect"]["todo"])
+        self.assertIn("assert ", (port / "port.blood").read_text())
+
     def test_assertions_and_pointer_width_shifts(self):
         source = self.root / "assertions.rs"
         source.write_text("""

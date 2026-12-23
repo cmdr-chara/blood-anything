@@ -307,6 +307,53 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(code)
     }
 
+    // A debug assertion can format an integer local without invoking user
+    // code. Keep the failure condition, omitting the Rust diagnostic text.
+    fn integer_debug_panic(&self, branch: &Expr<'tcx>) -> bool {
+        let from_debug_assert = branch
+            .span
+            .macro_backtrace()
+            .filter_map(|expansion| expansion.macro_def_id)
+            .any(|id| {
+                self.tcx
+                    .is_diagnostic_item(rustc_span::sym::debug_assert_macro, id)
+            });
+        if !from_debug_assert {
+            return false;
+        }
+        if let E::Block(outer, None) = branch.kind
+            && outer.stmts.is_empty()
+            && let Some(inner) = outer.expr
+            && let E::Block(body, None) = inner.kind
+            && body.expr.is_none()
+            && let [stmt] = body.stmts
+            && let StmtKind::Semi(call) = stmt.kind
+            && let E::Call(fun, [message]) = call.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self.tcx.is_lang_item(id, crate::LangItem::PanicFmt)
+        {
+            return self.formats_integer_local(message);
+        }
+        false
+    }
+
+    fn formats_integer_local(&self, message: &Expr<'tcx>) -> bool {
+        // rustc expands format_args! into two lets. The first collects the
+        // argument expressions, which must be safe to omit on the panic path.
+        if let E::Block(args, None) = message.kind
+            && let [inputs, _] = args.stmts
+            && let StmtKind::Let(local) = inputs.kind
+            && let Some(tuple) = local.init
+            && let E::Tup([arg]) = tuple.kind
+            && let E::AddrOf(_, _, val) = arg.kind
+            && let E::Path(ref path) = val.kind
+            && matches!(self.check.qpath_res(path, val.hir_id), Res::Local(_))
+        {
+            return self.check.expr_ty(val).is_integral();
+        }
+        false
+    }
+
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(e);
         match e.kind {
@@ -381,6 +428,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
                     && self.tcx.is_lang_item(id, crate::LangItem::Panic) =>
             {
+                Ok(format!("assert !({})", self.expr(cond)?))
+            }
+            E::If(cond, yes, None) if self.integer_debug_panic(yes) => {
                 Ok(format!("assert !({})", self.expr(cond)?))
             }
             E::If(cond, yes, no) => {
