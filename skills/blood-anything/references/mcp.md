@@ -25,12 +25,14 @@ Each server instance binds one project at startup. The SDK handles initializatio
 
 | Startup flag | Additional tools | Behavior |
 | --- | --- | --- |
-| None | scan, plan, analyze, projects, doctor, map, obligations, cases, log, report, contract, worth_it, app_inspect | Read-only inspection |
+| None | scan, plan, analyze, projects, doctor, map, obligations, cases, log, report, contract, worth_it, app_inspect, workspace_plan | Read-only inspection |
 | --allow-write | init, bridge, translate | Create state or generate new files under the configured root |
 | --allow-run | record, diff, bench, gate, bridge_build, go, profile, hotspots, drift, fuzz, replay, shadow, explore, app_replay | Run trusted programs or compile code. Can also write recordings, results and build artifacts |
-| Both flags | enable, disable, handoff, translate_verify, migrate_unit | Change the local router selection or export a verified executable |
+| Both flags | enable, disable, handoff, translate_verify, migrate_unit, workspace_build | Change the local router selection or export a verified executable |
 
-Append flags as separate args. For trusted projects, combine the two flags to expose all 35 tools. Restart after changing flags. There is no tool to escalate access or replace a recording. The native compiler and linker must be on the server's PATH.
+Use workspace_plan with a project-relative source directory. Use workspace_build on trusted sources with a dedicated cache directory and inspect report.json after a failed run. Both require the optional grammar packages in the server environment. The bridge tool accepts batch=true for unary numeric Rust slice wrappers. Read [workspace.md](workspace.md) for scope and examples.
+
+Append flags as separate args. For trusted projects, combine the two flags to expose all 37 tools. Restart after changing flags. There is no tool to escalate access or replace a recording. The native compiler and linker must be on the server's PATH.
 
 Example sequence with both flags:
 

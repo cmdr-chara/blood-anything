@@ -1,6 +1,6 @@
 # CLI contract
 
-Use `python3 "$BA" COMMAND PROJECT`. PROJECT is the working directory for both commands. The helper uses only Python's standard library. Run `--help` for options.
+Use `python3 "$BA" COMMAND PROJECT`. PROJECT is the working directory for both commands. Core commands use Python's standard library. See [workspace.md](workspace.md) for optional tools and dependencies. Run `--help` for options.
 
 ```json
 {

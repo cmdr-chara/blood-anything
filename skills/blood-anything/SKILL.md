@@ -19,6 +19,8 @@ Before writing Blood, consult the relevant [Blood patterns](references/idioms.md
 - For a new program without an original, use [new-app.md](references/new-app.md).
 - Read the relevant [source language notes](references/languages/index.md) and [verification guide](references/verification.md) when planning tests.
 
+For multiple Rust files, read [workspace.md](references/workspace.md) and run workspace without --output first. Review blocked files, then verify trusted units before changing callers. Distinguish cached results, fresh comparisons and manual work. Use that guide for batch calls, memory checks, screenshot comparisons, provider limits and local source lookup. Never count an inventory or label extraction as a completed migration.
+
 ## Establish the baseline
 
 1. Read the project's instructions and inspect the working tree. Preserve existing edits. Record source revision, target triple, build flags and the commands that currently work. Use a separate port directory and keep the original runnable.

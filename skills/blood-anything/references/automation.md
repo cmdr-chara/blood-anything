@@ -35,6 +35,8 @@ From a second terminal send a request through the proxy.
 curl -i http://127.0.0.1:8090/health
 ~~~
 
+For opt-in synchronous canaries and automatic fallback see [workspace.md](workspace.md). The following describes the default mode.
+
 The listener binds to 127.0.0.1. Use the literal IP and port in Host. Only GET and HEAD on exact approved paths are accepted. The proxy rejects queries, request bodies, authorization, cookies, Origin and upgrades. Client headers are discarded. It reads the original first and schedules a candidate request every Nth accepted request starting at one. Candidate work runs in a bounded thread pool. Busy workers cause a skipped comparison. The client receives the original status, body and selected content metadata even on candidate failure. Original transport failures produce 502. Ctrl+C ends the foreground process.
 
 Each JSON line records a listening port or an event. Correlate by id because events can finish out of order. Outcomes include match, mismatch, busy, skipped, original_error and candidate_error. Comparison fields include status, content type, length and raw body. Logs omit paths, credentials and response bodies. Candidate latency includes local transport. Timeouts apply to socket operations. Keep log consumers draining stdout.

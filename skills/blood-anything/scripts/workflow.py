@@ -125,7 +125,19 @@ def discover(a, root):
         return emit(
             {
                 tool: bool(shutil.which(tool))
-                for tool in ("blood", "cc", "rustc", "go", "node", "python3")
+                for tool in (
+                    "blood",
+                    "cc",
+                    "rustc",
+                    "go",
+                    "node",
+                    "python3",
+                    "codex",
+                    "opencode",
+                    "claude",
+                    "adb",
+                    "xcrun",
+                )
             }
         )
     if a.action == "worth-it":
@@ -162,7 +174,11 @@ def discover(a, root):
             compare(opts, "probe", unit, Path(tmp), state)
             for field, code in zip(
                 ("stdout", "stderr", "exit"),
-                ("print(0)", "print(42);import sys;print(1,file=sys.stderr)", "print(42);exit(1)"),
+                (
+                    "print(0)",
+                    "print(42);import sys;print(1,file=sys.stderr)",
+                    "print(42);exit(1)",
+                ),
             ):
                 unit["blood"][-1] = code
                 try:
@@ -187,7 +203,8 @@ def fingerprint(root, state, name, unit):
         for rel in read(policy).get("inputs", []):
             path = (root / rel).resolve()
             require(
-                path.is_relative_to(root) and path.is_file(), "missing or external policy input"
+                path.is_relative_to(root) and path.is_file(),
+                "missing or external policy input",
             )
             inputs.append(path)
     for side in ("original", "blood"):
@@ -216,20 +233,27 @@ def budget(state, name, unit, key):
         "invalid policy",
     )
     minimum = policy.get("min_cases", 1)
-    require(type(minimum) is int and 1 <= minimum <= len(unit["cases"]), "minimum case count unmet")
+    require(
+        type(minimum) is int and 1 <= minimum <= len(unit["cases"]),
+        "minimum case count unmet",
+    )
     for metric in ("median", "p95"):
         field = f"max_{metric}_ratio"
         if field not in policy:
             continue
         limit = policy[field]
-        require(type(limit) in (float, int) and math.isfinite(limit) and limit > 0, "invalid ratio")
+        require(
+            type(limit) in (float, int) and math.isfinite(limit) and limit > 0,
+            "invalid ratio",
+        )
         report = read(state / (name + ".bench.json"))
         require(report.get("fingerprint") == key, "stale benchmark, rerun bench")
         for case in unit["cases"]:
             times = report["cases"][case["id"]]
             ratio = times["blood"][metric + "_ns"] / times["original"][metric + "_ns"]
             require(
-                ratio <= limit, f"{name}/{case['id']} {metric} ratio {ratio:.3f} exceeds {limit}"
+                ratio <= limit,
+                f"{name}/{case['id']} {metric} ratio {ratio:.3f} exceeds {limit}",
             )
 
 
@@ -282,7 +306,10 @@ def challenges(a, root, state, name, u):
     failure = state / (name + ".failure.json")
     rng = random.Random(a.seed)
     if a.action == "shadow":
-        require(a.trace and a.trace.is_file(), "supply --trace PATH to JSONL with stdin strings")
+        require(
+            a.trace and a.trace.is_file(),
+            "supply --trace PATH to JSONL with stdin strings",
+        )
         samples = [
             json.loads(line)["stdin"] for line in a.trace.read_text().splitlines() if line.strip()
         ]
@@ -294,15 +321,54 @@ def challenges(a, root, state, name, u):
             s = rng.choice(u["cases"])["stdin"]
             j = rng.randrange(len(s) + 1)
             token = rng.choice(
-                ["\0", "\n", "é", "🔥", "-1", "9" * 20, " ", "\r\n", chr(rng.randrange(32, 127))]
+                [
+                    "\0",
+                    "\n",
+                    "é",
+                    "🔥",
+                    "-1",
+                    "9" * 20,
+                    " ",
+                    "\r\n",
+                    chr(rng.randrange(32, 127)),
+                ]
             )
             samples.append(rng.choice([s[:j] + token + s[j:], s[:j], s * 2, token]))
-    require(samples and all(isinstance(s, str) for s in samples), "expected nonempty text corpus")
+    require(
+        samples and all(isinstance(s, str) for s in samples),
+        "expected nonempty text corpus",
+    )
+
+    prop = read(failure).get("property") if a.action == "replay" else getattr(a, "property", None)
+
+    applicable = 0
 
     def differs(s):
+        nonlocal applicable
         case = dict(id="challenge", stdin=s)
         x, y = [execute(root, u[side], case, a.timeout)[0] for side in ("original", "blood")]
-        return [k for k in x if x[k] != y[k]]
+        fields = [k for k in x if x[k] != y[k]]
+        if fields:
+            return fields
+        if prop == "success" and x["exit"] != 0:
+            return ["nonzero-exit"]
+        if prop == "deterministic":
+            return [
+                side + " unstable"
+                for side in ("original", "blood")
+                if execute(root, u[side], case, a.timeout)[0] != x
+            ]
+        if prop == "idempotent" and x["exit"] == 0:
+            applicable += 1
+            import base64
+
+            again = dict(id="idempotent", stdin=base64.b64decode(x["stdout"]).decode("utf-8"))
+            return [
+                side + " not idempotent"
+                for side in ("original", "blood")
+                if execute(root, u[side], again, a.timeout)[0] != x
+            ]
+        return []
 
     for index, s in enumerate(samples):
         fields = differs(s)
@@ -321,8 +387,12 @@ def challenges(a, root, state, name, u):
                             break
                     else:
                         width //= 2
-                write(failure, dict(seed=a.seed, index=index, stdin=s, fields=fields))
+                write(
+                    failure,
+                    dict(seed=a.seed, index=index, stdin=s, fields=fields, property=prop),
+                )
             raise ValueError(f"{name} sample {index} differs in {fields}")
+    require(prop != "idempotent" or applicable, "no successful inputs for idempotence")
     print(f"PASS {name} {len(samples)} {a.action} samples")
 
 
@@ -389,7 +459,10 @@ def run(a, root, state, units):
             else:
                 cfg.update(side="original")
             cfg["history"].append(
-                dict(action=action, utc=datetime.datetime.now(datetime.timezone.utc).isoformat())
+                dict(
+                    action=action,
+                    utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                )
             )
             write(route, cfg)
             print(name, cfg["side"])
@@ -407,7 +480,12 @@ def run(a, root, state, units):
         if action == "go":
             if not record.exists():
                 check("record")
-            run(argparse.Namespace(**{**vars(a), "action": "bench"}), root, state, {name: u})
+            run(
+                argparse.Namespace(**{**vars(a), "action": "bench"}),
+                root,
+                state,
+                {name: u},
+            )
             action = "gate"
         if action == "handoff":
             require(
@@ -422,7 +500,8 @@ def run(a, root, state, units):
                 for c in u["cases"]:
                     actual, _ = execute(stage, ["./candidate"], c, a.timeout)
                     require(
-                        actual == read(record)["results"][c["id"]], f"handoff failed for {c['id']}"
+                        actual == read(record)["results"][c["id"]],
+                        f"handoff failed for {c['id']}",
                     )
                 for c, expected in evidence:
                     actual, _ = execute(stage, ["./candidate"], c, a.timeout)
@@ -458,7 +537,8 @@ def profile(a, root, state, name, u):
     with tempfile.TemporaryDirectory() as tmp:
         helper = str(Path(tmp) / "measure")
         subprocess.run(
-            ["cc", "-O2", str(Path(__file__).with_name("measure.c")), "-o", helper], check=True
+            ["cc", "-O2", str(Path(__file__).with_name("measure.c")), "-o", helper],
+            check=True,
         )
         for c in u["cases"]:
             pair = {}

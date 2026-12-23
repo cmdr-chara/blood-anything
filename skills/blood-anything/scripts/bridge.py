@@ -112,10 +112,51 @@ class Bridge:
 '''
 
 
-def bindings(functions):
+def batches(functions):
+    return {
+        k: (next(iter(f["args"].values())), f["result"])
+        for k, f in functions.items()
+        if len(f["args"]) == 1
+        and next(iter(f["args"].values())) in NUM
+        and k + "_batch" not in functions
+    }
+
+
+def batch_export(k, t, r):
+    return f"""
+@export("ba_{k}_batch")
+pub fn ba_{k}_batch(src: [{t}], mut dst: [{r}]) -> u64 {{
+    if src.len != dst.len {{ return 0u64 }}
+    for i in 0u64..src.len {{ dst[i] = {k}(src[i]) }}
+    src.len
+}}
+"""
+
+
+def bindings(functions, batch=False):
     rs, py = RUST, PYTHON
     wrappers = []
     methods = []
+    if batch:
+        for k, (t, r) in batches(functions).items():
+            rs += (
+                f"    fn ba_{k}_batch(src: *const {t}, n: usize, dst: *mut {r}, m: usize) -> u64;\n"
+            )
+            wrappers.append(f"""
+pub fn {k}_batch(src: &[{t}], dst: &mut [{r}]) -> Result<(), i32> {{
+    if src.len()!=dst.len() {{ return Err(-1); }}
+    if src.is_empty() {{ return Ok(()); }}
+    // SAFETY: slices are disjoint, aligned and borrowed through this call.
+    unsafe {{
+        let status=blood_thread_enter();
+        if status!=0 {{ return Err(status); }}
+        let n=ba_{k}_batch(src.as_ptr(),src.len(),dst.as_mut_ptr(),dst.len());
+        let trap=blood_last_trap_code();
+        blood_thread_leave();
+        if trap!=0 {{ Err(trap) }} else if n!=src.len() as u64 {{ Err(-1) }} else {{ Ok(()) }}
+    }}
+}}
+""")
     for name, fn in functions.items():
         ret = fn["result"]
         raw, public, call, ptypes, pargs, pcall, mutable = ([] for _ in range(7))
@@ -174,13 +215,18 @@ pub fn {name}({", ".join(public)}) -> Result<{ret}, i32> {{
     return rs + "}\n" + "".join(wrappers), py + "".join(methods)
 
 
-def generate(source, target, *, interface=None):
+def generate(source, target, *, interface=None, batch=False):
     if source.suffix not in (".rs", ".blood"):
         raise ValueError("expected a .rs or .blood source")
     rust = source.suffix == ".rs"
     text = source.read_text(encoding="utf-8")
     functions = interface if interface is not None else signatures(text, rust)
-    if set(functions) & {"lib", "blood_thread_enter", "blood_thread_leave", "blood_last_trap_code"}:
+    if set(functions) & {
+        "lib",
+        "blood_thread_enter",
+        "blood_thread_leave",
+        "blood_last_trap_code",
+    }:
         raise ValueError("reserved host binding name")
     if rust:
         implementation = "namespace baport\n\n" + "\n".join(
@@ -192,7 +238,8 @@ def generate(source, target, *, interface=None):
             raise ValueError("expected one simple Blood namespace")
         implementation = text
     namespace = "baport" if rust else namespaces[0]
-    symbols = json.dumps(["ba_" + k for k in functions])
+    bulk = batches(functions) if batch else {}
+    symbols = json.dumps(["ba_" + k for k in functions] + ["ba_" + k + "_batch" for k in bulk])
     manifest = f'''Package {{
     name: "{namespace}"
     version: "0.1.0"
@@ -202,9 +249,11 @@ def generate(source, target, *, interface=None):
     exports = f"namespace {namespace}\n\n" + "\n".join(
         declaration(k, v, True) for k, v in functions.items()
     )
-    rs, py = bindings(functions)
+    exports += "".join(batch_export(k, *types) for k, types in bulk.items())
+    rs, py = bindings(functions, batch)
     info = {
         "namespace": namespace,
+        "batch": list(bulk),
         "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
         "functions": functions,
         "origin": source.name,
@@ -225,7 +274,7 @@ def generate(source, target, *, interface=None):
     return {"symbols": list(functions), "needs_port": rust, "directory": str(target)}
 
 
-def check_header(header, functions):
+def check_header(header, functions, batch=False):
     """Check the ABI emitted by the compiler, including slice lengths."""
 
     def ctype(t):
@@ -249,6 +298,11 @@ def check_header(header, functions):
                 fields.append(f"{ctype(t)} x{i}")
         params = ", ".join(fields) or "void"
         required.append(f"extern {ctype(fn['result'])} ba_{name}({params});")
+    if batch:
+        for k, (t, r) in batches(functions).items():
+            required.append(
+                f"extern uint64_t ba_{k}_batch(const {ctype(t)} *src_ptr, size_t src_len, {ctype(r)} *dst_ptr, size_t dst_len);"
+            )
     for decl in required:
         if "".join(decl.split()) not in actual:
             raise ValueError(f"ABI mismatch in compiler header: expected {decl}")
@@ -267,7 +321,9 @@ def build(target):
     for filename, code in extra(info["functions"]).items():
         if (target / filename).read_text() != code:
             raise ValueError(f"{filename} changed; regenerate bindings")
-    for filename, code in zip(("bindings.rs", "bindings.py"), bindings(info["functions"])):
+    for filename, code in zip(
+        ("bindings.rs", "bindings.py"), bindings(info["functions"], info.get("batch"))
+    ):
         if (target / filename).read_text() != code:
             raise ValueError(f"{filename} changed; regenerate instead of linking stale bindings")
     if sys.platform not in ("linux", "darwin"):
@@ -293,22 +349,28 @@ def build(target):
                 timeout=120,
                 check=True,
             )
-            check_header((stage / "bridge.h").read_text(), info["functions"])
+            check_header((stage / "bridge.h").read_text(), info["functions"], info.get("batch"))
         for file in stage.iterdir():
             file.replace(target / file.name)
-    return {"header": "bridge.h", "libraries": ["libba_bridge.a", "libba_bridge." + ext]}
+    return {
+        "header": "bridge.h",
+        "libraries": ["libba_bridge.a", "libba_bridge." + ext],
+    }
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "source", type=Path, help="Blood or Rust file, or generated directory with --build"
+        "source",
+        type=Path,
+        help="Blood or Rust file, or generated directory with --build",
     )
     parser.add_argument("target", nargs="?", type=Path)
+    parser.add_argument("--batch", action="store_true")
     parser.add_argument("--build", action="store_true")
     args = parser.parse_args()
     if args.target:
-        print(json.dumps(generate(args.source, args.target)))
+        print(json.dumps(generate(args.source, args.target, batch=args.batch)))
     elif not args.build:
         parser.error("supply a new output directory")
     if args.build:
@@ -318,5 +380,11 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as e:
+    except (
+        OSError,
+        ValueError,
+        KeyError,
+        TypeError,
+        subprocess.CalledProcessError,
+    ) as e:
         sys.exit(f"FAIL: {e}")

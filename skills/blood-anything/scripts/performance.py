@@ -8,13 +8,15 @@ import tempfile
 from ba import execute, read, require, verify, write
 
 
-def measure(pkg, source, functions, prefix, vectors):
+def measure(pkg, source, functions, prefix, vectors, workspace=False):
     code = [
         "mod bindings;",
         "mod original {\n" + source + "\n}",
         "use std::hint::black_box;",
         "fn main() {",
     ]
+    if workspace:
+        code.insert(0, "pub use original::*;")
     for name, fn in functions.items():
         variables = ", ".join(f"x{i}" for i in range(len(fn["args"])))
         data = ", ".join("(" + v + ",)" if v else "()" for v in vectors[name])
@@ -40,6 +42,25 @@ def measure(pkg, source, functions, prefix, vectors):
             if round>=2 {{ println!("{name} {{}} {{}}",if rust {{"rust"}} else {{"blood_ffi"}},elapsed); }}
         }}
     }}''')
+        if name in read(pkg / "bridge.json").get("batch", []):
+            code.append(f"""
+    let values=[{",".join(vectors[name])}];
+    let input:Vec<_>=(0..20000).map(|i|values[i%values.len()]).collect();
+    let mut dst=vec![0{fn["result"]};20000];
+    for round in 0..13 {{
+        for side in 0..2 {{
+            let rust=(round+side)%2==0;
+            let start=std::time::Instant::now();
+            if rust {{
+                for (x,y) in black_box(&input).iter().zip(&mut dst) {{ *y=original::{prefix}{name}(*x); }}
+            }} else {{
+                bindings::{name}_batch(black_box(&input),&mut dst).unwrap();
+            }}
+            black_box(&dst);
+            let elapsed=start.elapsed().as_nanos();
+            if round>=2 {{ println!("{name} {{}} {{}}",if rust {{"rust_batch"}} else {{"blood_batch"}},elapsed); }}
+        }}
+    }}""")
     code.append("}")
     (pkg / "timing.rs").write_text("\n".join(code) + "\n")
     with tempfile.TemporaryDirectory() as tmp:
@@ -66,12 +87,25 @@ def measure(pkg, source, functions, prefix, vectors):
     stats = {name: {"rust": [], "blood_ffi": []} for name in functions}
     for line in output.splitlines():
         name, side, elapsed = line.split()
-        stats[name][side].append(int(elapsed) / 20000)
+        stats[name].setdefault(side, []).append(int(elapsed) / 20000)
     for name, times in stats.items():
         require(all(len(s) == 11 for s in times.values()), "missing timing samples")
         times["median_ns"] = {k: statistics.median(v) for k, v in times.items()}
         print(name, times["median_ns"])
-    write(pkg / "timings.json", dict(iterations=20000, warmups=2, unit="ns/call", functions=stats))
+    advice = {}
+    for name, row in stats.items():
+        med = row["median_ns"]
+        if "blood_batch" in med:
+            advice[name] = dict(
+                fastest_bulk=min(("blood_batch", "rust_batch"), key=med.get),
+                ffi_scalar_over_batch=med["blood_ffi"] / med["blood_batch"]
+                if med["blood_batch"]
+                else None,
+            )
+    write(
+        pkg / "timings.json",
+        dict(advice=advice, iterations=20000, warmups=2, unit="ns/call", functions=stats),
+    )
 
 
 def hotspots(root, state, name, unit, timeout):
@@ -88,7 +122,12 @@ def hotspots(root, state, name, unit, timeout):
             report.unlink(missing_ok=True)
             out, _ = execute(
                 root,
-                [cmd[0], str(Path(__file__).with_name("profile_python.py")), str(report), *cmd[1:]],
+                [
+                    cmd[0],
+                    str(Path(__file__).with_name("profile_python.py")),
+                    str(report),
+                    *cmd[1:],
+                ],
                 case,
                 timeout,
             )

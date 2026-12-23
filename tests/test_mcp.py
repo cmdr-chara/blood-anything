@@ -41,6 +41,7 @@ class MCP(unittest.IsolatedAsyncioTestCase):
                     "analyze",
                     "projects",
                     "doctor",
+                    "workspace_plan",
                     "map",
                     "obligations",
                     "cases",
@@ -81,7 +82,7 @@ class MCP(unittest.IsolatedAsyncioTestCase):
 
     async def test_replay(self):
         async with self.session("--allow-write", "--allow-run") as (s, root):
-            self.assertEqual(len((await s.list_tools()).tools), 35)
+            self.assertEqual(len((await s.list_tools()).tools), 37)
             self.assertFalse((await s.call_tool("init")).isError)
             self.assertEqual((await s.call_tool("plan")).structuredContent["units"], {"example": 2})
             plan = root / ".blood-anything/plan.json"
@@ -95,7 +96,8 @@ class MCP(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result.isError, result)
             for tool in ["contract", "drift", "enable", "disable", "fuzz"]:
                 result = await s.call_tool(
-                    tool, {"unit": "example", **({"count": 2} if tool == "fuzz" else {})}
+                    tool,
+                    {"unit": "example", **({"count": 2} if tool == "fuzz" else {})},
                 )
                 self.assertFalse(result.isError, result)
             measured = await s.call_tool("hotspots", {"unit": "example"})
@@ -121,7 +123,8 @@ class MCP(unittest.IsolatedAsyncioTestCase):
         async with self.session("--allow-write", "--allow-run") as (s, root):
             (root / "calc.rs").write_text("pub fn twice(x: i32) -> i32 { x + x }")
             ret = await s.call_tool(
-                "translate_verify", {"source": "calc.rs", "target": "verified", "count": 8}
+                "translate_verify",
+                {"source": "calc.rs", "target": "verified", "count": 8},
             )
             self.assertFalse(ret.isError, ret)
             self.assertEqual(ret.structuredContent["verified_samples"], 8)

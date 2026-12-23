@@ -57,7 +57,16 @@ class Server(ThreadingHTTPServer):
     daemon_threads = False
 
     def __init__(
-        self, listen, original, candidate, paths, every=1, timeout=3.0, workers=4, sink=None
+        self,
+        listen,
+        original,
+        candidate,
+        paths,
+        every=1,
+        timeout=3.0,
+        workers=4,
+        sink=None,
+        canary_every=0,
     ):
         if not (
             0 <= listen <= 65535
@@ -70,6 +79,10 @@ class Server(ThreadingHTTPServer):
             raise ValueError("supply exact plain paths without queries or traversal")
         if not (1 <= workers <= 32 and every >= 1 and 0.01 <= timeout <= 60):
             raise ValueError("invalid limits")
+        if canary_every < 0 or (canary_every and every != 1):
+            raise ValueError("canary requires every=1 and a positive interval")
+        self.canary_every = canary_every
+        self.rolled_back = threading.Event()
         self.original = original
         self.candidate = candidate
         self.paths = set(paths)
@@ -102,6 +115,14 @@ class Server(ThreadingHTTPServer):
             event.update(result="candidate_error", error=type(e).__name__)
         finally:
             self.slots.release()
+        if self.canary_every:
+            if event["result"] != "match":
+                self.rolled_back.set()
+            event["rollback"] = self.rolled_back.is_set()
+            serve = not event["rollback"] and (event["id"] - 1) % self.canary_every == 0
+            event["served"] = "candidate" if serve else "original"
+            self.sink(event)
+            return candidate if serve else original
         self.sink(event)
 
     def server_close(self):
@@ -144,7 +165,14 @@ class Handler(BaseHTTPRequestHandler):
             s.sink(dict(event, result="original_error", error=type(e).__name__))
             return self.send_error(502)
         event.update(original_status=original.status, original_ms=original.ms)
-        if (seq - 1) % s.every:
+        if s.canary_every:
+            if s.rolled_back.is_set():
+                s.sink(dict(event, result="disabled", served="original", rollback=True))
+            elif s.slots.acquire(blocking=False):
+                original = s.compare(event, self.command, self.path, original)
+            else:
+                s.sink(dict(event, result="busy", served="original"))
+        elif (seq - 1) % s.every:
             s.sink(dict(event, result="skipped"))
         elif s.slots.acquire(blocking=False):
             s.pool.submit(s.compare, event, self.command, self.path, original)
@@ -175,13 +203,21 @@ def main():
     p.add_argument("--original", type=int, required=True)
     p.add_argument("--candidate", type=int, required=True)
     p.add_argument("--path", action="append", required=True)
+    p.add_argument("--canary-every", type=int, default=0)
     p.add_argument("--every", type=int, default=1)
     p.add_argument("--timeout", type=float, default=3)
     p.add_argument("--workers", type=int, default=4)
     a = p.parse_args()
     try:
         with Server(
-            a.listen, a.original, a.candidate, a.path, a.every, a.timeout, a.workers
+            a.listen,
+            a.original,
+            a.candidate,
+            a.path,
+            a.every,
+            a.timeout,
+            a.workers,
+            canary_every=a.canary_every,
         ) as server:
             print(json.dumps({"listening": server.server_port}), flush=True)
             server.serve_forever()

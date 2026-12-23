@@ -17,7 +17,9 @@ def main():
     p.add_argument("project", type=Path)
     p.add_argument("--allow-write", action="store_true", help="enable init and FFI generation")
     p.add_argument(
-        "--allow-run", action="store_true", help="trust the project to run arbitrary local code"
+        "--allow-run",
+        action="store_true",
+        help="trust the project to run arbitrary local code",
     )
     args = p.parse_args()
     root = args.project.resolve(strict=True)
@@ -160,6 +162,11 @@ def main():
         """Count sanitized offline requests and response statuses."""
         return json.loads(await invoke("app-inspect", root, "--trace", local(trace)))
 
+    @server.tool()
+    async def workspace_plan(source: str) -> dict[str, object]:
+        """Plan top-level Rust modules without compiling them."""
+        return json.loads(await invoke("workspace", local(source)))
+
     if args.allow_write:
 
         @server.tool()
@@ -172,17 +179,27 @@ def main():
             """Translate standalone Rust numeric functions into a fresh Blood package without execution."""
             return json.loads(
                 await invoke(
-                    "translate", local(source), local(target, new=True), *(["--ast"] if ast else [])
+                    "translate",
+                    local(source),
+                    local(target, new=True),
+                    *(["--ast"] if ast else []),
                 )
             )
 
         @server.tool()
-        async def bridge(source: str, target: str) -> dict[str, object]:
+        async def bridge(source: str, target: str, batch: bool = False) -> dict[str, object]:
             """Generate an FFI package from a relative .rs or .blood path into a new directory."""
             src = local(source)
             if not src.is_file() or src.stat().st_size > 1024 * 1024:
                 raise ValueError("expected a regular source file under 1 MiB")
-            return json.loads(await invoke("bridge", src, local(target, new=True)))
+            return json.loads(
+                await invoke(
+                    "bridge",
+                    src,
+                    local(target, new=True),
+                    *(["--batch"] if batch else []),
+                )
+            )
 
     if args.allow_run:
 
@@ -238,8 +255,36 @@ def main():
         if args.allow_write:
 
             @server.tool()
+            async def workspace_build(
+                source: str,
+                target: str,
+                jobs: int = 1,
+                count: int = 32,
+                bench: bool = False,
+                edges: bool = False,
+            ) -> dict[str, object]:
+                """Build trusted Rust modules with checked incremental artifacts."""
+                out = await invoke(
+                    "workspace",
+                    local(source),
+                    "--output",
+                    local(target),
+                    "--jobs",
+                    jobs,
+                    "--count",
+                    count,
+                    *(["--bench"] if bench else []),
+                    *(["--edges"] if edges else []),
+                )
+                return json.loads(out.strip().splitlines()[-1])
+
+            @server.tool()
             async def translate_verify(
-                source: str, target: str, count: int = 32, ast: bool = False, bench: bool = False
+                source: str,
+                target: str,
+                count: int = 32,
+                ast: bool = False,
+                bench: bool = False,
             ) -> dict[str, object]:
                 """Translate, compile and compare trusted Rust and Blood functions."""
                 output = await invoke(

@@ -69,7 +69,8 @@ class Parser:
                 self.take(",")
             self.take(")")
             require(
-                len(args) == len(self.functions[token]["args"]), f"wrong argument count for {token}"
+                len(args) == len(self.functions[token]["args"]),
+                f"wrong argument count for {token}",
             )
             left = f"{token}({', '.join(args)})"
         else:
@@ -151,11 +152,23 @@ def translate(text, functions):
     return "\n\n".join(output) + "\n"
 
 
-def verify(pkg, source, functions, count, seed, prefix="", bench=False):
+def verify(
+    pkg,
+    source,
+    functions,
+    count,
+    seed,
+    prefix="",
+    bench=False,
+    edges=False,
+    workspace=False,
+):
     bridge.build(pkg)
     rng = random.Random(seed)
     vectors = {name: [] for name in functions}
     code = ["mod bindings;", "mod original {\n" + source + "\n}", "fn main(){"]
+    if workspace:
+        code.insert(0, "pub use original::*;")
     for name, f in functions.items():
         suffix = ".to_bits()" if f["result"].startswith("f") else ""
         for i in range(count):
@@ -164,12 +177,28 @@ def verify(pkg, source, functions, count, seed, prefix="", bench=False):
                 n = [0, 1, -1, 2][i] if i < 4 else rng.randint(-10, 10)
                 if ty.startswith("u"):
                     n = abs(n)
-                values.append(str(n) + ty)
+                edge = [f"{ty}::MIN", f"{ty}::MAX"]
+                if ty.startswith("f"):
+                    edge += [
+                        f"-0.0{ty}",
+                        f"{ty}::MIN_POSITIVE",
+                        f"0.5{ty}",
+                        f"{ty}::INFINITY",
+                        f"{ty}::NEG_INFINITY",
+                    ]
+                values.append(edge[i] if edges and i < len(edge) else str(n) + ty)
             args = ", ".join(values)
             vectors[name].append(args)
             code.append(
                 f'assert_eq!(original::{prefix}{name}({args}){suffix}, bindings::{name}({args}).unwrap(){suffix}, "{name} sample {i}");'
             )
+        if name in json.loads((pkg / "bridge.json").read_text()).get("batch", []):
+            code.append(f"""let src=[{",".join(vectors[name])}];
+let mut dst=[{0}{f["result"]};{count}];
+bindings::{name}_batch(&src,&mut dst).unwrap();
+for i in 0..src.len() {{assert_eq!(original::{prefix}{name}(src[i]){suffix},dst[i]{suffix});}}
+assert!(bindings::{name}_batch(&src,&mut []).is_err());
+bindings::{name}_batch(&[],&mut []).unwrap();""")
     code.append("}")
     (pkg / "verify.rs").write_text("\n".join(code) + "\n")
     with tempfile.TemporaryDirectory() as tmp:
@@ -195,13 +224,15 @@ def verify(pkg, source, functions, count, seed, prefix="", bench=False):
     if bench:
         from performance import measure
 
-        measure(pkg, source, functions, prefix, vectors)
+        measure(pkg, source, functions, prefix, vectors, workspace)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("source", type=Path)
     p.add_argument("target", type=Path)
+    p.add_argument("--edges", action="store_true")
+    p.add_argument("--batch", action="store_true")
     p.add_argument("--verify", action="store_true")
     p.add_argument(
         "--implementation",
@@ -210,12 +241,14 @@ def main():
     )
     p.add_argument("--bench", action="store_true", help="verify and benchmark each export")
     p.add_argument(
-        "--ast", action="store_true", help="translate numeric Rust modules using Tree-sitter"
+        "--ast",
+        action="store_true",
+        help="translate numeric Rust modules using Tree-sitter",
     )
     p.add_argument("--count", type=int, default=32)
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args()
-    a.verify = a.verify or a.bench
+    a.verify = a.verify or a.bench or a.edges
     try:
         require(
             a.source.suffix == ".rs" and a.source.stat().st_size <= 1024**2,
@@ -243,20 +276,22 @@ def main():
             functions = bridge.signatures(text, True)
             port = translate(text, functions)
         require(
-            1 <= a.count <= 1000 and a.count * len(functions) <= 5000, "invalid verification size"
+            1 <= a.count <= 1000 and a.count * len(functions) <= 5000,
+            "invalid verification size",
         )
         with tempfile.TemporaryDirectory(dir=a.target.parent) as temp:
             pkg = Path(temp) / "port"
-            info = bridge.generate(a.source, pkg, interface=functions)
+            info = bridge.generate(a.source, pkg, interface=functions, batch=a.batch or a.bench)
             (pkg / "port.blood").write_text(port)
             if a.verify:
-                verify(pkg, text, functions, a.count, a.seed, prefix, a.bench)
+                verify(pkg, text, functions, a.count, a.seed, prefix, a.bench, a.edges)
             info.update(
                 directory=str(a.target),
                 needs_port=False,
                 module=prefix,
                 parser="proposal" if a.implementation else "tree-sitter" if a.ast else "builtin",
                 verified_samples=a.count * len(functions) if a.verify else 0,
+                edges=a.edges,
                 seed=a.seed,
             )
             (pkg / "translation.json").write_text(json.dumps(info, indent=2) + "\n")

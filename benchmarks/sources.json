@@ -1,0 +1,12 @@
+{
+  "TheAlgorithms/Rust": "976f1cdcdab3fab85301c38b28c28e6c5c503e9a",
+  "image-rs/imageproc": "f28465ed1dcf35c55f9a7ebf2b22033bed168354",
+  "rust-itertools/itertools": "1cfc0a7e9a18dc223a61af9edcb010337df59165",
+  "dtolnay/itoa": "9339ca99a43c550b5ee36e2afe524d1c90413461",
+  "dtolnay/ryu": "75f9e707e77c89717ffb9c2a01fe2c28a016cc82",
+  "rust-lang/regex": "fde4946d4a3cb367338a21493ec91ec7106a12b4",
+  "rust-lang/log": "38d4dd42bac93ebca745e1d5e935205275ae8861",
+  "serde-rs/json": "fb0e0849a5f39efdf2847519d762fd130ec9f290",
+  "image-rs/image": "e70e9fe5073f4b298a33b72993847241a8eaaca6",
+  "rust-lang/libm": "8f7436d260f000f054042545bb6e4c0d99fe35b2"
+}

@@ -82,7 +82,10 @@ def init(root):
                 "example": {
                     "original": ["./original"],
                     "blood": ["./candidate"],
-                    "cases": [{"id": "empty", "stdin": ""}, {"id": "sample", "stdin": "42\n"}],
+                    "cases": [
+                        {"id": "empty", "stdin": ""},
+                        {"id": "sample", "stdin": "42\n"},
+                    ],
                 }
             }
         },
@@ -164,7 +167,8 @@ def compare(args, name, unit, root, state):
     cases = unit["cases"]
     if args.action == "record":
         require(
-            not record.exists() or args.replace, "baseline exists; review changes before --replace"
+            not record.exists() or args.replace,
+            "baseline exists; review changes before --replace",
         )
         results = {}
         for case in cases:
@@ -185,7 +189,10 @@ def compare(args, name, unit, root, state):
     )
     if args.action == "contract":
         for result in baseline["results"].values():
-            require(type(result["exit"]) is int and 0 <= result["exit"] <= 255, "invalid exit code")
+            require(
+                type(result["exit"]) is int and 0 <= result["exit"] <= 255,
+                "invalid exit code",
+            )
             for field in ("stdout", "stderr"):
                 base64.b64decode(result[field], validate=True)
         print(f"PASS {name} contract")
@@ -210,7 +217,11 @@ def compare(args, name, unit, root, state):
         for i in range(args.runs + 2):
             for side in order[:: 1 if i % 2 == 0 else -1]:
                 result, ns = execute(root, unit[side], case, args.timeout)
-                verify(result, baseline["results"][case["id"]], f"{name}/{case['id']} {side}")
+                verify(
+                    result,
+                    baseline["results"][case["id"]],
+                    f"{name}/{case['id']} {side}",
+                )
                 if i >= 2:
                     raw[side].append(ns)
         times = {
@@ -227,12 +238,34 @@ def compare(args, name, unit, root, state):
 
 
 def main():
-    if sys.argv[1:2] in (["bridge"], ["mcp"], ["translate"], ["live-http"], ["migrate"]):
+    if sys.argv[1:2] == ["workspace"]:
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        from workspace import workspace
+
+        p = argparse.ArgumentParser(
+            description="Plan Rust modules. Add --output to compile and verify trusted code."
+        )
+        p.add_argument("root", type=Path)
+        p.add_argument("--output", type=Path)
+        p.add_argument("--jobs", type=int, default=1)
+        p.add_argument("--count", type=int, default=32)
+        p.add_argument("--edges", action="store_true")
+        p.add_argument("--bench", action="store_true")
+        return workspace(p.parse_args(sys.argv[2:]))
+    if sys.argv[1:2] in (
+        ["lab"],
+        ["bridge"],
+        ["mcp"],
+        ["translate"],
+        ["live-http"],
+        ["migrate"],
+    ):
         import runpy
 
         sys.path.insert(0, str(Path(__file__).resolve().parent))
         name = {
             "bridge": "bridge.py",
+            "lab": "lab.py",
             "mcp": "server.py",
             "translate": "translate.py",
             "migrate": "migrate.py",
@@ -245,7 +278,7 @@ def main():
 
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Also: migrate --help, translate --help, live-http --help, bridge --help (FFI), mcp --help (stdio server)",
+        epilog="Also: lab --help, workspace --help, migrate --help, translate --help, live-http --help, bridge --help (FFI), mcp --help (stdio server)",
     )
     parser.add_argument(
         "action",
@@ -257,6 +290,7 @@ def main():
     parser.add_argument("--depth", type=int, default=2)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--count", type=int, default=50)
+    parser.add_argument("--property", choices=["idempotent", "success", "deterministic"])
     parser.add_argument("--trace", type=Path)
     parser.add_argument("--output", type=Path)
     parser.add_argument("--share", type=float)
@@ -266,6 +300,7 @@ def main():
     parser.add_argument("--runs", type=int, default=30)
     parser.add_argument("--replace", action="store_true")
     args = parser.parse_args()
+    require(not args.property or args.action == "fuzz", "--property requires fuzz")
     root = args.root.resolve()
     require(
         math.isfinite(args.timeout) and args.timeout > 0 and args.runs >= 2,
@@ -279,7 +314,10 @@ def main():
     require(1 <= args.count <= 10000, "invalid sample count")
     if args.action in workflow.DISCOVERY:
         return workflow.discover(args, root)
-    require(not any(p.is_symlink() for p in state.glob("*.json")), "linked state files refused")
+    require(
+        not any(p.is_symlink() for p in state.glob("*.json")),
+        "linked state files refused",
+    )
     plan = read(state / "plan.json")
     require(
         isinstance(plan, dict)

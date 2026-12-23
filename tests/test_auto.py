@@ -59,7 +59,8 @@ class Auto(unittest.TestCase):
         result = self.translate("--verify")
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(
-            json.loads((self.out / "translation.json").read_text())["verified_samples"], 128
+            json.loads((self.out / "translation.json").read_text())["verified_samples"],
+            128,
         )
 
 
@@ -153,6 +154,18 @@ class Live(unittest.TestCase):
         self.assertEqual(self.request(), (200, b"good"))
         # Windows can take over two seconds to report a refused loopback connection.
         self.assertEqual(self.events.get(timeout=10)["result"], "candidate_error")
+
+    def test_canary(self):
+        self.proxy.canary_every = 2
+        for expected in ["candidate", "original"]:
+            self.assertEqual(self.request(), (200, b"good"))
+            self.assertEqual(self.events.get(timeout=2)["served"], expected)
+        self.alt.data = b"different"
+        self.assertEqual(self.request(), (200, b"good"))
+        self.assertTrue(self.events.get(timeout=2)["rollback"])
+        self.assertEqual(self.request(), (200, b"good"))
+        self.assertEqual(self.events.get(timeout=2)["result"], "disabled")
+        self.assertEqual(self.alt.calls, 3)
 
     def test_sample(self):
         self.proxy.every = 2

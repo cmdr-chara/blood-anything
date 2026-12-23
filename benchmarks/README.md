@@ -22,3 +22,46 @@ git clone https://github.com/TheAlgorithms/Rust.git ../algorithms-rust
 git clone https://github.com/image-rs/imageproc.git ../imageproc
 python3 benchmarks/external.py ../algorithms-rust ../imageproc results.json
 ~~~
+
+## Batch comparison
+
+[Raw Linux x86-64 results](batch-linux-x86_64.json) cover seven exports across three projects. Each received 128 scalar comparisons. The six unary functions also checked each of those results through a shared slice, an empty batch and a rejected length mismatch. Ryu inputs include u64 extremes. The remaining small vectors use seed 42. Inputs repeat.
+
+| Export | Rust scalar | Blood FFI scalar | Rust batch | Blood FFI batch |
+| --- | ---: | ---: | ---: | ---: |
+| square_pyramidal_number | 1.848 | 18.349 | 1.792 | 1.847 |
+| dynamic_lucas_number | 2.209 | 24.715 | 2.212 | 3.506 |
+| signum | 1.023 | 18.494 | 0.814 | 0.389 |
+| number_of_haar_features | 11.046 | 31.960 | n/a | n/a |
+| div5 | 1.143 | 20.558 | 0.545 | 0.615 |
+| div10 | 0.804 | 19.236 | 0.545 | 0.613 |
+| div100 | 0.665 | 17.038 | 0.502 | 0.496 |
+
+All figures are median ns per element. Compare within each pair of columns. Both batch paths read the same 20,000 precomputed inputs and write a preallocated output array. Allocation is outside timing. The batch bridge enters Blood once. Scalar timing includes individual calls and input selection. The harness uses 11 measured rounds after two warmups and alternates ordering within pairs. Small gaps may be noise. The Haar export has multiple arguments and no batch wrapper.
+
+To reproduce, clone [ryu](https://github.com/dtolnay/ryu) next to the two clones above and run the following command.
+
+~~~sh
+python3 benchmarks/external.py ../algorithms-rust ../imageproc results-new.json --ryu ../ryu
+~~~
+
+## Rust inventory
+
+[Input commits](sources.json) · [Results and candidate paths](inventory-linux-x86_64.json)
+
+The inventory reads regular .rs files up to 1 MiB from Git, including tests and examples. It times in-memory Tree-sitter parsing and traversal after one warmup, with three measured runs. File loading and candidate checks are excluded. Syntax errors count files marked by the parser, including possible parser limitations. Candidate counts reflect isolated top-level public functions accepted by the syntax translator with no context. These candidates have no build or correctness guarantee. All ten projects were inventoried. Only the selected functions above were benchmarked as compiled ports.
+
+| Project | Files | Functions | Files with syntax errors | Isolated candidates | Median ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| [TheAlgorithms/Rust](https://github.com/TheAlgorithms/Rust/tree/976f1cdcdab3fab85301c38b28c28e6c5c503e9a) | 423 | 2988 | 1 | 9 | 507.75 |
+| [image-rs/imageproc](https://github.com/image-rs/imageproc/tree/f28465ed1dcf35c55f9a7ebf2b22033bed168354) | 73 | 1194 | 0 | 0 | 299.81 |
+| [rust-itertools/itertools](https://github.com/rust-itertools/itertools/tree/1cfc0a7e9a18dc223a61af9edcb010337df59165) | 77 | 977 | 0 | 0 | 239.99 |
+| [dtolnay/itoa](https://github.com/dtolnay/itoa/tree/9339ca99a43c550b5ee36e2afe524d1c90413461) | 5 | 13 | 0 | 0 | 5.17 |
+| [dtolnay/ryu](https://github.com/dtolnay/ryu/tree/75f9e707e77c89717ffb9c2a01fe2c28a016cc82) | 30 | 107 | 0 | 3 | 27.79 |
+| [rust-lang/regex](https://github.com/rust-lang/regex/tree/fde4946d4a3cb367338a21493ec91ec7106a12b4) | 227 | 4342 | 0 | 0 | 1268.08 |
+| [rust-lang/log](https://github.com/rust-lang/log/tree/38d4dd42bac93ebca745e1d5e935205275ae8861) | 13 | 431 | 0 | 0 | 56.97 |
+| [serde-rs/json](https://github.com/serde-rs/json/tree/fb0e0849a5f39efdf2847519d762fd130ec9f290) | 73 | 1293 | 1 | 0 | 194.37 |
+| [image-rs/image](https://github.com/image-rs/image/tree/e70e9fe5073f4b298a33b72993847241a8eaaca6) | 117 | 1894 | 0 | 0 | 427.98 |
+| [rust-lang/libm](https://github.com/rust-lang/libm/tree/8f7436d260f000f054042545bb6e4c0d99fe35b2) | 210 | 944 | 0 | 0 | 207.31 |
+
+To reproduce, put local clones containing the pinned objects under one directory named by repository basename, including Rust and imageproc. Run `python3 benchmarks/inventory.py ../clones inventory.json`.

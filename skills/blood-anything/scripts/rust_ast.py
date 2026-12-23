@@ -31,7 +31,10 @@ class Module:
         self.path = ""
         while len(items) == 1 and items[0].type == "mod_item":
             module = items[0]
-            require(public(module) and field(module, "body"), "expected public inline module")
+            require(
+                public(module) and field(module, "body"),
+                "expected public inline module",
+            )
             self.path += name(module) + "::"
             items = kids(field(module, "body"))
         self.types = {}
@@ -64,11 +67,11 @@ class Module:
             if params:
                 require(
                     not public(node)
-                    and len(kids(params)) == 1
-                    and kids(params)[0].type == "type_parameter",
-                    "only private single-type helpers",
+                    and 1 <= len(kids(params)) <= 4
+                    and all(c.type == "type_parameter" for c in kids(params)),
+                    "only private helpers with 1..4 type parameters",
                 )
-                self.template[key] = name(kids(params)[0])
+                self.template[key] = [name(c) for c in kids(params)]
         for key, node in self.types.items():
             body = field(node, "body")
             require(body and not field(node, "type_parameters"), "only concrete value types")
@@ -148,6 +151,15 @@ class Module:
 
     def ty(self, n):
         t = self.sub.get(text(n), text(n))
+        if t in ("String", "&str"):
+            return "str"
+        if re.fullmatch(r"Vec<(?:" + "|".join(NUM) + ")>", t):
+            return t
+        if re.fullmatch(
+            r"std::collections::HashMap<(?:" + "|".join(NUM) + "), *(?:" + "|".join(NUM) + ")>",
+            t,
+        ):
+            return t.replace("std::collections::HashMap", "Map")
         require(t in NUM or t in self.types, "unsupported type " + t)
         return t
 
@@ -184,9 +196,42 @@ class Module:
                 "expected simple binding",
             )
             ty = ": " + self.ty(field(n, "type")) if field(n, "type") else ""
+            init = text(field(n, "value"))
+            if ty == ": str":
+                require(
+                    init == "String::new()"
+                    or (
+                        text(field(n, "type")) == "&str"
+                        and field(n, "value").type == "string_literal"
+                    ),
+                    "expected String::new() or a borrowed literal",
+                )
+            if ty.startswith(": Vec<"):
+                require(init == "Vec::new()", "expected Vec::new()")
+            if ty.startswith(": Map<"):
+                require(init == "std::collections::HashMap::new()", "expected a new HashMap")
             if not ty and self.default_int and re.fullmatch(r"[0-9]+", text(field(n, "value"))):
                 ty = ": " + self.default_int
             return "let " + at("pattern") + ty + " = " + at("value")
+        if k == "string_literal":
+            require(
+                re.fullmatch(r'"[ a-zA-Z0-9_.,:/-]*"', text(n)),
+                "unsupported string escape or interpolation",
+            )
+            return text(n)
+        if k == "index_expression":
+            return self.emit(children[0]) + "[" + self.emit(children[1]) + "]"
+        if k == "type_cast_expression":
+            target = self.ty(field(n, "type"))
+            require(target in NUM, "expected numeric cast")
+            raw = re.sub(r"\s+", "", text(field(n, "value")))
+            require(
+                target == "u64"
+                and ".len()" in raw
+                and not re.sub(r"[a-zA-Z][a-zA-Z0-9_]*\.len\(\)|[()+*0-9-]", "", raw),
+                "only collection lengths to u64",
+            )
+            return at("value")
         if k == "binary_expression":
             return f"({at('left')} {text(field(n, 'operator'))} {at('right')})"
         if k == "parenthesized_expression":
@@ -250,21 +295,51 @@ class Module:
         if k == "call_expression":
             fn = field(n, "function")
             dest = text(fn)
+            args = kids(field(n, "arguments"))
+            if not args and dest in (
+                "Vec::new",
+                "String::new",
+                "std::collections::HashMap::new",
+            ):
+                return {
+                    "Vec::new": "[]",
+                    "String::new": '""',
+                    "std::collections::HashMap::new": "Map.new()",
+                }[dest]
+            if fn.type == "field_expression":
+                method = text(field(fn, "field"))
+                obj = self.emit(field(fn, "value"))
+                if method in ("push", "push_str") and len(args) == 1:
+                    return obj + ".push(" + self.emit(args[0]) + ")"
+                if method == "len" and not args:
+                    return obj + ".len()"
+                if (
+                    method == "insert"
+                    and len(args) == 2
+                    and n.parent.type == "expression_statement"
+                ):
+                    return obj + ".insert(" + self.emit(args[0]) + ", " + self.emit(args[1]) + ")"
             if fn.type == "generic_function":
                 base = text(field(fn, "function"))
                 types = kids(field(fn, "type_arguments"))
                 require(
-                    base in self.template and len(types) == 1 and text(types[0]) in NUM,
-                    "use helper::<i32>(...) with one numeric type",
+                    base in self.template
+                    and len(types) == len(self.template[base])
+                    and all(text(t) in NUM for t in types),
+                    "use explicit numeric specializations",
                 )
-                ty = text(types[0])
-                dest = base + "_" + ty
+                concrete = [text(t) for t in types]
+                dest = base + "_" + "_".join(concrete)
                 require(dest not in self.functions, "specialization collision")
                 self.used_templates.add(base)
-                self.special[dest] = (self.functions[base], {self.template[base]: ty})
+                self.special[dest] = (
+                    self.functions[base],
+                    dict(zip(self.template[base], concrete)),
+                )
             else:
                 require(
-                    dest in self.functions and dest not in self.template, "unknown call " + dest
+                    dest in self.functions and dest not in self.template,
+                    "unknown call " + dest,
                 )
             self.calls.add(dest)
             return dest + "(" + ", ".join(self.emit(c) for c in kids(field(n, "arguments"))) + ")"

@@ -27,6 +27,34 @@ def run(argv, cwd, timeout, request=None):
     )
 
 
+def provider_command(provider):
+    return {
+        "codex": [
+            "codex",
+            "exec",
+            "--skip-git-repo-check",
+            "--ephemeral",
+            "--sandbox",
+            "read-only",
+            "-",
+        ],
+        "claude": [
+            "claude",
+            "-p",
+            "--tools",
+            "",
+            "--no-session-persistence",
+            "--output-format",
+            "text",
+        ],
+        "opencode": [
+            "opencode",
+            "run",
+            "Return only Blood source for this JSON request from stdin.",
+        ],
+    }[provider]
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("source", type=Path)
@@ -34,13 +62,28 @@ def main():
     p.add_argument("--count", type=int, default=64)
     p.add_argument("--attempts", type=int, default=2)
     p.add_argument("--timeout", type=int, default=180)
+    p.add_argument("--provider", choices=("codex", "claude", "opencode"))
+    p.add_argument(
+        "--context-limit",
+        type=int,
+        default=32768,
+        help="maximum UTF-8 bytes per provider request",
+    )
     p.add_argument("--bench", action="store_true")
     p.add_argument(
-        "--agent", nargs=argparse.REMAINDER, help="trusted executable and args, last option"
+        "--agent",
+        nargs=argparse.REMAINDER,
+        help="trusted executable and args, last option",
     )
     a = p.parse_args()
-    require(1 <= a.attempts <= 5 and 1 <= a.count <= 1000 and a.timeout > 0, "invalid limits")
+    require(
+        1 <= a.attempts <= 5 and 1 <= a.count <= 1000 and a.timeout > 0,
+        "invalid limits",
+    )
     require(a.agent is None or a.agent, "missing agent command")
+    if a.provider:
+        require(not a.agent, "choose a provider or a custom agent")
+        a.agent = provider_command(a.provider)
     require(
         a.source.is_file() and a.source.suffix == ".rs" and a.source.stat().st_size <= 1024**2,
         "expected .rs under 1 MiB",
@@ -86,9 +129,20 @@ def main():
                     error=error,
                     attempt=index - 1,
                 )
-                response = run(a.agent, stage, a.timeout, json.dumps(request))
+                payload = json.dumps(request, ensure_ascii=False, separators=(",", ":"))
+                if a.provider:
+                    require(
+                        len(payload.encode()) <= a.context_limit,
+                        "provider request exceeds context limit",
+                    )
+                    with tempfile.TemporaryDirectory() as isolated:
+                        response = run(a.agent, isolated, a.timeout, payload)
+                else:
+                    response = run(a.agent, stage, a.timeout, payload)
                 require(response.returncode == 0, "agent failed: " + response.stderr[-500:])
                 candidate = response.stdout.strip()
+                if candidate.startswith(("```blood\n", "```\n")) and candidate.endswith("\n```"):
+                    candidate = candidate.split("\n", 1)[1][:-4].strip()
                 require(0 < len(candidate) <= 1024**2, "missing or oversized agent output")
                 proposal = stage / "proposal.blood"
                 proposal.write_text(candidate, encoding="utf-8")

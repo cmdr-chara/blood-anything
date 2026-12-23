@@ -1,0 +1,208 @@
+{
+  "arch": "x86_64",
+  "os": "Linux",
+  "python": "3.12.16",
+  "grammar": "0.24.2",
+  "projects": [
+    {
+      "repo": "TheAlgorithms/Rust",
+      "sha": "976f1cdcdab3fab85301c38b28c28e6c5c503e9a",
+      "files": 423,
+      "syntax_errors": 1,
+      "functions": 2988,
+      "returning": 1108,
+      "times_ms": [
+        507.325,
+        553.862,
+        507.752
+      ],
+      "median_ms": 507.752,
+      "isolated_ast_candidates": [
+        [
+          "src/bit_manipulation/swap_odd_even_bits.rs",
+          "swap_odd_even_bits"
+        ],
+        [
+          "src/ciphers/kernighan.rs",
+          "kernighan"
+        ],
+        [
+          "src/financial/finance_ratios.rs",
+          "return_on_investment"
+        ],
+        [
+          "src/financial/finance_ratios.rs",
+          "debt_to_equity"
+        ],
+        [
+          "src/financial/finance_ratios.rs",
+          "gross_profit_margin"
+        ],
+        [
+          "src/financial/finance_ratios.rs",
+          "earnings_per_sale"
+        ],
+        [
+          "src/math/lucas_series.rs",
+          "dynamic_lucas_number"
+        ],
+        [
+          "src/math/signum.rs",
+          "signum"
+        ],
+        [
+          "src/math/square_pyramidal_numbers.rs",
+          "square_pyramidal_number"
+        ]
+      ]
+    },
+    {
+      "repo": "image-rs/imageproc",
+      "sha": "f28465ed1dcf35c55f9a7ebf2b22033bed168354",
+      "files": 73,
+      "syntax_errors": 0,
+      "functions": 1194,
+      "returning": 344,
+      "times_ms": [
+        264.357,
+        345.48,
+        299.812
+      ],
+      "median_ms": 299.812,
+      "isolated_ast_candidates": []
+    },
+    {
+      "repo": "rust-itertools/itertools",
+      "sha": "1cfc0a7e9a18dc223a61af9edcb010337df59165",
+      "files": 77,
+      "syntax_errors": 0,
+      "functions": 977,
+      "returning": 401,
+      "times_ms": [
+        249.745,
+        228.202,
+        239.988
+      ],
+      "median_ms": 239.988,
+      "isolated_ast_candidates": []
+    },
+    {
+      "repo": "dtolnay/itoa",
+      "sha": "9339ca99a43c550b5ee36e2afe524d1c90413461",
+      "files": 5,
+      "syntax_errors": 0,
+      "functions": 13,
+      "returning": 8,
+      "times_ms": [
+        4.909,
+        5.166,
+        18.682
+      ],
+      "median_ms": 5.166,
+      "isolated_ast_candidates": []
+    },
+    {
+      "repo": "dtolnay/ryu",
+      "sha": "75f9e707e77c89717ffb9c2a01fe2c28a016cc82",
+      "files": 30,
+      "syntax_errors": 0,
+      "functions": 107,
+      "returning": 51,
+      "times_ms": [
+        27.789,
+        28.204,
+        26.411
+      ],
+      "median_ms": 27.789,
+      "isolated_ast_candidates": [
+        [
+          "src/d2s_intrinsics.rs",
+          "div5"
+        ],
+        [
+          "src/d2s_intrinsics.rs",
+          "div10"
+        ],
+        [
+          "src/d2s_intrinsics.rs",
+          "div100"
+        ]
+      ]
+    },
+    {
+      "repo": "rust-lang/regex",
+      "sha": "fde4946d4a3cb367338a21493ec91ec7106a12b4",
+      "files": 227,
+      "syntax_errors": 0,
+      "functions": 4342,
+      "returning": 3254,
+      "times_ms": [
+        1268.084,
+        1228.776,
+        1392.742
+      ],
+      "median_ms": 1268.084,
+      "isolated_ast_candidates": []
+    },
+    {
+      "repo": "rust-lang/log",
+      "sha": "38d4dd42bac93ebca745e1d5e935205275ae8861",
+      "files": 13,
+      "syntax_errors": 0,
+      "functions": 431,
+      "returning": 250,
+      "times_ms": [
+        54.341,
+        56.974,
+        57.661
+      ],
+      "median_ms": 56.974,
+      "isolated_ast_candidates": []
+    },
+    {
+      "repo": "serde-rs/json",
+      "sha": "fb0e0849a5f39efdf2847519d762fd130ec9f290",
+      "files": 73,
+      "syntax_errors": 1,
+      "functions": 1293,
+      "returning": 629,
+      "times_ms": [
+        175.628,
+        194.369,
+        195.845
+      ],
+      "median_ms": 194.369,
+      "isolated_ast_candidates": []
+    },
+    {
+      "repo": "image-rs/image",
+      "sha": "e70e9fe5073f4b298a33b72993847241a8eaaca6",
+      "files": 117,
+      "syntax_errors": 0,
+      "functions": 1894,
+      "returning": 1150,
+      "times_ms": [
+        415.449,
+        427.982,
+        483.793
+      ],
+      "median_ms": 427.982,
+      "isolated_ast_candidates": []
+    },
+    {
+      "repo": "rust-lang/libm",
+      "sha": "8f7436d260f000f054042545bb6e4c0d99fe35b2",
+      "files": 210,
+      "syntax_errors": 0,
+      "functions": 944,
+      "returning": 614,
+      "times_ms": [
+        236.086,
+        207.313,
+        188.104
+      ],
+      "median_ms": 207.313,
+      "isolated_ast_candidates": []
+    }
+  ]
+}

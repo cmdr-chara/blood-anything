@@ -1,4 +1,4 @@
-"""Reproduce the external function comparison from two local Git clones."""
+"""Reproduce the external function comparison from local Git clones."""
 
 import argparse
 import json
@@ -34,6 +34,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("algorithms", type=Path)
     p.add_argument("imageproc", type=Path)
+    p.add_argument("--ryu", type=Path)
     p.add_argument("output", type=Path)
     args = p.parse_args()
     data = {
@@ -44,8 +45,17 @@ def main():
         "projects": [],
     }
     with tempfile.TemporaryDirectory() as tmp:
-        for i, (repo, rev, files) in enumerate(PROJECTS):
-            root = [args.algorithms, args.imageproc][i]
+        projects = PROJECTS.copy()
+        if args.ryu:
+            projects.append(
+                (
+                    "dtolnay/ryu",
+                    "75f9e707e77c89717ffb9c2a01fe2c28a016cc82",
+                    {"src/d2s_intrinsics.rs": ["div5", "div10", "div100"]},
+                )
+            )
+        for i, (repo, rev, files) in enumerate(projects):
+            root = [args.algorithms, args.imageproc, args.ryu][i]
             bodies = []
             for path, names in files.items():
                 source = subprocess.check_output(["git", "-C", root, "show", rev + ":" + path])
@@ -73,6 +83,7 @@ def main():
                     "--bench",
                     "--count",
                     "128",
+                    *(["--edges"] if repo == "dtolnay/ryu" else []),
                     "--seed",
                     "42",
                 ],
@@ -84,6 +95,7 @@ def main():
                     commit=rev,
                     files=files,
                     seed=42,
+                    edges=repo == "dtolnay/ryu",
                     samples_per_export=128,
                     **json.loads((pkg / "timings.json").read_text()),
                 )

@@ -46,4 +46,11 @@ jobs:
           echo "$RUNNER_TEMP/blood-tools" >> "$GITHUB_PATH"
           blood-tools/blood --version
           rustc --version
+      - if: matrix.python == '3.12'
+        run: python -m pip install 'Pillow>=11,<14'
+      - if: runner.os == 'Linux' && matrix.python == '3.12'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y libjemalloc2
+          python tests/check_heap.py
       - run: python -m unittest discover -s tests -v

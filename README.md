@@ -15,6 +15,8 @@
 
 **Blood Anything** helps coding agents port software to [Blood](https://blood-lang.org/) one function at a time. Record the original behavior, compare both implementations on the same inputs, then switch callers when the results match.
 
+[Multi-file Rust migration](skills/blood-anything/references/workspace.md) · [Batch benchmarks](benchmarks/README.md#batch-comparison) · [Ten-project inventory](benchmarks/README.md#rust-inventory)
+
 ## See it run
 
 Watch `square(7)` return **49** in both languages. The [example](examples/translate/math.rs) has four numeric functions. The translator compiles them and checks 32 inputs per function with `--verify`.
@@ -63,6 +65,8 @@ python3 "$BA" report examples/line-count
 | --- | --- |
 | Select a target | doctor, projects, scan, analyze, worth-it |
 | Plan and review | init, map, cases, obligations, contract, drift |
+| Plan and verify sibling Rust modules | workspace |
+| Check dependencies, labels, screenshots and heap use | lab |
 | Port and compare | migrate, translate, bridge, record, diff, go, gate, selftest |
 | Find counterexamples | fuzz, replay, explore, shadow |
 | Compare HTTP services | app-inspect, app-replay, live-http |
@@ -90,7 +94,7 @@ python3 -m venv .venv
 .venv/bin/python "$BA" mcp /absolute/project
 ```
 
-Read-only tools are enabled by default. See [client configuration and permissions](skills/blood-anything/references/mcp.md) for all 35 tools, the migration prompt and resources.
+Read-only tools are enabled by default. See [client configuration and permissions](skills/blood-anything/references/mcp.md) for all 37 tools, the migration prompt and resources.
 
 
 ## Install
