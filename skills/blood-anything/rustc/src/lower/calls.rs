@@ -37,7 +37,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // call growing T into Vec<T> must not spawn an unbounded worklist.
     fn call_key(&self, target: DefId, args: ty::GenericArgsRef<'tcx>) -> Result<Key<'tcx>, String> {
         self.check_ordering(target, args)?;
-        if !target.is_local() || args.types().next().is_none() {
+        if !target.is_local() || args.iter().all(|a| a.as_region().is_some()) {
             return Ok(Key::original(target));
         }
         // Falling back to the unspecialized definition for grow::<(T, T)>
@@ -59,9 +59,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => t.is_primitive() && !wide_int(t) && !t.is_str(),
         };
         if args.len() == self.tcx.generics_of(target).count()
-            && args
-                .iter()
-                .all(|a| a.as_type().is_some_and(supported) || a.as_region().is_some())
+            && args.iter().all(|a| {
+                a.as_type().is_some_and(supported)
+                    || a.as_region().is_some()
+                    || a.as_const()
+                        .is_some_and(|c| !c.has_non_region_param() && !c.has_escaping_bound_vars())
+            })
         {
             let args = self.tcx.mk_args_from_iter(args.iter().map(|arg| {
                 if arg.as_region().is_some() {
@@ -70,6 +73,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                     arg
                 }
             }));
+            // Fold equivalent constant expressions before naming or queuing
+            // instances so that N and { N } share the same concrete key.
+            let args = if args.consts().next().is_some() {
+                self.tcx
+                    .try_normalize_erasing_regions(
+                        ty::TypingEnv::fully_monomorphized(),
+                        ty::Unnormalized::new_wip(args),
+                    )
+                    .map_err(|_| "unevaluated const argument")?
+            } else {
+                args
+            };
             Ok(Key {
                 id: target,
                 args: Some(args),

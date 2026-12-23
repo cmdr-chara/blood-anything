@@ -109,6 +109,9 @@ impl<'tcx> Function<'tcx> {
                         .push(format!("{}: {bounds}", ident(param.name)))
                 }
                 ty::GenericParamDefKind::Lifetime => (),
+                // A specialized instance has every const argument resolved;
+                // nothing generic survives into the concrete Blood body.
+                ty::GenericParamDefKind::Const { .. } if key.args.is_some() => (),
                 _ => return Err("const generic".into()),
             }
         }
@@ -384,6 +387,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     }
     // A concrete body may request further instances. Insert signatures
     // before visiting their bodies so recursion reuses the same node.
+    // Limit chains of newly requested instances, never the number of
+    // independent lengths that can specialize the same function.
+    let mut depths = vec![0usize; ids.len()];
     let mut cursor = 0;
     while cursor < ids.len() {
         let id = ids[cursor];
@@ -395,8 +401,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         if let Some(key) = lower.request {
             let args = key.args.expect("original functions are registered first");
             let suffix = args
-                .types()
-                .map(|ty| ty.to_string())
+                .iter()
+                .filter(|arg| arg.as_region().is_none())
+                .map(|arg| arg.to_string())
                 .collect::<Vec<_>>()
                 .join("_");
             let suffix = suffix.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
@@ -405,8 +412,14 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 name: unique_name(stem, &mut used),
                 ..Function::default()
             };
-            f.todo = f.signature(&program.types, key, &mut errors).err();
+            let depth = depths[cursor] + 1;
+            f.todo = if tcx.recursion_limit().value_within_limit(depth) {
+                f.signature(&program.types, key, &mut errors).err()
+            } else {
+                Some("specialization recursion limit".into())
+            };
             program.functions.insert(key, f);
+            depths.push(depth);
             ids.push(key);
             continue;
         }
@@ -459,6 +472,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             "verifiable":f.todo.is_none() && f.verifiable && f.effects.needs.is_empty() && f.effects.fails.is_empty()});
         if let Some(args) = id.args {
             item["types"] = json!(args.types().map(|t| t.to_string()).collect::<Vec<_>>());
+            item["consts"] = json!(args.consts().map(|c| c.to_string()).collect::<Vec<_>>());
             instances.push(item);
             definitions.push(code);
         } else {

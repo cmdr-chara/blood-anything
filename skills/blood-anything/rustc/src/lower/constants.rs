@@ -2,6 +2,7 @@ use super::*;
 use rustc_abi::{Endian, Size};
 use rustc_middle::mir::ConstValue;
 use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
+use rustc_middle::ty::consts::ConstExt;
 
 impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn enum_cast(&mut self, value: &'tcx Expr<'tcx>, target: Ty<'tcx>) -> Code {
@@ -31,6 +32,29 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.expr(value)?,
             arms.join(", ")
         ))
+    }
+
+    // Inside a specialized instance a const parameter is a concrete integer.
+    // Substitute the value the caller instantiated, keeping lengths exact.
+    pub(super) fn const_param(&self, id: DefId) -> Code {
+        let unsupported = || format!("value {}", self.tcx.def_path_str(id));
+        let index = self
+            .tcx
+            .generics_of(self.id)
+            .param_def_id_to_index(self.tcx, id)
+            .ok_or_else(unsupported)?;
+        let value = self
+            .key
+            .args
+            .and_then(|args| args.get(index as usize))
+            .and_then(|arg| arg.as_const())
+            .and_then(|c| c.try_to_value())
+            .ok_or_else(unsupported)?;
+        let width = self.scalar_width(value.ty).ok_or_else(unsupported)?;
+        let bits = value
+            .try_to_bits(self.tcx, ty::TypingEnv::fully_monomorphized())
+            .ok_or_else(unsupported)?;
+        self.render_scalar(value.ty, bits, width, &self.ty(value.ty)?)
     }
 
     // rustc evaluates numeric and boolean constants exactly. Integers inline

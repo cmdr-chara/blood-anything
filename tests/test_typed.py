@@ -64,6 +64,40 @@ pub fn both(x: u32, y: u64) -> u64 {
             self.assertIsNone(instance["todo"])
             self.assertFalse(instance["verifiable"])
 
+    def test_concrete_const_arguments(self):
+        source = self.root / "lengths.rs"
+        source.write_text("""
+fn last<T: Copy, const N: usize>(a: [T; N]) -> T { a[N - 1] }
+fn outer<const N: usize>(a: [u32; N]) -> u32 { last(a) }
+fn choose<const ENABLE: bool, const OFFSET: i16>(x: u32) -> u32 {
+    if ENABLE { x.wrapping_add(OFFSET as u32) } else { x }
+}
+pub fn lengths(n: u32) -> u32 {
+    outer([1, n]) ^ outer::<{1 + 1}>([n, 3]) ^ outer([1, 2, 3, n])
+}
+pub fn flags(n: u32) -> u32 {
+    choose::<true, {-7}>(n) ^ choose::<false, 1>(n)
+}
+fn blocked<const N: usize>(a: [u32; N]) -> u32 { std::hint::black_box(a[0]) }
+fn relay<const N: usize>(a: [u32; N]) -> u32 { blocked(a) }
+pub fn caller(n: u32) -> u32 { relay([n, 2, 3]) }
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["lengths", "flags"])
+        self.assertEqual(report["verified_samples"], 64)
+        self.assertEqual(report["translated"], 2)
+        self.assertEqual(items["outer"]["todo"], "const generic")
+        instances = {f["name"]: f for f in report["instances"]}
+        self.assertEqual(len(instances), 8)
+        definitions = "\n".join(p.read_text() for p in port.glob("*.blood") if p.is_file())
+        for size in (2, 4):
+            self.assertEqual(instances[f"outer__{size}"]["calls"], [f"last__u32_{size}"])
+            self.assertEqual(instances[f"last__u32_{size}"]["consts"], [str(size)])
+            self.assertIn(f"outer__{size}(a: [u32; {size}])", definitions)
+        self.assertEqual(instances["relay__3"]["todo"], "blocked by blocked__3")
+        self.assertEqual(items["caller"]["todo"], "blocked by relay__3")
+
     def test_specialized_defaults_propagate_mutation(self):
         source = self.root / "defaults.rs"
         source.write_text("""
