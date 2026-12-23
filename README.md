@@ -10,7 +10,7 @@ Already have an app? You can also move one piece at a time to Blood and check th
       <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/heart-mobile.png">
       <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/heart.png">
       <source media="(max-width: 640px)" srcset="docs/assets/heart-mobile.gif">
-      <img src="docs/assets/heart.gif" width="100%" alt="Blood Anything — port code to Blood, verify each change and compare outputs, speed and memory use.">
+      <img src="docs/assets/heart.gif" width="100%" alt="Blood Anything — Build apps from scratch in Blood. Port existing code. Test every change.">
     </picture>
   </a>
 </p>
@@ -157,4 +157,4 @@ python3 -m unittest discover -s tests -v
 
 Blood Anything is an independent project unaffiliated with Anomaly.
 
-The banner uses [Blood’s](https://blood-lang.org/) drop mark, Anton and Open Mono. [Static banner](docs/assets/heart.png) · [Static demo](docs/assets/translate.png)
+The banner uses [Blood’s](https://blood-lang.org/) drop mark, Anton and DM Mono. [Static banner](docs/assets/heart.png) · [Static demo](docs/assets/translate.png)
