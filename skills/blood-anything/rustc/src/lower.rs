@@ -354,15 +354,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::AssignOp(op, x, y) => {
                 let lhs = self.expr(x)?;
-                let mut rhs = self.expr(y)?;
-                let place = self.check.expr_ty(x);
-                if matches!(op.node.as_str(), "<<=" | ">>=")
-                    && self.ty(self.check.expr_ty(y))? != self.ty(place)?
-                    && !matches!(y.kind, E::Lit(_))
-                {
-                    rhs = format!("({rhs}).to_{}()", self.ty(place)?);
+                let value = self.expr(y)?;
+                let op = op.node.as_str();
+                // Rust evaluates the RHS of a builtin compound assignment
+                // before evaluating the destination place, including indices.
+                let source = self.ty(self.check.expr_ty(y))?;
+                let rhs = format!("baOperand{}", e.hir_id.local_id.as_u32());
+                let mut operand = rhs.clone();
+                if matches!(op, "<<=" | ">>=") {
+                    let target = self.ty(self.check.expr_ty(x))?;
+                    if source != target {
+                        operand = format!("{rhs}.to_{target}()");
+                    }
                 }
-                Ok(format!("{lhs} {} {rhs}", op.node.as_str()))
+                Ok(block(&[
+                    format!("let {rhs}: {source} = {value}"),
+                    format!("{lhs} {op} {operand}"),
+                ]))
             }
             // After macro expansion, assert!(ok) is an if with a single
             // panic call. Keep the condition and its effects in place.

@@ -537,6 +537,25 @@ pub fn borrowed(x: i32) -> i32 { (&&x).wrapping_neg() }
         self.assertIn("overloaded dereference", items["wrapped"]["todo"])
         self.assertEqual(report["verified_symbols"], ["borrowed"])
 
+    def test_compound_assignment_rhs_before_destination(self):
+        source = self.root / "order.rs"
+        source.write_text("""
+pub fn left(mut x: u8) -> u8 {
+    x <<= { x = 3; 1u32 };
+    x
+}
+pub fn right(mut x: u16) -> u16 {
+    x >>= { x = 16; 2u16 };
+    x
+}
+pub fn add(mut x: i32) -> i32 {
+    x += { x = 17; 4 };
+    x
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["verified_samples"], 96)
+
     def test_primitive_integer_operations(self):
         source = self.root / "integers.rs"
         source.write_text("""
