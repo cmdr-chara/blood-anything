@@ -11,9 +11,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("non-integer shift".into());
         }
         let width = target.int_size_and_signed(self.tcx).0.bits();
+        let target_ty = self.ty(target)?;
+        // A valid literal count fits the LHS even when rustc inferred a
+        // wider RHS. Compare its original magnitude before dropping the suffix.
+        if let E::Lit(lit) = expr.kind
+            && let LitKind::Int(n, _) = lit.node
+            && n.get() < u128::from(width)
+        {
+            return Ok(format!("{}{target_ty}", n.get()));
+        }
         let count = format!("baShift{}", expr.hir_id.local_id.as_u32());
         let source_ty = self.ty(source)?;
-        let target_ty = self.ty(target)?;
         let mut lines = vec![format!("let {count}: {source_ty} = {}", self.expr(expr)?)];
         let checked = self.tcx.sess.overflow_checks();
         if checked {

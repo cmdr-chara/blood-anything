@@ -584,6 +584,18 @@ pub fn add(mut x: i32) -> i32 {
         report, _ = self.translate(source, self.root / "port", "--verify")
         self.assertEqual(report["verified_samples"], 96)
 
+    def test_wide_literal_shift_counts(self):
+        source = self.root / "literal_shift.rs"
+        source.write_text("""
+#![allow(arithmetic_overflow)]
+pub fn left(n: u32) -> u32 { n << 3u128 }
+pub fn right(mut n: i32) -> i32 { n >>= 31i128; n }
+pub fn too_large(n: u8) -> u8 { n << 256u128 }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["left", "right"])
+        self.assertIn("unsupported width", items["too_large"]["todo"])
+
     def test_shift_counts_checked_before_narrowing(self):
         source = self.root / "shifts.rs"
         source.write_text("""
