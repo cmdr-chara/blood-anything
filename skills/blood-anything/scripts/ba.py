@@ -254,6 +254,7 @@ def main():
         return workspace(p.parse_args(sys.argv[2:]))
     if sys.argv[1:2] in (
         ["lab"],
+        ["app"],
         ["bridge"],
         ["mcp"],
         ["translate"],
@@ -266,6 +267,7 @@ def main():
         name = {
             "bridge": "bridge.py",
             "lab": "lab.py",
+            "app":"application.py",
             "mcp": "server.py",
             "translate": "translate.py",
             "migrate": "migrate.py",
@@ -278,7 +280,7 @@ def main():
 
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Also: lab --help, workspace --help, migrate --help, translate --help, live-http --help, bridge --help (FFI), mcp --help (stdio server)",
+        epilog="Also: app --help, lab --help, workspace --help, migrate --help, translate --help, live-http --help, bridge --help (FFI), mcp --help (stdio server)",
     )
     parser.add_argument(
         "action",

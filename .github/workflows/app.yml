@@ -1,0 +1,79 @@
+name: App migration
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/app.yml'
+      - 'examples/app/**'
+      - 'skills/blood-anything/scripts/application.py'
+      - 'skills/blood-anything/scripts/mobile/**'
+permissions:
+  contents: read
+jobs:
+  generate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Blood and WebAssembly linker
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo apt-get install -y lld-19
+          python -m pip install -r skills/blood-anything/requirements-ast.txt
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz -o blood.tgz
+          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood.tgz" | sha256sum -c -
+          mkdir tools
+          tar xzf blood.tgz -C tools
+          echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+      - name: Generate the sample and compile its Blood actions
+        run: |
+          export BLOOD_WASM_LD=$(which wasm-ld-19)
+          python skills/blood-anything/scripts/ba.py app examples/app/Desk.jsx port --mobile
+          cp examples/app/smoke.html port/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview
+          path: port
+          retention-days: 2
+      - name: Compare React and Blood in Chrome
+        run: |
+          npm install --prefix examples/app --no-save --ignore-scripts --no-audit --no-fund react@18.3.1 react-dom@18.3.1 esbuild@0.25.12 playwright-core@1.56.1
+          CHROME=$(which google-chrome) node examples/app/compare.cjs port/web/index.html
+      - name: Compile desktop UI
+        working-directory: port/desktop
+        run: |
+          blood pkg lock
+          blood check
+          blood build --release -o app
+          test -x app
+  android:
+    needs: generate
+    if: always() && !cancelled()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview
+          path: port
+      - run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
+          bash examples/app/devices.sh port/android android
+  ios:
+    needs: generate
+    if: always() && !cancelled()
+    runs-on: macos-15
+    timeout-minutes: 18
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: preview
+          path: port
+      - run: bash examples/app/devices.sh port/ios ios

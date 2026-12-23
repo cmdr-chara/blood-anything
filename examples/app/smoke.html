@@ -1,0 +1,13 @@
+<script>
+const poll = setInterval(()=>{
+ if(document.body.dataset.ready!=="yes")return;
+ clearInterval(poll);
+ const keys=document.querySelectorAll("button");
+ const check=()=>Array.from(document.querySelectorAll("output"),e=>e.textContent).join(",");
+ if(check()!=="4,0")return;
+ keys[0].click();keys[2].click();
+ if(check()!=="5,1")return;
+ keys[1].click();keys[3].click();
+ if(check()==="4,0")document.title="BA_PASS";
+},100)
+</script>
