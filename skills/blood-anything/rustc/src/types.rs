@@ -5,6 +5,13 @@ use std::collections::HashMap;
 
 pub type Code = Result<String, String>;
 
+pub fn wide_int(ty: Ty<'_>) -> bool {
+    matches!(
+        ty.kind(),
+        ty::Int(ty::IntTy::I128) | ty::Uint(ty::UintTy::U128)
+    )
+}
+
 pub fn shared_str(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
 }
@@ -137,6 +144,15 @@ impl<'tcx> Types<'tcx> {
             .get(&id)
             .cloned()
             .ok_or_else(|| format!("unsupported item {}", self.tcx.def_path_str(id)))
+    }
+
+    // Only direct inputs and outputs use the two-word representation. Nested
+    // types and local storage still require support from the general lowerer.
+    pub fn signature_type(&self, ty: Ty<'tcx>) -> Code {
+        if wide_int(ty) {
+            return Ok("(u64, u64)".into());
+        }
+        self.blood(ty)
     }
 
     pub fn blood(&self, ty: Ty<'tcx>) -> Code {

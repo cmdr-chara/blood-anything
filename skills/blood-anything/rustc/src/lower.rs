@@ -4,7 +4,7 @@ mod integer;
 mod iter;
 
 use crate::program::{Call, Effects, Program, normalized_signature};
-use crate::types::{Code, dynamic, ident, result_parts};
+use crate::types::{Code, dynamic, ident, result_parts, wide_int};
 use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
     def::Res, def_id::DefId,
@@ -422,12 +422,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
         let mut lines = self.statement_lines(b)?;
         if let Some(tail) = b.expr {
-            if self.program.functions[&self.id].snapshot_text
-                && let E::Block(root, _) = self
-                    .tcx
-                    .hir_body_owned_by(self.id.expect_local())
-                    .value
-                    .kind
+            if let E::Block(root, _) = self
+                .tcx
+                .hir_body_owned_by(self.id.expect_local())
+                .value
+                .kind
                 && root.hir_id == b.hir_id
             {
                 lines.push(self.return_value(tail)?);
@@ -439,6 +438,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn return_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if wide_int(self.check.expr_ty(expr)) {
+            return self.wide_value(expr);
+        }
         let result = self.expr(expr)?;
         if self.program.functions[&self.id].snapshot_text && !self.check.expr_ty(expr).is_never() {
             return Ok(format!("({result}).clone()"));
@@ -538,6 +540,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn scalar_conversion(&mut self, arg: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
         let source = self.check.expr_ty(arg);
+        if wide_int(source) || wide_int(dest) {
+            return self.wide_cast(arg, dest);
+        }
         let target = self.ty(dest)?;
         let value = self.expr(arg)?;
         if source.is_bool() && dest.is_numeric() {
@@ -561,6 +566,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(e);
+        if wide_int(ty)
+            && e.hir_id
+                != self
+                    .tcx
+                    .hir_body_owned_by(self.id.expect_local())
+                    .value
+                    .hir_id
+        {
+            return Err(format!("unsupported width {ty} in expression"));
+        }
         if crate::types::shared_str(self.check.expr_ty_adjusted(e))
             && !ty.is_never()
             && !ty.peel_refs().is_str()

@@ -2,10 +2,122 @@ use super::*;
 use hir::def::DefKind;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Store the low word first and the high word second, both unsigned.
+    // Only conversions opt into this representation. Ordinary operators
+    // must never treat the pair as a native integer.
+    pub(super) fn wide_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        let dest = self.check.expr_ty(expr);
+        match expr.kind {
+            E::Path(ref path)
+                if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)) =>
+            {
+                self.path(expr, path)
+            }
+            E::Lit(lit) if let LitKind::Int(n, _) = lit.node => {
+                let n = n.get();
+                Ok(format!("({}u64, {}u64)", n as u64, n >> 64))
+            }
+            E::Cast(arg, _) => self.wide_cast(arg, dest),
+            E::Call(fun, [arg])
+                if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                    && self.primitive_conversion(id, arg, dest) =>
+            {
+                self.with_callee(fun, |lower| lower.wide_cast(arg, dest))
+            }
+            E::MethodCall(_, arg, [], _)
+                if let Some(id) = self.check.type_dependent_def_id(expr.hir_id)
+                    && self.primitive_conversion(id, arg, dest) =>
+            {
+                self.wide_cast(arg, dest)
+            }
+            _ => Err("unsupported 128-bit expression".into()),
+        }
+    }
+
+    pub(super) fn wide_cast(&mut self, arg: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+        let source = self.check.expr_ty(arg);
+        if source.is_bool() && wide_int(dest) {
+            let value = self.expr(arg)?;
+            return Ok(format!("(if {value} {{ 1u64 }} else {{ 0u64 }}, 0u64)"));
+        }
+        if !(source.is_integral() || source.is_char()) || !dest.is_integral() {
+            return Err("non-integer 128-bit conversion".into());
+        }
+        if wide_int(source) {
+            let value = self.wide_value(arg)?;
+            if wide_int(dest) {
+                return Ok(value);
+            }
+            let ty = self.ty(dest)?;
+            let low = format!("({value}).0");
+            return Ok(if ty == "u64" {
+                low
+            } else {
+                format!("{low}.to_{ty}()")
+            });
+        }
+        let ty = self.ty(source)?;
+        let value = self.expr(arg)?;
+        let temp = self.unique_local(format!("baNarrow{}", arg.hir_id.local_id.as_u32()));
+        let low = if ty == "u64" {
+            temp.clone()
+        } else {
+            format!("{temp}.to_u64()")
+        };
+        let high = if source.is_signed() {
+            format!("if {temp} < 0 {{ {}u64 }} else {{ 0u64 }}", u64::MAX)
+        } else {
+            "0u64".into()
+        };
+        Ok(block(&[
+            format!("let {temp}: {ty} = {value}"),
+            format!("({low}, {high})"),
+        ]))
+    }
+
+    fn wide_fits(&mut self, value: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+        let source = self.check.expr_ty(value);
+        let temp = self.unique_local(format!("baInput{}", value.hir_id.local_id.as_u32()));
+        let ty = self.program.types.signature_type(source)?;
+        let input = if wide_int(source) {
+            self.wide_value(value)?
+        } else {
+            self.expr(value)?
+        };
+        let check = if wide_int(dest) {
+            match (source.is_signed(), dest.is_signed(), wide_int(source)) {
+                (true, false, false) => format!("{temp} >= 0"),
+                (a, b, true) if a != b => format!("{temp}.1 <= {}u64", i64::MAX),
+                _ => "true".into(),
+            }
+        } else {
+            let (size, signed) = dest.int_size_and_signed(self.tcx);
+            let max = if signed {
+                size.signed_int_max() as u64
+            } else {
+                size.unsigned_int_max() as u64
+            };
+            let positive = format!("({temp}.1 == 0 && {temp}.0 <= {max}u64)");
+            if signed && source.is_signed() {
+                let min = size.signed_int_min() as u64;
+                format!(
+                    "{positive} || ({temp}.1 == {}u64 && {temp}.0 >= {min}u64)",
+                    u64::MAX
+                )
+            } else {
+                positive
+            }
+        };
+        Ok(block(&[format!("let {temp}: {ty} = {input}"), check]))
+    }
+
     // Compare in the original type. Only bounds strictly inside its range
     // need a check, so each emitted constant is representable in Blood.
     pub(super) fn integer_fits(&mut self, value: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
         let source = self.check.expr_ty(value);
+        if wide_int(source) || wide_int(dest) {
+            return self.wide_fits(value, dest);
+        }
         let source_name = self.ty(source)?;
         self.ty(dest)?;
         let bounds = |ty: Ty<'tcx>| {

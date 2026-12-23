@@ -889,7 +889,106 @@ fn floats() {
     println!("}}");
 }
 
+fn words(bits: u128) -> String {
+    format!("({}u64, {}u64)", bits as u64, bits >> 64)
+}
+
+fn check_words(call: &str, expected: u128) {
+    let lo = expected as u64;
+    let hi = expected >> 64;
+    println!("    let pair = {call}");
+    println!("    assert pair.0 == {lo}u64 && pair.1 == {hi}u64");
+}
+
+fn wide_integers() {
+    use libm::support::{CastInto, DInt, HInt, Int};
+    println!("test \"Wide boolean conversions\" {{");
+    for flag in [false, true] {
+        check_words(&format!("u128_from_bool({flag})"), u128::from_bool(flag));
+        check_words(
+            &format!("i128_from_bool({flag})"),
+            i128::from_bool(flag) as u128,
+        );
+    }
+    println!("}}");
+    for (i, bits) in [0u128, (1 << 64) + 17, 1 << 127, u128::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        println!("test \"Wide signs and halves {i}\" {{");
+        let input = words(bits);
+        let signed = bits as i128;
+        check_words(&format!("u128_signed({input})"), bits.signed() as u128);
+        check_words(&format!("u128_unsigned({input})"), bits.unsigned());
+        check_words(&format!("i128_signed({input})"), signed.signed() as u128);
+        check_words(&format!("i128_unsigned({input})"), signed.unsigned());
+        check_words(
+            &format!("u128_from_unsigned({input})"),
+            u128::from_unsigned(bits),
+        );
+        check_words(
+            &format!("i128_from_unsigned({input})"),
+            i128::from_unsigned(bits) as u128,
+        );
+        println!("    assert u128_lo({input}) == {}", bits.lo());
+        println!("    assert i128_lo({input}) == {}", signed.lo());
+        println!("}}");
+    }
+    for (i, n) in [0u64, 1, 1 << 63, u64::MAX].into_iter().enumerate() {
+        println!("test \"Widen sixty four bits {i}\" {{");
+        let signed = n as i64;
+        check_words(&format!("u64_widen({n})"), n.widen());
+        check_words(&format!("u64_zero_widen({n})"), n.zero_widen());
+        check_words(&format!("i64_widen({signed})"), signed.widen() as u128);
+        check_words(
+            &format!("i64_zero_widen({signed})"),
+            signed.zero_widen() as u128,
+        );
+        println!("}}");
+    }
+    macro_rules! conversions {
+        ($src:ty, $($dest:ty => $suffix:literal),*) => {$(
+            println!("test \"Wide casts {} to {}\" {{", stringify!($src), stringify!($dest));
+            // The lower bound always fits i128 and the upper bound always fits u128.
+            let lo = (<$src>::MIN as i128).max(<$dest>::MIN as i128);
+            let hi = (<$src>::MAX as u128).min(<$dest>::MAX as u128);
+            let valid = [lo as $src, (lo + 1) as $src, (hi - 1) as $src, hi as $src];
+            let lossy = [<$src>::MIN, <$src>::MIN + 1, <$src>::MAX - 1, <$src>::MAX];
+            for (name, values) in [("cast", valid), ("cast_lossy", lossy)] {
+                for x in values {
+                    let y: $dest = if name == "cast" { x.cast() } else { x.cast_lossy() };
+                    let arg = if <$src>::BITS == 128 { words(x as u128) } else { x.to_string() };
+                    let call = format!("{}_{name}{}({arg})", stringify!($src), $suffix);
+                    if <$dest>::BITS == 128 {
+                        check_words(&call, y as u128);
+                    } else {
+                        println!("    assert {call} == {y}");
+                    }
+                }
+            }
+            println!("}}");
+        )*};
+    }
+    macro_rules! wide_destinations {
+        ($($src:ty),*) => {
+            $(conversions!($src, u128 => "_11", i128 => "_12");)*
+        };
+    }
+    wide_destinations!(
+        usize, isize, u8, i8, u16, i16, u32, i32, u64, i64, u128, i128
+    );
+    macro_rules! narrow_destinations {
+        ($src:ty) => {
+            conversions!($src, usize => "", isize => "_2", u8 => "_3", i8 => "_4",
+                u16 => "_5", i16 => "_6", u32 => "_7", i32 => "_8", u64 => "_9", i64 => "_10");
+        };
+    }
+    narrow_destinations!(u128);
+    narrow_destinations!(i128);
+}
+
 fn checked_casts() {
+    wide_integers();
     use libm::support::CastInto;
     // The suffixes follow CastInto's destination order in the pinned crate.
     macro_rules! cases {

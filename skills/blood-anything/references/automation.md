@@ -48,6 +48,8 @@ Matches and simple `if let` expressions support alternative patterns, including 
 
 The driver recognizes the external `memchr::memchr(u8, &[u8]) -> Option<usize>` API and assumes its standard first-occurrence behavior. It emits a linear search with byte offsets. Automatic slice conversion through a custom `Deref` produces a TODO.
 
+Direct `i128` and `u128` parameters and return values use a Blood `(u64, u64)` pair, low word first. Integer casts extend the source sign or truncate to the destination width. Standard `TryFrom` predicates check both words before narrowing. The standalone numeric verifier excludes pair signatures. General 128-bit arithmetic, float conversions and nested storage still produce TODOs.
+
 For standard `From` and `Into` calls between supported primitive scalars, the driver uses the source and destination types resolved by rustc. It evaluates the operand once, including boolean conversions to integers and floats. A local trait with the same method names follows normal call resolution.
 
 The driver evaluates scalar numeric and boolean constants with rustc. Floating-point constants use exact bit patterns. It also lowers deferred scalar initialization, boolean-to-integer casts, checked and wrapping integer arithmetic, overflow flags, bit counts, lowest-set-bit isolation, integer minima and maxima, rotations and masked shifts. Standard Rust `to_string()` on `str` and `String` copies the text.

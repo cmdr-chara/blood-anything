@@ -1047,6 +1047,59 @@ pub fn add(mut x: i32) -> i32 {
         report, _ = self.translate(source, self.root / "port", "--verify")
         self.assertEqual(report["verified_samples"], 96)
 
+    def test_wide_integer_conversions(self):
+        source = self.root / "wide.rs"
+        source.write_text("""
+pub fn signed(n: i64) -> i128 { n.into() }
+pub fn unsigned(n: u64) -> u128 { u128::from(n) }
+pub fn scalar(n: char) -> u128 { n as u128 }
+pub fn low(n: u128) -> u16 { n as u16 }
+pub fn fits(n: i128) -> bool { i8::try_from(n).is_ok() }
+pub fn negative(n: i128) -> bool { u128::try_from(n).is_err() }
+pub fn too_high(n: u128) -> bool { i128::try_from(n).is_err() }
+pub fn narrow(n: u128) -> u8 {
+    debug_assert!(u8::try_from(n).is_ok(), "bad cast {n}");
+    n as u8
+}
+pub fn order(n: i32) -> i32 {
+    let mut k = 0;
+    let x = ({ k += 2; i128::from })({ k *= 3; n }) as i32;
+    if u128::try_from({ k += 1; x }).is_ok() { k } else { -k }
+}
+pub fn unsupported(a: u128, b: u128) -> u128 { a / b }
+pub fn float(a: u128) -> f64 { a as f64 }
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["order"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertEqual(report["blocked"], 2)
+        self.assertIn("128-bit", items["unsupported"]["todo"])
+        self.assertIn("128-bit", items["float"]["todo"])
+        (port / "wide_test.blood").write_text("""namespace baport
+test "word order and signs" {
+    let ones = 18446744073709551615u64
+    let a = signed(-2)
+    assert a.0 == ones - 1 && a.1 == ones
+    let b = unsigned(ones)
+    assert b.0 == ones && b.1 == 0
+    assert scalar(128578).0 == 128578
+    assert low((65539u64, 42u64)) == 3
+    assert fits((ones - 127, ones)) && !fits((ones - 128, ones))
+    assert fits((127u64, 0u64)) && !fits((128u64, 0u64))
+    assert !fits((0u64, 1u64)) && negative((0u64, ones))
+    assert too_high((0u64, 9223372036854775808u64))
+    assert !too_high((ones, 9223372036854775807u64))
+    assert narrow((255u64, 0u64)) == 255
+}
+test "low overflow" { let ignored = narrow((256u64, 0u64)) }
+test "high overflow" { let ignored = narrow((0u64, 1u64)) }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=2", result.stdout + result.stderr)
+        self.assertIn("assertion_failed", result.stdout + result.stderr)
+
     def test_wide_literal_shift_counts(self):
         source = self.root / "literal_shift.rs"
         source.write_text("""

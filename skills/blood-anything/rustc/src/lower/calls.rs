@@ -4,7 +4,7 @@ use hir::def::DefKind;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
-    fn primitive_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
+    pub(super) fn primitive_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
         let scalar = |ty: Ty<'tcx>| ty.is_numeric() || ty.is_bool() || ty.is_char();
         if !scalar(self.check.expr_ty(arg)) || !scalar(dest) {
             return false;

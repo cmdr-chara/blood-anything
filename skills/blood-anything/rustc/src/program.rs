@@ -109,7 +109,7 @@ impl Function {
                 }
                 _ => return Err("destructuring parameter".into()),
             };
-            let mapped = types.blood(ty)?;
+            let mapped = types.signature_type(ty)?;
             if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                 self.effects.mutable.insert(index);
             } else if !ty.is_ref() && !types.is_copy(ty) {
@@ -133,9 +133,12 @@ impl Function {
         if !self.snapshot_text && types.borrowed(output) {
             return Err("escaping borrow".into());
         }
-        self.output = types.blood(output)?;
-        let numeric =
-            |t: ty::Ty<'_>| t.is_numeric() && !matches!(t.to_string().as_str(), "usize" | "isize");
+        self.output = types.signature_type(output)?;
+        let numeric = |t: ty::Ty<'_>| {
+            t.is_numeric()
+                && !crate::types::wide_int(t)
+                && !matches!(t.to_string().as_str(), "usize" | "isize")
+        };
         self.verifiable = tcx.parent(id).is_crate_root()
             && tcx.visibility(id).is_public()
             && self.generics.is_empty()
