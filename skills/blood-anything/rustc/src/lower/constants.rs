@@ -53,6 +53,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty = tcx.type_of(id).instantiate_identity().skip_normalization();
         // Reject types Blood cannot represent before evaluating anything.
         self.ty(ty)?;
+        if let Some(local) = id.as_local()
+            && tcx.def_kind(id) == hir::def::DefKind::Const
+            && let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && inner.is_array()
+            && let E::Lit(lit) = tcx.hir_body_owned_by(local).value.kind
+            && let LitKind::ByteStr(bytes, _) = &lit.node
+            && let bytes = bytes.as_byte_str()
+            && !bytes.is_empty()
+        {
+            let values = bytes
+                .iter()
+                .map(u8::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Ok(block(&[
+                format!("let baBytes: {} = [{values}]", self.ty(*inner)?),
+                "baBytes".into(),
+            ]));
+        }
         // Read literal string tables from expanded HIR. Each entry is a
         // reference, so decoding the array as raw scalar bytes would lose
         // the allocation backing each string.
@@ -133,9 +152,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         match ty.kind() {
             ty::Bool | ty::Int(ty::IntTy::I8) | ty::Uint(ty::UintTy::U8) => Some(8),
             ty::Int(ty::IntTy::I16) | ty::Uint(ty::UintTy::U16) => Some(16),
-            ty::Int(ty::IntTy::I32) | ty::Uint(ty::UintTy::U32) | ty::Float(ty::FloatTy::F32) => {
-                Some(32)
-            }
+            ty::Char
+            | ty::Int(ty::IntTy::I32)
+            | ty::Uint(ty::UintTy::U32)
+            | ty::Float(ty::FloatTy::F32) => Some(32),
             ty::Int(ty::IntTy::I64) | ty::Uint(ty::UintTy::U64) | ty::Float(ty::FloatTy::F64) => {
                 Some(64)
             }
@@ -273,7 +293,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         match ty.kind() {
             ty::Bool => Ok(if bits == 0 { "false" } else { "true" }.into()),
             ty::Int(_) => Ok(format!("({signed}{suffix})")),
-            ty::Uint(_) => Ok(format!("{bits}{suffix}")),
+            ty::Uint(_) | ty::Char => Ok(format!("{bits}{suffix}")),
             ty::Float(ty::FloatTy::F32) => Ok(format!("f32.from_bits({bits})")),
             ty::Float(ty::FloatTy::F64) => Ok(format!("f64.from_bits({bits})")),
             _ => Err(format!("constant type {ty}")),
@@ -291,7 +311,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let width = self.scalar_width(field)?;
             let end = offset + (width / 8) as usize;
             let bytes = allocation.inspect_with_uninit_and_ptr_outside_interpreter(offset..end);
-            let suffix = if first && field.is_integral() {
+            let suffix = if first && (field.is_integral() || field.is_char()) {
                 self.ty(field).ok()?
             } else {
                 String::new()

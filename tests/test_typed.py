@@ -1905,6 +1905,45 @@ fn mutable(x: &mut [i32]) -> Option<usize> {
         for name in ["shared", "mutable"]:
             self.assertTrue(items[name]["todo"], name)
 
+    def test_string_edits(self):
+        source = self.root / "edits.rs"
+        source.write_text(r"""
+const TABLE: &[u8; 4] = b"A\x00\x80\xff";
+const END: char = '界';
+fn append(s: &mut String, n: usize) {
+    s.push(END);
+    s.push_str(&"é".repeat(n));
+}
+fn insert(at: usize) -> String {
+    let mut text = "é水".to_string();
+    text.insert(at, 'ß');
+    text
+}
+pub fn edit(n: u32) -> u32 {
+    let mut order = 0;
+    let mut s = "é水".to_string();
+    s.insert({ order += 1; 2 }, { order *= 3; 'ß' });
+    s.insert_str(s.len(), "!");
+    append(&mut s, (n % 4) as usize);
+    let mut hash = order;
+    for ch in s.chars() { hash = hash * 3 + ch as u32; }
+    hash + TABLE[(n % 4) as usize] as u32
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertEqual(items["append"]["mut_params"], [0])
+        (port / "index_test.blood").write_text("""namespace baport
+test "edges" { assert insert(0) == "ßé水" && insert(5) == "é水ß" }
+test "inside scalar" { let ignored = insert(1) }
+test "outside string" { let ignored = insert(6) }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=2", result.stdout + result.stderr)
+        self.assertIn("utf8_boundary", result.stdout + result.stderr)
+
     def test_string_tables(self):
         source = self.root / "names.rs"
         source.write_text("""

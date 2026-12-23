@@ -13,6 +13,8 @@ alg="$src/Rust/src"
 {
   sed -n '/^fn echelon(/,/^}/p; /^fn eliminate(/,/^}/p' "$alg/math/gaussian_elimination.rs"
   sed -n '/^fn update_sieve(/,/^}/p' "$alg/math/sieve_of_eratosthenes.rs"
+  sed -n '/^fn base10_to_85(/,/^}/p' "$alg/ciphers/base85.rs"
+  sed -n '/^fn normalize(/,/^}/p' "$alg/math/karatsuba_multiplication.rs"
   sed -n '/^const KEY_STRING:/p; /^pub struct HillCipher {/,/^}/p' "$alg/ciphers/hill_cipher.rs"
   echo 'impl HillCipher {'
   sed -n '/^    fn replace_letter(/,/^    }$/p' "$alg/ciphers/hill_cipher.rs"

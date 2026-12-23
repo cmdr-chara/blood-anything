@@ -589,6 +589,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.unwrap_option(self.check.expr_ty(e), &recv);
         }
         let vector = is(sym::Vec);
+        let string = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::String));
+        if string
+            && matches!(name, "push" | "push_str" | "insert" | "insert_str")
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            return self.edit_string(receiver, name, args);
+        }
         if vector
             && matches!(name, "remove" | "insert")
             && !id.is_local()
@@ -646,7 +654,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Ok(format!("({}).{method}()", self.expr(receiver)?));
         }
-        let text = ty.is_str() || adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::String));
+        let text = ty.is_str() || string;
+        if text
+            && name == "repeat"
+            && let [count] = args
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            return Ok(format!(
+                "std.text.repeat({}, {})",
+                self.expr(receiver)?,
+                self.expr(count)?
+            ));
+        }
         if text
             && name == "to_string"
             && args.is_empty()
@@ -699,6 +719,57 @@ impl<'tcx> Lower<'_, 'tcx> {
             .collect::<Result<Vec<_>, _>>()?
             .join(", ");
         Ok(format!("{recv}.{name}({values})"))
+    }
+
+    fn edit_string(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        if !matches!(receiver.kind, E::Path(_)) {
+            return Err("string edit requires a direct receiver".into());
+        }
+        let recv = self.expr(receiver)?;
+        let mut lines = Vec::new();
+        let (index, item) = match args {
+            [item] => (None, item),
+            [at, item] => {
+                let index = self.unique_local(format!("baIndex{}", at.hir_id.local_id.as_u32()));
+                lines.push(format!("let {index}: u64 = {}", self.expr(at)?));
+                (Some(index), item)
+            }
+            _ => return Err("string edit arguments".into()),
+        };
+        // Finish both arguments before borrowing the destination for writing.
+        let value = self.unique_local(format!("baText{}", item.hir_id.local_id.as_u32()));
+        let arg = self.expr(item)?;
+        if name == "push" {
+            lines.push(format!("let {value}: u32 = {arg}"));
+            lines.push(format!("std.text.push_scalar(mut {recv}, {value})"));
+            return Ok(block(&lines));
+        }
+        let content = if name.ends_with("_str") {
+            let ty = self.check.expr_ty(item).peel_refs();
+            if !ty.is_str()
+                && !ty
+                    .ty_adt_def()
+                    .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
+            {
+                return Err("custom string coercion".into());
+            }
+            format!("({arg}).clone()")
+        } else {
+            format!("std.text.from_scalar({arg})")
+        };
+        lines.push(format!("let {value}: str = {content}"));
+        if let Some(i) = index {
+            // String indices count bytes. Blood slices also trap on a split scalar.
+            lines.push(format!("{recv} = std.text.concat(std.text.concat({recv}[0..{i}], {value}), {recv}[{i}..{recv}.len()])"));
+        } else {
+            lines.push(format!("std.text.push(mut {recv}, {value})"));
+        }
+        Ok(block(&lines))
     }
 }
 

@@ -247,6 +247,73 @@ fn cycles() {
     }
 }
 
+// Compare bytes so control characters and interpolation markers never enter
+// the generated string literals.
+fn check_text(expr: &str, expected: &str) {
+    println!("    let output = {expr}");
+    println!("    assert output.len() == {}", expected.len());
+    for (i, byte) in expected.bytes().enumerate() {
+        println!("    assert std.text.byte(output, {i}) == {byte}");
+    }
+}
+
+fn string_edits() {
+    use the_algorithms_rust::{
+        ciphers::base64_encode, compression::move_to_front_decode,
+        conversions::decimal_to_hexadecimal,
+    };
+    for (i, bytes) in [
+        vec![],
+        vec![0],
+        vec![255],
+        vec![1, 2],
+        vec![3, 4, 5],
+        vec![255, 0, 255, 0],
+        "é水".as_bytes().to_vec(),
+        (0..=255).collect(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("test \"Decoding positions {i}\" {{");
+        println!("    let data: Vec<u8> = {bytes:?}");
+        check_text("move_to_front_decode(data)", &move_to_front_decode(&bytes));
+        println!("}}");
+        println!("test \"Encoding bytes {i}\" {{");
+        println!("    let data: Vec<u8> = {bytes:?}");
+        println!(
+            "    assert base64_encode(data) == {:?}",
+            base64_encode(&bytes)
+        );
+        println!("}}");
+    }
+    for n in [0, 1, 3, 84, 85, 86, 7224, 7225, 7226, u32::MAX] {
+        println!("test \"Base85 digits {n}\" {{");
+        check_text(&format!("base10_to_85({n})"), &base10_to_85(n));
+        println!("}}");
+    }
+    for n in [0, 1, 9, 10, 15, 16, 255, 256, 1 << 63, u64::MAX] {
+        println!("test \"Hex digits {n}\" {{");
+        println!(
+            "    assert decimal_to_hexadecimal({n}) == {:?}",
+            decimal_to_hexadecimal(n)
+        );
+        println!("}}");
+    }
+    for (i, (s, n)) in [("", 0), ("", 3), ("12", 1), ("12", 2), ("12", 6), ("é", 4)]
+        .into_iter()
+        .enumerate()
+    {
+        println!("test \"Left padding {i}\" {{");
+        println!("    let input: str = {s:?}");
+        println!(
+            "    assert normalize(move input, {n}) == {:?}",
+            normalize(s.into(), n)
+        );
+        println!("}}");
+    }
+}
+
 fn vector_edits() {
     use the_algorithms_rust::{compression::move_to_front_encode, math::amicable_pairs_under_n};
     for (i, text) in [
@@ -311,6 +378,7 @@ fn primes() {
 }
 
 pub fn compare() {
+    string_edits();
     vector_edits();
     primes();
     let cipher = HillCipher {
