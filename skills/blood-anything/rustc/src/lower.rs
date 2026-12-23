@@ -10,6 +10,7 @@ use hir::{
     def::Res, def_id::DefId,
 };
 use rustc_ast::LitKind;
+use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeckResults};
 use std::collections::HashMap;
 
@@ -506,6 +507,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(e);
+        // The adjusted type can hide a user-defined Deref that selects a
+        // different slice. Blood accepts Vec directly as a slice view.
+        if self.check.expr_ty_adjusted(e).peel_refs().is_slice()
+            && self.check.expr_adjustments(e).iter().any(|adjustment| {
+                matches!(
+                    adjustment.kind,
+                    Adjust::Deref(DerefAdjustKind::Overloaded(_))
+                )
+            })
+            && !ty
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+        {
+            return Err("overloaded slice dereference".into());
+        }
         match e.kind {
             E::Block(b, None) => self.statements(b),
             E::Lit(ref lit) if ty.is_floating_point() => {

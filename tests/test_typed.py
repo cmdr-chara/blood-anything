@@ -383,10 +383,21 @@ mod local {
 pub fn shadow(bytes: &[u8]) -> usize {
     local::memchr(42, bytes).unwrap_or(99)
 }
+pub fn vector(bytes: &Vec<u8>) -> usize { memchr::memchr(42, bytes).unwrap_or(99) }
+pub fn array(bytes: &[u8; 3]) -> usize { memchr::memchr(42, bytes).unwrap_or(99) }
+pub struct Bytes([u8; 3]);
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { &self.0 }
+}
+pub fn wrapped(bytes: &Bytes) -> usize { memchr::memchr(42, bytes).unwrap_or(99) }
+pub fn indirect(bytes: &Bytes) -> usize { wrapped(bytes) }
 """)
         port = self.root / "port"
-        report, _ = self.translate(manifest, port)
-        self.assertEqual(report["blocked"], 0)
+        report, items = self.translate(manifest, port)
+        self.assertIn("overloaded slice dereference", items["wrapped"]["todo"])
+        self.assertIn("blocked by wrapped", items["indirect"]["todo"])
+        self.assertIn("array", report["symbols"])
         (port / "search_test.blood").write_text("""
 namespace baport
 test "first match and argument order" {
@@ -395,6 +406,8 @@ test "first match and argument order" {
     assert lookup(bytes) == 1201
     assert lookup(empty) == 1299
     assert shadow(bytes) == 7
+    assert vector(bytes) == 1
+    assert array([0, 42, 42]) == 1
 }
 """)
         subprocess.run(["blood", "test"], cwd=port, check=True)
