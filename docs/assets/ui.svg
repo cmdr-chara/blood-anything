@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 260" width="600" height="260" role="img" aria-labelledby="title">
+<title id="title">Build a UI</title>
+<style>@media (prefers-reduced-motion:no-preference){.lift{animation:lift 3s ease-in-out infinite}.cursor{animation:click 3s ease-in-out infinite}@keyframes lift{45%,65%{transform:translate(5px,7px)}}@keyframes click{0%,100%{transform:translate(22px,18px)}45%,65%{transform:translate(0,0)}}}</style>
+<defs>
+<radialGradient id="glow" cx="78%" cy="50%" r="46%">
+<stop stop-color="#480916"/><stop offset="1" stop-color="#0b0b0c"/>
+</radialGradient>
+<pattern id="grid" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1.4" fill="#ff3d5d" opacity=".32"/></pattern>
+</defs>
+<rect x="6" y="6" width="588" height="248" rx="15" fill="url(#glow)" stroke="#482029" stroke-width="2"/>
+<path fill="url(#grid)" d="M345 16h235v228H345z"/>
+<g font-family="monospace" font-size="24" font-weight="bold">
+<rect x="39" y="45" width="49" height="33" fill="#ff2749"/>
+<text x="49" y="70" fill="#0b0b0c">02</text>
+<text x="106" y="70" fill="#ff2749" letter-spacing="3">PREVIEW</text>
+</g>
+<text x="36" y="151" font-family="Arial, Helvetica, sans-serif" font-size="53" font-weight="900" letter-spacing="-2.5" fill="#f6efe8">Build a UI</text>
+<path d="M40 204h37l-12-12m12 12-12 12" fill="none" stroke="#ff2749" stroke-width="5"/>
+<path d="M103 204h195" stroke="#62202e" stroke-width="2" stroke-dasharray="3 5"/>
+
+<g transform="rotate(-8 468 130)">
+<rect x="384" y="58" width="172" height="154" rx="14" fill="#75051b" stroke="#ff2749" stroke-width="3"/>
+<g class="lift">
+<rect x="370" y="40" width="172" height="154" rx="14" fill="#190c11" stroke="#ff2749" stroke-width="4"/>
+<path d="M370 74h172" stroke="#ff2749" stroke-width="3"/>
+<path d="M388 57h.1m13 0h.1m13 0h.1" stroke="#ff2749" stroke-linecap="round" stroke-width="7"/>
+<path d="M391 98h90m-90 16h56" stroke="#f6efe8" stroke-width="6"/>
+<rect x="391" y="133" width="129" height="42" rx="6" fill="#ff2749"/>
+<path d="M445 154h21m-10-10v20" stroke="#12090b" stroke-width="5"/>
+</g>
+<path class="cursor" d="M495 149l8 60 14-17 15 24 11-7-16-23 23-5z" fill="#f6efe8" stroke="#12090b" stroke-width="4"/>
+</g>
+</svg>

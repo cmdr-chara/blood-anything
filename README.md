@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://blood-lang.org/">
+  <a href="#see-it-run">
     <picture>
       <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/heart-mobile.png">
       <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/heart.png">
@@ -10,12 +10,77 @@
 </p>
 
 <p align="center">
-  <strong><a href="#install">Install</a> &nbsp; / &nbsp; <a href="#see-it-run">Demo</a> &nbsp; / &nbsp; <a href="skills/blood-anything/references/cli.md">CLI</a> &nbsp; / &nbsp; <a href="skills/blood-anything/references/mcp.md">MCP</a> &nbsp; / &nbsp; <a href="skills/blood-anything/references/whole-app.md">Whole apps</a> &nbsp; / &nbsp; <a href="#limits">Limits</a></strong>
+  <strong>A coding agent skill and CLI for incremental migrations to <a href="https://blood-lang.org/">Blood</a>.</strong>
 </p>
 
-**Blood Anything** helps coding agents port software to [Blood](https://blood-lang.org/) one function at a time. Record the original behavior, compare both implementations on the same inputs, then switch callers when the results match.
+<p align="center">
+  <a href="#install">Install</a> · <a href="#see-it-run">Demo</a> · <a href="skills/blood-anything/references/cli.md">CLI</a> · <a href="skills/blood-anything/references/mcp.md">MCP</a> · <a href="#benchmarks">Benchmarks</a>
+</p>
 
-[Multi-file Rust migration](skills/blood-anything/references/workspace.md) · [Batch benchmarks](benchmarks/README.md#batch-comparison) · [Ten-project inventory](benchmarks/README.md#rust-inventory)
+<p align="center">
+<a href="#migration-toolkit"><img width="50%" src="docs/assets/rust.svg" alt="Port Rust modules"></a><a href="#try-a-stateful-ui"><img width="50%" src="docs/assets/ui.svg" alt="Build a UI from JSX"></a><br>
+<a href="#native-bridges-and-mcp"><img width="50%" src="docs/assets/ffi.svg" alt="Generate FFI bindings"></a><a href="#workflow"><img width="50%" src="docs/assets/checks.svg" alt="Run behavior checks"></a>
+</p>
+
+## See it run
+
+What happens to `square(7)` after a port? Both versions return **49**. Now try the other three functions in [math.rs](examples/translate/math.rs). The verifier compiles both implementations and compares 32 inputs per function.
+
+<picture>
+  <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/translate-mobile.png">
+  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/translate.png">
+  <source media="(max-width: 640px)" srcset="docs/assets/translate-mobile.gif">
+  <img src="docs/assets/translate.gif" width="100%" alt="Rust and Blood implementations of square. Both produce the same result for 0, 1, -1, 2 and 7.">
+</picture>
+
+With Python 3.10+, Rust, Blood and a native linker installed, run this in a fresh directory.
+
+~~~sh
+git clone https://github.com/cmdr-chara/blood-anything.git
+cd blood-anything
+python3 skills/blood-anything/scripts/ba.py translate examples/translate/math.rs math-port --verify
+~~~
+
+**Want to see a failure?** Run `python3 examples/translate/live.py`. The second HTTP response deliberately differs. Watch `match` turn into `mismatch` while the client keeps receiving the original response. [How HTTP shadowing works](skills/blood-anything/references/automation.md)
+
+## Install
+
+[Latest release](https://github.com/cmdr-chara/blood-anything/releases/latest) · [Installation folder](skills/blood-anything/)
+
+To use the skill in your own project, set `project` below and run the block from this repository. It skips existing installations.
+
+```sh
+project=/absolute/path/to/your/project
+mkdir -p "$project/.agents/skills"
+test ! -e "$project/.agents/skills/blood-anything" &&
+  cp -R skills/blood-anything "$project/.agents/skills/"
+```
+
+Open the project in a new agent session. Clients with other installation paths can use the same self-contained [skill folder](skills/blood-anything/). The example and tests stay in this repository.
+
+## Ask the agent
+
+~~~text
+Use $blood-anything to find one expensive deterministic function in this project.
+Show me the baseline, port the function to Blood and run both versions on the
+same inputs. Keep the public API stable. Report mismatches and untested cases
+before switching any callers.
+~~~
+
+Planning a larger change? Start with the [whole-app guide](skills/blood-anything/references/whole-app.md) or [build a new tool from a specification](skills/blood-anything/references/new-app.md).
+
+## Migration toolkit
+
+**From one function to a Rust module.** The [module example](examples/translate/module.rs) includes two value types, loops and a generic helper. Run it from the repository root in a Python 3.12 virtual environment with a fresh output directory. The optional Tree-sitter grammars let the importer parse inline modules.
+
+~~~sh
+python3 -m pip install -r skills/blood-anything/requirements-ast.txt
+python3 skills/blood-anything/scripts/ba.py migrate examples/translate/module.rs module-port --bench
+~~~
+
+For sibling modules, use the [workspace guide](skills/blood-anything/references/workspace.md). Check [supported syntax and agent repair](skills/blood-anything/references/advanced.md) before scaling up.
+
+[Blood idioms](skills/blood-anything/references/idioms.md) · [Ten-project Rust inventory](benchmarks/README.md#rust-inventory)
 
 ## Try a stateful UI
 
@@ -26,65 +91,6 @@ python3 skills/blood-anything/scripts/ba.py app examples/app/Desk.jsx preview --
 ~~~
 
 Open `preview/web/index.html` offline. The Android and iOS folders contain WebView preview hosts. Use `--desktop` for a native desktop build. The supported JSX subset excludes arbitrary JavaScript and CSS. [App CI](https://github.com/cmdr-chara/blood-anything/actions/workflows/app.yml) compares browser behavior and checks platform builds.
-
-## See it run
-
-Watch `square(7)` return **49** in both languages. The [example](examples/translate/math.rs) has four numeric functions. The translator compiles them and checks 32 inputs per function with `--verify`.
-
-<picture>
-  <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/translate-mobile.png">
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/translate.png">
-  <source media="(max-width: 640px)" srcset="docs/assets/translate-mobile.gif">
-  <img src="docs/assets/translate.gif" width="100%" alt="Rust and Blood implementations of square. Both produce the same result for 0, 1, -1, 2 and 7.">
-</picture>
-
-Run from the repository root with Python 3.10+, Rust, Blood and a native linker. Choose a fresh output directory.
-
-```sh
-BA=skills/blood-anything/scripts/ba.py
-python3 "$BA" translate examples/translate/math.rs math-port --verify
-```
-
-For a live comparison, run `python3 examples/translate/live.py`. The demo changes the second response on purpose. Look for `match` followed by `mismatch`. The client still gets the original answer. [Read about translation and HTTP shadowing](skills/blood-anything/references/automation.md).
-
-## Migration toolkit
-
-For inline Rust modules, install the optional Tree-sitter grammars in a Python 3.12 virtual environment. The command below translates a module with two value types, loops and a generic helper. It checks outputs before measuring individual functions.
-
-~~~sh
-python3 -m pip install -r skills/blood-anything/requirements-ast.txt
-python3 skills/blood-anything/scripts/ba.py migrate examples/translate/module.rs module-port --bench
-~~~
-
-[Blood patterns from Crypt, Casket and Bpack](skills/blood-anything/references/idioms.md) · [Supported Rust syntax and optional agent repair](skills/blood-anything/references/advanced.md) · [External benchmark results](benchmarks/README.md)
-
-**Gate now runs fresh inputs.** Only use side-effect-free adapters. For a strict input format, add valid holdouts before enabling a port.
-
-Start with the included Rust and Blood example. Use a disposable checkout for experiments.
-
-~~~sh
-BA="$PWD/skills/blood-anything/scripts/ba.py"
-python3 "$BA" selftest
-bash examples/line-count/run.sh
-python3 "$BA" profile examples/line-count
-python3 "$BA" fuzz examples/line-count --seed 42 --count 50
-python3 "$BA" report examples/line-count
-~~~
-
-| Task | Commands |
-| --- | --- |
-| Select a target | doctor, projects, scan, analyze, worth-it |
-| Plan and review | init, map, cases, obligations, contract, drift |
-| Plan and verify sibling Rust modules | workspace |
-| Check dependencies, labels, screenshots and heap use | lab |
-| Port and compare | migrate, translate, bridge, record, diff, go, gate, selftest |
-| Find counterexamples | fuzz, replay, explore, shadow |
-| Compare HTTP services | app-inspect, app-replay, live-http |
-| Measure and share | bench, profile, hotspots, report |
-| Switch callers | enable, route, disable, log, handoff |
-| Connect an agent | mcp |
-
-Read the [operating guide](skills/blood-anything/references/workflow.md) for formats, performance budgets and upgrade steps. See [test status](docs/status.md) for actual coverage. Run bash examples/bridge/hosts.sh with NODE_INCLUDE set to the Node.js header directory on Linux for all five hosts.
 
 ## Native bridges and MCP
 
@@ -98,49 +104,23 @@ bash examples/bridge/run.sh
 
 The example calls the same exports from Python, Rust and C. For Rust input, implement the generated Blood stubs before building. [Supported signatures and linking](skills/blood-anything/references/ffi.md)
 
+<details>
+<summary>Connect an MCP client · 39 tools, read-only by default</summary>
+
 ```sh
+BA=skills/blood-anything/scripts/ba.py
 python3 -m venv .venv
 .venv/bin/python -m pip install -r skills/blood-anything/requirements-mcp.txt
 .venv/bin/python "$BA" mcp /absolute/project
 ```
 
-Read-only tools are enabled by default. See [client configuration and permissions](skills/blood-anything/references/mcp.md) for all 39 tools, the migration prompt and resources.
+See [client configuration and permissions](skills/blood-anything/references/mcp.md) for all 39 tools, the migration prompt and resources.
 
-
-## Install
-
-From the repository root, copy the skill into a project's agent skills directory. Run this once for a new installation.
-
-```sh
-project=/absolute/path/to/your/project
-mkdir -p "$project/.agents/skills"
-test ! -e "$project/.agents/skills/blood-anything" &&
-  cp -R skills/blood-anything "$project/.agents/skills/"
-```
-
-Open the project in a new agent session. Clients with other installation paths can use the same self-contained [skill folder](skills/blood-anything/). The example and tests stay in this repository.
-
-## Ask the agent
-
-> Use $blood-anything to inspect this project. Pick one deterministic function with high measured cost, port it to Blood, and compare it with the original. Keep the public API stable. Report the tests that passed and the behavior you could not verify.
-
-> Use $blood-anything to plan a complete migration. Map platform dependencies and design a rollback before changing code.
-
-> Use $blood-anything to build a new Blood command-line tool that counts newline bytes. Include tests for empty input and a final line without a newline.
-
-## Run an example
-
-The [line-count example](examples/line-count/) runs Rust and Blood executables against the same seven inputs. The contract is to count LF bytes. A trailing line without LF contributes zero.
-
-```sh
-bash examples/line-count/run.sh
-```
-
-Requires Bash, Python 3.10+, rustc and a working Blood toolchain. Exercised on Linux x86-64 with Rust 1.100.1, Blood 0.0.19 and Clang 19. The demonstration uses ten timed process pairs per case. Process launch dominates such small jobs.
+</details>
 
 ## Workflow
 
-The agent writes the port and selects the tests. The CLI runs reproducible comparisons. Use an absolute path for the helper if working outside this checkout.
+Record the original behavior before writing the port. Run comparisons with **side-effect-free adapters**. The gate replays cases and tries fresh inputs, so include valid holdouts for strict input formats.
 
 ```sh
 BA="$PWD/skills/blood-anything/scripts/ba.py"
@@ -155,18 +135,54 @@ python3 "$BA" bench "$project" --unit parser --runs 30
 python3 "$BA" gate "$project"
 ```
 
-| Command | Result |
-| --- | --- |
-| mcp | Start a local stdio server with explicit access modes |
-| bridge | Generate Blood exports, a package and Rust, Python, Go and Node.js bindings. Build to emit a C header and libraries |
-| scan | Source counts by file extension |
-| init | Local case plan and handoff notes |
-| record | Twice-checked reference outputs |
-| diff | Fresh comparison of both programs against recordings |
-| bench | Alternating runs, median, p95 and raw elapsed times |
-| gate | Replay plus fresh comparisons for every unit, nonzero exit on failure |
-
 Read [the plan schema and safety notes](skills/blood-anything/references/cli.md) before running someone else's commands. Adapters execute locally with your permissions. No project code runs during scan.
+
+### Run an example
+
+The [line counter](examples/line-count/) checks seven inputs against a precise rule. Count LF bytes. A final line without a newline adds zero. Run this in a disposable checkout with Bash, Python 3.10+, Rust and Blood.
+
+~~~sh
+BA="$PWD/skills/blood-anything/scripts/ba.py"
+python3 "$BA" selftest
+bash examples/line-count/run.sh
+python3 "$BA" profile examples/line-count
+python3 "$BA" fuzz examples/line-count --seed 42 --count 50
+python3 "$BA" report examples/line-count
+~~~
+
+<details>
+<summary>All commands grouped by task</summary>
+
+| Task | Commands |
+| --- | --- |
+| Select a target | doctor, projects, scan, analyze, worth-it |
+| Plan and review | init, map, cases, obligations, contract, drift |
+| Plan and verify sibling Rust modules | workspace |
+| Check dependencies, labels, screenshots and heap use | lab |
+| Port and compare | migrate, translate, bridge, record, diff, go, gate, selftest |
+| Find counterexamples | fuzz, replay, explore, shadow |
+| Compare HTTP services | app-inspect, app-replay, live-http |
+| Measure and share | bench, profile, hotspots, report |
+| Switch callers | enable, route, disable, log, handoff |
+| Connect an agent | mcp |
+
+Read the [operating guide](skills/blood-anything/references/workflow.md) for formats, performance budgets and upgrade steps. See [test status](docs/status.md) for actual coverage. Run `bash examples/bridge/hosts.sh` with `NODE_INCLUDE` set to the Node.js header directory on Linux for all five hosts.
+
+</details>
+
+## Benchmarks
+
+**When does batching help?** For `signum`, calling Blood once per value took 18.494 ns per element. Passing 20,000 values in one call brought that down to 0.389 ns per element. The result depends on the function.
+
+| Batch of 20,000 | Rust | Blood via FFI |
+| :--- | ---: | ---: |
+| `signum` | 0.814 ns | 0.389 ns |
+| `dynamic_lucas_number` | 2.212 ns | 3.506 ns |
+| `div5` | 0.545 ns | 0.615 ns |
+
+Median time per element over 11 rounds on Linux x86-64. Both batch implementations used the same inputs and preallocated outputs. These tiny functions tell us little about whole-app performance.
+
+[Scalar and batch results](benchmarks/README.md#batch-comparison) · [Raw measurements](benchmarks/batch-linux-x86_64.json) · [Reproduce the run](benchmarks/external.py)
 
 ## What can I port?
 

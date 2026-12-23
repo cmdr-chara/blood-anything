@@ -1,0 +1,38 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 260" width="600" height="260" role="img" aria-labelledby="title">
+<title id="title">Port Rust</title>
+<style>@media (prefers-reduced-motion:no-preference){.scan{animation:scan 3s ease-in-out infinite alternate}@keyframes scan{to{transform:translateY(103px)}}}</style>
+<defs>
+<radialGradient id="glow" cx="78%" cy="50%" r="46%">
+<stop stop-color="#480916"/><stop offset="1" stop-color="#0b0b0c"/>
+</radialGradient>
+<pattern id="grid" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1.4" fill="#ff3d5d" opacity=".32"/></pattern>
+</defs>
+<rect x="6" y="6" width="588" height="248" rx="15" fill="url(#glow)" stroke="#482029" stroke-width="2"/>
+<path fill="url(#grid)" d="M345 16h235v228H345z"/>
+<g font-family="monospace" font-size="24" font-weight="bold">
+<rect x="39" y="45" width="49" height="33" fill="#ff2749"/>
+<text x="49" y="70" fill="#0b0b0c">01</text>
+<text x="106" y="70" fill="#ff2749" letter-spacing="3">MIGRATE</text>
+</g>
+<text x="36" y="151" font-family="Arial, Helvetica, sans-serif" font-size="53" font-weight="900" letter-spacing="-2.5" fill="#f6efe8">Port Rust</text>
+<path d="M40 204h37l-12-12m12 12-12 12" fill="none" stroke="#ff2749" stroke-width="5"/>
+<path d="M103 204h195" stroke="#62202e" stroke-width="2" stroke-dasharray="3 5"/>
+
+<g transform="skewY(-12) translate(0 100)">
+<g transform="translate(384 49)">
+<path d="M0 0H82L111 29V150H0Z" fill="#340916" stroke="#ff2749" stroke-width="3"/>
+<path d="M82 0V29H111" fill="none" stroke="#ff2749" stroke-width="3"/>
+</g>
+<g transform="translate(410 60)">
+<path d="M0 0H82L111 29V150H0Z" fill="#910821" stroke="#ff2749" stroke-width="3"/>
+<path d="M82 0V29H111" fill="none" stroke="#ff2749" stroke-width="3"/>
+</g>
+<g transform="translate(436 71)">
+<path d="M0 0H82L111 29V150H0Z" fill="#170c10" stroke="#ff2749" stroke-width="3"/>
+<path d="M82 0V29H111" fill="none" stroke="#ff2749" stroke-width="3"/>
+</g>
+<path d="M454 114h43m-43 13h68m-68 13h29" stroke="#f6efe8" stroke-width="5"/>
+<path d="M455 175l14 14 29-34" stroke="#ff2749" stroke-width="8" fill="none"/>
+<path class="scan" d="M419 96h146" stroke="#ff2749" stroke-width="5"/>
+</g>
+</svg>

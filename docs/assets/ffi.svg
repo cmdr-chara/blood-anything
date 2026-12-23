@@ -1,0 +1,46 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 260" width="600" height="260" role="img" aria-labelledby="title">
+<title id="title">Bridge FFI</title>
+<style>@media (prefers-reduced-motion:no-preference){.flow{animation:flow 1.8s linear infinite}@keyframes flow{to{stroke-dashoffset:-71}}}</style>
+<defs>
+<radialGradient id="glow" cx="78%" cy="50%" r="46%">
+<stop stop-color="#480916"/><stop offset="1" stop-color="#0b0b0c"/>
+</radialGradient>
+<pattern id="grid" width="14" height="14" patternUnits="userSpaceOnUse"><circle cx="7" cy="7" r="1.4" fill="#ff3d5d" opacity=".32"/></pattern>
+</defs>
+<rect x="6" y="6" width="588" height="248" rx="15" fill="url(#glow)" stroke="#482029" stroke-width="2"/>
+<path fill="url(#grid)" d="M345 16h235v228H345z"/>
+<g font-family="monospace" font-size="24" font-weight="bold">
+<rect x="39" y="45" width="49" height="33" fill="#ff2749"/>
+<text x="49" y="70" fill="#0b0b0c">03</text>
+<text x="106" y="70" fill="#ff2749" letter-spacing="3">CONNECT</text>
+</g>
+<text x="36" y="151" font-family="Arial, Helvetica, sans-serif" font-size="53" font-weight="900" letter-spacing="-2.5" fill="#f6efe8">Bridge FFI</text>
+<path d="M40 204h37l-12-12m12 12-12 12" fill="none" stroke="#ff2749" stroke-width="5"/>
+<path d="M103 204h195" stroke="#62202e" stroke-width="2" stroke-dasharray="3 5"/>
+
+<g transform="translate(460 130) rotate(-12)">
+<g transform="rotate(0)">
+<path d="M-34-50v-22l-19-19m53 41v-48m34 48v-22l19-19" fill="none" stroke="#ff2749" stroke-width="4"/>
+<path class="flow" d="M-34-50v-22l-19-19m53 41v-48m34 48v-22l19-19" fill="none" stroke="#f6efe8" stroke-width="4" stroke-dasharray="11 60"/>
+<path d="M-53-91h.1M0-98h.1M53-91h.1" stroke-linecap="round" stroke="#ff2749" stroke-width="9"/>
+</g>
+<g transform="rotate(90)">
+<path d="M-34-50v-22l-19-19m53 41v-48m34 48v-22l19-19" fill="none" stroke="#ff2749" stroke-width="4"/>
+<path class="flow" d="M-34-50v-22l-19-19m53 41v-48m34 48v-22l19-19" fill="none" stroke="#f6efe8" stroke-width="4" stroke-dasharray="11 60"/>
+<path d="M-53-91h.1M0-98h.1M53-91h.1" stroke-linecap="round" stroke="#ff2749" stroke-width="9"/>
+</g>
+<g transform="rotate(180)">
+<path d="M-34-50v-22l-19-19m53 41v-48m34 48v-22l19-19" fill="none" stroke="#ff2749" stroke-width="4"/>
+<path class="flow" d="M-34-50v-22l-19-19m53 41v-48m34 48v-22l19-19" fill="none" stroke="#f6efe8" stroke-width="4" stroke-dasharray="11 60"/>
+<path d="M-53-91h.1M0-98h.1M53-91h.1" stroke-linecap="round" stroke="#ff2749" stroke-width="9"/>
+</g>
+<g transform="rotate(270)">
+<path d="M-34-50v-22l-19-19m53 41v-48m34 48v-22l19-19" fill="none" stroke="#ff2749" stroke-width="4"/>
+<path class="flow" d="M-34-50v-22l-19-19m53 41v-48m34 48v-22l19-19" fill="none" stroke="#f6efe8" stroke-width="4" stroke-dasharray="11 60"/>
+<path d="M-53-91h.1M0-98h.1M53-91h.1" stroke-linecap="round" stroke="#ff2749" stroke-width="9"/>
+</g>
+<rect x="-58" y="-58" width="116" height="116" rx="12" fill="#970d24" stroke="#ff2749" stroke-width="4"/>
+<rect x="-47" y="-47" width="94" height="94" rx="6" fill="#190c11"/>
+<path d="M0-35C-4-25-24-2-24 9a24 24 0 0 0 48 0C24-2 4-25 0-35" fill="#ff2749"/>
+</g>
+</svg>
