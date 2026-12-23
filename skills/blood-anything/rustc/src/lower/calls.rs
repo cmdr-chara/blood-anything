@@ -40,7 +40,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("mutable trait object coercion".into());
                 }
                 let name = self.program.types.name(tr)?;
-                let concrete = self.ty(actual.peel_refs())?;
+                let receiver = actual.peel_refs();
+                if !self.program.types.implementations[&tr].iter().any(|&imp| {
+                    self.tcx
+                        .type_of(imp)
+                        .instantiate_identity()
+                        .skip_normalization()
+                        == receiver
+                }) {
+                    return Err(format!("missing dispatch variant for {receiver} in {name}"));
+                }
+                let concrete = self.ty(receiver)?;
                 value = format!("{name}.As{concrete}({value})");
             }
             if function.effects.mutable.contains(&index) {

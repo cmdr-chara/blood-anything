@@ -63,6 +63,22 @@ test "translated values and mutation" {
 ''')
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_only_registered_trait_variants_are_constructed(self):
+        source = self.root / "dispatch.rs"
+        source.write_text("""
+trait Read { fn read(&self) -> i32; }
+struct A(i32);
+impl Read for A { fn read(&self) -> i32 { self.0 } }
+struct B<T>(T);
+impl<T> Read for B<T> { fn read(&self) -> i32 { 2 } }
+fn caller(x: &dyn Read) -> i32 { x.read() }
+pub fn generic(n: i32) -> i32 { caller(&B(n)) }
+pub fn concrete(n: i32) -> i32 { caller(&A(n)) }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertIn("missing dispatch variant", items["generic"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["concrete"])
+
     def test_vector_repetition(self):
         source = self.root / "repeated.rs"
         source.write_text("""
