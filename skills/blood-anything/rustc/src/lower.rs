@@ -176,6 +176,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                         return Err("local mutable reference alias".into());
                     }
+                    if ty.is_ref()
+                        && matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
+                    {
+                        return Err("reassignable reference".into());
+                    }
                     let value = self.expr(init)?;
                     // Reuse the original place for shared aliases, especially
                     // Cell and structs containing Cell. Copying loses writes.
@@ -260,6 +265,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let ty = self.check.expr_ty(e);
         match e.kind {
             E::Block(b, None) => self.statements(b),
+            E::Lit(ref lit) if ty.is_floating_point() => {
+                Ok(format!("{}{}", literal(lit)?, self.ty(ty)?))
+            }
             E::Lit(ref lit) => literal(lit),
             E::Path(ref path) => self.path(e, path),
             E::DropTemps(x) | E::AddrOf(_, _, x) | E::Use(x, _) => self.expr(x),

@@ -170,6 +170,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("{name}{variant} {{ {} }}", fields.join(", ")));
         }
+        if let [arg] = args
+            && !id.is_local()
+            && let Some(imp) = tcx.impl_of_assoc(id)
+            && matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: false })
+            && let float = tcx.type_of(imp).instantiate_identity().skip_normalization()
+            && float.is_floating_point()
+        {
+            match tcx.item_name(id).as_str() {
+                "from_bits" => {
+                    return Ok(format!(
+                        "{}.from_bits({})",
+                        self.ty(float)?,
+                        self.expr(arg)?
+                    ));
+                }
+                "to_bits" => return Ok(format!("({}).to_bits()", self.expr(arg)?)),
+                _ => (),
+            }
+        }
         if !id.is_local()
             && tcx.item_name(id).as_str() == "new"
             && let ty::Adt(def, _) = self.check.expr_ty(e).kind()

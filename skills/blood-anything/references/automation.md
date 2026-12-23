@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries it emitted 461 of 6,696 active function bodies (6.88%) and left 6,235 TODOs (93.12%). All ten partial packages passed `blood check`, including two with zero generated functions. All ten still require manual work. Runtime equivalence on those libraries remains untested.
+`translate --rustc` is experimental. On ten Rust libraries it emitted 465 of 6,696 active function bodies (6.94%) and left 6,231 TODOs (93.06%). All ten partial packages passed `blood check`, including two with zero generated functions. All ten still require manual work. Runtime equivalence on those libraries remains untested.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 
@@ -30,7 +30,7 @@ Inspect `translation.json` alongside `port.blood`. Each function records its Rus
 
 The driver lowers local structs and enums, simple generic functions restricted to Copy, non-escaping borrows, primitive Cell updates, Option, direct Result calls, matching and compatible `?` propagation. Errors use nominal wrappers with a `value` field. It propagates `mut`, `fails` and service requirements such as `std.sys.Env` through calls. Dispatch on `dyn Trait` uses a closed enum of concrete local implementors. Iteration covers ranges, slices, arrays and vectors with selected adapters and reductions including `filter`, `map`, `sum`, `fold`, `any` and `all`.
 
-The driver blocks local types with custom `Drop` implementations and types that contain them. Rust can run these destructors on scope exit or early return. Iterator callbacks that produce `Result` also get a TODO because an `Err` can be a regular item in the stream. For `fold`, the driver evaluates range bounds and owned sources before the seed. It keeps simple borrowed places and blocks computed borrows that could change during seed evaluation.
+The driver blocks local types with custom `Drop` implementations and types that contain them. Rust can run these destructors on scope exit or early return. Iterator callbacks that produce `Result` also get a TODO because an `Err` can be a regular item in the stream. The driver snapshots owned arrays and scalar `move` captures when constructing an iterator. It evaluates a `fold` seed after the source and adapters, before the final callback. By-value captures of fields and non-scalars, computed borrows that could change before iteration, and reassignable references get TODOs.
 
 Expect manual work for complex aliasing, escaping references, open trait objects, generic data types, async, unsafe code, indirect calls and external APIs. Review ownership, casts, overflow and iterator semantics for the target program. The current integer mapping assumes a 64-bit host.
 

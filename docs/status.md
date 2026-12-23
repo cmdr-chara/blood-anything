@@ -19,9 +19,9 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 6.88% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 6,235 bodies (93.12%) as TODOs, including callers of blocked functions. Both `itoa` and `regex` produced only TODOs for functions.
+**The experimental driver generated 6.94% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 6,231 bodies (93.06%) as TODOs, including callers of blocked functions. Both `itoa` and `regex` produced only TODOs for functions.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **We ran zero differential comparisons on these libraries.** The 192 matching Rust/Blood samples came from six numeric exports in a separate [standalone example](../examples/translate/typed.rs).
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **We ran zero differential comparisons on the Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
@@ -34,8 +34,8 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | log | 81 | 5 | 76 | 6.17% |
 | json | 1,009 | 15 | 994 | 1.49% |
 | image | 1,441 | 75 | 1,366 | 5.20% |
-| libm | 1,033 | 152 | 881 | 14.71% |
-| **Total** | **6,696** | **461** | **6,235** | **6.88%** |
+| libm | 1,033 | 156 | 877 | 15.10% |
+| **Total** | **6,696** | **465** | **6,231** | **6.94%** |
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -49,4 +49,15 @@ for name in Rust imageproc itertools itoa ryu regex log json image libm; do
     python3 skills/blood-anything/scripts/ba.py translate "$crate/Cargo.toml" "port-$name" --rustc
     (cd "port-$name" && blood check)
 done
+~~~
+
+### Floating-point helpers
+
+Of 42 `libm` bodies blocked directly by `from_bits`, four now translate. The other 38 encounter further blockers, including 11 unsafe blocks and 11 uninitialized locals. To reproduce the 256 bitwise comparisons, expose the four private helpers from the pinned revision as standalone exports.
+
+~~~sh
+math=../clones/libm/libm/src/math
+sed -n '/^fn with_set_high_word(/,/^}/p; /^fn with_set_low_word(/,/^}/p; /^fn combine_words(/,/^}/p' "$math/mod.rs" | sed 's/^fn /pub fn /' > words.rs
+sed -n '/^fn zero_low_word(/,/^}/p' "$math/k_tan.rs" | sed 's/^fn /pub fn /' >> words.rs
+python3 skills/blood-anything/scripts/ba.py translate words.rs port-words --rustc --verify --edges --count 64
 ~~~

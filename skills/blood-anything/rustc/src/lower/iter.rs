@@ -2,7 +2,7 @@ use super::*;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
-    fn closure(&mut self, expr: &'tcx Expr<'tcx>, names: &[&str]) -> Code {
+    fn closure(&mut self, expr: &'tcx Expr<'tcx>, names: &[&str], setup: &mut Vec<String>) -> Code {
         let E::Closure(closure) = expr.kind else {
             return Err("iterator callback is not a closure".into());
         };
@@ -14,6 +14,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if body.params.len() != names.len() {
             return Err("closure arity".into());
+        }
+        // A move closure owns one copy for its entire lifetime. Take it when
+        // the adapter is constructed, before any later arguments run.
+        let outer = self.bindings.clone();
+        for (i, capture) in self.tcx.closure_captures(closure.def_id).iter().enumerate() {
+            if capture.is_by_ref() {
+                continue;
+            }
+            let ty = capture.place.base_ty;
+            if !capture.place.projections.is_empty() || !ty.is_primitive() {
+                return Err("non-scalar iterator capture by value".into());
+            }
+            let key = capture.get_root_variable();
+            let source = outer
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| self.local_name(key));
+            let name = format!("baCapture{}_{i}", expr.hir_id.local_id.as_u32());
+            setup.push(format!("let {name}: {} = {source}", self.ty(ty)?));
+            self.bindings.insert(key, name);
         }
         for (param, name) in body.params.iter().zip(names) {
             let mut pat = param.pat;
@@ -32,21 +52,44 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.in_closure = true;
         let result = self.expr(body.value);
         self.in_closure = previous;
+        self.bindings = outer;
         result
     }
 
-    fn fold_collection(&mut self, recv: &'tcx Expr<'tcx>, setup: &mut Vec<String>) -> Code {
+    fn captures_by_value(&self, args: &[Expr<'tcx>]) -> bool {
+        args.iter().any(|arg| {
+            matches!(arg.kind, E::Closure(c) if self.tcx.closure_captures(c.def_id)
+                .iter().any(|capture| !capture.is_by_ref()))
+        })
+    }
+
+    fn collection(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        before_args: bool,
+        setup: &mut Vec<String>,
+    ) -> Code {
+        // Borrowing an array literal creates a temporary before the callbacks.
+        let recv = match recv.kind {
+            E::AddrOf(_, _, array) if matches!(array.kind, E::Array(_)) => array,
+            _ => recv,
+        };
         let ty = self.check.expr_ty(recv);
         let borrowed = self.check.expr_ty_adjusted(recv).is_ref();
+        // A plain loop can evaluate its borrow directly, even for adj[v].
+        // Iterating an owned Copy array still needs an independent snapshot.
+        if !before_args && (borrowed || !ty.is_array()) {
+            return self.expr(recv);
+        }
         if borrowed && (ty.is_ref() || recv.is_syntactic_place_expr()) {
             // Keep a borrow of the same storage. An index or computed reference
-            // could select a different place after the seed has run.
+            // could select a different place after evaluating later arguments.
             let mut base = recv;
             while let E::Field(x, _) | E::AddrOf(_, _, x) | E::Unary(UnOp::Deref, x) = base.kind {
                 base = x;
             }
             if !matches!(base.kind, E::Path(_)) {
-                return Err("computed borrow in fold source".into());
+                return Err("computed borrow in iterator source".into());
             }
             return self.expr(recv);
         }
@@ -69,7 +112,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn pipeline(
         &mut self,
         x: &'tcx Expr<'tcx>,
-        fold: bool,
+        before_args: bool,
         setup: &mut Vec<String>,
         steps: &mut Vec<String>,
         item: &mut String,
@@ -97,11 +140,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     ""
                 };
-                let source = if fold {
-                    self.fold_collection(recv, setup)?
-                } else {
-                    self.expr(recv)?
-                };
+                let source = self.collection(recv, before_args, setup)?;
                 return Ok(format!("{mode}{source}"));
             }
             if self
@@ -109,17 +148,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .trait_of_assoc(id)
                 .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
             {
-                let source = self.pipeline(recv, fold, setup, steps, item)?;
+                let before_args = before_args || self.captures_by_value(args);
+                let source = self.pipeline(recv, before_args, setup, steps, item)?;
                 match (op.as_str(), args) {
                     ("copied", []) => (),
                     ("map", [f]) => {
-                        let mapped = self.closure(f, &[item])?;
+                        let mapped = self.closure(f, &[item], setup)?;
                         *item = format!("baMapped{}", x.hir_id.local_id.as_u32());
                         steps.push(format!("let {item} = {mapped}"));
                     }
                     ("filter", [f]) => steps.push(format!(
                         "if !({}) {{ continue }}",
-                        self.closure(f, &[item])?
+                        self.closure(f, &[item], setup)?
                     )),
                     _ => return Err(format!("iterator adapter {op}")),
                 }
@@ -168,7 +208,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 ""
             };
-            return Ok(format!("{mode}{}", self.expr(x)?));
+            return Ok(format!("{mode}{}", self.collection(x, before_args, setup)?));
         }
         Err(format!("iterator source {ty}"))
     }
@@ -186,19 +226,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
-        let source = self.pipeline(recv, name == "fold", &mut setup, &mut steps, &mut item)?;
+        let before_args = name == "fold" || self.captures_by_value(args);
+        let source = self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)?;
         let ty = self.ty(self.check.expr_ty(e))?;
+        let mut captures = Vec::new();
         let (init, update) = match (name, args) {
             ("sum", []) => ("0".into(), format!("{acc} += {item}")),
             ("product", []) => ("1".into(), format!("{acc} *= {item}")),
             ("count", []) => ("0".into(), format!("{acc} += 1")),
             ("fold", [init, f]) => (
                 self.expr(init)?,
-                format!("{acc} = {}", self.closure(f, &[&acc, &item])?),
+                format!(
+                    "{acc} = {}",
+                    self.closure(f, &[&acc, &item], &mut captures)?
+                ),
             ),
             ("any" | "all", [f]) => {
                 let flag = name == "all";
-                let test = self.closure(f, &[&item])?;
+                let test = self.closure(f, &[&item], &mut captures)?;
                 (
                     flag.to_string(),
                     format!(
@@ -210,11 +255,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => return Err(format!("iterator terminal {name}")),
         };
         steps.push(update);
-        setup.extend([
-            format!("let {acc}: {ty} = {init}"),
-            format!("for {binder} in {source} {}", block(&steps)),
-            acc,
-        ]);
+        setup.push(format!("let {acc}: {ty} = {init}"));
+        setup.extend(captures);
+        setup.extend([format!("for {binder} in {source} {}", block(&steps)), acc]);
         Ok(block(&setup))
     }
 

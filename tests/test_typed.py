@@ -63,6 +63,29 @@ test "translated values and mutation" {
 ''')
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_float_bits_preserve_payloads(self):
+        source = self.root / "bits.rs"
+        source.write_text("""
+pub fn bits32(x: u32) -> u32 { f32::to_bits(f32::from_bits(x)) }
+pub fn bits64(x: u64) -> u64 { f64::from_bits(x).to_bits() }
+pub fn negative_zero() -> u32 { f32::to_bits(-0.0) }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["bits32", "bits64", "negative_zero"])
+        # Check integer representations so NaN comparisons include the payload.
+        assertions = ["namespace baport", "", 'test "IEEE 754 round trips" {']
+        for width, patterns in [
+            (32, [0x80000000, 0x7F800000, 0xFF800000, 0x7FC12345, 0x7F812345, 1]),
+            (64, [0x8000000000000000, 0x7FF0000000000000, 0xFFF0000000000000,
+                  0x7FF8123456789ABC, 0x7FF0123456789ABC, 1]),
+        ]:
+            for bits in patterns:
+                assertions.append(f"    assert bits{width}({bits}) == {bits}")
+        assertions.append("}")
+        (port / "bits.blood").write_text("\n".join(assertions) + "\n")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_cargo_modules_effects_and_blocked_callers(self):
         manifest = self.root / "Cargo.toml"
         manifest.write_text('[package]\nname="example"\nversion="0.1.0"\nedition="2021"\n')
@@ -171,6 +194,58 @@ pub fn borrowed(n: i32) -> i32 {
         self.assertCountEqual(
             report["verified_symbols"], ["bounded", "inclusive", "snapshot", "borrowed"]
         )
+
+    def test_move_captures_and_array_iteration(self):
+        source = self.root / "captures.rs"
+        source.write_text("""
+pub fn captured(n: i32) -> i32 {
+    let mut offset = n;
+    let total = (0..3).map(move |i| { offset += 1; i + offset }).sum::<i32>();
+    total + offset
+}
+pub fn ordered(n: i32) -> i32 {
+    let mut value = n;
+    (0..2).map(move |i| i + value)
+        .fold({ value = 7; 0 }, move |acc, i| acc + i + value)
+}
+pub fn copied(n: i32) -> i32 {
+    let mut data = [n, 2, 3];
+    data.into_iter().map(|i| { data[1] = 99; i }).sum::<i32>() + data[1]
+}
+pub fn projected(n: i32) -> i32 {
+    let pair = (n, 2);
+    (0..2).map(move |i| i + pair.0).sum()
+}
+pub fn computed(n: i32) -> i32 {
+    let mut x = n;
+    let data = [1, 2];
+    ({ x += 1; &data }).iter().map(move |i| *i + x).sum()
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertCountEqual(report["verified_symbols"], ["captured", "ordered", "copied"])
+        self.assertIn("iterator capture by value", items["projected"]["todo"])
+        self.assertIn("computed borrow", items["computed"]["todo"])
+
+    def test_reassignable_cell_alias_blocks_callers(self):
+        source = self.root / "alias.rs"
+        source.write_text("""
+use std::cell::Cell;
+fn set(x: &Cell<i32>) { x.set(42); }
+fn reassigned(n: i32) -> i32 {
+    let a = Cell::new(n);
+    let b = Cell::new(1);
+    let mut r = &a;
+    if n > 0 { r = &b; }
+    set(r);
+    a.get()
+}
+pub fn caller(n: i32) -> i32 { reassigned(n) }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["symbols"], ["set"])
+        self.assertIn("reassignable reference", items["reassigned"]["todo"])
+        self.assertIn("blocked by reassigned", items["caller"]["todo"])
 
     def test_custom_drop_blocks_implicit_calls(self):
         source = self.root / "guard.rs"
