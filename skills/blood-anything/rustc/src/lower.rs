@@ -286,6 +286,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, id) => {
                 self.constant(self.resolve(id, e.hir_id))
             }
+            Res::Def(hir::def::DefKind::Static { .. }, id) => self.constant(id),
             Res::Def(_, id) => Err(format!("value {}", self.tcx.def_path_str(id))),
             _ => Err("unresolved value".into()),
         }

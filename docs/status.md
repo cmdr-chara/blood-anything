@@ -19,27 +19,29 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 12.19% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,880 bodies (87.81%) as TODOs, including callers of blocked functions. Both `itoa` and `regex` produced only TODOs for functions.
+**The experimental driver generated 13.52% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,791 bodies (86.48%) as TODOs, including callers of blocked functions. `regex` produced only TODOs for functions.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **670 Rust/Blood comparisons passed on 168 functions across four partial Cargo packages.** The other six packages have no runtime coverage. In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **25,788 Rust/Blood comparisons passed on 233 functions across six partial Cargo packages.** The other four packages have no runtime coverage. In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 205 | 1,132 | 15.33% |
-| imageproc | 504 | 66 | 438 | 13.10% |
+| Rust | 1,337 | 213 | 1,124 | 15.93% |
+| imageproc | 504 | 69 | 435 | 13.69% |
 | itertools | 914 | 42 | 872 | 4.60% |
-| itoa | 26 | 0 | 26 | 0.00% |
-| ryu | 40 | 6 | 34 | 15.00% |
+| itoa | 26 | 1 | 25 | 3.85% |
+| ryu | 40 | 19 | 21 | 47.50% |
 | regex | 311 | 0 | 311 | 0.00% |
 | log | 81 | 5 | 76 | 6.17% |
-| json | 1,009 | 24 | 985 | 2.38% |
-| image | 1,441 | 121 | 1,320 | 8.40% |
-| libm | 1,033 | 347 | 686 | 33.59% |
-| **Total** | **6,696** | **816** | **5,880** | **12.19%** |
+| json | 1,009 | 25 | 984 | 2.48% |
+| image | 1,441 | 124 | 1,317 | 8.61% |
+| libm | 1,033 | 407 | 626 | 39.40% |
+| **Total** | **6,696** | **905** | **5,791** | **13.52%** |
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
-Follow the [typed setup](../skills/blood-anything/references/automation.md#typed-rust-translation) and check out each pinned revision under `../clones/<basename>`. Review the crates before running Cargo. Dependency resolution, platform and active features can change the counts. Generic data types, escaping borrows, unsafe operations and unsupported dependency calls account for many blocked functions.
+On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unavailable declarations (2,807), unsupported types (437), generic types (411), unsupported calls (327), and callers of blocked functions (322). For example, the generated code lacks representations of `image::ImageError`, `serde_json::Value` and the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
+
+Follow the [typed setup](../skills/blood-anything/references/automation.md#typed-rust-translation) and check out each pinned revision under `../clones/<basename>`. Review the crates before running Cargo. Dependency resolution, platform and active features can change the counts.
 
 ~~~sh
 set -e
@@ -53,7 +55,7 @@ done
 
 ### Runtime comparisons in Cargo packages
 
-The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The 52 tests compare 670 results. For `itertools`, they exercise `is_left`, `is_right`, `just_left` and `just_right` on all three variants of `EitherOrBoth<i32, u32>`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes. The `libm` probe enables `unstable-public-internals` on the Rust reference to call the integer trait implementations directly. It checks 16 methods for each of ten integer types on four cases each, including signed and unsigned limits, overflow flags, checked operations and masked shifts. This benchmark runs separately from the standalone CLI verifier.
+The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The 59 tests compare 902 results. For `itertools`, they exercise `is_left`, `is_right`, `just_left` and `just_right` on all three variants of `EitherOrBoth<i32, u32>`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes. The `libm` probe enables `unstable-public-internals` on the Rust reference to call the integer trait implementations directly. It checks 17 methods for each of ten integer types on four cases each, including signed and unsigned limits, overflow flags, checked operations and masked shifts. It also covers 42 methods for splitting and widening integers and six bit conversions and casts on floats. This benchmark runs separately from the standalone CLI verifier.
 
 ~~~sh
 set -e
@@ -73,6 +75,21 @@ libm = { path = "$PWD/../clones/libm/libm", features = ["unstable-public-interna
 EOF
 for name in itertools imageproc Rust libm; do
     cargo +nightly-2026-10-01 run --quiet --manifest-path "$probe/Cargo.toml" -- "$name" > "port-$name/generic_test.blood"
+    (cd "port-$name" && blood test)
+done
+~~~
+
+The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. These two packages account for 24,886 of the 25,788 comparisons.
+
+~~~sh
+set -e
+probe=$(mktemp -d)
+cp benchmarks/typed_decimal.rs "$probe/decimal.rs"
+sed -n '/^fn divmod100(/,/^}/p' ../clones/itoa/src/lib.rs >> "$probe/decimal.rs"
+cat ../clones/ryu/src/common.rs >> "$probe/decimal.rs"
+rustc +nightly-2026-10-01 --edition=2024 "$probe/decimal.rs" -o "$probe/decimal"
+for name in itoa ryu; do
+    "$probe/decimal" "$name" > "port-$name/decimal_test.blood"
     (cd "port-$name" && blood test)
 done
 ~~~

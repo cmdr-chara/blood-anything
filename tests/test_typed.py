@@ -883,3 +883,128 @@ pub fn wide_local(n: i32) -> i32 {
         self.assertIn("uninitialized non-scalar", items["vec_local"]["todo"])
         self.assertIn("uninitialized non-scalar", items["reference_local"]["todo"])
         self.assertIn("unsupported width u128", items["wide_local"]["todo"])
+
+    def test_numeric_tables_verify_bitwise(self):
+        source = self.root / "tables.rs"
+        source.write_text("""
+const TABLE: [u32; 4] = [10, 20, 30, 40];
+const NEGS: [i32; 3] = [-1, -2, i32::MIN];
+const FLOATS: [f64; 3] = [1.0 / 3.0, -0.0, f64::INFINITY];
+const MASKS: [u64; 2] = [u64::MAX, 0xFFFF];
+
+pub fn lookup(x: u32) -> u32 { TABLE[(x as usize) % 4] + TABLE[0] }
+pub fn negs(x: i32) -> i32 { NEGS[(x as usize) % 3] }
+pub fn floats(x: f64) -> f64 {
+    let i: usize = if x > 0.0 { 0 } else { 1 };
+    FLOATS[i] * x
+}
+pub fn masks(x: u64) -> u64 { x & MASKS[0] | MASKS[1] }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(
+            report["verified_symbols"], ["lookup", "negs", "floats", "masks"]
+        )
+        code = (port / "port.blood").read_text()
+        # Integer tables suffix the first element so inline literals typecheck.
+        self.assertIn("[10u32, 20, 30, 40]", code)
+        self.assertIn("[(-1i32), (-2), (-2147483648)]", code)
+        self.assertIn("[18446744073709551615u64, 65535]", code)
+        # Float elements keep their exact bit patterns: 1/3, -0.0, infinity.
+        self.assertIn(
+            "[f64.from_bits(4599676419421066581), f64.from_bits(9223372036854775808),"
+            " f64.from_bits(9218868437227405312)]",
+            code,
+        )
+
+    def test_bool_and_small_width_tables(self):
+        source = self.root / "small.rs"
+        source.write_text("""
+const FLAGS: [bool; 2] = [true, false];
+const SMALLS: [u8; 3] = [1, 2, 255];
+const WIDES: [i16; 2] = [i16::MIN, 32767];
+const F32S: [f32; 2] = [0.5, -1.0 / 3.0];
+
+pub fn flags(x: i32) -> i32 { if FLAGS[0] && !FLAGS[1] { x } else { 0 } }
+pub fn smalls(x: u8) -> u8 { SMALLS[(x % 3) as usize] }
+pub fn wides(x: i16) -> i16 { if x == WIDES[0] { WIDES[1] } else { x } }
+pub fn f32s(x: f32) -> f32 { x * F32S[0] + F32S[1] }
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertCountEqual(
+            report["verified_symbols"], ["flags", "smalls", "wides", "f32s"]
+        )
+
+    def test_immutable_static_tables_and_scalars(self):
+        source = self.root / "statics.rs"
+        source.write_text("""
+static STATIC_TABLE: [u32; 3] = [100, 200, 300];
+static STATIC_SCALAR: i32 = -5;
+static STATIC_FLOATS: [f64; 2] = [1.0 / 7.0, -0.0];
+
+pub fn static_table(x: u32) -> u32 { STATIC_TABLE[(x % 3) as usize] + x }
+pub fn static_scalar(x: i32) -> i32 { x + STATIC_SCALAR }
+pub fn static_floats(x: f64) -> f64 { x * STATIC_FLOATS[0] + STATIC_FLOATS[1] }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify")
+        self.assertCountEqual(
+            report["verified_symbols"], ["static_table", "static_scalar", "static_floats"]
+        )
+        code = (port / "port.blood").read_text()
+        self.assertIn("[100u32, 200, 300]", code)
+        self.assertIn("(-5i32)", code)
+        # 1.0 / 7.0 and -0.0 keep their exact bit patterns inside the table.
+        self.assertIn("f64.from_bits(4594314991293244562)", code)
+        self.assertIn("f64.from_bits(9223372036854775808)", code)
+
+    def test_mutable_statics_remain_todo(self):
+        source = self.root / "mutable.rs"
+        source.write_text("""
+static mut COUNTER: [u32; 2] = [1, 2];
+pub fn mutable(x: u32) -> u32 {
+    unsafe { COUNTER[(x % 2) as usize] }
+}
+pub fn free(x: i32) -> i32 { x }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertIsNotNone(items["mutable"]["todo"])
+        self.assertEqual(report["symbols"], ["free"])
+
+    def test_iteration_over_constant_table(self):
+        source = self.root / "iterate.rs"
+        source.write_text("""
+const NEGS: [i32; 3] = [-1, -2, i32::MIN];
+
+pub fn sum_first(x: i32) -> i32 {
+    let mut total = x;
+    for v in NEGS { total = total.wrapping_add(v); }
+    total
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["verified_symbols"], ["sum_first"])
+
+    def test_computed_table_expressions(self):
+        source = self.root / "computed.rs"
+        source.write_text("""
+const BASE: u32 = 7;
+const COMPUTED: [u32; 3] = [BASE, BASE * 2, BASE + 100];
+const NESTED_REF: [u32; 2] = [COMPUTED[1] as u32, 3];
+
+pub fn computed(x: u32) -> u32 { COMPUTED[(x % 3) as usize] * x }
+pub fn nested(x: u32) -> u32 { NESTED_REF[(x % 2) as usize] + x }
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertCountEqual(report["verified_symbols"], ["computed", "nested"])
+
+    def test_nested_and_empty_arrays_remain_todo(self):
+        source = self.root / "unsupported.rs"
+        source.write_text("""
+const MATRIX: [[u32; 2]; 2] = [[1, 2], [3, 4]];
+pub fn matrix(x: u32) -> u32 { MATRIX[0][(x % 2) as usize] }
+pub fn free(x: i32) -> i32 { x }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertIsNotNone(items["matrix"]["todo"])
+        self.assertEqual(report["symbols"], ["free"])
