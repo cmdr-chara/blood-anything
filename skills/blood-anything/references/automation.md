@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries it emitted 1,085 of 6,696 active function bodies (16.20%) and left 5,611 TODOs (83.80%). All ten partial packages passed `blood check`. The two translated bodies in `regex` implement byte search. All ten still require manual work. A separate benchmark compared 32,311 results from 384 functions in all ten partial packages.
+`translate --rustc` is experimental. On ten Rust libraries it emitted 1,094 of 6,696 active function bodies (16.34%) and left 5,602 TODOs (83.66%). All ten partial packages passed `blood check`. The two translated bodies in `regex` implement byte search. All ten still require manual work. A separate benchmark compared 32,695 results from 393 functions in all ten partial packages.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 
@@ -32,9 +32,9 @@ The driver lowers local structs and enums, generic functions and local data type
 
 Matches and simple `if let` expressions support alternative patterns, including shared bindings across local tuple variants. Top-level integer and character ranges with literal bounds in a `match` use guards and require an unconditional fallback. Tuple bindings in parameters and local declarations support nested scalar data, shared references to that data and wildcards. Mutable aliases require manual translation. The driver qualifies `Option` constructors before method calls and evaluates the right-hand side of boolean compound assignments before reading the local destination.
 
-The driver recognizes the external `memchr::memchr(u8, &[u8]) -> Option<usize>` API and assumes its standard first-occurrence behavior. It emits a linear search with byte offsets.
+The driver recognizes the external `memchr::memchr(u8, &[u8]) -> Option<usize>` API and assumes its standard first-occurrence behavior. It emits a linear search with byte offsets. Automatic slice conversion through a custom `Deref` produces a TODO.
 
-The driver evaluates scalar numeric and boolean constants with rustc. Floating-point constants use exact bit patterns. It also lowers deferred scalar initialization, boolean-to-integer casts, checked and wrapping integer arithmetic, overflow flags, bit counts, rotations and masked shifts.
+The driver evaluates scalar numeric and boolean constants with rustc. Floating-point constants use exact bit patterns. It also lowers deferred scalar initialization, boolean-to-integer casts, checked and wrapping integer arithmetic, overflow flags, bit counts, lowest-set-bit isolation, integer minima and maxima, rotations and masked shifts. Standard Rust `to_string()` on `str` and `String` copies the text.
 
 The driver blocks local types with custom `Drop` implementations and types that contain them. Rust can run these destructors on scope exit or early return. Iterator callbacks that produce `Result` also get a TODO because an `Err` can be a regular item in the stream. For `vec![value; length]`, the driver evaluates the value once before the length, including for zero-length vectors. It supports primitive values and vectors or options of primitives. Custom clone behavior requires manual work. The driver snapshots owned arrays and scalar `move` captures when constructing an iterator. It evaluates a `fold` seed after the source and adapters, before the final callback. By-value captures of fields and non-scalars, computed borrows that could change before iteration, and reassignable references get TODOs.
 

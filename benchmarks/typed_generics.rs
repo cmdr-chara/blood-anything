@@ -97,7 +97,15 @@ fn colors() {
 }
 
 fn points() {
+    use imageproc::local_binary_patterns::min_shift;
     use imageproc::union_find::DisjointSetForest;
+
+    let rotated: Vec<_> = (0..=255).map(min_shift).collect();
+    println!("test \"Minimum rotation of every byte\" {{");
+    println!("    let expected: Vec<u8> = {rotated:?}");
+    println!("    for i in 0u64..expected.len() {{");
+    println!("        assert min_shift(i.to_u8()) == expected[i]");
+    println!("    }}\n}}");
 
     let mut forest = DisjointSetForest::new(4);
     for i in 0..4 {
@@ -124,6 +132,92 @@ fn points() {
         println!("    assert q.x == {} && q.y == {}", q.x, q.y);
         println!("}}");
     }
+}
+
+fn assert_result(call: &str, expected: Result<impl std::fmt::Display, String>) {
+    println!("    match (try {call}) {{");
+    match expected {
+        Ok(value) => println!("        .Ok(x) => {{ assert x == {value} }},"),
+        Err(message) => println!("        .Err(e) => {{ assert e.value == {message:?} }},"),
+    }
+    println!("        _ => {{ assert false }}\n    }}");
+}
+
+fn bit_manipulation() {
+    use the_algorithms_rust::bit_manipulation::{
+        find_previous_power_of_two, find_unique_number, index_of_rightmost_set_bit, is_power_of_two,
+    };
+    println!("test \"Power and bit results including error text\" {{");
+    for n in [i32::MIN, -1, 0, 1, 2, 3, 7, 8, 9, 1024, 1 << 30, i32::MAX] {
+        assert_result(&format!("is_power_of_two({n})"), is_power_of_two(n));
+        assert_result(
+            &format!("find_previous_power_of_two({n})"),
+            find_previous_power_of_two(n),
+        );
+        assert_result(
+            &format!("index_of_rightmost_set_bit({n})"),
+            index_of_rightmost_set_bit(n),
+        );
+    }
+    for row in [&[][..], &[7], &[3, -1, 3], &[i32::MIN], &[0, 1, 2, 1, 2]] {
+        assert_result(
+            &format!("find_unique_number({row:?})"),
+            find_unique_number(row),
+        );
+    }
+    println!("}}");
+
+    println!("test \"Every isolated bit\" {{");
+    for n in [0, u64::MAX].into_iter().chain((0..64).map(|i| 1u64 << i)) {
+        let expected = binary_count_trailing_zeros_bitwise(n);
+        println!("    assert binary_count_trailing_zeros_bitwise({n}u64) == {expected}");
+    }
+    println!("}}");
+}
+
+fn matrix_and_strings() {
+    use the_algorithms_rust::{dynamic_programming::maximal_square, string::Node};
+    for (i, mut matrix) in [
+        vec![],
+        vec![vec![0]],
+        vec![vec![1; 3]; 3],
+        vec![vec![1, 0, 1], vec![1, 1, 1], vec![1, 1, 0]],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("test \"Maximal square {i}\" {{");
+        println!("    let matrix: Vec<Vec<i32>> = {matrix:?}");
+        let expected = maximal_square(&mut matrix);
+        println!("    assert maximal_square(mut matrix) == {expected}");
+        for (j, row) in matrix.iter().enumerate() {
+            for (k, value) in row.iter().enumerate() {
+                println!("    assert matrix[{j}][{k}] == {value}");
+            }
+        }
+        println!("}}");
+    }
+    let node = Node::empty();
+    println!("test \"Empty suffix node\" {{");
+    println!("    let node = string__suffix_tree__Node_empty()");
+    println!(
+        "    assert node.sub == {:?} && node.ch.len() == {}",
+        node.sub,
+        node.ch.len()
+    );
+    println!("}}");
+    let z = [0, 3, 1, 4];
+    println!("test \"Previous Z match\" {{");
+    println!("    let z: Vec<u64> = {z:?}");
+    for i in 0..4 {
+        for end in i..i + 4 {
+            let expected = initialize_z_array_from_previous_match(&z, i, end, 0);
+            println!(
+                "    assert initialize_z_array_from_previous_match(z, {i}, {end}, 0) == {expected}"
+            );
+        }
+    }
+    println!("}}");
 }
 
 fn algorithms() {
@@ -563,7 +657,11 @@ fn main() {
         Some("imageproc") => points(),
         Some("image") => colors(),
         Some("regex") => byte_search(),
-        Some("Rust") => algorithms(),
+        Some("Rust") => {
+            algorithms();
+            bit_manipulation();
+            matrix_and_strings();
+        }
         Some("libm") => integers(),
         Some("log") => levels(),
         Some("json") => json_numbers(),

@@ -128,6 +128,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             ("abs" | "unsigned_abs" | "reverse_bits" | "swap_bytes", []) => format!("{x}.{name}()"),
             ("wrapping_neg", []) => format!("0{ty}.wrapping_sub({x})"),
+            ("isolate_lowest_one", []) => format!("({x} & 0{ty}.wrapping_sub({x}))"),
             (
                 "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
                 | "saturating_mul",

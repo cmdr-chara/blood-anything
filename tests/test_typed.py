@@ -919,6 +919,31 @@ pub fn checked_product(x: i16, y: i16) -> i16 { x.checked_mul(y).unwrap_or(17) }
         self.assertEqual(report["blocked"], 0)
         self.assertEqual(report["verified_samples"], 384)
 
+    def test_integer_selection_and_text_ownership(self):
+        source = self.root / "selection.rs"
+        source.write_text("""
+pub fn lowest(x: i8) -> i8 { x.isolate_lowest_one() }
+pub fn unsigned(x: u64) -> u64 { x.isolate_lowest_one() }
+pub fn compare(x: i32, y: i32) -> i32 { std::cmp::min(x, y) }
+pub fn ordered(x: i32) -> i32 {
+    let mut state = 0;
+    let result = ({ state += 1; std::cmp::max })(
+        { state *= 2; if x > 0 { 3 } else { 1 } },
+        { state += 1; state }
+    );
+    state * 10 + result
+}
+pub fn owned(x: i32) -> i32 {
+    let mut calls = 0;
+    let a = { calls += 1; if x < 0 { "é" } else { "xyz" } }.to_string();
+    let b = a.to_string();
+    calls * 10 + a.len() as i32 + b.len() as i32
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_samples"], 160)
+
     def test_arithmetic_constants_verify(self):
         # Small verification inputs only: edge inputs would overflow the
         # Rust oracle first, since it runs with overflow-checks=yes.

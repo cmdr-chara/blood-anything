@@ -267,6 +267,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.integer(e, integer, id, receiver, operands);
         }
+        if let [left, right] = args
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && self.check.expr_ty(e).is_integral()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "std::cmp::min" | "std::cmp::max" | "core::cmp::min" | "core::cmp::max"
+            )
+        {
+            let ty = self.ty(self.check.expr_ty(e))?;
+            let suffix = e.hir_id.local_id.as_u32();
+            let x = self.unique_local(format!("baLeft{suffix}"));
+            let y = self.unique_local(format!("baRight{suffix}"));
+            let op = if tcx.item_name(id).as_str() == "min" {
+                "<="
+            } else {
+                ">"
+            };
+            return Ok(block(&[
+                format!("let {x}: {ty} = {}", self.expr(left)?),
+                format!("let {y}: {ty} = {}", self.expr(right)?),
+                format!("if {x} {op} {y} {{ {x} }} else {{ {y} }}"),
+            ]));
+        }
         if let [needle, haystack] = args
             && !id.is_local()
             && tcx.crate_name(id.krate).as_str() == "memchr"
@@ -453,6 +477,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         let option = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::Option));
         let vector = is(sym::Vec);
         let text = ty.is_str() || adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::String));
+        if text
+            && name == "to_string"
+            && args.is_empty()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "std::string::ToString::to_string" | "alloc::string::ToString::to_string"
+            )
+        {
+            return Ok(format!("({}).clone()", self.expr(receiver)?));
+        }
         let sequence = vector || text || ty.is_slice() || ty.is_array();
         let supported = match name {
             "len" | "is_empty" => sequence,
