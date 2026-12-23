@@ -107,6 +107,72 @@ test "Map clear" {
 """)
         subprocess.run(["blood", "test"], cwd=out, check=True)
 
+    def test_associated_types_become_trait_parameters(self):
+        source = self.root / "visit.rs"
+        source.write_text("""
+pub struct Fault { pub code: i32 }
+pub trait Bad { fn bad(code: i32) -> Self; }
+impl Bad for Fault { fn bad(code: i32) -> Self { Fault { code } } }
+pub trait Visit<'a>: Sized {
+    type Value;
+    fn small<E: Bad>(self, n: u64) -> Result<Self::Value, E>;
+    fn text<E: Bad>(self, s: &'a str) -> Result<Self::Value, E>;
+    fn plain(&self, n: i32) -> i32;
+}
+pub fn choose<'a, V: Visit<'a>>(s: &'a str, n: u64, v: V) -> Result<V::Value, Fault> {
+    if n > 9 { return Err(Fault { code: 7 }); }
+    match n { 0 => v.text(s), _ => v.small(n) }
+}
+pub fn outer<'a, V: Visit<'a>>(n: u64, v: V) -> Result<V::Value, Fault> { choose("hey", n + 1, v) }
+pub fn inspect<'a, V: Visit<'a>>(n: u64, v: V) -> Result<V::Value, Fault> {
+    let x: V::Value = v.small(n)?;
+    Ok(x)
+}
+pub fn both<'a, V: Visit<'a>>(n: i32, v: V) -> Result<V::Value, Fault> {
+    let k = v.plain(n) + v.plain(n + 1);
+    v.small(k as u64)
+}
+pub fn hidden<'a, V: Visit<'a>, E: Bad>(v: V) -> Result<V::Value, E> { v.small(1) }
+pub fn unbound<I: Iterator>(mut it: I) -> Option<I::Item> { it.next() }
+""")
+        out = self.root / "port"
+        _, functions = self.translate(source, out)
+        for name in ("choose", "outer", "inspect", "both"):
+            self.assertIsNone(functions[name]["todo"])
+        self.assertTrue(functions["hidden"]["todo"])
+        self.assertTrue(functions["unbound"]["todo"])
+        (out / "visit_test.blood").write_text("""
+namespace baport
+@derive(Copy)
+pub struct Sum { base: u64 }
+@derive(Copy)
+pub struct Name { tag: i32 }
+impl BaTrait_Visit<u64> for Sum {
+    fn plain(arg0: Self, arg1: i32) -> i32 { arg1 * 2 }
+    fn small_Fault(arg0: Self, arg1: u64) -> std.Result<u64, BaError0> {
+        if arg1 == 3 { std.Result<u64, BaError0>.Err(BaError0 { value: Fault { code: 3 } }) } else { std.Result<u64, BaError0>.Ok(arg0.base + arg1) }
+    }
+    fn text_Fault(arg0: Self, arg1: str) -> std.Result<u64, BaError0> { std.Result<u64, BaError0>.Ok(arg1.len()) }
+}
+impl BaTrait_Visit<str> for Name {
+    fn plain(arg0: Self, arg1: i32) -> i32 { arg0.tag }
+    fn small_Fault(arg0: Self, arg1: u64) -> std.Result<str, BaError0> { std.Result<str, BaError0>.Ok("n") }
+    fn text_Fault(arg0: Self, arg1: str) -> std.Result<str, BaError0> { std.Result<str, BaError0>.Ok(arg1.clone()) }
+}
+fn number(r: std.Result<u64, BaError0>) -> i32 { match r { .Ok(v) => v.to_i32(), .Err(e) => 0 - e.value.code } }
+test "associated types" {
+    let s = Sum { base: 10 }
+    assert number(try choose("abc", 0, s)) == 3
+    assert number(try choose("abc", 4, s)) == 14
+    assert number(try choose("abc", 3, s)) == -3
+    assert number(try outer(9, s)) == -7
+    assert number(try inspect(3, s)) == -3
+    assert number(try both(1, s)) == 16
+    assert match (try choose("abc", 0, Name { tag: 1 })) { .Ok(v) => v == "abc", .Err(_) => false }
+}
+""")
+        subprocess.run(["blood", "test"], cwd=out, check=True)
+
     def test_boxed_errors_and_recursive_layouts(self):
         source = self.root / "boxed.rs"
         source.write_text("""
@@ -1417,9 +1483,19 @@ impl Half for u32 {
 fn abstract_part<T: Half>(x: T) -> T::Part { x.high() }
 pub fn high_word(x: u32) -> u16 { x.high() }
 """)
-        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
-        self.assertTrue(items["abstract_part"]["todo"])
+        out = self.root / "port"
+        report, items = self.translate(source, out, "--verify", "--edges")
+        self.assertIsNone(items["abstract_part"]["todo"])
         self.assertEqual(report["verified_symbols"], ["high_word"])
+        (out / "half_test.blood").write_text("""
+namespace baport
+impl BaTrait_Half<u16> for u32 { fn high(arg0: Self) -> u16 { u32_high(arg0) } }
+test "associated part" {
+    let x: u32 = 2882400001
+    assert abstract_part(x) == 43981 && abstract_part(x) == high_word(x)
+}
+""")
+        subprocess.run(["blood", "test"], cwd=out, check=True)
 
     def test_projected_reference_and_result_effects(self):
         source = self.root / "effects.rs"

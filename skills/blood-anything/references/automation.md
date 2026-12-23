@@ -64,7 +64,9 @@ For standard `From` and `Into` calls between supported primitive scalars, the dr
 
 The driver stores the contents of a standard `Box` directly for scalars, `str` and nonrecursive local data without generic parameters. It rejects custom allocators and recursive box layouts. Fields containing I/O errors, paths or boxed dynamic errors can carry distinct opaque handle types. The host supplies and manages those resources. Operations on them still need a manual port.
 
-A standard `BTreeMap` becomes a vector of key-value pairs. The driver supports `new`, `default`, `len`, `is_empty` and `clear`. Host code that builds the vector must supply unique keys in ascending order. Insertion, lookup, removal and iteration remain TODOs. Indexing through a custom `Index` implementation is also a TODO.
+A standard `BTreeMap` becomes a vector of key-value pairs. The driver supports `new`, `default`, `len`, `is_empty`, `clear`, `insert`, `remove` and `contains_key`. The last three require a direct receiver and a string, integer, `char` or `bool` key. Host code that builds the vector must supply unique keys in ascending order. `get` and iteration remain TODOs. Indexing through a custom `Index` implementation is also a TODO.
+
+Associated types become extra trait parameters. A function taking `V: Visitor` and returning `V::Value` takes a `V_Value` parameter and requires `BaTrait_serde_de_Visitor<V_Value>`. The generated trait lists only the operations used. Implement it in Blood for each type passed in. Those types must be `Copy`. Iterator and closure traits, traits with type arguments and generic error types remain TODOs.
 
 The driver uses the compiler’s `Ordering` enum for `Ord::cmp` and handles `min` and `max` on supported scalar and `Ord`-bounded operands. It evaluates both arguments once, from left to right. Generic calls that require a custom Rust ordering remain TODOs.
 

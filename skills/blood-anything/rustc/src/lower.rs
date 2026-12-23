@@ -2,6 +2,7 @@ mod calls;
 mod constants;
 mod integer;
 mod iter;
+mod traits;
 mod wide;
 
 use crate::program::{Call, Effects, Key, Program, normalized_signature};
@@ -15,6 +16,7 @@ use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::util::IntTypeExt;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use std::collections::HashMap;
+pub use traits::Operation;
 
 // Typeck results describe the generic HIR. Rebind type-bearing queries
 // using the same rustc arguments that instantiated the signature.
@@ -68,6 +70,7 @@ pub struct Lower<'a, 'tcx> {
     check: Checked<'tcx>,
     pub effects: Effects,
     pub calls: Vec<Call<'tcx>>,
+    pub operations: Vec<Operation>,
     pub request: Option<Key<'tcx>>,
     bindings: HashMap<hir::HirId, String>,
     origins: HashMap<hir::HirId, usize>,
@@ -171,6 +174,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             calls: Vec::new(),
+            operations: Vec::new(),
             request: None,
             in_closure: false,
         }

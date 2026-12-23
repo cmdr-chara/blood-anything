@@ -1947,6 +1947,7 @@ fn json_numbers() {
 
 mod typed_vectors;
 mod typed_errors;
+mod typed_traits;
 mod typed_values;
 
 fn levels() {
@@ -2448,6 +2449,7 @@ fn main() {
         Some("image") => {
             colors();
             typed_errors::image_errors::compare();
+            typed_traits::image();
         }
         Some("regex") => byte_search(),
         Some("Rust") => {
@@ -2472,6 +2474,7 @@ fn main() {
             json_numbers();
             typed_errors::json_errors::compare();
             typed_values::compare();
+            typed_traits::json();
             for shift in [0, 4] {
                 println!("test \"hex table shift {shift}\" {{");
                 println!("    let expected: [i16; 256] = {:?}", build_hex_table(shift));

@@ -58,6 +58,24 @@ pub fn result_parts<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, 
     None
 }
 
+// Definition paths keep traits that share a name distinct.
+pub fn trait_name(tcx: TyCtxt<'_>, id: DefId) -> String {
+    let path = tcx.def_path_str(id).replace("::", "_");
+    format!("BaTrait_{path}")
+}
+
+pub fn associated_types(tcx: TyCtxt<'_>, tr: DefId) -> Vec<DefId> {
+    tcx.associated_items(tr)
+        .in_definition_order()
+        .filter(|item| item.is_type() && tcx.generics_of(item.def_id).own_params.is_empty())
+        .map(|item| item.def_id)
+        .collect()
+}
+
+pub fn projection_name(tcx: TyCtxt<'_>, owner: impl ToString, id: DefId) -> String {
+    format!("{}_{}", owner.to_string(), tcx.item_name(id))
+}
+
 pub fn dynamic(ty: Ty<'_>) -> Option<DefId> {
     if let ty::Dynamic(preds, ..) = ty.peel_refs().kind() {
         return preds.principal().map(|p| p.def_id());
@@ -68,6 +86,8 @@ pub fn dynamic(ty: Ty<'_>) -> Option<DefId> {
 pub struct Types<'tcx> {
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub ordering_used: std::cell::Cell<bool>,
+    // Associated types declared as parameters of the current function.
+    pub projections: RefCell<BTreeSet<String>>,
     pub tcx: TyCtxt<'tcx>,
     pub names: HashMap<DefId, String>,
     pub implementations: HashMap<DefId, Vec<DefId>>,
@@ -78,6 +98,10 @@ impl<'tcx> Types<'tcx> {
     // whether the aggregate also implements Copy under those assumptions.
     pub fn is_copy(&self, value: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
+        // Associated types become unconstrained parameters.
+        if value.has_aliases() && value.has_non_region_param() {
+            return false;
+        }
         let mut env = ty::TypingEnv::fully_monomorphized();
         if let Some(copy) = tcx.lang_items().copy_trait() {
             let params = value
@@ -140,6 +164,17 @@ impl<'tcx> Types<'tcx> {
         ty.walk().filter_map(|arg| arg.as_type()).any(|t| {
             matches!(*t.kind(), ty::Ref(region, ..) if region != self.tcx.lifetimes.re_static || !shared_str(t))
         })
+    }
+
+    pub fn in_trait<T>(&self, tr: DefId, map: impl FnOnce(&Self) -> T) -> T {
+        let own = associated_types(self.tcx, tr)
+            .into_iter()
+            .map(|id| projection_name(self.tcx, "Self", id))
+            .collect();
+        let outer = self.projections.replace(own);
+        let mapped = map(self);
+        self.projections.replace(outer);
+        mapped
     }
 
     pub fn name(&self, id: DefId) -> Code {
@@ -262,6 +297,14 @@ impl<'tcx> Types<'tcx> {
                 self.name(id)
             }
             ty::Dynamic(..) => self.name(dynamic(ty).ok_or("auto trait object")?),
+            ty::Alias(_, alias)
+                if let ty::AliasTyKind::Projection { def_id } = alias.kind
+                    && let ty::Param(owner) = alias.args.type_at(0).kind()
+                    && let name = projection_name(tcx, owner.name, def_id)
+                    && self.projections.borrow().contains(&name) =>
+            {
+                Ok(name)
+            }
             _ => Err(format!("unsupported type {ty}")),
         }
     }

@@ -235,6 +235,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(function) = self.program.functions.get(&Key::original(target)) else {
             return Ok(());
         };
+        for &(tr, index) in &function.traits {
+            let arg = args.get(index as usize).and_then(|a| a.as_type());
+            let forwarded = arg.is_some_and(|arg| {
+                matches!(arg.kind(), ty::Param(p)
+                    if self.program.functions[&self.key].traits.contains(&(tr, p.index)))
+                    || !arg.has_non_region_param()
+            });
+            if !forwarded {
+                return Err("unresolved trait argument".into());
+            }
+        }
         for &index in &function.ordered {
             let Some(arg) = args.get(index as usize).and_then(|a| a.as_type()) else {
                 return Err("unresolved ordering argument".into());
@@ -322,6 +333,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     // A local Result call normally propagates with '?'. When the caller
     // inspects it, capture only that call's failure, preserving argument effects.
     pub(super) fn capture_result(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(code) = self.trait_operation(expr, true) {
+            return code;
+        }
         if let E::MethodCall(_, receiver, args, _) = expr.kind
             && let Some(tr) = dynamic(self.check.expr_ty(receiver))
         {
@@ -839,6 +853,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let Some(tr) = dynamic(ty) {
             return self.dispatch(tr, id, &all, false);
+        }
+        if let Some(code) = self.trait_operation(e, false) {
+            return code;
         }
         if tcx
             .trait_of_assoc(id)

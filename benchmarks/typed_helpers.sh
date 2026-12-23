@@ -8,6 +8,13 @@ cp benchmarks/typed_generics.rs "$probe/src/main.rs"
 cp benchmarks/typed_vectors.rs "$probe/src/"
 cp benchmarks/typed_errors.rs "$probe/src/"
 cp benchmarks/typed_values.rs "$probe/src/"
+cp benchmarks/typed_traits.rs "$probe/src/"
+{
+  sed -n '/^pub(crate) enum ParserNumber {/,/^}/p' "$src"/json/src/de.rs
+  echo 'impl ParserNumber {'
+  sed -n '/^    fn visit<.*V>(self, visitor: V)/,/^    }$/p' "$src"/json/src/de.rs | sed 's/^    fn/    pub fn/'
+  echo '}'
+} > "$probe/src/parser_number.rs"
 cp "$src"/regex/src/find_byte.rs "$probe/src/"
 cp "$src"/itertools/src/size_hint.rs "$probe/src/"
 {

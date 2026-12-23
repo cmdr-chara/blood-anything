@@ -1,5 +1,7 @@
-use crate::lower::Lower;
-use crate::types::{Code, Types, ident, result_parts};
+use crate::lower::{Lower, Operation};
+use crate::types::{
+    Code, Types, associated_types, ident, projection_name, result_parts, trait_name,
+};
 use hir::{PatKind, def::DefKind, def_id::DefId};
 use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt};
 use serde_json::{Value, json};
@@ -40,6 +42,10 @@ pub struct Function<'tcx> {
     pub owned: BTreeSet<usize>,
     pub generics: Vec<String>,
     pub ordered: BTreeSet<u32>,
+    // Traits whose associated types are passed as extra parameters.
+    pub traits: Vec<(DefId, u32)>,
+    pub projections: BTreeSet<String>,
+    pub operations: Vec<Operation>,
     pub output: String,
     pub snapshot_text: bool,
     pub error: Option<String>,
@@ -83,6 +89,7 @@ impl<'tcx> Function<'tcx> {
         if sig.safety().is_unsafe() || sig.c_variadic() {
             return Err("unsafe or variadic function".into());
         }
+        types.projections.borrow_mut().clear();
         let body = tcx.hir_body_owned_by(id.expect_local());
         let generics = tcx.generics_of(id);
         for i in 0..generics.count() {
@@ -105,8 +112,9 @@ impl<'tcx> Function<'tcx> {
                     } else {
                         "Copy"
                     };
+                    let traits = self.projected_traits(tcx, id, param, sig);
                     self.generics
-                        .push(format!("{}: {bounds}", ident(param.name)))
+                        .push(format!("{}: {bounds}{traits}", ident(param.name)))
                 }
                 ty::GenericParamDefKind::Lifetime => (),
                 // A specialized instance has every const argument resolved;
@@ -115,6 +123,7 @@ impl<'tcx> Function<'tcx> {
                 _ => return Err("const generic".into()),
             }
         }
+        types.projections.replace(self.projections.clone());
         if sig.inputs().len() != body.params.len() {
             return Err("desugared signature".into());
         }
@@ -176,6 +185,57 @@ impl<'tcx> Function<'tcx> {
         Ok(())
     }
 
+    fn projected_traits(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        id: DefId,
+        param: &ty::GenericParamDef,
+        sig: ty::FnSig<'tcx>,
+    ) -> String {
+        let is_param = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Param(p) if p.index == param.index);
+        let mut bounds = String::new();
+        for clause in tcx.param_env(id).caller_bounds() {
+            let Some(tr) = clause.as_trait_clause().map(|c| c.skip_binder()) else {
+                continue;
+            };
+            let owner = tr.def_id();
+            let used = sig.inputs_and_output.iter().any(|ty| {
+                ty.walk().filter_map(|arg| arg.as_type()).any(|t| {
+                    matches!(t.kind(), ty::Alias(_, alias)
+                        if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if tcx.parent(def_id) == owner)
+                            && is_param(alias.args.type_at(0)))
+                })
+            });
+            if !used
+                || !is_param(tr.self_ty())
+                || tr
+                    .trait_ref
+                    .args
+                    .iter()
+                    .skip(1)
+                    .any(|arg| arg.as_region().is_none())
+                || tcx.is_lang_item(owner, crate::LangItem::Iterator)
+                || tcx.fn_trait_kind_from_def_id(owner).is_some()
+                || self.traits.contains(&(owner, param.index))
+            {
+                continue;
+            }
+            let names: Vec<_> = associated_types(tcx, owner)
+                .into_iter()
+                .map(|item| projection_name(tcx, param.name, item))
+                .collect();
+            self.traits.push((owner, param.index));
+            self.generics.extend(names.iter().cloned());
+            bounds.push_str(&format!(
+                " + {}<{}>",
+                trait_name(tcx, owner),
+                names.join(", ")
+            ));
+            self.projections.extend(names);
+        }
+        bounds
+    }
+
     fn code(&self, body: &str, public: bool) -> String {
         let vis = if public { "pub" } else { "priv" };
         let mut head = format!("{vis} fn {}", self.name);
@@ -224,6 +284,9 @@ pub struct Program<'tcx> {
 
 impl<'tcx> Program<'tcx> {
     fn body(&self, key: Key<'tcx>) -> (Code, Lower<'_, 'tcx>) {
+        self.types
+            .projections
+            .replace(self.functions[&key].projections.clone());
         let mut lower = Lower::new(self, key);
         let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
         let code = lower.expr(body.value);
@@ -293,6 +356,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         names: HashMap::new(),
         ordering_used: Default::default(),
         opaque_fields: Default::default(),
+        projections: Default::default(),
         implementations: HashMap::new(),
     };
     let ids: Vec<_> = tcx
@@ -346,7 +410,10 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             base
         };
         // Reserve names used by nominal Result error wrappers.
-        let base = if base.starts_with("BaError") || base.starts_with("BaOpaque") {
+        let base = if ["BaError", "BaOpaque", "BaTrait_"]
+            .iter()
+            .any(|prefix| base.starts_with(prefix))
+        {
             format!("rust_{base}")
         } else {
             base
@@ -433,8 +500,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             ids.push(key);
             continue;
         }
-        let (effects, calls) = (lower.effects, lower.calls);
+        let (effects, calls, operations) = (lower.effects, lower.calls, lower.operations);
         let f = program.functions.get_mut(&id).unwrap();
+        f.operations = operations;
         f.todo = body.err();
         f.effects = effects;
         f.calls = calls;
@@ -489,6 +557,32 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             item["code"] = json!(code);
             items.push(item);
         }
+    }
+    let mut traits = BTreeMap::<String, (DefId, BTreeMap<String, String>)>::new();
+    for f in program.functions.values().filter(|f| f.todo.is_none()) {
+        for &(id, _) in &f.traits {
+            traits
+                .entry(trait_name(tcx, id))
+                .or_insert_with(|| (id, BTreeMap::new()));
+        }
+        for op in &f.operations {
+            let (_, operations) = traits
+                .entry(trait_name(tcx, op.owner))
+                .or_insert_with(|| (op.owner, BTreeMap::new()));
+            operations.insert(op.name.clone(), op.declaration.clone());
+        }
+    }
+    for (name, (id, operations)) in traits {
+        let params: Vec<_> = associated_types(tcx, id)
+            .into_iter()
+            .map(|item| projection_name(tcx, "Self", item))
+            .collect();
+        let operations: Vec<_> = operations.into_values().collect();
+        definitions.push(format!(
+            "pub trait {name}<{}> {{\n    {}\n}}",
+            params.join(", "),
+            operations.join("\n    ")
+        ));
     }
     if program.types.ordering_used.get()
         && let Some(ordering) = tcx.lang_items().ordering_enum()
