@@ -1011,6 +1011,46 @@ pub fn free(x: i32) -> i32 { x }
         self.assertIsNotNone(items["mutable"]["todo"])
         self.assertEqual(report["symbols"], ["free"])
 
+    def test_ryu_tuple_table_verify_bitwise(self):
+        # Rows copied from ryu's DOUBLE_POW5_INV_SPLIT plus edge rows with
+        # zero limbs and u64::MAX in both positions.
+        source = self.root / "ryu_table.rs"
+        source.write_text("""
+static DOUBLE_POW5_INV_SPLIT: [(u64, u64); 6] = [
+    (1, 2305843009213693952),
+    (11068046444225730970, 1844674407370955161),
+    (5165088340638674453, 1475739525896764129),
+    (0, 0),
+    (u64::MAX, u64::MAX),
+    (9774590264567735146, 1934281311383406679),
+];
+
+pub fn lo(x: u64) -> u64 { DOUBLE_POW5_INV_SPLIT[(x % 6) as usize].0 }
+pub fn hi(x: u64) -> u64 { DOUBLE_POW5_INV_SPLIT[(x % 6) as usize].1 }
+pub fn first(x: u64) -> u64 { lo(x).wrapping_add(hi(x)) }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["lo", "hi", "first"])
+        code = (port / "port.blood").read_text()
+        # The first tuple anchors inference: every leaf carries the suffix.
+        self.assertIn("[(1u64, 2305843009213693952u64),", code)
+        # Edge limbs decode exactly: zero pairs and u64::MAX in both positions.
+        self.assertIn("(0, 0)", code)
+        self.assertIn("(18446744073709551615, 18446744073709551615)", code)
+
+    def test_tuple_table_with_padding(self):
+        source = self.root / "padded.rs"
+        source.write_text("""
+const TABLE: [(u8, u64, i16); 2] = [(7, 111, -15), (2, 222, 42)];
+pub fn mixed(x: u64) -> i64 {
+    let row = TABLE[(x % 2) as usize];
+    row.0 as i64 + row.1 as i64 + row.2 as i64
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["mixed"])
+
     def test_iteration_over_constant_table(self):
         source = self.root / "iterate.rs"
         source.write_text("""

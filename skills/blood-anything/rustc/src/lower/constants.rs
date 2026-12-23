@@ -79,9 +79,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    // Element type, primitive width and element count for flat arrays of
-    // scalars, e.g. [u32; 3]. Nested arrays stay unsupported.
-    fn array_shape(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, u64, u64)> {
+    fn array_shape(&self, ty: Ty<'tcx>) -> Option<(Ty<'tcx>, usize)> {
         let ty::Array(inner, size) = ty.kind() else {
             return None;
         };
@@ -89,8 +87,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         if count == 0 {
             return None;
         }
-        let width = self.scalar_width(*inner)?;
-        Some((*inner, width, count))
+        match inner.kind() {
+            ty::Tuple(fields)
+                if fields.len() > 1
+                    && fields
+                        .iter()
+                        .all(|field| self.scalar_width(field).is_some()) => {}
+            _ => {
+                self.scalar_width(*inner)?;
+            }
+        }
+        Some((*inner, count.try_into().ok()?))
     }
 
     fn decode(&self, raw: &[u8]) -> u128 {
@@ -123,36 +130,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         allocation: &rustc_middle::mir::interpret::Allocation,
         start: usize,
     ) -> Option<String> {
-        if let Some(width) = self.scalar_width(ty) {
-            let stride = (width / 8) as usize;
-            let bytes =
-                allocation.inspect_with_uninit_and_ptr_outside_interpreter(start..start + stride);
-            if bytes.len() != stride {
-                return None;
-            }
-            let bits = self.decode(bytes);
-            return self.render_scalar(ty, bits, width, &self.ty(ty).ok()?).ok();
-        }
-        let (inner, width, count) = self.array_shape(ty)?;
-        let stride = (width / 8) as usize;
-        let total = stride * count as usize;
-        let bytes =
-            allocation.inspect_with_uninit_and_ptr_outside_interpreter(start..start + total);
-        if bytes.len() != total {
-            return None;
-        }
-        let mut elements = Vec::new();
-        for index in 0..count as usize {
-            let raw = &bytes[index * stride..(index + 1) * stride];
-            let bits = self.decode(raw);
-            // Inline integer literals cannot infer their type. Suffix the
-            // first element so the whole list typechecks in any slot.
-            let suffix = if index == 0 && matches!(inner.kind(), ty::Int(_) | ty::Uint(_)) {
-                self.ty(inner).ok()?
+        // The first row fixes the type of every integer column in Blood.
+        let scalar = |field: Ty<'tcx>, offset: usize, first: bool| {
+            let width = self.scalar_width(field)?;
+            let end = offset + (width / 8) as usize;
+            let bytes = allocation.inspect_with_uninit_and_ptr_outside_interpreter(offset..end);
+            let suffix = if first && field.is_integral() {
+                self.ty(field).ok()?
             } else {
                 String::new()
             };
-            elements.push(self.render_scalar(inner, bits, width, &suffix).ok()?);
+            self.render_scalar(field, self.decode(bytes), width, &suffix)
+                .ok()
+        };
+        if self.scalar_width(ty).is_some() {
+            return scalar(ty, start, true);
+        }
+        let (inner, count) = self.array_shape(ty)?;
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let layout = self.tcx.layout_of(env.as_query_input(inner)).ok()?;
+        let mut elements = Vec::with_capacity(count);
+        for index in 0..count {
+            let base = start + index * layout.size.bytes_usize();
+            if let ty::Tuple(fields) = inner.kind() {
+                // rustc may reorder fields. Read only the actual scalar bytes,
+                // skipping padding and emitting fields in source order.
+                let mut row = Vec::with_capacity(fields.len());
+                for (column, field) in fields.iter().enumerate() {
+                    let offset = base + layout.fields.offset(column).bytes_usize();
+                    row.push(scalar(field, offset, index == 0)?);
+                }
+                elements.push(format!("({})", row.join(", ")));
+            } else {
+                elements.push(scalar(inner, base, index == 0)?);
+            }
         }
         Some(format!("[{}]", elements.join(", ")))
     }
