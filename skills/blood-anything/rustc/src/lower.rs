@@ -822,24 +822,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Assign(x, y, _) => Ok(format!("{} = {}", self.expr(x)?, self.value(y)?)),
             E::AssignOp(op, x, y) => {
-                // A generic operator on a plain integer local becomes a
+                // A generic operator on a plain numeric local becomes a
                 // primitive operation after specialization. Keep computed
                 // places blocked because trait calls evaluate the place first.
+                let place = self.check.expr_ty(x);
+                let operand = self.check.expr_ty(y);
+                let op = op.node.as_str();
+                let shift = matches!(op, "<<=" | ">>=");
                 if self.check.type_dependent_def_id(e.hir_id).is_some()
                     && !(self.key.args.is_some()
                         && matches!(x.kind, E::Path(_))
-                        && self.check.expr_ty(x).is_integral()
-                        && self.check.expr_ty(x) == self.check.expr_ty(y))
+                        && place.is_numeric()
+                        && (place == operand || shift && operand.is_integral()))
                 {
                     return Err("overloaded compound assignment".into());
                 }
                 let lhs = self.expr(x)?;
-                let op = op.node.as_str();
                 // Rust evaluates the RHS of a builtin compound assignment
                 // before evaluating the destination place, including indices.
-                let place = self.check.expr_ty(x);
                 let source = self.ty(place)?;
-                let value = if matches!(op, "<<=" | ">>=") {
+                let value = if shift {
                     self.shift_count(place, y)?
                 } else {
                     self.expr(y)?

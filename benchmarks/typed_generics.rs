@@ -66,6 +66,17 @@ mod pixels {
     include!("image_helpers.rs");
 
     pub fn compare() {
+        println!("test \"Clipped overlay coordinates\" {{");
+        for x in [i64::MIN, -8, -2, 0, 3, 10, i64::MAX] {
+            for y in [-7, -1, 0, 1, 9] {
+                let (a, b, c, d, w, h) = overlay_bounds_ext((10, 9), (8, 7), x, y);
+                println!("    let bounds = overlay_bounds_ext((10, 9), (8, 7), {x}, {y})");
+                for (i, expected) in [a, b, c, d, w, h].into_iter().enumerate() {
+                    println!("    assert bounds.{i} == {expected}");
+                }
+            }
+        }
+        println!("}}");
         println!("test \"Color sample widths\" {{");
         for n in [0u8, 1, 2, 127, 128, 254, 255] {
             println!(
@@ -511,10 +522,11 @@ fn ordering() {
     }
     use the_algorithms_rust::searching::jump_search;
     use the_algorithms_rust::sorting::{
-        bitonic_sort, bubble_sort, comb_sort, exchange_sort, insertion_sort, odd_even_sort,
-        selection_sort, shell_sort, stooge_sort,
+        bitonic_sort, bubble_sort, cocktail_shaker_sort, comb_sort, exchange_sort, insertion_sort,
+        odd_even_sort, selection_sort, shell_sort, stooge_sort,
     };
-    let sorts: [(&str, fn(&mut [i32])); 10] = [
+    let sorts: [(&str, fn(&mut [i32])); 11] = [
+        ("cocktail_shaker_sort", cocktail_shaker_sort),
         ("odd_even_sort", odd_even_sort),
         ("shell_sort", shell_sort),
         ("heap_sort_2", heap_sort),
@@ -1021,7 +1033,8 @@ fn floats() {
         }};
     }
     compare_binary!(f32, "f", f32,
-        fdim => fdimf => fdim, fmin => fminf => fmin, fmax => fmaxf => fmax);
+        fdim => fdimf => fdim, fmin => fminf => fmin, fmax => fmaxf => fmax,
+        fmod => fmodf => fmod);
     // libm declares both widths of these four operations on Libm<f64>.
     compare_binary!(f32, "f", f64,
         fminimum => fminimumf => fminimumf, fmaximum => fmaximumf => fmaximumf,
@@ -1029,9 +1042,41 @@ fn floats() {
         fmaximum_num => fmaximum_numf => fmaximum_numf);
     compare_binary!(f64, "_2", f64,
         fdim => fdim => fdim, fmin => fmin => fmin, fmax => fmax => fmax,
+        fmod => fmod => fmod,
         fminimum => fminimum => fminimum, fmaximum => fmaximum => fmaximum,
         fminimum_num => fminimum_num => fminimum_num,
         fmaximum_num => fmaximum_num => fmaximum_num);
+
+    macro_rules! scale {
+        ($ty:ident, $scalbn:ident, $ldexp:ident, $entry:literal) => {{
+            let ty = stringify!($ty);
+            for x in [
+                0.0, -0.0, 1.0, -1.5, $ty::from_bits(1), $ty::MIN_POSITIVE,
+                $ty::MAX, $ty::NEG_INFINITY, $ty::INFINITY, $ty::NAN,
+            ] {
+                let bits = x.to_bits();
+                println!("test \"{ty} scale bits {bits}\" {{");
+                for n in [-2000, -1022, -126, -1, 0, 1, 127, 1023, 2000] {
+                    let args = format!("{ty}.from_bits({bits}), {n}");
+                    for (op, expected) in [
+                        ($entry, libm::$scalbn(x, n)),
+                        (stringify!($ldexp), libm::$ldexp(x, n)),
+                    ] {
+                        println!("    assert {op}({args}).to_bits() == {}", expected.to_bits());
+                    }
+                    for (op, expected) in [
+                        ("scalbn", libm::Libm::<$ty>::scalbn(x, n)),
+                        ("ldexp", libm::Libm::<$ty>::ldexp(x, n)),
+                    ] {
+                        println!("    assert libm_helper__Libm_{ty}__{op}({args}).to_bits() == {}", expected.to_bits());
+                    }
+                }
+                println!("}}");
+            }
+        }};
+    }
+    scale!(f32, scalbnf, ldexpf, "scalbnf");
+    scale!(f64, scalbn, ldexp, "scalbn_2");
 
     macro_rules! signs {
         ($ty:ident, $abs:ident, $entry:literal, $erfc:ident, $inner:literal) => {{

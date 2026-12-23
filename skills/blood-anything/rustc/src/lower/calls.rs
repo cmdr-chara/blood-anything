@@ -654,6 +654,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(integer) = self.integer_impl(id) {
             return self.integer(e, integer, id, receiver, args);
         }
+        if name == "clamp"
+            && let [low, high] = args
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Ord, tr))
+            && ty.is_integral()
+            && self.check.expr_ty(e) == ty
+        {
+            let mapped = self.ty(ty)?;
+            let suffix = e.hir_id.local_id.as_u32();
+            let value = self.unique_local(format!("baClamp{suffix}"));
+            let lo = self.unique_local(format!("baLower{suffix}"));
+            let hi = self.unique_local(format!("baUpper{suffix}"));
+            return Ok(block(&[
+                format!("let {value}: {mapped} = {}", self.expr(receiver)?),
+                format!("let {lo}: {mapped} = {}", self.expr(low)?),
+                format!("let {hi}: {mapped} = {}", self.expr(high)?),
+                format!("assert {lo} <= {hi}"),
+                format!(
+                    "if {value} < {lo} {{ {lo} }} else if {value} > {hi} {{ {hi} }} else {{ {value} }}"
+                ),
+            ]));
+        }
         if name == "ok"
             && result_parts(tcx, ty).is_some()
             && let E::Call(fun, [key]) = receiver.kind

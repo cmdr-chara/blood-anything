@@ -19,13 +19,13 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 21.07% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,285 bodies (78.93%) as TODOs, including callers of blocked functions. `regex` generated only the private byte search and its helper.
+**The experimental driver generated 21.28% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,271 bodies (78.72%) as TODOs, including callers of blocked functions. `regex` generated only the private byte search and its helper.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **43,090 Rust/Blood comparisons passed on 710 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **44,177 Rust/Blood comparisons passed on 724 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 337 | 1,000 | 25.21% |
+| Rust | 1,337 | 338 | 999 | 25.28% |
 | imageproc | 504 | 72 | 432 | 14.29% |
 | itertools | 914 | 48 | 866 | 5.25% |
 | itoa | 26 | 3 | 23 | 11.54% |
@@ -33,15 +33,15 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | regex | 311 | 2 | 309 | 0.64% |
 | log | 81 | 23 | 58 | 28.40% |
 | json | 1,009 | 29 | 980 | 2.87% |
-| image | 1,441 | 153 | 1,288 | 10.62% |
-| libm | 1,033 | 719 | 314 | 69.60% |
-| **Total** | **6,696** | **1,411** | **5,285** | **21.07%** |
+| image | 1,441 | 154 | 1,287 | 10.69% |
+| libm | 1,033 | 731 | 302 | 70.76% |
+| **Total** | **6,696** | **1,425** | **5,271** | **21.28%** |
 
-The report lists 69 local specializations under `instances`. The driver emitted 52 of them and recorded a TODO for 17. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The report lists 71 local specializations under `instances`. The driver emitted 58 of them and recorded a TODO for 13. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
-On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unavailable declarations (2,815), unsupported types (449), generic types (403), callers of blocked functions (261) and unsupported calls (197). For example, the generated code lacks representations of `image::ImageError`, `serde_json::Value` and the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
+On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unavailable declarations (2,815), unsupported types (449), generic types (403), callers of blocked functions (249) and unsupported calls (197). For example, the generated code lacks representations of `image::ImageError`, `serde_json::Value` and the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
 
 Follow the [typed setup](../skills/blood-anything/references/automation.md#typed-rust-translation) and check out each pinned revision under `../clones/<basename>`. Review the crates before running Cargo. Dependency resolution, platform and active features can change the counts.
 
@@ -57,7 +57,7 @@ done
 
 ### Runtime comparisons in Cargo packages
 
-The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The 525 tests compare 11,413 results. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes.
+The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The 548 tests compare 12,500 results. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes.
 
 Six Fibonacci functions account for 1,118 comparisons. The tests check both words of every 128-bit value, including both members of the pair returned by the recursive logarithmic helper. Two functions run through index 186 and four through 185. The mapped character collector in `gronsfeld::process` runs in both directions on six strings, comparing each result byte for byte.
 
@@ -79,7 +79,11 @@ Seven move-to-front encodings check the byte sequence after repeated removals an
 
 Partial slices account for 14 recursive GCD and LCM results, 11 totient vectors and 18 recursive introsort runs at three depth limits. The `nth` tests check 39 alphabet lookups, seven run-length encodings and five LZ77 outputs. Each collection or mutated array counts once.
 
+The integer `clamp` tests check eight complete cocktail shaker sort outputs and 35 clipped overlays in `image`, including offsets at both signed 64-bit limits. Each overlay result includes six coordinates and dimensions.
+
 The optimized Levenshtein distance test compares all 64 pairs of eight strings, including empty strings, multibyte characters and a combining mark. For `libm`, 972 comparisons exercise `fdim`, `fmin`, `fmax` and their wrappers on both float widths. Each test compares the result bits for all 81 pairs, including both zeros, infinities and NaN.
+
+The `fmod` tests compare 324 results across both widths and their wrappers. The `scalbn` and `ldexp` tests check another 720 result bit patterns on ten inputs per width at nine exponents from −2000 to 2000.
 
 Another 1,296 comparisons cover the four `fminimum` and `fmaximum` variants and their wrappers on the same pairs. The sign and absolute value tests compare 80 results, including negative NaNs. The two private `erfc1` helpers match 52 public `erfc` results on the interval where Rust forwards the input directly.
 
@@ -137,7 +141,7 @@ for name in itertools imageproc image regex Rust libm log json; do
 done
 ~~~
 
-The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. One test checks `is_nonfinite` on 32 inputs and `format_nonfinite` on the 16 infinities and NaNs across `f32` and `f64`. Four tests compare the mantissa and exponent returned by `f2d` on 1,019 nonzero inputs spanning every finite binary32 exponent and four significand patterns. The high-product tests compare both words of `itoa::mulhi` on 100 pairs and check `ryu::mul_shift_64` on all 668 table rows at shifts 64, 127, 128 and 191. Another 19 inputs to `itoa::div_rem_1e16` compare the quotient and remainder together at decimal and binary boundaries. These two packages account for 31,416 of the 43,090 comparisons.
+The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. One test checks `is_nonfinite` on 32 inputs and `format_nonfinite` on the 16 infinities and NaNs across `f32` and `f64`. Four tests compare the mantissa and exponent returned by `f2d` on 1,019 nonzero inputs spanning every finite binary32 exponent and four significand patterns. The high-product tests compare both words of `itoa::mulhi` on 100 pairs and check `ryu::mul_shift_64` on all 668 table rows at shifts 64, 127, 128 and 191. Another 19 inputs to `itoa::div_rem_1e16` compare the quotient and remainder together at decimal and binary boundaries. These two packages account for 31,416 of the 44,177 comparisons.
 
 ~~~sh
 set -e

@@ -2097,6 +2097,32 @@ pub fn bool_xor(n: i32) -> i32 {
         )
         self.assertEqual(report["verified_samples"], 448)
 
+    def test_specialized_numeric_updates_and_clamp_order(self):
+        source = self.root / "updates.rs"
+        source.write_text("""
+fn product<T: std::ops::MulAssign>(mut x: T, y: T) -> T { x *= y; x }
+fn shift<T: std::ops::ShrAssign<i32>>(mut x: T, n: i32) -> T { x >>= n; x }
+pub fn scale(n: i32) -> f64 { product(n as f64, -0.5) }
+pub fn shifted(x: u64) -> u64 { shift(x, (x % 64) as i32) }
+pub fn ordered(n: i32) -> i32 {
+    let mut state = 1;
+    let v = ({ state += 2; n }).clamp({ state *= 5; -state }, { state += 7; state });
+    v + state
+}
+fn inverted(n: i32) -> i32 { n.clamp(5, 2) }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["translated"], 4)
+        self.assertCountEqual(report["verified_symbols"], ["scale", "shifted", "ordered"])
+        self.assertEqual(report["verified_samples"], 96)
+        (port / "clamp_test.blood").write_text("""namespace baport
+test "invalid bounds" { let ignored = inverted(3) }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("assertion_failed", result.stdout + result.stderr)
+
     def test_scalar_struct_constants_and_integer_assignment(self):
         source = self.root / "flags.rs"
         source.write_text("""

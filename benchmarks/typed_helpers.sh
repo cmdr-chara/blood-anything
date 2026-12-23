@@ -16,6 +16,7 @@ sed -n '/^pub fn compute_suffix(/,/^}/p; /^pub fn compute_prefix_match(/,/^}/p' 
 img="$src/image/src"
 {
   echo 'use image::{ColorType, ExtendedColorType, Rgb};'
+  sed -n '/^fn overlay_bounds_ext(/,/^}/p' "$img/imageops/mod.rs"
   sed -n '/^pub trait FromPrimitive</,/^}/p; /^impl FromPrimitive<u8> for u16 {/,/^}/p; /^impl FromPrimitive<u16> for u8 {/,/^}/p' "$img/color.rs"
   sed -n '/^pub(crate) fn expand_bits(/,/^}/p' "$img/utils/mod.rs"
   sed -n '/^pub(crate) struct Rgbe8Pixel {/,/^}/p; /^impl Rgbe8Pixel {/,/^}/p' "$img/codecs/hdr/decoder.rs"
