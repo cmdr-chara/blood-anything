@@ -24,7 +24,7 @@ Commands are argv arrays, without shell expansion. Resolve paths from PROJECT an
 - `record` runs each original twice and rejects unstable results, signals and baselines without a successful case. Use `--replace` only after reviewing a deliberate change. Preserve prior evidence separately. A failure in a later unit does not undo earlier successful recordings.
 - `diff` reruns both sides. An edited original command or case set invalidates the record. The Blood command can change during migration.
 - `bench` checks parity first, warms up twice and alternates process order per case. Every result is checked. The JSON report includes raw wall times, medians and nearest-rank p95. Only trust reports from a successful current invocation. Check the revision separately.
-- `gate` runs diff across the entire nonempty plan. It stops at the first failure. It enforces configured performance budgets. It cannot compile source, detect missing units or check file side effects.
+- `gate` runs diff and fresh tests across the entire nonempty plan. Read [fresh input requirements](advanced.md#regression-gate) before upgrading. It stops at the first failure. It enforces configured performance budgets. It cannot compile source, detect missing units or check file side effects.
 
 Use `--unit NAME` with record, diff or bench. Omit it for all units. The timeout defaults to 10 seconds per direct child. Keep outputs bounded. The helper buffers output, inherits the environment and does not sandbox descendants. Base64 recordings are reversible. Never commit secrets.
 

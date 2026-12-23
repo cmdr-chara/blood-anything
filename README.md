@@ -35,7 +35,18 @@ python3 "$BA" translate examples/translate/math.rs math-port --verify
 
 For a live comparison, run `python3 examples/translate/live.py`. The demo changes the second response on purpose. Look for `match` followed by `mismatch`. The client still gets the original answer. [Read about translation and HTTP shadowing](skills/blood-anything/references/automation.md).
 
-## Migration toolkit · v0.1.0
+## Migration toolkit
+
+For inline Rust modules, install the optional Tree-sitter grammars in a Python 3.12 virtual environment. The command below translates a module with two value types, loops and a generic helper. It checks outputs before measuring individual functions.
+
+~~~sh
+python3 -m pip install -r skills/blood-anything/requirements-ast.txt
+python3 skills/blood-anything/scripts/ba.py migrate examples/translate/module.rs module-port --bench
+~~~
+
+[Supported Rust syntax and optional agent repair](skills/blood-anything/references/advanced.md) · [External benchmark results](benchmarks/README.md)
+
+**Gate now runs fresh inputs.** Only use side-effect-free adapters. For a strict input format, add valid holdouts before enabling a port.
 
 Start with the included Rust and Blood example. Use a disposable checkout for experiments.
 
@@ -52,10 +63,10 @@ python3 "$BA" report examples/line-count
 | --- | --- |
 | Select a target | doctor, projects, scan, analyze, worth-it |
 | Plan and review | init, map, cases, obligations, contract, drift |
-| Port and compare | translate, bridge, record, diff, go, gate, selftest |
+| Port and compare | migrate, translate, bridge, record, diff, go, gate, selftest |
 | Find counterexamples | fuzz, replay, explore, shadow |
 | Compare HTTP services | app-inspect, app-replay, live-http |
-| Measure and share | bench, profile, report |
+| Measure and share | bench, profile, hotspots, report |
 | Switch callers | enable, route, disable, log, handoff |
 | Connect an agent | mcp |
 
@@ -79,7 +90,7 @@ python3 -m venv .venv
 .venv/bin/python "$BA" mcp /absolute/project
 ```
 
-Read-only tools are enabled by default. See [client configuration and permissions](skills/blood-anything/references/mcp.md) for all 33 tools, the migration prompt and resources.
+Read-only tools are enabled by default. See [client configuration and permissions](skills/blood-anything/references/mcp.md) for all 35 tools, the migration prompt and resources.
 
 
 ## Install
@@ -139,7 +150,7 @@ python3 "$BA" gate "$project"
 | record | Twice-checked reference outputs |
 | diff | Fresh comparison of both programs against recordings |
 | bench | Alternating runs, median, p95 and raw elapsed times |
-| gate | Full replay of every declared unit, nonzero exit on failure |
+| gate | Replay plus fresh comparisons for every unit, nonzero exit on failure |
 
 Read [the plan schema and safety notes](skills/blood-anything/references/cli.md) before running someone else's commands. Adapters execute locally with your permissions. No project code runs during scan.
 
@@ -151,7 +162,7 @@ For libraries read [FFI](skills/blood-anything/references/ffi.md). For new tools
 
 ## Limits
 
-Version 0.1.0 checks supplied cases. It cannot certify complete equivalence, translate arbitrary source automatically or discover every entry point. The CLI times whole processes. Steady-state heap usage, GPU timing, network effects, file changes and interactive behavior need separate instrumentation. See [verification](skills/blood-anything/references/verification.md).
+The gate checks recorded and fresh inputs. It cannot certify complete equivalence, translate arbitrary source automatically or discover every entry point. The CLI measures whole processes and individual numeric exports. Steady-state heap usage, GPU timing, network effects, file changes and interactive behavior need separate instrumentation. See [verification](skills/blood-anything/references/verification.md).
 
 ## Development
 

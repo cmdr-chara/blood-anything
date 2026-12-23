@@ -1,0 +1,175 @@
+{
+  "system": "Linux",
+  "arch": "x86_64",
+  "rustc": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "blood": "blood 0.0.19 (#5e13f0cd, store vintage #c0ae8ad1)",
+  "projects": [
+    {
+      "repo": "TheAlgorithms/Rust",
+      "commit": "976f1cdcdab3fab85301c38b28c28e6c5c503e9a",
+      "files": {
+        "src/math/square_pyramidal_numbers.rs": [
+          "square_pyramidal_number"
+        ],
+        "src/math/lucas_series.rs": [
+          "dynamic_lucas_number"
+        ],
+        "src/math/signum.rs": [
+          "signum"
+        ]
+      },
+      "seed": 42,
+      "samples_per_export": 128,
+      "iterations": 20000,
+      "warmups": 2,
+      "unit": "ns/call",
+      "functions": {
+        "square_pyramidal_number": {
+          "rust": [
+            1.08465,
+            1.6865,
+            1.8653,
+            1.62745,
+            1.85375,
+            1.74965,
+            1.83275,
+            1.686,
+            1.9414,
+            1.7341,
+            1.84475
+          ],
+          "blood_ffi": [
+            18.86775,
+            29.23125,
+            18.5212,
+            38.10305,
+            17.9849,
+            20.74605,
+            19.3715,
+            17.8212,
+            18.8117,
+            25.61785,
+            18.7105
+          ],
+          "median_ns": {
+            "rust": 1.74965,
+            "blood_ffi": 18.86775
+          }
+        },
+        "dynamic_lucas_number": {
+          "rust": [
+            2.1447,
+            2.88935,
+            4.2273,
+            2.97145,
+            3.0506,
+            2.97045,
+            2.9434,
+            2.88385,
+            2.90035,
+            3.1447,
+            3.1482
+          ],
+          "blood_ffi": [
+            24.3269,
+            20.65695,
+            19.8953,
+            20.66045,
+            19.8147,
+            20.7616,
+            27.56625,
+            20.80065,
+            32.6654,
+            24.54975,
+            32.1166
+          ],
+          "median_ns": {
+            "rust": 2.97045,
+            "blood_ffi": 20.80065
+          }
+        },
+        "signum": {
+          "rust": [
+            1.02055,
+            1.56985,
+            1.7281,
+            1.57285,
+            1.7206,
+            1.6239,
+            1.7241,
+            1.64345,
+            1.7226,
+            1.6189,
+            1.72405
+          ],
+          "blood_ffi": [
+            26.14365,
+            18.64845,
+            18.6324,
+            29.20625,
+            28.94585,
+            20.39905,
+            19.62985,
+            20.1452,
+            19.7671,
+            27.92885,
+            19.80265
+          ],
+          "median_ns": {
+            "rust": 1.64345,
+            "blood_ffi": 20.1452
+          }
+        }
+      }
+    },
+    {
+      "repo": "image-rs/imageproc",
+      "commit": "f28465ed1dcf35c55f9a7ebf2b22033bed168354",
+      "files": {
+        "src/haar.rs": [
+          "number_of_haar_features",
+          "num_features"
+        ]
+      },
+      "seed": 42,
+      "samples_per_export": 128,
+      "iterations": 20000,
+      "warmups": 2,
+      "unit": "ns/call",
+      "functions": {
+        "number_of_haar_features": {
+          "rust": [
+            18.78065,
+            7.71705,
+            10.06705,
+            9.8818,
+            13.09465,
+            9.7857,
+            8.89585,
+            7.71755,
+            9.0215,
+            7.71705,
+            9.4341
+          ],
+          "blood_ffi": [
+            21.4591,
+            19.81315,
+            55.412,
+            20.045,
+            19.5142,
+            32.5387,
+            26.1201,
+            29.3364,
+            20.20275,
+            41.91575,
+            21.08705
+          ],
+          "median_ns": {
+            "rust": 9.4341,
+            "blood_ffi": 21.4591
+          }
+        }
+      }
+    }
+  ]
+}

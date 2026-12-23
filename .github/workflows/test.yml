@@ -4,14 +4,46 @@ permissions:
   contents: read
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
+      fail-fast: false
       matrix:
-        python: ['3.10', '3.12']
+        os: [ubuntu-24.04, macos-15, windows-2022]
+        python: ['3.12']
+        include:
+          - os: ubuntu-24.04
+            python: '3.10'
+    env:
+      PYTHONUTF8: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
       - run: python -m pip install -r skills/blood-anything/requirements-mcp.txt
+      - if: matrix.python == '3.12'
+        run: python -m pip install -r skills/blood-anything/requirements-ast.txt
+      - name: Install verified Blood toolchain
+        if: runner.os != 'Windows' && matrix.python == '3.12'
+        shell: bash
+        run: |
+          set -eu
+          case "$(uname -s)-$(uname -m)" in
+            Linux-x86_64)
+              platform=linux-x86_64
+              digest=1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8 ;;
+            Darwin-arm64)
+              platform=macos-arm64
+              digest=7cbb55dae59d7224e2d1fb1c6a204a4d360105c258f7a8a0e463637ced922128 ;;
+            *) exit 1 ;;
+          esac
+          cd "$RUNNER_TEMP"
+          curl -fsSL --retry 2 "https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-$platform.tar.gz" -o blood.tgz
+          echo "$digest  blood.tgz" | shasum -a 256 -c -
+          mkdir -p blood-tools
+          tar xzf blood.tgz -C blood-tools
+          echo "$RUNNER_TEMP/blood-tools" >> "$GITHUB_PATH"
+          blood-tools/blood --version
+          rustc --version
       - run: python -m unittest discover -s tests -v

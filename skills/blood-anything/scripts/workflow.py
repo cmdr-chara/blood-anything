@@ -2,6 +2,8 @@
 
 import argparse
 import scenarios
+import syntax_tree
+from challenge import gate_trials
 import ast
 import datetime
 import json
@@ -18,7 +20,7 @@ import tempfile
 from ba import SKIP, EXT, digest, execute, compare, read, require, write
 
 DISCOVERY = "app-inspect projects analyze doctor worth-it selftest".split()
-ACTIONS = "app-replay explore profile map obligations cases report drift contract fuzz shadow replay go enable disable route log handoff".split()
+ACTIONS = "hotspots app-replay explore profile map obligations cases report drift contract fuzz shadow replay go enable disable route log handoff".split()
 MANIFESTS = set(
     "package.blood Cargo.toml pyproject.toml package.json go.mod pom.xml build.gradle build.gradle.kts Package.swift CMakeLists.txt Gemfile composer.json".split()
 )
@@ -87,6 +89,12 @@ def inventory(root, projects):
                     )[:30]
                 except (SyntaxError, RecursionError):
                     risks.append("parse error")
+            row.update(syntax_tree.analyze(path.suffix, text))
+            if row.get("syntax_error"):
+                risks.append("incomplete syntax tree")
+                symbols = []
+            elif row.get("functions"):
+                symbols = list(dict.fromkeys([f["name"] for f in row["functions"]] + symbols))
             row.update(
                 lines=len(text.splitlines()),
                 symbols=symbols[:30],
@@ -170,6 +178,9 @@ def discover(a, root):
 
 def fingerprint(root, state, name, unit):
     inputs = [state / (name + ".record.json")]
+    holdout = state / (name + ".holdout.json")
+    if holdout.exists():
+        inputs.append(holdout)
     policy = state / "policy.json"
     if policy.exists():
         inputs.append(policy)
@@ -181,7 +192,7 @@ def fingerprint(root, state, name, unit):
             inputs.append(path)
     for side in ("original", "blood"):
         for i, arg in enumerate(unit[side]):
-            if not i and "/" not in arg:
+            if not i and not os.path.dirname(arg):
                 arg = shutil.which(arg) or arg
             path = root / arg
             if path.is_file():
@@ -336,6 +347,8 @@ def run(a, root, state, units):
 
         def check(mode):
             compare(argparse.Namespace(**{**vars(a), "action": mode}), name, u, root, state)
+            if mode == "gate":
+                return gate_trials(root, state, name, u, a.timeout)
 
         if action == "app-replay":
             scenarios.check(a, root, name, u)
@@ -381,6 +394,12 @@ def run(a, root, state, units):
             write(route, cfg)
             print(name, cfg["side"])
             continue
+        if action == "hotspots":
+            from performance import hotspots
+
+            check("drift")
+            hotspots(root, state, name, u, a.timeout)
+            continue
         if action == "profile":
             check("diff")
             profile(a, root, state, name, u)
@@ -395,7 +414,7 @@ def run(a, root, state, units):
                 a.output and not a.output.exists() and len(u["blood"]) == 1,
                 "need a single executable and fresh --output directory",
             )
-            check("gate")
+            evidence = check("gate")
             budget(state, name, u, fingerprint(root, state, name, u))
             with tempfile.TemporaryDirectory(dir=a.output.parent) as tmp:
                 stage = Path(tmp)
@@ -405,9 +424,17 @@ def run(a, root, state, units):
                     require(
                         actual == read(record)["results"][c["id"]], f"handoff failed for {c['id']}"
                     )
+                for c, expected in evidence:
+                    actual, _ = execute(stage, ["./candidate"], c, a.timeout)
+                    require(actual == expected, f"unseen handoff failure {c['id']}")
                 write(
                     stage / "receipt.json",
-                    dict(unit=name, cases=len(u["cases"]), sha256=digest(binary.read_bytes())),
+                    dict(
+                        unit=name,
+                        cases=len(u["cases"]),
+                        unseen=len(evidence),
+                        sha256=digest(binary.read_bytes()),
+                    ),
                 )
                 stage.rename(a.output)
             continue

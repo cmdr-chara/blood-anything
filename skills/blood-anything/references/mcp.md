@@ -27,10 +27,10 @@ Each server instance binds one project at startup. The SDK handles initializatio
 | --- | --- | --- |
 | None | scan, plan, analyze, projects, doctor, map, obligations, cases, log, report, contract, worth_it, app_inspect | Read-only inspection |
 | --allow-write | init, bridge, translate | Create state or generate new files under the configured root |
-| --allow-run | record, diff, bench, gate, bridge_build, go, profile, drift, fuzz, replay, shadow, explore, app_replay | Run trusted programs or compile code. Can also write recordings, results and build artifacts |
-| Both flags | enable, disable, handoff, translate_verify | Change the local router selection or export a verified executable |
+| --allow-run | record, diff, bench, gate, bridge_build, go, profile, hotspots, drift, fuzz, replay, shadow, explore, app_replay | Run trusted programs or compile code. Can also write recordings, results and build artifacts |
+| Both flags | enable, disable, handoff, translate_verify, migrate_unit | Change the local router selection or export a verified executable |
 
-Append flags as separate args. For trusted projects, combine the two flags to expose all 33 tools. Restart after changing flags. There is no tool to escalate access or replace a recording. The native compiler and linker must be on the server's PATH.
+Append flags as separate args. For trusted projects, combine the two flags to expose all 35 tools. Restart after changing flags. There is no tool to escalate access or replace a recording. The native compiler and linker must be on the server's PATH.
 
 Example sequence with both flags:
 
@@ -42,3 +42,5 @@ Example sequence with both flags:
 The server refuses absolute, parent, .git and symlink paths for bridge tools. This is not a sandbox. A project can contain arbitrary commands and native build scripts. A generated directory is ordinary source code. Review it before enabling execution. Run in an isolated environment for untrusted projects. Calls are serialized for subprocess tools. Each operation has a 600-second limit and returns at most 1 MiB of CLI output. Check files on disk for full benchmarks.
 
 Use translate with source and target for an uncompiled draft. Use translate_verify with the same arguments and optional count for trusted native verification. Start live-http from the CLI to control the listener lifetime. See [automation](automation.md).
+
+For [advanced migration](advanced.md), set ast on translate or translate_verify. Set bench on translate_verify or migrate_unit for per-export timings. The server never accepts an external agent command. Use hotspots for trusted Python scripts. The gate sends additional generated inputs.

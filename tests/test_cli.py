@@ -11,7 +11,10 @@ BA = Path(__file__).resolve().parents[1] / "skills/blood-anything/scripts/ba.py"
 class Workflow(unittest.TestCase):
     def call(self, cmd, *args, fail=False):
         result = subprocess.run(
-            [sys.executable, str(BA), cmd, str(self.root), *args], input="", text=True, capture_output=True
+            [sys.executable, str(BA), cmd, str(self.root), *args],
+            input="",
+            text=True,
+            capture_output=True,
         )
         self.assertEqual(result.returncode, int(fail), result.stdout + result.stderr)
         self.assertNotIn("Traceback", result.stderr)
@@ -202,3 +205,42 @@ class Workflow(unittest.TestCase):
         self.assertGreater(
             pair["blood"]["peak_rss_bytes"], pair["original"]["peak_rss_bytes"] + 16 * 1024 * 1024
         )
+
+    def test_gate_blocks_memorized_answers(self):
+        (self.root / "original.py").write_text("import sys;print(len(sys.stdin.read()))")
+        (self.root / "blood.py").write_text(
+            'import sys;print({"":0,"42\\n":3}.get(sys.stdin.read(),999))'
+        )
+        self.call("record")
+        self.call("diff")
+        for cmd, args in [("gate", []), ("enable", ["--unit", "example"]), ("go", ["--runs", "2"])]:
+            self.assertIn("unseen", self.call(cmd, *args, fail=True))
+        self.call("replay", "--unit", "example", fail=True)
+        self.assertFalse((self.state / "example.route.json").exists())
+
+    def test_holdout(self):
+        self.call("record")
+        private = self.state / "example.holdout.json"
+        private.write_text('[""]')
+        self.assertIn("distinct", self.call("gate", fail=True))
+        private.write_text('["specific"]')
+        (self.root / "blood.py").write_text(
+            "import sys; x=sys.stdin.read();print('oops' if x=='specific' else x,end='')"
+        )
+        self.assertIn("unseen-8", self.call("gate", fail=True))
+
+    def test_hotspots(self):
+        (self.root / "original.py").write_text(
+            "import sys\ndef transform(data):\n return data\nsys.stdout.write(transform(sys.stdin.read()))"
+        )
+        self.call("record")
+        self.call("hotspots")
+        results = json.loads((self.state / "example.hotspots.json").read_text())
+        self.assertEqual(next(r for r in results if r["function"] == "transform")["calls"], 2)
+
+    def test_all_unseen_errors(self):
+        code = "import sys; sys.exit(0 if sys.stdin.read() in ('','42\\n') else 1)"
+        for side in ("original", "blood"):
+            (self.root / (side + ".py")).write_text(code)
+        self.call("record")
+        self.assertIn("no successful unseen input", self.call("gate", fail=True))

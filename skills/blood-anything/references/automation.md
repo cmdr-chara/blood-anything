@@ -10,6 +10,8 @@ python3 examples/translate/live.py
 
 ## Translation contract
 
+The following describes the built-in parser. For structured Rust modules see [Tree-sitter translation](advanced.md).
+
 The local translator parses a standalone Rust file with plain public functions and numeric arguments and results supported by the [bridge](ffi.md). It builds a Blood package with implementations in port.blood, exports, host bindings and translation.json. The parser supports decimal literals, variables, parentheses, unary minus, arithmetic, comparisons, logical operators, immutable let bindings, if/else expressions, calls to functions in the file, block results and final returns. It preserves grouping by emitting explicit parentheses. Use standalone names that are valid identifiers in both languages.
 
 Keep modules, external dependencies, structs, slices, strings, casts, macros, recursion, loops and mutation outside this subset. Unsupported constructs can fail parsing or compilation. Syntax recognition does not type-check the input. The bridge command remains useful for manually porting richer interfaces. No external model or service is called.

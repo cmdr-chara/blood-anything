@@ -151,9 +151,10 @@ def translate(text, functions):
     return "\n\n".join(output) + "\n"
 
 
-def verify(pkg, source, functions, count, seed):
+def verify(pkg, source, functions, count, seed, prefix="", bench=False):
     bridge.build(pkg)
     rng = random.Random(seed)
+    vectors = {name: [] for name in functions}
     code = ["mod bindings;", "mod original {\n" + source + "\n}", "fn main(){"]
     for name, f in functions.items():
         suffix = ".to_bits()" if f["result"].startswith("f") else ""
@@ -165,8 +166,9 @@ def verify(pkg, source, functions, count, seed):
                     n = abs(n)
                 values.append(str(n) + ty)
             args = ", ".join(values)
+            vectors[name].append(args)
             code.append(
-                f'assert_eq!(original::{name}({args}){suffix}, bindings::{name}({args}).unwrap(){suffix}, "{name} sample {i}");'
+                f'assert_eq!(original::{prefix}{name}({args}){suffix}, bindings::{name}({args}).unwrap(){suffix}, "{name} sample {i}");'
             )
     code.append("}")
     (pkg / "verify.rs").write_text("\n".join(code) + "\n")
@@ -190,6 +192,10 @@ def verify(pkg, source, functions, count, seed):
             timeout=120,
         )
         subprocess.run([binary], cwd=pkg, check=True, timeout=30)
+    if bench:
+        from performance import measure
+
+        measure(pkg, source, functions, prefix, vectors)
 
 
 def main():
@@ -197,9 +203,19 @@ def main():
     p.add_argument("source", type=Path)
     p.add_argument("target", type=Path)
     p.add_argument("--verify", action="store_true")
+    p.add_argument(
+        "--implementation",
+        type=Path,
+        help="verify an existing Blood proposal against a plain Rust interface",
+    )
+    p.add_argument("--bench", action="store_true", help="verify and benchmark each export")
+    p.add_argument(
+        "--ast", action="store_true", help="translate numeric Rust modules using Tree-sitter"
+    )
     p.add_argument("--count", type=int, default=32)
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args()
+    a.verify = a.verify or a.bench
     try:
         require(
             a.source.suffix == ".rs" and a.source.stat().st_size <= 1024**2,
@@ -207,20 +223,39 @@ def main():
         )
         require(not a.target.exists() and not a.target.is_symlink(), "target exists")
         text = a.source.read_text(encoding="utf-8")
-        functions = bridge.signatures(text, True)
+        prefix = ""
+        if a.implementation:
+            require(not a.ast, "choose either --implementation or --ast")
+            a.verify = True
+            functions = bridge.signatures(text, True)
+            port = a.implementation.read_text(encoding="utf-8")
+            require(
+                port.splitlines() and port.splitlines()[0].strip() == "namespace baport",
+                "expected namespace baport",
+            )
+            require(bridge.signatures(port, False) == functions, "proposal signature drift")
+        elif a.ast:
+            from rust_ast import Module
+
+            module = Module(text)
+            functions, port, prefix = module.exports, module.code(), module.path
+        else:
+            functions = bridge.signatures(text, True)
+            port = translate(text, functions)
         require(
             1 <= a.count <= 1000 and a.count * len(functions) <= 5000, "invalid verification size"
         )
-        port = translate(text, functions)
         with tempfile.TemporaryDirectory(dir=a.target.parent) as temp:
             pkg = Path(temp) / "port"
-            info = bridge.generate(a.source, pkg)
+            info = bridge.generate(a.source, pkg, interface=functions)
             (pkg / "port.blood").write_text(port)
             if a.verify:
-                verify(pkg, text, functions, a.count, a.seed)
+                verify(pkg, text, functions, a.count, a.seed, prefix, a.bench)
             info.update(
                 directory=str(a.target),
                 needs_port=False,
+                module=prefix,
+                parser="proposal" if a.implementation else "tree-sitter" if a.ast else "builtin",
                 verified_samples=a.count * len(functions) if a.verify else 0,
                 seed=a.seed,
             )

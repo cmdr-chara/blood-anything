@@ -36,6 +36,8 @@ Scan counts file extensions. Inspect the actual module and call graph separately
 
 ## Port and verify
 
+For inline Rust modules and per-function timings, read [advanced migration](references/advanced.md). Prefer migrate with --bench in a fresh directory. Only use an external agent when the user has authorized disclosure to that specific provider. For Python adapters, run hotspots after record. Check the real call graph before treating a name match as a dependency.
+
 For standalone Rust numeric functions, try translate with --verify before manual edits. For trusted, read-only local HTTP services compare approved paths using live-http. Follow [automation](references/automation.md) for limits and examples. Report skipped comparisons and candidate errors separately.
 
 ```sh
@@ -54,4 +56,4 @@ Read [the extended workflow](references/workflow.md) for policy budgets, differe
 
 ## Finish or hand off
 
-Run gate against all declared units after rebuilding. It replays the baseline against both sides. A passing gate covers the declared cases only. Inspect unresolved dependencies, missing surfaces, retained fallbacks and platform tests. Never call a bridge a completed rewrite. Report what changed, test commands, coverage limits, measurements and rollback. For multi-session work update `.blood-anything/HANDOFF.md` before stopping.
+Run gate against all declared units after rebuilding. It replays the baseline against both sides. It also sends fresh inputs and optional holdouts. Use only side-effect-free adapters. A pass covers sampled behavior only. Inspect unresolved dependencies, missing surfaces, retained fallbacks and platform tests. Never call a bridge a completed rewrite. Report what changed, test commands, coverage limits, measurements and rollback. For multi-session work update `.blood-anything/HANDOFF.md` before stopping.

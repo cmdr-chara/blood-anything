@@ -76,7 +76,7 @@ class MCP(unittest.IsolatedAsyncioTestCase):
 
     async def test_replay(self):
         async with self.session("--allow-write", "--allow-run") as (s, root):
-            self.assertEqual(len((await s.list_tools()).tools), 33)
+            self.assertEqual(len((await s.list_tools()).tools), 35)
             self.assertFalse((await s.call_tool("init")).isError)
             self.assertEqual((await s.call_tool("plan")).structuredContent["units"], {"example": 2})
             plan = root / ".blood-anything/plan.json"
@@ -93,6 +93,8 @@ class MCP(unittest.IsolatedAsyncioTestCase):
                     tool, {"unit": "example", **({"count": 2} if tool == "fuzz" else {})}
                 )
                 self.assertFalse(result.isError, result)
+            measured = await s.call_tool("hotspots", {"unit": "example"})
+            self.assertFalse(measured.isError, measured)
             (root / "blood.py").write_text("print(43)")
             self.assertTrue((await s.call_tool("gate")).isError)
 
@@ -118,3 +120,11 @@ class MCP(unittest.IsolatedAsyncioTestCase):
             )
             self.assertFalse(ret.isError, ret)
             self.assertEqual(ret.structuredContent["verified_samples"], 8)
+
+    @unittest.skipUnless(shutil.which("blood") and shutil.which("rustc"), "native tools required")
+    async def test_migrate_unit(self):
+        async with self.session("--allow-write", "--allow-run") as (s, root):
+            (root / "scale.rs").write_text("pub fn twice(x: i32) -> i32 { x + x }")
+            result = await s.call_tool("migrate_unit", {"source": "scale.rs", "target": "verified"})
+            self.assertFalse(result.isError, result)
+            self.assertEqual(result.structuredContent["verified_samples"], 64)

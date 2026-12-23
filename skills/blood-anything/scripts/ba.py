@@ -93,7 +93,7 @@ def init(root):
         encoding="utf-8",
     )
     (state / ".gitignore").write_text(
-        "*.record.json\n*.bench.json\n*.profile.json\n*.route.json\n*.failure.json\n",
+        "*.record.json\n*.bench.json\n*.profile.json\n*.route.json\n*.hotspots.json\n*.holdout.json\n*.failure.json\n",
         encoding="utf-8",
     )
     print(state / "plan.json")
@@ -227,7 +227,7 @@ def compare(args, name, unit, root, state):
 
 
 def main():
-    if sys.argv[1:2] in (["bridge"], ["mcp"], ["translate"], ["live-http"]):
+    if sys.argv[1:2] in (["bridge"], ["mcp"], ["translate"], ["live-http"], ["migrate"]):
         import runpy
 
         sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -235,6 +235,7 @@ def main():
             "bridge": "bridge.py",
             "mcp": "server.py",
             "translate": "translate.py",
+            "migrate": "migrate.py",
             "live-http": "live_http.py",
         }[sys.argv.pop(1)]
         runpy.run_path(str(Path(__file__).with_name(name)), run_name="__main__")
@@ -244,7 +245,7 @@ def main():
 
     parser = argparse.ArgumentParser(
         description=__doc__,
-        epilog="Also: translate --help, live-http --help, bridge --help (FFI), mcp --help (stdio server)",
+        epilog="Also: migrate --help, translate --help, live-http --help, bridge --help (FFI), mcp --help (stdio server)",
     )
     parser.add_argument(
         "action",

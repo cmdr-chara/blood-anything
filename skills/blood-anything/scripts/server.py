@@ -166,9 +166,13 @@ def main():
             return await invoke("init", root)
 
         @server.tool()
-        async def translate(source: str, target: str) -> dict[str, object]:
+        async def translate(source: str, target: str, ast: bool = False) -> dict[str, object]:
             """Translate standalone Rust numeric functions into a fresh Blood package without execution."""
-            return json.loads(await invoke("translate", local(source), local(target, new=True)))
+            return json.loads(
+                await invoke(
+                    "translate", local(source), local(target, new=True), *(["--ast"] if ast else [])
+                )
+            )
 
         @server.tool()
         async def bridge(source: str, target: str) -> dict[str, object]:
@@ -186,6 +190,11 @@ def main():
             if not 2 <= runs <= 200:
                 raise ValueError("invalid run count")
             return await invoke("go", root, "--runs", runs)
+
+        @server.tool()
+        async def hotspots(unit: str) -> str:
+            """Rank project Python functions on recorded inputs and check profiled output."""
+            return await invoke("hotspots", root, *options(unit))
 
         @server.tool()
         async def profile(unit: str) -> str:
@@ -228,7 +237,7 @@ def main():
 
             @server.tool()
             async def translate_verify(
-                source: str, target: str, count: int = 32
+                source: str, target: str, count: int = 32, ast: bool = False, bench: bool = False
             ) -> dict[str, object]:
                 """Translate, compile and compare trusted Rust and Blood functions."""
                 output = await invoke(
@@ -238,8 +247,24 @@ def main():
                     "--verify",
                     "--count",
                     count,
+                    *(["--ast"] if ast else []),
+                    *(["--bench"] if bench else []),
                 )
                 return json.loads(output.strip().splitlines()[-1])
+
+            @server.tool()
+            async def migrate_unit(
+                source: str, target: str, bench: bool = False
+            ) -> dict[str, object]:
+                """Try built-in translators and verify the resulting package. No external agent."""
+                return json.loads(
+                    await invoke(
+                        "migrate",
+                        local(source),
+                        local(target, new=True),
+                        *(["--bench"] if bench else []),
+                    )
+                )
 
             @server.tool()
             async def handoff(unit: str, target: str) -> str:
@@ -276,7 +301,7 @@ def main():
 
         @server.tool()
         async def gate() -> str:
-            """Replay every declared case against both trusted programs."""
+            """Replay the plan and exercise fresh and private cases on trusted programs."""
             return await invoke("gate", root)
 
         @server.tool()

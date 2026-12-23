@@ -174,12 +174,12 @@ pub fn {name}({", ".join(public)}) -> Result<{ret}, i32> {{
     return rs + "}\n" + "".join(wrappers), py + "".join(methods)
 
 
-def generate(source, target):
+def generate(source, target, *, interface=None):
     if source.suffix not in (".rs", ".blood"):
         raise ValueError("expected a .rs or .blood source")
     rust = source.suffix == ".rs"
     text = source.read_text(encoding="utf-8")
-    functions = signatures(text, rust)
+    functions = interface if interface is not None else signatures(text, rust)
     if set(functions) & {"lib", "blood_thread_enter", "blood_thread_leave", "blood_last_trap_code"}:
         raise ValueError("reserved host binding name")
     if rust:
@@ -290,6 +290,7 @@ def build(target):
                     str(stage / ("libba_bridge." + suffix)),
                 ],
                 cwd=target,
+                timeout=120,
                 check=True,
             )
             check_header((stage / "bridge.h").read_text(), info["functions"])
