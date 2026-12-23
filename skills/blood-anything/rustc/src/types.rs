@@ -65,7 +65,22 @@ impl<'tcx> Types<'tcx> {
             env.param_env =
                 ty::ParamEnv::new(tcx, rustc_infer::traits::util::elaborate(tcx, bounds));
         }
+        // A specialized Rust Copy impl (e.g. only Inner<i32>) cannot
+        // supply Copy for the generic Blood declaration Inner<T>.
         tcx.type_is_copy_modulo_regions(env, value)
+            && value.walk().filter_map(|arg| arg.as_type()).all(|ty| {
+                if let ty::Adt(def, args) = ty.kind()
+                    && def.did().is_local()
+                    && args.types().next().is_some()
+                {
+                    let declared = tcx
+                        .type_of(def.did())
+                        .instantiate_identity()
+                        .skip_normalization();
+                    return declared == ty || self.is_copy(declared);
+                }
+                true
+            })
     }
 
     // Static string literals can outlive any caller. Other references,

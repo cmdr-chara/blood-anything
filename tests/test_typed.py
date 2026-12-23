@@ -79,6 +79,22 @@ pub fn concrete(n: i32) -> i32 { caller(&A(n)) }
         self.assertIn("missing dispatch variant", items["generic"]["todo"])
         self.assertEqual(report["verified_symbols"], ["concrete"])
 
+    def test_specialized_copy_does_not_satisfy_generic_blood_bound(self):
+        source = self.root / "specialized.rs"
+        source.write_text("""
+struct Inner<T>(T);
+impl Copy for Inner<i32> {}
+impl Clone for Inner<i32> { fn clone(&self) -> Self { *self } }
+struct Outer<T: Copy>(T);
+fn nested(x: Outer<Inner<i32>>) -> i32 { x.0.0 }
+fn indirect(x: Outer<Option<Inner<i32>>>) -> i32 { 1 }
+fn supported(x: Outer<i32>) -> i32 { x.0 }
+""")
+        _, items = self.translate(source, self.root / "port")
+        for name in ("nested", "indirect"):
+            self.assertIn("non-Copy generic argument", items[name]["todo"])
+        self.assertIsNone(items["supported"]["todo"])
+
     def test_vector_repetition(self):
         source = self.root / "repeated.rs"
         source.write_text("""
