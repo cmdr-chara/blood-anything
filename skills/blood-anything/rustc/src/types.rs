@@ -5,6 +5,10 @@ use std::collections::HashMap;
 
 pub type Code = Result<String, String>;
 
+pub fn shared_str(ty: Ty<'_>) -> bool {
+    matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
+}
+
 pub fn array_len<'tcx>(tcx: TyCtxt<'tcx>, size: ty::Const<'tcx>) -> Option<u64> {
     if size.has_non_region_param() {
         return None;
@@ -124,7 +128,7 @@ impl<'tcx> Types<'tcx> {
     // including ones hidden in Option or tuples, need a lifetime contract.
     pub fn borrowed(&self, ty: Ty<'tcx>) -> bool {
         ty.walk().filter_map(|arg| arg.as_type()).any(|t| {
-            matches!(*t.kind(), ty::Ref(region, inner, _) if region != self.tcx.lifetimes.re_static || !inner.is_str())
+            matches!(*t.kind(), ty::Ref(region, ..) if region != self.tcx.lifetimes.re_static || !shared_str(t))
         })
     }
 
@@ -255,11 +259,15 @@ impl<'tcx> Types<'tcx> {
                     .type_of(field.did)
                     .instantiate_identity()
                     .skip_normalization();
-                // Even a static reference is Copy in Rust, while a Blood
-                // struct containing text cannot derive Copy.
+                // A named field can own a snapshot of immutable text. Blood
+                // cannot derive Copy on a struct containing an owned string.
                 if ty
                     .walk()
                     .any(|arg| arg.as_type().is_some_and(|t| t.is_ref()))
+                    && !(derive.is_empty()
+                        && def.is_struct()
+                        && variant.ctor.is_none()
+                        && shared_str(ty))
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }

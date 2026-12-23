@@ -40,6 +40,8 @@ For `Option::unwrap` on supported `Copy` payloads, the driver matches the receiv
 
 `Vec::remove` and `Vec::insert` support direct receivers with scalar data, including tuples. Arguments evaluate in Rust order before the edit. An invalid index triggers an assertion in Blood.
 
+The driver copies immutable `&str` content into owned Blood strings for local bindings, direct returns and named fields of supported non-Copy structs. It evaluates each getter once. Mutable string references that escape, custom dereference coercions and Copy structs containing references require manual work.
+
 Direct `String` receivers support `push`, `push_str`, `insert` and `insert_str`. Insertion rebuilds the string from two UTF-8 slices, so indices inside a scalar or past the end trap. The driver also supports `str::repeat`, character constants and nonempty byte string constants typed as `&[u8; N]`.
 
 Matches and simple `if let` expressions support alternative patterns, including shared bindings across local tuple variants. Top-level integer and character ranges with literal bounds in a `match` use guards and require an unconditional fallback. Tuple bindings in parameters and local declarations support nested scalar data, shared references to that data and wildcards. Mutable aliases require manual translation. The driver qualifies `Option` constructors before method calls and evaluates the right-hand side of boolean compound assignments before reading the local destination.

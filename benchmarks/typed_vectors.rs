@@ -259,9 +259,27 @@ fn check_text(expr: &str, expected: &str) {
 
 fn string_edits() {
     use the_algorithms_rust::{
-        ciphers::base64_encode, compression::move_to_front_decode,
-        conversions::decimal_to_hexadecimal,
+        ciphers::base64_encode,
+        compression::move_to_front_decode,
+        conversions::{decimal_to_hexadecimal, hexadecimal_to_binary},
+        math::get_week_day,
     };
+    println!("test \"Weekday names\" {{");
+    for day in 1..=7 {
+        println!(
+            "    assert get_week_day(2024, 1, {day}) == {:?}",
+            get_week_day(2024, 1, day)
+        );
+    }
+    println!("}}");
+    println!("test \"Hexadecimal bit strings\" {{");
+    for input in ["", "0123456789", "abcdef", "ABCDEF", "00bF", "Fz", "水"] {
+        super::assert_result(
+            &format!("hexadecimal_to_binary({input:?})"),
+            hexadecimal_to_binary(input).map(|bits| format!("{bits:?}")),
+        );
+    }
+    println!("}}");
     for (i, bytes) in [
         vec![],
         vec![0],

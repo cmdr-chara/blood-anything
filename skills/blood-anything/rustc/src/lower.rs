@@ -341,6 +341,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             || (mode == hir::BindingMode::NONE && ty.is_ref()))
                         && local.els.is_none()
                     {
+                        // A shared str cannot observe writes. Materialize the
+                        // text once, even if the initializer calls a getter.
+                        if crate::types::shared_str(ty) {
+                            lines.push(format!(
+                                "let {}: str = ({value}).clone()",
+                                self.local_name(key)
+                            ));
+                            continue;
+                        }
                         let place = match init.kind {
                             E::AddrOf(_, _, x) => x,
                             _ => init,
@@ -413,9 +422,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
         let mut lines = self.statement_lines(b)?;
         if let Some(tail) = b.expr {
-            lines.push(self.expr(tail)?);
+            if self.program.functions[&self.id].snapshot_text
+                && let E::Block(root, _) = self
+                    .tcx
+                    .hir_body_owned_by(self.id.expect_local())
+                    .value
+                    .kind
+                && root.hir_id == b.hir_id
+            {
+                lines.push(self.return_value(tail)?);
+            } else {
+                lines.push(self.expr(tail)?);
+            }
         }
         Ok(block(&lines))
+    }
+
+    fn return_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        let result = self.expr(expr)?;
+        if self.program.functions[&self.id].snapshot_text && !self.check.expr_ty(expr).is_never() {
+            return Ok(format!("({result}).clone()"));
+        }
+        Ok(result)
     }
 
     fn path(&self, e: &Expr<'_>, path: &hir::QPath<'_>) -> Code {
@@ -447,6 +475,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // aggregates before storing them or taking ownership of a match payload.
     fn value(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let code = self.expr(e)?;
+        if crate::types::shared_str(self.check.expr_ty_adjusted(e)) {
+            return Ok(format!("({code}).clone()"));
+        }
         let ty = self.check.expr_ty(e);
         if let ty::Adt(def, args) = ty.kind()
             && def.did().is_local()
@@ -507,6 +538,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(e);
+        if crate::types::shared_str(self.check.expr_ty_adjusted(e))
+            && !ty.is_never()
+            && !ty.peel_refs().is_str()
+            && !ty
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        {
+            return Err("custom string coercion".into());
+        }
         // The adjusted type can hide a user-defined Deref that selects a
         // different slice. Blood accepts Vec directly as a slice view.
         if self.check.expr_ty_adjusted(e).peel_refs().is_slice()
@@ -672,7 +713,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Ret(_) if self.in_closure => Err("early return from iterator closure".into()),
             E::Ret(None) => Ok("return".into()),
             E::Ret(Some(x)) => {
-                let value = self.expr(x)?;
+                let value = self.return_value(x)?;
                 if value.starts_with("fail ") {
                     Ok(value)
                 } else {
@@ -754,7 +795,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     entries.push(format!(
                         "{}: {}",
                         ident(field.ident),
-                        self.expr(field.expr)?
+                        self.value(field.expr)?
                     ));
                 }
                 Ok(format!("{name} {{ {} }}", entries.join(", ")))

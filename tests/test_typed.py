@@ -1905,6 +1905,49 @@ fn mutable(x: &mut [i32]) -> Option<usize> {
         for name in ["shared", "mutable"]:
             self.assertTrue(items[name]["todo"], name)
 
+    def test_immutable_text_snapshots(self):
+        source = self.root / "borrowed.rs"
+        source.write_text("""
+struct Label<'a> { text: &'a str }
+impl<'a> Label<'a> {
+    fn read(&self) -> &'a str { self.text }
+    fn replace(&mut self, next: &'a str) { self.text = next; }
+}
+fn label(text: &str) -> Label<'_> { Label { text } }
+fn select<'a>(first: &'a str, second: &'a str, flag: bool) -> &'a str {
+    if flag { return first; }
+    second
+}
+pub fn snapshot(n: u32) -> u32 {
+    let source = select("abc", "é水", n % 2 == 0);
+    let mut item = label(source);
+    let previous = item.read();
+    item.replace("x");
+    let mut hash = 0;
+    for c in previous.chars() { hash = hash * 3 + c as u32; }
+    hash + item.read().len() as u32 + source.len() as u32
+}
+fn mutable(s: &mut str) -> &mut str { s }
+fn mutable_static(s: &'static mut str) -> &'static mut str { s }
+fn nested(s: &str) -> Option<&str> { Some(s) }
+#[derive(Clone, Copy)]
+struct CopyLabel<'a> { text: &'a str }
+fn copy_label(text: &str) -> CopyLabel<'_> { CopyLabel { text } }
+struct Wrapper { value: String }
+impl std::ops::Deref for Wrapper {
+    type Target = str;
+    fn deref(&self) -> &str { "different" }
+}
+fn coerced(w: &Wrapper) -> &str { w }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertEqual(items["mutable"]["todo"], "escaping borrow")
+        self.assertEqual(items["mutable_static"]["todo"], "escaping borrow")
+        self.assertEqual(items["nested"]["todo"], "escaping borrow")
+        self.assertIn("unsupported item", items["copy_label"]["todo"])
+        self.assertIn("custom string coercion", items["coerced"]["todo"])
+
     def test_string_edits(self):
         source = self.root / "edits.rs"
         source.write_text(r"""

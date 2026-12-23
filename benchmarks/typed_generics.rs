@@ -62,6 +62,24 @@ fn either_or_both() {
 }
 
 fn colors() {
+    use ArbitraryTuplType::*;
+    println!("test \"PNM tuple names\" {{");
+    for (variant, value) in [
+        ("BlackAndWhite", BlackAndWhite),
+        ("BlackAndWhiteAlpha", BlackAndWhiteAlpha),
+        ("Grayscale", Grayscale),
+        ("GrayscaleAlpha", GrayscaleAlpha),
+        ("RGB", RGB),
+        ("RGBAlpha", RGBAlpha),
+        ("Custom { field0: \"\" }", Custom(String::new())),
+        ("Custom { field0: \"色é\" }", Custom("色é".into())),
+    ] {
+        println!(
+            "    assert codecs__pnm__header__ArbitraryTuplType_name(ArbitraryTuplType.{variant}) == {:?}",
+            value.name()
+        );
+    }
+    println!("}}");
     use image::{ColorType::*, ExtendedColorType, metadata::Orientation};
     for color in [
         L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16, L32F, La32F, Rgb32F, Rgba32F,
@@ -891,6 +909,50 @@ fn json_numbers() {
 mod typed_vectors;
 
 fn levels() {
+    for (i, (constructor, builder)) in [
+        ("Metadata__a__builder", log::Metadata::builder()),
+        ("MetadataBuilder__a__new", log::MetadataBuilder::new()),
+        (
+            "MetadataBuilder_____default",
+            log::MetadataBuilder::default(),
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let metadata = builder.build();
+        println!("test \"Metadata defaults {i}\" {{");
+        println!("    let builder = {constructor}()");
+        println!(
+            "    assert builder.metadata.target == {:?}",
+            metadata.target()
+        );
+        println!(
+            "    assert match builder.metadata.level {{ .{:?} => true, _ => false }}",
+            metadata.level()
+        );
+        println!("}}");
+    }
+    for (i, level) in log::Level::iter().enumerate() {
+        let target = ["", "core", "é", "水", "a::b"][i];
+        let meta = log::Metadata::builder().level(level).target(target).build();
+        println!("test \"Metadata fields {i}\" {{");
+        println!("    let meta = Metadata {{ level: Level.{level:?}, target: {target:?} }}");
+        println!(
+            "    assert match Metadata__a__level(meta) {{ .{:?} => true, _ => false }}",
+            meta.level()
+        );
+        println!(
+            "    assert Metadata__a__target(meta) == {:?}",
+            meta.target()
+        );
+        // No logger is installed in this probe, so log::logger returns NopLogger.
+        println!(
+            "    assert NopLogger_enabled(NopLogger {{}}, meta) == {}",
+            log::logger().enabled(&meta)
+        );
+        println!("}}");
+    }
     let level = log::Level::max();
     let filter = log::LevelFilter::max();
     println!("test \"Maximum logging levels\" {{");

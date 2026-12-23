@@ -26,6 +26,7 @@ pub struct Function {
     pub generics: Vec<String>,
     pub ordered: BTreeSet<u32>,
     pub output: String,
+    pub snapshot_text: bool,
     pub error: Option<String>,
     pub effects: Effects,
     pub calls: Vec<Call>,
@@ -128,7 +129,8 @@ impl Function {
             self.effects.fails.insert(wrapper);
             output = value;
         }
-        if types.borrowed(output) {
+        self.snapshot_text = self.error.is_none() && crate::types::shared_str(output);
+        if !self.snapshot_text && types.borrowed(output) {
             return Err("escaping borrow".into());
         }
         self.output = types.blood(output)?;
