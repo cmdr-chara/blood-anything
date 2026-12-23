@@ -124,24 +124,40 @@ impl Drop for Guard {
     fn drop(&mut self) { assert!(self.0 >= 0); }
 }
 fn guarded(x: i32) -> i32 { let _guard = Guard(x); x }
+struct Outer { guard: Guard }
+pub fn early(x: i32) -> i32 {
+    let outer = Outer { guard: Guard(x) };
+    if x < 0 { return x; }
+    outer.guard.0
+}
 pub fn caller(x: i32) -> i32 { guarded(x) }
 pub fn independent(x: i32) -> i32 { x }
+pub fn collections(v: Vec<i32>, s: String) -> usize { v.len() + s.len() }
 """)
         report, items = self.translate(source, self.root / "port")
         self.assertTrue(any("custom Drop for Guard" in d for d in report["diagnostics"]))
         self.assertIn("Guard", items["guarded"]["todo"])
+        self.assertIn("Outer", items["early"]["todo"])
         self.assertIn("blocked by guarded", items["caller"]["todo"])
-        self.assertEqual(report["symbols"], ["independent"])
+        self.assertCountEqual(report["symbols"], ["independent", "collections"])
 
     def test_result_items_do_not_fail_the_enclosing_function(self):
         source = self.root / "errors.rs"
         source.write_text("""
 fn bad(x: i32) -> Result<i32, i32> { Err(x) }
 pub fn count(n: i32) -> Result<usize, i32> {
-    Ok((0..n).map(|x| Ok::<i32, i32>(bad(x)?)).count())
+    Ok([n].into_iter().map(|x| Ok::<i32, i32>(bad(x)?)).count())
 }
 pub fn direct(n: i32) -> usize { (0..n).map(|x| bad(x)).count() }
+#[test]
+fn counts_failed_item() { assert_eq!(count(-1), Ok(1)); }
 """)
+        binary = self.root / "count"
+        subprocess.run(
+            ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", "--test", source, "-o", binary],
+            check=True,
+        )
+        subprocess.run([binary], check=True)
         report, items = self.translate(source, self.root / "port")
         for name in ("count", "direct"):
             self.assertIn("Result-valued iterator callback", items[name]["todo"])
