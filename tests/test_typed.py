@@ -1419,6 +1419,44 @@ pub fn product_bits(n: u32) -> u32 {
         self.assertEqual(report["blocked"], 0)
         self.assertEqual(report["verified_samples"], 160)
 
+    def test_const_expression_lengths_and_checked_table_reads(self):
+        source = self.root / "table_reads.rs"
+        source.write_text("""
+const WIDTH: usize = 2;
+const A: [u32; WIDTH * 2] = [11, 22, 33, 44];
+static B: [(u8, u64); WIDTH] = [(4, 0), (7, u64::MAX - 1)];
+fn combine(x: u64, y: u64) -> u64 { x ^ y }
+pub fn safe(n: u32) -> u32 { A[(n % 4) as usize] }
+pub fn scalar(n: u32) -> u32 { unsafe { *A.get_unchecked((n % 4) as usize) } }
+pub fn projected(n: u64) -> u64 {
+    let i = n & 1;
+    unsafe { combine(n, B.get_unchecked(i as usize).1 + 1) }
+}
+pub fn generic<const N: usize>(data: [u32; N]) -> u32 { data[0] }
+static mut DATA: [u32; WIDTH] = [2, 3];
+pub fn mutable(n: u32) -> u32 {
+    #[allow(static_mut_refs)]
+    unsafe { *DATA.get_unchecked((n % 2) as usize) }
+}
+pub fn local(n: u32) -> u32 {
+    let data = [n, n];
+    unsafe { *data.get_unchecked(0) }
+}
+pub fn side_effect(n: u32) -> u32 {
+    let mut i = 0;
+    (unsafe { *A.get_unchecked({ i += 1; i }) }) + n
+}
+pub fn mixed(n: u32) -> u32 {
+    unsafe { let x = std::ptr::read(&n); *A.get_unchecked((x % 4) as usize) }
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["safe", "scalar", "projected"])
+        for name in ["generic", "mutable", "local", "side_effect", "mixed"]:
+            self.assertTrue(items[name]["todo"])
+        self.assertIn("[11u32, 22, 33, 44][", (port / "port.blood").read_text())
+
     def test_nested_and_empty_arrays_remain_todo(self):
         source = self.root / "unsupported.rs"
         source.write_text("""

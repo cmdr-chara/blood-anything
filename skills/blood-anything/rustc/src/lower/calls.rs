@@ -345,6 +345,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         }
         let adt = ty.ty_adt_def().map(|def| def.did());
+        if let [index] = args
+            && self.table_read(e)
+        {
+            return Ok(format!("{}[{}]", self.expr(receiver)?, self.expr(index)?));
+        }
         if matches!(name, "is_ok" | "is_err")
             && args.is_empty()
             && let Some((dest, _)) = result_parts(tcx, ty)

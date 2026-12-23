@@ -1,4 +1,4 @@
-//! Append the pinned itoa divmod100 and ryu common helpers before compiling.
+//! Append the pinned itoa and ryu helpers and power tables before compiling.
 //! See docs/status.md for the extraction and test commands.
 use std::fmt::Debug;
 
@@ -9,6 +9,19 @@ fn powers<T: Debug>(name: &str, output: &str, limit: i32, reference: fn(i32) -> 
     println!("    for i in 0u64..expected.len() {{");
     println!("        assert {name}(i.to_i32()) == expected[i]");
     println!("    }}\n}}");
+}
+
+fn multipliers(name: &str, length: usize, reference: fn(u32, u32, i32) -> u32) {
+    // Keep the shifted result within u32 for every factor, and exercise
+    // both endpoints of the valid shift range (33..=95).
+    for (m, shift) in [(15, 33), (0x7f_ffff, 54), (u32::MAX, 62), (u32::MAX, 95)] {
+        let expected: Vec<_> = (0..length).map(|i| reference(m, i as u32, shift)).collect();
+        println!("test \"{name} shift {shift}\" {{");
+        println!("    let expected: Vec<u32> = {expected:?}");
+        println!("    for i in 0u64..expected.len() {{");
+        println!("        assert {name}({m}, i.to_u32(), {shift}) == expected[i]");
+        println!("    }}\n}}");
+    }
 }
 
 fn main() {
@@ -30,6 +43,16 @@ fn main() {
             println!("    }}\n}}");
         }
         Some("ryu") => {
+            multipliers(
+                "mul_pow5_inv_div_pow2",
+                d2s::DOUBLE_POW5_INV_SPLIT.len(),
+                mul_pow5_inv_div_pow2,
+            );
+            multipliers(
+                "mul_pow5_div_pow2",
+                d2s::DOUBLE_POW5_SPLIT.len(),
+                mul_pow5_div_pow2,
+            );
             powers("log2_pow5", "i32", 3528, log2_pow5);
             powers("pow5bits", "i32", 3528, pow5bits);
             powers("ceil_log2_pow5", "i32", 3528, ceil_log2_pow5);

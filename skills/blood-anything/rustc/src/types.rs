@@ -1,9 +1,23 @@
 use hir::def_id::DefId;
-use rustc_middle::ty::{self, Ty, TyCtxt, Upcast, consts::ConstExt};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Upcast, consts::ConstExt};
 use rustc_span::sym;
 use std::collections::HashMap;
 
 pub type Code = Result<String, String>;
+
+pub fn array_len<'tcx>(tcx: TyCtxt<'tcx>, size: ty::Const<'tcx>) -> Option<u64> {
+    if size.has_non_region_param() {
+        return None;
+    }
+    size.try_to_target_usize(tcx).or_else(|| {
+        tcx.try_normalize_erasing_regions(
+            ty::TypingEnv::fully_monomorphized(),
+            ty::Unnormalized::new_wip(size),
+        )
+        .ok()?
+        .try_to_target_usize(tcx)
+    })
+}
 
 pub fn ident(raw: impl ToString) -> String {
     let name = raw.to_string();
@@ -113,9 +127,7 @@ impl<'tcx> Types<'tcx> {
             ty::Ref(_, inner, _) => self.blood(inner),
             ty::Slice(inner) => Ok(format!("[{}]", self.blood(inner)?)),
             ty::Array(inner, size) => {
-                let n = size
-                    .try_to_target_usize(tcx)
-                    .ok_or("non-literal array length")?;
+                let n = array_len(tcx, size).ok_or("unevaluated array length")?;
                 Ok(format!("[{}; {n}]", self.blood(inner)?))
             }
             ty::Tuple(fields) if fields.len() != 1 => {

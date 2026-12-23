@@ -1,7 +1,6 @@
 use super::*;
 use rustc_abi::Endian;
 use rustc_middle::mir::ConstValue;
-use rustc_middle::ty::consts::ConstExt;
 
 impl<'tcx> Lower<'_, 'tcx> {
     // rustc evaluates numeric and boolean constants exactly. Integers inline
@@ -83,7 +82,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Array(inner, size) = ty.kind() else {
             return None;
         };
-        let count = size.try_to_target_usize(self.tcx)?;
+        let count = crate::types::array_len(self.tcx, *size)?;
         if count == 0 {
             return None;
         }
@@ -98,6 +97,95 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         Some((*inner, count.try_into().ok()?))
+    }
+
+    fn table_index(&self, expr: &Expr<'tcx>) -> bool {
+        if !self.check.expr_ty(expr).is_integral() {
+            return false;
+        }
+        match expr.kind {
+            E::Path(_) | E::Lit(_) => true,
+            E::Cast(value, _) => self.table_index(value),
+            E::Binary(_, lhs, rhs) => self.table_index(lhs) && self.table_index(rhs),
+            _ => false,
+        }
+    }
+
+    // Only admit a table read as the unsafe operation. The table decoder
+    // separately rejects mutable statics and non-scalar elements.
+    pub(super) fn table_read(&self, expr: &Expr<'tcx>) -> bool {
+        let E::MethodCall(_, table, [index], _) = expr.kind else {
+            return false;
+        };
+        let E::Path(ref path) = table.kind else {
+            return false;
+        };
+        let Some(id) = self.check.type_dependent_def_id(expr.hir_id) else {
+            return false;
+        };
+        let Some(imp) = self.tcx.impl_of_assoc(id) else {
+            return false;
+        };
+        matches!(
+            self.check.qpath_res(path, table.hir_id),
+            Res::Def(
+                hir::def::DefKind::Const | hir::def::DefKind::Static { .. },
+                _
+            )
+        ) && self.check.expr_ty(table).is_array()
+            && self.check.expr_ty(index).is_usize()
+            && self.table_index(index)
+            && self.tcx.item_name(id).as_str() == "get_unchecked"
+            && matches!(
+                self.tcx.def_kind(imp),
+                hir::def::DefKind::Impl { of_trait: false }
+            )
+            && self
+                .tcx
+                .type_of(imp)
+                .instantiate_identity()
+                .skip_normalization()
+                .is_slice()
+    }
+
+    // Recognize a scalar projection, optionally used in arithmetic or
+    // passed to a safe local helper. Reject other unsafe blocks wholesale.
+    pub(super) fn table_expression(&self, expr: &Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Field(value, _) | E::Unary(UnOp::Deref, value) => self.table_read(value),
+            E::Binary(_, value, rhs) if matches!(rhs.kind, E::Lit(_)) => {
+                self.table_expression(value)
+            }
+            E::Call(fun, args) if matches!(fun.kind, E::Path(_)) => {
+                let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+                    return false;
+                };
+                if !id.is_local()
+                    || !self.program.functions.contains_key(&id)
+                    || self
+                        .tcx
+                        .fn_sig(id)
+                        .instantiate_identity()
+                        .skip_normalization()
+                        .safety()
+                        .is_unsafe()
+                {
+                    return false;
+                }
+                let mut read = false;
+                for arg in args {
+                    if matches!(arg.kind, E::Path(_) | E::Lit(_)) {
+                        continue;
+                    }
+                    if !self.table_expression(arg) {
+                        return false;
+                    }
+                    read = true;
+                }
+                read
+            }
+            _ => false,
+        }
     }
 
     fn decode(&self, raw: &[u8]) -> u128 {

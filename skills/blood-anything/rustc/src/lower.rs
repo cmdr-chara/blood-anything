@@ -170,7 +170,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
-        if !matches!(b.rules, hir::BlockCheckMode::DefaultBlock) {
+        if !matches!(b.rules, hir::BlockCheckMode::DefaultBlock)
+            && !(b.stmts.is_empty() && b.expr.is_some_and(|expr| self.table_expression(expr)))
+        {
             return Err("unsafe block".into());
         }
         let mut lines = Vec::new();
