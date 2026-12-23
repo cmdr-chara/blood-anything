@@ -1300,6 +1300,31 @@ test "cross product overflow" { let ignored = mul((0u64, 9223372036854775808u64)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("passed=1 failed=4", result.stdout + result.stderr)
 
+    def test_wide_overflow_and_comparisons(self):
+        source = self.root / "overflow.rs"
+        source.write_text("""
+const MAX: u128 = u128::MAX;
+fn subtract(x: i128, y: i128) -> (i128, bool) { x.overflowing_sub(y) }
+pub fn signed(n: i64) -> i64 {
+    let (x, flag) = subtract(i128::MIN, n as i128);
+    (x >> 64) as i64 ^ (flag as i64) ^ ((x < 0) as i64)
+}
+pub fn unsigned(n: u64) -> u64 {
+    let result = MAX.overflowing_add(n as u128);
+    let x = result.0.wrapping_neg().wrapping_mul(MAX);
+    x as u64 ^ (result.1 as u64) ^ ((x >= MAX) as u64)
+}
+pub fn ordering(n: u64) -> u64 {
+    let mut order = 1u64;
+    let less = ({ order += 2; n } as u128) < ({ order *= 5; order } as u128);
+    let x = ({ order += 3; n } as u128).wrapping_sub({ order *= 7; order } as u128);
+    order ^ (less as u64) ^ (x as u64)
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["signed", "unsigned", "ordering"])
+        self.assertEqual(report["verified_samples"], 96)
+
     def test_wide_shifts(self):
         source = self.root / "shifts128.rs"
         source.write_text("""

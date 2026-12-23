@@ -1092,6 +1092,41 @@ fn check_words(call: &str, expected: u128) {
     println!("    assert pair.0 == {lo}u64 && pair.1 == {hi}u64");
 }
 
+fn wide_arithmetic<T: libm::support::Int + Copy>(
+    name: &str,
+    inputs: &[u128],
+    from_bits: fn(u128) -> T,
+    bits: fn(T) -> u128,
+) {
+    for (i, &x) in inputs.iter().enumerate() {
+        let a = from_bits(x);
+        let left = words(x);
+        println!("test \"{name} arithmetic {i}\" {{");
+        println!("    assert {name}_is_zero({left}) == {}", a.is_zero());
+        check_words(&format!("{name}_wrapping_neg({left})"), bits(a.wrapping_neg()));
+        for &y in inputs {
+            let b = from_bits(y);
+            let args = format!("({left}, {})", words(y));
+            for (op, value) in [
+                ("add", a.wrapping_add(b)),
+                ("sub", a.wrapping_sub(b)),
+                ("mul", a.wrapping_mul(b)),
+            ] {
+                check_words(&format!("{name}_wrapping_{op}{args}"), bits(value));
+            }
+            for (op, (value, flag)) in [
+                ("add", a.overflowing_add(b)),
+                ("sub", a.overflowing_sub(b)),
+            ] {
+                println!("    let result = {name}_overflowing_{op}{args}");
+                check_words("result.0", bits(value));
+                println!("    assert result.1 == {flag}");
+            }
+        }
+        println!("}}");
+    }
+}
+
 fn wide_shifts() {
     use libm::support::{DInt, HInt, Int};
     let inputs = [
@@ -1104,6 +1139,8 @@ fn wide_shifts() {
         0x8123_4567_89ab_cdef_fedc_ba98_7654_3210,
         u128::MAX,
     ];
+    wide_arithmetic("i128", &inputs, |x| x as i128, |x| x as u128);
+    wide_arithmetic("u128", &inputs, |x| x, |x| x);
     for (i, bits) in inputs.into_iter().enumerate() {
         println!("test \"Wide shifts {i}\" {{");
         let signed = bits as i128;
@@ -1120,6 +1157,7 @@ fn wide_shifts() {
         );
         if bits > 0 {
             println!("    assert u128_ilog2_2({input}) == {}", Int::ilog2(bits));
+            println!("    assert u128_ilog2({input}) == {}", u128_ilog2(bits));
         }
         if signed > 0 {
             println!("    assert i128_ilog2({input}) == {}", Int::ilog2(signed));

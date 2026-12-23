@@ -4,6 +4,22 @@ use common::*;
 use f2s_intrinsics::{mul_pow5_div_pow2, mul_pow5_inv_div_pow2};
 use std::fmt::Debug;
 
+fn quotient_remainder() {
+    let divisor = 10_000_000_000_000_000u128;
+    let mut inputs = vec![0, 1, u128::MAX - 1, u128::MAX];
+    for boundary in [divisor, 1 << 64, 1 << 127, divisor * divisor, u128::MAX / divisor * divisor] {
+        inputs.extend([boundary - 1, boundary, boundary + 1]);
+    }
+    println!("test \"Quotient and remainder at decimal boundaries\" {{");
+    for x in inputs {
+        let (quot, rem) = div_rem_1e16(x);
+        println!("    let result = div_rem_1e16(({}u64, {}u64))", x as u64, x >> 64);
+        println!("    assert result.0.0 == {}u64 && result.0.1 == {}u64", quot as u64, quot >> 64);
+        println!("    assert result.1 == {rem}u64");
+    }
+    println!("}}");
+}
+
 fn high_products() {
     let inputs = [
         0,
@@ -152,6 +168,7 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("itoa") => {
             high_products();
+            quotient_remainder();
             let expected: Vec<u32> = (0..10_000)
                 .map(|i| {
                     let (q, r) = divmod100(i);

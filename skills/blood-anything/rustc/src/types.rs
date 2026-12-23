@@ -146,11 +146,20 @@ impl<'tcx> Types<'tcx> {
             .ok_or_else(|| format!("unsupported item {}", self.tcx.def_path_str(id)))
     }
 
-    // Only direct inputs and outputs use the two-word representation. Nested
-    // types and local storage still require support from the general lowerer.
+    // Wide values and tuple results (including overflow flags) use pairs.
     pub fn signature_type(&self, ty: Ty<'tcx>) -> Code {
         if wide_int(ty) {
             return Ok("(u64, u64)".into());
+        }
+        if let ty::Tuple(fields) = ty.kind()
+            && fields.len() >= 2
+            && fields.iter().any(wide_int)
+        {
+            let fields = fields
+                .iter()
+                .map(|t| self.signature_type(t))
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(format!("({})", fields.join(", ")));
         }
         self.blood(ty)
     }

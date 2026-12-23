@@ -462,7 +462,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     let mut line = if let Some(else_block) = local.els {
                         format!("let {pat} = {value} else {}", self.statements(else_block)?)
                     } else {
-                        format!("let {pat}: {} = {value}", self.ty(ty)?)
+                        let local_ty = self.program.types.signature_type(ty)?;
+                        format!("let {pat}: {local_ty} = {value}")
                     };
                     if pat == "_" {
                         line = format!("let ignored{} = {value}", stmt.hir_id.local_id.as_u32());
@@ -509,10 +510,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn return_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
-        if wide_int(self.check.expr_ty(expr)) {
-            return self.wide_value(expr);
-        }
-        let result = self.expr(expr)?;
+        let result = self.direct_value(expr)?;
         if self.program.functions[&self.key].snapshot_text && !self.check.expr_ty(expr).is_never() {
             return Ok(format!("({result}).clone()"));
         }
@@ -774,6 +772,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Binary(op, x, y) => {
                 let left = self.check.expr_ty(x);
+                if wide_int(left)
+                    && op.node.is_comparison()
+                    && left == self.check.expr_ty(y)
+                    && self.check.type_dependent_def_id(e.hir_id).is_none()
+                {
+                    return self.wide_compare(x, y, op.node.as_str());
+                }
                 let ordered = op.node.is_comparison()
                     && left == self.check.expr_ty(y)
                     && matches!(left.peel_refs().kind(), ty::Param(p)
@@ -961,7 +966,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Array(xs) | E::Tup(xs) => {
                 let values = xs
                     .iter()
-                    .map(|x| self.expr(x))
+                    .map(|x| self.direct_value(x))
                     .collect::<Result<Vec<_>, _>>()?
                     .join(", ");
                 if matches!(e.kind, E::Array(_)) {

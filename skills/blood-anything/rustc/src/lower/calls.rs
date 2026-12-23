@@ -159,7 +159,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 binding.to_owned()
             } else {
-                self.expr(arg)?
+                self.direct_value(arg)?
             };
             let actual = self.check.expr_ty(arg);
             let expected = self.check.expr_ty_adjusted(arg);

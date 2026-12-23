@@ -39,9 +39,12 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn associated_scalar(&self, id: DefId, expr: &Expr<'_>) -> Code {
         let args = self.check.node_args(expr.hir_id);
         let ty = self.check.expr_ty(expr);
-        let width = self
-            .scalar_width(ty)
-            .ok_or("unsupported associated scalar")?;
+        let width = if wide_int(ty) {
+            128
+        } else {
+            self.scalar_width(ty)
+                .ok_or("unsupported associated scalar")?
+        };
         if args.has_non_region_param()
             || args.has_escaping_bound_vars()
             || args.len() != self.tcx.generics_of(id).count()
@@ -56,6 +59,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let bits = value
             .try_to_bits(Size::from_bits(width))
             .ok_or("aggregate associated constant")?;
+        if wide_int(ty) {
+            return Ok(format!("({}u64, {}u64)", bits as u64, bits >> 64));
+        }
         self.render_scalar(ty, bits, width, &self.ty(ty)?)
     }
 

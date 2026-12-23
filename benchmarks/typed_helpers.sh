@@ -65,6 +65,7 @@ img="$src/image/src"
 } >> "$probe/src/main.rs"
 sed -n '/^const fn dec_digit(/,/^}/p; /^const fn hex_digit(/,/^}/p' "$src"/libm/libm/src/math/support/hex_float.rs >> "$probe/src/main.rs"
 math="$src/libm/libm/src/math"
+sed -n '/^const fn u128_ilog2(/,/^}/p' "$math/support/hex_float.rs" >> "$probe/src/main.rs"
 {
   echo 'use libm::support::{Float, FpResult, Int, IntTy, MinInt, Status};'
   for op in ceil floor trunc; do
