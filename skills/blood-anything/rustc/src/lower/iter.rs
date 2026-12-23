@@ -2,7 +2,7 @@ use super::*;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
-    fn bind_pattern(
+    pub(crate) fn bind_pattern(
         &mut self,
         pat: &'tcx Pat<'tcx>,
         base: &str,

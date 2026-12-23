@@ -203,6 +203,56 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .map_err(|_| "unreadable string constant")?;
             return string_literal(std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8")?);
         }
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && let ty::Slice(element) = inner.kind()
+            && let Some(width) = self.scalar_width(*element)
+            && !matches!(tcx.def_kind(id), hir::def::DefKind::Static { .. })
+        {
+            // The constant is a fat pointer in memory: an address whose bytes
+            // hold the offset into the target allocation, then the length.
+            let Ok(ConstValue::Indirect { alloc_id, offset }) = tcx.const_eval_poly(id) else {
+                return Err("indirect slice constant".into());
+            };
+            let word = tcx.data_layout.pointer_size();
+            let read = |alloc, start, size| match tcx.global_alloc(alloc) {
+                GlobalAlloc::Memory(memory) => memory
+                    .inner()
+                    .get_bytes_strip_provenance(&tcx, alloc_range(start, size))
+                    .map_err(|_| "unreadable slice constant"),
+                _ => Err("non-memory slice constant"),
+            };
+            let meta = self.decode(read(alloc_id, offset + word, word)?) as u64;
+            let (mut target, mut start) = (alloc_id, offset);
+            for _ in 0..4 {
+                let GlobalAlloc::Memory(memory) = tcx.global_alloc(target) else {
+                    break;
+                };
+                let Some(&next) = memory.inner().provenance().ptrs().get(&start) else {
+                    break;
+                };
+                // The provenance entry proves these bytes are an initialized
+                // address; the interpreter refuses to read them as integers.
+                let at = start.bytes_usize();
+                let raw = memory
+                    .inner()
+                    .inspect_with_uninit_and_ptr_outside_interpreter(at..at + word.bytes_usize());
+                let at = self.decode(raw) as u64;
+                (target, start) = (next.alloc_id(), Size::from_bytes(at));
+            }
+            let per = (width / 8) as usize;
+            let bytes = read(target, start, Size::from_bytes(meta * per as u64))?;
+            let mut elements = Vec::with_capacity(meta as usize);
+            for index in 0..meta as usize {
+                let chunk = &bytes[index * per..(index + 1) * per];
+                let suffix = if index == 0 && (element.is_integral() || element.is_char()) {
+                    self.ty(*element)?
+                } else {
+                    String::new()
+                };
+                elements.push(self.render_scalar(*element, self.decode(chunk), width, &suffix)?);
+            }
+            return Ok(format!("[{}]", elements.join(", ")));
+        }
         if self.scalar_width(ty).is_none() && self.array_shape(ty).is_none() {
             if !matches!(tcx.def_kind(id), hir::def::DefKind::Static { .. }) {
                 return self.scalar_struct(ty, Some(id));

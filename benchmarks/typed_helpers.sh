@@ -9,7 +9,14 @@ cp benchmarks/typed_vectors.rs "$probe/src/"
 cp benchmarks/typed_errors.rs "$probe/src/"
 cp benchmarks/typed_values.rs "$probe/src/"
 cp benchmarks/typed_traits.rs "$probe/src/"
-cp benchmarks/typed_floats.rs "$probe/src/"
+cp benchmarks/typed_floats.rs benchmarks/typed_kernels.rs "$probe/src/"
+for kind in "" f; do
+  for order in 0 1; do
+    echo "pub mod order$order {"
+    sed -n "/^const [PQ][RS][8532]:/,/^];/p; /^fn [pq][a-z]*(/,/^}/p" "$src/libm/libm/src/math/j$order$kind.rs"
+    echo '}'
+  done | sed 's/^fn/pub fn/; s/get_high_word(x)/((x.to_bits() >> 32) as u32)/' > "$probe/src/libm_j0$kind.rs"
+done
 {
   sed -n '/^pub(crate) trait NearestFrom</,/^impl_nearest_from/p' "$src"/image/src/primitive_sealed.rs
   echo 'pub trait FromPrimitive<T> { fn from_primitive(value: T) -> Self; }'
@@ -19,6 +26,9 @@ cp benchmarks/typed_floats.rs "$probe/src/"
   sample="$src"/image/src/imageops/sample.rs
   sed -n '/^pub struct GaussianBlurParameters {/,/^}/p; /^impl GaussianBlurParameters {/,/^}/p' "$sample" | sed 's/^    fn/    pub fn/; s/^    [xy]_axis/    pub &/; s/pub     /pub /'
   sed -n '/^fn mul3x3(/,/^}/p' "$src"/imageproc/src/geometric_transformations.rs
+  echo 'use std::ops::Mul;'
+  sed -n '/^enum TransformationClass {/,/^}/p; /^pub struct Projection {/,/^}/p; /^impl Mul<Projection> for Projection/,/^}/p' "$src"/imageproc/src/geometric_transformations.rs | sed 's/^enum/pub enum/; s/^    \([a-z]*: .*,\)$/    pub \1/'
+  sed -n '/^impl PartialEq for N {/,/^}/p' "$src"/json/src/number.rs
   alg="$src"/Rust/src
   sed -n '/^fn round_to_two_decimals(/,/^}/p' "$alg"/conversions/rectangular_to_polar.rs
   sed -n '/^fn round(/,/^}/p' "$alg"/financial/present_value.rs

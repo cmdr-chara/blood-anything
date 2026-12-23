@@ -1,6 +1,6 @@
 // Compare exact bits, or NaN with NaN, for functions built on float methods.
 #[allow(dead_code, unused_imports, clippy::all)]
-mod original {
+pub mod original {
     include!("float_helpers.rs");
 }
 use original::*;

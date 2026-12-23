@@ -35,6 +35,152 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_refmut_writeback_reread_after_match(self):
+        source = self.root / "writeback.rs"
+        source.write_text("""
+enum Exp {
+    Shifted(u32),
+    NoShift(()),
+}
+
+pub fn upd(x: u32) -> u32 {
+    let mut top = Exp::Shifted(x);
+    if x > 100 {
+        match top {
+            Exp::Shifted(ref mut v) => {
+                *v = x.wrapping_add(5);
+                *v = (*v).wrapping_sub(3);
+            }
+            Exp::NoShift(()) => {}
+        }
+    }
+    match top {
+        Exp::Shifted(v) => v,
+        Exp::NoShift(()) => 0,
+    }
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["upd"])
+        self.assertFalse(functions["upd"].get("todo"))
+
+    def test_writeback_tail_slices_and_panics(self):
+        source = self.root / "tails.rs"
+        source.write_text("""
+use std::collections::BTreeMap;
+enum Exp { Shifted(u32), NoShift(()) }
+fn value(e: Exp) -> u32 { match e { Exp::Shifted(v) => v, Exp::NoShift(()) => 0 } }
+pub fn unit_tail(x: u32) -> u32 {
+    let mut top = Exp::Shifted(x);
+    match top { Exp::Shifted(ref mut v) => { *v ^= 5; *v = (*v).wrapping_mul(3) } Exp::NoShift(()) => {} }
+    value(top)
+}
+pub fn value_tail(x: u32) -> u32 {
+    let mut top = Exp::Shifted(x);
+    let y = match top {
+        Exp::Shifted(ref mut v) => { *v ^= 5; { *v = (*v).wrapping_add(9); *v ^ 1 } }
+        Exp::NoShift(()) => 0,
+    };
+    value(top) ^ y.rotate_left(7)
+}
+const ALL: &[u32] = &[10, 20, 30, 40, 50];
+const TAIL: &[u32] = ALL.split_at(2).1;
+pub fn slices(x: u32) -> u32 { TAIL[(x % 3) as usize] + ALL[(x % 5) as usize] }
+pub fn element(x: u32) -> u32 { let a = [3u32, 5, 8, 13]; *a.get((x % 4) as usize).unwrap() }
+pub fn lookup(m: &BTreeMap<usize, u32>) -> u32 { *m.get(&1).unwrap() }
+fn bump(n: &mut u32) -> u32 { *n += 1; *n }
+pub fn formatted(x: u32) -> u32 { let mut n = x; if x == 7 { panic!("{}", bump(&mut n)) } n }
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(
+            report["verified_symbols"], ["unit_tail", "value_tail", "slices", "element"]
+        )
+        for name in ["lookup", "formatted"]:
+            self.assertTrue(functions[name]["todo"])
+
+    def test_refmut_writeback_rejects_alias_escape(self):
+        source = self.root / "writeback_bad.rs"
+        source.write_text("""
+enum Exp {
+    Shifted(u32),
+    NoShift(()),
+}
+
+pub fn escape(x: u32) -> u32 {
+    let mut top = Exp::Shifted(x);
+    match top {
+        Exp::Shifted(ref mut v) => {
+            let alias = &mut *v;
+            *alias = (*alias).wrapping_add(1);
+        }
+        Exp::NoShift(()) => {}
+    }
+    match top {
+        Exp::Shifted(v) => v,
+        Exp::NoShift(()) => 0,
+    }
+}
+""")
+        report, functions = self.translate(source, self.root / "port")
+        self.assertTrue(functions["escape"].get("todo"))
+
+    def test_refmut_writeback_rejects_scrutinee_read(self):
+        source = self.root / "writeback_read.rs"
+        source.write_text("""
+enum Exp {
+    Shifted(u32),
+    NoShift(()),
+}
+
+pub fn reads_top(x: u32) -> u32 {
+    let mut top = Exp::Shifted(x);
+    match top {
+        Exp::Shifted(ref mut v) => {
+            *v = (*v).wrapping_add(1);
+            let _again = match top {
+                Exp::Shifted(w) => w,
+                Exp::NoShift(()) => 0,
+            };
+        }
+        Exp::NoShift(()) => {}
+    }
+    match top {
+        Exp::Shifted(v) => v,
+        Exp::NoShift(()) => 0,
+    }
+}
+""")
+        report, functions = self.translate(source, self.root / "port")
+        self.assertTrue(functions["reads_top"].get("todo"))
+
+    def test_refmut_writeback_rejects_early_return(self):
+        source = self.root / "writeback_ret.rs"
+        source.write_text("""
+enum Exp {
+    Shifted(u32),
+    NoShift(()),
+}
+
+pub fn bails(x: u32) -> u32 {
+    let mut top = Exp::Shifted(x);
+    match top {
+        Exp::Shifted(ref mut v) => {
+            *v = (*v).wrapping_add(1);
+            if x == 7 {
+                return 0;
+            }
+        }
+        Exp::NoShift(()) => {}
+    }
+    match top {
+        Exp::Shifted(v) => v,
+        Exp::NoShift(()) => 0,
+    }
+}
+""")
+        report, functions = self.translate(source, self.root / "port")
+        self.assertTrue(functions["bails"].get("todo"))
+
     def test_derived_equality_with_signed_discriminants(self):
         source = self.root / "equality.rs"
         source.write_text("""

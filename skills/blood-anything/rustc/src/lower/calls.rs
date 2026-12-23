@@ -494,6 +494,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // A panic macro reaches a core::panicking call. It diverges in Rust,
+        // so an assertion that can never fall through is the exact behavior:
+        // reaching it crashes both sides. The trailing value is dead code
+        // that only satisfies Blood typing.
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::panicking::panic" | "std::rt::panic"
+        ) && let [message] = args
+            && let E::Lit(lit) = message.kind
+            && matches!(lit.node, LitKind::Str(..))
+        {
+            let target = self.check.expr_ty_adjusted(e);
+            let trap = format!("baTrap{}", e.hir_id.local_id.as_u32());
+            let mut lines = vec![
+                format!("let {trap} = 0u32"),
+                format!("assert ({trap} != {trap})"),
+            ];
+            if !target.is_unit() {
+                let Some(dummy) = scalar_default(target)
+                    .map(str::to_string)
+                    .or_else(|| self.plain_default(target))
+                else {
+                    return Err("panic in non-scalar position".into());
+                };
+                lines.push(dummy);
+            }
+            return Ok(block(&lines));
+        }
         // Only omit a literal diagnostic. Formatted arguments can invoke
         // user code or mutate state before unwinding.
         if tcx.is_lang_item(id, LangItem::PanicFmt)
@@ -607,6 +635,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let [arg] = args
             && self.is_option_unwrap(id)
         {
+            if let Some(element) = self.checked_get(arg)? {
+                return Ok(element);
+            }
             let recv = self.expr(arg)?;
             return self.unwrap_option(self.check.expr_ty(e), &recv);
         }
@@ -751,6 +782,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             &args.iter().collect::<Vec<_>>(),
             None,
         )
+    }
+
+    // slice.get(i).unwrap() and slice[i] trap on the same indices. Map lookups
+    // and range arguments share the method name but not that meaning.
+    fn checked_get(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        if let E::MethodCall(_, target, [index], _) = e.kind
+            && let Some(get) = self.check.type_dependent_def_id(e.hir_id)
+            && self.tcx.item_name(get).as_str() == "get"
+            && self.tcx.crate_name(get.krate).as_str() == "core"
+            && let ty::Ref(_, inner, _) = self.check.expr_ty_adjusted(target).kind()
+            && matches!(inner.kind(), ty::Slice(..))
+            && self.check.expr_ty(index) == self.tcx.types.usize
+        {
+            let array = self.expr(target)?;
+            return Ok(Some(format!("({array})[{}]", self.expr(index)?)));
+        }
+        Ok(None)
     }
 
     pub(super) fn is_option_unwrap(&self, id: DefId) -> bool {
@@ -1045,6 +1093,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.option_method(e, receiver, name, arg);
         }
         if option && self.is_option_unwrap(id) {
+            if let Some(element) = self.checked_get(receiver)? {
+                return Ok(element);
+            }
             let recv = self.expr(receiver)?;
             return self.unwrap_option(self.check.expr_ty(e), &recv);
         }
