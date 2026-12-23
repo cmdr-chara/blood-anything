@@ -61,7 +61,131 @@ fn either_or_both() {
     println!("}}");
 }
 
+#[allow(dead_code)]
+mod pixels {
+    include!("image_helpers.rs");
+
+    pub fn compare() {
+        println!("test \"Color sample widths\" {{");
+        for n in [0u8, 1, 2, 127, 128, 254, 255] {
+            println!(
+                "    assert u16_from_primitive_2({n}) == {}",
+                u16::from_primitive(n)
+            );
+        }
+        for n in [0u16, 1, 128, 129, 256, 257, 32767, 32768, 65534, 65535] {
+            println!(
+                "    assert u8_from_primitive_2({n}) == {}",
+                u8::from_primitive(n)
+            );
+        }
+        println!("}}");
+        for (width, height) in [(0, 0), (1, 0), (0, 255), (255, 128)] {
+            let entry = DirEntry {
+                width,
+                height,
+                color_count: 0,
+                reserved: 0,
+                num_color_planes: 1,
+                bits_per_pixel: 32,
+                image_length: 0,
+                image_offset: 0,
+            };
+            println!("test \"Icon {width} by {height}\" {{");
+            println!(
+                "    let entry = DirEntry {{ width: {width}, height: {height}, color_count: 0, reserved: 0, num_color_planes: 1, bits_per_pixel: 32, image_length: 0, image_offset: 0 }}"
+            );
+            println!(
+                "    assert codecs__ico__decoder__DirEntry_real_width(entry) == {}",
+                entry.real_width()
+            );
+            println!(
+                "    assert codecs__ico__decoder__DirEntry_real_height(entry) == {}",
+                entry.real_height()
+            );
+            println!("}}");
+        }
+        for e in [0, 1, 2, 127, 128, 255] {
+            let rgb = Rgbe8Pixel {
+                c: [1, 128, 255],
+                e,
+            }
+            .to_hdr();
+            println!("test \"HDR exponent {e}\" {{");
+            println!(
+                "    let rgb = codecs__hdr__decoder__Rgbe8Pixel_to_hdr(Rgbe8Pixel {{ c: [1, 128, 255], e: {e} }})"
+            );
+            for (i, value) in rgb.0.iter().enumerate() {
+                println!(
+                    "    assert rgb.field0[{i}].to_bits() == {}",
+                    value.to_bits()
+                );
+            }
+            println!("}}");
+        }
+        println!("test \"Rectangle boundaries\" {{");
+        for (x, y, width, height) in [
+            (0, 0, 8, 8),
+            (1, 1, 7, 7),
+            (0, 2, 8, 7),
+            (u32::MAX, 0, 1, 1),
+            (0, u32::MAX, 1, 1),
+        ] {
+            let rect = Rect {
+                x,
+                y,
+                width,
+                height,
+            };
+            println!(
+                "    assert math__rect__Rect_is_in_bounds(Rect {{ x: {x}, y: {y}, width: {width}, height: {height} }}, (8, 8)) == {}",
+                rect.is_in_bounds((8, 8))
+            );
+        }
+        println!("}}");
+        for (i, (width, height, original)) in [
+            (0, 100, ExtendedColorType::Rgb8),
+            (2, 3, ExtendedColorType::Rgb8),
+            (5, 7, ExtendedColorType::Cmyk8),
+            (5, 7, ExtendedColorType::Cmyk16),
+            (u32::MAX, u32::MAX, ExtendedColorType::Cmyk16),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let info = ImageInfo {
+                dimensions: (width, height),
+                color_type: ColorType::Rgb8,
+                original_color_type: original,
+                ycbcr_coefficients: [0.0; 3],
+            };
+            println!("test \"TIFF buffer {i}\" {{");
+            println!(
+                "    let info = ImageInfo {{ dimensions: ({width}, {height}), color_type: ColorType.Rgb8, original_color_type: ExtendedColorType.{original:?}, ycbcr_coefficients: [0.0f32, 0.0f32, 0.0f32] }}"
+            );
+            println!(
+                "    assert codecs__tiff__ImageInfo_total_bytes_buffer(info) == {}",
+                info.total_bytes_buffer()
+            );
+            println!("}}");
+        }
+        for (depth, width) in [(1, 8), (1, 5), (2, 4), (2, 3), (4, 2), (4, 1)] {
+            let input = [0u8, 127, 170, 255];
+            let bytes = expand_bits(depth, width, &input);
+            println!("test \"Packed {depth} by {width}\" {{");
+            println!("    let input: Vec<u8> = {input:?}");
+            println!("    let bytes = expand_bits({depth}, {width}, input)");
+            println!("    assert bytes.len() == {}", bytes.len());
+            for (i, byte) in bytes.iter().enumerate() {
+                println!("    assert bytes[{i}] == {byte}");
+            }
+            println!("}}");
+        }
+    }
+}
+
 fn colors() {
+    pixels::compare();
     use ArbitraryTuplType::*;
     println!("test \"PNM tuple names\" {{");
     for (variant, value) in [
@@ -85,6 +209,10 @@ fn colors() {
         L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16, L32F, La32F, Rgb32F, Rgba32F,
     ] {
         println!("test \"Color {color:?}\" {{");
+        println!(
+            "    assert color__ColorType_bits_per_pixel(.{color:?}) == {}",
+            color.bits_per_pixel()
+        );
         println!(
             "    assert color__ColorType_bytes_per_pixel(.{color:?}) == {}",
             color.bytes_per_pixel()
@@ -713,6 +841,33 @@ where
 }
 
 fn floats() {
+    println!("test \"Binary logarithm\" {{");
+    for x in [
+        0.0f64,
+        -0.0,
+        f64::from_bits(1),
+        f64::MIN_POSITIVE,
+        0.5,
+        1.0,
+        1.5,
+        2.0,
+        3.0,
+        10.0,
+        f64::MAX,
+        f64::INFINITY,
+    ] {
+        let bits = x.to_bits();
+        for (name, result) in [
+            ("log2", libm::log2(x)),
+            ("libm_helper__Libm_f64__log2", libm::Libm::<f64>::log2(x)),
+        ] {
+            println!(
+                "    assert {name}(f64.from_bits({bits})).to_bits() == {}",
+                result.to_bits()
+            );
+        }
+    }
+    println!("}}");
     use libm::support::{DFloat, Float, HFloat};
     println!("test \"float bit conversions\" {{");
     for x in [-0.0f32, f32::from_bits(1), f32::MAX, f32::INFINITY] {

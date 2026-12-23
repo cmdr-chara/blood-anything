@@ -19,13 +19,13 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 17.64% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,515 bodies (82.36%) as TODOs, including callers of blocked functions. `regex` generated only the private byte search and its helper.
+**The experimental driver generated 17.82% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,503 bodies (82.18%) as TODOs, including callers of blocked functions. `regex` generated only the private byte search and its helper.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **33,827 Rust/Blood comparisons passed on 480 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **33,917 Rust/Blood comparisons passed on 492 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 321 | 1,016 | 24.01% |
+| Rust | 1,337 | 322 | 1,015 | 24.08% |
 | imageproc | 504 | 72 | 432 | 14.29% |
 | itertools | 914 | 48 | 866 | 5.25% |
 | itoa | 26 | 1 | 25 | 3.85% |
@@ -33,13 +33,13 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | regex | 311 | 2 | 309 | 0.64% |
 | log | 81 | 23 | 58 | 28.40% |
 | json | 1,009 | 29 | 980 | 2.87% |
-| image | 1,441 | 144 | 1,297 | 9.99% |
-| libm | 1,033 | 517 | 516 | 50.05% |
-| **Total** | **6,696** | **1,181** | **5,515** | **17.64%** |
+| image | 1,441 | 153 | 1,288 | 10.62% |
+| libm | 1,033 | 519 | 514 | 50.24% |
+| **Total** | **6,696** | **1,193** | **5,503** | **17.82%** |
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
-On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unavailable declarations (2,810), unsupported types (449), generic types (419), callers of blocked functions (314) and unsupported integer widths (214). For example, the generated code lacks representations of `image::ImageError`, `serde_json::Value` and the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
+On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unavailable declarations (2,799), unsupported types (449), generic types (421), callers of blocked functions (314) and unsupported integer widths (214). For example, the generated code lacks representations of `image::ImageError`, `serde_json::Value` and the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
 
 Follow the [typed setup](../skills/blood-anything/references/automation.md#typed-rust-translation) and check out each pinned revision under `../clones/<basename>`. Review the crates before running Cargo. Dependency resolution, platform and active features can change the counts.
 
@@ -55,7 +55,7 @@ done
 
 ### Runtime comparisons in Cargo packages
 
-The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The 287 tests compare 4,941 results. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes.
+The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The 318 tests compare 5,031 results. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes.
 
 The text and collection tests compare 156 letter shifts, six Morse fragments, four XOR vectors and one complete character table. Two depreciation functions each receive six inputs, checking error variants and every returned float by its bits. The disjoint set constructors in TheAlgorithms/Rust and `imageproc` each receive four sizes, including zero. Each returned collection counts once. Together these nine functions account for 187 comparisons.
 
@@ -73,6 +73,8 @@ The `step_by` tests compare 256 primality checks, 12 lists of primes and 10 siev
 
 Seven move-to-front encodings check the byte sequence after repeated removals and insertions, including text outside the initial character table. Nine upper bounds exercise amicable number searches and compare the complete list of pairs or its absence.
 
+Primitive conversions exercise 17 color sample conversions, eight icon dimensions, six HDR pixels, five rectangle bounds, five TIFF buffer sizes and six packed scanlines. Each HDR comparison checks all three channels by their bits. Seven palindrome inputs compare complete prefix tables. Twelve inputs each exercise `libm::log2` and its wrapper, including both signed zeros and the smallest positive subnormal.
+
 The shared text tests compare all seven weekday names and seven hexadecimal inputs, including invalid digits. They check eight PNM tuple names in `image`. In `log` they compare three complete default metadata values and five calls each to the level getter, target getter and null logger.
 
 The string mutation tests compare eight move-to-front decodings and eight Base64 encodings, including one input containing every byte. Ten numbers each exercise Base85 digit generation and hexadecimal conversion. Six padding cases check insertion at the start of a string, including a two-byte character. Each complete string counts as one comparison.
@@ -83,7 +85,7 @@ The `regex` probe compiles the original private `find_byte` module with `perf-li
 
 The private `libm` decimal and hexadecimal digit decoders and the `serde_json` hexadecimal decoder cover all 256 byte inputs each. The 64 floating-point tuple comparisons cover `frexp`, `remainder` and their `Libm` wrappers at both widths. Each of the eight functions runs on eight inputs, including signed zeros and the smallest positive subnormal. Each returned tuple counts once.
 
-The unit conversion tests compare 32 energy and volume conversions bit for bit. Four rectangular and square matrices exercise `snail`, counting each full spiral as one result. A separate 4×1 case underflows in both debug Rust and Blood and is excluded from the count. The `image` tests compare four color properties on 12 variants and all eight EXIF orientations.
+The unit conversion tests compare 32 energy and volume conversions bit for bit. Four rectangular and square matrices exercise `snail`, counting each full spiral as one result. A separate 4×1 case underflows in both debug Rust and Blood and is excluded from the count. The `image` tests compare five color properties on 12 variants and all eight EXIF orientations.
 
 The iterator cases cover 17 inputs each for `mae_loss`, `mse_loss`, `classify`, `payback`, Lagrange interpolation and counting sort. A sorted array counts as one result. Four forest configurations exercise `imageproc`’s `num_trees`. The `log` tests compare both maximum levels, 60 cross-type equality results, 22 severity changes, five conversions to filters and six conversions to optional levels. They also compare all 11 string representations and parse 24 inputs each as a level and a filter, including case variations, invalid names and Unicode. The driver reads discriminants from rustc, including explicit values and signed representations. The `serde_json` tests compare 50 results from eight `Number` methods, including the signed integer boundary, negative zero, infinities and NaN.
 
@@ -117,7 +119,7 @@ for name in itertools imageproc image regex Rust libm log json; do
 done
 ~~~
 
-The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. One test checks `is_nonfinite` on 32 inputs and `format_nonfinite` on the 16 infinities and NaNs across `f32` and `f64`. Four tests compare the mantissa and exponent returned by `f2d` on 1,019 nonzero inputs spanning every finite binary32 exponent and four significand patterns. These two packages account for 28,625 of the 33,827 comparisons.
+The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. One test checks `is_nonfinite` on 32 inputs and `format_nonfinite` on the 16 infinities and NaNs across `f32` and `f64`. Four tests compare the mantissa and exponent returned by `f2d` on 1,019 nonzero inputs spanning every finite binary32 exponent and four significand patterns. These two packages account for 28,625 of the 33,917 comparisons.
 
 ~~~sh
 set -e

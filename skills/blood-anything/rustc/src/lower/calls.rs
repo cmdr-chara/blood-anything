@@ -4,6 +4,16 @@ use hir::def::DefKind;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    fn primitive_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
+        let scalar = |ty: Ty<'tcx>| ty.is_numeric() || ty.is_bool() || ty.is_char();
+        if !scalar(self.check.expr_ty(arg)) || !scalar(dest) {
+            return false;
+        }
+        self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+            self.tcx.is_diagnostic_item(sym::From, tr) || self.tcx.is_diagnostic_item(sym::Into, tr)
+        })
+    }
+
     pub(super) fn resolve(&self, id: DefId, site: hir::HirId) -> DefId {
         if self.tcx.trait_of_assoc(id).is_some() {
             let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
@@ -307,6 +317,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("{name}{variant} {{ {} }}", fields.join(", ")));
         }
+        if let [arg] = args
+            && self.primitive_conversion(id, arg, self.check.expr_ty(e))
+        {
+            return self.scalar_conversion(arg, self.check.expr_ty(e));
+        }
         if let [receiver, operands @ ..] = args
             && let Some(integer) = self.integer_impl(id)
         {
@@ -502,6 +517,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = name.as_str();
         let ty = self.check.expr_ty(receiver).peel_refs();
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
+        if args.is_empty() && self.primitive_conversion(id, receiver, self.check.expr_ty(e)) {
+            return self.scalar_conversion(receiver, self.check.expr_ty(e));
+        }
         if let Some(tr) = dynamic(ty) {
             return self.dispatch(tr, id, &all, false);
         }

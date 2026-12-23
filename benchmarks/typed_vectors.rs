@@ -396,6 +396,23 @@ fn primes() {
 }
 
 pub fn compare() {
+    for (i, text) in ["a", "aba", "abc", "ababaca", "aaaa", "é水é", "aéa水"]
+        .iter()
+        .enumerate()
+    {
+        let original: Vec<_> = text.chars().collect();
+        let reversed: Vec<_> = original.iter().copied().rev().collect();
+        let suffix = compute_suffix(&original);
+        let expected = compute_prefix_match(&original, &reversed, &suffix);
+        println!("test \"Palindrome prefix {i}\" {{");
+        let codes = |v: &[char]| v.iter().map(|&ch| u32::from(ch)).collect::<Vec<_>>();
+        println!("    let a: Vec<u32> = {:?}", codes(&original));
+        println!("    let b: Vec<u32> = {:?}", codes(&reversed));
+        println!("    let s: Vec<u64> = {suffix:?}");
+        println!("    let result = compute_prefix_match(a, b, s)");
+        vector("result", &expected);
+        println!("}}");
+    }
     string_edits();
     vector_edits();
     primes();

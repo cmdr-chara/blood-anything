@@ -536,6 +536,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         false
     }
 
+    fn scalar_conversion(&mut self, arg: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+        let source = self.check.expr_ty(arg);
+        let target = self.ty(dest)?;
+        let value = self.expr(arg)?;
+        if source.is_bool() && dest.is_numeric() {
+            let suffix = if dest.is_floating_point() {
+                format!(".0{target}")
+            } else {
+                target
+            };
+            return Ok(format!("(if {value} {{ 1{suffix} }} else {{ 0{suffix} }})"));
+        }
+        let source = self.ty(source)?;
+        if target == source {
+            return Ok(value);
+        }
+        // A method receiver supplies no type context for e.g. -1 as u64.
+        Ok(block(&[
+            format!("let baCast: {source} = {value}"),
+            format!("baCast.to_{target}()"),
+        ]))
+    }
+
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(e);
         if crate::types::shared_str(self.check.expr_ty_adjusted(e))
@@ -748,28 +771,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Cast(x, _) if ty.is_integral() && self.check.expr_ty(x).is_enum() => {
                 self.enum_cast(x, ty)
             }
-            E::Cast(x, _) if ty.is_integral() && self.check.expr_ty(x).is_bool() => {
-                let target = self.ty(ty)?;
-                Ok(format!(
-                    "(if {} {{ 1{target} }} else {{ 0{target} }})",
-                    self.expr(x)?
-                ))
-            }
             E::Cast(x, _)
                 if (ty.is_numeric() && self.check.expr_ty(x).is_numeric())
+                    || (ty.is_integral() && self.check.expr_ty(x).is_bool())
                     || (ty.is_integral() && self.check.expr_ty(x).is_char())
                     || (ty.is_char() && self.check.expr_ty(x) == self.tcx.types.u8) =>
             {
-                let value = self.expr(x)?;
-                let source = self.ty(self.check.expr_ty(x))?;
-                if self.ty(ty)? == source {
-                    return Ok(value);
-                }
-                // A method receiver supplies no type context for e.g. -1 as u64.
-                Ok(block(&[
-                    format!("let baCast: {source} = {value}"),
-                    format!("baCast.to_{}()", self.ty(ty)?),
-                ]))
+                self.scalar_conversion(x, ty)
             }
             E::Array(xs) | E::Tup(xs) => {
                 let values = xs

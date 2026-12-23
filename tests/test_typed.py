@@ -1905,6 +1905,36 @@ fn mutable(x: &mut [i32]) -> Option<usize> {
         for name in ["shared", "mutable"]:
             self.assertTrue(items[name]["todo"], name)
 
+    def test_primitive_from_and_into(self):
+        source = self.root / "conversions.rs"
+        source.write_text("""
+pub fn ordering(n: u8) -> u64 {
+    let mut seq = 1u64;
+    let wide = ({ seq += 1; u64::from })({ seq *= 3; n });
+    let again: u64 = { seq += 1; n }.into();
+    wide + again + seq
+}
+pub fn flags(n: i32) -> f64 {
+    f64::from(n) + f64::from(n > 0) + f64::from(f32::from(n < 0))
+}
+pub fn code(n: u8) -> u32 {
+    u32::from(char::from(n)) + Into::<u32>::into(n % 2 == 0)
+}
+mod local {
+    pub trait Different { fn from(n: u8) -> u32; fn into(self) -> u32; }
+    impl Different for u8 {
+        fn from(n: u8) -> u32 { (n as u32) + 10 }
+        fn into(self) -> u32 { (self as u32) + 20 }
+    }
+}
+pub fn custom(n: u8) -> u32 {
+    use local::Different;
+    <u8 as Different>::from(n) + Different::into(n)
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_samples"], 128)
+
     def test_immutable_text_snapshots(self):
         source = self.root / "borrowed.rs"
         source.write_text("""

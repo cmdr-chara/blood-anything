@@ -11,6 +11,26 @@ sed -n '/^pub enum ArbitraryTuplType {/,/^}/p; /^impl ArbitraryTuplType {/,/^}/p
 sed -n '/^pub fn binary_count_trailing_zeros_bitwise(/,/^}/p' "$src"/Rust/src/bit_manipulation/binary_count_trailing_zeros.rs >> "$probe/src/main.rs"
 sed -n '/^fn initialize_z_array_from_previous_match(/,/^}/p' "$src"/Rust/src/string/z_algorithm.rs >> "$probe/src/main.rs"
 alg="$src/Rust/src"
+sed -n '/^pub fn compute_suffix(/,/^}/p; /^pub fn compute_prefix_match(/,/^}/p' "$alg/string/shortest_palindrome.rs" >> "$probe/src/typed_vectors.rs"
+img="$src/image/src"
+{
+  echo 'use image::{ColorType, ExtendedColorType, Rgb};'
+  sed -n '/^pub trait FromPrimitive</,/^}/p; /^impl FromPrimitive<u8> for u16 {/,/^}/p; /^impl FromPrimitive<u16> for u8 {/,/^}/p' "$img/color.rs"
+  sed -n '/^pub(crate) fn expand_bits(/,/^}/p' "$img/utils/mod.rs"
+  sed -n '/^pub(crate) struct Rgbe8Pixel {/,/^}/p; /^impl Rgbe8Pixel {/,/^}/p' "$img/codecs/hdr/decoder.rs"
+  sed -n '/^struct DirEntry {/,/^}/p' "$img/codecs/ico/decoder.rs"
+  echo 'impl DirEntry {'
+  sed -n '/^    fn real_width(/,/^    }/p; /^    fn real_height(/,/^    }/p' "$img/codecs/ico/decoder.rs"
+  echo '}'
+  sed -n '/^struct ImageInfo {/,/^}/p' "$img/codecs/tiff.rs"
+  echo 'impl ImageInfo {'
+  sed -n '/^    fn total_bytes_buffer(/,/^    }/p' "$img/codecs/tiff.rs"
+  echo '}'
+  sed -n '/^pub struct Rect {/,/^}/p' "$img/math/rect.rs"
+  echo 'impl Rect {'
+  sed -n '/^    fn is_in_bounds(/,/^    }/p' "$img/math/rect.rs"
+  echo '}'
+} > "$probe/src/image_helpers.rs"
 {
   sed -n '/^fn echelon(/,/^}/p; /^fn eliminate(/,/^}/p' "$alg/math/gaussian_elimination.rs"
   sed -n '/^fn update_sieve(/,/^}/p' "$alg/math/sieve_of_eratosthenes.rs"
