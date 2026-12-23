@@ -855,12 +855,54 @@ fn json_numbers() {
     }
 }
 
+mod typed_vectors;
+
 fn levels() {
     let level = log::Level::max();
     let filter = log::LevelFilter::max();
     println!("test \"Maximum logging levels\" {{");
     println!("    assert match Level_max() {{ .{level:?} => true, _ => false }}");
     println!("    assert match LevelFilter_max() {{ .{filter:?} => true, _ => false }}");
+    println!("}}");
+    println!("test \"Severity steps and cross-type comparisons\" {{");
+    for level in log::Level::iter() {
+        let up = level.increment_severity();
+        let down = level.decrement_severity();
+        println!(
+            "    assert match Level_increment_severity(Level.{level:?}) {{ .{up:?} => true, _ => false }}"
+        );
+        println!(
+            "    assert match Level_decrement_severity(Level.{level:?}) {{ .{down:?} => true, _ => false }}"
+        );
+        for filter in log::LevelFilter::iter() {
+            println!(
+                "    assert Level_eq(Level.{level:?}, LevelFilter.{filter:?}) == {}",
+                level == filter
+            );
+            println!(
+                "    assert LevelFilter_eq(LevelFilter.{filter:?}, Level.{level:?}) == {}",
+                filter == level
+            );
+        }
+    }
+    for filter in log::LevelFilter::iter() {
+        let up = filter.increment_severity();
+        let down = filter.decrement_severity();
+        println!(
+            "    assert match LevelFilter_increment_severity(LevelFilter.{filter:?}) {{ .{up:?} => true, _ => false }}"
+        );
+        println!(
+            "    assert match LevelFilter_decrement_severity(LevelFilter.{filter:?}) {{ .{down:?} => true, _ => false }}"
+        );
+        let call = format!("LevelFilter_to_level(LevelFilter.{filter:?})");
+        if let Some(level) = filter.to_level() {
+            println!(
+                "    assert match {call} {{ .Some(x) => match x {{ .{level:?} => true, _ => false }}, .None => false }}"
+            );
+        } else {
+            println!("    assert {call}.is_none()");
+        }
+    }
     println!("}}");
 }
 
@@ -907,6 +949,7 @@ fn main() {
             ordering();
             sets::constructors();
             text_and_bytes();
+            typed_vectors::compare();
             schedules();
         }
         Some("libm") => integers(),

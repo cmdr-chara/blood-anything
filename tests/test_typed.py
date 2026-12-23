@@ -919,6 +919,69 @@ pub fn checked_product(x: i16, y: i16) -> i16 { x.checked_mul(y).unwrap_or(17) }
         self.assertEqual(report["blocked"], 0)
         self.assertEqual(report["verified_samples"], 384)
 
+    def test_enum_discriminants(self):
+        source = self.root / "tags.rs"
+        source.write_text("""
+#[repr(i8)]
+#[derive(Clone, Copy)]
+enum Tag { Negative = -128, Next, Positive = 127 }
+#[repr(u16)]
+enum Code { High = 65535, Low = 256 }
+pub fn signed(x: u32) -> i64 {
+    let tag = match x % 3 { 0 => Tag::Negative, 1 => Tag::Next, _ => Tag::Positive };
+    tag as i64 + (tag as u32) as i64
+}
+pub fn narrow(x: u32) -> i32 {
+    let mut calls = 0;
+    let value = ({ calls += 1; if x > 0 { Code::High } else { Code::Low } }) as i8;
+    calls * 10 + value as i32
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["signed", "narrow"])
+        self.assertEqual(report["verified_samples"], 64)
+
+    def test_for_each_captured_state(self):
+        source = self.root / "each.rs"
+        source.write_text("""
+pub fn ordered(n: u32) -> u32 {
+    let mut out = 0;
+    (0..(n % 9)).filter(|x| x % 2 == 0).for_each(|x| out = 10 * out + x + 1);
+    out
+}
+pub fn indexed(n: u32) -> u32 {
+    let mut out = n;
+    [0u32, 1, 42].iter().enumerate().for_each(|(i, &x)| {
+        out = out.wrapping_mul(5).wrapping_add(x + i as u32);
+    });
+    out
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["ordered", "indexed"])
+        self.assertEqual(report["verified_samples"], 64)
+
+    def test_vector_literal_evaluation(self):
+        source = self.root / "vector.rs"
+        source.write_text("""
+pub fn order(x: u32) -> u32 {
+    let mut step = 0;
+    let v = vec![{step += 1; step}, {step *= 2; step}, {step += 1; x ^ step}];
+    step * 100 + v[0] * 10 + v[1] + (v[2] ^ x)
+}
+pub fn single(x: u32) -> u32 {
+    let mut empty: Vec<u32> = vec![];
+    let v = vec![x];
+    empty.push(v[0]);
+    empty[0]
+}
+pub fn boxed(x: u32) -> Vec<u32> { vec![x].into_boxed_slice().into_vec() }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["order", "single"])
+        self.assertEqual(report["verified_samples"], 64)
+        self.assertTrue(items["boxed"]["todo"])
+
     def test_scalar_collections_and_unicode(self):
         source = self.root / "scalars.rs"
         source.write_text(r"""

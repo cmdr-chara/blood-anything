@@ -371,6 +371,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut setup = Vec::new();
         let before_args = name == "fold" || self.captures_by_value(args);
         let (source, _) = self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)?;
+        if let ("for_each", [callback]) = (name, args) {
+            steps.push(self.closure(callback, &[&item], &mut setup)?);
+            setup.push(format!("for {binder} in {source} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         let ty = self.ty(self.check.expr_ty(e))?;
         let mut captures = Vec::new();
         let (init, update) = match (name, args) {

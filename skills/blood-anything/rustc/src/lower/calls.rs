@@ -251,6 +251,32 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // The pinned vec! expansion writes the entire array into a fresh
+        // uninitialized box, then immediately converts that box to a vector.
+        if !id.is_local()
+            && tcx.item_name(id).as_str() == "box_assume_init_into_vec_unsafe"
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && let Some(mac) = e.span.ctxt().outer_expn_data().macro_def_id
+            && mac.krate == id.krate
+            && tcx.item_name(mac).as_str() == "vec"
+            && let [boxed] = args
+            && let E::Call(write, [storage, array]) = boxed.kind
+            && let E::Call(new, []) = storage.kind
+            && let E::Array(_) = array.kind
+            && let ty::FnDef(write_id, _) = *self.check.expr_ty(write).kind()
+            && let ty::FnDef(new_id, _) = *self.check.expr_ty(new).kind()
+            && write_id.krate == id.krate
+            && new_id.krate == id.krate
+            && tcx.item_name(write_id).as_str() == "write_box_via_move"
+            && tcx.item_name(new_id).as_str() == "new_uninit"
+        {
+            let vector = self.unique_local(format!("baVec{}", e.hir_id.local_id.as_u32()));
+            let ty = self.ty(self.check.expr_ty(e))?;
+            return Ok(block(&[
+                format!("let {vector}: {ty} = {}", self.expr(array)?),
+                vector,
+            ]));
+        }
         if matches!(tcx.def_kind(id), DefKind::Ctor(..)) {
             let parent = tcx.parent(id);
             if let [arg] = args {

@@ -688,6 +688,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("{}.{name}", self.expr(x)?))
             }
             E::Index(x, index, _) => Ok(format!("{}[{}]", self.expr(x)?, self.expr(index)?)),
+            E::Cast(x, _) if ty.is_integral() && self.check.expr_ty(x).is_enum() => {
+                self.enum_cast(x, ty)
+            }
             E::Cast(x, _) if ty.is_integral() && self.check.expr_ty(x).is_bool() => {
                 let target = self.ty(ty)?;
                 Ok(format!(

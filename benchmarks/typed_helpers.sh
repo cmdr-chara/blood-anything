@@ -5,10 +5,15 @@ src=$1
 probe=$2
 mkdir -p "$probe/src"
 cp benchmarks/typed_generics.rs "$probe/src/main.rs"
+cp benchmarks/typed_vectors.rs "$probe/src/"
 cp "$src"/regex/src/find_byte.rs "$probe/src/"
 sed -n '/^pub fn binary_count_trailing_zeros_bitwise(/,/^}/p' "$src"/Rust/src/bit_manipulation/binary_count_trailing_zeros.rs >> "$probe/src/main.rs"
 sed -n '/^fn initialize_z_array_from_previous_match(/,/^}/p' "$src"/Rust/src/string/z_algorithm.rs >> "$probe/src/main.rs"
 alg="$src/Rust/src"
+{
+  sed -n '/^fn echelon(/,/^}/p' "$alg/math/gaussian_elimination.rs"
+  sed -n '/^fn build_partial_match_table(/,/^}/p; /^fn find_pattern(/,/^}/p' "$alg/string/knuth_morris_pratt.rs"
+} >> "$probe/src/typed_vectors.rs"
 {
   sed -n '/^fn is_asc_arr</,/^}/p' "$alg/searching/binary_search.rs"
   sed -n '/^fn is_asc_arr</,/^}/p' "$alg/searching/ternary_search.rs" | sed 's/fn is_asc_arr/fn ternary_asc/'

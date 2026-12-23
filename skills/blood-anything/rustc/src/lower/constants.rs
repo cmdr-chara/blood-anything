@@ -4,6 +4,35 @@ use rustc_middle::mir::ConstValue;
 use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
 
 impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn enum_cast(&mut self, value: &'tcx Expr<'tcx>, target: Ty<'tcx>) -> Code {
+        let source = self.check.expr_ty(value);
+        let def = source.ty_adt_def().ok_or("enum cast")?;
+        if !def.did().is_local() || def.variants().is_empty() || def.all_fields().next().is_some() {
+            return Err(format!("unsupported enum cast from {source}"));
+        }
+        self.ty(source)?;
+        let suffix = self.ty(target)?;
+        let (dest, _) = target.int_size_and_signed(self.tcx);
+        let mut arms = Vec::new();
+        for (index, discr) in def.discriminants(self.tcx) {
+            // Widen a signed repr before truncating to the requested width.
+            let (repr, signed) = discr.ty.int_size_and_signed(self.tcx);
+            let bits = if signed {
+                repr.sign_extend(discr.val) as u128
+            } else {
+                discr.val
+            };
+            let literal = self.render_scalar(target, dest.truncate(bits), dest.bits(), &suffix)?;
+            let variant = ident(def.variant(index).name);
+            arms.push(format!(".{variant} => {literal}"));
+        }
+        Ok(format!(
+            "(match {} {{ {} }})",
+            self.expr(value)?,
+            arms.join(", ")
+        ))
+    }
+
     // rustc evaluates numeric and boolean constants exactly. Integers inline
     // as decimal literals; floats round-trip through their bit pattern so
     // negative zero, infinities and NaN payloads survive the translation.
