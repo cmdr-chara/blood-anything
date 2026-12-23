@@ -1946,6 +1946,7 @@ fn json_numbers() {
 }
 
 mod typed_vectors;
+mod typed_errors;
 
 fn levels() {
     for (i, (constructor, builder)) in [
@@ -2173,6 +2174,53 @@ fn buffer_sizes<T: Clone + Default>(prefix: &str, new: T) {
     println!("}}");
 }
 
+fn winning_lines() {
+    use Players::*;
+    let mut boards = vec![
+        [Blank; 9],
+        [
+            PlayerX, PlayerO, PlayerX, PlayerX, PlayerO, PlayerO, PlayerO, PlayerX, PlayerX,
+        ],
+    ];
+    for side in [PlayerX, PlayerO] {
+        for line in [
+            [0, 1, 2],
+            [3, 4, 5],
+            [6, 7, 8],
+            [0, 3, 6],
+            [1, 4, 7],
+            [2, 5, 8],
+            [0, 4, 8],
+            [2, 4, 6],
+        ] {
+            let mut board = [Blank; 9];
+            for square in line {
+                board[square] = side;
+            }
+            boards.push(board);
+        }
+    }
+    for (i, squares) in boards.into_iter().enumerate() {
+        let board: Vec<_> = squares.chunks(3).map(<[Players]>::to_vec).collect();
+        let rows = board
+            .iter()
+            .map(|row| {
+                let cells = row.iter().map(|p| format!(".{p:?}")).collect::<Vec<_>>();
+                format!("[{}]", cells.join(", "))
+            })
+            .collect::<Vec<_>>();
+        println!("test \"Winning lines {i}\" {{");
+        println!("    let board: Vec<Vec<Players>> = [{}]", rows.join(", "));
+        for side in [Blank, PlayerX, PlayerO] {
+            println!(
+                "    assert win_check(.{side:?}, board) == {}",
+                win_check(side, &board)
+            );
+        }
+        println!("}}");
+    }
+}
+
 fn ordered_searches() {
     use the_algorithms_rust::searching::{
         binary_search, binary_search_rec, exponential_search, fibonacci_search,
@@ -2396,9 +2444,13 @@ fn main() {
             points();
             forest::constructors();
         }
-        Some("image") => colors(),
+        Some("image") => {
+            colors();
+            typed_errors::image_errors::compare();
+        }
         Some("regex") => byte_search(),
         Some("Rust") => {
+            winning_lines();
             ordered_searches();
             comparison_results();
             checked_algorithms();
@@ -2417,6 +2469,7 @@ fn main() {
         Some("log") => levels(),
         Some("json") => {
             json_numbers();
+            typed_errors::json_errors::compare();
             for shift in [0, 4] {
                 println!("test \"hex table shift {shift}\" {{");
                 println!("    let expected: [i16; 256] = {:?}", build_hex_table(shift));

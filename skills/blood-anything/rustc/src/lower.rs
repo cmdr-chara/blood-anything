@@ -12,6 +12,7 @@ use hir::{
 };
 use rustc_ast::LitKind;
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
+use rustc_middle::ty::util::IntTypeExt;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use std::collections::HashMap;
 
@@ -775,6 +776,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(e);
+        if ty.is_box() && self.check.expr_ty_adjusted(e).is_box() {
+            self.ty(self.check.expr_ty_adjusted(e))?;
+        }
         if wide_int(ty)
             && !matches!(e.kind, E::Block(..) | E::If(..) | E::Match(..))
             && e.hir_id
@@ -835,6 +839,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Path(ref path) => self.path(e, path),
             E::DropTemps(x) | E::AddrOf(_, _, x) | E::Use(x, _) => self.expr(x),
             E::Unary(UnOp::Deref, x) if self.check.expr_ty(x).is_ref() => self.expr(x),
+            E::Unary(UnOp::Deref, x) if self.check.expr_ty(x).is_box() => {
+                self.ty(self.check.expr_ty(x))?;
+                self.expr(x)
+            }
             E::Unary(UnOp::Deref, _) => Err("overloaded dereference".into()),
             E::Unary(op, x) => {
                 let op = if op == UnOp::Not && ty.is_integral() {
@@ -846,6 +854,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Binary(op, x, y) => {
                 let left = self.check.expr_ty(x);
+                if matches!(op.node.as_str(), "==" | "!=")
+                    && left == self.check.expr_ty(y)
+                    && let Some(def) = left.ty_adt_def()
+                    && def.is_enum()
+                    && def.all_fields().next().is_none()
+                    && !wide_int(def.repr().discr_type().to_ty(self.tcx))
+                    && left.is_structural_eq_shallow(self.tcx)
+                {
+                    let lhs = self.enum_cast(x, self.tcx.types.u64)?;
+                    let rhs = self.enum_cast(y, self.tcx.types.u64)?;
+                    return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
+                }
                 if wide_int(left)
                     && op.node.is_comparison()
                     && left == self.check.expr_ty(y)

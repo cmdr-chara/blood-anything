@@ -35,6 +35,65 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_derived_equality_with_signed_discriminants(self):
+        source = self.root / "equality.rs"
+        source.write_text("""
+#[derive(Clone, Copy, PartialEq)]
+#[repr(i16)]
+enum Value { Low = -7, High = 300 }
+enum Custom { Same, Other }
+impl PartialEq for Custom { fn eq(&self, _: &Self) -> bool { true } }
+fn choice(x: i32) -> Value { if x > 0 { Value::High } else { Value::Low } }
+pub fn compare(x: i32) -> i32 {
+    let mut v = x % 9;
+    let a = { v += 1; choice(v) } == { v *= 2; choice(v - 3) };
+    let b = choice(v) != Value::Low;
+    v + a as i32 + 3 * b as i32
+}
+fn custom() -> bool { Custom::Same == Custom::Other }
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["compare"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertEqual(functions["custom"]["todo"], "overloaded binary operation")
+
+    def test_boxed_errors_and_recursive_layouts(self):
+        source = self.root / "boxed.rs"
+        source.write_text("""
+enum Code { Number(i32), Io(std::io::Error), Message(Box<str>) }
+struct Detail { code: Code, line: i32 }
+struct Failure { detail: Box<Detail> }
+fn line(f: &Failure) -> i32 { f.detail.line }
+pub fn boxed(x: i32) -> i32 {
+    let mut n = x % 7;
+    let f = Failure { detail: Box::new(Detail {
+        code: Code::Number(x), line: { n += 1; n }
+    }) };
+    line(&f) + *Box::new(n)
+}
+fn passthrough(f: Failure) -> Failure { f }
+fn inspect(err: std::io::Error) -> bool { err.raw_os_error().is_some() }
+struct Node { edge: Option<Box<Edge>> }
+struct Edge { node: Node }
+fn recursive() -> Node { Node { edge: None } }
+""")
+        out = self.root / "port"
+        report, functions = self.translate(source, out, "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["boxed"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertTrue(functions["recursive"]["todo"])
+        self.assertTrue(functions["inspect"]["todo"])
+        (out / "handle_test.blood").write_text("""
+namespace baport
+test "External error identity" {
+    let code = Code.Io { field0: BaOpaqueIoError { handle: 123 } }
+    let f = Failure { detail: Detail { code: code, line: 42 } }
+    let copy = passthrough(move f)
+    assert match copy.detail.code { .Io { field0: e } => e.handle == 123, _ => false }
+}
+""")
+        subprocess.run(["blood", "test"], cwd=out, check=True)
+
     def test_array_repeat_evaluates_once(self):
         source = self.root / "repeated.rs"
         source.write_text("""

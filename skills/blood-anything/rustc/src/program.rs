@@ -292,6 +292,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         tcx,
         names: HashMap::new(),
         ordering_used: Default::default(),
+        opaque_fields: Default::default(),
         implementations: HashMap::new(),
     };
     let ids: Vec<_> = tcx
@@ -345,7 +346,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             base
         };
         // Reserve names used by nominal Result error wrappers.
-        let base = if base.starts_with("BaError") {
+        let base = if base.starts_with("BaError") || base.starts_with("BaOpaque") {
             format!("rust_{base}")
         } else {
             base
@@ -373,6 +374,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         if size == data.len() {
             break;
         }
+    }
+    for name in types.opaque_fields.borrow().iter() {
+        definitions.push(format!("pub struct {name} {{ handle: u64 }}"));
     }
     for id in data {
         definitions.push(types.declaration(id).unwrap());

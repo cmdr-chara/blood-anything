@@ -6,6 +6,7 @@ probe=$2
 mkdir -p "$probe/src"
 cp benchmarks/typed_generics.rs "$probe/src/main.rs"
 cp benchmarks/typed_vectors.rs "$probe/src/"
+cp benchmarks/typed_errors.rs "$probe/src/"
 cp "$src"/regex/src/find_byte.rs "$probe/src/"
 cp "$src"/itertools/src/size_hint.rs "$probe/src/"
 {
@@ -34,6 +35,10 @@ sed -n '/^pub enum ArbitraryTuplType {/,/^}/p; /^impl ArbitraryTuplType {/,/^}/p
 sed -n '/^pub fn binary_count_trailing_zeros_bitwise(/,/^}/p' "$src"/Rust/src/bit_manipulation/binary_count_trailing_zeros.rs >> "$probe/src/main.rs"
 sed -n '/^fn initialize_z_array_from_previous_match(/,/^}/p' "$src"/Rust/src/string/z_algorithm.rs >> "$probe/src/main.rs"
 alg="$src/Rust/src"
+{
+  echo '#[derive(Copy, Clone, PartialEq, Eq, Debug)]'
+  sed -n '/^pub enum Players {/,/^}/p; /^fn win_check(/,/^}/p' "$alg/graph/depth_first_search_tic_tac_toe.rs"
+} >> "$probe/src/main.rs"
 sed -n '/^const B:/p; /^const W:/p; /^macro_rules! iterate {/,/^}/p; /^type State =/p; /^fn state_new(/,/^}/p; /^fn state_copy(/,/^}/p; /^fn state_dump(/,/^}/p; /^fn pi(/,/^}/p; /^fn chi(/,/^}/p' "$alg/hashing/sha3.rs" >> "$probe/src/main.rs"
 sed -n '/^type Word =/p; /^const BB:/p; /^const U64BYTES:/p; /^type Block =/p; /^const fn blank_block(/,/^}/p' "$alg/hashing/blake2b.rs" >> "$probe/src/main.rs"
 sed -n '/^fn histogram_lut(/,/^}/p' "$src/imageproc/src/contrast.rs" >> "$probe/src/main.rs"
@@ -42,6 +47,47 @@ sed -n '/^fn mod_inverse(/,/^}/p' "$alg/math/field.rs" >> "$probe/src/main.rs"
 sed -n '/^fn _recursive_fibonacci(/,/^}/p; /^fn _logarithmic_fibonacci(/,/^}/p' "$alg/dynamic_programming/fibonacci.rs" >> "$probe/src/main.rs"
 sed -n '/^pub fn compute_suffix(/,/^}/p; /^pub fn compute_prefix_match(/,/^}/p' "$alg/string/shortest_palindrome.rs" >> "$probe/src/typed_vectors.rs"
 img="$src/image/src"
+# Extract private helpers into the modules that exercise them. Only the fields
+# read or written by the pinned codec methods are needed in their receivers.
+json="$src/json/src"
+{
+  sed -n '/^pub struct Error {/,/^}/p; /^struct ErrorImpl {/,/^}/p; /^pub(crate) enum ErrorCode {/,/^}/p' "$json/error.rs"
+  echo 'impl Error {'
+  sed -nE '/^    pub fn is_(io|syntax|data|eof)\(/,/^    }/p' "$json/error.rs"
+  sed -n '/^    pub fn line(/,/^    }/p; /^    pub fn column(/,/^    }/p; /^    pub fn classify(/,/^    }/p; /^    pub(crate) fn syntax(/,/^    }/p' "$json/error.rs"
+  echo '}'
+  sed -n '/^fn key_must_be_a_string(/,/^}/p; /^fn float_key_must_be_finite(/,/^}/p' "$json/ser.rs"
+  echo 'mod value { use super::*;'
+  sed -n '/^fn key_must_be_a_string(/,/^}/p; /^fn float_key_must_be_finite(/,/^}/p' "$json/value/ser.rs" | sed 's/^fn /pub(super) fn /'
+  echo '}'
+  echo 'struct UnitOnly; impl UnitOnly {'
+  sed -n '/^struct UnitOnly;/,/^}/p' "$json/value/de.rs" | sed -n '/^    fn unit_variant(/,/^    }/p'
+  echo '}'
+  echo 'struct MapKeySerializer; impl MapKeySerializer {'
+  sed -n '/^impl serde::Serializer for MapKeySerializer {/,/^}/p' "$json/value/ser.rs" |
+    sed -nE '/^    fn serialize_(unit_variant|bool|char|str|bytes|unit|unit_struct|newtype_variant|none|some)[(<]/,/^    }/p' |
+    sed 's/T: ?Sized + Serialize,/T: ?Sized,/; s/Result<String>/Result<String, Error>/'
+  echo '}'
+} > "$probe/src/json_private.rs"
+{
+  sed -n '/^pub(crate) trait SafeMul</,/^}/p; /^pub(crate) trait SafeAdd</,/^}/p; /^impl SafeMul<usize>/,/^}/p; /^impl SafeAdd<usize>/,/^}/p' "$img/imageops/filter_1d.rs"
+  sed -n '/^fn test_radius_size(/,/^}/p' "$img/imageops/fast_blur.rs"
+  echo '#[derive(Default)]'
+  sed -n '/^enum MetadataBlock {/,/^}/p' "$img/io/image_reader_type.rs"
+  echo 'impl MetadataBlock {'
+  sed -n '/^    fn is_not_none(/,/^    }/p' "$img/io/image_reader_type.rs"
+  echo '} impl Bmp {'
+  sed -n '/^    fn prepare_image(/,/^    }/p' "$img/codecs/bmp/decoder.rs"
+  echo '} impl Png {'
+  sed -n '/^    fn set_icc_profile(/,/^    }/p; /^    fn set_exif_metadata(/,/^    }/p' "$img/codecs/png.rs"
+  echo '} impl Tiff {'
+  sed -n '/^    fn set_icc_profile(/,/^    }/p; /^    fn set_xmp_metadata(/,/^    }/p' "$img/codecs/tiff.rs"
+  echo '} impl LayoutLimits {'
+  sed -n '/^    pub(crate) fn check_layout_dimensions(/,/^    }/p' "$img/io/limits.rs" | sed 's/crate::io::/image::io::/'
+  echo '}'
+  echo '#[derive(Debug)]'
+  sed -n '/^enum TupleType {/,/^}/p; /^impl DecodableImageHeader for BitmapHeader {/,/^}/p' "$img/codecs/pnm/decoder.rs" | sed 's/impl DecodableImageHeader for/impl/'
+} > "$probe/src/image_private.rs"
 {
   echo 'use image::{ColorType, ExtendedColorType, Rgb};'
   echo 'struct ViewLayout { inner: image::FlatSamples<[u8; 6]> } impl ViewLayout {'

@@ -62,6 +62,8 @@ For calls with concrete type and const arguments, the driver specializes local f
 
 For standard `From` and `Into` calls between supported primitive scalars, the driver uses the source and destination types resolved by rustc. It evaluates the operand once, including boolean conversions to integers and floats. A local trait with the same method names follows normal call resolution.
 
+The driver stores the contents of a standard `Box` directly for scalars, `str` and nonrecursive local data without generic parameters. It rejects custom allocators and recursive box layouts. Fields containing I/O errors, paths or boxed dynamic errors can carry distinct opaque handle types. The host supplies and manages those resources. Operations on them still need a manual port.
+
 The driver uses the compiler’s `Ordering` enum for `Ord::cmp` and handles `min` and `max` on supported scalar and `Ord`-bounded operands. It evaluates both arguments once, from left to right. Generic calls that require a custom Rust ordering remain TODOs.
 
 Literal panic messages and assertions with literal text lower to Blood assertions. The failure stops execution and omits the diagnostic text. Formatted arguments with side effects remain TODOs. Standard `to_owned` copies strings, primitive slices and primitive vectors. Slice copies also accept a full range such as `values[..]`.

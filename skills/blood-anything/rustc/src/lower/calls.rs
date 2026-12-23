@@ -691,6 +691,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.item_name(id).as_str() == "new"
             && let ty::Adt(def, _) = self.check.expr_ty(e).kind()
         {
+            if def.is_box()
+                && tcx.crate_name(id.krate).as_str() == "alloc"
+                && let [arg] = args
+            {
+                self.ty(self.check.expr_ty(e))?;
+                return self.expr(arg);
+            }
             if tcx.is_diagnostic_item(sym::Cell, def.did())
                 && let [x] = args
             {

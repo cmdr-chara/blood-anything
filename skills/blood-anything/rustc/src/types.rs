@@ -1,7 +1,8 @@
 use hir::def_id::DefId;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Upcast, consts::ConstExt};
 use rustc_span::sym;
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 pub type Code = Result<String, String>;
 
@@ -65,6 +66,7 @@ pub fn dynamic(ty: Ty<'_>) -> Option<DefId> {
 }
 
 pub struct Types<'tcx> {
+    pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub ordering_used: std::cell::Cell<bool>,
     pub tcx: TyCtxt<'tcx>,
     pub names: HashMap<DefId, String>,
@@ -197,6 +199,15 @@ impl<'tcx> Types<'tcx> {
             // The enclosing ADT retains its generic arguments. The marker
             // itself has one possible value and carries no runtime data.
             ty::Adt(def, _) if def.is_phantom_data() => Ok("()".into()),
+            ty::Adt(def, args) if def.is_box() && self.global_allocator(args) => {
+                let inner = args.type_at(0);
+                let local_data = matches!(inner.kind(), ty::Adt(d, params)
+                    if d.did().is_local() && params.is_empty() && !self.recursive_box(*d));
+                if inner.is_primitive() || inner.is_str() || local_data {
+                    return self.blood(inner);
+                }
+                Err(format!("unsupported box {ty}"))
+            }
             ty::Adt(def, args)
                 if tcx.is_lang_item(def.did(), crate::LangItem::MaybeUninit)
                     && args.type_at(0) == tcx.types.u8 =>
@@ -268,6 +279,78 @@ impl<'tcx> Types<'tcx> {
             })
     }
 
+    fn global_allocator(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
+        args.type_at(1).ty_adt_def().is_some_and(|d| {
+            !d.did().is_local()
+                && matches!(
+                    self.tcx.def_path_str(d.did()).as_str(),
+                    "alloc::alloc::Global" | "std::alloc::Global"
+                )
+        })
+    }
+
+    // Inlining a Box removes the indirection that gives a recursive type
+    // a finite size. Follow local declarations, including mutual recursion.
+    fn recursive_box(&self, root: ty::AdtDef<'tcx>) -> bool {
+        let mut seen = HashSet::new();
+        let mut pending = vec![root];
+        while let Some(def) = pending.pop() {
+            if !seen.insert(def.did()) {
+                continue;
+            }
+            for field in def.all_fields() {
+                let ty = self
+                    .tcx
+                    .type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization();
+                for child in ty.walk().filter_map(|a| a.as_type()?.ty_adt_def()) {
+                    if child == root {
+                        return true;
+                    }
+                    if child.did().is_local() {
+                        pending.push(child);
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    // A carrier may retain a caller-supplied token without inspecting its
+    // external payload. Keep these types unavailable in ordinary signatures
+    // so constructing or using the underlying resource still yields a TODO.
+    fn field_type(&self, ty: Ty<'tcx>) -> Code {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return self.blood(ty);
+        };
+        let tcx = self.tcx;
+        if tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+            return Ok(format!("Option<{}>", self.field_type(args.type_at(0))?));
+        }
+        let name = if def.is_box()
+            && self.global_allocator(args)
+            && matches!(args.type_at(0).kind(), ty::Dynamic(..))
+            && let Some(id) = dynamic(args.type_at(0))
+            && !id.is_local()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "std::error::Error" | "core::error::Error"
+            ) {
+            "BaOpaqueError"
+        } else if !def.did().is_local() {
+            match tcx.def_path_str(def.did()).as_str() {
+                "std::io::Error" | "core::io::Error" => "BaOpaqueIoError",
+                "std::path::PathBuf" => "BaOpaquePathBuf",
+                _ => return self.blood(ty),
+            }
+        } else {
+            return self.blood(ty);
+        };
+        self.opaque_fields.borrow_mut().insert(name);
+        Ok(name.into())
+    }
+
     pub fn declaration(&self, id: DefId) -> Code {
         let tcx = self.tcx;
         let name = self.name(id)?;
@@ -335,7 +418,7 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }
-                fields.push(format!("{}: {}", ident(field.name), self.blood(ty)?));
+                fields.push(format!("{}: {}", ident(field.name), self.field_type(ty)?));
             }
             let fields = fields.join(", ");
             if def.is_struct() {
