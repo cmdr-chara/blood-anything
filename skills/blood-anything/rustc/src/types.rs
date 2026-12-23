@@ -231,6 +231,13 @@ impl<'tcx> Types<'tcx> {
                         self.blood(args.type_at(0))?
                     ));
                 }
+                if self.tree_map(ty) {
+                    return Ok(format!(
+                        "Vec<({}, {})>",
+                        self.blood(args.type_at(0))?,
+                        self.blood(args.type_at(1))?
+                    ));
+                }
                 if args.types().next().is_some() {
                     if !id.is_local() {
                         return Err(format!("generic type {ty}"));
@@ -245,7 +252,7 @@ impl<'tcx> Types<'tcx> {
                             .ty_adt_def()
                             .is_some_and(|item| tcx.is_diagnostic_item(sym::Vec, item.did()))
                             && self.owns_params(id);
-                        if !owned_vec && !self.is_copy(arg) {
+                        if !owned_vec && !self.is_copy(arg) && !self.tree_wrapper(id) {
                             return Err(format!("non-Copy generic argument {arg}"));
                         }
                         params.push(self.blood(arg)?);
@@ -257,6 +264,24 @@ impl<'tcx> Types<'tcx> {
             ty::Dynamic(..) => self.name(dynamic(ty).ok_or("auto trait object")?),
             _ => Err(format!("unsupported type {ty}")),
         }
+    }
+
+    pub fn tree_map(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Adt(def,args) if self.tcx.is_diagnostic_item(sym::BTreeMap, def.did()) && self.global_allocator(args))
+    }
+
+    fn tree_wrapper(&self, id: DefId) -> bool {
+        let def = self.tcx.adt_def(id);
+        def.is_struct()
+            && def.all_fields().count() == 1
+            && def.all_fields().all(|f| {
+                self.tree_map(
+                    self.tcx
+                        .type_of(f.did)
+                        .instantiate_identity()
+                        .skip_normalization(),
+                )
+            })
     }
 
     // A non-Copy container storing generic fields directly can own a Vec.
@@ -280,13 +305,16 @@ impl<'tcx> Types<'tcx> {
     }
 
     fn global_allocator(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
-        args.type_at(1).ty_adt_def().is_some_and(|d| {
-            !d.did().is_local()
-                && matches!(
-                    self.tcx.def_path_str(d.did()).as_str(),
-                    "alloc::alloc::Global" | "std::alloc::Global"
-                )
-        })
+        args.types()
+            .last()
+            .and_then(|t| t.ty_adt_def())
+            .is_some_and(|d| {
+                !d.did().is_local()
+                    && matches!(
+                        self.tcx.def_path_str(d.did()).as_str(),
+                        "alloc::alloc::Global" | "std::alloc::Global"
+                    )
+            })
     }
 
     // Inlining a Box removes the indirection that gives a recursive type
@@ -378,11 +406,13 @@ impl<'tcx> Types<'tcx> {
         for param in &tcx.generics_of(id).own_params {
             match param.kind {
                 ty::GenericParamDefKind::Lifetime => (),
-                ty::GenericParamDefKind::Type { .. } => params.push(if self.owns_params(id) {
-                    ident(param.name)
-                } else {
-                    format!("{}: Copy", ident(param.name))
-                }),
+                ty::GenericParamDefKind::Type { .. } => {
+                    params.push(if self.owns_params(id) || self.tree_wrapper(id) {
+                        ident(param.name)
+                    } else {
+                        format!("{}: Copy", ident(param.name))
+                    })
+                }
                 ty::GenericParamDefKind::Const { .. } => {
                     return Err(format!("const generic {name}"));
                 }

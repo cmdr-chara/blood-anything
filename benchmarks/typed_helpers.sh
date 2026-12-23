@@ -7,6 +7,7 @@ mkdir -p "$probe/src"
 cp benchmarks/typed_generics.rs "$probe/src/main.rs"
 cp benchmarks/typed_vectors.rs "$probe/src/"
 cp benchmarks/typed_errors.rs "$probe/src/"
+cp benchmarks/typed_values.rs "$probe/src/"
 cp "$src"/regex/src/find_byte.rs "$probe/src/"
 cp "$src"/itertools/src/size_hint.rs "$probe/src/"
 {

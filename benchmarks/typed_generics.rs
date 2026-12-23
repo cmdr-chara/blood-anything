@@ -1947,6 +1947,7 @@ fn json_numbers() {
 
 mod typed_vectors;
 mod typed_errors;
+mod typed_values;
 
 fn levels() {
     for (i, (constructor, builder)) in [
@@ -2470,6 +2471,7 @@ fn main() {
         Some("json") => {
             json_numbers();
             typed_errors::json_errors::compare();
+            typed_values::compare();
             for shift in [0, 4] {
                 println!("test \"hex table shift {shift}\" {{");
                 println!("    let expected: [i16; 256] = {:?}", build_hex_table(shift));

@@ -707,6 +707,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .any(|&item| self.tcx.is_lang_item(def.did(), item))
     }
 
+    fn builtin_index(&self, base: &'tcx Expr<'tcx>, index: &'tcx Expr<'tcx>) -> bool {
+        self.check.expr_ty(index) == self.tcx.types.usize
+            && match self.check.expr_ty(base).peel_refs().kind() {
+                ty::Slice(_) | ty::Array(..) => true,
+                ty::Adt(def, _) => self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()),
+                _ => false,
+            }
+    }
+
     fn contains_partial_slice(&self, expr: &'tcx Expr<'tcx>) -> bool {
         match expr.kind {
             E::Index(base, index, _) => {
@@ -1058,6 +1067,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Index(x, index, _) if self.partial_range(index) => self.partial_slice(x, index),
             E::Index(x, index, _) => {
+                if !self.range_full(index) && !self.builtin_index(x, index) {
+                    return Err("overloaded index".into());
+                }
                 let element = format!("{}[{}]", self.expr(x)?, self.expr(index)?);
                 // A string read from a literal table must outlive the temporary array.
                 if ty.peel_refs().is_str()

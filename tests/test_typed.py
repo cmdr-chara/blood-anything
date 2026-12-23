@@ -57,6 +57,37 @@ fn custom() -> bool { Custom::Same == Custom::Other }
         self.assertEqual(report["verified_samples"], 32)
         self.assertEqual(functions["custom"]["todo"], "overloaded binary operation")
 
+    def test_btree_map_storage(self):
+        source = self.root / "maps.rs"
+        source.write_text("""
+use std::collections::BTreeMap;
+struct Table { map: BTreeMap<String, i32> }
+pub fn empty(x: i32) -> i32 {
+    let t = Table { map: BTreeMap::new() };
+    let d: BTreeMap<String, i32> = Default::default();
+    if t.map.is_empty() && d.len() == 0 { x } else { 0 }
+}
+fn clear(t: &mut Table) { t.map.clear() }
+fn insert(t: &mut Table) { t.map.insert(String::new(), 1); }
+fn lookup(t: &BTreeMap<usize, i32>) -> i32 { t[&1] }
+""")
+        out = self.root / "port"
+        report, functions = self.translate(source, out, "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["empty"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertTrue(functions["insert"]["todo"])
+        self.assertEqual(functions["lookup"]["todo"], "overloaded index")
+        (out / "map_test.blood").write_text("""
+namespace baport
+test "Map clear" {
+    let pairs: Vec<(str, i32)> = [("a", 1), ("b", 2)]
+    let t = Table { map: move pairs }
+    clear(mut t)
+    assert t.map.len() == 0
+}
+""")
+        subprocess.run(["blood", "test"], cwd=out, check=True)
+
     def test_boxed_errors_and_recursive_layouts(self):
         source = self.root / "boxed.rs"
         source.write_text("""

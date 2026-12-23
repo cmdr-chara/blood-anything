@@ -687,6 +687,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => (),
             }
         }
+        if args.is_empty()
+            && self.program.types.tree_map(self.check.expr_ty(e))
+            && ((tcx.item_name(id).as_str() == "new"
+                && tcx.crate_name(id.krate).as_str() == "alloc"
+                && tcx.trait_of_assoc(id).is_none())
+                || tcx.is_diagnostic_item(sym::default_fn, id))
+        {
+            return Ok("[]".into());
+        }
         if !id.is_local()
             && tcx.item_name(id).as_str() == "new"
             && let ty::Adt(def, _) = self.check.expr_ty(e).kind()
@@ -1097,10 +1106,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
-        let sequence = vector || text || ty.is_slice() || ty.is_array();
+        let map = self.program.types.tree_map(ty)
+            && args.is_empty()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none();
+        let sequence = vector || text || ty.is_slice() || ty.is_array() || map;
         let supported = match name {
             "len" | "is_empty" => sequence,
-            "push" | "clear" => vector,
+            "push" => vector,
+            "clear" => vector || map,
             "swap" => {
                 ty.is_slice()
                     && args.len() == 2
