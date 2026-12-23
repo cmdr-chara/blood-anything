@@ -35,11 +35,41 @@ impl<'tcx> Lower<'_, 'tcx> {
         result
     }
 
+    fn fold_collection(&mut self, recv: &'tcx Expr<'tcx>, setup: &mut Vec<String>) -> Code {
+        let ty = self.check.expr_ty(recv);
+        let borrowed = self.check.expr_ty_adjusted(recv).is_ref();
+        if borrowed && (ty.is_ref() || recv.is_syntactic_place_expr()) {
+            // Keep a borrow of the same storage. An index or computed reference
+            // could select a different place after the seed has run.
+            let mut base = recv;
+            while let E::Field(x, _) | E::AddrOf(_, _, x) | E::Unary(UnOp::Deref, x) = base.kind {
+                base = x;
+            }
+            if !matches!(base.kind, E::Path(_)) {
+                return Err("computed borrow in fold source".into());
+            }
+            return self.expr(recv);
+        }
+        // Snapshot owned inputs, including Copy arrays that the seed can edit.
+        let name = format!("baSource{}", recv.hir_id.local_id.as_u32());
+        let mut value = self.expr(recv)?;
+        if recv.is_syntactic_place_expr()
+            && !self
+                .tcx
+                .type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(self.tcx, self.id), ty)
+        {
+            value = format!("move {value}");
+        }
+        setup.push(format!("let {name}: {} = {value}", self.ty(ty)?));
+        Ok(name)
+    }
+
     // Peel only compiler-resolved standard adapters. Preserve their order and
     // evaluate each map once, including when the following filter rejects it.
     fn pipeline(
         &mut self,
         x: &'tcx Expr<'tcx>,
+        fold: bool,
         setup: &mut Vec<String>,
         steps: &mut Vec<String>,
         item: &mut String,
@@ -59,19 +89,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .ty_adt_def()
                         .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
             {
-                let mode = if op.as_str() == "iter_mut" {
+                let mode = if matches!(
+                    self.check.expr_ty_adjusted(recv).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) {
                     "mut "
                 } else {
                     ""
                 };
-                return Ok(format!("{mode}{}", self.expr(recv)?));
+                let source = if fold {
+                    self.fold_collection(recv, setup)?
+                } else {
+                    self.expr(recv)?
+                };
+                return Ok(format!("{mode}{source}"));
             }
             if self
                 .tcx
                 .trait_of_assoc(id)
                 .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
             {
-                let source = self.pipeline(recv, setup, steps, item)?;
+                let source = self.pipeline(recv, fold, setup, steps, item)?;
                 match (op.as_str(), args) {
                     ("copied", []) => (),
                     ("map", [f]) => {
@@ -104,14 +142,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Ok(format!("baRange{n}_start..baRange{n}_end"));
         }
+        if let E::Call(fun, [lo, hi]) = x.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self
+                .tcx
+                .is_lang_item(id, crate::LangItem::RangeInclusiveNew)
+        {
+            let n = x.hir_id.local_id.as_u32();
+            let ty = self.ty(self.check.expr_ty(lo))?;
+            setup.push(format!("let baRange{n}_start: {ty} = {}", self.expr(lo)?));
+            setup.push(format!("let baRange{n}_end: {ty} = {}", self.expr(hi)?));
+            return Ok(format!("baRange{n}_start..=baRange{n}_end"));
+        }
         if ty.is_array()
             || ty.is_slice()
-            || ty.ty_adt_def().is_some_and(|def| {
-                self.tcx.is_diagnostic_item(sym::Vec, def.did())
-                    || self
-                        .tcx
-                        .is_lang_item(def.did(), crate::LangItem::RangeInclusiveStruct)
-            })
+            || ty
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
         {
             let mode = if matches!(
                 self.check.expr_ty(x).kind(),
@@ -139,7 +186,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
-        let source = self.pipeline(recv, &mut setup, &mut steps, &mut item)?;
+        let source = self.pipeline(recv, name == "fold", &mut setup, &mut steps, &mut item)?;
         let ty = self.ty(self.check.expr_ty(e))?;
         let (init, update) = match (name, args) {
             ("sum", []) => ("0".into(), format!("{acc} += {item}")),
@@ -203,7 +250,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
-        let source = self.pipeline(source, &mut setup, &mut steps, &mut item)?;
+        let source = self.pipeline(source, false, &mut setup, &mut steps, &mut item)?;
         let mut pat = field.pat;
         while let PatKind::Ref(inner, ..) = pat.kind {
             pat = inner;

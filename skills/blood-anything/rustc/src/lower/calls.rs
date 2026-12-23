@@ -170,11 +170,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("{name}{variant} {{ {} }}", fields.join(", ")));
         }
-        if tcx.is_lang_item(id, LangItem::RangeInclusiveNew)
-            && let [lo, hi] = args
-        {
-            return Ok(format!("{}..={}", self.expr(lo)?, self.expr(hi)?));
-        }
         if !id.is_local()
             && tcx.item_name(id).as_str() == "new"
             && let ty::Adt(def, _) = self.check.expr_ty(e).kind()

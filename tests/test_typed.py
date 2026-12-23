@@ -133,6 +133,32 @@ pub fn ordered(n: i32) -> i32 {
         report, _ = self.translate(source, self.root / "port", "--verify")
         self.assertCountEqual(report["verified_symbols"], ["named", "ordered"])
 
+    def test_fold_evaluates_sources_before_seed_and_adapters_after(self):
+        source = self.root / "fold.rs"
+        source.write_text("""
+pub fn bounded(n: i32) -> i32 {
+    let mut end = 3;
+    (0..end).fold({ end = 0; n }, |a, b| a + b) + end
+}
+pub fn inclusive(n: i32) -> i32 {
+    let end = std::cell::Cell::new(3);
+    (1..=end.get()).filter(|x| *x > end.get()).map(|x| x + end.get())
+        .fold({ end.set(1); n }, |a, b| a + b)
+}
+pub fn snapshot(n: i32) -> i32 {
+    let mut data = [n, 2];
+    data.into_iter().fold({ data[0] = 0; 0 }, |a, b| a + b) + data[0]
+}
+pub fn borrowed(n: i32) -> i32 {
+    let mut data = [n, 2];
+    data.iter_mut().fold(0, |a, b| { *b += 1; a + *b }) + data[0]
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertCountEqual(
+            report["verified_symbols"], ["bounded", "inclusive", "snapshot", "borrowed"]
+        )
+
     def test_custom_drop_blocks_implicit_calls(self):
         source = self.root / "guard.rs"
         source.write_text("""
