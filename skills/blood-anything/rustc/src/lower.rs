@@ -3,7 +3,7 @@ mod constants;
 mod integer;
 mod iter;
 
-use crate::program::{Call, Effects, Program};
+use crate::program::{Call, Effects, Program, normalized_signature};
 use crate::types::{Code, ident, result_parts};
 use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
@@ -65,7 +65,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let tcx = program.types.tcx;
         let mut origins = HashMap::new();
         let mut bindings = HashMap::new();
-        let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+        let sig = normalized_signature(tcx, id).expect("only lower validated signatures");
         for (i, param) in tcx
             .hir_body_owned_by(id.expect_local())
             .params
@@ -485,12 +485,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 };
                 let (_, error) =
                     result_parts(self.tcx, self.check.expr_ty(value)).ok_or("non-Result ?")?;
-                let ret = self
-                    .tcx
-                    .fn_sig(self.id)
-                    .instantiate_identity()
-                    .skip_binder()
-                    .output();
+                let ret = normalized_signature(self.tcx, self.id)?.output();
                 if result_parts(self.tcx, ret).map(|pair| pair.1) != Some(error) {
                     return Err("implicit error conversion".into());
                 }

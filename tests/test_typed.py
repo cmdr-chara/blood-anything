@@ -483,6 +483,34 @@ pub fn high_word(x: u32) -> u16 { x.high() }
         self.assertTrue(items["abstract_part"]["todo"])
         self.assertEqual(report["verified_symbols"], ["high_word"])
 
+    def test_projected_reference_and_result_effects(self):
+        source = self.root / "effects.rs"
+        source.write_text("""
+use std::cell::Cell;
+trait Slots<'a> {
+    type Slot;
+    type Output;
+    fn store(slot: Self::Slot);
+    fn checked(n: i32) -> Self::Output;
+}
+fn gate(n: i32) -> Result<i32, i32> { if n < 0 { Err(n) } else { Ok(n) } }
+impl<'a> Slots<'a> for i32 {
+    type Slot = &'a Cell<i32>;
+    type Output = Result<i32, i32>;
+    fn store(slot: Self::Slot) { slot.set(41); }
+    fn checked(n: i32) -> Self::Output { Ok(gate(n)?) }
+}
+fn forward(c: &Cell<i32>) { i32::store(c) }
+pub fn read(n: i32) -> i32 { let c = Cell::new(n); forward(&c); c.get() }
+pub fn recover(n: i32) -> i32 { match i32::checked(n) { Ok(x) => x, Err(_) => 42 } }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(items["i32_store"]["mut_params"], [0])
+        self.assertEqual(items["forward"]["mut_params"], [0])
+        self.assertEqual(items["i32_checked"]["fails"], ["BaError0"])
+        self.assertCountEqual(report["verified_symbols"], ["read", "recover"])
+
     def test_assertions_and_pointer_width_shifts(self):
         source = self.root / "assertions.rs"
         source.write_text("""

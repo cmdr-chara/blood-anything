@@ -32,6 +32,20 @@ pub struct Function {
     pub verifiable: bool,
 }
 
+// Both the signature and the body need the same concrete Rust types, including
+// references hidden behind associated types and the error type used by '?'.
+pub fn normalized_signature(tcx: TyCtxt<'_>, id: DefId) -> Result<ty::FnSig<'_>, String> {
+    let raw = tcx.fn_sig(id).instantiate_identity();
+    let sig = raw.skip_normalization();
+    let sig = if sig.has_aliases() && !sig.has_non_region_param() {
+        tcx.try_normalize_erasing_regions(ty::TypingEnv::post_analysis(tcx, id), raw)
+            .map_err(|_| "unresolved associated type")?
+    } else {
+        sig
+    };
+    Ok(tcx.instantiate_bound_regions_with_erased(sig))
+}
+
 impl Function {
     fn signature(
         &mut self,
@@ -40,17 +54,7 @@ impl Function {
         errors: &mut BTreeMap<String, String>,
     ) -> Result<(), String> {
         let tcx = types.tcx;
-        let raw = tcx.fn_sig(id).instantiate_identity();
-        let sig = raw.skip_normalization();
-        // A concrete impl can spell a primitive as Self::Output. Resolve
-        // projections before checking ownership, effects and return types.
-        let sig = if sig.has_aliases() && !sig.has_non_region_param() {
-            tcx.try_normalize_erasing_regions(ty::TypingEnv::post_analysis(tcx, id), raw)
-                .map_err(|_| "unresolved associated type")?
-        } else {
-            sig
-        };
-        let sig = tcx.instantiate_bound_regions_with_erased(sig);
+        let sig = normalized_signature(tcx, id)?;
         if sig.safety().is_unsafe() || sig.c_variadic() {
             return Err("unsafe or variadic function".into());
         }
