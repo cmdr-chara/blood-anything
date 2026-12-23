@@ -1,5 +1,5 @@
 //! Generate Blood tests from the pinned Rust crates' return values.
-//! Copy regex's private find_byte module beside this file as in docs/status.md.
+//! Prepare the private regex, libm and JSON helpers as in docs/status.md.
 mod find_byte {
     include!("find_byte.rs");
 }
@@ -375,7 +375,61 @@ fn checked_casts() {
     sources!(usize, isize, u8, i8, u16, i16, u32, i32, u64, i64);
 }
 
+fn digits(name: &str, decode: fn(u8) -> Option<u8>) {
+    let expected: Vec<_> = (0..=255).map(|c| decode(c).unwrap_or(255)).collect();
+    println!("test \"{name} byte domain\" {{");
+    println!("    let expected: Vec<u8> = {expected:?}");
+    println!("    for i in 0u64..expected.len() {{");
+    println!("        let value = {name}(i.to_u8())");
+    println!("        if expected[i] == 255 {{");
+    println!("            assert value.is_none()");
+    println!("        }} else {{");
+    println!("            assert value.unwrap_or(255) == expected[i]");
+    println!("        }}");
+    println!("    }}\n}}");
+}
+
+fn tuple_math() {
+    macro_rules! cases {
+        ($ty:ident, $split:ident, $rem:ident) => {{
+            let ty = stringify!($ty);
+            let helper = format!("libm_helper__Libm_{ty}__");
+            println!("test \"{ty} decomposition and remainder\" {{");
+            for x in [
+                0.0,
+                -0.0,
+                1.0,
+                -1.5,
+                5.0,
+                7.0,
+                $ty::from_bits(1),
+                $ty::MIN_POSITIVE,
+            ] {
+                let input = format!("{ty}.from_bits({})", x.to_bits());
+                let (fraction, exponent) = libm::$split(x);
+                for name in [stringify!($split), &format!("{helper}frexp")] {
+                    println!("    {{");
+                    println!("        let parts = {name}({input})");
+                    println!("        assert parts.0.to_bits() == {}", fraction.to_bits());
+                    println!("        assert parts.1 == {exponent}");
+                    println!("    }}");
+                }
+                let expected = libm::$rem(x, 2.0).to_bits();
+                for name in [stringify!($rem), &format!("{helper}remainder")] {
+                    println!("    assert {name}({input}, 2.0).to_bits() == {expected}");
+                }
+            }
+            println!("}}");
+        }};
+    }
+    cases!(f32, frexpf, remainderf);
+    cases!(f64, frexp, remainder);
+}
+
 fn integers() {
+    digits("dec_digit", dec_digit);
+    digits("hex_digit", hex_digit);
+    tuple_math();
     checked_casts();
     macro_rules! check {
         ($($ty:ty),*) => {
@@ -403,6 +457,7 @@ fn integers() {
 }
 
 fn json_numbers() {
+    digits("decode_hex_val_slow", decode_hex_val_slow);
     use serde_json::Number;
     for (i, n) in [0, 1, i64::MAX as u64, 1 << 63, u64::MAX]
         .into_iter()

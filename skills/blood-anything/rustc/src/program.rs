@@ -80,6 +80,15 @@ impl Function {
                 }
                 PatKind::Binding(_, _, name, None) => ident(name),
                 PatKind::Wild => format!("unused{index}"),
+                PatKind::Tuple(..) => {
+                    let mut name = format!("baTuple{index}");
+                    while body.params.iter().any(|param| {
+                        matches!(param.pat.kind, PatKind::Binding(_, _, other, None) if ident(other) == name)
+                    }) {
+                        name.push('_');
+                    }
+                    name
+                }
                 _ => return Err("destructuring parameter".into()),
             };
             let mapped = types.blood(ty)?;

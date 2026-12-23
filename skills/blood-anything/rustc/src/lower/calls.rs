@@ -281,7 +281,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             // Evaluate both arguments exactly once, even for an empty slice.
             let suffix = e.hir_id.local_id.as_u32();
-            let byte = format!("baNeedle{suffix}");
+            let byte = self.unique_local(format!("baNeedle{suffix}"));
             let bytes = format!("baBytes{suffix}");
             let index = format!("baIndex{suffix}");
             let found = format!("baFound{suffix}");

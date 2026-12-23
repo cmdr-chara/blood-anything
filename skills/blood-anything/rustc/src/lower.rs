@@ -127,7 +127,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // Expanded macros can have distinct bindings with identical spelling.
     // Use the resolved binding id for both declarations and their uses.
     fn local_name(&self, key: hir::HirId) -> String {
-        let mut name = format!("{}_ba{}", self.tcx.hir_name(key), key.local_id.as_u32());
+        self.unique_local(format!(
+            "{}_ba{}",
+            self.tcx.hir_name(key),
+            key.local_id.as_u32()
+        ))
+    }
+
+    fn unique_local(&self, mut name: String) -> String {
         while self.program.functions[&self.id]
             .params
             .iter()
@@ -136,6 +143,73 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             name.push('_');
         }
         name
+    }
+
+    fn plain_copy_data(&self, ty: Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => self.plain_copy_data(*inner),
+            ty::Ref(..) => false,
+            ty::Tuple(fields) => fields.iter().all(|field| self.plain_copy_data(field)),
+            // Copy alone also admits Option<&Cell<_>>, whose value would
+            // lose its connection to the original cell in a Blood tuple.
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
+                self.plain_copy_data(args.type_at(0))
+            }
+            ty::Array(inner, _) => self.plain_copy_data(*inner),
+            _ => ty.is_primitive(),
+        }
+    }
+
+    fn tuple_binding(&self, pat: &'tcx Pat<'tcx>) -> Code {
+        if !self.plain_copy_data(self.check.pat_ty(pat)) {
+            return Err("non-scalar tuple binding".into());
+        }
+        match pat.kind {
+            PatKind::Tuple(fields, rest) if fields.len() >= 2 && rest.as_opt_usize().is_none() => {
+                let fields = fields
+                    .iter()
+                    .map(|field| self.tuple_binding(field))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("({})", fields.join(", ")))
+            }
+            PatKind::Ref(inner, ..) => self.tuple_binding(inner),
+            PatKind::Binding(hir::BindingMode::MUT, key, _, None)
+                if !self.check.pat_ty(pat).is_ref() =>
+            {
+                Ok(self.local_name(key))
+            }
+            PatKind::Binding(hir::BindingMode::REF, key, _, None) => Ok(self.local_name(key)),
+            PatKind::Binding(hir::BindingMode::NONE, ..) | PatKind::Wild => self.pattern(pat),
+            _ => Err("tuple binding".into()),
+        }
+    }
+
+    fn arm_pattern(&self, pat: &'tcx Pat<'tcx>) -> Code {
+        let PatKind::Range(lo, hi, end) = pat.kind else {
+            return self.pattern(pat);
+        };
+        let ty = self.check.pat_ty(pat);
+        if !ty.is_integral() && !ty.is_char() {
+            return Err("non-integral range pattern".into());
+        }
+        // Blood guards bind the already evaluated subject. Keep the original
+        // bound so an inclusive maximum never requires adding one.
+        let name = self.unique_local(format!("baRange{}", pat.hir_id.local_id.as_u32()));
+        let upper = match end {
+            hir::RangeEnd::Included => "<=",
+            hir::RangeEnd::Excluded => "<",
+        };
+        let mut tests = Vec::new();
+        for (bound, op) in [(lo, ">="), (hi, upper)] {
+            if let Some(bound) = bound {
+                let PatExprKind::Lit { ref lit, negated } = bound.kind else {
+                    return Err("non-literal range pattern".into());
+                };
+                let sign = if negated { "-" } else { "" };
+                tests.push(format!("{name} {op} {sign}{}", literal(lit)?));
+            }
+        }
+        Ok(format!("{name} if {}", tests.join(" && ")))
     }
 
     fn pattern(&self, pat: &'tcx Pat<'tcx>) -> Code {
@@ -224,6 +298,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             && b.hir_id == root.hir_id
         {
             for (index, param) in body.params.iter().enumerate() {
+                if matches!(param.pat.kind, PatKind::Tuple(..)) {
+                    let pat = self.tuple_binding(param.pat)?;
+                    let (name, ty) = &self.program.functions[&self.id].params[index];
+                    lines.push(format!("let {pat}: {ty} = {name}"));
+                }
                 if let PatKind::Binding(hir::BindingMode::MUT, key, name, _) = param.pat.kind
                     && !self.check.pat_ty(param.pat).is_ref()
                 {
@@ -290,6 +369,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         continue;
                     }
                     let pat = match local.pat.kind {
+                        PatKind::Tuple(..) if local.els.is_none() => {
+                            self.tuple_binding(local.pat)?
+                        }
                         PatKind::Binding(hir::BindingMode::MUT, key, _, None) => {
                             self.local_name(key)
                         }
@@ -478,10 +560,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     self.expr(y)?
                 };
-                let rhs = format!("baOperand{}", e.hir_id.local_id.as_u32());
+                let rhs = self.unique_local(format!("baOperand{}", e.hir_id.local_id.as_u32()));
+                let assignment = if place.is_bool() {
+                    // Only a local can be repeated without evaluating a place
+                    // twice. The RHS is already saved, so it always runs.
+                    if !matches!(x.kind, E::Path(_)) {
+                        return Err("compound boolean place".into());
+                    }
+                    let logical = match op {
+                        "&=" => "&&",
+                        "|=" => "||",
+                        "^=" => "!=",
+                        _ => return Err("compound boolean operator".into()),
+                    };
+                    format!("{lhs} = {lhs} {logical} {rhs}")
+                } else {
+                    format!("{lhs} {op} {rhs}")
+                };
                 Ok(block(&[
                     format!("let {rhs}: {source} = {value}"),
-                    format!("{lhs} {op} {rhs}"),
+                    assignment,
                 ]))
             }
             // After macro expansion, assert!(ok) is an if with a single
@@ -631,6 +729,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.expr(value)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                if arms
+                    .iter()
+                    .any(|arm| matches!(arm.pat.kind, PatKind::Range(..)))
+                    && !arms.iter().any(|arm| {
+                        matches!(
+                            arm.pat.kind,
+                            PatKind::Wild | PatKind::Binding(_, _, _, None)
+                        )
+                    })
+                {
+                    return Err("range match without fallback".into());
+                }
                 let result = result_parts(self.tcx, self.check.expr_ty(head)).is_some();
                 let subject = if result {
                     self.capture_result(head)?
@@ -666,7 +776,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                     cases.push(format!(
                         "{} => {}",
-                        self.pattern(arm.pat)?,
+                        self.arm_pattern(arm.pat)?,
                         self.expr(arm.body)?
                     ));
                 }

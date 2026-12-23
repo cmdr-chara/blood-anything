@@ -1,6 +1,26 @@
 //! Append the pinned itoa and ryu helpers and power tables before compiling.
 //! See docs/status.md for the extraction and test commands.
+use common::*;
+use f2s_intrinsics::{mul_pow5_div_pow2, mul_pow5_inv_div_pow2};
 use std::fmt::Debug;
+
+fn decimal32() {
+    // Zero and non-finite values bypass f2d in the Rust formatter.
+    for mantissa in [0, 1, 0x40_0000, 0x7f_ffff] {
+        let start = u32::from(mantissa == 0);
+        let decimals: Vec<_> = (start..255).map(|e| f2s::f2d(mantissa, e)).collect();
+        let values: Vec<_> = decimals.iter().map(|d| d.mantissa).collect();
+        let powers: Vec<_> = decimals.iter().map(|d| d.exponent).collect();
+        println!("test \"finite f32 mantissa {mantissa}\" {{");
+        println!("    let values: Vec<u32> = {values:?}");
+        println!("    let powers: Vec<i32> = {powers:?}");
+        println!("    for i in 0u64..values.len() {{");
+        println!("        let result = f2d({mantissa}, i.to_u32() + {start})");
+        println!("        assert result.mantissa == values[i]");
+        println!("        assert result.exponent == powers[i]");
+        println!("    }}\n}}");
+    }
+}
 
 fn powers<T: Debug>(name: &str, output: &str, limit: i32, reference: fn(i32) -> T) {
     let expected: Vec<_> = (0..=limit).map(reference).collect();
@@ -92,6 +112,7 @@ fn main() {
             println!("    }}\n}}");
         }
         Some("ryu") => {
+            decimal32();
             nonfinite();
             multipliers(
                 "mul_pow5_inv_div_pow2",

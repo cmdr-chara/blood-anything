@@ -2,21 +2,6 @@ use super::*;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
-    fn plain_copy_data(&self, ty: Ty<'tcx>) -> bool {
-        match ty.kind() {
-            ty::Ref(_, inner, hir::Mutability::Not) => self.plain_copy_data(*inner),
-            ty::Ref(..) => false,
-            ty::Tuple(fields) => fields.iter().all(|field| self.plain_copy_data(field)),
-            // Copy alone also admits Option<&Cell<_>>, whose value would
-            // lose its connection to the original cell in a Blood tuple.
-            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
-                self.plain_copy_data(args.type_at(0))
-            }
-            ty::Array(inner, _) => self.plain_copy_data(*inner),
-            _ => ty.is_primitive(),
-        }
-    }
-
     fn bind_pattern(
         &mut self,
         pat: &'tcx Pat<'tcx>,

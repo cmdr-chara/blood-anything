@@ -1001,6 +1001,76 @@ pub fn neg_mid(x: i16) -> i16 { if x == NEG_MID { 0 } else { x } }
             report["verified_symbols"], ["small", "neg_small", "mid", "neg_mid"]
         )
 
+    def test_range_match_evaluates_subject_once(self):
+        source = self.root / "range_match.rs"
+        source.write_text("""
+pub fn ranges(n: i32) -> i32 {
+    let mut calls = 0;
+    let v = match { calls += 1; n } {
+        ..=-4 => 1,
+        -3..0 => 2,
+        0..=2 => 3,
+        5.. => 4,
+        _ => 5,
+    };
+    calls * 10 + v
+}
+pub fn complete(n: u8) -> i32 {
+    match n { 0..=127 => 1, 128..=255 => 2 }
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["verified_symbols"], ["ranges"])
+        self.assertIn("range match without fallback", items["complete"]["todo"])
+
+    def test_tuple_bindings_and_boolean_assignments(self):
+        source = self.root / "tuples.rs"
+        source.write_text("""
+use std::cell::Cell;
+fn next(n: &mut i32) -> (i32, (i32, i32)) {
+    *n += 1;
+    (*n, (2, 3))
+}
+#[allow(non_snake_case)]
+fn sum((mut a, _): (i32, i32), baTuple0: i32) -> i32 {
+    a += baTuple0;
+    a
+}
+pub fn once(mut n: i32) -> i32 {
+    let (a, (_, c)) = next(&mut n);
+    sum((a, 0), c) + n
+}
+pub fn borrowed(n: i32) -> i32 {
+    let t = (n, 3);
+    let (a, b) = &t;
+    *a + *b
+}
+pub fn eager(n: i32) -> i32 {
+    let mut calls = 0;
+    let mut b = false;
+    b &= { calls += 1; n == 0 };
+    b |= { calls += 2; n > 0 };
+    b ^= { calls += 4; n == 1 };
+    calls * 10 + b as i32
+}
+pub fn alias(n: i32) -> i32 {
+    let c = Cell::new(n);
+    let (a, _) = (&c, 0);
+    a.set(7);
+    c.get()
+}
+pub fn write(n: i32) -> i32 {
+    let mut t = (n, 1);
+    let (ref mut a, _) = t;
+    *a += 2;
+    t.0
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["verified_symbols"], ["once", "borrowed", "eager"])
+        for name in ("alias", "write"):
+            self.assertIn("tuple binding", items[name]["todo"])
+
     def test_option_constructor_type_before_method_call(self):
         source = self.root / "option_method.rs"
         source.write_text("""

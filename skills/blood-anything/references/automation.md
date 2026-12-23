@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries it emitted 1,060 of 6,696 active function bodies (15.83%) and left 5,636 TODOs (84.17%). All ten partial packages passed `blood check`. The two translated bodies in `regex` implement byte search. All ten still require manual work. A separate benchmark compared 30,460 results from 372 functions in all ten partial packages.
+`translate --rustc` is experimental. On ten Rust libraries it emitted 1,085 of 6,696 active function bodies (16.20%) and left 5,611 TODOs (83.80%). All ten partial packages passed `blood check`. The two translated bodies in `regex` implement byte search. All ten still require manual work. A separate benchmark compared 32,311 results from 384 functions in all ten partial packages.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 
@@ -30,7 +30,7 @@ Inspect `translation.json` alongside `port.blood`. Each function records its Rus
 
 The driver lowers local structs and enums, generic functions and local data types with Copy parameters, non-escaping borrows, primitive Cell updates, Option, direct Result calls, matching and compatible `?` propagation. Errors use nominal wrappers with a `value` field. It propagates `mut`, `fails` and service requirements such as `std.sys.Env` through calls. Dispatch on `dyn Trait` uses a closed enum of concrete local implementors. Local shared trait object aliases support concrete `Copy` values. Coercing `&&T` requires a dispatch variant for `&T`. The driver emits a TODO when that variant is missing. When a caller inspects a dynamic method’s `Result`, failures inside its arguments still propagate. Iteration covers ranges, slices, arrays and vectors with selected adapters and reductions including `filter`, `map`, `enumerate`, `sum`, `fold`, `any` and `all`. Direct collections support `zip` up to the shorter length. Tuple patterns support nested scalar elements, options, arrays, wildcards and rest patterns. Mutable iterators in `zip` and tuples containing `Cell` require manual work.
 
-Matches and simple `if let` expressions support alternative patterns, including shared bindings across local tuple variants. Mutable references bound by a pattern require manual translation.
+Matches and simple `if let` expressions support alternative patterns, including shared bindings across local tuple variants. Top-level integer and character ranges with literal bounds in a `match` use guards and require an unconditional fallback. Tuple bindings in parameters and local declarations support nested scalar data, shared references to that data and wildcards. Mutable aliases require manual translation. The driver qualifies `Option` constructors before method calls and evaluates the right-hand side of boolean compound assignments before reading the local destination.
 
 The driver recognizes the external `memchr::memchr(u8, &[u8]) -> Option<usize>` API and assumes its standard first-occurrence behavior. It emits a linear search with byte offsets.
 
