@@ -2,11 +2,17 @@ use super::*;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
-    fn plain_copy_data(ty: Ty<'tcx>) -> bool {
+    fn plain_copy_data(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
-            ty::Ref(_, inner, hir::Mutability::Not) => Self::plain_copy_data(*inner),
+            ty::Ref(_, inner, hir::Mutability::Not) => self.plain_copy_data(*inner),
             ty::Ref(..) => false,
-            ty::Tuple(fields) => fields.iter().all(Self::plain_copy_data),
+            ty::Tuple(fields) => fields.iter().all(|field| self.plain_copy_data(field)),
+            // Copy alone also admits Option<&Cell<_>>, whose value would
+            // lose its connection to the original cell in a Blood tuple.
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
+                self.plain_copy_data(args.type_at(0))
+            }
+            ty::Array(inner, _) => self.plain_copy_data(*inner),
             _ => ty.is_primitive(),
         }
     }
@@ -22,10 +28,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         while let PatKind::Ref(inner, ..) = pat.kind {
             pat = inner;
         }
-        // Blood tuples are materialized values. Copying references to interior-
-        // mutable or otherwise non-scalar elements would detach them from the source.
+        // Blood materializes tuple elements, including borrowed rows.
         let ty = self.check.pat_ty(root);
-        if matches!(ty.peel_refs().kind(), ty::Tuple(_)) && !Self::plain_copy_data(ty) {
+        if matches!(ty.peel_refs().kind(), ty::Tuple(_)) && !self.plain_copy_data(ty) {
             return Err("non-scalar iterator tuple".into());
         }
         match pat.kind {

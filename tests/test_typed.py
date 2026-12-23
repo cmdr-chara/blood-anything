@@ -1358,6 +1358,35 @@ pub fn enumerate_interior_mutability(n: i32) -> i32 {
         self.assertIn("non-scalar iterator tuple", items["zip_interior_mutability"]["todo"])
         self.assertIn("non-scalar iterator tuple", items["enumerate_interior_mutability"]["todo"])
 
+    def test_whole_tuple_iterator_bindings(self):
+        source = self.root / "rows.rs"
+        source.write_text("""
+use std::cell::Cell;
+pub fn whole(n: i32) -> i32 {
+    let rows = [(Some(n), 2), (None, 4)];
+    let mut total = 0;
+    for row in rows {
+        total += row.0.unwrap_or(3) + row.1;
+    }
+    total
+}
+pub fn borrowed(n: i32) -> i32 {
+    let rows = [(Some(n), 2), (None, 4)];
+    rows.iter().map(|row| row.0.unwrap_or(3) + row.1).sum()
+}
+pub fn indirect(n: i32) -> i32 {
+    let cell = Cell::new(n);
+    for row in [(Some(&cell), 1)] {
+        row.0.unwrap_or(&cell).set(3);
+    }
+    cell.get()
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertCountEqual(report["verified_symbols"], ["whole", "borrowed"])
+        self.assertEqual(report["verified_samples"], 64)
+        self.assertIn("non-scalar iterator tuple", items["indirect"]["todo"])
+
     def test_mutable_tuple_bindings_and_float_identities(self):
         source = self.root / "tuple_items.rs"
         source.write_text("""
