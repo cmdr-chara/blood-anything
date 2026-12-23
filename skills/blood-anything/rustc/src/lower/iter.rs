@@ -154,6 +154,39 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{}({})", function.name, names.join(", ")))
     }
 
+    // Probe the same elements as the standard library, so a slice that is not
+    // partitioned gives the same index and a predicate runs as many times.
+    pub(super) fn partition_point(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        slice: &'tcx Expr<'tcx>,
+        predicate: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let mut lines = Vec::new();
+        let source = self.collection(slice, true, &mut lines)?;
+        let n = e.hir_id.local_id.as_u32();
+        let [size, base, half, mid] = ["baSize", "baBase", "baHalf", "baMid"]
+            .map(|name| self.unique_local(format!("{name}{n}")));
+        let test = self.closure(predicate, &[&format!("{source}[{mid}]")], &mut lines)?;
+        lines.push(format!("let {size}: u64 = {source}.len()"));
+        lines.push(format!("let {base}: u64 = 0"));
+        lines.push(format!(
+            "while {size} > 0 {}",
+            block(&[
+                format!("let {half}: u64 = {size} / 2"),
+                format!("let {mid}: u64 = {base} + {half}"),
+                format!(
+                    "if {test} {{
+    {base} = {mid} + (if {size} == 1 {{ 1 }} else {{ 0 }})
+}}"
+                ),
+                format!("{size} = if {size} == 1 {{ 0 }} else {{ {size} - {half} }}"),
+            ])
+        ));
+        lines.push(base);
+        Ok(block(&lines))
+    }
+
     // Search a half-open integer range from its end.
     fn reverse_find(
         &mut self,
@@ -242,7 +275,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(None)
     }
 
-    fn collection(
+    pub(super) fn collection(
         &mut self,
         recv: &'tcx Expr<'tcx>,
         before_args: bool,
@@ -522,6 +555,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             setup.push(format!("let {start}: {ty} = {low}"));
             setup.push(format!("let {end}: {ty} = {}", self.expr(hi)?));
             return Ok(Some((start, end, true)));
+        }
+        // Methods taking &mut self, such as nth, would advance a stored range.
+        let ty = self.check.expr_ty(x);
+        let advances = matches!(
+            self.check.expr_ty_adjusted(x).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        );
+        if self.program.types.integer_range(ty) && !advances {
+            let pair = self.unique_local(format!("baRange{n}"));
+            setup.push(format!("let {pair}: {} = {}", self.ty(ty)?, self.expr(x)?));
+            let ty::Adt(_, args) = ty.kind() else {
+                unreachable!()
+            };
+            let bound = self.ty(args.type_at(0))?;
+            setup.push(format!("let {start}: {bound} = {pair}.0"));
+            setup.push(format!("let {end}: {bound} = {pair}.1"));
+            return Ok(Some((start, end, false)));
         }
         Ok(None)
     }

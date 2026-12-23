@@ -86,6 +86,7 @@ pub fn dynamic(ty: Ty<'_>) -> Option<DefId> {
 pub struct Types<'tcx> {
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub ordering_used: std::cell::Cell<bool>,
+    pub helpers: RefCell<BTreeSet<&'static str>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
     pub tcx: TyCtxt<'tcx>,
@@ -266,6 +267,15 @@ impl<'tcx> Types<'tcx> {
                         self.blood(args.type_at(0))?
                     ));
                 }
+                // Shared text is immutable, so a copy is indistinguishable
+                // unless the program compares addresses or counts.
+                if self.shared_text(ty) {
+                    return Ok("str".into());
+                }
+                if self.integer_range(ty) {
+                    let bound = self.blood(args.type_at(0))?;
+                    return Ok(format!("({bound}, {bound})"));
+                }
                 if self.tree_map(ty) {
                     return Ok(format!(
                         "Vec<({}, {})>",
@@ -307,6 +317,20 @@ impl<'tcx> Types<'tcx> {
             }
             _ => Err(format!("unsupported type {ty}")),
         }
+    }
+
+    pub fn shared_text(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Adt(def, args)
+            if self.tcx.is_diagnostic_item(sym::Arc, def.did())
+                && args.type_at(0).is_str()
+                && self.global_allocator(args))
+    }
+
+    pub fn integer_range(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Adt(def, args)
+            if self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+                && args.type_at(0).is_integral()
+                && !wide_int(args.type_at(0)))
     }
 
     pub fn tree_map(&self, ty: Ty<'tcx>) -> bool {

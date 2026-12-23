@@ -360,7 +360,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 })
             }
             ty::Adt(def, _) => Some(def.did()) == self.tcx.lang_items().ordering_enum(),
-            _ => ty.is_primitive(),
+            _ => ty.is_primitive() || ty.is_str(),
         }
     }
 
@@ -1047,6 +1047,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .peel_refs()
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+            && !self.program.types.shared_text(ty.peel_refs())
         {
             return Err("custom string coercion".into());
         }
@@ -1314,6 +1315,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Field(x, field) => {
                 let name = if matches!(self.check.expr_ty(x).peel_refs().kind(), ty::Tuple(_)) {
                     field.to_string()
+                } else if self
+                    .program
+                    .types
+                    .integer_range(self.check.expr_ty(x).peel_refs())
+                {
+                    (if field.name.as_str() == "start" {
+                        "0"
+                    } else {
+                        "1"
+                    })
+                    .into()
                 } else {
                     ident(field)
                 };
@@ -1390,6 +1402,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     Ok(format!("({values})"))
                 }
             }
+            E::Struct(_, [start, end], hir::StructTailExpr::None)
+                if self.program.types.integer_range(ty) =>
+            {
+                if start.ident.name.as_str() != "start" {
+                    return Err("reversed range fields".into());
+                }
+                Ok(format!(
+                    "({}, {})",
+                    self.value(start.expr)?,
+                    self.value(end.expr)?
+                ))
+            }
             E::Struct(path, fields, hir::StructTailExpr::None) => {
                 let mut name = self.ty(ty)?;
                 if let Res::Def(hir::def::DefKind::Variant, id) =
@@ -1414,9 +1438,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let E::Call(_, [value]) = head.kind else {
                     return Err("try desugaring".into());
                 };
+                let ret = normalized_signature(self.tcx, self.key)?.output();
+                let option = |t: Ty<'tcx>| {
+                    t.ty_adt_def()
+                        .is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::Option))
+                };
+                if option(self.check.expr_ty(value)) && option(ret) && !self.in_closure {
+                    let n = e.hir_id.local_id.as_u32();
+                    let subject = self.unique_local(format!("baTry{n}"));
+                    let payload = self.unique_local(format!("baSome{n}"));
+                    return Ok(block(&[
+                        format!(
+                            "let {subject}: {} = {}",
+                            self.ty(self.check.expr_ty(value))?,
+                            self.expr(value)?
+                        ),
+                        format!(
+                            "match {subject} {{ .Some({payload}) => {payload}, .None => return .None }}"
+                        ),
+                    ]));
+                }
                 let (_, error) =
                     result_parts(self.tcx, self.check.expr_ty(value)).ok_or("non-Result ?")?;
-                let ret = normalized_signature(self.tcx, self.key)?.output();
                 if result_parts(self.tcx, ret).map(|pair| pair.1) != Some(error) {
                     return Err("implicit error conversion".into());
                 }

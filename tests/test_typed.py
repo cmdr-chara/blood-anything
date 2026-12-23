@@ -98,6 +98,53 @@ pub fn formatted(x: u32) -> u32 { let mut n = x; if x == 7 { panic!("{}", bump(&
         for name in ["lookup", "formatted"]:
             self.assertTrue(functions[name]["todo"])
 
+    def test_text_ranges_and_option_try(self):
+        source = self.root / "lyrics.rs"
+        source.write_text("""
+use std::ops::Range;
+use std::sync::Arc;
+pub struct Line { pub at: i64, pub text: Arc<str>, pub bytes: Range<usize> }
+pub fn line(at: i64, text: Arc<str>, a: usize) -> Line { let end = text.len(); Line { at, text, bytes: a..end } }
+pub fn probes(v: &[i64], limit: i64) -> (usize, u32) { let mut n = 0; let i = v.partition_point(|x| { n += 1; *x <= limit }); (i, n) }
+pub fn last(v: &[Line], limit: i64) -> Option<usize> { v.partition_point(|l| l.at <= limit).checked_sub(1) }
+pub fn at(v: &[Line], i: usize) -> Option<i64> { v.get(i).map(|l| l.at) }
+pub fn trim(r: &mut Range<usize>, by: usize) { r.start = r.start.saturating_sub(by); r.end -= by; }
+pub fn sum(r: Range<usize>) -> usize { let mut n = 0; for i in r.clone() { n += i; } if r.contains(&3) { n + 100 } else { n } }
+pub fn trimmed(s: &str) -> &str { s.trim() }
+pub fn pair(s: &str) -> Option<i64> { let (a, b) = s.split_once(':')?; Some(a.parse::<i64>().ok()? * 100 + i64::from(b.parse::<u8>().ok()?)) }
+pub fn or(a: Option<i64>, n: &mut i64) -> i64 { a.map_or({ *n += 1; *n }, |x| x * 2) }
+pub fn nested(a: Option<i64>) -> usize { [1i64].iter().map(|x| -> Option<i64> { Some(a? + *x) }).count() }
+pub fn advance(mut r: Range<usize>) -> usize { r.nth(1); r.start }
+pub fn unique(a: &mut Arc<str>) -> bool { Arc::get_mut(a).is_some() }
+pub fn same(a: &Arc<str>, b: &Arc<str>) -> bool { Arc::ptr_eq(a, b) }
+""")
+        port = self.root / "port"
+        _, functions = self.translate(source, port)
+        rejected = {"nested", "advance", "unique", "same"}
+        for name, function in functions.items():
+            self.assertEqual(bool(function["todo"]), name in rejected, name)
+        # Expected values come from running the same Rust source.
+        (port / "lyrics_test.blood").write_text("""namespace baport
+test "text and ranges" {
+    let v: Vec<i64> = [5, 1, 4, 2, 8, 0]
+    assert probes(v, 4) == (4, 4)
+    let ls: Vec<Line> = [line(-1, "h\\u{e9}y".clone(), 1), line(2, "x".clone(), 0)]
+    assert last(ls, -2).is_none() && last(ls, 1) == .Some(0) && last(ls, 2) == .Some(1)
+    assert at(ls, 1) == .Some(2) && at(ls, 2).is_none() && ls[0].bytes == (1, 4)
+    let r: (u64, u64) = (1, 9)
+    trim(mut r, 2)
+    assert r == (0, 7)
+    assert sum((1, 5)) == 110 && sum((5, 1)) == 0
+    assert trimmed("\\u{a0}\\u{b}x y\\u{3000}") == "x y" && trimmed("\\u{200b}x") == "\\u{200b}x"
+    assert pair("-12:+7") == .Some(-1193) && pair("1:2:3").is_none()
+    assert pair("1:256").is_none() && pair("1").is_none() && pair(":1").is_none()
+    let n: i64 = 5
+    assert or(Option<i64>.Some(3), mut n) == 6 && n == 6
+}
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_refmut_writeback_rejects_alias_escape(self):
         source = self.root / "writeback_bad.rs"
         source.write_text("""

@@ -72,6 +72,8 @@ The driver also lowers `array.map`, `find`, `rfind`, `Range::contains`, simple m
 
 A `ref mut` binding to a primitive payload of a local enum is copied, updated and stored back when the match arm ends. Arms with guards, early exits, borrows of the binding or reads of the matched enum stay TODOs. `slice.get(i).unwrap()` becomes checked indexing for `usize` indices. Constant slices of scalars become arrays.
 
+`Range` values of integers become pairs and can be stored, read, cloned and iterated. `Arc<str>` becomes a `str` copy; `Arc::get_mut` and `Arc::ptr_eq` stay TODOs because a copy cannot answer them. `?` on an `Option` returns early outside closures. `partition_point` probes the same elements as the standard library. `trim`, `split_once` and integer `parse().ok()` use generated helpers, since Blood's `trim` only removes ASCII whitespace.
+
 Associated types become extra trait parameters. A function taking `V: Visitor` and returning `V::Value` takes a `V_Value` parameter and requires `BaTrait_serde_de_Visitor<V_Value>`. The generated trait lists only the operations used. Implement it in Blood for each type passed in. Those types must be `Copy`. Iterator and closure traits, traits with type arguments and generic error types remain TODOs.
 
 The driver uses the compiler’s `Ordering` enum for `Ord::cmp` and handles `min` and `max` on supported scalar and `Ord`-bounded operands. It evaluates both arguments once, from left to right. Generic calls that require a custom Rust ordering remain TODOs.

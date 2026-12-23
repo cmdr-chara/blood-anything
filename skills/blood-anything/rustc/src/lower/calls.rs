@@ -112,6 +112,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    // Every text type is an owned copy in Blood, so these only differ in Rust.
+    fn text_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let source = self.check.expr_ty(arg);
+        let string = |ty: Ty<'tcx>| {
+            ty.ty_adt_def()
+                .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
+        };
+        let types = &self.program.types;
+        let conversion = tcx.trait_of_assoc(id).is_some_and(|tr| {
+            tcx.is_diagnostic_item(sym::From, tr) || tcx.is_diagnostic_item(sym::Into, tr)
+        }) && (source.peel_refs().is_str() || string(source));
+        let clone = tcx
+            .trait_of_assoc(id)
+            .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Clone))
+            && types.shared_text(source.peel_refs());
+        types.shared_text(dest) && (conversion || clone)
+    }
+
     pub(super) fn resolve(&self, id: DefId, site: hir::HirId) -> DefId {
         self.resolved(id, self.check.node_args(site)).0
     }
@@ -616,6 +635,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.scalar_conversion(arg, self.check.expr_ty(e));
         }
+        if let [arg] = args
+            && self.text_conversion(id, arg, self.check.expr_ty(e))
+        {
+            return Ok(format!("({}).clone()", self.expr(arg)?));
+        }
         if let [receiver, operands @ ..] = args
             && let Some(integer) = self.integer_impl(id)
         {
@@ -787,6 +811,14 @@ impl<'tcx> Lower<'_, 'tcx> {
     // slice.get(i).unwrap() and slice[i] trap on the same indices. Map lookups
     // and range arguments share the method name but not that meaning.
     fn checked_get(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let Some((target, index)) = self.slice_get(e) else {
+            return Ok(None);
+        };
+        let array = self.expr(target)?;
+        Ok(Some(format!("({array})[{}]", self.expr(index)?)))
+    }
+
+    fn slice_get(&self, e: &'tcx Expr<'tcx>) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
         if let E::MethodCall(_, target, [index], _) = e.kind
             && let Some(get) = self.check.type_dependent_def_id(e.hir_id)
             && self.tcx.item_name(get).as_str() == "get"
@@ -795,8 +827,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             && matches!(inner.kind(), ty::Slice(..))
             && self.check.expr_ty(index) == self.tcx.types.usize
         {
-            let array = self.expr(target)?;
-            return Ok(Some(format!("({array})[{}]", self.expr(index)?)));
+            return Some((target, index));
+        }
+        None
+    }
+
+    // A search for a fixed char or string. Closures and char sets differ.
+    fn text_pattern(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        if let E::Lit(lit) = e.kind
+            && let rustc_ast::LitKind::Char(c) = lit.node
+        {
+            return Ok(Some(format!("\"\\u{{{:x}}}\"", c as u32)));
+        }
+        if self.check.expr_ty(e).peel_refs().is_str() {
+            return self.expr(e).map(Some);
         }
         Ok(None)
     }
@@ -849,9 +893,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         name: &str,
         arg: &'tcx Expr<'tcx>,
+        default: Option<&'tcx Expr<'tcx>>,
     ) -> Code {
         let ty = self.check.expr_ty(receiver).peel_refs();
         let output = self.check.expr_ty(e);
+        // Index the element in place, so its type never needs a copy.
+        if matches!(name, "map" | "and_then" | "is_some_and" | "is_none_or")
+            && let Some((target, index)) = self.slice_get(receiver)
+            && self.plain_copy_data(output)
+            && !self.program.types.borrowed(output)
+        {
+            let n = e.hir_id.local_id.as_u32();
+            let at = self.unique_local(format!("baAt{n}"));
+            let mut lines = Vec::new();
+            let source = self.collection(target, true, &mut lines)?;
+            lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+            let body = self.closure(arg, &[&format!("{source}[{at}]")], &mut lines)?;
+            let output = self.ty(output)?;
+            let (some, none) = match name {
+                "map" => (format!("{output}.Some({body})"), format!("{output}.None")),
+                "and_then" => (body, format!("{output}.None")),
+                "is_none_or" => (body, "true".into()),
+                _ => (body, "false".into()),
+            };
+            lines.push(format!(
+                "if {at} < {source}.len() {{ {some} }} else {{ {none} }}"
+            ));
+            return Ok(block(&lines));
+        }
         if !self.plain_copy_data(ty)
             || !self.plain_copy_data(output)
             || self.program.types.borrowed(ty)
@@ -867,6 +936,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.ty(ty)?,
             self.expr(receiver)?
         )];
+        let default = match default {
+            Some(value) => {
+                let name = self.unique_local(format!("baDefault{n}"));
+                lines.push(format!(
+                    "let {name}: {} = {}",
+                    self.ty(output)?,
+                    self.expr(value)?
+                ));
+                name
+            }
+            None => "false".into(),
+        };
         // Rust evaluates or even for Some. Callback bodies run only inside the Some arm.
         let (some, none) = if name == "or" {
             let fallback = self.unique_local(format!("baFallback{n}"));
@@ -894,7 +975,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "is_none_or" => (body, "true".into()),
                 "map" => (format!("{}.Some({body})", self.ty(output)?), ".None".into()),
                 "and_then" => (body, ".None".into()),
-                _ => (body, "false".into()),
+                _ => (body, default),
             }
         };
         let result = self.unique_local(format!("baResult{n}"));
@@ -923,6 +1004,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
         if args.is_empty() && self.primitive_conversion(id, receiver, self.check.expr_ty(e)) {
             return self.scalar_conversion(receiver, self.check.expr_ty(e));
+        }
+        if args.is_empty() && self.text_conversion(id, receiver, self.check.expr_ty(e)) {
+            return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
         if let Some(tr) = dynamic(ty) {
             return self.dispatch(tr, id, &all, false);
@@ -965,6 +1049,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || tcx.is_lang_item(def.did(), LangItem::RangeInclusiveStruct))
         {
             return self.range_contains(receiver, value);
+        }
+        if name == "partition_point"
+            && let [predicate] = args
+            && let Some(imp) = tcx.impl_of_assoc(id)
+            && tcx.crate_name(imp.krate).as_str() == "core"
+            && tcx
+                .type_of(imp)
+                .instantiate_identity()
+                .skip_normalization()
+                .is_slice()
+        {
+            return self.partition_point(e, receiver, predicate);
         }
         if let ty::Array(element, _) = *ty.kind()
             && name == "map"
@@ -1057,6 +1153,33 @@ impl<'tcx> Lower<'_, 'tcx> {
                 fits
             });
         }
+        if name == "ok"
+            && let E::MethodCall(_, text, [], _) = receiver.kind
+            && let Some(parse) = self.check.type_dependent_def_id(receiver.hir_id)
+            && tcx.def_path_str(parse) == "core::str::<impl str>::parse"
+            && let Some((number, _)) = result_parts(tcx, ty)
+            && number.is_integral()
+            && !wide_int(number)
+        {
+            let signed = number.is_signed();
+            let helper = if signed {
+                "baParseSigned"
+            } else {
+                "baParseUnsigned"
+            };
+            self.program.types.helpers.borrow_mut().insert(helper);
+            let number = self.ty(number)?;
+            let wide = if signed { "i64" } else { "u64" };
+            let bits: u32 = number[1..].parse().map_err(|_| "integer width")?;
+            let max = u64::MAX >> (64 - bits + signed as u32);
+            let call = format!("{helper}({}, {max})", self.expr(text)?);
+            if number == wide {
+                return Ok(call);
+            }
+            return Ok(format!(
+                "(match {call} {{ .Some(baValue) => Option<{number}>.Some(baValue.to_{number}()), .None => Option<{number}>.None }})"
+            ));
+        }
         if result_parts(tcx, ty).is_some() && matches!(name, "ok" | "is_err" | "is_ok") {
             return Ok(format!("{}.{name}()", self.capture_result(receiver)?));
         }
@@ -1090,7 +1213,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id).is_none()
             && tcx.crate_name(id.krate).as_str() == "core"
         {
-            return self.option_method(e, receiver, name, arg);
+            return self.option_method(e, receiver, name, arg, None);
+        }
+        if option
+            && name == "map_or"
+            && let [default, callback] = args
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "core"
+        {
+            return self.option_method(e, receiver, name, callback, Some(default));
         }
         if option && self.is_option_unwrap(id) {
             if let Some(element) = self.checked_get(receiver)? {
@@ -1201,7 +1332,51 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("({source}).{method}()"));
         }
-        let text = ty.is_str() || string;
+        let shared = self.program.types.shared_text(ty);
+        let text = ty.is_str() || string || shared;
+        if name == "clone"
+            && args.is_empty()
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Clone))
+            && self.check.expr_ty(e) == ty
+        {
+            if string || shared {
+                return Ok(format!("({}).clone()", self.expr(receiver)?));
+            }
+            if self.program.types.integer_range(ty) {
+                let copy = self.unique_local(format!("baRange{}", e.hir_id.local_id.as_u32()));
+                return Ok(block(&[
+                    format!("let {copy}: {} = {}", self.ty(ty)?, self.expr(receiver)?),
+                    format!("({copy}.0, {copy}.1)"),
+                ]));
+            }
+        }
+        if name == "is_empty" && self.program.types.integer_range(ty) && !id.is_local() {
+            let range = self.unique_local(format!("baRange{}", e.hir_id.local_id.as_u32()));
+            return Ok(block(&[
+                format!("let {range}: {} = {}", self.ty(ty)?, self.expr(receiver)?),
+                format!("{range}.0 >= {range}.1"),
+            ]));
+        }
+        let inherent =
+            text && tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
+        if inherent && name == "trim" && args.is_empty() {
+            self.program.types.helpers.borrow_mut().insert("baTrim");
+            return Ok(format!("baTrim({})", self.expr(receiver)?));
+        }
+        if inherent
+            && name == "split_once"
+            && let [pattern] = args
+            && let Some(pattern) = self.text_pattern(pattern)?
+        {
+            self.program
+                .types
+                .helpers
+                .borrow_mut()
+                .insert("baSplitOnce");
+            return Ok(format!("baSplitOnce({}, {pattern})", self.expr(receiver)?));
+        }
         if to_owned
             && text
             && self
@@ -1262,7 +1437,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && tcx.trait_of_assoc(id).is_none()
                     && matches!(args, [other] if self.check.expr_ty(other).peel_refs().is_str())
             }
-            "starts_with" | "ends_with" | "trim" => text,
+            "starts_with" | "ends_with" => {
+                inherent
+                    && matches!(args, [other] if self.check.expr_ty(other).peel_refs().is_str())
+            }
             "is_none" | "is_some" | "unwrap_or" => option,
             "abs" => ty.is_floating_point(),
             "is_nan" | "is_infinite" | "is_finite" | "floor" | "sqrt" | "to_bits" => {

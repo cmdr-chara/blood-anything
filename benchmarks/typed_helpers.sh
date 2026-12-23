@@ -28,6 +28,9 @@ done
   sed -n '/^fn mul3x3(/,/^}/p' "$src"/imageproc/src/geometric_transformations.rs
   echo 'use std::ops::Mul;'
   sed -n '/^enum TransformationClass {/,/^}/p; /^pub struct Projection {/,/^}/p; /^impl Mul<Projection> for Projection/,/^}/p' "$src"/imageproc/src/geometric_transformations.rs | sed 's/^enum/pub enum/; s/^    \([a-z]*: .*,\)$/    pub \1/'
+  echo 'use std::ops::Range;'
+  sed -n '/^fn start_positions(/,/^}/p' "$src"/imageproc/src/haar.rs
+  sed -n '/^pub fn checked_binomial(/,/^}/p' "$src"/itertools/src/adaptors/mod.rs
   sed -n '/^impl PartialEq for N {/,/^}/p' "$src"/json/src/number.rs
   alg="$src"/Rust/src
   sed -n '/^fn round_to_two_decimals(/,/^}/p' "$alg"/conversions/rectangular_to_polar.rs

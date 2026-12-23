@@ -1,7 +1,11 @@
 // Compare libm kernels, enum pairs and matrix products through the original code.
-use crate::typed_floats::original::{N, Projection as Matrix, TransformationClass};
+use crate::typed_floats::original::{
+    N, Projection as Matrix, TransformationClass, checked_binomial, start_positions,
+};
 use image::flat::NormalForm;
-use the_algorithms_rust::math::greatest_common_divisor_stein;
+use libm::support::{HInt, Int};
+use the_algorithms_rust::dynamic_programming::coin_change;
+use the_algorithms_rust::math::{chinese_remainder_theorem, greatest_common_divisor_stein};
 
 #[allow(dead_code, clippy::all)]
 mod j0 {
@@ -137,6 +141,114 @@ pub fn libm() {
     println!("}}");
 }
 
+fn pair(value: u128) -> String {
+    format!("({}, {})", value as u64, (value >> 64) as u64)
+}
+
+pub fn wide() {
+    println!("test \"libm widening products\" {{");
+    let values = [
+        0,
+        1,
+        2,
+        0xffff_ffff,
+        1 << 32,
+        1 << 63,
+        (1 << 63) - 1,
+        u64::MAX,
+        0x0123_4567_89ab_cdef,
+    ];
+    for a in values {
+        for b in values {
+            println!(
+                "    assert u64_widen_mul({a}, {b}) == {}",
+                pair(a.widen_mul(b))
+            );
+            println!(
+                "    assert u64_zero_widen_mul({a}, {b}) == {}",
+                pair(a.zero_widen_mul(b))
+            );
+            let (x, y) = (a as i64, b as i64);
+            println!(
+                "    assert i64_widen_mul({x}, {y}) == {}",
+                pair(x.widen_mul(y) as u128)
+            );
+            println!(
+                "    assert i64_zero_widen_mul({x}, {y}) == {}",
+                pair(x.zero_widen_mul(y) as u128)
+            );
+            let value = u128::from(a) << 64 | u128::from(b);
+            for shift in [0, 1, 63, 64, 65, 127] {
+                println!(
+                    "    assert u128_logical_shr({}, {shift}) == {}",
+                    pair(value),
+                    pair(value.logical_shr(shift))
+                );
+                println!(
+                    "    assert i128_logical_shr({}, {shift}) == {}",
+                    pair(value),
+                    pair((value as i128).logical_shr(shift) as u128)
+                );
+            }
+        }
+    }
+    println!("}}\ntest \"libm generic square roots\" {{");
+    let mut bits: Vec<u64> = vec![
+        0,
+        1,
+        2,
+        3,
+        1 << 63,
+        (1 << 52) - 1,
+        1 << 52,
+        0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000,
+        0x7ff8_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0xbff0_0000_0000_0000,
+    ];
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    for _ in 0..200 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        bits.push(seed >> 1);
+    }
+    for x in bits {
+        let wide = f64::from_bits(x);
+        println!(
+            "    assert {}",
+            same!(format!("sqrt__f64({})", bits64(wide)), wide.sqrt())
+        );
+        let narrow = f32::from_bits((x >> 32) as u32);
+        println!(
+            "    assert {}",
+            same!(format!("sqrt__f32({})", bits32(narrow)), narrow.sqrt())
+        );
+    }
+    println!("}}");
+}
+
+fn option<T: std::fmt::Display>(call: String, value: Option<T>) {
+    match value {
+        Some(value) => println!("    assert {call} == .Some({value})"),
+        None => println!("    assert {call}.is_none()"),
+    }
+}
+
+pub fn itertools() {
+    println!("test \"checked binomial coefficients\" {{");
+    for n in [0, 1, 2, 5, 30, 61, 62, 63, 64, 67, 68, 100, 1 << 40] {
+        for k in [0, 1, 2, 3, 15, 30, 31, 33, 34, 50, 100] {
+            option(
+                format!("checked_binomial({n}, {k})"),
+                checked_binomial(n, k),
+            );
+        }
+    }
+    println!("}}");
+}
+
 pub fn json() {
     println!("test \"JSON number equality\" {{");
     let values = [
@@ -194,6 +306,24 @@ pub fn imageproc() {
         Affine => "Affine",
         Projection => "Projection",
     };
+    println!("test \"Haar start positions\" {{");
+    for (inner, outer) in [
+        (0, 0),
+        (1, 1),
+        (2, 1),
+        (1, 9),
+        (9, 9),
+        (1, 255),
+        (255, 255),
+        (3, 200),
+    ] {
+        let range = start_positions(inner, outer);
+        println!(
+            "    assert start_positions({inner}, {outer}) == ({}, {})",
+            range.start, range.end
+        );
+    }
+    println!("}}");
     println!("test \"projection composition\" {{");
     let classes = || [Translation, Affine, Projection];
     for (i, a) in classes().into_iter().enumerate() {
@@ -245,6 +375,32 @@ pub fn algorithms() {
                 greatest_common_divisor_stein(a, b)
             );
         }
+    }
+    println!("}}");
+    println!("test \"optional algorithm results\" {{");
+    let coins: [&[usize]; 5] = [&[], &[1, 2, 5], &[2], &[2, 3, 5, 7, 11], &[7, 3]];
+    for (i, coins) in coins.iter().enumerate() {
+        println!("    let coins{i}: Vec<u64> = {coins:?}");
+        for amount in [0, 1, 3, 5, 8, 11, 119] {
+            option(
+                format!("coin_change(coins{i}, {amount})"),
+                coin_change(coins, amount),
+            );
+        }
+    }
+    let systems: [(&[i32], &[i32]); 5] = [
+        (&[3, 5, 7], &[2, 3, 1]),
+        (&[1, 4, 6], &[3, 5, 7]),
+        (&[2, 3, 2], &[3, 5, 7]),
+        (&[1, 1], &[4, 6]),
+        (&[2, 5], &[2, 4]),
+    ];
+    for (i, (a, m)) in systems.iter().enumerate() {
+        println!("    let residues{i}: Vec<i32> = {a:?}\n    let moduli{i}: Vec<i32> = {m:?}");
+        option(
+            format!("chinese_remainder_theorem(residues{i}, moduli{i})"),
+            chinese_remainder_theorem(a, m),
+        );
     }
     println!("}}");
 }

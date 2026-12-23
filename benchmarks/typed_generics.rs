@@ -2432,7 +2432,10 @@ fn segments() {
 fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
-        Some("itertools") => either_or_both(),
+        Some("itertools") => {
+            either_or_both();
+            typed_kernels::itertools();
+        }
         Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
         Some("imageproc") => {
@@ -2479,6 +2482,7 @@ fn main() {
         Some("libm") => {
             integers();
             typed_kernels::libm();
+            typed_kernels::wide();
         }
         Some("log") => levels(),
         Some("json") => {

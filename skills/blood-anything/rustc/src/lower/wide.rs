@@ -103,7 +103,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::MethodCall(_, arg, args, _)
                 if let Some(id) = self.check.type_dependent_def_id(expr.hir_id)
                     && (self.integer_impl(id).is_some_and(wide_int)
-                        || self.primitive_conversion(id, arg, dest)) =>
+                        || self.primitive_conversion(id, arg, dest)
+                        || id.is_local()) =>
             {
                 self.method(expr, arg, args)
             }

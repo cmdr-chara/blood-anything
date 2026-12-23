@@ -83,7 +83,7 @@ Look for **`"verified_samples": 128`**. That means all four functions matched on
 
 ### Rust functions and modules
 
-**Rust → Blood translation is experimental.** On ten Rust libraries, `translate --rustc` generated 1,750 of 6,696 active function bodies (26.14%) and left 4,946 TODOs (73.86%). **All ten libraries still need manual work.** The partial packages passed `blood check`. Runtime checks covered 47,943 results across 1,043 functions in all ten libraries. [Coverage by library](docs/status.md#typed-library-inventory)
+**Rust → Blood translation is experimental.** On ten Rust libraries, `translate --rustc` generated 1,760 of 6,696 active function bodies (26.28%) and left 4,936 TODOs (73.72%). **All ten libraries still need manual work.** The partial packages passed `blood check`. Runtime checks covered 49,854 results across 1,053 functions in all ten libraries. [Coverage by library](docs/status.md#typed-library-inventory)
 
 Use `translate --rustc` for trusted Rust files or Cargo libraries. It reads the compiler's typed, macro-expanded code, follows local calls and lowers supported borrows, iterator chains, trait methods and `Result` errors. Unsupported functions and their callers get source-located `TODO` comments. Cargo can run build scripts and procedural macros.
 
