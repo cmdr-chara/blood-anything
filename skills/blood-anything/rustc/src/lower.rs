@@ -113,7 +113,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn pattern(&self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
-            PatKind::Binding(_, key, _, None) => Ok(self.local_name(key)),
+            PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None) => {
+                Ok(self.local_name(key))
+            }
             PatKind::Wild => Ok("_".into()),
             PatKind::Ref(p, ..) => self.pattern(p),
             PatKind::TupleStruct(ref path, [inner], _) => {
@@ -170,7 +172,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             match stmt.kind {
                 StmtKind::Let(local) => {
                     let init = local.init.ok_or("uninitialized local")?;
-                    let pat = self.pattern(local.pat)?;
                     let ty = self.check.pat_ty(local.pat);
                     if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                         return Err("local mutable reference alias".into());
@@ -178,9 +179,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     let value = self.expr(init)?;
                     // Reuse the original place for shared aliases, especially
                     // Cell and structs containing Cell. Copying loses writes.
-                    if ty.is_ref()
-                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
-                            local.pat.kind
+                    if let PatKind::Binding(mode, key, _, None) = local.pat.kind
+                        && (mode == hir::BindingMode::REF
+                            || (mode == hir::BindingMode::NONE && ty.is_ref()))
                         && local.els.is_none()
                     {
                         let place = match init.kind {
@@ -196,6 +197,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         self.bindings.insert(key, value);
                         continue;
                     }
+                    let pat = self.pattern(local.pat)?;
                     let mut line = if let Some(else_block) = local.els {
                         format!("let {pat} = {value} else {}", self.statements(else_block)?)
                     } else {

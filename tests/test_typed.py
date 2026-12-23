@@ -106,9 +106,15 @@ pub fn good(x: i32) -> i32 { crate::helper(x) }
         source.write_text("""
 macro_rules! add { ($v:expr) => {{ let x = 2; x + $v }}; }
 pub fn hygiene(x: i32) -> i32 { add!(x) }
+pub fn ref_alias(x: i32) -> i32 {
+    let cell = std::cell::Cell::new(x);
+    let ref alias = cell;
+    alias.set(42);
+    cell.get()
+}
 """)
         report, _ = self.translate(source, self.root / "port", "--verify")
-        self.assertEqual(report["verified_symbols"], ["hygiene"])
+        self.assertCountEqual(report["verified_symbols"], ["hygiene", "ref_alias"])
 
     def test_mutable_dispatch_restores_payload_on_error(self):
         source = self.root / "dispatch.rs"
