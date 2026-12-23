@@ -259,7 +259,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
             {
                 let before_args = before_args
-                    || matches!(op.as_str(), "zip" | "skip" | "step_by")
+                    || matches!(op.as_str(), "zip" | "skip" | "take" | "step_by")
                     || self.captures_by_value(args);
                 let (source, indexable) = self.pipeline(recv, before_args, setup, steps, item)?;
                 match (op.as_str(), args) {
@@ -300,6 +300,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                         steps.push(format!(
                             "if {remaining} > 0 {{\n    {remaining} -= 1\n    continue\n}}\n{remaining} = {step} - 1"
                         ));
+                    }
+                    ("take", [count]) => {
+                        let n = x.hir_id.local_id.as_u32();
+                        let remaining = self.unique_local(format!("baTake{n}"));
+                        setup.push(format!("let {remaining}: u64 = {}", self.expr(count)?));
+                        // Stop before upstream closures run, even if the last
+                        // item was rejected by a downstream filter or skip.
+                        steps.insert(0, format!("if {remaining} == 0 {{ break }}"));
+                        steps.push(format!("{remaining} -= 1"));
                     }
                     ("skip", [count]) => {
                         let n = x.hir_id.local_id.as_u32();
@@ -522,15 +531,43 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let ty::Adt(def, args) = self.check.expr_ty(e).kind() else {
                     return Err("collect target".into());
                 };
-                if !self.tcx.is_diagnostic_item(sym::Vec, def.did()) {
+                if self.tcx.is_lang_item(def.did(), crate::LangItem::String) {
+                    // String also implements FromIterator for strings and
+                    // string slices. Only char items are Unicode scalars.
+                    let id = self
+                        .tcx
+                        .get_diagnostic_item(sym::IteratorItem)
+                        .ok_or("iterator item")?;
+                    let projection = Ty::new_projection(
+                        self.tcx,
+                        ty::IsRigid::No,
+                        id,
+                        [self.check.expr_ty(recv)],
+                    );
+                    let element = self
+                        .tcx
+                        .try_normalize_erasing_regions(
+                            ty::TypingEnv::post_analysis(self.tcx, self.id),
+                            ty::Unnormalized::new_wip(projection),
+                        )
+                        .map_err(|_| "unresolved string iterator item")?;
+                    if !element.is_char() {
+                        return Err("non-char string iterator".into());
+                    }
+                    (
+                        "\"\"".into(),
+                        format!("std.text.push_scalar(mut {acc}, {item})"),
+                    )
+                } else if self.tcx.is_diagnostic_item(sym::Vec, def.did()) {
+                    // Blood push copies the value. Restrict it to alias-free scalars.
+                    let element = args.type_at(0);
+                    if !element.is_numeric() && !element.is_bool() && !element.is_char() {
+                        return Err("collect element".into());
+                    }
+                    ("[]".into(), format!("{acc}.push({item})"))
+                } else {
                     return Err("collect target".into());
                 }
-                // Blood push copies the value. Restrict it to alias-free scalars.
-                let element = args.type_at(0);
-                if !element.is_numeric() && !element.is_bool() && !element.is_char() {
-                    return Err("collect element".into());
-                }
-                ("[]".into(), format!("{acc}.push({item})"))
             }
             _ => return Err(format!("iterator terminal {name}")),
         };

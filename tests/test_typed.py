@@ -870,6 +870,42 @@ pub fn borrowed(n: i32) -> i32 {
             report["verified_symbols"], ["bounded", "inclusive", "snapshot", "borrowed"]
         )
 
+    def test_take_limits_upstream_effects(self):
+        source = self.root / "take.rs"
+        source.write_text("""
+pub fn limited(n: u32) -> u32 {
+    let mut order = 1;
+    let mut calls = 0;
+    let result = ({ order += 2; [2u32, 3, 4, 5, 6] }).into_iter()
+        .map(|x| { calls += 1; x })
+        .filter(|x| x % 2 == 0)
+        .take({ order *= 3; (n % 5) as usize })
+        .filter(|x| *x == 6)
+        .fold({ order += 1; order }, |a, b| a + b);
+    calls * 100 + result
+}
+pub fn nested(n: u32) -> u32 {
+    let mut calls = 0;
+    let last = (1..10).map(|x| { calls += 1; x })
+        .take(5).skip(1).take((n % 6) as usize).nth(1);
+    calls * 10 + last.unwrap_or(0)
+}
+pub fn edited(n: u32) -> u32 {
+    let mut a = [1u32, 2, 3];
+    for v in a.iter_mut().take(n as usize) { *v += 1; }
+    a[0] + 10 * a[1] + 100 * a[2]
+}
+pub fn text(n: u32) -> u32 {
+    let s: String = "aé水𐍈".chars().skip(1).take(n as usize).collect();
+    s.len() as u32 + s.chars().map(|c| c as u32).sum::<u32>()
+}
+fn strings() -> String { ["a", "b"].into_iter().collect() }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["limited", "nested", "edited", "text"])
+        self.assertEqual(report["verified_samples"], 128)
+        self.assertEqual(items["strings"]["todo"], "non-char string iterator")
+
     def test_partial_slices_and_nth(self):
         source = self.root / "slices.rs"
         source.write_text("""
@@ -1552,7 +1588,7 @@ pub fn recursive(n: u32) -> u32 { children::<u8>(n as usize).len() as u32 }
         self.assertEqual(report["verified_samples"], 96)
         self.assertEqual(items["nested"]["todo"], "collect element")
         self.assertIn("is_alphabetic", items["unsupported"]["todo"])
-        self.assertEqual(items["other"]["todo"], "collect target")
+        self.assertIsNone(items["other"]["todo"])
         self.assertEqual(items["children"]["todo"], "recursive generic vector capacity")
         instances = {f["name"]: f for f in report["instances"]}
         self.assertEqual(instances["children__u8"]["todo"], "recursive generic vector capacity")

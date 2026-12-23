@@ -259,11 +259,24 @@ fn check_text(expr: &str, expected: &str) {
 
 fn string_edits() {
     use the_algorithms_rust::{
-        ciphers::base64_encode,
+        ciphers::{base64_encode, gronsfeld_decrypt, gronsfeld_encrypt},
         compression::move_to_front_decode,
         conversions::{decimal_to_hexadecimal, hexadecimal_to_binary},
         math::get_week_day,
     };
+    println!("test \"Collect mapped characters\" {{");
+    println!("    let digits: [u8; 3] = [3, 0, 9]");
+    for text in ["", "a", "ZzAa", "ab-cd ef!", "水é", "Åa水x𐍈Y"] {
+        check_text(
+            &format!("process({text:?}, digits, true)"),
+            &gronsfeld_encrypt(text, "309").unwrap(),
+        );
+        check_text(
+            &format!("process({text:?}, digits, false)"),
+            &gronsfeld_decrypt(text, "309").unwrap(),
+        );
+    }
+    println!("}}");
     println!("test \"Weekday names\" {{");
     for day in 1..=7 {
         println!(
