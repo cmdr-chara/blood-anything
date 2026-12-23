@@ -124,15 +124,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.tcx.is_lang_item(id, crate::LangItem::RangeFull)
     }
 
-    fn full_slice(&mut self, x: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+    fn slice_source(&mut self, x: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
         let mut base = x;
         while let E::AddrOf(_, _, inner) = base.kind {
             base = inner;
         }
-        if let E::Index(base, index, _) = base.kind
-            && self.range_full(index)
-        {
-            return Ok(Some(format!("{}[..]", self.expr(base)?)));
+        if let E::Index(source, index, _) = base.kind {
+            if self.range_full(index) {
+                return Ok(Some(format!("{}[..]", self.expr(source)?)));
+            }
+            if self.partial_range(index) {
+                return self.partial_slice(source, index).map(Some);
+            }
         }
         Ok(None)
     }
@@ -161,7 +164,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             // later arguments instead of re-evaluating an index expression.
             if before_args
                 && ty.peel_refs().is_slice()
-                && let Some(value) = self.full_slice(recv)?
+                && let Some(value) = self.slice_source(recv)?
             {
                 let name = format!("baSource{}", recv.hir_id.local_id.as_u32());
                 setup.push(format!("let {name}: {} = {value}", self.ty(ty)?));
@@ -244,6 +247,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else {
                     ""
                 };
+                if !mode.is_empty() && self.contains_partial_slice(recv) {
+                    return Err("mutable iteration over partial slice".into());
+                }
                 let source = self.collection(recv, before_args, setup)?;
                 return Ok((format!("{mode}{source}"), mode.is_empty()));
             }
@@ -352,6 +358,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 ""
             };
+            if !mode.is_empty() && self.contains_partial_slice(x) {
+                return Err("mutable iteration over partial slice".into());
+            }
             let source = self.collection(x, before_args, setup)?;
             return Ok((format!("{mode}{source}"), mode.is_empty()));
         }
@@ -419,7 +428,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
-        let before_args = matches!(name, "fold" | "rposition") || self.captures_by_value(args);
+        let before_args =
+            matches!(name, "fold" | "rposition" | "nth") || self.captures_by_value(args);
         let (source, indexable) =
             self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)?;
         if let ("position" | "rposition", [f]) = (name, args) {
@@ -485,6 +495,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!(
                         "if ({test}) == {} {{\n    {acc} = {}\n    break\n}}",
                         !flag, !flag
+                    ),
+                )
+            }
+            ("nth", [count]) => {
+                let ty::Adt(def, types) = self.check.expr_ty(e).kind() else {
+                    return Err("nth result".into());
+                };
+                if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+                    return Err("nth result".into());
+                }
+                let element = types.type_at(0);
+                if !self.plain_copy_data(element) && !matches!(element.kind(), ty::Param(_)) {
+                    return Err("nth item".into());
+                }
+                let remaining = self.unique_local(format!("baNth{n}"));
+                captures.push(format!("let {remaining}: u64 = {}", self.expr(count)?));
+                (
+                    ".None".into(),
+                    format!(
+                        "if {remaining} > 0 {{\n    {remaining} -= 1\n    continue\n}}\n{acc} = .Some({item})\nbreak"
                     ),
                 )
             }

@@ -681,7 +681,8 @@ fn custom(x: Data) -> Vec<u32> { x.to_vec() }
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertCountEqual(report["verified_symbols"], ["copies", "skipped", "filtered"])
         self.assertEqual(report["verified_samples"], 96)
-        for name in ["strings", "generic", "custom"]:
+        self.assertIsNone(items["generic"]["todo"])
+        for name in ["strings", "custom"]:
             self.assertIn("to_vec", items[name]["todo"])
 
     def test_option_unwrap(self):
@@ -834,6 +835,63 @@ pub fn borrowed(n: i32) -> i32 {
         self.assertCountEqual(
             report["verified_symbols"], ["bounded", "inclusive", "snapshot", "borrowed"]
         )
+
+    def test_partial_slices_and_nth(self):
+        source = self.root / "slices.rs"
+        source.write_text("""
+pub fn ordered(n: u32) -> u32 {
+    let mut order = 0;
+    let xs = [3, 5, 7, 9];
+    let hit = xs[{ order += 1; 1usize }..{ order *= 3; 4usize }]
+        .iter().copied().nth({ order += 5; n as usize });
+    order * 100 + hit.unwrap_or(0)
+}
+pub fn reversed(n: u32) -> u32 {
+    let mut order = 1;
+    let xs = [n, 2, 3, 4];
+    let size = xs[std::ops::Range {
+        end: { order += 3; 4usize }, start: { order *= 5; 1usize }
+    }].len();
+    order * 10 + size as u32
+}
+pub fn effects(n: u32) -> u32 {
+    let mut calls = 0;
+    let mut xs = [1, 2, 3, 4, 5];
+    let hit = xs.iter_mut().map(|x| { calls += 1; *x += 1; *x })
+        .filter(|x| *x % 2 == 0).nth((n % 4) as usize);
+    calls * 100 + xs[4] * 10 + hit.unwrap_or(0)
+}
+pub fn moved(n: u32) -> u32 {
+    let mut state = 10;
+    let hit = (0..5).map(move |i| { state += 1; i + state })
+        .nth((n % 6) as usize);
+    state * 100 + hit.unwrap_or(0)
+}
+fn write(xs: &mut [u32]) { xs[0] = 8; }
+fn copy_head<T: Copy>(xs: &[T]) -> Vec<T> { xs[..2].to_vec() }
+pub fn sliced(n: u32) -> u32 {
+    let mut xs = vec![1, 2, 3, 4];
+    let first = copy_head(&xs);
+    write(&mut xs[(n % 4) as usize..]);
+    first[0] + xs[0] * 10 + xs[1]
+}
+pub fn unicode(n: u32) -> u32 {
+    "aé水".chars().nth(n as usize).unwrap_or('!') as u32
+}
+fn alias(xs: &mut [u32]) { xs[..1][0] += 1; }
+fn mutable(xs: &mut [u32]) { for x in &mut xs[..1] { *x += 1; } }
+fn cells(xs: &[std::cell::Cell<u32>]) -> usize { xs[..1].len() }
+fn borrowed(xs: &mut [u32]) -> u32 { *xs.iter_mut().nth(0).unwrap() }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"],
+                              ["ordered", "reversed", "effects", "moved", "sliced", "unicode"])
+        self.assertEqual(report["verified_samples"], 192)
+        self.assertIsNone(items["copy_head"]["todo"])
+        self.assertIn("assignment through partial slice", items["alias"]["todo"])
+        self.assertIn("mutable iteration over partial slice", items["mutable"]["todo"])
+        self.assertIn("non-Copy slice element", items["cells"]["todo"])
+        self.assertIsNotNone(items["borrowed"]["todo"])
 
     def test_move_captures_and_array_iteration(self):
         source = self.root / "captures.rs"

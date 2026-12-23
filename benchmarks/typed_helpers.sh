@@ -38,7 +38,7 @@ img="$src/image/src"
   sed -n '/^fn normalize(/,/^}/p' "$alg/math/karatsuba_multiplication.rs"
   sed -n '/^const KEY_STRING:/p; /^pub struct HillCipher {/,/^}/p' "$alg/ciphers/hill_cipher.rs"
   echo 'impl HillCipher {'
-  sed -n '/^    fn replace_letter(/,/^    }$/p' "$alg/ciphers/hill_cipher.rs"
+  sed -n '/^    fn replace_letter(/,/^    }$/p; /^    fn replace_digit(/,/^    }$/p' "$alg/ciphers/hill_cipher.rs"
   echo '}'
   sed -n '/^fn build_partial_match_table(/,/^}/p; /^fn find_pattern(/,/^}/p' "$alg/string/knuth_morris_pratt.rs"
   sed '/^#\[cfg(test)\]/,$d; /^\/\/!/d' "$alg/backtracking/hamiltonian_cycle.rs"
@@ -57,6 +57,7 @@ img="$src/image/src"
   echo 'use the_algorithms_rust::math::PCG32;'
   sed -n '/^fn is_sorted</,/^}/p; /^#\[cfg(target_pointer_width = "64")\]/,/^}/p; /^fn permute_randomly</,/^}/p' "$alg/sorting/bogo_sort.rs"
   sed -n '/^fn heap_sort</,/^}/p' "$alg/sorting/intro_sort.rs"
+  sed -n '/^    fn intro_sort_recursive</,/^    }$/p' "$alg/sorting/intro_sort.rs" | sed 's/insertion_sort(arr)/intro_insertion_sort(arr)/; s/partition(arr)/intro_partition(arr)/'
   sed -n '/^    fn insertion</,/^    }$/p' "$alg/sorting/shell_sort.rs"
   sed -n '/^fn _stooge_sort</,/^}/p' "$alg/sorting/stooge_sort.rs"
   sed -n '/^fn _comp_and_swap</,/^}/p; /^fn _bitonic_merge</,/^}/p' "$alg/sorting/bitonic_sort.rs"

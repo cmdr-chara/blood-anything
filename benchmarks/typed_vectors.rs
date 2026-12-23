@@ -395,7 +395,91 @@ fn primes() {
     }
 }
 
+fn subslices() {
+    use the_algorithms_rust::math::{gcd, lcm};
+    use the_algorithms_rust::number_theory::compute_totient;
+    for (i, values) in [
+        &[0][..],
+        &[7],
+        &[0, 5],
+        &[14, 21],
+        &[8, 12, 24],
+        &[1, 2, 3, 4, 5],
+        &[9, 9, 9, 9],
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("test \"Recursive divisors {i}\" {{");
+        println!("    let numbers: Vec<u64> = {values:?}");
+        println!("    assert gcd_4(numbers) == {}", gcd(values));
+        println!("    assert lcm(numbers) == {}", lcm(values));
+        println!("}}");
+    }
+    for n in [0, 1, 2, 3, 4, 5, 9, 16, 25, 97, 128] {
+        println!("test \"Totients through {n}\" {{");
+        println!("    let values = compute_totient({n})");
+        vector("values", &compute_totient(n));
+        println!("}}");
+    }
+}
+
+fn compression() {
+    use the_algorithms_rust::compression::{LZ77Compressor, Token, run_length_encode};
+    for (i, text) in ["", "a", "aaa", "ababa", "aaabbbbbc", "111100000", "a bb cc"]
+        .iter()
+        .enumerate()
+    {
+        let expected = run_length_encode(text);
+        println!("test \"Run lengths {i}\" {{");
+        println!("    let runs = run_length_encode({text:?})");
+        println!("    assert runs.len() == {}", expected.len());
+        for (j, (ch, count)) in expected.into_iter().enumerate() {
+            println!(
+                "    assert runs[{j}].0 == {} && runs[{j}].1 == {count}",
+                ch as u32
+            );
+        }
+        println!("}}");
+    }
+    let decoder = LZ77Compressor::new(13, 6);
+    for (i, tokens) in [
+        vec![],
+        vec![Token::new(0, 0, '水')],
+        vec![Token::new(0, 0, 'a'), Token::new(1, 8, 'z')],
+        vec![
+            Token::new(0, 0, 'a'),
+            Token::new(0, 0, 'b'),
+            Token::new(2, 5, 'é'),
+        ],
+        decoder.compress("ababcbababaa"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let entries: Vec<_> = tokens
+            .iter()
+            .map(|t| {
+                format!(
+                    "Token {{ offset: {}, length: {}, indicator: {} }}",
+                    t.offset, t.length, t.indicator as u32
+                )
+            })
+            .collect();
+        println!("test \"LZ77 decompression {i}\" {{");
+        println!("    let decoder = LZ77Compressor {{ search_buffer_size: 7 }}");
+        println!("    let tokens: Vec<Token> = [{}]", entries.join(", "));
+        check_text(
+            "compression__lz77__LZ77Compressor_decompress(decoder, tokens)",
+            &decoder.decompress(tokens),
+        );
+        println!("}}");
+    }
+}
+
 pub fn compare() {
+    subslices();
+    compression();
     for (i, text) in ["a", "aba", "abc", "ababaca", "aaaa", "é水é", "aéa水"]
         .iter()
         .enumerate()
@@ -422,6 +506,12 @@ pub fn compare() {
     };
     println!("test \"Hill alphabet positions\" {{");
     println!("    let cipher = HillCipher {{ encrypt_key: [], break_key: 0 }}");
+    for n in -1..=37 {
+        let code = cipher.replace_digit(n) as u32;
+        println!(
+            "    assert ciphers__hill_cipher__HillCipher_replace_digit(cipher, {n}) == {code}"
+        );
+    }
     for ch in KEY_STRING.chars().chain(['a', '!', '水', '🦀']) {
         let expected = cipher.replace_letter(ch).unwrap_or(99);
         println!(

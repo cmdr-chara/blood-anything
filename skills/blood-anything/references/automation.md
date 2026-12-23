@@ -32,7 +32,9 @@ The driver lowers local structs and enums, generic functions and local data type
 
 The driver maps Rust `char` to `u32`, iterates Unicode scalars with `std.text.chars` and checks ASCII predicates before any narrowing cast. It supports `collect` into vectors of primitive scalars and recognizes the standard `vec![a, b, …]` expansion. Fieldless local enum casts use the discriminants computed by rustc, including explicit values and gaps.
 
-For `Option::unwrap` on supported `Copy` payloads, the driver matches the receiver once and traps on `None`, omitting the Rust panic text. It accepts direct `map(Option::unwrap)` callbacks. `skip` evaluates its count once before iteration. Slice `to_vec` copies primitive elements from slices, arrays and vectors. Custom dereference and clone behavior require manual work.
+For `Option::unwrap` on supported `Copy` payloads, the driver matches the receiver once and traps on `None`, omitting the Rust panic text. It accepts direct `map(Option::unwrap)` callbacks. `skip` and `nth` evaluate their counts once after constructing the source. The `nth` loop executes upstream adapters on skipped items and breaks at the selected item. Slice `to_vec` copies primitive elements from slices, arrays and vectors. It also accepts shared slices with a generic `Copy` element.
+
+Inline slice bounds support `start..end`, `..end` and `start..` on arrays, slices and vectors. Passing a mutable subslice to another function updates the original storage. Direct assignments and mutable iteration through partial slices produce TODOs. Custom dereference and clone behavior require manual work.
 
 `position` stops at the first matching item. `rposition` scans direct immutable collections from the end. Integer `for` loops over direct `.rev()` ranges evaluate bounds in written order, including inclusive ranges. The driver copies strings indexed from literal `const` and immutable `static` tables and supports `str::eq_ignore_ascii_case`.
 

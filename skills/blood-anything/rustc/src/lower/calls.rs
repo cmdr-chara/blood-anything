@@ -756,7 +756,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::Adt(_, params) if vector => (params.type_at(0), "clone"),
                 _ => return Err("custom to_vec receiver".into()),
             };
-            if !element.is_numeric() && !element.is_bool() && !element.is_char() {
+            if matches!(element.kind(), ty::Param(_)) {
+                let mut base = receiver;
+                while let E::Index(inner, ..) = base.kind {
+                    base = inner;
+                }
+                if !matches!(
+                    self.check.expr_ty(base).kind(),
+                    ty::Ref(_, _, hir::Mutability::Not)
+                ) || !tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(tcx, self.id),
+                    element,
+                ) {
+                    return Err("generic to_vec requires a shared Copy slice".into());
+                }
+            } else if !element.is_numeric() && !element.is_bool() && !element.is_char() {
                 return Err("to_vec element".into());
             }
             return Ok(format!("({}).{method}()", self.expr(receiver)?));

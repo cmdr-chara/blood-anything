@@ -495,6 +495,20 @@ fn matrix_and_strings() {
 }
 
 fn ordering() {
+    for size in [0, 1, 16, 17, 32, 65] {
+        for depth in [0, 1, 8] {
+            let mut row: Vec<i32> = (0..size).map(|i| (i * 19) % 23 - 11).collect();
+            println!("test \"Recursive intro sort {size} depth {depth}\" {{");
+            println!("    let row: Vec<i32> = {row:?}");
+            println!("    intro_sort_recursive(mut row, {depth})");
+            intro_sort_recursive(&mut row, depth);
+            println!("    assert row.len() == {}", row.len());
+            for (i, value) in row.iter().enumerate() {
+                println!("    assert row[{i}] == {value}");
+            }
+            println!("}}");
+        }
+    }
     use the_algorithms_rust::searching::jump_search;
     use the_algorithms_rust::sorting::{
         bitonic_sort, bubble_sort, comb_sort, exchange_sort, insertion_sort, odd_even_sort,

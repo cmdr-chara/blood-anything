@@ -640,6 +640,82 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ]))
     }
 
+    fn partial_range(&self, index: &'tcx Expr<'tcx>) -> bool {
+        let ty::Adt(def, _) = self.check.expr_ty(index).kind() else {
+            return false;
+        };
+        use crate::LangItem::{Range, RangeFrom, RangeTo};
+        [Range, RangeFrom, RangeTo]
+            .iter()
+            .any(|&item| self.tcx.is_lang_item(def.did(), item))
+    }
+
+    fn contains_partial_slice(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Index(base, index, _) => {
+                self.partial_range(index) || self.contains_partial_slice(base)
+            }
+            E::DropTemps(base)
+            | E::Use(base, _)
+            | E::AddrOf(_, _, base)
+            | E::Unary(UnOp::Deref, base)
+            | E::Field(base, _) => self.contains_partial_slice(base),
+            _ => false,
+        }
+    }
+
+    fn slice_bound(&mut self, bound: &'tcx Expr<'tcx>) -> Code {
+        let value = self.expr(bound)?;
+        if matches!(bound.kind, E::Lit(_) | E::Path(_)) {
+            return Ok(value);
+        }
+        // Blood needs an explicit type for literals inside a bound's block.
+        // Keep the binding inside the index so the base is evaluated first.
+        let name = self.unique_local(format!("baBound{}", bound.hir_id.local_id.as_u32()));
+        Ok(block(&[format!("let {name}: u64 = {value}"), name]))
+    }
+
+    fn partial_slice(&mut self, base: &'tcx Expr<'tcx>, index: &'tcx Expr<'tcx>) -> Code {
+        let element = match self.check.expr_ty(base).peel_refs().kind() {
+            ty::Slice(element) | ty::Array(element, _) => *element,
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                args.type_at(0)
+            }
+            _ => return Err("unsupported slice base".into()),
+        };
+        if !element.is_primitive() && !matches!(element.kind(), ty::Param(_)) {
+            return Err("non-Copy slice element".into());
+        }
+        let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
+            return Err("stored slice range".into());
+        };
+        let source = self.expr(base)?;
+        let (start, end) = match fields {
+            [field] if field.ident.name.as_str() == "start" => {
+                (self.slice_bound(field.expr)?, String::new())
+            }
+            [field] if field.ident.name.as_str() == "end" => {
+                (String::new(), self.slice_bound(field.expr)?)
+            }
+            [first, last] if first.ident.name.as_str() == "start" => {
+                (self.slice_bound(first.expr)?, self.slice_bound(last.expr)?)
+            }
+            [first, last] if matches!(base.kind, E::Path(_)) => {
+                // Range { end, start } evaluates end first. Only a plain
+                // base can be delayed until after the endpoint expression.
+                let name = self.unique_local(format!("baEnd{}", index.hir_id.local_id.as_u32()));
+                let end = self.expr(first.expr)?;
+                let start = self.slice_bound(last.expr)?;
+                return Ok(block(&[
+                    format!("let {name}: u64 = {end}"),
+                    format!("{source}[{start}..{name}]"),
+                ]));
+            }
+            _ => return Err("computed reversed slice base".into()),
+        };
+        Ok(format!("{source}[{start}..{end}]"))
+    }
+
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(e);
         if wide_int(ty)
@@ -721,6 +797,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     op.node.as_str()
                 };
                 Ok(format!("({lhs} {operator} {rhs})"))
+            }
+            E::Assign(x, ..) | E::AssignOp(_, x, _) if self.contains_partial_slice(x) => {
+                Err("assignment through partial slice".into())
             }
             E::Assign(x, y, _) => Ok(format!("{} = {}", self.expr(x)?, self.value(y)?)),
             E::AssignOp(op, x, y) => {
@@ -850,6 +929,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 };
                 Ok(format!("{}.{name}", self.expr(x)?))
             }
+            E::Index(x, index, _) if self.partial_range(index) => self.partial_slice(x, index),
             E::Index(x, index, _) => {
                 let element = format!("{}[{}]", self.expr(x)?, self.expr(index)?);
                 // A string read from a literal table must outlive the temporary array.
