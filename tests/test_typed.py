@@ -116,6 +116,23 @@ pub fn ref_alias(x: i32) -> i32 {
         report, _ = self.translate(source, self.root / "port", "--verify")
         self.assertCountEqual(report["verified_symbols"], ["hygiene", "ref_alias"])
 
+    def test_named_ranges_evaluate_fields_in_source_order(self):
+        source = self.root / "ranges.rs"
+        source.write_text("""
+use std::ops::Range;
+pub fn named(n: i32) -> i32 { (Range { end: 4, start: 1 }).sum::<i32>() + n }
+pub fn ordered(n: i32) -> i32 {
+    let mut start = 0;
+    let mut total = n;
+    for x in (Range { end: { start += 1; 4 }, start }) {
+        total += x;
+    }
+    total
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertCountEqual(report["verified_symbols"], ["named", "ordered"])
+
     def test_custom_drop_blocks_implicit_calls(self):
         source = self.root / "guard.rs"
         source.write_text("""

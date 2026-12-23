@@ -362,16 +362,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
             }
             E::Struct(path, fields, hir::StructTailExpr::None) => {
-                if let ty::Adt(def, _) = ty.kind()
-                    && self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
-                    && let [start, end] = fields
-                {
-                    return Ok(format!(
-                        "{}..{}",
-                        self.expr(start.expr)?,
-                        self.expr(end.expr)?
-                    ));
-                }
                 let mut name = self.ty(ty)?;
                 if let Res::Def(hir::def::DefKind::Variant, id) =
                     self.check.qpath_res(path, e.hir_id)

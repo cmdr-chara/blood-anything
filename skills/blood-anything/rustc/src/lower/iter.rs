@@ -40,6 +40,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn pipeline(
         &mut self,
         x: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
         steps: &mut Vec<String>,
         item: &mut String,
     ) -> Code {
@@ -70,7 +71,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .trait_of_assoc(id)
                 .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
             {
-                let source = self.pipeline(recv, steps, item)?;
+                let source = self.pipeline(recv, setup, steps, item)?;
                 match (op.as_str(), args) {
                     ("copied", []) => (),
                     ("map", [f]) => {
@@ -88,11 +89,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let ty = self.check.expr_ty(x).peel_refs();
+        if let ty::Adt(def, _) = ty.kind()
+            && self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
+            && let E::Struct(_, fields, hir::StructTailExpr::None) = x.kind
+        {
+            // HIR preserves the written order, even for Range { end, start }.
+            // Evaluate both expressions once, then use the named bounds.
+            let n = x.hir_id.local_id.as_u32();
+            for field in fields {
+                let bound = field.ident.name;
+                let ty = self.ty(self.check.expr_ty(field.expr))?;
+                let value = self.expr(field.expr)?;
+                setup.push(format!("let baRange{n}_{bound}: {ty} = {value}"));
+            }
+            return Ok(format!("baRange{n}_start..baRange{n}_end"));
+        }
         if ty.is_array()
             || ty.is_slice()
             || ty.ty_adt_def().is_some_and(|def| {
                 self.tcx.is_diagnostic_item(sym::Vec, def.did())
-                    || self.tcx.is_lang_item(def.did(), crate::LangItem::Range)
                     || self
                         .tcx
                         .is_lang_item(def.did(), crate::LangItem::RangeInclusiveStruct)
@@ -123,7 +138,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let acc = format!("baAcc{n}");
         let mut item = binder.clone();
         let mut steps = Vec::new();
-        let source = self.pipeline(recv, &mut steps, &mut item)?;
+        let mut setup = Vec::new();
+        let source = self.pipeline(recv, &mut setup, &mut steps, &mut item)?;
         let ty = self.ty(self.check.expr_ty(e))?;
         let (init, update) = match (name, args) {
             ("sum", []) => ("0".into(), format!("{acc} += {item}")),
@@ -147,11 +163,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => return Err(format!("iterator terminal {name}")),
         };
         steps.push(update);
-        Ok(block(&[
+        setup.extend([
             format!("let {acc}: {ty} = {init}"),
             format!("for {binder} in {source} {}", block(&steps)),
             acc,
-        ]))
+        ]);
+        Ok(block(&setup))
     }
 
     pub(super) fn for_loop(
@@ -185,7 +202,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let binder = format!("baItem{}", head.hir_id.local_id.as_u32());
         let mut item = binder.clone();
         let mut steps = Vec::new();
-        let source = self.pipeline(source, &mut steps, &mut item)?;
+        let mut setup = Vec::new();
+        let source = self.pipeline(source, &mut setup, &mut steps, &mut item)?;
         let mut pat = field.pat;
         while let PatKind::Ref(inner, ..) = pat.kind {
             pat = inner;
@@ -197,11 +215,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             PatKind::Wild => (),
             _ => return Err("destructuring loop".into()),
         }
-        let body = self.expr(some.body)?;
-        if steps.is_empty() {
-            return Ok(format!("for {binder} in {source} {body}"));
+        let mut body = self.expr(some.body)?;
+        if !steps.is_empty() {
+            steps.push(body);
+            body = block(&steps);
         }
-        steps.push(body);
-        Ok(format!("for {binder} in {source} {}", block(&steps)))
+        let code = format!("for {binder} in {source} {body}");
+        if setup.is_empty() {
+            return Ok(code);
+        }
+        setup.push(code);
+        Ok(block(&setup))
     }
 }
