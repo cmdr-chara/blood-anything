@@ -19,9 +19,9 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 15.80% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,638 bodies (84.20%) as TODOs, including callers of blocked functions. `regex` produced only TODOs for functions.
+**The experimental driver generated 15.83% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 5,636 bodies (84.17%) as TODOs, including callers of blocked functions. `regex` generated only the private byte search and its helper.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **29,436 Rust/Blood comparisons passed on 371 functions across nine partial Cargo packages.** Only `regex` has no runtime coverage. In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **30,460 Rust/Blood comparisons passed on 372 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
@@ -30,16 +30,16 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | itertools | 914 | 48 | 866 | 5.25% |
 | itoa | 26 | 1 | 25 | 3.85% |
 | ryu | 40 | 23 | 17 | 57.50% |
-| regex | 311 | 0 | 311 | 0.00% |
+| regex | 311 | 2 | 309 | 0.64% |
 | log | 81 | 5 | 76 | 6.17% |
 | json | 1,009 | 28 | 981 | 2.78% |
 | image | 1,441 | 139 | 1,302 | 9.65% |
 | libm | 1,033 | 507 | 526 | 49.08% |
-| **Total** | **6,696** | **1,058** | **5,638** | **15.80%** |
+| **Total** | **6,696** | **1,060** | **5,636** | **15.83%** |
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
-On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unavailable declarations (2,808), unsupported types (437), generic types (411), callers of blocked functions (319) and unsupported calls (226). For example, the generated code lacks representations of `image::ImageError`, `serde_json::Value` and the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
+On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unavailable declarations (2,808), unsupported types (437), generic types (411), callers of blocked functions (318) and unsupported calls (225). For example, the generated code lacks representations of `image::ImageError`, `serde_json::Value` and the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
 
 Follow the [typed setup](../skills/blood-anything/references/automation.md#typed-rust-translation) and check out each pinned revision under `../clones/<basename>`. Review the crates before running Cargo. Dependency resolution, platform and active features can change the counts.
 
@@ -55,7 +55,9 @@ done
 
 ### Runtime comparisons in Cargo packages
 
-The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The 121 tests compare 1,569 results. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes.
+The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The 125 tests compare 2,593 results. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes.
+
+The `regex` probe compiles the original private `find_byte` module with `perf-literal` enabled. It checks all 256 needles on four inputs, including repeated bytes, UTF-8 text and an empty slice. These 1,024 comparisons cover the first matching byte offset or absence. The compiled regex engine remains unsupported.
 
 The unit conversion tests compare 32 energy and volume conversions bit for bit. Four rectangular and square matrices exercise `snail`, counting each full spiral as one result. A separate 4×1 case underflows in both debug Rust and Blood and is excluded from the count. The `image` tests compare four color properties on 12 variants and all eight EXIF orientations.
 
@@ -68,6 +70,7 @@ set -e
 probe=$(mktemp -d)
 mkdir "$probe/src"
 cp benchmarks/typed_generics.rs "$probe/src/main.rs"
+cp ../clones/regex/src/find_byte.rs "$probe/src/"
 cat > "$probe/Cargo.toml" <<EOF
 [package]
 name = "ba-generics"
@@ -81,14 +84,18 @@ the_algorithms_rust = { path = "$PWD/../clones/Rust" }
 libm = { path = "$PWD/../clones/libm/libm", features = ["unstable-public-internals"] }
 log = { path = "$PWD/../clones/log" }
 serde_json = { path = "$PWD/../clones/json" }
+memchr = "=2.8.4"
+[features]
+default = ["perf-literal"]
+perf-literal = []
 EOF
-for name in itertools imageproc image Rust libm log json; do
+for name in itertools imageproc image regex Rust libm log json; do
     cargo +nightly-2026-10-01 run --quiet --manifest-path "$probe/Cargo.toml" -- "$name" > "port-$name/generic_test.blood"
     (cd "port-$name" && blood test)
 done
 ~~~
 
-The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. One test checks `is_nonfinite` on 32 inputs and `format_nonfinite` on the 16 infinities and NaNs across `f32` and `f64`. These two packages account for 27,606 of the 29,436 comparisons.
+The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. One test checks `is_nonfinite` on 32 inputs and `format_nonfinite` on the 16 infinities and NaNs across `f32` and `f64`. These two packages account for 27,606 of the 30,460 comparisons.
 
 ~~~sh
 set -e

@@ -266,6 +266,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.integer(e, integer, id, receiver, operands);
         }
+        if let [needle, haystack] = args
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "memchr"
+            && tcx.def_path_str(id) == "memchr::memchr"
+            && self.check.expr_ty_adjusted(needle) == tcx.types.u8
+            && let ty::Ref(_, slice, hir::Mutability::Not) =
+                *self.check.expr_ty_adjusted(haystack).kind()
+            && matches!(*slice.kind(), ty::Slice(element) if element == tcx.types.u8)
+            && let ty::Adt(def, params) = self.check.expr_ty(e).kind()
+            && tcx.is_lang_item(def.did(), LangItem::Option)
+            && params.type_at(0).is_usize()
+        {
+            // Evaluate both arguments exactly once, even for an empty slice.
+            let suffix = e.hir_id.local_id.as_u32();
+            let byte = format!("baNeedle{suffix}");
+            let bytes = format!("baBytes{suffix}");
+            let index = format!("baIndex{suffix}");
+            let found = format!("baFound{suffix}");
+            let hit = block(&[format!("{found} = .Some({index})"), "break".into()]);
+            let search = block(&[format!("if {bytes}[{index}] == {byte} {hit}")]);
+            return Ok(block(&[
+                format!("let {byte}: u8 = {}", self.expr(needle)?),
+                format!("let {bytes}: [u8] = {}", self.expr(haystack)?),
+                format!("let {found}: Option<u64> = .None"),
+                format!("for {index} in 0u64..{bytes}.len() {search}"),
+                found,
+            ]));
+        }
         if let [value, count] = args
             && !id.is_local()
             && tcx.item_name(id).as_str() == "from_elem"

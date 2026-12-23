@@ -1,4 +1,9 @@
 //! Generate Blood tests from the pinned Rust crates' return values.
+//! Copy regex's private find_byte module beside this file as in docs/status.md.
+mod find_byte {
+    include!("find_byte.rs");
+}
+
 use imageproc::{corners::Corner, point::Point};
 use itertools::EitherOrBoth::{self, Both, Left, Right};
 
@@ -470,16 +475,43 @@ fn levels() {
     println!("}}");
 }
 
+fn byte_search() {
+    let inputs = [
+        vec![],
+        vec![0, 255, 0, 128, 255],
+        "aé水a".as_bytes().to_vec(),
+        (0..=255u8).rev().collect(),
+    ];
+    for (case, bytes) in inputs.iter().enumerate() {
+        // An index equal to the input length represents absence in the oracle.
+        let expected: Vec<_> = (0..=255u8)
+            .map(|needle| find_byte::find_byte(needle, bytes).unwrap_or(bytes.len()))
+            .collect();
+        println!("test \"First byte offset {case}\" {{");
+        println!("    let bytes: Vec<u8> = {bytes:?}");
+        println!("    let expected: Vec<u64> = {expected:?}");
+        println!("    for i in 0u64..expected.len() {{");
+        println!("        let result = find_byte(i.to_u8(), bytes)");
+        println!("        if expected[i] == bytes.len() {{");
+        println!("            assert result.is_none()");
+        println!("        }} else {{");
+        println!("            assert result.unwrap_or(bytes.len()) == expected[i]");
+        println!("        }}");
+        println!("    }}\n}}");
+    }
+}
+
 fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
         Some("itertools") => either_or_both(),
         Some("imageproc") => points(),
         Some("image") => colors(),
+        Some("regex") => byte_search(),
         Some("Rust") => algorithms(),
         Some("libm") => integers(),
         Some("log") => levels(),
         Some("json") => json_numbers(),
-        _ => panic!("expected itertools, imageproc, image, Rust, libm, log or json"),
+        _ => panic!("expected itertools, imageproc, image, regex, Rust, libm, log or json"),
     }
 }

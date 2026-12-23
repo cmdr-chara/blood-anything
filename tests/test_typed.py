@@ -351,6 +351,54 @@ pub fn negative_zero() -> u32 { f32::to_bits(-0.0) }
         (port / "bits.blood").write_text("\n".join(assertions) + "\n")
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_byte_search_evaluates_arguments_once_in_order(self):
+        # An offline Cargo fixture with the dependency's public API.
+        dependency = self.root / "memchr"
+        dependency.mkdir()
+        (dependency / "Cargo.toml").write_text(
+            '[package]\nname="memchr"\nversion="2.8.4"\nedition="2021"\n[lib]\npath="lib.rs"\n'
+        )
+        (dependency / "lib.rs").write_text("""
+pub fn memchr(needle: u8, bytes: &[u8]) -> Option<usize> {
+    bytes.iter().position(|&byte| byte == needle)
+}
+""")
+        manifest = self.root / "Cargo.toml"
+        manifest.write_text(
+            '[package]\nname="search"\nversion="0.1.0"\nedition="2021"\n[lib]\npath="lib.rs"\n'
+            '[dependencies]\nmemchr={path="memchr"}\n'
+        )
+        (self.root / "lib.rs").write_text("""
+pub fn lookup(bytes: &[u8]) -> usize {
+    let mut order = 0usize;
+    let index = memchr::memchr(
+        { order = order * 10 + 1; 42 },
+        { order = order * 10 + 2; bytes },
+    );
+    order * 100 + index.unwrap_or(99)
+}
+mod local {
+    pub fn memchr(_: u8, _: &[u8]) -> Option<usize> { Some(7) }
+}
+pub fn shadow(bytes: &[u8]) -> usize {
+    local::memchr(42, bytes).unwrap_or(99)
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(manifest, port)
+        self.assertEqual(report["blocked"], 0)
+        (port / "search_test.blood").write_text("""
+namespace baport
+test "first match and argument order" {
+    let bytes: Vec<u8> = [0, 42, 42]
+    let empty: Vec<u8> = []
+    assert lookup(bytes) == 1201
+    assert lookup(empty) == 1299
+    assert shadow(bytes) == 7
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_cargo_modules_effects_and_blocked_callers(self):
         manifest = self.root / "Cargo.toml"
         manifest.write_text('[package]\nname="example"\nversion="0.1.0"\nedition="2021"\n')
