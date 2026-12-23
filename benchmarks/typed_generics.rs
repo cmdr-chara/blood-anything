@@ -1,5 +1,5 @@
 //! Generate Blood tests from the pinned Rust crates' return values.
-//! Prepare the private regex, libm and JSON helpers as in docs/status.md.
+//! Prepare the private helpers as in docs/status.md.
 mod find_byte {
     include!("find_byte.rs");
 }
@@ -218,6 +218,118 @@ fn matrix_and_strings() {
         }
     }
     println!("}}");
+}
+
+fn ordering() {
+    use the_algorithms_rust::searching::jump_search;
+    use the_algorithms_rust::sorting::{
+        bitonic_sort, bubble_sort, comb_sort, exchange_sort, insertion_sort, selection_sort,
+        stooge_sort,
+    };
+    let sorts: [(&str, fn(&mut [i32])); 7] = [
+        ("bubble_sort", bubble_sort),
+        ("comb_sort", comb_sort),
+        ("exchange_sort", exchange_sort),
+        ("insertion_sort", insertion_sort),
+        ("selection_sort", selection_sort),
+        ("stooge_sort", stooge_sort),
+        ("insertion_sort_2", intro_insertion_sort),
+    ];
+    let cases = [
+        vec![0],
+        vec![3, -1],
+        vec![1, 2, 3, 4],
+        vec![4, 3, 2, 1],
+        vec![0, 0, 0, 0],
+        vec![i32::MAX, -1, i32::MIN, 5],
+        vec![3, 1, 4, 1, 5, 9, 2, 6],
+        vec![0, -2, 2, 0, -2, 2, -2, 0],
+    ];
+    for (i, input) in cases.iter().enumerate() {
+        let n = input.len();
+        println!("test \"Ordering {i}\" {{");
+        println!("    let input: Vec<i32> = {input:?}");
+        println!("    assert is_asc_arr(input) == {}", is_asc_arr(input));
+        println!("    assert is_asc_arr_2(input) == {}", ternary_asc(input));
+        println!(
+            "    assert is_sorted(input, {n}) == {}",
+            is_sorted(input, n)
+        );
+        for (name, sort) in sorts {
+            let mut row = input.clone();
+            sort(&mut row);
+            check_row(name, "", &row, None);
+        }
+        let mut row = input.clone();
+        let pivot = partition(&mut row, 0, n - 1, n / 2);
+        check_row(
+            "partition_2",
+            &format!(", 0, {}, {}", n - 1, n / 2),
+            &row,
+            Some(pivot),
+        );
+        row.clone_from(input);
+        let pivot = intro_partition(&mut row);
+        check_row("partition_3", "", &row, Some(pivot));
+        row.clone_from(input);
+        heapify(&mut row, n, 0);
+        check_row("heapify_2", &format!(", {n}, 0"), &row, None);
+        for ascending in [false, true] {
+            row.clone_from(input);
+            bitonic_sort(&mut row, 0, n, ascending);
+            check_row(
+                "bitonic_sort",
+                &format!(", 0, {n}, {ascending}"),
+                &row,
+                None,
+            );
+            row.clone_from(input);
+            _comp_and_swap(&mut row, 0, n - 1, ascending);
+            check_row(
+                "_comp_and_swap",
+                &format!(", 0, {}, {ascending}", n - 1),
+                &row,
+                None,
+            );
+            row.clone_from(input);
+            _bitonic_merge(&mut row, 0, n, ascending);
+            check_row(
+                "_bitonic_merge",
+                &format!(", 0, {n}, {ascending}"),
+                &row,
+                None,
+            );
+        }
+        row.clone_from(input);
+        _stooge_sort(&mut row, 0, n - 1);
+        check_row("_stooge_sort", &format!(", 0, {}", n - 1), &row, None);
+        row.sort();
+        println!("    let sorted: Vec<i32> = {row:?}");
+        for key in [-2, 0, 1, 9, input[0]] {
+            let index = jump_search(&key, &row).unwrap_or(n);
+            println!("    assert jump_search({key}i32, sorted).unwrap_or({n}) == {index}");
+            println!(
+                "    assert _binary_search(sorted, {key}i32) == {}",
+                _binary_search(&row, &key)
+            );
+        }
+        println!("}}");
+    }
+}
+
+fn check_row(name: &str, args: &str, expected: &[i32], pivot: Option<usize>) {
+    println!("    {{");
+    println!("        let row = input.clone()");
+    let call = format!("{name}(mut row{args})");
+    if let Some(index) = pivot {
+        println!("        assert {call} == {index}");
+    } else {
+        println!("        {call}");
+    }
+    for (i, value) in expected.iter().enumerate() {
+        println!("        assert row[{i}] == {value}");
+    }
+    println!("    }}");
 }
 
 fn algorithms() {
@@ -661,6 +773,7 @@ fn main() {
             algorithms();
             bit_manipulation();
             matrix_and_strings();
+            ordering();
         }
         Some("libm") => integers(),
         Some("log") => levels(),

@@ -40,6 +40,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{name}.As{concrete}({value})"))
     }
 
+    // A custom Rust Ord implementation can reverse the natural ordering.
+    // Only forward parameters with the same bound or use built-in scalar order.
+    fn check_ordering(&self, target: DefId, args: ty::GenericArgsRef<'tcx>) -> Result<(), String> {
+        let Some(function) = self.program.functions.get(&target) else {
+            return Ok(());
+        };
+        for &index in &function.ordered {
+            let Some(arg) = args.get(index as usize).and_then(|a| a.as_type()) else {
+                return Err("unresolved ordering argument".into());
+            };
+            let forwarded = matches!(arg.kind(), ty::Param(p)
+                if self.program.functions[&self.id].ordered.contains(&p.index));
+            if !forwarded && !arg.is_integral() && !arg.is_char() && !arg.is_bool() {
+                return Err(format!("unsupported ordering for {arg}"));
+            }
+        }
+        Ok(())
+    }
+
     fn invoke(&mut self, id: DefId, args: &[&'tcx Expr<'tcx>], payload: Option<&str>) -> Code {
         let function = self
             .program
@@ -228,7 +247,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
-        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+        let ty::FnDef(id, generic_args) = *self.check.expr_ty(fun).kind() else {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
@@ -389,6 +408,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let target = self.resolve(id, fun.hir_id);
+        self.check_ordering(target, generic_args.skip_binder())?;
         self.invoke(target, &args.iter().collect::<Vec<_>>(), None)
     }
 
@@ -418,6 +438,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let target = self.resolve(id, e.hir_id);
         if target.is_local() {
+            self.check_ordering(target, self.check.node_args(e.hir_id))?;
             return self.invoke(target, &all, None);
         }
         if let Some(integer) = self.integer_impl(id) {
@@ -492,6 +513,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let supported = match name {
             "len" | "is_empty" => sequence,
             "push" | "clear" => vector,
+            "swap" => {
+                ty.is_slice()
+                    && args.len() == 2
+                    && matches!(receiver.kind, E::Path(_))
+                    && tcx.def_path_str(id) == "core::slice::<impl [T]>::swap"
+            }
             "starts_with" | "ends_with" | "trim" => text,
             "is_none" | "is_some" | "unwrap_or" => option,
             "abs" => ty.is_floating_point(),

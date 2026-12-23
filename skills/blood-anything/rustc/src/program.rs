@@ -24,6 +24,7 @@ pub struct Function {
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub generics: Vec<String>,
+    pub ordered: BTreeSet<u32>,
     pub output: String,
     pub error: Option<String>,
     pub effects: Effects,
@@ -64,7 +65,23 @@ impl Function {
             let param = generics.param_at(i, tcx);
             match param.kind {
                 ty::GenericParamDefKind::Type { .. } => {
-                    self.generics.push(format!("{}: Copy", ident(param.name)))
+                    // Blood requires separate bounds for ordering and equality.
+                    let ordered = tcx.param_env(id).caller_bounds().any(|clause| {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            return false;
+                        };
+                        let tr = bound.skip_binder();
+                        matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                            && tcx.is_diagnostic_item(rustc_span::sym::Ord, tr.def_id())
+                    });
+                    let bounds = if ordered {
+                        self.ordered.insert(param.index);
+                        "Copy + Ord + Eq"
+                    } else {
+                        "Copy"
+                    };
+                    self.generics
+                        .push(format!("{}: {bounds}", ident(param.name)))
                 }
                 ty::GenericParamDefKind::Lifetime => (),
                 _ => return Err("const generic".into()),

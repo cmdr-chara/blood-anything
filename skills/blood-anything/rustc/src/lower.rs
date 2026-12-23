@@ -542,9 +542,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("({op}{})", self.expr(x)?))
             }
             E::Binary(op, x, y) => {
+                let left = self.check.expr_ty(x);
+                let ordered = op.node.is_comparison()
+                    && left == self.check.expr_ty(y)
+                    && matches!(left.peel_refs().kind(), ty::Param(p)
+                        if self.program.functions[&self.id].ordered.contains(&p.index));
                 if self.check.type_dependent_def_id(e.hir_id).is_some()
-                    && !self.check.expr_ty(x).peel_refs().is_primitive()
-                    && !self.check.expr_ty(x).peel_refs().is_str()
+                    && !left.peel_refs().is_primitive()
+                    && !left.peel_refs().is_str()
+                    && !ordered
                 {
                     return Err("overloaded binary operation".into());
                 }

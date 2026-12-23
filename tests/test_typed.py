@@ -919,6 +919,39 @@ pub fn checked_product(x: i16, y: i16) -> i16 { x.checked_mul(y).unwrap_or(17) }
         self.assertEqual(report["blocked"], 0)
         self.assertEqual(report["verified_samples"], 384)
 
+    def test_ordered_generics_and_slice_swap(self):
+        source = self.root / "order.rs"
+        source.write_text("""
+fn before<T: Ord>(a: &T, b: &T) -> bool { a != b && a < b }
+fn pair<T: Ord>(values: &mut [T]) {
+    if before(&values[1], &values[0]) { values.swap(0, 1); }
+}
+pub fn first(a: i32, b: i32) -> i32 {
+    let mut values = [a, b];
+    pair(&mut values);
+    values[0]
+}
+pub fn flags(a: i32, b: i32) -> i32 { before(&(a < 0), &(b < 0)) as i32 }
+fn exchange(values: &mut [i32]) {
+    let mut i = 0;
+    values.swap({ i += 1; i }, { i -= 1; i });
+}
+pub fn indices(a: i32, b: i32) -> i32 {
+    let mut values = [a, b];
+    exchange(&mut values);
+    values[0]
+}
+pub fn partial<T: PartialOrd>(a: T, b: T) -> bool { a < b }
+pub fn custom(a: i32, b: i32) -> bool {
+    before(&std::cmp::Reverse(a), &std::cmp::Reverse(b))
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertIn("unsupported ordering", items["custom"]["todo"])
+        self.assertIn("overloaded binary", items["partial"]["todo"])
+        self.assertCountEqual(report["verified_symbols"], ["first", "flags", "indices"])
+        self.assertEqual(report["verified_samples"], 96)
+
     def test_integer_selection_and_text_ownership(self):
         source = self.root / "selection.rs"
         source.write_text("""
