@@ -1,0 +1,120 @@
+import json
+import shutil
+import os
+import sys
+from pathlib import Path
+import tempfile
+import unittest
+from contextlib import asynccontextmanager
+
+try:
+    from mcp import ClientSession, StdioServerParameters
+    from mcp.client.stdio import stdio_client
+except ImportError:
+    ClientSession = None
+
+BA = Path(__file__).resolve().parents[1] / "skills/blood-anything/scripts/ba.py"
+
+
+@unittest.skipIf(ClientSession is None, "optional MCP SDK missing")
+class MCP(unittest.IsolatedAsyncioTestCase):
+    @asynccontextmanager
+    async def session(self, *flags):
+        with tempfile.TemporaryDirectory() as name:
+            cmd = StdioServerParameters(
+                command=sys.executable,
+                env={k: os.environ[k] for k in ("PATH", "LD_LIBRARY_PATH") if k in os.environ},
+                args=[str(BA), "mcp", name, *flags],
+            )
+            async with stdio_client(cmd) as pipes, ClientSession(*pipes) as session:
+                await session.initialize()
+                yield session, Path(name)
+
+    async def test_default(self):
+        async with self.session() as (s, root):
+            (root / "main.blood").touch()
+            self.assertEqual(
+                {t.name for t in (await s.list_tools()).tools},
+                {
+                    "scan",
+                    "plan",
+                    "analyze",
+                    "projects",
+                    "doctor",
+                    "map",
+                    "obligations",
+                    "cases",
+                    "log",
+                    "report",
+                    "contract",
+                    "worth_it",
+                    "app_inspect",
+                },
+            )
+            self.assertEqual((await s.call_tool("scan")).structuredContent, {"blood": 1})
+            self.assertEqual((await s.call_tool("analyze")).structuredContent["count"], 1)
+            self.assertTrue((await s.call_tool("gate")).isError)
+            self.assertGreater(len((await s.list_resources()).resources), 10)
+            r = await s.read_resource("skill://blood-anything/SKILL.md")
+            self.assertIn("Blood Anything", r.contents[0].text)
+            self.assertTrue((await s.get_prompt("migrate", {"unit": "parser"})).messages)
+
+    async def test_write_only(self):
+        async with self.session("--allow-write") as (s, root):
+            self.assertNotIn("record", {t.name for t in (await s.list_tools()).tools})
+            (root / "f.rs").write_text("pub fn twice(a: i32) -> i32 { a * 2 }")
+            for bad in ["../bad", "/tmp/bad", ".git/config"]:
+                self.assertTrue(
+                    (await s.call_tool("bridge", {"source": "f.rs", "target": bad})).isError
+                )
+            ret = await s.call_tool("bridge", {"source": "f.rs", "target": "port"})
+            self.assertTrue(ret.structuredContent["needs_port"])
+            self.assertTrue((root / "port/bindings.rs").is_file())
+            result = await s.call_tool("translate", {"source": "f.rs", "target": "auto"})
+            self.assertFalse(result.isError, result)
+            self.assertNotIn("TODO", (root / "auto/port.blood").read_text())
+
+    async def test_replay(self):
+        async with self.session("--allow-write", "--allow-run") as (s, root):
+            self.assertEqual(len((await s.list_tools()).tools), 33)
+            self.assertFalse((await s.call_tool("init")).isError)
+            self.assertEqual((await s.call_tool("plan")).structuredContent["units"], {"example": 2})
+            plan = root / ".blood-anything/plan.json"
+            data = json.loads(plan.read_text())
+            for key in ["original", "blood"]:
+                data["units"]["example"][key] = [sys.executable, key + ".py"]
+                (root / (key + ".py")).write_text("print(42)")
+            plan.write_text(json.dumps(data))
+            for tool in ["record", "diff", "bench", "gate"]:
+                result = await s.call_tool(tool, {"runs": 2} if tool == "bench" else {})
+                self.assertFalse(result.isError, result)
+            for tool in ["contract", "drift", "enable", "disable", "fuzz"]:
+                result = await s.call_tool(
+                    tool, {"unit": "example", **({"count": 2} if tool == "fuzz" else {})}
+                )
+                self.assertFalse(result.isError, result)
+            (root / "blood.py").write_text("print(43)")
+            self.assertTrue((await s.call_tool("gate")).isError)
+
+    @unittest.skipUnless(
+        shutil.which("blood") and sys.platform == "linux", "requires Blood on Linux"
+    )
+    async def test_native_mcp(self):
+        async with self.session("--allow-write", "--allow-run") as (s, root):
+            (root / "calc.blood").write_text("namespace calc\npub fn answer() -> u64 { 42 }\n")
+            ret = await s.call_tool("bridge", {"source": "calc.blood", "target": "output"})
+            self.assertFalse(ret.isError, ret)
+            ret = await s.call_tool("bridge_build", {"target": "output"})
+            self.assertFalse(ret.isError, ret)
+            for path in ["bridge.h", "libba_bridge.a", "libba_bridge.so"]:
+                self.assertTrue((root / "output" / path).is_file())
+
+    @unittest.skipUnless(shutil.which("blood") and shutil.which("rustc"), "native tools required")
+    async def test_translation(self):
+        async with self.session("--allow-write", "--allow-run") as (s, root):
+            (root / "calc.rs").write_text("pub fn twice(x: i32) -> i32 { x + x }")
+            ret = await s.call_tool(
+                "translate_verify", {"source": "calc.rs", "target": "verified", "count": 8}
+            )
+            self.assertFalse(ret.isError, ret)
+            self.assertEqual(ret.structuredContent["verified_samples"], 8)

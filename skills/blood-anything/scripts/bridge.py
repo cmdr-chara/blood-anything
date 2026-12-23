@@ -1,0 +1,321 @@
+"""Generate one self-contained Blood C ABI package and typed host bindings."""
+
+import argparse
+import hashlib
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from hosts import extra
+
+NUM = {
+    f"{kind}{bits}": f"c_{sign}int{bits}"
+    for kind, sign in (("i", ""), ("u", "u"))
+    for bits in (8, 16, 32, 64)
+}
+NUM.update(f32="c_float", f64="c_double")
+SLICES = {"[u8]": "&[u8]", "mut [u8]": "&mut [u8]"}
+ID = r"[a-z][a-z0-9_]*"
+# Match only a small, explicit public surface. Never infer ABI from function bodies.
+HEAD = re.compile(r"(?m)^[ \t]*pub\s+fn\s+(" + ID + r")\s*\(([^()]*)\)\s*->\s*(" + ID + r")\s*\{")
+
+
+def signatures(text, rust):
+    text = re.sub(r"//[^\n]*", "", text)
+    if "/*" in text or re.search(
+        r"(?m)^\s*(?:#\[|@export|@c_fn|pub\s+(?:async|unsafe|extern|const)\s+fn)", text
+    ):
+        raise ValueError(
+            "use a plain interface file without attributes, block comments or special functions"
+        )
+    functions = {}
+    for match in HEAD.finditer(text):
+        name, params, result = match.groups()
+        if result not in NUM or name in functions or name.startswith("ba_"):
+            raise ValueError(f"{name}: unsupported return type, duplicate or reserved name")
+        args = {}
+        for param in params.strip().removesuffix(",").split(",") if params.strip() else ():
+            field, sep, ty = param.strip().partition(":")
+            field = field.strip()
+            mutable = field.startswith("mut ")
+            if mutable:
+                field = field[4:].strip()
+            ty = " ".join(ty.split())
+            if not sep or not re.fullmatch(ID, field) or field in args:
+                raise ValueError(f"{name}: invalid or repeated argument")
+            if rust:
+                ty = {v: k for k, v in SLICES.items()}.get(ty, ty if ty in NUM else "")
+            elif mutable:
+                ty = "mut " + ty
+            if ty not in NUM and ty not in SLICES:
+                raise ValueError(f"{name}.{field}: unsupported type")
+            args[field] = ty
+        functions[name] = {"args": args, "result": result}
+    if not functions or len(functions) != len(re.findall(r"(?m)^\s*pub\s+fn\b", text)):
+        raise ValueError("expected plain pub fn name(args) -> scalar { ... } definitions")
+    return functions
+
+
+def declaration(name, fn, export=False):
+    args = []
+    calls = []
+    for i, (arg, ty) in enumerate(fn["args"].items()):
+        v = f"x{i}" if export else arg
+        prefix = "mut " if ty == "mut [u8]" else ""
+        args.append(f"{prefix}{v}: {ty.removeprefix('mut ')}")
+        calls.append(prefix + v)
+    symbol = "ba_" + name if export else name
+    body = f"{name}({', '.join(calls)})" if export else "TODO_IMPLEMENT_PORT"
+    attr = f'@export("{symbol}")\n' if export else ""
+    return f"{attr}pub fn {symbol}({', '.join(args)}) -> {fn['result']} {{\n    {body}\n}}\n"
+
+
+RUST = """// Generated for a single Blood runtime linked into this process.
+#[link(name = "ba_bridge", kind = "static")]
+unsafe extern "C" {
+    fn blood_thread_enter() -> i32;
+    fn blood_thread_leave();
+    fn blood_last_trap_code() -> i32;
+"""
+PYTHON = '''"""Generated bindings. Pass an absolute path to the matching Blood shared library."""
+import ctypes as c
+from pathlib import Path
+
+
+def _scalar(typ, value):
+    if typ not in (c.c_float, c.c_double):
+        if not isinstance(value, int) or typ(value).value != value:
+            raise ValueError("integer outside ABI range")
+    return typ(value)
+
+
+def _bytes(value, mutable):
+    if not isinstance(value, (bytes, bytearray)) or (mutable and not isinstance(value, bytearray)):
+        raise TypeError("expected bytearray for mutable buffers, bytes or bytearray otherwise")
+    array = c.c_uint8 * len(value)
+    return (array.from_buffer(value) if mutable else array.from_buffer_copy(value), len(value))
+
+
+class Bridge:
+    def __init__(self, path):
+        self.lib = c.CDLL(str(Path(path).resolve(strict=True)))
+        self.lib.blood_thread_enter.argtypes = []
+        self.lib.blood_thread_enter.restype = c.c_int32
+        self.lib.blood_thread_leave.argtypes = []
+        self.lib.blood_thread_leave.restype = None
+        self.lib.blood_last_trap_code.argtypes = []
+        self.lib.blood_last_trap_code.restype = c.c_int32
+'''
+
+
+def bindings(functions):
+    rs, py = RUST, PYTHON
+    wrappers = []
+    methods = []
+    for name, fn in functions.items():
+        ret = fn["result"]
+        raw, public, call, ptypes, pargs, pcall, mutable = ([] for _ in range(7))
+        for i, ty in enumerate(fn["args"].values()):
+            v = f"x{i}"
+            public.append(f"{v}: {SLICES.get(ty, ty)}")
+            pargs.append(v)
+            if ty in SLICES:
+                mut = ty.startswith("mut")
+                if mut:
+                    mutable.append(v)
+                raw.extend([f"{v}: *{'mut' if mut else 'const'} u8", f"{v}_len: usize"])
+                call.extend([v + (".as_mut_ptr()" if mut else ".as_ptr()"), v + ".len()"])
+                ptypes.extend(["c.POINTER(c.c_uint8)", "c.c_size_t"])
+                pcall.append(f"*_bytes({v}, {mut})")
+            else:
+                raw.append(f"{v}: {ty}")
+                call.append(v)
+                ptypes.append("c." + NUM[ty])
+                pcall.append(f"_scalar(c.{NUM[ty]}, {v})")
+        rs += f"    fn ba_{name}({', '.join(raw)}) -> {ret};\n"
+        wrappers.append(f"""
+pub fn {name}({", ".join(public)}) -> Result<{ret}, i32> {{
+    // SAFETY: slices live through the synchronous call. The Blood export
+    // borrows them only for this call and accepts disjoint mutable regions.
+    unsafe {{
+        let status = blood_thread_enter();
+        if status != 0 {{ return Err(status); }}
+        let value = ba_{name}({", ".join(call)});
+        let trap = blood_last_trap_code();
+        blood_thread_leave();
+        if trap == 0 {{ Ok(value) }} else {{ Err(trap) }}
+    }}
+}}
+""")
+        py += f"        self.lib.ba_{name}.argtypes = [{', '.join(ptypes)}]\n"
+        py += f"        self.lib.ba_{name}.restype = c.{NUM[ret]}\n"
+        check = ""
+        if len(mutable) > 1:
+            check = f"""        if len({{{", ".join("id(" + v + ")" for v in mutable)}}}) != {len(mutable)}:
+            raise ValueError("mutable buffers must be distinct")
+"""
+        methods.append(f"""
+    def {name}({", ".join(["self"] + pargs)}):
+{check}        if self.lib.blood_thread_enter() != 0:
+            raise RuntimeError("Blood thread entry failed")
+        try:
+            value = self.lib.ba_{name}({", ".join(pcall)})
+            trap = self.lib.blood_last_trap_code()
+            if trap:
+                raise RuntimeError(f"Blood trap {{trap}}")
+            return value
+        finally:
+            self.lib.blood_thread_leave()
+""")
+    return rs + "}\n" + "".join(wrappers), py + "".join(methods)
+
+
+def generate(source, target):
+    if source.suffix not in (".rs", ".blood"):
+        raise ValueError("expected a .rs or .blood source")
+    rust = source.suffix == ".rs"
+    text = source.read_text(encoding="utf-8")
+    functions = signatures(text, rust)
+    if set(functions) & {"lib", "blood_thread_enter", "blood_thread_leave", "blood_last_trap_code"}:
+        raise ValueError("reserved host binding name")
+    if rust:
+        implementation = "namespace baport\n\n" + "\n".join(
+            declaration(k, v) for k, v in functions.items()
+        )
+    else:
+        namespaces = re.findall(r"(?m)^\s*namespace\s+([a-zA-Z0-9_.]+)\s*$", text)
+        if len(namespaces) != 1 or not re.fullmatch(ID, namespaces[0]):
+            raise ValueError("expected one simple Blood namespace")
+        implementation = text
+    namespace = "baport" if rust else namespaces[0]
+    symbols = json.dumps(["ba_" + k for k in functions])
+    manifest = f'''Package {{
+    name: "{namespace}"
+    version: "0.1.0"
+    ffi: .Some {{ value: Ffi {{ symbols: {symbols} }} }}
+}}
+'''
+    exports = f"namespace {namespace}\n\n" + "\n".join(
+        declaration(k, v, True) for k, v in functions.items()
+    )
+    rs, py = bindings(functions)
+    info = {
+        "namespace": namespace,
+        "source_sha256": hashlib.sha256(source.read_bytes()).hexdigest(),
+        "functions": functions,
+        "origin": source.name,
+    }
+    files = {
+        "package.blood": manifest,
+        "port.blood": implementation,
+        "exports.blood": exports,
+        "bindings.rs": rs,
+        "bindings.py": py,
+        "bridge.json": json.dumps(info, indent=2) + "\n",
+    }
+    files.update(extra(functions))
+    target.mkdir()
+    (target / "node").mkdir()
+    for path, data in files.items():
+        (target / path).write_text(data, encoding="utf-8")
+    return {"symbols": list(functions), "needs_port": rust, "directory": str(target)}
+
+
+def check_header(header, functions):
+    """Check the ABI emitted by the compiler, including slice lengths."""
+
+    def ctype(t):
+        if t in ("f32", "f64"):
+            return {"f32": "float", "f64": "double"}[t]
+        return ("u" if t.startswith("u") else "") + "int" + t[1:] + "_t"
+
+    actual = {"".join(line.split()) for line in header.splitlines() if line.startswith("extern ")}
+    required = [
+        "extern int32_t blood_thread_enter(void);",
+        "extern void blood_thread_leave(void);",
+        "extern int32_t blood_last_trap_code(void);",
+    ]
+    for name, fn in functions.items():
+        fields = []
+        for i, t in enumerate(fn["args"].values()):
+            if t in SLICES:
+                prefix = "const " if t == "[u8]" else ""
+                fields.extend([f"{prefix}uint8_t *x{i}_ptr", f"size_t x{i}_len"])
+            else:
+                fields.append(f"{ctype(t)} x{i}")
+        params = ", ".join(fields) or "void"
+        required.append(f"extern {ctype(fn['result'])} ba_{name}({params});")
+    for decl in required:
+        if "".join(decl.split()) not in actual:
+            raise ValueError(f"ABI mismatch in compiler header: expected {decl}")
+
+
+def build(target):
+    info = json.loads((target / "bridge.json").read_text())
+    namespace = info["namespace"]
+    if not re.fullmatch(ID, namespace):
+        raise ValueError("invalid namespace")
+    text = (target / "port.blood").read_text()
+    if "TODO_IMPLEMENT_PORT" in text:
+        raise ValueError("implement the Blood functions in port.blood first")
+    if signatures(text, False) != info["functions"]:
+        raise ValueError("signature drift; generate a new bridge")
+    for filename, code in extra(info["functions"]).items():
+        if (target / filename).read_text() != code:
+            raise ValueError(f"{filename} changed; regenerate bindings")
+    for filename, code in zip(("bindings.rs", "bindings.py"), bindings(info["functions"])):
+        if (target / filename).read_text() != code:
+            raise ValueError(f"{filename} changed; regenerate instead of linking stale bindings")
+    if sys.platform not in ("linux", "darwin"):
+        raise ValueError("native build helper supports Linux and macOS")
+    ext = "so" if sys.platform == "linux" else "dylib"
+    with tempfile.TemporaryDirectory(dir=target.parent) as temp:
+        stage = Path(temp).resolve()
+        for kind, suffix in (("staticlib", "a"), ("cdylib", ext)):
+            subprocess.run(
+                [
+                    "blood",
+                    "build",
+                    namespace,
+                    "--release",
+                    "--emit",
+                    kind,
+                    "--emit-header",
+                    str(stage / "bridge.h"),
+                    "-o",
+                    str(stage / ("libba_bridge." + suffix)),
+                ],
+                cwd=target,
+                check=True,
+            )
+            check_header((stage / "bridge.h").read_text(), info["functions"])
+        for file in stage.iterdir():
+            file.replace(target / file.name)
+    return {"header": "bridge.h", "libraries": ["libba_bridge.a", "libba_bridge." + ext]}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "source", type=Path, help="Blood or Rust file, or generated directory with --build"
+    )
+    parser.add_argument("target", nargs="?", type=Path)
+    parser.add_argument("--build", action="store_true")
+    args = parser.parse_args()
+    if args.target:
+        print(json.dumps(generate(args.source, args.target)))
+    elif not args.build:
+        parser.error("supply a new output directory")
+    if args.build:
+        print(json.dumps(build(args.target or args.source)))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as e:
+        sys.exit(f"FAIL: {e}")

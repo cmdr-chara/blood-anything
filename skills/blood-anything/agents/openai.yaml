@@ -1,0 +1,4 @@
+interface:
+  display_name: "Blood Anything"
+  short_description: "Port code to Blood and check behavior against the original"
+  default_prompt: "Use $blood-anything to migrate one component to Blood and verify parity with the original."

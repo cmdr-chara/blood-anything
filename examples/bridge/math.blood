@@ -1,0 +1,11 @@
+namespace mathport
+
+pub fn add(left: i32, right: i32) -> i32 {
+    left + right
+}
+
+pub fn copy_bytes(src: [u8], mut dst: [u8]) -> u64 {
+    let n = if src.len() < dst.len() { src.len() } else { dst.len() }
+    for i in 0..n { dst[i] = src[i] }
+    n
+}

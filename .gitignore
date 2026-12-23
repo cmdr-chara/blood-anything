@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+.blood/
+.blood-anything/
+examples/line-count/original
+examples/line-count/candidate
+.DS_Store
+examples/bridge/generated/
+.venv/
+native-out/
+port-out/
+.ruff_cache/

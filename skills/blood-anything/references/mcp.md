@@ -1,0 +1,44 @@
+# MCP over stdio
+
+Use Python 3.10+ and install the optional SDK into a dedicated environment. From the repository root:
+
+```sh
+python3 -m venv .venv
+.venv/bin/python -m pip install -r skills/blood-anything/requirements-mcp.txt
+.venv/bin/python skills/blood-anything/scripts/ba.py mcp /absolute/project
+```
+
+Connect an MCP stdio client. The process waits for JSON-RPC on stdin. Replace the three paths in this example. Do not start the process manually when the client launches it.
+
+```json
+{
+  "mcpServers": {
+    "blood-anything": {
+      "command": "/absolute/repo/.venv/bin/python",
+      "args": ["/absolute/repo/skills/blood-anything/scripts/ba.py", "mcp", "/absolute/project"]
+    }
+  }
+}
+```
+
+Each server instance binds one project at startup. The SDK handles initialization, tools, resources and prompts. Read the migration guide at `skill://blood-anything/SKILL.md` and list resources for the reference documents. Use the `migrate` prompt with a unit name.
+
+| Startup flag | Additional tools | Behavior |
+| --- | --- | --- |
+| None | scan, plan, analyze, projects, doctor, map, obligations, cases, log, report, contract, worth_it, app_inspect | Read-only inspection |
+| --allow-write | init, bridge, translate | Create state or generate new files under the configured root |
+| --allow-run | record, diff, bench, gate, bridge_build, go, profile, drift, fuzz, replay, shadow, explore, app_replay | Run trusted programs or compile code. Can also write recordings, results and build artifacts |
+| Both flags | enable, disable, handoff, translate_verify | Change the local router selection or export a verified executable |
+
+Append flags as separate args. For trusted projects, combine the two flags to expose all 33 tools. Restart after changing flags. There is no tool to escalate access or replace a recording. The native compiler and linker must be on the server's PATH.
+
+Example sequence with both flags:
+
+1. Call scan, then init if the project has no plan. Review the plan locally and fill in adapter commands.
+2. Call bridge with `{"source":"math.blood","target":"generated"}`.
+3. Inspect the package. Call bridge_build with `{"target":"generated"}`.
+4. Link a host program, then call record, diff and bench with `{"unit":"parser"}`. Gate takes no arguments.
+
+The server refuses absolute, parent, .git and symlink paths for bridge tools. This is not a sandbox. A project can contain arbitrary commands and native build scripts. A generated directory is ordinary source code. Review it before enabling execution. Run in an isolated environment for untrusted projects. Calls are serialized for subprocess tools. Each operation has a 600-second limit and returns at most 1 MiB of CLI output. Check files on disk for full benchmarks.
+
+Use translate with source and target for an uncompiled draft. Use translate_verify with the same arguments and optional count for trusted native verification. Start live-http from the CLI to control the listener lifetime. See [automation](automation.md).

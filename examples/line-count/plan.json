@@ -1,0 +1,17 @@
+{
+  "units": {
+    "line-count": {
+      "original": ["./original"],
+      "blood": ["./candidate"],
+      "cases": [
+        {"id":"empty","stdin":""},
+        {"id":"unterminated","stdin":"abc"},
+        {"id":"one","stdin":"abc\n"},
+        {"id":"blank-lines","stdin":"\n\n"},
+        {"id":"mixed-endings","stdin":"a\r\nb\rc\nend"},
+        {"id":"unicode","stdin":"caffè\n水\n🌱"},
+        {"id":"embedded-nul","stdin":"a\u0000b\n"}
+      ]
+    }
+  }
+}
