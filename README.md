@@ -1,5 +1,11 @@
+# Build apps from scratch in Blood
+
+**Blood Anything** is a skill for coding agents. Describe the app you want to build in [Blood](https://blood-lang.org/), and the skill guides your agent through writing the code, testing it and building a release.
+
+Already have an app? You can also move one piece at a time to Blood and check that it still behaves the same way.
+
 <p align="center">
-  <a href="#see-it-run">
+  <a href="#build-your-first-app">
     <picture>
       <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/heart-mobile.png">
       <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/heart.png">
@@ -9,20 +15,53 @@
   </a>
 </p>
 
-**Blood Anything** translates small Rust functions into [Blood](https://blood-lang.org/) and checks whether both versions give the same answers. You can run it locally without AI or use it with a coding agent.
+[Build your first app](#build-your-first-app) · [Install](#install) · [Migrate existing code](#migrate-existing-code) · [Latest release](https://github.com/cmdr-chara/blood-anything/releases/latest)
 
-In the [Rust example](examples/translate/math.rs), `clamp` limits a number to the range 0–5. If you give it 6, both versions should return 5. You can check that before changing a single line of your app.
+## Build your first app
 
-[Try the demo](#see-it-run) · [Install the skill](#install) · [Benchmarks](#benchmarks) · [Latest release](https://github.com/cmdr-chara/blood-anything/releases/latest)
+Start with an empty project folder, the Blood compiler and a coding agent with the [skill installed](#install). You don’t need Rust or an existing codebase.
+
+Try this prompt in a new agent session.
+
+> Use $blood-anything to build a command-line to-do app in Blood from scratch. Let me add tasks, list them and mark them as done. Save them locally so they’re still there when I reopen the app. Test an empty list and an unknown task ID. Build the app and show me how to run it.
+
+A good first test is to add a task, close the app and run it again. The task should still be there. Mark it as done and check that the change survives another restart.
+
+For a new app, your examples define what the tests should check. See [how to describe a new program](skills/blood-anything/references/new-app.md) and [patterns for writing Blood](skills/blood-anything/references/idioms.md).
+
+## Install
+
+For agents that read skills from `.agents/skills`, run these commands from the folder where you want to clone this repository. Replace `project` with the path to your app.
+
+~~~sh
+git clone https://github.com/cmdr-chara/blood-anything.git
+cd blood-anything
+project=/absolute/path/to/your/project
+mkdir -p "$project/.agents/skills"
+test ! -e "$project/.agents/skills/blood-anything" &&
+  cp -R skills/blood-anything "$project/.agents/skills/"
+~~~
+
+This skips existing installations. If your agent looks elsewhere, copy the [skill folder](skills/blood-anything/) into its skills directory. Open a new session in your app’s folder.
+
+[Optional MCP setup](skills/blood-anything/references/mcp.md)
+
+## Migrate existing code
+
+If you already have a working program, use it as the reference. Ask your agent to start small.
+
+> Use $blood-anything to pick one Rust function that always gives the same answer for the same input. Translate it to Blood and test both versions. Show me any differences and tell me which cases you couldn’t test. Leave the rest of the app unchanged.
 
 <p align="center">
 <a href="#rust-functions-and-modules"><img width="50%" src="docs/assets/rust.svg" alt="Port Rust modules"></a><a href="#user-interfaces"><img width="50%" src="docs/assets/ui.svg" alt="Build a UI from JSX"></a><br>
 <a href="#calling-blood-from-another-language"><img width="50%" src="docs/assets/ffi.svg" alt="Generate FFI bindings"></a><a href="#how-do-i-check-the-results"><img width="50%" src="docs/assets/checks.svg" alt="Run behavior checks"></a>
 </p>
 
-## See it run
+[Plan a whole app migration](skills/blood-anything/references/whole-app.md) · [Compare performance](#benchmarks)
 
-The demo translates four functions. Here’s what happens when both versions of `square` receive the number 7.
+### See it run
+
+The bundled translator can run locally without an agent. This demo translates four [Rust functions](examples/translate/math.rs) and compares their results with the generated Blood code.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/translate-mobile.png">
@@ -31,37 +70,14 @@ The demo translates four functions. Here’s what happens when both versions of 
   <img src="docs/assets/translate.gif" width="100%" alt="Rust and Blood implementations of square. Both produce the same result for 0, 1, -1, 2 and 7.">
 </picture>
 
-**You’ll need** Linux or macOS, Python 3.10+, Rust, [Blood](https://blood-lang.org/) and a native linker.
+**You’ll need** Linux or macOS, Python 3.10+, Rust, [Blood](https://blood-lang.org/) and a native linker. Run this from the root of the [cloned repository](#install).
 
 ~~~sh
-git clone https://github.com/cmdr-chara/blood-anything.git
-cd blood-anything
 python3 skills/blood-anything/scripts/ba.py translate \
   examples/translate/math.rs math-port --verify
 ~~~
 
 Look for **`"verified_samples": 128`**. That means all four functions matched on 32 samples each. Open `math-port/port.blood` to read the generated code. Use a new output directory if you run the demo again.
-
-## Install
-
-If you use a coding agent, copy the [skill folder](skills/blood-anything/) into your project. From the cloned repository, replace the path below with your project’s location.
-
-```sh
-project=/absolute/path/to/your/project
-mkdir -p "$project/.agents/skills"
-test ! -e "$project/.agents/skills/blood-anything" &&
-  cp -R skills/blood-anything "$project/.agents/skills/"
-```
-
-This skips an existing installation. If your agent looks for skills elsewhere, copy the same folder there.
-
-### Ask the agent
-
-Open a new session in your project and try this prompt.
-
-> Use $blood-anything to pick one Rust function that always gives the same answer for the same input. Translate it to Blood and test both versions. Show me any differences and tell me which cases you couldn’t test. Leave the rest of the app unchanged.
-
-[Connect an MCP client](skills/blood-anything/references/mcp.md) · [Plan a whole app migration](skills/blood-anything/references/whole-app.md)
 
 ## What can I port?
 
@@ -82,6 +98,8 @@ The [UI importer](skills/blood-anything/references/app.md) handles simple JSX la
 You can keep your app in Rust, Python, C, Go or Node.js and call a single Blood function. The [bridge generator](skills/blood-anything/references/ffi.md) writes the code that connects the two languages.
 
 ## How do I check the results?
+
+For a new app, write tests for the behavior you described. For a migration, compare both versions.
 
 1. **Record** what the original program returns for inputs you care about.
 2. **Compare** the Blood version against those answers. Include edge cases like empty input and values near a limit.
@@ -122,7 +140,7 @@ Lower is faster. Each number is the median time per value over 11 runs on Linux 
 
 - [Command reference](skills/blood-anything/references/cli.md) and [step-by-step workflow](skills/blood-anything/references/workflow.md)
 - [How verification works](skills/blood-anything/references/verification.md) and [what the tests cover](docs/status.md)
-- [Writing idiomatic Blood](skills/blood-anything/references/idioms.md) and [starting a new app](skills/blood-anything/references/new-app.md)
+- [Blood skill instructions](skills/blood-anything/SKILL.md)
 
 <details>
 <summary>Development and contributing</summary>
