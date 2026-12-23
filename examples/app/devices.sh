@@ -10,7 +10,16 @@ android)
   export PATH="$sdk/emulator:$sdk/platform-tools:$sdk/cmdline-tools/latest/bin:$PATH"
   image='system-images;android-35;google_apis;x86_64'
   sdkmanager "$image" emulator
-  echo no | avdmanager create avd --name testdesk --package "$image" --device pixel_6
+  export ANDROID_AVD_HOME="$RUNNER_TEMP/preview-avds"
+  mkdir -p "$ANDROID_AVD_HOME"
+  profile="$ANDROID_AVD_HOME/testdesk.avd"
+  echo no | avdmanager create avd --name testdesk --package "$image" --device pixel_6 --path "$profile"
+  test -s "$profile/config.ini"
+  # Some command-line tools default to the XDG directory while the emulator uses ~/.android.
+  if [[ ! -s "$ANDROID_AVD_HOME/testdesk.ini" ]]; then
+    printf 'avd.ini.encoding=UTF-8\npath=%s\ntarget=android-35\n' "$profile" > "$ANDROID_AVD_HOME/testdesk.ini"
+  fi
+  emulator -list-avds | grep -Fx testdesk
   sudo setfacl -m u:"$USER":rw /dev/kvm
   emulator -avd testdesk -no-window -no-audio -no-snapshot -gpu swiftshader_indirect -no-boot-anim -no-metrics > /tmp/desk-emulator.log 2>&1 &
   pid=$!

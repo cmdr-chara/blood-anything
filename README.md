@@ -17,6 +17,16 @@
 
 [Multi-file Rust migration](skills/blood-anything/references/workspace.md) · [Batch benchmarks](benchmarks/README.md#batch-comparison) · [Ten-project inventory](benchmarks/README.md#rust-inventory)
 
+## Try a stateful UI
+
+[Studio desk](examples/app/Desk.jsx) uses nested layouts, two independent counters and four actions. The [app importer](skills/blood-anything/references/app.md) generates Blood desktop widgets and a web version with Blood actions compiled to WebAssembly. Use a fresh target and the LLVM 19 setup in the guide.
+
+~~~sh
+python3 skills/blood-anything/scripts/ba.py app examples/app/Desk.jsx preview --mobile
+~~~
+
+Open `preview/web/index.html` offline. The Android and iOS folders contain WebView preview hosts. Use `--desktop` for a native desktop build. The supported JSX subset excludes arbitrary JavaScript and CSS. [App CI](https://github.com/cmdr-chara/blood-anything/actions/workflows/app.yml) compares browser behavior and checks platform builds.
+
 ## See it run
 
 Watch `square(7)` return **49** in both languages. The [example](examples/translate/math.rs) has four numeric functions. The translator compiles them and checks 32 inputs per function with `--verify`.

@@ -15,6 +15,7 @@ Before writing Blood, consult the relevant [Blood patterns](references/idioms.md
 
 - For a feasibility question, inspect dependencies, target platforms and measured bottlenecks first. Answer without changing the project unless asked.
 - For an existing function or library, choose a narrow callable boundary and follow the loop below.
+- For a small stateful JSX component, read [app.md](references/app.md) and check the supported contract before generating a UI. Distinguish desktop widgets, WebAssembly and WebView previews.
 - For an application, start with [whole-app.md](references/whole-app.md). For an interop boundary read [ffi.md](references/ffi.md).
 - For a new program without an original, use [new-app.md](references/new-app.md).
 - Read the relevant [source language notes](references/languages/index.md) and [verification guide](references/verification.md) when planning tests.
