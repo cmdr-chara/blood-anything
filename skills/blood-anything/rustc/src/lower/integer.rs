@@ -1,0 +1,128 @@
+use super::*;
+use hir::def::DefKind;
+
+impl<'tcx> Lower<'_, 'tcx> {
+    // Only inherent primitive methods, never an extension trait with the same name.
+    pub(super) fn integer_impl(&self, id: DefId) -> Option<Ty<'tcx>> {
+        let imp = self.tcx.impl_of_assoc(id)?;
+        if id.is_local() || !matches!(self.tcx.def_kind(imp), DefKind::Impl { of_trait: false }) {
+            return None;
+        }
+        let ty = self
+            .tcx
+            .type_of(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        ty.is_integral().then_some(ty)
+    }
+
+    pub(super) fn integer(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        integer: Ty<'tcx>,
+        id: DefId,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let name = self.tcx.item_name(id);
+        let name = name.as_str();
+        let ty = self.ty(integer)?;
+        let width = integer.int_size_and_signed(self.tcx).0.bits();
+        let unsigned = format!("u{width}");
+        // Snapshot both operands in Rust order. Overflow, comparisons and
+        // masked shifts can otherwise evaluate the same expression twice.
+        let suffix = e.hir_id.local_id.as_u32();
+        let x = format!("baLhs{suffix}");
+        let y = format!("baRhs{suffix}");
+        let mut lines = vec![format!("let {x}: {ty} = {}", self.expr(receiver)?)];
+        if let [rhs] = args {
+            let rhs_ty = self.ty(self.check.expr_ty(rhs))?;
+            lines.push(format!("let {y}: {rhs_ty} = {}", self.expr(rhs)?));
+        }
+        let result = match (name, args) {
+            ("abs" | "unsigned_abs" | "reverse_bits" | "swap_bytes", []) => format!("{x}.{name}()"),
+            ("wrapping_neg", []) => format!("0{ty}.wrapping_sub({x})"),
+            (
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+                | "saturating_mul",
+                [_],
+            ) => {
+                format!("{x}.{name}({y})")
+            }
+            ("checked_add" | "checked_sub" | "checked_mul", [_]) => {
+                format!("(try {x}.{name}({y})).ok()")
+            }
+            ("overflowing_add" | "overflowing_sub" | "overflowing_mul", [_]) => {
+                let op = name.strip_prefix("overflowing_").unwrap();
+                format!("({x}.wrapping_{op}({y}), (try {x}.checked_{op}({y})).is_err())")
+            }
+            ("saturating_sub", [_]) => {
+                let min = if integer.is_signed() {
+                    -(1i128 << (width - 1))
+                } else {
+                    0
+                };
+                let max = if integer.is_signed() { -min - 1 } else { 0 };
+                let limit = if integer.is_signed() {
+                    format!("if {y} < 0 {{ {max}{ty} }} else {{ {min}{ty} }}")
+                } else {
+                    format!("0{ty}")
+                };
+                format!("(try {x}.checked_sub({y})).ok().unwrap_or({limit})")
+            }
+            ("wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right", [_]) => {
+                let shift = format!("({y} % {width}u32)");
+                let shift = if ty == "u32" {
+                    shift
+                } else {
+                    format!("{shift}.to_{ty}()")
+                };
+                match name {
+                    "wrapping_shl" => format!("({x} << {shift})"),
+                    "wrapping_shr" => format!("({x} >> {shift})"),
+                    _ => format!("{x}.{name}({shift})"),
+                }
+            }
+            ("abs_diff", [_]) => {
+                let diff = format!(
+                    "if {x} >= {y} {{ {x}.wrapping_sub({y}) }} else {{ {y}.wrapping_sub({x}) }}"
+                );
+                if integer.is_signed() {
+                    format!("({diff}).to_{unsigned}()")
+                } else {
+                    diff
+                }
+            }
+            ("is_multiple_of", [_]) if !integer.is_signed() => {
+                format!("if {y} == 0 {{ {x} == 0 }} else {{ {x} % {y} == 0 }}")
+            }
+            ("leading_zeros" | "trailing_zeros" | "count_ones" | "ilog2", []) => {
+                let bits = format!("baBits{suffix}");
+                let count = format!("baCount{suffix}");
+                let raw = if integer.is_signed() {
+                    format!("{x}.to_{unsigned}()")
+                } else {
+                    x.clone()
+                };
+                if name == "ilog2" {
+                    lines.push(format!("assert {x} > 0"));
+                }
+                lines.push(format!("let {bits}: {unsigned} = {raw}"));
+                lines.push(format!("let {count}: u32 = 0"));
+                match name {
+                    "count_ones" => lines.push(format!("while {bits} != 0 {{ {bits} = {bits} & ({bits} - 1)\n{count} += 1 }}")),
+                    "trailing_zeros" => lines.push(format!("while {count} < {width} && ({bits} & 1) == 0 {{ {bits} = {bits} >> 1\n{count} += 1 }}")),
+                    _ => lines.push(format!("while {bits} != 0 {{ {bits} = {bits} >> 1\n{count} += 1 }}")),
+                }
+                match name {
+                    "leading_zeros" => format!("{width}u32 - {count}"),
+                    "ilog2" => format!("{count} - 1"),
+                    _ => count,
+                }
+            }
+            _ => return Err(format!("method {}", self.tcx.def_path_str(id))),
+        };
+        lines.push(result);
+        Ok(block(&lines))
+    }
+}

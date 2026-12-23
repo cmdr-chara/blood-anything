@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries it emitted 558 of 6,696 active function bodies (8.33%) and left 6,138 TODOs (91.67%). All ten partial packages passed `blood check`, including two with zero generated functions. All ten still require manual work. A separate benchmark compared 30 results from eight functions in three partial packages.
+`translate --rustc` is experimental. On ten Rust libraries it emitted 816 of 6,696 active function bodies (12.19%) and left 5,880 TODOs (87.81%). All ten partial packages passed `blood check`, including two with zero generated functions. All ten still require manual work. A separate benchmark compared 670 results from 168 functions in four partial packages.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 
@@ -29,6 +29,8 @@ Pass a Rust crate root (`--edition 2018`, `2021` or the default `2024`) or a pac
 Inspect `translation.json` alongside `port.blood`. Each function records its Rust path, location, generated name, calls, zero-based mutable parameter indices, required services, failures and any blocking reason. The source hash covers the input file, which for Cargo is the manifest. A blocked function produces a TODO comment and blocks its callers. Type diagnostics appear separately in the report. Check `needs_port` even after a successful command.
 
 The driver lowers local structs and enums, generic functions and local data types with Copy parameters, non-escaping borrows, primitive Cell updates, Option, direct Result calls, matching and compatible `?` propagation. Errors use nominal wrappers with a `value` field. It propagates `mut`, `fails` and service requirements such as `std.sys.Env` through calls. Dispatch on `dyn Trait` uses a closed enum of concrete local implementors. Iteration covers ranges, slices, arrays and vectors with selected adapters and reductions including `filter`, `map`, `sum`, `fold`, `any` and `all`.
+
+The driver evaluates scalar numeric and boolean constants with rustc. Floating-point constants use exact bit patterns. It also lowers deferred scalar initialization, boolean-to-integer casts, checked and wrapping integer arithmetic, overflow flags, bit counts, rotations and masked shifts.
 
 The driver blocks local types with custom `Drop` implementations and types that contain them. Rust can run these destructors on scope exit or early return. Iterator callbacks that produce `Result` also get a TODO because an `Err` can be a regular item in the stream. For `vec![value; length]`, the driver evaluates the value once before the length, including for zero-length vectors. It supports primitive values and vectors or options of primitives. Custom clone behavior requires manual work. The driver snapshots owned arrays and scalar `move` captures when constructing an iterator. It evaluates a `fold` seed after the source and adapters, before the final callback. By-value captures of fields and non-scalars, computed borrows that could change before iteration, and reassignable references get TODOs.
 

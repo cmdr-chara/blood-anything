@@ -430,3 +430,311 @@ test "failed mutation remains visible" {
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("mismatched types", result.stderr)
         self.assertFalse(port.exists())
+
+    def test_primitive_integer_operations(self):
+        source = self.root / "integers.rs"
+        source.write_text("""
+pub fn add(x: i8, y: i8) -> i8 { i8::wrapping_add(x, y) }
+pub fn sat(x: i64, y: i64) -> i64 { x.saturating_sub(y) }
+pub fn sub(x: u32, y: u32) -> u32 { x.saturating_sub(y) }
+pub fn shift(x: i8, y: u32) -> i8 { x.wrapping_shr(y) }
+pub fn negative(x: i64) -> i64 { x.wrapping_neg() }
+pub fn checked(x: i32, y: i32) -> i32 { x.checked_add(y).unwrap_or(76) }
+pub fn trailing(x: i8) -> u32 { x.trailing_zeros() }
+pub fn multiple(x: u32, y: u32) -> i32 { x.is_multiple_of(y) as i32 }
+pub fn order(x: i32) -> i32 {
+    let mut n = x;
+    n.overflowing_add({ n = 4; n }).0
+}
+pub fn mask(x: i32) -> u64 { x as u64 & ((-1i32 as u64) << 32) }
+pub fn bit_count(x: i32) -> u32 { x.count_ones() }
+pub fn checked_product(x: i16, y: i16) -> i16 { x.checked_mul(y).unwrap_or(17) }
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_samples"], 384)
+
+    def test_arithmetic_constants_verify(self):
+        # Small verification inputs only: edge inputs would overflow the
+        # Rust oracle first, since it runs with overflow-checks=yes.
+        source = self.root / "arithmetic.rs"
+        source.write_text("""
+const SCALE: i32 = 3;
+const NEG: i64 = -17;
+const FLAG: bool = true;
+
+pub fn scaled(x: i32) -> i32 { x * SCALE }
+pub fn negated(x: i64) -> i64 { x + NEG }
+pub fn gated(x: i32) -> i32 {
+    const LOCAL: i32 = 5;
+    if FLAG { x + LOCAL } else { 0 }
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify")
+        self.assertCountEqual(report["verified_symbols"], ["scaled", "negated", "gated"])
+        code = (port / "port.blood").read_text()
+        self.assertIn("(-17i64)", code)
+        self.assertIn("if true", code)
+
+    def test_scalar_constants_verify_bitwise(self):
+        source = self.root / "constants.rs"
+        source.write_text("""
+const DENOM: f64 = 3.0;
+const THIRD: f64 = 1.0 / DENOM;
+const NEG_ZERO: f64 = -0.0;
+const NAN_PAYLOAD: f64 = f64::from_bits(0x7FF8123456789ABC);
+
+pub fn third(x: f64) -> f64 { x * THIRD }
+pub fn negative_zero(x: f64) -> f64 { x * NEG_ZERO }
+pub fn nan_payload(x: f64) -> f64 { if x.is_nan() { x } else { NAN_PAYLOAD } }
+pub fn maxed(x: i32) -> i32 { if x > i32::MAX - 1 { i32::MAX } else { x } }
+pub fn mined() -> i32 { i32::MIN }
+pub fn lowest() -> i64 { i64::MIN }
+pub fn bits(x: u32) -> u32 { x | u32::MAX & 0xff }
+pub fn wide(x: u64) -> u64 { x ^ u64::MAX }
+pub fn inf_check(x: f64) -> f64 { if x > f64::MAX / 2.0 { f64::INFINITY } else { x } }
+pub fn eps() -> f64 { f64::EPSILON }
+pub fn tiny() -> f64 { f64::MIN_POSITIVE }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        names = [
+            "third", "negative_zero", "nan_payload", "maxed", "mined", "lowest",
+            "bits", "wide", "inf_check", "eps", "tiny",
+        ]
+        self.assertCountEqual(report["verified_symbols"], names)
+        # The verification compares floats bitwise, so these assertions only
+        # pass if the emitted constants reproduce the exact bit patterns.
+        code = (port / "port.blood").read_text()
+        self.assertIn("f64.from_bits(4599676419421066581)", code)  # 1.0 / 3.0
+        self.assertIn("f64.from_bits(9223372036854775808)", code)  # -0.0
+        self.assertIn("f64.from_bits(9221140253039434428)", code)  # NaN payload
+        self.assertIn("f64.from_bits(9218868437227405312)", code)  # infinity
+        self.assertIn("f64.from_bits(4372995238176751616)", code)  # epsilon
+        self.assertIn("(-2147483648i32)", code)  # i32::MIN
+        self.assertIn("(-9223372036854775808i64)", code)  # i64::MIN
+        self.assertIn("18446744073709551615", code)  # u64::MAX
+        self.assertIn("(4294967295", code)  # u32::MAX
+
+    def test_exact_denominators_and_negative_fractions(self):
+        source = self.root / "fractions.rs"
+        source.write_text("""
+const SIXTH: f64 = 1.0 / 6.0;
+const NEG_SEVENTH: f64 = -1.0 / 7.0;
+const RATIO: f32 = 2.0 / -5.0;
+
+pub fn sixth(x: f64) -> f64 { x * SIXTH }
+pub fn seventh(x: f64) -> f64 { x * NEG_SEVENTH }
+pub fn ratio(x: f32) -> f32 { x * RATIO }
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertCountEqual(report["verified_symbols"], ["sixth", "seventh", "ratio"])
+
+    def test_unsigned_and_small_width_constants(self):
+        source = self.root / "widths.rs"
+        source.write_text("""
+const SMALL: u8 = 255;
+const NEG_SMALL: i8 = -128;
+const MID: u16 = 65535;
+const NEG_MID: i16 = -32768;
+
+pub fn small(x: u8) -> u8 { x % SMALL }
+pub fn neg_small(x: i8) -> i8 { if x == NEG_SMALL { 0 } else { x } }
+pub fn mid(x: u16) -> u16 { x & MID }
+pub fn neg_mid(x: i16) -> i16 { if x == NEG_MID { 0 } else { x } }
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify")
+        self.assertCountEqual(
+            report["verified_symbols"], ["small", "neg_small", "mid", "neg_mid"]
+        )
+
+    def test_non_scalar_constants_remain_todo(self):
+        source = self.root / "unsupported.rs"
+        source.write_text("""
+const TEXT: &str = "hello";
+pub fn textual(x: i32) -> i32 { if TEXT.len() == 5 { x } else { 0 } }
+pub fn free(x: i32) -> i32 { x }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertIn("textual", items)
+        self.assertIsNotNone(items["textual"]["todo"])
+        self.assertEqual(report["symbols"], ["free"])
+
+    def test_deferred_scalar_initialization_matches_rust(self):
+        source = self.root / "locals.rs"
+        source.write_text("""
+pub fn branches(n: i32) -> i32 {
+    let x: i32;
+    if n < 0 {
+        x = -n;
+    } else if n == 0 {
+        x = 7;
+    } else {
+        x = n * 2;
+    }
+    x + 1
+}
+pub fn early(n: i32) -> i32 {
+    let x: i32;
+    if n == 0 {
+        return 0;
+    }
+    x = n * 3;
+    x
+}
+pub fn diverging(n: i32) -> i32 {
+    let x: i32;
+    if n < 0 {
+        x = -n + 4;
+    } else {
+        return n + 8;
+    }
+    x
+}
+pub fn nested_return(n: i32) -> i32 {
+    let x: i32;
+    if n < 0 {
+        if n == -1 {
+            return -100;
+        }
+        x = n - 1;
+    } else {
+        if n == 0 {
+            return 100;
+        }
+        x = n + 1;
+    }
+    x * 2
+}
+pub fn inferred(n: i32) -> i32 {
+    let x;
+    x = n + 2;
+    x * 2
+}
+pub fn shadowed(n: i32) -> i32 {
+    let x: i32;
+    if n > 0 { x = n; } else { x = 0; }
+    let x = x + 1;
+    let y: i32;
+    if x > 2 { y = x * 2; } else { y = x; }
+    y
+}
+pub fn boolean(n: i32) -> i32 {
+    let flag: bool;
+    flag = n > 0;
+    if flag { 1 } else { 0 }
+}
+pub fn floating(n: i32) -> i32 {
+    let x: f64;
+    if n > 0 { x = 1.5; } else { x = -2.5; }
+    if x > 0.0 { 1 } else { 0 }
+}
+pub fn character(n: i32) -> i32 {
+    let c: char;
+    if n > 0 { c = 'a'; } else { c = 'b'; }
+    if c == 'a' { 1 } else { 0 }
+}
+pub fn unsigned(n: u32) -> u32 {
+    let x: u32;
+    if n % 2 == 0 { x = n + 1; } else { x = n * 2; }
+    x
+}
+pub fn loop_initialized(n: i32) -> i32 {
+    let mut x: i32;
+    let mut i = 0;
+    loop {
+        x = n + i;
+        i += 1;
+        if i > 1 {
+            break;
+        }
+    }
+    x * 2
+}
+pub fn match_initialized(n: i32) -> i32 {
+    let x: i32;
+    match n {
+        0 => { x = 7; }
+        1 => { x = 11; }
+        _ => { x = n * 2; }
+    }
+    x + 1
+}
+pub fn shift_assignment(n: u32) -> u32 {
+    let mut x: u32;
+    let shift: i32;
+    if n > 3 {
+        x = n;
+        shift = 3;
+    } else {
+        x = n + 1;
+        shift = 1;
+    }
+    x <<= shift;
+    x
+}
+pub fn bool_xor(n: i32) -> i32 {
+    let a: bool;
+    let b: bool;
+    a = n > 0;
+    b = n % 2 == 0;
+    if a ^ b { 1 } else { 0 }
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--count", "32")
+        self.assertEqual(report["translated"], 14)
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(
+            report["verified_symbols"],
+            [
+                "branches",
+                "early",
+                "diverging",
+                "nested_return",
+                "inferred",
+                "shadowed",
+                "boolean",
+                "floating",
+                "character",
+                "unsigned",
+                "loop_initialized",
+                "match_initialized",
+                "shift_assignment",
+                "bool_xor",
+            ],
+        )
+        self.assertEqual(report["verified_samples"], 448)
+
+    def test_deferred_non_scalars_stay_blocked(self):
+        source = self.root / "blocked.rs"
+        source.write_text("""
+struct Pair(i32);
+pub fn struct_local(n: i32) -> i32 {
+    let p: Pair;
+    p = Pair(n);
+    p.0
+}
+pub fn vec_local(n: i32) -> i32 {
+    let v: Vec<i32>;
+    v = Vec::new();
+    v.len() as i32 + n
+}
+pub fn reference_local(n: i32) -> i32 {
+    let x = n;
+    let r: &i32;
+    r = &x;
+    *r
+}
+pub fn wide_local(n: i32) -> i32 {
+    let x: u128;
+    x = n as u128;
+    x as i32
+}
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["translated"], 0)
+        self.assertIn("uninitialized non-scalar", items["struct_local"]["todo"])
+        self.assertIn("uninitialized non-scalar", items["vec_local"]["todo"])
+        self.assertIn("uninitialized non-scalar", items["reference_local"]["todo"])
+        self.assertIn("unsupported width u128", items["wide_local"]["todo"])

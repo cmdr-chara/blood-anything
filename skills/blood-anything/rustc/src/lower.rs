@@ -1,4 +1,6 @@
 mod calls;
+mod constants;
+mod integer;
 mod iter;
 
 use crate::program::{Call, Effects, Program};
@@ -45,6 +47,15 @@ fn literal(lit: &hir::Lit) -> Code {
         LitKind::Bool(b) => Ok(b.to_string()),
         LitKind::Str(s, _) if !s.as_str().contains('$') => Ok(format!("{:?}", s.as_str())),
         _ => Err("literal".into()),
+    }
+}
+
+fn scalar_default(ty: Ty<'_>) -> Option<&'static str> {
+    match ty.kind() {
+        ty::Bool => Some("false"),
+        ty::Char | ty::Int(_) | ty::Uint(_) => Some("0"),
+        ty::Float(_) => Some("0.0"),
+        _ => None,
     }
 }
 
@@ -171,7 +182,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         for stmt in b.stmts {
             match stmt.kind {
                 StmtKind::Let(local) => {
-                    let init = local.init.ok_or("uninitialized local")?;
                     let ty = self.check.pat_ty(local.pat);
                     if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                         return Err("local mutable reference alias".into());
@@ -181,10 +191,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     {
                         return Err("reassignable reference".into());
                     }
-                    let value = self.expr(init)?;
+                    let value = if let Some(init) = local.init {
+                        self.expr(init)?
+                    } else {
+                        if !matches!(local.pat.kind, PatKind::Binding(_, _, _, None)) {
+                            return Err("uninitialized local".into());
+                        }
+                        scalar_default(ty).ok_or("uninitialized non-scalar")?.into()
+                    };
                     // Reuse the original place for shared aliases, especially
                     // Cell and structs containing Cell. Copying loses writes.
-                    if let PatKind::Binding(mode, key, _, None) = local.pat.kind
+                    if let Some(init) = local.init
+                        && let PatKind::Binding(mode, key, _, None) = local.pat.kind
                         && (mode == hir::BindingMode::REF
                             || (mode == hir::BindingMode::NONE && ty.is_ref()))
                         && local.els.is_none()
@@ -256,6 +274,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     Ok(format!("{name} {{}}"))
                 }
             }
+            Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, id) => {
+                self.constant(id)
+            }
             Res::Def(_, id) => Err(format!("value {}", self.tcx.def_path_str(id))),
             _ => Err("unresolved value".into()),
         }
@@ -311,18 +332,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 {
                     rhs = format!("({rhs}).to_{}()", self.ty(ty)?);
                 }
-                Ok(format!("({lhs} {} {rhs})", op.node.as_str()))
+                let operator = if op.node.as_str() == "^" && ty.is_bool() {
+                    "!="
+                } else {
+                    op.node.as_str()
+                };
+                Ok(format!("({lhs} {operator} {rhs})"))
             }
             E::Assign(x, y, _) => Ok(format!("{} = {}", self.expr(x)?, self.value(y)?)),
             E::AssignOp(..) if self.check.type_dependent_def_id(e.hir_id).is_some() => {
                 Err("overloaded compound assignment".into())
             }
-            E::AssignOp(op, x, y) => Ok(format!(
-                "{} {} {}",
-                self.expr(x)?,
-                op.node.as_str(),
-                self.expr(y)?
-            )),
+            E::AssignOp(op, x, y) => {
+                let lhs = self.expr(x)?;
+                let mut rhs = self.expr(y)?;
+                let place = self.check.expr_ty(x);
+                if matches!(op.node.as_str(), "<<=" | ">>=")
+                    && self.check.expr_ty(y) != place
+                    && !matches!(y.kind, E::Lit(_))
+                {
+                    rhs = format!("({rhs}).to_{}()", self.ty(place)?);
+                }
+                Ok(format!("{lhs} {} {rhs}", op.node.as_str()))
+            }
             E::If(cond, yes, no) => {
                 let mut code = format!("if {} {}", self.expr(cond)?, self.expr(yes)?);
                 if let Some(no) = no {
@@ -368,12 +400,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("{}.{name}", self.expr(x)?))
             }
             E::Index(x, index, _) => Ok(format!("{}[{}]", self.expr(x)?, self.expr(index)?)),
+            E::Cast(x, _) if ty.is_integral() && self.check.expr_ty(x).is_bool() => {
+                let target = self.ty(ty)?;
+                Ok(format!(
+                    "(if {} {{ 1{target} }} else {{ 0{target} }})",
+                    self.expr(x)?
+                ))
+            }
             E::Cast(x, _) if ty.is_numeric() && self.check.expr_ty(x).is_numeric() => {
                 let value = self.expr(x)?;
-                if self.ty(ty)? == self.ty(self.check.expr_ty(x))? {
+                let source = self.ty(self.check.expr_ty(x))?;
+                if self.ty(ty)? == source {
                     return Ok(value);
                 }
-                Ok(format!("({value}).to_{}()", self.ty(ty)?))
+                // A method receiver supplies no type context for e.g. -1 as u64.
+                Ok(block(&[
+                    format!("let baCast: {source} = {value}"),
+                    format!("baCast.to_{}()", self.ty(ty)?),
+                ]))
             }
             E::Array(xs) | E::Tup(xs) => {
                 let values = xs

@@ -61,12 +61,91 @@ fn algorithms() {
     }
 }
 
+fn integer_cases<T: libm::support::Int>(name: &str, max: T, min: T, width: u32)
+where
+    T::Unsigned: std::fmt::Display,
+{
+    let zero = T::from_bool(false);
+    let one = T::from_bool(true);
+    let two = one.wrapping_add(one);
+    let cases = [
+        (max, one, width, max),
+        (min, one, width + 1, one),
+        (zero, max, u32::MAX, two),
+        (max, min, width - 1, max.wrapping_sub(one)),
+    ];
+    for (i, (x, y, shift, positive)) in cases.into_iter().enumerate() {
+        println!("test \"{name} case {i}\" {{");
+        let flag = i % 2 == 0;
+        println!(
+            "    assert {name}_from_bool({flag}) == {}",
+            T::from_bool(flag)
+        );
+        println!("    assert {name}_abs_diff({x}, {y}) == {}", x.abs_diff(y));
+        println!(
+            "    assert {name}_wrapping_neg({x}) == {}",
+            x.wrapping_neg()
+        );
+        println!(
+            "    assert {name}_leading_zeros({x}) == {}",
+            x.leading_zeros()
+        );
+        println!(
+            "    assert {name}_ilog2({positive}) == {}",
+            positive.ilog2()
+        );
+        for (op, result) in [
+            ("logical_shr", x.logical_shr(shift)),
+            ("wrapping_shr", x.wrapping_shr(shift)),
+            ("wrapping_shl", x.wrapping_shl(shift)),
+            ("rotate_left", x.rotate_left(shift)),
+        ] {
+            println!("    assert {name}_{op}({x}, {shift}) == {result}");
+        }
+        for (op, result) in [
+            ("wrapping_add", x.wrapping_add(y)),
+            ("wrapping_sub", x.wrapping_sub(y)),
+            ("wrapping_mul", x.wrapping_mul(y)),
+        ] {
+            println!("    assert {name}_{op}({x}, {y}) == {result}");
+        }
+        for (op, result) in [
+            ("checked_add", x.checked_add(y)),
+            ("checked_sub", x.checked_sub(y)),
+        ] {
+            println!("    let {op} = {name}_{op}({x}, {y})");
+            match result {
+                Some(v) => println!("    assert {op}.is_some() && {op}.unwrap_or(0) == {v}"),
+                None => println!("    assert {op}.is_none()"),
+            }
+        }
+        for (op, (value, overflow)) in [
+            ("overflowing_add", x.overflowing_add(y)),
+            ("overflowing_sub", x.overflowing_sub(y)),
+        ] {
+            println!("    let {op} = {name}_{op}({x}, {y})");
+            println!("    assert {op}.0 == {value} && {op}.1 == {overflow}");
+        }
+        println!("}}");
+    }
+}
+
+fn integers() {
+    macro_rules! check {
+        ($($ty:ty),*) => {
+            $(integer_cases(stringify!($ty), <$ty>::MAX, <$ty>::MIN, <$ty>::BITS);)*
+        };
+    }
+    check!(i8, u8, i16, u16, i32, u32, i64, u64, isize, usize);
+}
+
 fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
         Some("itertools") => either_or_both(),
         Some("imageproc") => points(),
         Some("Rust") => algorithms(),
-        _ => panic!("expected itertools, imageproc or Rust"),
+        Some("libm") => integers(),
+        _ => panic!("expected itertools, imageproc, Rust or libm"),
     }
 }

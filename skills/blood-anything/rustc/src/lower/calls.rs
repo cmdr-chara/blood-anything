@@ -180,6 +180,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("{name}{variant} {{ {} }}", fields.join(", ")));
         }
+        if let [receiver, operands @ ..] = args
+            && let Some(integer) = self.integer_impl(id)
+        {
+            return self.integer(e, integer, id, receiver, operands);
+        }
         if let [value, count] = args
             && !id.is_local()
             && tcx.item_name(id).as_str() == "from_elem"
@@ -281,6 +286,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if target.is_local() {
             return self.invoke(target, &all, None);
         }
+        if let Some(integer) = self.integer_impl(id) {
+            return self.integer(e, integer, id, receiver, args);
+        }
         if name == "ok"
             && result_parts(tcx, ty).is_some()
             && let E::Call(fun, [key]) = receiver.kind
@@ -317,10 +325,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             "push" | "clear" => vector,
             "starts_with" | "ends_with" | "trim" => text,
             "is_none" | "is_some" | "unwrap_or" => option,
-            "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
-            | "saturating_sub" => ty.is_integral(),
-            "unsigned_abs" => ty.is_integral() && ty.is_signed(),
-            "abs" => ty.is_signed() || ty.is_floating_point(),
+            "abs" => ty.is_floating_point(),
             "is_nan" | "is_infinite" | "is_finite" | "floor" | "sqrt" | "to_bits" => {
                 ty.is_floating_point()
             }
