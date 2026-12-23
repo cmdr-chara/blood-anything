@@ -187,6 +187,11 @@ def main():
             )
 
         @server.tool()
+        async def app_port(source: str, target: str) -> dict[str, object]:
+            """Generate a desktop and web source tree from a supported JSX component."""
+            return json.loads(await invoke("app", local(source), local(target, new=True)))
+
+        @server.tool()
         async def bridge(source: str, target: str, batch: bool = False) -> dict[str, object]:
             """Generate an FFI package from a relative .rs or .blood path into a new directory."""
             src = local(source)
@@ -253,6 +258,22 @@ def main():
             return await invoke("shadow", root, *options(unit), "--trace", local(trace))
 
         if args.allow_write:
+
+            @server.tool()
+            async def app_build(
+                source: str, target: str, desktop: bool = False, mobile: bool = False
+            ) -> dict[str, object]:
+                """Build a trusted JSX port as WebAssembly with optional native desktop and mobile hosts."""
+                return json.loads(
+                    await invoke(
+                        "app",
+                        local(source),
+                        local(target, new=True),
+                        "--web",
+                        *(["--desktop"] if desktop else []),
+                        *(["--mobile"] if mobile else []),
+                    )
+                )
 
             @server.tool()
             async def workspace_build(

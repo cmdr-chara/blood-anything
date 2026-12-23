@@ -82,7 +82,7 @@ class MCP(unittest.IsolatedAsyncioTestCase):
 
     async def test_replay(self):
         async with self.session("--allow-write", "--allow-run") as (s, root):
-            self.assertEqual(len((await s.list_tools()).tools), 37)
+            self.assertEqual(len((await s.list_tools()).tools), 39)
             self.assertFalse((await s.call_tool("init")).isError)
             self.assertEqual((await s.call_tool("plan")).structuredContent["units"], {"example": 2})
             plan = root / ".blood-anything/plan.json"

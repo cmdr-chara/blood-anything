@@ -94,7 +94,7 @@ python3 -m venv .venv
 .venv/bin/python "$BA" mcp /absolute/project
 ```
 
-Read-only tools are enabled by default. See [client configuration and permissions](skills/blood-anything/references/mcp.md) for all 37 tools, the migration prompt and resources.
+Read-only tools are enabled by default. See [client configuration and permissions](skills/blood-anything/references/mcp.md) for all 39 tools, the migration prompt and resources.
 
 
 ## Install

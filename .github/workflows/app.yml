@@ -11,6 +11,8 @@ permissions:
   contents: read
 jobs:
   generate:
+    outputs:
+      preview: ${{ steps.bundle.outputs.ready }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -22,7 +24,8 @@ jobs:
         run: |
           set -eu
           sudo apt-get update -qq
-          sudo apt-get install -y lld-19
+          sudo apt-get install -y clang-19 lld-19
+          echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
           python -m pip install -r skills/blood-anything/requirements-ast.txt
           cd "$RUNNER_TEMP"
           curl -fsSL --retry 2 https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz -o blood.tgz
@@ -31,10 +34,12 @@ jobs:
           tar xzf blood.tgz -C tools
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
       - name: Generate the sample and compile its Blood actions
+        id: bundle
         run: |
           export BLOOD_WASM_LD=$(which wasm-ld-19)
           python skills/blood-anything/scripts/ba.py app examples/app/Desk.jsx port --mobile
           cp examples/app/smoke.html port/
+          echo "ready=true" >> "$GITHUB_OUTPUT"
       - uses: actions/upload-artifact@v4
         with:
           name: preview
@@ -53,7 +58,7 @@ jobs:
           test -x app
   android:
     needs: generate
-    if: always() && !cancelled()
+    if: always() && !cancelled() && needs.generate.outputs.preview == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -67,7 +72,7 @@ jobs:
           bash examples/app/devices.sh port/android android
   ios:
     needs: generate
-    if: always() && !cancelled()
+    if: always() && !cancelled() && needs.generate.outputs.preview == 'true'
     runs-on: macos-15
     timeout-minutes: 18
     steps:

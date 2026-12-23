@@ -58,6 +58,7 @@ def inspect(source):
         )
         fields[name] = int(initial)
         setters[setter] = name
+    require(len(statements[-1].named_children) == 1, "expected JSX after return")
     body = statements[-1].named_children[0]
     while body.type == "parenthesized_expression":
         body = body.named_children[0]
