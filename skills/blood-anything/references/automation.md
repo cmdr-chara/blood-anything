@@ -52,6 +52,8 @@ For wide integers, the driver supports `leading_zeros`, `ilog2`, rotations and l
 
 Direct `i128` and `u128` parameters and return values use a Blood `(u64, u64)` pair, low word first. Integer casts extend the source sign or truncate to the destination width. Standard `TryFrom` predicates check both words before narrowing. The standalone numeric verifier excludes pair signatures. General 128-bit arithmetic, float conversions and nested storage still produce TODOs.
 
+For calls with concrete type arguments, the driver specializes local functions and default trait methods transitively. It accepts supported primitive scalars, local nongeneric Copy types and fieldless structs without a destructor. Each specialization has its own call edges, mutation, errors and TODO in `instances`. The `translated` and `blocked` counts cover original bodies. A call to a dependency whose HIR is unavailable still needs a supported mapping.
+
 For standard `From` and `Into` calls between supported primitive scalars, the driver uses the source and destination types resolved by rustc. It evaluates the operand once, including boolean conversions to integers and floats. A local trait with the same method names follows normal call resolution.
 
 The driver evaluates scalar numeric and boolean constants with rustc. Floating-point constants use exact bit patterns. It also lowers deferred scalar initialization, boolean-to-integer casts, checked and wrapping integer arithmetic, overflow flags, bit counts, lowest-set-bit isolation, integer minima and maxima, rotations and masked shifts. Standard Rust `to_string()` on `str` and `String` copies the text.

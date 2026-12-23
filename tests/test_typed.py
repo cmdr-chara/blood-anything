@@ -35,6 +35,105 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_transitive_specializations_and_recursion(self):
+        source = self.root / "instances.rs"
+        source.write_text("""
+use std::ops::BitXor;
+fn mix<T: Copy + BitXor<Output=T>>(a: T, b: T) -> T { a ^ b }
+fn layer<T: Copy + BitXor<Output=T>>(a: T, b: T) -> T { mix(a, b) }
+fn mix__u32(x: u32) -> u32 { x }
+fn repeat<T: Copy + BitXor<Output=T>>(a: T, b: T, n: u32) -> T {
+    if n == 0 { a } else { repeat(a ^ b, b, n - 1) }
+}
+pub fn both(x: u32, y: u64) -> u64 {
+    layer(mix__u32(x), 3) as u64 ^ layer(y, 5) ^ repeat(y, 7, x % 8)
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        instances = {f["name"]: f for f in report["instances"]}
+        self.assertEqual(report["translated"] + report["blocked"], 5)
+        self.assertEqual(report["verified_symbols"], ["both"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertEqual(items["mix"]["todo"], "overloaded binary operation")
+        self.assertIn("blocked by mix", items["layer"]["todo"])
+        self.assertEqual(instances["layer__u32"]["calls"], ["mix__u32_2"])
+        self.assertEqual(instances["layer__u64"]["calls"], ["mix__u64"])
+        self.assertEqual(instances["repeat__u64"]["calls"], ["repeat__u64"])
+        self.assertEqual(len(instances), 5)
+        for instance in instances.values():
+            self.assertIsNone(instance["todo"])
+            self.assertFalse(instance["verifiable"])
+
+    def test_specialized_defaults_propagate_mutation(self):
+        source = self.root / "defaults.rs"
+        source.write_text("""
+trait Acc {
+    fn current(&self) -> u32;
+    fn accumulate(&self, slot: &mut u32) {
+        *slot = slot.wrapping_add(self.current());
+    }
+}
+mod a {
+    pub struct Item;
+    impl super::Acc for Item { fn current(&self) -> u32 { 2 } }
+}
+mod b {
+    pub struct Item;
+    impl super::Acc for Item { fn current(&self) -> u32 { 5 } }
+}
+pub fn run(mut x: u32) -> u32 {
+    a::Item.accumulate(&mut x);
+    b::Item.accumulate(&mut x);
+    x
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["verified_symbols"], ["run"])
+        self.assertEqual(len(set(items["run"]["calls"])), 2)
+        self.assertEqual(len(report["instances"]), 2)
+        for instance in report["instances"]:
+            self.assertEqual(instance["mut_params"], [1])
+            self.assertRegex(instance["name"], r"^[A-Za-z0-9_]+$")
+
+    def test_specialized_result_capture(self):
+        source = self.root / "errors.rs"
+        source.write_text("""
+fn check<T: Copy>(x: T, fail: bool) -> Result<T, T> {
+    if fail { Err(x) } else { Ok(x) }
+}
+fn relay<T: Copy>(x: T, fail: bool) -> Result<T, T> { Ok(check(x, fail)?) }
+pub fn recover(x: i32) -> i32 {
+    match relay(x, x < 0) { Ok(n) => n, Err(_) => 42 }
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["verified_symbols"], ["recover"])
+        self.assertEqual(items["recover"]["fails"], [])
+        self.assertEqual(len(report["instances"]), 2)
+        for instance in report["instances"]:
+            self.assertEqual(instance["fails"], ["BaError0"])
+
+    def test_blocked_specializations_and_growing_types(self):
+        source = self.root / "blocked.rs"
+        source.write_text("""
+fn unsupported(n: u32) -> u32 { std::hint::black_box(n) }
+fn inner<T: Copy>(x: T) -> u32 { unsupported(5) }
+fn outer<T: Copy>(x: T) -> u32 { inner(x) }
+pub fn caller(n: u32) -> u32 { outer(n) }
+fn grow<T: Copy>(x: T, n: u32) -> u32 {
+    if n == 0 { n } else { grow((x, x), n - 1) }
+}
+pub fn entry(n: u32) -> u32 { grow(n, n) }
+""")
+        report, items = self.translate(source, self.root / "port")
+        instances = {f["name"]: f for f in report["instances"]}
+        self.assertEqual(instances["inner__u32"]["todo"], "blocked by unsupported")
+        self.assertEqual(instances["outer__u32"]["todo"], "blocked by inner__u32")
+        self.assertEqual(items["caller"]["todo"], "blocked by outer__u32")
+        self.assertEqual(len(instances), 3)
+        self.assertEqual(items["grow"]["todo"], "growing recursive type arguments")
+        self.assertEqual(items["entry"]["todo"], "blocked by grow__u32")
+
     def test_expanded_hir_and_differential_verification(self):
         port = self.root / "port"
         report, items = self.translate(ROOT / "examples/translate/typed.rs", port, "--verify")
@@ -1295,7 +1394,40 @@ pub fn recursive(n: u32) -> u32 { children::<u8>(n as usize).len() as u32 }
         self.assertIn("is_alphabetic", items["unsupported"]["todo"])
         self.assertEqual(items["other"]["todo"], "collect target")
         self.assertEqual(items["children"]["todo"], "recursive generic vector capacity")
-        self.assertEqual(items["recursive"]["todo"], "blocked by children")
+        instances = {f["name"]: f for f in report["instances"]}
+        self.assertEqual(instances["children__u8"]["todo"], "recursive generic vector capacity")
+        self.assertEqual(items["recursive"]["todo"], "blocked by children__u8")
+
+    def test_specialized_associated_constants_and_float_signs(self):
+        source = self.root / "masks.rs"
+        source.write_text("""
+trait Mask {
+    type Word: Copy + std::ops::BitXor<Output = Self::Word>;
+    const BITS: u32;
+    const HIGH: u32 = 1 << (Self::BITS - 1);
+    const LOW: Self::Word;
+}
+impl Mask for u8 {
+    type Word = u32;
+    const BITS: u32 = 8;
+    const LOW: u32 = 7;
+}
+impl Mask for u16 {
+    type Word = u32;
+    const BITS: u32 = 16;
+    const LOW: u32 = 15;
+}
+fn apply<T: Mask<Word=u32>>(x: u32) -> u32 { x ^ T::LOW ^ T::HIGH }
+pub fn masks(x: u32) -> u32 { apply::<u16>(apply::<u8>(x)) }
+pub fn signs(x: u64) -> u32 {
+    let n = f64::from_bits(x);
+    (n.is_sign_negative() as u32) + 2 * (f64::is_sign_positive(n) as u32)
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["masks", "signs"])
+        self.assertCountEqual(items["masks"]["calls"], ["apply__u16", "apply__u8"])
+        self.assertEqual(report["verified_samples"], 64)
 
     def test_ascii_predicates(self):
         source = self.root / "ascii.rs"

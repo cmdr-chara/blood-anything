@@ -36,6 +36,29 @@ impl<'tcx> Lower<'_, 'tcx> {
     // rustc evaluates numeric and boolean constants exactly. Integers inline
     // as decimal literals; floats round-trip through their bit pattern so
     // negative zero, infinities and NaN payloads survive the translation.
+    pub(super) fn associated_scalar(&self, id: DefId, expr: &Expr<'_>) -> Code {
+        let args = self.check.node_args(expr.hir_id);
+        let ty = self.check.expr_ty(expr);
+        let width = self
+            .scalar_width(ty)
+            .ok_or("unsupported associated scalar")?;
+        if args.has_non_region_param()
+            || args.has_escaping_bound_vars()
+            || args.len() != self.tcx.generics_of(id).count()
+        {
+            return Err(format!("generic constant {}", self.tcx.def_path_str(id)));
+        }
+        let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
+        let value = self
+            .tcx
+            .const_eval_resolve(ty::TypingEnv::fully_monomorphized(), constant, expr.span)
+            .map_err(|_| format!("unevaluated constant {}", self.tcx.def_path_str(id)))?;
+        let bits = value
+            .try_to_bits(Size::from_bits(width))
+            .ok_or("aggregate associated constant")?;
+        self.render_scalar(ty, bits, width, &self.ty(ty)?)
+    }
+
     pub(super) fn constant(&self, id: DefId) -> Code {
         let tcx = self.tcx;
         let mut owner = Some(id);
@@ -249,7 +272,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return false;
                 };
                 if !id.is_local()
-                    || !self.program.functions.contains_key(&id)
+                    || !self.program.functions.contains_key(&Key::original(id))
                     || self
                         .tcx
                         .fn_sig(id)

@@ -4,7 +4,7 @@ mod integer;
 mod iter;
 mod wide;
 
-use crate::program::{Call, Effects, Program, normalized_signature};
+use crate::program::{Call, Effects, Key, Program, normalized_signature};
 use crate::types::{Code, dynamic, ident, result_parts, wide_int};
 use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
@@ -12,16 +12,62 @@ use hir::{
 };
 use rustc_ast::LitKind;
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeckResults};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use std::collections::HashMap;
+
+// Typeck results describe the generic HIR. Rebind type-bearing queries
+// using the same rustc arguments that instantiated the signature.
+struct Checked<'tcx> {
+    raw: &'tcx TypeckResults<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    args: Option<ty::GenericArgsRef<'tcx>>,
+}
+
+impl<'tcx> std::ops::Deref for Checked<'tcx> {
+    type Target = TypeckResults<'tcx>;
+    fn deref(&self) -> &Self::Target {
+        self.raw
+    }
+}
+
+impl<'tcx> Checked<'tcx> {
+    fn instantiate<T: ty::TypeFoldable<TyCtxt<'tcx>> + Copy>(&self, value: T) -> T {
+        let Some(args) = self.args else {
+            return value;
+        };
+        let raw = ty::EarlyBinder::bind(self.tcx, value).instantiate(self.tcx, args);
+        let ty = raw.skip_normalization();
+        if ty.has_aliases() && !ty.has_non_region_param() && !ty.has_escaping_bound_vars() {
+            return self
+                .tcx
+                .try_normalize_erasing_regions(ty::TypingEnv::fully_monomorphized(), raw)
+                .unwrap_or(ty);
+        }
+        ty
+    }
+    fn expr_ty(&self, expr: &Expr<'_>) -> Ty<'tcx> {
+        self.instantiate(self.raw.expr_ty(expr))
+    }
+    fn expr_ty_adjusted(&self, expr: &Expr<'_>) -> Ty<'tcx> {
+        self.instantiate(self.raw.expr_ty_adjusted(expr))
+    }
+    fn pat_ty(&self, pat: &Pat<'_>) -> Ty<'tcx> {
+        self.instantiate(self.raw.pat_ty(pat))
+    }
+    fn node_args(&self, site: hir::HirId) -> ty::GenericArgsRef<'tcx> {
+        self.instantiate(self.raw.node_args(site))
+    }
+}
 
 pub struct Lower<'a, 'tcx> {
     program: &'a Program<'tcx>,
     tcx: TyCtxt<'tcx>,
     id: DefId,
-    check: &'tcx TypeckResults<'tcx>,
+    key: Key<'tcx>,
+    check: Checked<'tcx>,
     pub effects: Effects,
-    pub calls: Vec<Call>,
+    pub calls: Vec<Call<'tcx>>,
+    pub request: Option<Key<'tcx>>,
     bindings: HashMap<hir::HirId, String>,
     origins: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
@@ -70,21 +116,22 @@ fn scalar_default(ty: Ty<'_>) -> Option<&'static str> {
 }
 
 impl<'a, 'tcx> Lower<'a, 'tcx> {
-    pub fn new(program: &'a Program<'tcx>, id: DefId) -> Self {
+    pub fn new(program: &'a Program<'tcx>, key: Key<'tcx>) -> Self {
+        let id = key.id;
         let tcx = program.types.tcx;
         let mut origins = HashMap::new();
         let mut bindings = HashMap::new();
-        let sig = normalized_signature(tcx, id).expect("only lower validated signatures");
+        let sig = normalized_signature(tcx, key).expect("only lower validated signatures");
         for (i, param) in tcx
             .hir_body_owned_by(id.expect_local())
             .params
             .iter()
             .enumerate()
         {
-            if let PatKind::Binding(_, key, _, _) = param.pat.kind {
-                bindings.insert(key, program.functions[&id].params[i].0.clone());
+            if let PatKind::Binding(_, binding, _, _) = param.pat.kind {
+                bindings.insert(binding, program.functions[&key].params[i].0.clone());
                 if sig.inputs()[i].is_ref() {
-                    origins.insert(key, i);
+                    origins.insert(binding, i);
                 }
             }
         }
@@ -92,12 +139,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             program,
             tcx,
             id,
-            check: tcx.typeck(id.expect_local()),
-            effects: program.functions[&id].effects.clone(),
+            key,
+            check: Checked {
+                raw: tcx.typeck(id.expect_local()),
+                tcx,
+                args: key.args,
+            },
+            effects: program.functions[&key].effects.clone(),
             bindings,
             origins,
             aliases: HashMap::new(),
             calls: Vec::new(),
+            request: None,
             in_closure: false,
         }
     }
@@ -137,7 +190,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn unique_local(&self, mut name: String) -> String {
-        while self.program.functions[&self.id]
+        while self.program.functions[&self.key]
             .params
             .iter()
             .any(|(p, _)| *p == name)
@@ -302,7 +355,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             for (index, param) in body.params.iter().enumerate() {
                 if matches!(param.pat.kind, PatKind::Tuple(..)) {
                     let pat = self.tuple_binding(param.pat)?;
-                    let (name, ty) = &self.program.functions[&self.id].params[index];
+                    let (name, ty) = &self.program.functions[&self.key].params[index];
                     lines.push(format!("let {pat}: {ty} = {name}"));
                 }
                 if let PatKind::Binding(hir::BindingMode::MUT, key, name, _) = param.pat.kind
@@ -443,7 +496,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return self.wide_value(expr);
         }
         let result = self.expr(expr)?;
-        if self.program.functions[&self.id].snapshot_text && !self.check.expr_ty(expr).is_never() {
+        if self.program.functions[&self.key].snapshot_text && !self.check.expr_ty(expr).is_never() {
             return Ok(format!("({result}).clone()"));
         }
         Ok(result)
@@ -464,6 +517,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     Ok(format!("{name} {{}}"))
                 }
+            }
+            Res::Def(hir::def::DefKind::AssocConst, id)
+                if self.key.args.is_some() && self.check.expr_ty(e).is_primitive() =>
+            {
+                self.associated_scalar(id, e)
             }
             Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, id) => {
                 self.constant(self.resolve(id, e.hir_id))
@@ -626,7 +684,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let ordered = op.node.is_comparison()
                     && left == self.check.expr_ty(y)
                     && matches!(left.peel_refs().kind(), ty::Param(p)
-                        if self.program.functions[&self.id].ordered.contains(&p.index));
+                        if self.program.functions[&self.key].ordered.contains(&p.index));
                 if self.check.type_dependent_def_id(e.hir_id).is_some()
                     && !left.peel_refs().is_primitive()
                     && !left.peel_refs().is_str()
@@ -833,7 +891,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 };
                 let (_, error) =
                     result_parts(self.tcx, self.check.expr_ty(value)).ok_or("non-Result ?")?;
-                let ret = normalized_signature(self.tcx, self.id)?.output();
+                let ret = normalized_signature(self.tcx, self.key)?.output();
                 if result_parts(self.tcx, ret).map(|pair| pair.1) != Some(error) {
                     return Err("implicit error conversion".into());
                 }

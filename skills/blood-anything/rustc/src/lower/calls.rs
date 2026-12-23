@@ -1,6 +1,7 @@
 use super::*;
 use crate::LangItem;
 use hir::def::DefKind;
+use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
@@ -15,14 +16,67 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn resolve(&self, id: DefId, site: hir::HirId) -> DefId {
+        self.resolved(id, self.check.node_args(site)).0
+    }
+
+    fn resolved(
+        &self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> (DefId, ty::GenericArgsRef<'tcx>) {
         if self.tcx.trait_of_assoc(id).is_some() {
             let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-            let args = self.check.node_args(site);
             if let Ok(Some(instance)) = ty::Instance::try_resolve(self.tcx, env, id, args) {
-                return instance.def_id();
+                return (instance.def_id(), instance.args);
             }
         }
-        id
+        (id, args)
+    }
+
+    // Restrict substitutions to a finite set. In particular a recursive
+    // call growing T into Vec<T> must not spawn an unbounded worklist.
+    fn call_key(&self, target: DefId, args: ty::GenericArgsRef<'tcx>) -> Result<Key<'tcx>, String> {
+        self.check_ordering(target, args)?;
+        if !target.is_local() || args.types().next().is_none() {
+            return Ok(Key::original(target));
+        }
+        // Falling back to the unspecialized definition for grow::<(T, T)>
+        // would pass the same unbounded recursion on to Blood.
+        if target == self.id
+            && args
+                .types()
+                .any(|t| t.has_non_region_param() && !matches!(t.kind(), ty::Param(_)))
+        {
+            return Err("growing recursive type arguments".into());
+        }
+        let supported = |t: Ty<'tcx>| match t.kind() {
+            ty::Adt(def, params) if def.did().is_local() && params.is_empty() => {
+                self.program.types.is_copy(t)
+                    || (def.is_struct()
+                        && def.non_enum_variant().fields.is_empty()
+                        && !def.has_dtor(self.tcx))
+            }
+            _ => t.is_primitive() && !wide_int(t) && !t.is_str(),
+        };
+        if args.len() == self.tcx.generics_of(target).count()
+            && args
+                .iter()
+                .all(|a| a.as_type().is_some_and(supported) || a.as_region().is_some())
+        {
+            let args = self.tcx.mk_args_from_iter(args.iter().map(|arg| {
+                if arg.as_region().is_some() {
+                    self.tcx.lifetimes.re_erased.into()
+                } else {
+                    arg
+                }
+            }));
+            Ok(Key {
+                id: target,
+                args: Some(args),
+            })
+        } else {
+            Ok(Key::original(target))
+        }
     }
 
     // Unsize &U to &dyn Trait. U can itself be a reference with a
@@ -53,7 +107,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // A custom Rust Ord implementation can reverse the natural ordering.
     // Only forward parameters with the same bound or use built-in scalar order.
     fn check_ordering(&self, target: DefId, args: ty::GenericArgsRef<'tcx>) -> Result<(), String> {
-        let Some(function) = self.program.functions.get(&target) else {
+        let Some(function) = self.program.functions.get(&Key::original(target)) else {
             return Ok(());
         };
         for &index in &function.ordered {
@@ -61,7 +115,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unresolved ordering argument".into());
             };
             let forwarded = matches!(arg.kind(), ty::Param(p)
-                if self.program.functions[&self.id].ordered.contains(&p.index));
+                if self.program.functions[&self.key].ordered.contains(&p.index));
             if !forwarded && !arg.is_integral() && !arg.is_char() && !arg.is_bool() {
                 return Err(format!("unsupported ordering for {arg}"));
             }
@@ -69,12 +123,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
-    fn invoke(&mut self, id: DefId, args: &[&'tcx Expr<'tcx>], payload: Option<&str>) -> Code {
-        let function = self
-            .program
-            .functions
-            .get(&id)
-            .ok_or_else(|| format!("call to {}", self.tcx.def_path_str(id)))?;
+    fn invoke(&mut self, key: Key<'tcx>, args: &[&'tcx Expr<'tcx>], payload: Option<&str>) -> Code {
+        let Some(function) = self.program.functions.get(&key) else {
+            if key.args.is_some() && self.program.functions.contains_key(&Key::original(key.id)) {
+                // A concrete Result may need a different error wrapper. Resume
+                // this body once the callee's actual signature is available.
+                self.request = Some(key);
+            }
+            return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
+        };
         // Shared Rust references can observe writes through Cell. Blood
         // passes the read-only argument by value. Reject common roots,
         // including projections, after propagating the callee's effects.
@@ -124,11 +181,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             values.push(value);
         }
         self.calls.push(Call {
-            target: id,
+            target: key,
             handles_error: false,
             origins: args.iter().map(|x| self.origin(x)).collect(),
         });
-        let name = self.program.types.name(id)?;
+        let name = &function.name;
         let suffix = if function.effects.fails.is_empty() {
             ""
         } else {
@@ -192,7 +249,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mutable = targets.iter().any(|(_, target)| {
             self.program
                 .functions
-                .get(target)
+                .get(&Key::original(*target))
                 .is_some_and(|f| f.effects.mutable.contains(&0))
         });
         for (imp, target) in targets {
@@ -202,13 +259,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .instantiate_identity()
                 .skip_normalization())?;
             let start = self.calls.len();
-            let mut call = self.invoke(target, args, Some("baPayload"))?;
+            let mut call = self.invoke(Key::original(target), args, Some("baPayload"))?;
             // Catch the selected method in each arm. Failures evaluating
             // the arguments still propagate to the enclosing function.
             if capture {
                 call = self.capture_invocation(start, call)?;
             }
-            let effects = &self.program.functions[&target].effects;
+            let effects = &self.program.functions[&Key::original(target)].effects;
             if mutable {
                 let restore = format!("{receiver} = {name}.As{variant}(move baPayload)");
                 let on_error = if effects.fails.is_empty() {
@@ -294,7 +351,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return self.expr(arg);
                 }
                 if tcx.is_lang_item(parent, LangItem::ResultErr) {
-                    let wrapper = self.program.functions[&self.id]
+                    let wrapper = self.program.functions[&self.key]
                         .error
                         .as_ref()
                         .ok_or("Err outside Result function")?;
@@ -454,6 +511,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ));
                 }
                 "to_bits" => return Ok(format!("({}).to_bits()", self.expr(arg)?)),
+                name @ ("is_sign_negative" | "is_sign_positive") => {
+                    return self.float_sign(float, arg, name);
+                }
                 _ => (),
             }
         }
@@ -473,9 +533,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok("\"\"".into());
             }
         }
-        let target = self.resolve(id, fun.hir_id);
-        self.check_ordering(target, generic_args.skip_binder())?;
-        self.invoke(target, &args.iter().collect::<Vec<_>>(), None)
+        let (target, types) = self.resolved(id, generic_args.skip_binder());
+        self.invoke(
+            self.call_key(target, types)?,
+            &args.iter().collect::<Vec<_>>(),
+            None,
+        )
     }
 
     pub(super) fn is_option_unwrap(&self, id: DefId) -> bool {
@@ -499,6 +562,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Match evaluates the receiver once. A missing value traps in Blood.
         Ok(format!(
             "(match {receiver} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
+        ))
+    }
+
+    // Reading the sign bit also distinguishes negative zero and signed NaNs.
+    fn float_sign(&mut self, ty: Ty<'tcx>, receiver: &'tcx Expr<'tcx>, name: &str) -> Code {
+        let sign = match ty.kind() {
+            ty::Float(ty::FloatTy::F32) => "2147483648u32",
+            ty::Float(ty::FloatTy::F64) => "9223372036854775808u64",
+            _ => return Err(format!("unsupported float sign test for {ty}")),
+        };
+        let op = if name == "is_sign_negative" {
+            ">="
+        } else {
+            "<"
+        };
+        Ok(format!(
+            "(({}).to_bits() {op} {sign})",
+            self.expr(receiver)?
         ))
     }
 
@@ -529,10 +610,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.reduce(e, receiver, name, args);
         }
-        let target = self.resolve(id, e.hir_id);
+        let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
         if target.is_local() {
-            self.check_ordering(target, self.check.node_args(e.hir_id))?;
-            return self.invoke(target, &all, None);
+            return self.invoke(self.call_key(target, types)?, &all, None);
+        }
+        if ty.is_floating_point()
+            && args.is_empty()
+            && matches!(name, "is_sign_negative" | "is_sign_positive")
+            && let Some(imp) = tcx.impl_of_assoc(id)
+            && matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: false })
+            && tcx.type_of(imp).instantiate_identity().skip_normalization() == ty
+        {
+            return self.float_sign(ty, receiver, name);
         }
         if (ty.is_char() || ty == tcx.types.u8)
             && args.is_empty()

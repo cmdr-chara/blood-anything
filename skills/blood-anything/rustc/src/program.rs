@@ -12,15 +12,30 @@ pub struct Effects {
     pub fails: BTreeSet<String>,
 }
 
-pub struct Call {
-    pub target: DefId,
+// Keep the original definition and its concrete instances in one call
+// graph. Only original definitions contribute to the coverage denominator.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct Key<'tcx> {
+    pub id: DefId,
+    pub args: Option<ty::GenericArgsRef<'tcx>>,
+}
+
+impl Key<'_> {
+    pub fn original(id: DefId) -> Self {
+        Self { id, args: None }
+    }
+}
+
+pub struct Call<'tcx> {
+    pub target: Key<'tcx>,
     pub handles_error: bool,
     // Which argument refers to which parameter of the caller?
     pub origins: Vec<Option<usize>>,
 }
 
 #[derive(Default)]
-pub struct Function {
+pub struct Function<'tcx> {
+    pub name: String,
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub generics: Vec<String>,
@@ -29,15 +44,22 @@ pub struct Function {
     pub snapshot_text: bool,
     pub error: Option<String>,
     pub effects: Effects,
-    pub calls: Vec<Call>,
+    pub calls: Vec<Call<'tcx>>,
     pub todo: Option<String>,
     pub verifiable: bool,
 }
 
 // Both the signature and the body need the same concrete Rust types, including
 // references hidden behind associated types and the error type used by '?'.
-pub fn normalized_signature(tcx: TyCtxt<'_>, id: DefId) -> Result<ty::FnSig<'_>, String> {
-    let raw = tcx.fn_sig(id).instantiate_identity();
+pub fn normalized_signature<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    key: Key<'tcx>,
+) -> Result<ty::FnSig<'tcx>, String> {
+    let id = key.id;
+    let raw = match key.args {
+        Some(args) => tcx.fn_sig(id).instantiate(tcx, args),
+        None => tcx.fn_sig(id).instantiate_identity(),
+    };
     let sig = raw.skip_normalization();
     let sig = if sig.has_aliases() && !sig.has_non_region_param() {
         tcx.try_normalize_erasing_regions(ty::TypingEnv::post_analysis(tcx, id), raw)
@@ -48,15 +70,16 @@ pub fn normalized_signature(tcx: TyCtxt<'_>, id: DefId) -> Result<ty::FnSig<'_>,
     Ok(tcx.instantiate_bound_regions_with_erased(sig))
 }
 
-impl Function {
+impl<'tcx> Function<'tcx> {
     fn signature(
         &mut self,
-        types: &Types<'_>,
-        id: DefId,
+        types: &Types<'tcx>,
+        key: Key<'tcx>,
         errors: &mut BTreeMap<String, String>,
     ) -> Result<(), String> {
         let tcx = types.tcx;
-        let sig = normalized_signature(tcx, id)?;
+        let id = key.id;
+        let sig = normalized_signature(tcx, key)?;
         if sig.safety().is_unsafe() || sig.c_variadic() {
             return Err("unsafe or variadic function".into());
         }
@@ -65,6 +88,7 @@ impl Function {
         for i in 0..generics.count() {
             let param = generics.param_at(i, tcx);
             match param.kind {
+                ty::GenericParamDefKind::Type { .. } if key.args.is_some() => (),
                 ty::GenericParamDefKind::Type { .. } => {
                     // Blood requires separate bounds for ordering and equality.
                     let ordered = tcx.param_env(id).caller_bounds().any(|clause| {
@@ -139,7 +163,8 @@ impl Function {
                 && !crate::types::wide_int(t)
                 && !matches!(t.to_string().as_str(), "usize" | "isize")
         };
-        self.verifiable = tcx.parent(id).is_crate_root()
+        self.verifiable = key.args.is_none()
+            && tcx.parent(id).is_crate_root()
             && tcx.visibility(id).is_public()
             && self.generics.is_empty()
             && numeric(sig.output())
@@ -148,9 +173,9 @@ impl Function {
         Ok(())
     }
 
-    fn code(&self, name: &str, body: &str, public: bool) -> String {
+    fn code(&self, body: &str, public: bool) -> String {
         let vis = if public { "pub" } else { "priv" };
-        let mut head = format!("{vis} fn {name}");
+        let mut head = format!("{vis} fn {}", self.name);
         if !self.generics.is_empty() {
             head.push_str(&format!("<{}>", self.generics.join(", ")));
         }
@@ -191,20 +216,20 @@ impl Function {
 
 pub struct Program<'tcx> {
     pub types: Types<'tcx>,
-    pub functions: HashMap<DefId, Function>,
+    pub functions: HashMap<Key<'tcx>, Function<'tcx>>,
 }
 
 impl<'tcx> Program<'tcx> {
-    fn body(&self, id: DefId) -> (Code, Effects, Vec<Call>) {
-        let mut lower = Lower::new(self, id);
-        let body = self.types.tcx.hir_body_owned_by(id.expect_local());
+    fn body(&self, key: Key<'tcx>) -> (Code, Lower<'_, 'tcx>) {
+        let mut lower = Lower::new(self, key);
+        let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
         let code = lower.expr(body.value);
-        (code, lower.effects, lower.calls)
+        (code, lower)
     }
 
     // Work backwards from changed callees. Recursion terminates because each set
     // can only grow and a blocked function can never become ready again.
-    fn propagate(&mut self, ids: &[DefId]) {
+    fn propagate(&mut self, ids: &[Key<'tcx>]) {
         let mut callers: HashMap<_, Vec<_>> = HashMap::new();
         for &id in ids {
             for (index, call) in self.functions[&id].calls.iter().enumerate() {
@@ -217,12 +242,13 @@ impl<'tcx> Program<'tcx> {
                 let callee = &self.functions[&target];
                 let effects = callee.effects.clone();
                 let blocked = callee.todo.is_some();
+                let reason = blocked.then(|| format!("blocked by {}", callee.name));
                 let caller = self.functions.get_mut(&id).unwrap();
                 if caller.todo.is_some() {
                     continue;
                 }
                 if blocked {
-                    caller.todo = Some(format!("blocked by {}", self.types.names[&target]));
+                    caller.todo = reason;
                     queue.push(id);
                     continue;
                 }
@@ -246,6 +272,16 @@ impl<'tcx> Program<'tcx> {
             }
         }
     }
+}
+
+fn unique_name(base: String, used: &mut HashSet<String>) -> String {
+    let mut name = base.clone();
+    let mut n = 1;
+    while !used.insert(name.clone()) {
+        n += 1;
+        name = format!("{base}_{n}");
+    }
+    name
 }
 
 pub fn translate(tcx: TyCtxt<'_>) -> Value {
@@ -310,13 +346,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         } else {
             base
         };
-        let mut name = base.clone();
-        let mut n = 1;
-        while !used.insert(name.clone()) {
-            n += 1;
-            name = format!("{base}_{n}");
-        }
-        types.names.insert(id, name);
+        types.names.insert(id, unique_name(base, &mut used));
     }
     let mut diagnostics = Vec::new();
     let mut definitions = Vec::new();
@@ -339,25 +369,56 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         definitions.push(types.declaration(id).unwrap());
     }
     let mut errors = BTreeMap::new();
-    let mut functions = HashMap::new();
-    for &id in &ids {
-        let mut f = Function::default();
-        f.todo = f.signature(&types, id, &mut errors).err();
-        functions.insert(id, f);
+    let mut ids: Vec<_> = ids.into_iter().map(Key::original).collect();
+    let mut program = Program {
+        types,
+        functions: HashMap::new(),
+    };
+    for &key in &ids {
+        let mut f = Function {
+            name: program.types.names[&key.id].clone(),
+            ..Function::default()
+        };
+        f.todo = f.signature(&program.types, key, &mut errors).err();
+        program.functions.insert(key, f);
     }
-    for (ty, name) in errors {
-        definitions.push(format!("pub struct {name} {{ value: {ty} }}"));
-    }
-    let mut program = Program { types, functions };
-    for &id in &ids {
+    // A concrete body may request further instances. Insert signatures
+    // before visiting their bodies so recursion reuses the same node.
+    let mut cursor = 0;
+    while cursor < ids.len() {
+        let id = ids[cursor];
         if program.functions[&id].todo.is_some() {
+            cursor += 1;
             continue;
         }
-        let (body, effects, calls) = program.body(id);
+        let (body, lower) = program.body(id);
+        if let Some(key) = lower.request {
+            let args = key.args.expect("original functions are registered first");
+            let suffix = args
+                .types()
+                .map(|ty| ty.to_string())
+                .collect::<Vec<_>>()
+                .join("_");
+            let suffix = suffix.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+            let stem = format!("{}__{suffix}", program.types.names[&key.id]);
+            let mut f = Function {
+                name: unique_name(stem, &mut used),
+                ..Function::default()
+            };
+            f.todo = f.signature(&program.types, key, &mut errors).err();
+            program.functions.insert(key, f);
+            ids.push(key);
+            continue;
+        }
+        let (effects, calls) = (lower.effects, lower.calls);
         let f = program.functions.get_mut(&id).unwrap();
         f.todo = body.err();
         f.effects = effects;
         f.calls = calls;
+        cursor += 1;
+    }
+    for (ty, name) in errors {
+        definitions.push(format!("pub struct {name} {{ value: {ty} }}"));
     }
     program.propagate(&ids);
     // Inferred mutability can invalidate a previously legal coercion. Recheck
@@ -375,26 +436,35 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     }
     program.propagate(&ids);
     let mut items = Vec::new();
+    let mut instances = Vec::new();
     for &id in &ids {
         let f = &program.functions[&id];
-        let name = &program.types.names[&id];
-        let path = tcx.def_path_str(id);
+        let name = &f.name;
+        let path = tcx.def_path_str(id.id);
         let loc = tcx
             .sess
             .source_map()
-            .span_to_diagnostic_string(tcx.def_span(id).source_callsite());
+            .span_to_diagnostic_string(tcx.def_span(id.id).source_callsite());
         let code = match &f.todo {
             Some(reason) => format!("// TODO {path} at {loc}: {reason}").replace(['\n', '\r'], " "),
-            None => f.code(name, &bodies[&id], tcx.visibility(id).is_public()),
+            None => f.code(&bodies[&id], tcx.visibility(id.id).is_public()),
         };
         let calls: Vec<_> = f
             .calls
             .iter()
-            .map(|c| &program.types.names[&c.target])
+            .map(|c| &program.functions[&c.target].name)
             .collect();
-        items.push(json!({"name":name, "rust":path, "location":loc, "code":code, "todo":f.todo,
+        let mut item = json!({"name":name, "rust":path, "location":loc, "todo":f.todo,
             "calls":calls, "needs":f.effects.needs, "fails":f.effects.fails, "mut_params":f.effects.mutable,
-            "verifiable":f.todo.is_none() && f.verifiable && f.effects.needs.is_empty() && f.effects.fails.is_empty()}));
+            "verifiable":f.todo.is_none() && f.verifiable && f.effects.needs.is_empty() && f.effects.fails.is_empty()});
+        if let Some(args) = id.args {
+            item["types"] = json!(args.types().map(|t| t.to_string()).collect::<Vec<_>>());
+            instances.push(item);
+            definitions.push(code);
+        } else {
+            item["code"] = json!(code);
+            items.push(item);
+        }
     }
-    json!({"functions":items, "definitions":definitions, "diagnostics":diagnostics})
+    json!({"functions":items, "instances":instances, "definitions":definitions, "diagnostics":diagnostics})
 }

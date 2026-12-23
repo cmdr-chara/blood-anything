@@ -640,6 +640,15 @@ fn check_row(name: &str, args: &str, expected: &[i32], pivot: Option<usize>) {
 }
 
 fn algorithms() {
+    let words = ["", "a", "aa", "kitten", "sitting", "café", "東京", "e\u{301}"];
+    println!("test \"Optimized Levenshtein distance\" {{");
+    for left in words {
+        for right in words {
+            let distance = the_algorithms_rust::string::optimized_levenshtein_distance(left, right);
+            println!("    assert optimized_levenshtein_distance(\"{left}\", \"{right}\") == {distance}");
+        }
+    }
+    println!("}}");
     use the_algorithms_rust::conversions::{
         EnergyUnit, VolumeUnit, convert_energy, convert_volume,
     };
@@ -841,6 +850,74 @@ where
 }
 
 fn floats() {
+    macro_rules! compare_binary {
+        ($ty:ident, $suffix:literal, $helper:ident, $($op:ident => $entry:ident => $wrapper:ident),+) => {{
+            let values = [
+                0.0, -0.0, -2.5, 1.25, $ty::from_bits(1), $ty::MAX,
+                $ty::NEG_INFINITY, $ty::INFINITY, $ty::NAN,
+            ];
+            let ty = stringify!($ty);
+            $(
+                let op = stringify!($op);
+                println!("test \"{ty} {op}\" {{");
+                for x in values {
+                    for y in values {
+                        let args = format!("{ty}.from_bits({}), {ty}.from_bits({})", x.to_bits(), y.to_bits());
+                        let expected = libm::$entry(x, y).to_bits();
+                        let wrapper = libm::Libm::<$helper>::$wrapper(x, y).to_bits();
+                        let helper = stringify!($helper);
+                        let method = stringify!($wrapper);
+                        println!("    assert {op}{}({args}).to_bits() == {expected}", $suffix);
+                        println!("    assert libm_helper__Libm_{helper}__{method}({args}).to_bits() == {wrapper}");
+                    }
+                }
+                println!("}}");
+            )+
+        }};
+    }
+    compare_binary!(f32, "f", f32,
+        fdim => fdimf => fdim, fmin => fminf => fmin, fmax => fmaxf => fmax);
+    // libm declares both widths of these four operations on Libm<f64>.
+    compare_binary!(f32, "f", f64,
+        fminimum => fminimumf => fminimumf, fmaximum => fmaximumf => fmaximumf,
+        fminimum_num => fminimum_numf => fminimum_numf,
+        fmaximum_num => fmaximum_numf => fmaximum_numf);
+    compare_binary!(f64, "_2", f64,
+        fdim => fdim => fdim, fmin => fmin => fmin, fmax => fmax => fmax,
+        fminimum => fminimum => fminimum, fmaximum => fmaximum => fmaximum,
+        fminimum_num => fminimum_num => fminimum_num,
+        fmaximum_num => fmaximum_num => fmaximum_num);
+
+    macro_rules! signs {
+        ($ty:ident, $abs:ident, $entry:literal, $erfc:ident, $inner:literal) => {{
+            let ty = stringify!($ty);
+            println!("test \"{ty} signs and absolute values\" {{");
+            for x in [
+                0.0, -0.0, -2.5, 1.25, $ty::from_bits(1), -$ty::MAX,
+                $ty::NEG_INFINITY, $ty::INFINITY, $ty::NAN, -$ty::NAN,
+            ] {
+                let arg = format!("{ty}.from_bits({})", x.to_bits());
+                let negative = Float::is_sign_negative(x);
+                println!("    assert {ty}_is_sign_negative({arg}) == {negative}");
+                for (function, result) in [
+                    ($entry.to_string(), libm::$abs(x)),
+                    (format!("{ty}_abs"), Float::abs(x)),
+                    (format!("libm_helper__Libm_{ty}__fabs"), libm::Libm::<$ty>::fabs(x)),
+                ] {
+                    println!("    assert {function}({arg}).to_bits() == {}", result.to_bits());
+                }
+            }
+            // In this interval erfc delegates directly to the private erfc1.
+            for i in 54..80 {
+                let x = i as $ty / 64.0;
+                let expected = libm::$erfc(x).to_bits();
+                println!("    assert {}({ty}.from_bits({})).to_bits() == {expected}", $inner, x.to_bits());
+            }
+            println!("}}");
+        }};
+    }
+    signs!(f32, fabsf, "fabsf", erfcf, "erfc1_2");
+    signs!(f64, fabs, "fabs_2", erfc, "erfc1");
     println!("test \"Binary logarithm\" {{");
     for x in [
         0.0f64,
