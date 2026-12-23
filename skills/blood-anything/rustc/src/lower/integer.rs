@@ -2,6 +2,39 @@ use super::*;
 use hir::def::DefKind;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Validate before narrowing the count to Blood's same-width RHS.
+    // For unchecked shifts, Rust masks the count to the operand width.
+    pub(super) fn shift_count(&mut self, target: Ty<'tcx>, expr: &'tcx Expr<'tcx>) -> Code {
+        let source = self.check.expr_ty(expr).peel_refs();
+        let target = target.peel_refs();
+        if !source.is_integral() || !target.is_integral() {
+            return Err("non-integer shift".into());
+        }
+        let width = target.int_size_and_signed(self.tcx).0.bits();
+        let count = format!("baShift{}", expr.hir_id.local_id.as_u32());
+        let source_ty = self.ty(source)?;
+        let target_ty = self.ty(target)?;
+        let mut lines = vec![format!("let {count}: {source_ty} = {}", self.expr(expr)?)];
+        let checked = self.tcx.sess.overflow_checks();
+        if checked {
+            if source.is_signed() {
+                lines.push(format!("assert {count} >= 0"));
+            }
+            lines.push(format!("assert {count} < {width}"));
+        }
+        let value = if source_ty == target_ty {
+            count
+        } else {
+            format!("{count}.to_{target_ty}()")
+        };
+        lines.push(if checked {
+            value
+        } else {
+            format!("({value} & {})", width - 1)
+        });
+        Ok(block(&lines))
+    }
+
     // Only inherent primitive methods, never an extension trait with the same name.
     pub(super) fn integer_impl(&self, id: DefId) -> Option<Ty<'tcx>> {
         let imp = self.tcx.impl_of_assoc(id)?;

@@ -556,6 +556,26 @@ pub fn add(mut x: i32) -> i32 {
         report, _ = self.translate(source, self.root / "port", "--verify")
         self.assertEqual(report["verified_samples"], 96)
 
+    def test_shift_counts_checked_before_narrowing(self):
+        source = self.root / "shifts.rs"
+        source.write_text("""
+pub fn wide(n: u32) -> u8 { let mut v = 1u8; v <<= n; v }
+pub fn negative(n: i32) -> u8 { let mut v = 128u8; v >>= n; v }
+pub fn binary(n: u32) -> u8 { 1u8 << n }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port)
+        self.assertEqual(report["blocked"], 0)
+        (port / "counts_test.blood").write_text('''namespace baport
+test "valid" { assert wide(7) == 128 }
+test "large" { let ignored = wide(256) }
+test "negative count" { let ignored = negative(-256) }
+test "width" { let ignored = binary(8) }
+''')
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=3", result.stdout + result.stderr)
+
     def test_primitive_integer_operations(self):
         source = self.root / "integers.rs"
         source.write_text("""

@@ -334,13 +334,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return Err("overloaded binary operation".into());
                 }
                 let lhs = self.expr(x)?;
-                let mut rhs = self.expr(y)?;
-                if matches!(op.node.as_str(), "<<" | ">>")
-                    && self.ty(self.check.expr_ty(y))? != self.ty(ty)?
-                    && !matches!(y.kind, E::Lit(_))
-                {
-                    rhs = format!("({rhs}).to_{}()", self.ty(ty)?);
-                }
+                let rhs = if matches!(op.node.as_str(), "<<" | ">>") {
+                    self.shift_count(ty, y)?
+                } else {
+                    self.expr(y)?
+                };
                 let operator = if op.node.as_str() == "^" && ty.is_bool() {
                     "!="
                 } else {
@@ -354,22 +352,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::AssignOp(op, x, y) => {
                 let lhs = self.expr(x)?;
-                let value = self.expr(y)?;
                 let op = op.node.as_str();
                 // Rust evaluates the RHS of a builtin compound assignment
                 // before evaluating the destination place, including indices.
-                let source = self.ty(self.check.expr_ty(y))?;
+                let place = self.check.expr_ty(x);
+                let source = self.ty(place)?;
+                let value = if matches!(op, "<<=" | ">>=") {
+                    self.shift_count(place, y)?
+                } else {
+                    self.expr(y)?
+                };
                 let rhs = format!("baOperand{}", e.hir_id.local_id.as_u32());
-                let mut operand = rhs.clone();
-                if matches!(op, "<<=" | ">>=") {
-                    let target = self.ty(self.check.expr_ty(x))?;
-                    if source != target {
-                        operand = format!("{rhs}.to_{target}()");
-                    }
-                }
                 Ok(block(&[
                     format!("let {rhs}: {source} = {value}"),
-                    format!("{lhs} {op} {operand}"),
+                    format!("{lhs} {op} {rhs}"),
                 ]))
             }
             // After macro expansion, assert!(ok) is an if with a single
