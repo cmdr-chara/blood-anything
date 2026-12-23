@@ -40,9 +40,17 @@ impl Function {
         errors: &mut BTreeMap<String, String>,
     ) -> Result<(), String> {
         let tcx = types.tcx;
-        let sig = tcx.instantiate_bound_regions_with_erased(
-            tcx.fn_sig(id).instantiate_identity().skip_normalization(),
-        );
+        let raw = tcx.fn_sig(id).instantiate_identity();
+        let sig = raw.skip_normalization();
+        // A concrete impl can spell a primitive as Self::Output. Resolve
+        // projections before checking ownership, effects and return types.
+        let sig = if sig.has_aliases() && !sig.has_non_region_param() {
+            tcx.try_normalize_erasing_regions(ty::TypingEnv::post_analysis(tcx, id), raw)
+                .map_err(|_| "unresolved associated type")?
+        } else {
+            sig
+        };
+        let sig = tcx.instantiate_bound_regions_with_erased(sig);
         if sig.safety().is_unsafe() || sig.c_variadic() {
             return Err("unsafe or variadic function".into());
         }

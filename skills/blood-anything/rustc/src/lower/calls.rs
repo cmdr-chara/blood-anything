@@ -5,7 +5,7 @@ use hir::def::DefKind;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
-    fn resolve(&self, id: DefId, site: hir::HirId) -> DefId {
+    pub(super) fn resolve(&self, id: DefId, site: hir::HirId) -> DefId {
         if self.tcx.trait_of_assoc(id).is_some() {
             let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
             let args = self.check.node_args(site);
@@ -22,6 +22,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             .functions
             .get(&id)
             .ok_or_else(|| format!("call to {}", self.tcx.def_path_str(id)))?;
+        // Shared Rust references can observe writes through Cell. Blood
+        // passes the read-only argument by value. Reject common roots,
+        // including projections, after propagating the callee's effects.
+        let shared = |arg| {
+            matches!(
+                self.check.expr_ty_adjusted(arg).kind(),
+                ty::Ref(_, _, hir::Mutability::Not)
+            )
+        };
+        for &index in &function.effects.mutable {
+            if let Some(&arg) = args.get(index)
+                && shared(arg)
+                && let Some(root) = self.place_root(arg)
+                && args.iter().enumerate().any(|(i, other)| {
+                    i != index && shared(other) && self.place_root(other) == Some(root)
+                })
+            {
+                return Err("aliased mutable argument".into());
+            }
+        }
         let mut values = Vec::new();
         for (index, &arg) in args.iter().enumerate() {
             let mut value = if index == 0

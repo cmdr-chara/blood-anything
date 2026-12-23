@@ -22,6 +22,7 @@ pub struct Lower<'a, 'tcx> {
     pub calls: Vec<Call>,
     bindings: HashMap<hir::HirId, String>,
     origins: HashMap<hir::HirId, usize>,
+    aliases: HashMap<hir::HirId, hir::HirId>,
     in_closure: bool,
 }
 
@@ -86,6 +87,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             effects: program.functions[&id].effects.clone(),
             bindings,
             origins,
+            aliases: HashMap::new(),
             calls: Vec::new(),
             in_closure: false,
         }
@@ -95,17 +97,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         self.program.types.blood(ty)
     }
 
-    fn origin(&self, expr: &Expr<'_>) -> Option<usize> {
+    fn place_root(&self, expr: &Expr<'_>) -> Option<hir::HirId> {
         match expr.kind {
             E::Path(ref path) => match self.check.qpath_res(path, expr.hir_id) {
-                Res::Local(id) => self.origins.get(&id).copied(),
+                Res::Local(id) => Some(self.aliases.get(&id).copied().unwrap_or(id)),
                 _ => None,
             },
-            E::AddrOf(_, _, x) | E::Unary(UnOp::Deref, x) | E::Field(x, _) | E::Index(x, ..) => {
-                self.origin(x)
-            }
+            E::DropTemps(x)
+            | E::Use(x, _)
+            | E::AddrOf(_, _, x)
+            | E::Unary(UnOp::Deref, x)
+            | E::Field(x, _)
+            | E::Index(x, ..) => self.place_root(x),
             _ => None,
         }
+    }
+
+    fn origin(&self, expr: &Expr<'_>) -> Option<usize> {
+        self.origins.get(&self.place_root(expr)?).copied()
     }
 
     // Expanded macros can have distinct bindings with identical spelling.
@@ -214,8 +223,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         if !matches!(place.kind, E::Path(_)) {
                             return Err("borrowed place alias".into());
                         }
-                        if let Some(origin) = self.origin(init) {
-                            self.origins.insert(key, origin);
+                        if let Some(root) = self.place_root(init) {
+                            self.aliases.insert(key, root);
                         }
                         self.bindings.insert(key, value);
                         continue;
@@ -275,7 +284,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
             }
             Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, id) => {
-                self.constant(id)
+                self.constant(self.resolve(id, e.hir_id))
             }
             Res::Def(_, id) => Err(format!("value {}", self.tcx.def_path_str(id))),
             _ => Err("unresolved value".into()),
@@ -327,7 +336,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let lhs = self.expr(x)?;
                 let mut rhs = self.expr(y)?;
                 if matches!(op.node.as_str(), "<<" | ">>")
-                    && self.check.expr_ty(y) != ty
+                    && self.ty(self.check.expr_ty(y))? != self.ty(ty)?
                     && !matches!(y.kind, E::Lit(_))
                 {
                     rhs = format!("({rhs}).to_{}()", self.ty(ty)?);
@@ -348,12 +357,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let mut rhs = self.expr(y)?;
                 let place = self.check.expr_ty(x);
                 if matches!(op.node.as_str(), "<<=" | ">>=")
-                    && self.check.expr_ty(y) != place
+                    && self.ty(self.check.expr_ty(y))? != self.ty(place)?
                     && !matches!(y.kind, E::Lit(_))
                 {
                     rhs = format!("({rhs}).to_{}()", self.ty(place)?);
                 }
                 Ok(format!("{lhs} {} {rhs}", op.node.as_str()))
+            }
+            // After macro expansion, assert!(ok) is an if with a single
+            // panic call. Keep the condition and its effects in place.
+            E::If(cond, yes, None)
+                if let E::Block(body, None) = yes.kind
+                    && body.stmts.is_empty()
+                    && let Some(tail) = body.expr
+                    && let E::Call(fun, [message]) = tail.kind
+                    && let E::Lit(lit) = message.kind
+                    && matches!(lit.node, LitKind::Str(..))
+                    && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                    && self.tcx.is_lang_item(id, crate::LangItem::Panic) =>
+            {
+                Ok(format!("assert !({})", self.expr(cond)?))
             }
             E::If(cond, yes, no) => {
                 let mut code = format!("if {} {}", self.expr(cond)?, self.expr(yes)?);

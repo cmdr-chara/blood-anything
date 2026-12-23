@@ -77,6 +77,7 @@ where
     for (i, (x, y, shift, positive)) in cases.into_iter().enumerate() {
         println!("test \"{name} case {i}\" {{");
         let flag = i % 2 == 0;
+        println!("    assert {name}_is_zero({x}) == {}", x.is_zero());
         println!(
             "    assert {name}_from_bool({flag}) == {}",
             T::from_bool(flag)
@@ -130,6 +131,53 @@ where
     }
 }
 
+fn halves<H: libm::support::HInt>(small: &str, large: &str, inputs: [H; 4], wide: [H::D; 4])
+where
+    H::D: std::fmt::Display,
+{
+    use libm::support::DInt;
+    println!("test \"{small} and {large} conversions\" {{");
+    for (i, (x, full)) in inputs.into_iter().zip(wide).enumerate() {
+        let y = inputs[3 - i];
+        println!("    assert {large}_lo({full}) == {}", full.lo());
+        println!("    assert {large}_hi({full}) == {}", full.hi());
+        println!("    assert {small}_widen({x}) == {}", x.widen());
+        println!("    assert {small}_widen_hi({x}) == {}", x.widen_hi());
+        println!("    assert {small}_zero_widen({x}) == {}", x.zero_widen());
+        println!(
+            "    assert {small}_widen_mul({x}, {y}) == {}",
+            x.widen_mul(y)
+        );
+        println!(
+            "    assert {small}_zero_widen_mul({x}, {y}) == {}",
+            x.zero_widen_mul(y)
+        );
+    }
+    println!("}}");
+}
+
+fn floats() {
+    use libm::support::{DFloat, Float, HFloat};
+    println!("test \"float bit conversions\" {{");
+    for x in [-0.0f32, f32::from_bits(1), f32::MAX, f32::INFINITY] {
+        let bits = Float::to_bits(x);
+        let roundtrip = <f32 as Float>::from_bits(bits).to_bits();
+        let wide = HFloat::widen(x).to_bits();
+        println!("    assert f32_to_bits(f32.from_bits({bits})) == {bits}");
+        println!("    assert f32_from_bits({bits}).to_bits() == {roundtrip}");
+        println!("    assert f32_widen(f32.from_bits({bits})).to_bits() == {wide}");
+    }
+    for x in [-0.0f64, f64::from_bits(1), f64::MAX, f64::INFINITY] {
+        let bits = Float::to_bits(x);
+        let roundtrip = <f64 as Float>::from_bits(bits).to_bits();
+        let narrow = DFloat::narrow(x).to_bits();
+        println!("    assert f64_to_bits(f64.from_bits({bits})) == {bits}");
+        println!("    assert f64_from_bits({bits}).to_bits() == {roundtrip}");
+        println!("    assert f64_narrow(f64.from_bits({bits})).to_bits() == {narrow}");
+    }
+    println!("}}");
+}
+
 fn integers() {
     macro_rules! check {
         ($($ty:ty),*) => {
@@ -137,6 +185,23 @@ fn integers() {
         };
     }
     check!(i8, u8, i16, u16, i32, u32, i64, u64, isize, usize);
+    macro_rules! pair {
+        ($small:ty, $large:ty) => {
+            halves::<$small>(
+                stringify!($small),
+                stringify!($large),
+                [<$small>::MIN, 1, 7, <$small>::MAX],
+                [<$large>::MIN, 1, 1234, <$large>::MAX],
+            );
+        };
+    }
+    pair!(i8, i16);
+    pair!(u8, u16);
+    pair!(i16, i32);
+    pair!(u16, u32);
+    pair!(i32, i64);
+    pair!(u32, u64);
+    floats();
 }
 
 fn main() {

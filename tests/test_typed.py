@@ -252,6 +252,38 @@ pub fn ref_alias(x: i32) -> i32 {
         report, _ = self.translate(source, self.root / "port", "--verify")
         self.assertCountEqual(report["verified_symbols"], ["hygiene", "ref_alias"])
 
+    def test_aliased_cell_arguments_are_blocked(self):
+        source = self.root / "alias.rs"
+        source.write_text("""
+use std::cell::Cell;
+fn write_read(a: &Cell<i32>, b: &Cell<i32>) -> i32 {
+    a.set(41);
+    b.get()
+}
+pub fn same_cell(n: i32) -> i32 {
+    let cell = Cell::new(n);
+    write_read(&cell, &cell)
+}
+pub fn same_cell_indirect(n: i32) -> i32 {
+    let cell = Cell::new(n);
+    let first = &cell;
+    let second = first;
+    write_read(first, second)
+}
+pub fn through_caller(n: i32) -> i32 { same_cell_indirect(n) }
+pub fn distinct_cells(n: i32) -> i32 {
+    let first = Cell::new(n);
+    let second = Cell::new(n + 1);
+    write_read(&first, &second)
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--count", "16")
+        self.assertIn("aliased mutable argument", items["same_cell"]["todo"])
+        self.assertIn("aliased mutable argument", items["same_cell_indirect"]["todo"])
+        self.assertIn("blocked by", items["through_caller"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["distinct_cells"])
+        self.assertCountEqual(report["symbols"], ["write_read", "distinct_cells"])
+
     def test_named_ranges_evaluate_fields_in_source_order(self):
         source = self.root / "ranges.rs"
         source.write_text("""
@@ -430,6 +462,52 @@ test "failed mutation remains visible" {
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("mismatched types", result.stderr)
         self.assertFalse(port.exists())
+
+    def test_concrete_trait_projections(self):
+        source = self.root / "projections.rs"
+        source.write_text("""
+trait Half {
+    type Part;
+    const SHIFT: u32;
+    fn high(self) -> Self::Part;
+}
+impl Half for u32 {
+    type Part = u16;
+    const SHIFT: u32 = 16;
+    fn high(self) -> Self::Part { (self >> Self::SHIFT) as u16 }
+}
+fn abstract_part<T: Half>(x: T) -> T::Part { x.high() }
+pub fn high_word(x: u32) -> u16 { x.high() }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertTrue(items["abstract_part"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["high_word"])
+
+    def test_assertions_and_pointer_width_shifts(self):
+        source = self.root / "assertions.rs"
+        source.write_text("""
+pub fn checked(x: u32) -> u64 {
+    let mut n = 0usize;
+    debug_assert!({ n += 1; n == 1 });
+    assert!({ n += 1; n == 2 });
+    let mut bits = 1u64 << n;
+    bits <<= n;
+    bits | x as u64
+}
+fn formatted(x: i32) { assert!(x > 0, "bad value: {}", x); }
+fn fail_at_zero(x: i32) { assert!(x != 0); }
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify")
+        self.assertEqual(report["verified_symbols"], ["checked"])
+        self.assertTrue(items["formatted"]["todo"])
+        self.assertIsNone(items["fail_at_zero"]["todo"])
+        (port / "negative_test.blood").write_text('''namespace baport
+test "zero must fail" { fail_at_zero(0) }
+''')
+        failed = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("failed=1", failed.stderr + failed.stdout)
 
     def test_primitive_integer_operations(self):
         source = self.root / "integers.rs"
