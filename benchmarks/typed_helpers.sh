@@ -63,6 +63,23 @@ img="$src/image/src"
   sed -n '/^fn insertion_sort</,/^}/p; /^fn heapify</,/^}/p; /^    fn partition</,/^    }$/p' "$alg/sorting/intro_sort.rs" | sed 's/fn insertion_sort/fn intro_insertion_sort/; s/fn partition/fn intro_partition/'
 } >> "$probe/src/main.rs"
 sed -n '/^const fn dec_digit(/,/^}/p; /^const fn hex_digit(/,/^}/p' "$src"/libm/libm/src/math/support/hex_float.rs >> "$probe/src/main.rs"
+math="$src/libm/libm/src/math"
+{
+  echo 'use libm::support::{Float, FpResult, Int, IntTy, MinInt, Status};'
+  for op in ceil floor trunc; do
+    sed -n '/^pub fn .*_status</,/^}/p' "$math/generic/$op.rs"
+  done
+  echo 'use libm::{floor, floorf};'
+  # Use the debug definition of div! used by the reference build.
+  sed -n '/^macro_rules! div {/,/^}/ { p; /^}/q; }' "$math/mod.rs"
+  for kernel in k_cos k_cosf k_sin k_sinf; do
+    cp "$math/$kernel.rs" "$probe/src/"
+    echo "mod $kernel; use $kernel::$kernel;"
+  done
+  sed -n '/^const PI:/p; /^fn sin_pi(/,/^}/p' "$math/lgamma_r.rs"
+  sed -n '/^fn sin_pi(/,/^}/p' "$math/lgammaf_r.rs" | sed 's/fn sin_pi/fn sin_pi_2/'
+  sed -n '/^fn sinpi(/,/^}/p' "$math/tgamma.rs"
+} >> "$probe/src/main.rs"
 sed -n '/^const fn decode_hex_val_slow(/,/^}/p' "$src"/json/src/read.rs >> "$probe/src/main.rs"
 {
   sed -n '/^const ALPHABET_LENGTH:/p; /^fn shift_char(/,/^}/p' "$alg/ciphers/caesar.rs"

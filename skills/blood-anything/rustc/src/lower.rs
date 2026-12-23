@@ -385,7 +385,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         if !matches!(local.pat.kind, PatKind::Binding(_, _, _, None)) {
                             return Err("uninitialized local".into());
                         }
-                        scalar_default(ty).ok_or("uninitialized non-scalar")?.into()
+                        match scalar_default(ty) {
+                            Some(value) => value.into(),
+                            None => self.scalar_struct(ty, None)?,
+                        }
                     };
                     // Reuse the original place for shared aliases, especially
                     // Cell and structs containing Cell. Copying loses writes.
@@ -706,10 +709,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("({lhs} {operator} {rhs})"))
             }
             E::Assign(x, y, _) => Ok(format!("{} = {}", self.expr(x)?, self.value(y)?)),
-            E::AssignOp(..) if self.check.type_dependent_def_id(e.hir_id).is_some() => {
-                Err("overloaded compound assignment".into())
-            }
             E::AssignOp(op, x, y) => {
+                // A generic operator on a plain integer local becomes a
+                // primitive operation after specialization. Keep computed
+                // places blocked because trait calls evaluate the place first.
+                if self.check.type_dependent_def_id(e.hir_id).is_some()
+                    && !(self.key.args.is_some()
+                        && matches!(x.kind, E::Path(_))
+                        && self.check.expr_ty(x).is_integral()
+                        && self.check.expr_ty(x) == self.check.expr_ty(y))
+                {
+                    return Err("overloaded compound assignment".into());
+                }
                 let lhs = self.expr(x)?;
                 let op = op.node.as_str();
                 // Rust evaluates the RHS of a builtin compound assignment

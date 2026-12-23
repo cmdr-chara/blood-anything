@@ -849,7 +849,108 @@ where
     println!("}}");
 }
 
+fn rounding() {
+    use libm::support::{Float, FpResult, Status};
+    macro_rules! check {
+        ($ty:ident, $suffix:literal, $sign:ident, $($name:ident => $entry:ident),+) => {{
+            let ty = stringify!($ty);
+            let half = 0.5 as $ty;
+            for (i, x) in [
+                0.0, -0.0, half, -half, half.next_down(), half.next_up(),
+                1.0, -1.0, 1.25, -1.25, 2.5, -2.5, $ty::from_bits(1),
+                -$ty::from_bits(1), $ty::MIN_POSITIVE, $ty::MAX,
+                $ty::NEG_INFINITY, $ty::INFINITY, $ty::NAN, -$ty::NAN,
+            ].into_iter().enumerate() {
+                println!("test \"{ty} rounding {i}\" {{");
+                let arg = format!("{ty}.from_bits({})", x.to_bits());
+                $(
+                    let op = stringify!($name);
+                    let result = libm::$entry(x).to_bits();
+                    let wrapper = libm::Libm::<$ty>::$name(x).to_bits();
+                    println!("    assert {op}{}({arg}).to_bits() == {result}", $suffix);
+                    println!("    assert libm_helper__Libm_{ty}__{op}({arg}).to_bits() == {wrapper}");
+                )+
+                for (op, result) in [
+                    ("ceil", ceil_status(x)), ("floor", floor_status(x)), ("trunc", trunc_status(x)),
+                ] {
+                    let bits = result.val.to_bits();
+                    let flag = if result.status == Status::OK { 0 } else {
+                        assert_eq!(result.status, Status::INEXACT);
+                        32
+                    };
+                    println!("    let {op}Result = {op}_status__{ty}({arg})");
+                    println!("    assert {op}Result.val.to_bits() == {bits}");
+                    println!("    assert {op}Result.status.field0 == {flag}");
+                }
+                for y in [0.0, -0.0, $ty::NAN, -$ty::NAN] {
+                    let args = format!("{arg}, {ty}.from_bits({})", y.to_bits());
+                    for (name, result) in [
+                        (format!("copysign{}", $suffix), libm::$sign(x, y)),
+                        (format!("libm_helper__Libm_{ty}__copysign"), libm::Libm::<$ty>::copysign(x, y)),
+                        (format!("{ty}_copysign"), Float::copysign(x, y)),
+                    ] {
+                        println!("    assert {name}({args}).to_bits() == {}", result.to_bits());
+                    }
+                }
+                println!("}}");
+            }
+        }};
+    }
+    check!(f32, "f", copysignf, ceil => ceilf, floor => floorf, round => roundf, trunc => truncf);
+    check!(f64, "_2", copysign, ceil => ceil, floor => floor, round => round, trunc => trunc);
+
+    println!("test \"gamma argument reduction\" {{");
+    for i in 0..64 {
+        let x = i as f64 / 16.0;
+        for (name, value) in [("sinpi", sinpi(x)), ("sin_pi", sin_pi(x))] {
+            println!("    assert {name}({x}f64).to_bits() == {}", value.to_bits());
+        }
+        println!(
+            "    assert sin_pi_2({x}f32).to_bits() == {}",
+            sin_pi_2(x as f32).to_bits()
+        );
+    }
+    println!("}}");
+
+    let prefix = "math__support__env";
+    let status_bits = |flags: Status| {
+        u8::from(flags.overflow()) * 8
+            + u8::from(flags.underflow()) * 16
+            + u8::from(flags.inexact()) * 32
+    };
+    for (bits, mut flags) in [
+        (0, Status::OK),
+        (8, Status::OVERFLOW),
+        (16, Status::UNDERFLOW),
+        (32, Status::INEXACT),
+    ] {
+        println!("test \"status flags {bits}\" {{");
+        println!("    let flags = Status {{ field0: {bits} }}");
+        for (method, result) in [
+            ("overflow", flags.overflow()),
+            ("underflow", flags.underflow()),
+            ("inexact", flags.inexact()),
+        ] {
+            println!("    assert {prefix}__Status_{method}(flags) == {result}");
+        }
+        for enabled in [true, false] {
+            flags.set_underflow(enabled);
+            println!("    {prefix}__Status_set_underflow(mut flags, {enabled})");
+            println!("    assert flags.field0 == {}", status_bits(flags));
+            flags.set_inexact(enabled);
+            println!("    {prefix}__Status_set_inexact(mut flags, {enabled})");
+            println!("    assert flags.field0 == {}", status_bits(flags));
+        }
+        let ok = FpResult::ok(bits);
+        assert_eq!(ok.status, Status::OK);
+        println!("    let res = {prefix}__FpResult_T__ok({bits}i32)");
+        println!("    assert res.val == {} && res.status.field0 == 0", ok.val);
+        println!("}}");
+    }
+}
+
 fn floats() {
+    rounding();
     macro_rules! compare_binary {
         ($ty:ident, $suffix:literal, $helper:ident, $($op:ident => $entry:ident => $wrapper:ident),+) => {{
             let values = [

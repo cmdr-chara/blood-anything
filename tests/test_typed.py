@@ -1901,6 +1901,40 @@ pub fn bool_xor(n: i32) -> i32 {
         )
         self.assertEqual(report["verified_samples"], 448)
 
+    def test_scalar_struct_constants_and_integer_assignment(self):
+        source = self.root / "flags.rs"
+        source.write_text("""
+#[derive(Copy, Clone)]
+struct Status(u8);
+impl Status {
+    const HIGH: Self = Self(1 << 7);
+    const LOW: Self = Self(1);
+}
+#[derive(Copy, Clone)]
+struct Bias { value: i16 }
+const OFFSET: Bias = Bias { value: -123 };
+fn toggle<T: Copy + std::ops::BitXorAssign>(mut x: T, y: T) -> T {
+    x ^= y;
+    x
+}
+pub fn flags(x: u8) -> i16 {
+    let status;
+    if x == 0 { status = Status::LOW; } else { status = Status::HIGH; }
+    toggle(x, status.0) as i16 + OFFSET.value
+}
+pub fn words(x: u64) -> u64 { toggle(x, 1u64 << 63) }
+fn indexed<T: Copy + std::ops::BitXorAssign>(xs: &mut [T], y: T) {
+    xs[0] ^= y;
+}
+pub fn blocked(xs: &mut [u8]) { indexed(xs, 10) }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["flags", "words"])
+        self.assertEqual(report["verified_samples"], 64)
+        self.assertEqual(items["blocked"]["todo"], "blocked by indexed__u8")
+        instances = {f["name"]: f for f in report["instances"]}
+        self.assertEqual(instances["indexed__u8"]["todo"], "overloaded compound assignment")
+
     def test_deferred_non_scalars_stay_blocked(self):
         source = self.root / "blocked.rs"
         source.write_text("""

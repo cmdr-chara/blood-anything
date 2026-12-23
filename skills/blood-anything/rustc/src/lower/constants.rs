@@ -59,6 +59,44 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.render_scalar(ty, bits, width, &self.ty(ty)?)
     }
 
+    // A one-field Copy struct can be built without running user code.
+    // An uninitialized Rust local only needs a placeholder until the first
+    // assignment, which rustc guarantees precedes every read.
+    pub(super) fn scalar_struct(&self, ty: Ty<'tcx>, constant: Option<DefId>) -> Code {
+        let unsupported = || match constant {
+            Some(_) => format!("constant type {ty}"),
+            None => "uninitialized non-scalar".into(),
+        };
+        let ty::Adt(def, args) = *ty.kind() else {
+            return Err(unsupported());
+        };
+        if !def.is_struct()
+            || !def.did().is_local()
+            || !args.is_empty()
+            || def.non_enum_variant().fields.len() != 1
+            || !self.program.types.is_copy(ty)
+        {
+            return Err(unsupported());
+        }
+        let field = &def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO];
+        let inner = field.ty(self.tcx, args).skip_normalization();
+        let width = self.scalar_width(inner).ok_or_else(unsupported)?;
+        let bits = if let Some(id) = constant {
+            let value = self.tcx.const_eval_poly(id).map_err(|_| unsupported())?;
+            value
+                .try_to_bits(Size::from_bits(width))
+                .ok_or_else(unsupported)?
+        } else {
+            0
+        };
+        let value = self.render_scalar(inner, bits, width, &self.ty(inner)?)?;
+        Ok(format!(
+            "{} {{ {}: {value} }}",
+            self.ty(ty)?,
+            ident(field.name)
+        ))
+    }
+
     pub(super) fn constant(&self, id: DefId) -> Code {
         let tcx = self.tcx;
         let mut owner = Some(id);
@@ -136,6 +174,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return string_literal(std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8")?);
         }
         if self.scalar_width(ty).is_none() && self.array_shape(ty).is_none() {
+            if !matches!(tcx.def_kind(id), hir::def::DefKind::Static { .. }) {
+                return self.scalar_struct(ty, Some(id));
+            }
             return Err(format!("constant type {ty}"));
         }
         if matches!(tcx.def_kind(id), hir::def::DefKind::Static { .. }) {
