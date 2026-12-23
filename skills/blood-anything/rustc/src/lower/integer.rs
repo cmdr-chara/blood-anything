@@ -24,6 +24,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if self.check.expr_ty(receiver).peel_refs() != integer {
+            return Err("non-primitive integer receiver or overloaded dereference".into());
+        }
         let name = self.tcx.item_name(id);
         let name = name.as_str();
         let ty = self.ty(integer)?;

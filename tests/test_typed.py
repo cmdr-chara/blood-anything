@@ -522,6 +522,21 @@ pub fn magnitude16(x: i16) -> u16 { x.unsigned_abs() }
         report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertEqual(report["verified_samples"], 192)
 
+    def test_integer_methods_require_builtin_deref(self):
+        source = self.root / "deref.rs"
+        source.write_text("""
+struct Wrapper(i32);
+impl std::ops::Deref for Wrapper {
+    type Target = i32;
+    fn deref(&self) -> &i32 { &self.0 }
+}
+pub fn wrapped(x: i32) -> i32 { Wrapper(x).wrapping_neg() }
+pub fn borrowed(x: i32) -> i32 { (&&x).wrapping_neg() }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertIn("overloaded dereference", items["wrapped"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["borrowed"])
+
     def test_primitive_integer_operations(self):
         source = self.root / "integers.rs"
         source.write_text("""
