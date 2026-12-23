@@ -151,7 +151,8 @@ class Live(unittest.TestCase):
         self.alt.shutdown()
         self.alt.server_close()
         self.assertEqual(self.request(), (200, b"good"))
-        self.assertEqual(self.events.get(timeout=2)["result"], "candidate_error")
+        # Windows can take over two seconds to report a refused loopback connection.
+        self.assertEqual(self.events.get(timeout=10)["result"], "candidate_error")
 
     def test_sample(self):
         self.proxy.every = 2

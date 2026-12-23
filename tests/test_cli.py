@@ -64,7 +64,7 @@ class Workflow(unittest.TestCase):
         cfg.write_text('{"min_cases":2,"max_median_ratio":1000}')
         self.call("go", "--runs", "2")
         self.assertIn("speedup", self.call("report"))
-        (self.root / "blood.py").write_text("import sys; print(sys.stdin.read(),end='')")
+        (self.root / "blood.py").write_text("import sys; data=sys.stdin.buffer.read(); sys.stdout.buffer.write(data)")
         self.assertIn("stale benchmark", self.call("gate", fail=True))
         cfg.write_text('{"min_cases":3}')
         self.call("gate", fail=True)
@@ -225,7 +225,7 @@ class Workflow(unittest.TestCase):
         self.assertIn("distinct", self.call("gate", fail=True))
         private.write_text('["specific"]')
         (self.root / "blood.py").write_text(
-            "import sys; x=sys.stdin.read();print('oops' if x=='specific' else x,end='')"
+            "import sys; x=sys.stdin.buffer.read(); sys.stdout.buffer.write(b'oops' if x==b'specific' else x)"
         )
         self.assertIn("unseen-8", self.call("gate", fail=True))
 
