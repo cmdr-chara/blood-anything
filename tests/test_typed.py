@@ -509,6 +509,19 @@ test "zero must fail" { fail_at_zero(0) }
         self.assertNotEqual(failed.returncode, 0)
         self.assertIn("failed=1", failed.stderr + failed.stdout)
 
+    def test_signed_byte_order_and_small_magnitudes(self):
+        source = self.root / "signed.rs"
+        source.write_text("""
+pub fn swap8(x: i8) -> i8 { x.swap_bytes() }
+pub fn swap16(x: i16) -> i16 { i16::swap_bytes(x) }
+pub fn swap32(x: i32) -> i32 { x.swap_bytes() }
+pub fn swap64(x: i64) -> i64 { x.swap_bytes() }
+pub fn magnitude8(x: i8) -> u8 { i8::unsigned_abs(x) }
+pub fn magnitude16(x: i16) -> u16 { x.unsigned_abs() }
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_samples"], 192)
+
     def test_primitive_integer_operations(self):
         source = self.root / "integers.rs"
         source.write_text("""

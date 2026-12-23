@@ -40,6 +40,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("let {y}: {rhs_ty} = {}", self.expr(rhs)?));
         }
         let result = match (name, args) {
+            ("swap_bytes", []) if integer.is_signed() => {
+                format!("{x}.to_{unsigned}().swap_bytes().to_{ty}()")
+            }
+            ("unsigned_abs", []) if width < 32 => {
+                // Widen before taking the magnitude so MIN also fits.
+                format!("{x}.to_i32().unsigned_abs().to_{unsigned}()")
+            }
             ("abs" | "unsigned_abs" | "reverse_bits" | "swap_bytes", []) => format!("{x}.{name}()"),
             ("wrapping_neg", []) => format!("0{ty}.wrapping_sub({x})"),
             (
