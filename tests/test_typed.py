@@ -133,6 +133,20 @@ pub fn independent(x: i32) -> i32 { x }
         self.assertIn("blocked by guarded", items["caller"]["todo"])
         self.assertEqual(report["symbols"], ["independent"])
 
+    def test_result_items_do_not_fail_the_enclosing_function(self):
+        source = self.root / "errors.rs"
+        source.write_text("""
+fn bad(x: i32) -> Result<i32, i32> { Err(x) }
+pub fn count(n: i32) -> Result<usize, i32> {
+    Ok((0..n).map(|x| Ok::<i32, i32>(bad(x)?)).count())
+}
+pub fn direct(n: i32) -> usize { (0..n).map(|x| bad(x)).count() }
+""")
+        report, items = self.translate(source, self.root / "port")
+        for name in ("count", "direct"):
+            self.assertIn("Result-valued iterator callback", items[name]["todo"])
+        self.assertEqual(report["symbols"], ["bad"])
+
     def test_mutable_dispatch_restores_payload_on_error(self):
         source = self.root / "dispatch.rs"
         source.write_text("""

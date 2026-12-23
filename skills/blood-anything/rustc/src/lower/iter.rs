@@ -7,6 +7,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("iterator callback is not a closure".into());
         };
         let body = self.tcx.hir_body(closure.body);
+        // A closure's Err is an iterator item. Inlining it as a Blood failure
+        // would instead exit the enclosing function, even for map(...).count().
+        if result_parts(self.tcx, self.check.expr_ty(body.value)).is_some() {
+            return Err("Result-valued iterator callback".into());
+        }
         if body.params.len() != names.len() {
             return Err("closure arity".into());
         }
