@@ -220,7 +220,11 @@ impl<'tcx> Types<'tcx> {
                         if arg.walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())) {
                             return Err(format!("borrowed generic argument {arg}"));
                         }
-                        if !self.is_copy(arg) {
+                        let owned_vec = arg
+                            .ty_adt_def()
+                            .is_some_and(|item| tcx.is_diagnostic_item(sym::Vec, item.did()))
+                            && self.owns_params(id);
+                        if !owned_vec && !self.is_copy(arg) {
                             return Err(format!("non-Copy generic argument {arg}"));
                         }
                         params.push(self.blood(arg)?);
@@ -232,6 +236,26 @@ impl<'tcx> Types<'tcx> {
             ty::Dynamic(..) => self.name(dynamic(ty).ok_or("auto trait object")?),
             _ => Err(format!("unsupported type {ty}")),
         }
+    }
+
+    // A non-Copy container storing generic fields directly can own a Vec.
+    // Nested generic declarations may themselves require Copy.
+    fn owns_params(&self, id: DefId) -> bool {
+        let tcx = self.tcx;
+        !tcx.generics_of(id)
+            .own_params
+            .iter()
+            .any(|p| matches!(p.kind, ty::GenericParamDefKind::Const { .. }))
+            && !self.is_copy(tcx.type_of(id).instantiate_identity().skip_normalization())
+            && tcx.adt_def(id).all_fields().all(|field| {
+                let ty = tcx
+                    .type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization();
+                !ty.has_non_region_param()
+                    || matches!(ty.kind(), ty::Param(_))
+                    || ty.is_phantom_data()
+            })
     }
 
     pub fn declaration(&self, id: DefId) -> Code {
@@ -261,9 +285,11 @@ impl<'tcx> Types<'tcx> {
         for param in &tcx.generics_of(id).own_params {
             match param.kind {
                 ty::GenericParamDefKind::Lifetime => (),
-                ty::GenericParamDefKind::Type { .. } => {
-                    params.push(format!("{}: Copy", ident(param.name)))
-                }
+                ty::GenericParamDefKind::Type { .. } => params.push(if self.owns_params(id) {
+                    ident(param.name)
+                } else {
+                    format!("{}: Copy", ident(param.name))
+                }),
                 ty::GenericParamDefKind::Const { .. } => {
                     return Err(format!("const generic {name}"));
                 }

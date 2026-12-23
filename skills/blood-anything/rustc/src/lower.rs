@@ -289,10 +289,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn pattern(&self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
-            PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
+            PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::REF, key, _, None) => {
                 // Match ergonomics can bind a reference even without an
                 // explicit ref modifier. Blood captures a separate value.
-                if let ty::Ref(_, inner, mutability) = self.check.pat_ty(pat).kind()
+                let binding_ty = self.check.instantiate(self.check.node_type(key));
+                if let ty::Ref(_, inner, mutability) = binding_ty.kind()
                     && (*mutability == hir::Mutability::Mut
                         || !inner
                             .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id)))
@@ -374,7 +375,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
         if !matches!(b.rules, hir::BlockCheckMode::DefaultBlock)
-            && !(b.stmts.is_empty() && b.expr.is_some_and(|expr| self.table_expression(expr)))
+            && !(b.stmts.is_empty()
+                && b.expr.is_some_and(|expr| {
+                    self.table_expression(expr) || self.float_bit_transmute(expr).is_some()
+                }))
         {
             return Err("unsafe block".into());
         }
@@ -805,6 +809,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
         {
             return Err("overloaded slice dereference".into());
+        }
+        if let Some((table, index)) = self.checked_slice_read(e) {
+            let source = self.expr(table)?;
+            let index = self.slice_bound(index)?;
+            let ty = self.check.expr_ty(table);
+            if ty.is_array() && !matches!(table.kind, E::Path(_)) {
+                // A computed array needs an element type even inside a block.
+                let name = self.unique_local(format!("baTable{}", e.hir_id.local_id.as_u32()));
+                return Ok(block(&[
+                    format!("let {name}: {} = {source}", self.ty(ty)?),
+                    format!("{name}[{index}]"),
+                ]));
+            }
+            return Ok(format!("({source})[{index}]"));
         }
         match e.kind {
             E::Block(b, None) => self.statements(b),

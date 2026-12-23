@@ -106,8 +106,10 @@ sed -n '/^const fn u128_ilog2(/,/^}/p' "$math/support/hex_float.rs" >> "$probe/s
     sed -n '/^pub fn .*_status</,/^}/p' "$math/generic/$op.rs"
   done
   echo 'use libm::{floor, floorf};'
-  # Use the debug definition of div! used by the reference build.
+  # Use the debug definitions of div! and i! used by the reference build.
   sed -n '/^macro_rules! div {/,/^}/ { p; /^}/q; }' "$math/mod.rs"
+  sed -n '/^#\[cfg(debug_assertions)\]/,/^}/p' "$math/mod.rs" |
+    sed -n '/^macro_rules! i {/,/^}/p'
   for kernel in k_cos k_cosf k_sin k_sinf; do
     cp "$math/$kernel.rs" "$probe/src/"
     echo "mod $kernel; use $kernel::$kernel;"
@@ -115,6 +117,10 @@ sed -n '/^const fn u128_ilog2(/,/^}/p' "$math/support/hex_float.rs" >> "$probe/s
   sed -n '/^const PI:/p; /^fn sin_pi(/,/^}/p' "$math/lgamma_r.rs"
   sed -n '/^fn sin_pi(/,/^}/p' "$math/lgammaf_r.rs" | sed 's/fn sin_pi/fn sin_pi_2/'
   sed -n '/^fn sinpi(/,/^}/p' "$math/tgamma.rs"
+  sed -n '/^const N:/p; /^const SNUM:/,/^];/p; /^const SDEN:/,/^];/p; /^fn s(/,/^}/p' "$math/tgamma.rs"
+  echo 'use core::mem;'
+  sed -n '/^pub const fn f32_from_bits(/,/^}/p; /^pub const fn f32_to_bits(/,/^}/p; /^pub const fn f64_from_bits(/,/^}/p; /^pub const fn f64_to_bits(/,/^}/p' \
+    "$math/support/float_traits.rs"
 } >> "$probe/src/main.rs"
 sed -n '/^const fn decode_hex_val_slow(/,/^}/p' "$src"/json/src/read.rs >> "$probe/src/main.rs"
 {

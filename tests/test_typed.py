@@ -61,6 +61,65 @@ pub fn ordinary(x: i32) -> i32 { custom::PhantomData(x).0 }
         self.assertIn("Quantity<u8>", code)
         self.assertIn("Quantity<u16>", code)
 
+    def test_bit_transmute_and_checked_slice(self):
+        source = self.root / "numeric.rs"
+        source.write_text("""
+pub fn bits(x: u32) -> u32 {
+    let f: f32 = unsafe { std::mem::transmute(x) };
+    unsafe { std::mem::transmute(f) }
+}
+pub fn wide(x: u64) -> u64 {
+    let f: f64 = unsafe { std::mem::transmute(x) };
+    unsafe { std::mem::transmute(f) }
+}
+pub fn read(x: u32) -> u32 {
+    let mut n = 1u32;
+    let value = *({ n += 1; [3u32, 5, 7] })
+        .get({ n *= 3; (x % 3) as usize }).unwrap();
+    value + n
+}
+pub fn invalid(x: u32) -> i32 {
+    unsafe { std::mem::transmute(x) }
+}
+pub fn other(x: u32) -> u32 {
+    unsafe { std::ptr::read_volatile(&x) }
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["bits", "wide", "read"])
+        self.assertEqual(report["verified_samples"], 96)
+        for name in ("invalid", "other"):
+            self.assertIn("unsafe block", items[name]["todo"])
+
+    def test_owned_generic_vector_and_shared_variant(self):
+        source = self.root / "buffer.rs"
+        source.write_text("""
+use std::cell::Cell;
+struct Buffer<T> { data: T, width: i32 }
+impl<T> Buffer<T> {
+    fn width(&self) -> i32 { self.width }
+}
+enum Image { Pixels(Buffer<Vec<i32>>), Empty }
+fn width(image: &Image) -> i32 {
+    match *image { Image::Pixels(ref b) => b.width(), Image::Empty => -1 }
+}
+pub fn run(x: i32) -> i32 {
+    let image = if x < 0 { Image::Empty } else {
+        Image::Pixels(Buffer { data: vec![x], width: x })
+    };
+    width(&image) ^ width(&image).wrapping_add(1)
+}
+enum State { Count(Cell<i32>) }
+fn alias(value: &State) -> i32 {
+    match *value { State::Count(ref x) => { x.set(1); x.get() } }
+}
+struct Fixed<T, const N: usize>([T; N]);
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["run"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertIn("mutable pattern alias", items["alias"]["todo"])
+
     def test_local_closure_order_and_short_circuit(self):
         source = self.root / "closures.rs"
         source.write_text("""

@@ -5,6 +5,65 @@ use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn float_bit_transmute(
+        &self,
+        e: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>, Ty<'tcx>)> {
+        let E::Call(fun, [arg]) = e.kind else {
+            return None;
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        if !self.tcx.is_intrinsic(id, sym::transmute) {
+            return None;
+        }
+        let source = self.check.expr_ty(arg);
+        let dest = self.check.expr_ty(e);
+        let bit_pair = matches!(
+            (source.kind(), dest.kind()),
+            (ty::Uint(ty::UintTy::U32), ty::Float(ty::FloatTy::F32))
+                | (ty::Float(ty::FloatTy::F32), ty::Uint(ty::UintTy::U32))
+                | (ty::Uint(ty::UintTy::U64), ty::Float(ty::FloatTy::F64))
+                | (ty::Float(ty::FloatTy::F64), ty::Uint(ty::UintTy::U64))
+        );
+        bit_pair.then_some((arg, source, dest))
+    }
+
+    pub(super) fn checked_slice_read(
+        &self,
+        e: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let E::Unary(UnOp::Deref, unwrap) = e.kind else {
+            return None;
+        };
+        let E::MethodCall(_, option, [], _) = unwrap.kind else {
+            return None;
+        };
+        let unwrap_id = self.check.type_dependent_def_id(unwrap.hir_id)?;
+        if !self.is_option_unwrap(unwrap_id) {
+            return None;
+        }
+        let E::MethodCall(_, table, [index], _) = option.kind else {
+            return None;
+        };
+        let get_id = self.check.type_dependent_def_id(option.hir_id)?;
+        if get_id.is_local()
+            || !matches!(
+                self.tcx.def_path_str(get_id).as_str(),
+                "core::slice::<impl [T]>::get" | "std::slice::<impl [T]>::get"
+            )
+        {
+            return None;
+        }
+        let container = self.check.expr_ty(table).peel_refs();
+        let element = self.check.expr_ty(e);
+        ((container.is_array() || container.is_slice())
+            && element.is_numeric()
+            && self.check.expr_ty(index).is_usize())
+        .then_some((table, index))
+    }
+
     pub(super) fn primitive_conversion(&self, id: DefId, arg: &Expr<'tcx>, dest: Ty<'tcx>) -> bool {
         let scalar = |ty: Ty<'tcx>| ty.is_numeric() || ty.is_bool() || ty.is_char();
         if !scalar(self.check.expr_ty(arg)) || !scalar(dest) {
@@ -49,14 +108,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("growing recursive type arguments".into());
         }
+        let scalar = |t: Ty<'tcx>| t.is_primitive() && !wide_int(t) && !t.is_str();
         let supported = |t: Ty<'tcx>| match t.kind() {
+            ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                scalar(params.type_at(0))
+            }
+            ty::Adt(def, params) if def.did().is_local() && !params.is_empty() => {
+                params.iter().all(|p| p.as_type().is_some_and(scalar))
+                    && self.program.types.is_copy(t)
+            }
             ty::Adt(def, params) if def.did().is_local() && params.is_empty() => {
                 self.program.types.is_copy(t)
                     || (def.is_struct()
                         && def.non_enum_variant().fields.is_empty()
                         && !def.has_dtor(self.tcx))
             }
-            _ => t.is_primitive() && !wide_int(t) && !t.is_str(),
+            _ => scalar(t),
         };
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().all(|a| {
@@ -89,6 +156,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 id: target,
                 args: Some(args),
             })
+        } else if args.types().any(|arg| {
+            arg.ty_adt_def()
+                .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+        }) {
+            Err("vector argument requires a concrete specialization".into())
         } else {
             Ok(Key::original(target))
         }
@@ -358,6 +430,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        if let Some((arg, source, dest)) = self.float_bit_transmute(e) {
+            let value = self.expr(arg)?;
+            return Ok(if source.is_floating_point() {
+                format!("({value}).to_bits()")
+            } else {
+                format!("{}.from_bits({value})", self.ty(dest)?)
+            });
+        }
         // The pinned vec! expansion writes the entire array into a fresh
         // uninitialized box, then immediately converts that box to a vector.
         if !id.is_local()

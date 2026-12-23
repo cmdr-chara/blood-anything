@@ -121,7 +121,55 @@ fn either_or_both() {
 
 #[allow(dead_code)]
 mod pixels {
+    fn dynamic_images() {
+        use image::{DynamicImage, GenericImageView, ImageBuffer, Luma, LumaA, Rgba};
+        let prefix = "images__dynimage__DynamicImage_";
+        macro_rules! check {
+            ($pixel:ident, $ty:ident, $channels:literal, $variant:ident, $suffix:literal) => {{
+                let samples: Vec<$ty> = (1..=2 * $channels).map(|i| i as $ty).collect();
+                let image = ImageBuffer::<$pixel<$ty>, _>::from_raw(2, 1, samples.clone()).unwrap();
+                let dynamic = DynamicImage::from(image);
+                let variant = stringify!($variant);
+                let ty = stringify!($ty);
+                let pixel = stringify!($pixel);
+                println!("test \"{variant} conversion and metadata\" {{");
+                println!("    let data: Vec<{ty}> = {samples:?}");
+                println!("    let srgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+                println!("    let img = ImageBuffer<{pixel}<{ty}>, Vec<{ty}>> {{ width: 2, height: 1, color: srgb, data: data, _phantom: () }}");
+                println!("    let dynamic = {prefix}from{}(move img)", $suffix);
+                println!("    assert match {prefix}color(dynamic) {{ .{:?} => true, _ => false }}", dynamic.color());
+                println!("    assert {prefix}has_alpha(dynamic) == {}", dynamic.has_alpha());
+                println!("    assert {prefix}width(dynamic) == {}", dynamic.width());
+                println!("    assert {prefix}height(dynamic) == {}", dynamic.height());
+                let (w, h) = dynamic.dimensions();
+                println!("    let dims = {prefix}dimensions(dynamic)");
+                println!("    assert dims.0 == {w} && dims.1 == {h}");
+                let DynamicImage::$variant(buffer) = dynamic else { panic!("unexpected image variant") };
+                let values = buffer.into_raw();
+                println!("    assert match dynamic {{ .{variant} {{ field0: v }} => {{");
+                println!("        assert v.width == {w} && v.height == {h} && v.data.len() == {}", values.len());
+                for (i, value) in values.iter().enumerate() {
+                    println!("        assert v.data[{i}] == {value:?}");
+                }
+                println!("        true\n    }}, _ => false }}\n}}");
+            }};
+        }
+        check!(Luma, u8, 1, ImageLuma8, "");
+        check!(LumaA, u8, 2, ImageLumaA8, "_2");
+        check!(Rgb, u8, 3, ImageRgb8, "_3");
+        check!(Rgba, u8, 4, ImageRgba8, "_4");
+        check!(Luma, u16, 1, ImageLuma16, "_5");
+        check!(LumaA, u16, 2, ImageLumaA16, "_6");
+        check!(Rgb, u16, 3, ImageRgb16, "_7");
+        check!(Rgba, u16, 4, ImageRgba16, "_8");
+        check!(Rgb, f32, 3, ImageRgb32F, "_9");
+        check!(Rgba, f32, 4, ImageRgba32F, "_10");
+        check!(Luma, f32, 1, ImageLuma32F, "_11");
+        check!(LumaA, f32, 2, ImageLumaA32F, "_12");
+    }
+
     fn image_buffers() {
+        dynamic_images();
         use image::{GenericImageView, ImageBuffer, metadata::Cicp};
         let prefix = "images__buffer__ImageBuffer_P__Container__";
         for (width, height) in [(1, 2), (2, 1)] {
@@ -1387,6 +1435,72 @@ fn floats() {
     println!("}}");
     use libm::support::{DFloat, Float, HFloat};
     println!("test \"float bit conversions\" {{");
+    for bits32 in [
+        0u32,
+        1,
+        0x007f_ffff,
+        0x0080_0000,
+        0x3f80_0000,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_0001,
+        0x7f80_0001,
+        0x8000_0000,
+        0xffff_ffff,
+    ] {
+        let x = f32_from_bits(bits32);
+        let roundtrip = f32_to_bits(x);
+        println!(
+            "    assert f32_from_bits_2({bits32}).to_bits() == {}",
+            x.to_bits()
+        );
+        println!("    assert f32_to_bits_2(f32.from_bits({bits32})) == {roundtrip}");
+    }
+    for bits64 in [
+        0u64,
+        1,
+        0x000f_ffff_ffff_ffff,
+        0x0010_0000_0000_0000,
+        0x3ff0_0000_0000_0000,
+        0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0x7ff8_0000_0000_0001,
+        0x7ff0_0000_0000_0001,
+        0x8000_0000_0000_0000,
+        0xffff_ffff_ffff_ffff,
+    ] {
+        let x = f64_from_bits(bits64);
+        let roundtrip = f64_to_bits(x);
+        println!(
+            "    assert f64_from_bits_2({bits64}).to_bits() == {}",
+            x.to_bits()
+        );
+        println!("    assert f64_to_bits_2(f64.from_bits({bits64})) == {roundtrip}");
+    }
+    println!("}}");
+    println!("test \"gamma rational function\" {{");
+    for x in [
+        0.0,
+        f64::from_bits(1),
+        0.25,
+        1.0,
+        3.75,
+        7.999,
+        8.0,
+        8.001,
+        64.0,
+        1024.0,
+    ] {
+        println!(
+            "    assert s(f64.from_bits({})).to_bits() == {}",
+            x.to_bits(),
+            s(x).to_bits()
+        );
+    }
+    println!("}}");
+    println!("test \"float trait bit conversions\" {{");
     for x in [-0.0f32, f32::from_bits(1), f32::MAX, f32::INFINITY] {
         let bits = Float::to_bits(x);
         let roundtrip = <f32 as Float>::from_bits(bits).to_bits();
@@ -1894,7 +2008,19 @@ fn levels() {
     println!("}}");
 }
 
+#[allow(deprecated)]
 fn byte_search() {
+    use std::error::Error;
+    println!("test \"regex error descriptions\" {{");
+    for text in ["", "unclosed group", "gruppo α"] {
+        let err = regex::Error::Syntax(text.into());
+        println!("    assert error__Error_description(Error.Syntax {{ field0: {text:?} }}) == {:?}", err.description());
+    }
+    for limit in [0, 1024, usize::MAX] {
+        let err = regex::Error::CompiledTooBig(limit);
+        println!("    assert error__Error_description(Error.CompiledTooBig {{ field0: {limit} }}) == {:?}", err.description());
+    }
+    println!("}}");
     let inputs = [
         vec![],
         vec![0, 255, 0, 128, 255],
