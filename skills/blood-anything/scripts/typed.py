@@ -99,7 +99,9 @@ def translate(args, verify):
             subprocess.run(
                 [*compiler, "--edition", args.edition, "--crate-name", "ba_input",
                  "--crate-type", "rlib", "-C", "overflow-checks=yes",
-                 *(["-O"] if args.bench else []), "-", "-o", library],
+                 # Keep cfg(debug_assertions) aligned with standalone HIR analysis under -O.
+                 *(["-O", "-C", "debug-assertions=yes"] if args.bench else []),
+                 "-", "-o", library],
                 input=original, cwd=source.parent, check=True, timeout=120,
             )
             verify(

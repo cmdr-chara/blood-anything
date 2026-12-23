@@ -101,6 +101,19 @@ pub fn good(x: i32) -> i32 { crate::helper(x) }
         self.assertEqual(report["verified_symbols"], ["good"])
         self.assertTrue(report["needs_port"])
 
+    def test_bench_preserves_analyzed_debug_configuration(self):
+        source = self.root / "config.rs"
+        source.write_text("""
+#[cfg(debug_assertions)]
+fn value() -> i32 { 1 }
+#[cfg(not(debug_assertions))]
+fn value() -> i32 { 2 }
+pub fn add(x: i32) -> i32 { x + crate::value() }
+""")
+        report, _ = self.translate(source, self.root / "port", "--bench", "--count", "4")
+        self.assertEqual(report["verified_symbols"], ["add"])
+        self.assertEqual(report["verified_samples"], 4)
+
     def test_hygienic_locals(self):
         source = self.root / "locals.rs"
         source.write_text("""
