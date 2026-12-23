@@ -1100,6 +1100,42 @@ test "high overflow" { let ignored = narrow((0u64, 1u64)) }
         self.assertIn("passed=1 failed=2", result.stdout + result.stderr)
         self.assertIn("assertion_failed", result.stdout + result.stderr)
 
+    def test_wide_shifts(self):
+        source = self.root / "shifts128.rs"
+        source.write_text("""
+pub fn ordered(n: u64) -> u64 {
+    let mut k = 0;
+    let a = ((({ k += 3; n } as u128) << { k *= 2; 64u32 }) >> 64) as u64;
+    a ^ k
+}
+pub fn rotate(n: i64) -> i64 {
+    (n as i128).rotate_right((n as u32) % 130) as i64
+}
+pub fn checked(n: u128, count: i64) -> u128 { n << count }
+pub fn small(n: u128, count: i8) -> u128 { n >> count }
+pub fn logarithm(n: i128) -> u32 { n.ilog2() }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_samples"], 64)
+        (port / "shifts_test.blood").write_text("""namespace baport
+test "carry" {
+    let pair = checked((1u64, 0u64), 127)
+    assert pair.0 == 0 && pair.1 == 9223372036854775808u64
+    assert small(pair, 127).0 == 1
+    assert logarithm((0u64, 1u64)) == 64
+}
+test "large shift" { let ignored = checked((1u64, 0u64), 128) }
+test "negative shift" { let ignored = checked((1u64, 0u64), -1) }
+test "negative log" { let ignored = logarithm((0u64, 9223372036854775808u64)) }
+test "zero log" { let ignored = logarithm((0u64, 0u64)) }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=4", result.stdout + result.stderr)
+        self.assertIn("assertion_failed", result.stdout + result.stderr)
+
     def test_wide_literal_shift_counts(self):
         source = self.root / "literal_shift.rs"
         source.write_text("""

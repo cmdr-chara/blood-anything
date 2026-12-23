@@ -1,0 +1,227 @@
+use super::*;
+
+impl<'tcx> Lower<'_, 'tcx> {
+    // Store the low word first and the high word second, both unsigned.
+    // Only operations with an explicit pair implementation can consume it.
+    pub(super) fn wide_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        let dest = self.check.expr_ty(expr);
+        match expr.kind {
+            E::Path(ref path)
+                if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)) =>
+            {
+                self.path(expr, path)
+            }
+            E::Lit(lit) if let LitKind::Int(n, _) = lit.node => {
+                let n = n.get();
+                Ok(format!("({}u64, {}u64)", n as u64, n >> 64))
+            }
+            E::Cast(arg, _) => self.wide_cast(arg, dest),
+            E::Binary(op, lhs, rhs)
+                if matches!(op.node.as_str(), "<<" | ">>")
+                    && self.check.expr_ty(lhs) == dest
+                    && self.check.expr_ty(rhs).is_integral()
+                    && self.check.type_dependent_def_id(expr.hir_id).is_none() =>
+            {
+                let value = self.wide_value(lhs)?;
+                let count = self.shift_count(dest, rhs)?;
+                self.wide_shift(lhs, value, count, op.node.as_str())
+            }
+            E::Call(fun, args)
+                if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                    && (self.integer_impl(id).is_some_and(wide_int)
+                        || matches!(args, [arg] if self.primitive_conversion(id, arg, dest))) =>
+            {
+                self.with_callee(fun, |lower| lower.call(expr, fun, args))
+            }
+            E::MethodCall(_, arg, args, _)
+                if let Some(id) = self.check.type_dependent_def_id(expr.hir_id)
+                    && (self.integer_impl(id).is_some_and(wide_int)
+                        || self.primitive_conversion(id, arg, dest)) =>
+            {
+                self.method(expr, arg, args)
+            }
+            _ => Err("unsupported 128-bit expression".into()),
+        }
+    }
+
+    pub(super) fn wide_method(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let ty = self.check.expr_ty(receiver);
+        if !wide_int(ty) {
+            return Err("borrowed 128-bit receiver".into());
+        }
+        let value = self.wide_value(receiver)?;
+        let suffix = receiver.hir_id.local_id.as_u32();
+        let x = self.unique_local(format!("baWide{suffix}"));
+        let mut lines = vec![format!("let {x}: (u64, u64) = {value}")];
+        match (name, args) {
+            ("wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right", [arg]) => {
+                let count = format!("(({}) % 128u32).to_u64()", self.expr(arg)?);
+                return self.wide_shift(receiver, value, count, name);
+            }
+            ("leading_zeros" | "ilog2", []) => {
+                let bits = self.unique_local(format!("baBits{suffix}"));
+                let count = self.unique_local(format!("baCount{suffix}"));
+                if name == "ilog2" && ty.is_signed() {
+                    lines.push(format!("assert {x}.1 <= {}u64", i64::MAX));
+                }
+                lines.push(format!(
+                    "let {bits}: u64 = if {x}.1 == 0 {{ {x}.0 }} else {{ {x}.1 }}"
+                ));
+                lines.push(format!(
+                    "let {count}: u32 = if {x}.1 == 0 {{ 0u32 }} else {{ 64u32 }}"
+                ));
+                lines.push(format!(
+                    "while {bits} != 0 {{ {bits} = {bits} >> 1\n{count} += 1 }}"
+                ));
+                if name == "ilog2" {
+                    lines.push(format!("assert {count} > 0"));
+                    lines.push(format!("{count} - 1"));
+                } else {
+                    lines.push(format!("128u32 - {count}"));
+                }
+            }
+            _ => return Err(format!("unsupported 128-bit method {name}")),
+        }
+        Ok(block(&lines))
+    }
+
+    // The caller has already checked or masked the count. Split off a
+    // whole-word move first, so every remaining native shift is in 1..64.
+    fn wide_shift(&self, lhs: &Expr<'tcx>, value: String, count: String, op: &str) -> Code {
+        let suffix = lhs.hir_id.local_id.as_u32();
+        let x = self.unique_local(format!("baWide{suffix}"));
+        let n = self.unique_local(format!("baShiftBy{suffix}"));
+        let lo = self.unique_local(format!("baLow{suffix}"));
+        let hi = self.unique_local(format!("baHigh{suffix}"));
+        let rotate = matches!(op, "rotate_left" | "rotate_right");
+        let right = matches!(op, ">>" | "wrapping_shr" | "rotate_right");
+        let signed = right && !rotate && self.check.expr_ty(lhs).is_signed();
+        let fill = if signed {
+            format!("({x}.1.to_i64() >> 63).to_u64()")
+        } else {
+            "0u64".into()
+        };
+        let new_lo = if right || rotate {
+            format!("{x}.1")
+        } else {
+            fill.clone()
+        };
+        let new_hi = if !right || rotate {
+            format!("{x}.0")
+        } else {
+            fill
+        };
+        let mut lines = vec![
+            format!("let {x}: (u64, u64) = {value}"),
+            format!("let {n}: u64 = {count}"),
+            format!("let {lo}: u64 = if {n} >= 64 {{ {new_lo} }} else {{ {x}.0 }}"),
+            format!("let {hi}: u64 = if {n} >= 64 {{ {new_hi} }} else {{ {x}.1 }}"),
+            format!("{n} = {n} % 64"),
+        ];
+        let mut low = if right {
+            format!("({lo} >> {n})")
+        } else {
+            format!("({lo} << {n})")
+        };
+        let mut high = if signed {
+            format!("({hi}.to_i64() >> {n}.to_i64()).to_u64()")
+        } else if right {
+            format!("({hi} >> {n})")
+        } else {
+            format!("({hi} << {n})")
+        };
+        let carry = if right { "<<" } else { ">>" };
+        if right || rotate {
+            low.push_str(&format!(" | ({hi} {carry} (64u64 - {n}))"));
+        }
+        if !right || rotate {
+            high.push_str(&format!(" | ({lo} {carry} (64u64 - {n}))"));
+        }
+        lines.push(format!(
+            "if {n} == 0 {{ ({lo}, {hi}) }} else {{ ({low}, {high}) }}"
+        ));
+        Ok(block(&lines))
+    }
+
+    pub(super) fn wide_cast(&mut self, arg: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+        let source = self.check.expr_ty(arg);
+        if source.is_bool() && wide_int(dest) {
+            let value = self.expr(arg)?;
+            return Ok(format!("(if {value} {{ 1u64 }} else {{ 0u64 }}, 0u64)"));
+        }
+        if !(source.is_integral() || source.is_char()) || !dest.is_integral() {
+            return Err("non-integer 128-bit conversion".into());
+        }
+        if wide_int(source) {
+            let value = self.wide_value(arg)?;
+            if wide_int(dest) {
+                return Ok(value);
+            }
+            let ty = self.ty(dest)?;
+            let low = format!("({value}).0");
+            return Ok(if ty == "u64" {
+                low
+            } else {
+                format!("{low}.to_{ty}()")
+            });
+        }
+        let ty = self.ty(source)?;
+        let value = self.expr(arg)?;
+        let temp = self.unique_local(format!("baNarrow{}", arg.hir_id.local_id.as_u32()));
+        let low = if ty == "u64" {
+            temp.clone()
+        } else {
+            format!("{temp}.to_u64()")
+        };
+        let high = if source.is_signed() {
+            format!("if {temp} < 0 {{ {}u64 }} else {{ 0u64 }}", u64::MAX)
+        } else {
+            "0u64".into()
+        };
+        Ok(block(&[
+            format!("let {temp}: {ty} = {value}"),
+            format!("({low}, {high})"),
+        ]))
+    }
+
+    pub(super) fn wide_fits(&mut self, value: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+        let source = self.check.expr_ty(value);
+        let temp = self.unique_local(format!("baInput{}", value.hir_id.local_id.as_u32()));
+        let ty = self.program.types.signature_type(source)?;
+        let input = if wide_int(source) {
+            self.wide_value(value)?
+        } else {
+            self.expr(value)?
+        };
+        let check = if wide_int(dest) {
+            match (source.is_signed(), dest.is_signed(), wide_int(source)) {
+                (true, false, false) => format!("{temp} >= 0"),
+                (a, b, true) if a != b => format!("{temp}.1 <= {}u64", i64::MAX),
+                _ => "true".into(),
+            }
+        } else {
+            let (size, signed) = dest.int_size_and_signed(self.tcx);
+            let max = if signed {
+                size.signed_int_max() as u64
+            } else {
+                size.unsigned_int_max() as u64
+            };
+            let positive = format!("({temp}.1 == 0 && {temp}.0 <= {max}u64)");
+            if signed && source.is_signed() {
+                let min = size.signed_int_min() as u64;
+                format!(
+                    "{positive} || ({temp}.1 == {}u64 && {temp}.0 >= {min}u64)",
+                    u64::MAX
+                )
+            } else {
+                positive
+            }
+        };
+        Ok(block(&[format!("let {temp}: {ty} = {input}"), check]))
+    }
+}

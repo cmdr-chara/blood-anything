@@ -2,6 +2,7 @@ mod calls;
 mod constants;
 mod integer;
 mod iter;
+mod wide;
 
 use crate::program::{Call, Effects, Program, normalized_signature};
 use crate::types::{Code, dynamic, ident, result_parts, wide_int};

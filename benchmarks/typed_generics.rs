@@ -900,6 +900,58 @@ fn check_words(call: &str, expected: u128) {
     println!("    assert pair.0 == {lo}u64 && pair.1 == {hi}u64");
 }
 
+fn wide_shifts() {
+    use libm::support::{DInt, HInt, Int};
+    let inputs = [
+        0u128,
+        1,
+        (1 << 64) - 1,
+        1 << 64,
+        (1 << 127) - 1,
+        1 << 127,
+        0x8123_4567_89ab_cdef_fedc_ba98_7654_3210,
+        u128::MAX,
+    ];
+    for (i, bits) in inputs.into_iter().enumerate() {
+        println!("test \"Wide shifts {i}\" {{");
+        let signed = bits as i128;
+        let input = words(bits);
+        println!("    assert u128_hi({input}) == {}", bits.hi());
+        println!("    assert i128_hi({input}) == {}", signed.hi());
+        println!(
+            "    assert u128_leading_zeros({input}) == {}",
+            Int::leading_zeros(bits)
+        );
+        println!(
+            "    assert i128_leading_zeros({input}) == {}",
+            Int::leading_zeros(signed)
+        );
+        if bits > 0 {
+            println!("    assert u128_ilog2_2({input}) == {}", Int::ilog2(bits));
+        }
+        if signed > 0 {
+            println!("    assert i128_ilog2({input}) == {}", Int::ilog2(signed));
+        }
+        let low = bits as u64;
+        let neg = low as i64;
+        check_words(&format!("u64_widen_hi({low})"), low.widen_hi());
+        check_words(&format!("i64_widen_hi({neg})"), neg.widen_hi() as u128);
+        for n in [0, 1, 31, 63, 64, 65, 95, 127, 128, 129, u32::MAX] {
+            for (method, expected) in [
+                ("u128_wrapping_shl", Int::wrapping_shl(bits, n)),
+                ("u128_wrapping_shr", Int::wrapping_shr(bits, n)),
+                ("u128_rotate_left", Int::rotate_left(bits, n)),
+                ("i128_wrapping_shl", Int::wrapping_shl(signed, n) as u128),
+                ("i128_wrapping_shr", Int::wrapping_shr(signed, n) as u128),
+                ("i128_rotate_left", Int::rotate_left(signed, n) as u128),
+            ] {
+                check_words(&format!("{method}({input}, {n})"), expected);
+            }
+        }
+        println!("}}");
+    }
+}
+
 fn wide_integers() {
     use libm::support::{CastInto, DInt, HInt, Int};
     println!("test \"Wide boolean conversions\" {{");
@@ -989,6 +1041,7 @@ fn wide_integers() {
 
 fn checked_casts() {
     wide_integers();
+    wide_shifts();
     use libm::support::CastInto;
     // The suffixes follow CastInto's destination order in the pinned crate.
     macro_rules! cases {
