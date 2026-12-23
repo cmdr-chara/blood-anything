@@ -79,6 +79,139 @@ pub fn concrete(n: i32) -> i32 { caller(&A(n)) }
         self.assertIn("missing dispatch variant", items["generic"]["todo"])
         self.assertEqual(report["verified_symbols"], ["concrete"])
 
+    def test_copy_dyn_alias_and_fallible_dispatch(self):
+        source = self.root / "alias_dispatch.rs"
+        source.write_text("""
+pub trait Convert { fn convert(&self, n: i32) -> Result<i32, i32>; }
+#[derive(Clone, Copy)]
+pub struct Positive(i32);
+impl Convert for Positive {
+    fn convert(&self, n: i32) -> Result<i32, i32> {
+        if n < 0 { Err(self.0) } else { Ok(self.0 + n) }
+    }
+}
+#[derive(Clone, Copy)]
+pub struct Negative(i32);
+impl Convert for Negative {
+    fn convert(&self, n: i32) -> Result<i32, i32> {
+        if n == 0 { Err(self.0) } else { Ok(self.0 - n) }
+    }
+}
+pub fn convert_alias(n: i32) -> i32 {
+    let positive = Positive(2);
+    let object: &dyn Convert = &positive;
+    let result = match object.convert(n) {
+        Ok(value) => value,
+        Err(error) => error - 1,
+    };
+    result + positive.0
+}
+pub fn convert_alias_ok(n: i32) -> i32 {
+    let positive = Positive(2);
+    let object: &dyn Convert = &positive;
+    if object.convert(n).is_ok() { 1 } else { 0 }
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--count", "16")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["convert_alias", "convert_alias_ok"])
+        self.assertEqual(items["convert_alias"]["fails"], [])
+        self.assertEqual(items["convert_alias_ok"]["fails"], [])
+
+    def test_non_copy_dyn_alias_with_cell_mutation_is_blocked(self):
+        source = self.root / "alias_cell.rs"
+        source.write_text("""
+use std::cell::Cell;
+pub trait Touch { fn touch(&self, other: &Cell<i32>) -> i32; }
+pub struct Store(Cell<i32>);
+impl Touch for Store {
+    fn touch(&self, other: &Cell<i32>) -> i32 {
+        self.0.set(41);
+        other.get()
+    }
+}
+pub fn same_dyn(n: i32) -> i32 {
+    let store = Store(Cell::new(n));
+    let object: &dyn Touch = &store;
+    object.touch(&store.0)
+}
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["symbols"], ["Store_touch"])
+        self.assertIn("non-Copy local trait object coercion", items["same_dyn"]["todo"])
+        self.assertEqual(items["Store_touch"]["mut_params"], [0])
+
+    def test_captured_mutable_dispatch_restores_payload(self):
+        source = self.root / "capture_dispatch.rs"
+        source.write_text("""
+use std::cell::Cell;
+pub trait Update { fn add(&self, n: i32) -> Result<i32, i32>; }
+pub struct Store(Cell<i32>);
+impl Update for Store {
+    fn add(&self, n: i32) -> Result<i32, i32> {
+        let next = self.0.get() + n;
+        self.0.set(next);
+        if n < 0 { Err(n) } else { Ok(next) }
+    }
+}
+pub fn change_or_default(store: &dyn Update, n: i32) -> i32 {
+    match store.add(n) {
+        Ok(value) => value,
+        Err(error) => error + 100,
+    }
+}
+fn helper(n: i32) -> Result<i32, i32> {
+    if n == 99 { Err(7) } else { Ok(n) }
+}
+pub fn nested(store: &dyn Update, n: i32) -> Result<i32, i32> {
+    let value = match store.add(helper(n)?) {
+        Ok(value) => value,
+        Err(error) => error + 100,
+    };
+    Ok(value)
+}
+pub fn nested_dyn(first: &dyn Update, second: &dyn Update, n: i32) -> Result<i32, i32> {
+    let value = match first.add(second.add(n)?) {
+        Ok(value) => value,
+        Err(error) => error + 100,
+    };
+    Ok(value)
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port)
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(items["change_or_default"]["mut_params"], [0])
+        self.assertEqual(items["change_or_default"]["fails"], [])
+        self.assertEqual(items["nested"]["mut_params"], [0])
+        self.assertEqual(len(items["nested"]["fails"]), 1)
+        self.assertEqual(items["nested_dyn"]["mut_params"], [0, 1])
+        self.assertEqual(len(items["nested_dyn"]["fails"]), 1)
+        (port / "behavior.blood").write_text('''namespace baport
+
+test "captured dynamic failure restores mutated payload" {
+    let d = DynUpdate.AsStore(Store { field0: 3 })
+    assert change_or_default(mut d, -1) == 99
+    assert change_or_default(mut d, 2) == 4
+}
+
+test "nested failure propagates and restores dynamic payload" {
+    let d = DynUpdate.AsStore(Store { field0: 3 })
+    assert (try nested(mut d, 99)).is_err()
+    assert nested(mut d, 2)? == 5
+    assert nested(mut d, -1)? == 99
+    assert nested(mut d, 2)? == 6
+}
+
+test "nested dynamic failure propagates past captured outer dispatch" {
+    let first = DynUpdate.AsStore(Store { field0: 10 })
+    let second = DynUpdate.AsStore(Store { field0: 3 })
+    assert (try nested_dyn(mut first, mut second, -1)).is_err()
+    assert nested_dyn(mut first, mut second, 2)? == 14
+}
+''')
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_specialized_copy_does_not_satisfy_generic_blood_bound(self):
         source = self.root / "specialized.rs"
         source.write_text("""
@@ -1428,6 +1561,7 @@ static B: [(u8, u64); WIDTH] = [(4, 0), (7, u64::MAX - 1)];
 fn combine(x: u64, y: u64) -> u64 { x ^ y }
 pub fn safe(n: u32) -> u32 { A[(n % 4) as usize] }
 pub fn scalar(n: u32) -> u32 { unsafe { *A.get_unchecked((n % 4) as usize) } }
+fn at(index: usize) -> u32 { unsafe { *A.get_unchecked(index) } }
 pub fn projected(n: u64) -> u64 {
     let i = n & 1;
     unsafe { combine(n, B.get_unchecked(i as usize).1 + 1) }
@@ -1455,7 +1589,15 @@ pub fn mixed(n: u32) -> u32 {
         self.assertCountEqual(report["verified_symbols"], ["safe", "scalar", "projected"])
         for name in ["generic", "mutable", "local", "side_effect", "mixed"]:
             self.assertTrue(items[name]["todo"])
-        self.assertIn("[11u32, 22, 33, 44][", (port / "port.blood").read_text())
+        self.assertIsNone(items["at"]["todo"])
+        # Only Blood runs the invalid index. Rust requires an in-bounds read.
+        (port / "bounds.blood").write_text('''namespace baport
+test "last entry" { assert at(3) == 44 }
+test "past end" { let ignored = at(4) }
+''')
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=1", result.stdout + result.stderr)
 
     def test_nested_and_empty_arrays_remain_todo(self):
         source = self.root / "unsupported.rs"

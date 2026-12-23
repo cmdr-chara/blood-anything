@@ -4,7 +4,7 @@ mod integer;
 mod iter;
 
 use crate::program::{Call, Effects, Program, normalized_signature};
-use crate::types::{Code, ident, result_parts};
+use crate::types::{Code, dynamic, ident, result_parts};
 use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
     def::Res, def_id::DefId,
@@ -224,6 +224,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         };
                         if !matches!(place.kind, E::Path(_)) {
                             return Err("borrowed place alias".into());
+                        }
+                        let actual = self.check.expr_ty(init);
+                        if let Some(tr) = dynamic(self.check.expr_ty_adjusted(init))
+                            && dynamic(actual).is_none()
+                        {
+                            // The enum owns its payload. Only snapshot a shared
+                            // borrow when a copy cannot detach writes to it.
+                            let receiver = actual.peel_refs();
+                            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                            if !self.tcx.type_is_copy_modulo_regions(env, receiver) {
+                                return Err("non-Copy local trait object coercion".into());
+                            }
+                            let object = self.trait_object(tr, receiver, &value)?;
+                            lines.push(format!("let {} = {object}", self.local_name(key)));
+                            continue;
                         }
                         if let Some(root) = self.place_root(init) {
                             self.aliases.insert(key, root);

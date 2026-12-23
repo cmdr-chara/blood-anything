@@ -1,6 +1,5 @@
 use super::*;
 use crate::LangItem;
-use crate::types::dynamic;
 use hir::def::DefKind;
 use rustc_span::sym;
 
@@ -14,6 +13,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         id
+    }
+
+    pub(super) fn trait_object(&self, tr: DefId, receiver: Ty<'tcx>, value: &str) -> Code {
+        let name = self.program.types.name(tr)?;
+        let implementations = self.program.types.implementations.get(&tr);
+        if !implementations.into_iter().flatten().any(|&imp| {
+            self.tcx
+                .type_of(imp)
+                .instantiate_identity()
+                .skip_normalization()
+                == receiver
+        }) {
+            return Err(format!("missing dispatch variant for {receiver} in {name}"));
+        }
+        let concrete = self.ty(receiver)?;
+        Ok(format!("{name}.As{concrete}({value})"))
     }
 
     fn invoke(&mut self, id: DefId, args: &[&'tcx Expr<'tcx>], payload: Option<&str>) -> Code {
@@ -59,19 +74,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if function.effects.mutable.contains(&index) {
                     return Err("mutable trait object coercion".into());
                 }
-                let name = self.program.types.name(tr)?;
-                let receiver = actual.peel_refs();
-                if !self.program.types.implementations[&tr].iter().any(|&imp| {
-                    self.tcx
-                        .type_of(imp)
-                        .instantiate_identity()
-                        .skip_normalization()
-                        == receiver
-                }) {
-                    return Err(format!("missing dispatch variant for {receiver} in {name}"));
-                }
-                let concrete = self.ty(receiver)?;
-                value = format!("{name}.As{concrete}({value})");
+                value = self.trait_object(tr, actual.peel_refs(), &value)?;
             }
             if function.effects.mutable.contains(&index) {
                 value = format!("mut {value}");
@@ -99,11 +102,25 @@ impl<'tcx> Lower<'_, 'tcx> {
     // A local Result call normally propagates with '?'. When the caller
     // inspects it, capture only that call's failure, preserving argument effects.
     pub(super) fn capture_result(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let E::MethodCall(_, receiver, args, _) = expr.kind
+            && let Some(tr) = dynamic(self.check.expr_ty(receiver))
+        {
+            let method = self
+                .check
+                .type_dependent_def_id(expr.hir_id)
+                .ok_or("unresolved method")?;
+            let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
+            return self.dispatch(tr, method, &all, true);
+        }
         if !matches!(expr.kind, E::Call(..) | E::MethodCall(..)) {
             return Err("stored Result".into());
         }
         let start = self.calls.len();
         let code = self.expr(expr)?;
+        self.capture_invocation(start, code)
+    }
+
+    fn capture_invocation(&mut self, start: usize, code: String) -> Code {
         let call = self.calls[start..].last_mut().ok_or("non-local Result")?;
         let invocation = code.strip_suffix('?').ok_or("indirect Result")?;
         if self.program.functions[&call.target].error.is_none() {
@@ -113,7 +130,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("(try {invocation})"))
     }
 
-    fn dispatch(&mut self, tr: DefId, method: DefId, args: &[&'tcx Expr<'tcx>]) -> Code {
+    fn dispatch(
+        &mut self,
+        tr: DefId,
+        method: DefId,
+        args: &[&'tcx Expr<'tcx>],
+        capture: bool,
+    ) -> Code {
         let name = self.program.types.name(tr)?;
         let receiver = self.expr(args[0])?;
         let mut cases = Vec::new();
@@ -140,7 +163,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .type_of(imp)
                 .instantiate_identity()
                 .skip_normalization())?;
+            let start = self.calls.len();
             let mut call = self.invoke(target, args, Some("baPayload"))?;
+            // Catch the selected method in each arm. Failures evaluating
+            // the arguments still propagate to the enclosing function.
+            if capture {
+                call = self.capture_invocation(start, call)?;
+            }
             let effects = &self.program.functions[&target].effects;
             if mutable {
                 let restore = format!("{receiver} = {name}.As{variant}(move baPayload)");
@@ -317,7 +346,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty = self.check.expr_ty(receiver).peel_refs();
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
         if let Some(tr) = dynamic(ty) {
-            return self.dispatch(tr, id, &all);
+            return self.dispatch(tr, id, &all, false);
         }
         if tcx
             .trait_of_assoc(id)
