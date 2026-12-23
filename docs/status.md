@@ -2,9 +2,10 @@
 
 | Area | Evidence | Limits |
 | --- | --- | --- |
-| CLI | 52 tests across CLI, bridges and MCP | Small trusted programs on Linux |
+| CLI | 53 tests across CLI, bridges, MCP and Blood examples | Small trusted programs on Linux |
 | Rust → Blood | Two compiled programs, seven matching inputs | Newline counting only |
 | Language notes | Written guidance | Guidance alone does not provide an adapter |
+| [Blood patterns](../skills/blood-anything/references/idioms.md) | Three executable examples for list clipping, validation and parsing | Isolated tests with Blood 0.0.19 on Linux |
 | Benchmarking | Wall, CPU and peak RSS with a 32 MiB allocation regression test | See also [per-export timings](../benchmarks/README.md) |
 | Native FFI | Rust scaffold and Blood exports compiled for Rust, C, Python, Go and Node.js | Linux x86-64, scalar results and byte buffers |
 | MCP | SDK client, access modes, resource discovery, generation, compilation, replay and mismatch detection | stdio with Python MCP 1.29.0 |

@@ -44,7 +44,7 @@ python3 -m pip install -r skills/blood-anything/requirements-ast.txt
 python3 skills/blood-anything/scripts/ba.py migrate examples/translate/module.rs module-port --bench
 ~~~
 
-[Supported Rust syntax and optional agent repair](skills/blood-anything/references/advanced.md) · [External benchmark results](benchmarks/README.md)
+[Blood patterns from Crypt, Casket and Bpack](skills/blood-anything/references/idioms.md) · [Supported Rust syntax and optional agent repair](skills/blood-anything/references/advanced.md) · [External benchmark results](benchmarks/README.md)
 
 **Gate now runs fresh inputs.** Only use side-effect-free adapters. For a strict input format, add valid holdouts before enabling a port.
 

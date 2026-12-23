@@ -103,6 +103,8 @@ def main():
         """Plan a reversible migration of one unit."""
         return (
             f"Inspect {unit} in the configured project. Read skill://blood-anything/SKILL.md. "
+            "Consult skill://blood-anything/references/idioms.md for view state, validation "
+            "and parsing patterns. "
             "Identify the original behavior, design cases and port the smallest testable unit. "
             "Report coverage and differences. Do not silently replace baselines."
         )

@@ -9,6 +9,8 @@ Keep a working reference. Port one observable behavior at a time. Write the Bloo
 
 For MCP clients read [mcp.md](references/mcp.md). For generated native bindings use `python3 "$BA" bridge SOURCE NEW_DIRECTORY`. Read the [FFI contract](references/ffi.md) first.
 
+Before writing Blood, consult the relevant [Blood patterns](references/idioms.md). Use Crypt for view state, Casket for validation and capability boundaries, and Bpack for parsers and diagnostics. Follow existing project conventions and test each port against its original contract.
+
 ## Choose a path
 
 - For a feasibility question, inspect dependencies, target platforms and measured bottlenecks first. Answer without changing the project unless asked.

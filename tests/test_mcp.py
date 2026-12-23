@@ -57,7 +57,12 @@ class MCP(unittest.IsolatedAsyncioTestCase):
             self.assertGreater(len((await s.list_resources()).resources), 10)
             r = await s.read_resource("skill://blood-anything/SKILL.md")
             self.assertIn("Blood Anything", r.contents[0].text)
-            self.assertTrue((await s.get_prompt("migrate", {"unit": "parser"})).messages)
+            uri = "skill://blood-anything/references/idioms.md"
+            guide = (await s.read_resource(uri)).contents[0].text
+            for project in ("crypt", "casket", "bpack"):
+                self.assertIn(f"github.com/anomalyco/{project}/blob/", guide)
+            prompt = await s.get_prompt("migrate", {"unit": "parser"})
+            self.assertIn(uri, prompt.messages[0].content.text)
 
     async def test_write_only(self):
         async with self.session("--allow-write") as (s, root):
