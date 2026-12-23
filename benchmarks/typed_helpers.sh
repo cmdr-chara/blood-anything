@@ -9,6 +9,24 @@ cp benchmarks/typed_vectors.rs "$probe/src/"
 cp benchmarks/typed_errors.rs "$probe/src/"
 cp benchmarks/typed_values.rs "$probe/src/"
 cp benchmarks/typed_traits.rs "$probe/src/"
+cp benchmarks/typed_floats.rs "$probe/src/"
+{
+  sed -n '/^pub(crate) trait NearestFrom</,/^impl_nearest_from/p' "$src"/image/src/primitive_sealed.rs
+  echo 'pub trait FromPrimitive<T> { fn from_primitive(value: T) -> Self; }'
+  sed -n '/^fn handle_nan_before_conversion(/,/^}/p; /^impl FromPrimitive<f32> for/,/^}/p' "$src"/image/src/color.rs
+  filter="$src"/image/src/imageops/filter_1d.rs
+  sed -n '/^const Q0_15:/p; /^trait ToStorage</,/^}/p; /^impl ToStorage<u16> for f32/,/^}/p; /^trait KernelTransformer</,/^}/p; /^impl KernelTransformer<f32, u32>/,/^}/p' "$filter" | sed 's/^trait/pub trait/'
+  sample="$src"/image/src/imageops/sample.rs
+  sed -n '/^pub struct GaussianBlurParameters {/,/^}/p; /^impl GaussianBlurParameters {/,/^}/p' "$sample" | sed 's/^    fn/    pub fn/; s/^    [xy]_axis/    pub &/; s/pub     /pub /'
+  sed -n '/^fn mul3x3(/,/^}/p' "$src"/imageproc/src/geometric_transformations.rs
+  alg="$src"/Rust/src
+  sed -n '/^fn round_to_two_decimals(/,/^}/p' "$alg"/conversions/rectangular_to_polar.rs
+  sed -n '/^fn round(/,/^}/p' "$alg"/financial/present_value.rs
+  sed -n '/^fn are_all_values_in_range(/,/^}/p' "$alg"/machine_learning/loss_function/negative_log_likelihood.rs
+  echo 'pub enum N { PosInt(u64), NegInt(i64), Float(f64) } pub struct JsonNumber { pub n: N } impl JsonNumber {'
+  sed -n '/^    pub(crate) fn as_f32(/,/^    }$/p' "$src"/json/src/number.rs | sed 's/pub(crate)/pub/'
+  echo '}'
+} | sed 's/^fn/pub fn/' > "$probe/src/float_helpers.rs"
 {
   sed -n '/^pub(crate) enum ParserNumber {/,/^}/p' "$src"/json/src/de.rs
   echo 'impl ParserNumber {'

@@ -173,6 +173,57 @@ test "associated types" {
 """)
         subprocess.run(["blood", "test"], cwd=out, check=True)
 
+    def test_function_parameters_and_float_operations(self):
+        source = self.root / "callbacks.rs"
+        source.write_text("""
+#[derive(Clone, Copy)]
+pub struct Slot { ready: bool, rank: u32 }
+pub fn last(len: usize, slot: impl Fn(usize) -> Slot) -> Option<usize> {
+    let ready = |&i: &usize| slot(i).ready;
+    (0..len).rfind(ready).or_else(|| (0..len).find(|&i| slot(i).rank == 0))
+}
+fn stateful(mut f: impl FnMut(i32) -> i32) -> i32 { f(1) + f(2) }
+pub fn floats(a: f64, b: f64) -> f64 {
+    let mut n = 0.0;
+    let x = { n += 1.0; a + n }.max({ n *= 3.0; b + n });
+    x.min(1e9).round() + a.rem_euclid(7.0) + b.clamp(-2.0, 2.0)
+}
+pub fn pack(x: u32) -> u32 {
+    let mut calls = 0;
+    let [r, g, b] = [16, 8, 0].map(|s: u32| (x >> s) & 255);
+    let mix = |s: u32| (r + g * s + b) & 255;
+    calls += mix(1);
+    calls + mix(2) * 256
+}
+pub fn guarded(x: i32) -> i32 {
+    match x % 10 {
+        n @ 0 if x > 50 => n + 1,
+        3..=5 if x > 0 => 2,
+        n if n < 0 => 3,
+        _ => (-4..4).contains(&x) as i32,
+    }
+}
+fn twice(x: i32) -> i32 { x.wrapping_mul(2) }
+pub fn named(x: i32) -> i32 { Some(x).filter(|&n| n > 3).map(twice).unwrap_or(-1) }
+pub fn exact(x: f64) -> i32 { match x { 0.0 => 1, 1.0 if x > 0.0 => 2, _ => 3 } }
+""")
+        out = self.root / "port"
+        report, functions = self.translate(source, out, "--verify", "--edges")
+        self.assertIsNone(functions["last"]["todo"])
+        self.assertTrue(functions["stateful"]["todo"])
+        verified = ["floats", "pack", "named", "exact"]
+        self.assertTrue(set(verified) <= set(report["verified_symbols"]))
+        (out / "slot_test.blood").write_text("""
+namespace baport
+test "function parameter" {
+    let base: u64 = 2
+    assert last(5, { (i: u64) -> Slot => Slot { ready: i < base, rank: 1 } }).unwrap_or(9) == 1
+    assert last(5, { (i: u64) -> Slot => Slot { ready: false, rank: if i == 3 { 0 } else { 1 } } }).unwrap_or(9) == 3
+    assert last(5, { (i: u64) -> Slot => Slot { ready: false, rank: 1 } }).is_none()
+}
+""")
+        subprocess.run(["blood", "test"], cwd=out, check=True)
+
     def test_boxed_errors_and_recursive_layouts(self):
         source = self.root / "boxed.rs"
         source.write_text("""
@@ -359,10 +410,11 @@ pub fn escape(x: i32) -> i32 {
     g(x)
 }
 """)
-        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
-        self.assertCountEqual(report["verified_symbols"], ["nested", "cfg_branch", "effect"])
-        self.assertEqual(report["verified_samples"], 96)
-        self.assertEqual(report["blocked"], 2)
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["nested", "cfg_branch", "effect", "captured"])
+        self.assertEqual(report["verified_samples"], 128)
+        self.assertEqual(report["blocked"], 1)
+        self.assertTrue(items["escape"]["todo"])
 
     def test_transitive_specializations_and_recursion(self):
         source = self.root / "instances.rs"

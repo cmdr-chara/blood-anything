@@ -1947,6 +1947,7 @@ fn json_numbers() {
 
 mod typed_vectors;
 mod typed_errors;
+mod typed_floats;
 mod typed_traits;
 mod typed_values;
 
@@ -2434,6 +2435,7 @@ fn main() {
         Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
         Some("imageproc") => {
+            typed_floats::imageproc();
             for (x, y, w, h) in [(0, 0, 1, 1), (-4, 2, 5, 7), (3, -3, 8, 1)] {
                 let rect = imageproc::rect::Rect::at(x, y).of_size(w, h);
                 println!("test \"rectangle {x} {y}\" {{");
@@ -2450,9 +2452,11 @@ fn main() {
             colors();
             typed_errors::image_errors::compare();
             typed_traits::image();
+            typed_floats::image();
         }
         Some("regex") => byte_search(),
         Some("Rust") => {
+            typed_floats::algorithms();
             winning_lines();
             ordered_searches();
             comparison_results();
@@ -2475,6 +2479,7 @@ fn main() {
             typed_errors::json_errors::compare();
             typed_values::compare();
             typed_traits::json();
+            typed_floats::json();
             for shift in [0, 4] {
                 println!("test \"hex table shift {shift}\" {{");
                 println!("    let expected: [i16; 256] = {:?}", build_hex_table(shift));

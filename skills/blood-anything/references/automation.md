@@ -66,6 +66,10 @@ The driver stores the contents of a standard `Box` directly for scalars, `str` a
 
 A standard `BTreeMap` becomes a vector of key-value pairs. The driver supports `new`, `default`, `len`, `is_empty`, `clear`, `insert`, `remove` and `contains_key`. The last three require a direct receiver and a string, integer, `char` or `bool` key. Host code that builds the vector must supply unique keys in ascending order. `get` and iteration remain TODOs. Indexing through a custom `Index` implementation is also a TODO.
 
+A parameter such as `impl Fn(usize) -> Slot` becomes a Blood function value, `(u64) -> Slot`. `FnMut` parameters stay TODOs.
+
+The driver also lowers `array.map`, `find`, `rfind`, `Range::contains`, simple match guards and irrefutable array or struct patterns. Supported float methods are `min`, `max`, `round`, `ceil`, `trunc`, `powf`, `rem_euclid` and `clamp`. `powf` on `f32` can differ from Rust in the last bit.
+
 Associated types become extra trait parameters. A function taking `V: Visitor` and returning `V::Value` takes a `V_Value` parameter and requires `BaTrait_serde_de_Visitor<V_Value>`. The generated trait lists only the operations used. Implement it in Blood for each type passed in. Those types must be `Copy`. Iterator and closure traits, traits with type arguments and generic error types remain TODOs.
 
 The driver uses the compiler’s `Ordering` enum for `Ord::cmp` and handles `min` and `max` on supported scalar and `Ord`-bounded operands. It evaluates both arguments once, from left to right. Generic calls that require a custom Rust ordering remain TODOs.
