@@ -719,6 +719,45 @@ fn custom(x: Data) -> Vec<u32> { x.to_vec() }
         for name in ["strings", "custom"]:
             self.assertIn("to_vec", items[name]["todo"])
 
+    def test_option_callbacks_and_tuple_patterns(self):
+        source = self.root / "option_callbacks.rs"
+        source.write_text("""
+pub fn callbacks(n: i32) -> i32 {
+    let mut state = 0;
+    let value = ({ state += 1; if n < 0 { None } else { Some(n) } })
+        .map(|x| { state *= 3; x % 5 })
+        .and_then(|x| { state += 7; if x == 0 { None } else { Some(x) } })
+        .is_some_and(|x| { state *= 2; x > 1 });
+    state + value as i32
+}
+pub fn eager(n: i32) -> i32 {
+    let mut state = 1;
+    let value = ({ state += 3; if n < 0 { None } else { Some(1) } })
+        .or({ state *= 5; Some(state) });
+    state + value.unwrap()
+}
+pub fn nested(n: i32) -> i32 {
+    let pair = if n < 0 { None } else { Some((n % 3, 4)) };
+    match (pair, Some(2)) {
+        (Some((0, x)), Some(y)) => x + y,
+        (Some((x, _)), _) => x,
+        _ => -1,
+    }
+}
+pub fn snapshot(n: i32) -> i32 {
+    let mut offset = 1;
+    let value = Some(n % 10).map(move |x| { offset += 4; x + offset });
+    offset + value.unwrap()
+}
+pub fn borrowed(n: i32) -> i32 { Some(&n).map(|x| *x).unwrap() }
+pub fn early(n: i32) -> i32 { Some(n).map(|x| { return x; }).unwrap() }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["callbacks", "eager", "nested", "snapshot"])
+        self.assertEqual(report["verified_samples"], 128)
+        self.assertIn("borrowed Option", items["borrowed"]["todo"])
+        self.assertIn("early return", items["early"]["todo"])
+
     def test_option_unwrap(self):
         source = self.root / "unwrap.rs"
         source.write_text("""

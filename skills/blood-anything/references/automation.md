@@ -32,6 +32,8 @@ The driver lowers local structs and enums, generic functions and local data type
 
 The driver maps Rust `char` to `u32`, iterates Unicode scalars with `std.text.chars` and checks ASCII predicates before any narrowing cast. It supports `collect` into `String` for iterators of `char` and into vectors of primitive scalars and recognizes the standard `vec![a, b, …]` expansion. Fieldless local enum casts use the discriminants computed by rustc, including explicit values and gaps.
 
+The driver lowers `Option::map`, `and_then` and `is_some_and` with inline closures on supported, unborrowed scalar data. It evaluates the receiver once and runs the closure body only on `Some`. It evaluates the fallback of `Option::or` even when the receiver contains a value. Tuple matches can destructure nested options.
+
 For `Option::unwrap` on supported `Copy` payloads, the driver matches the receiver once and traps on `None`, omitting the Rust panic text. It accepts direct `map(Option::unwrap)` callbacks. `skip`, `take` and `nth` evaluate their counts once after constructing the source. `take` counts items at its position in the pipeline and stops upstream callbacks even when a later filter rejects the last item. The `nth` loop executes upstream adapters on skipped items and breaks at the selected item. Slice `to_vec` copies primitive elements from slices, arrays and vectors. It also accepts shared slices with a generic `Copy` element.
 
 Inline slice bounds support `start..end`, `..end` and `start..` on arrays, slices and vectors. Passing a mutable subslice to another function updates the original storage. Direct assignments and mutable iteration through partial slices produce TODOs. Custom dereference and clone behavior require manual work.

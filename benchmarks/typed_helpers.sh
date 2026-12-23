@@ -7,6 +7,17 @@ mkdir -p "$probe/src"
 cp benchmarks/typed_generics.rs "$probe/src/main.rs"
 cp benchmarks/typed_vectors.rs "$probe/src/"
 cp "$src"/regex/src/find_byte.rs "$probe/src/"
+cp "$src"/itertools/src/size_hint.rs "$probe/src/"
+awk '
+  /^    fn size_hint\(left: SizeHint, right: SizeHint\) -> SizeHint \{/ {
+    sub(/fn size_hint/, "fn merge_hint_" ++count)
+    emit = 1
+  }
+  emit { print }
+  /^    }$/ { emit = 0 }
+  END { if (count != 4) exit 1 }
+' "$src/itertools/src/merge_join.rs" >> "$probe/src/main.rs"
+sed '/^#\[cfg(test)\]/,$d; /^\/\/!/d' "$src/Rust/src/backtracking/sudoku.rs" > "$probe/src/sudoku.rs"
 sed -n '/^pub enum ArbitraryTuplType {/,/^}/p; /^impl ArbitraryTuplType {/,/^}/p' "$src/image/src/codecs/pnm/header.rs" >> "$probe/src/main.rs"
 sed -n '/^pub fn binary_count_trailing_zeros_bitwise(/,/^}/p' "$src"/Rust/src/bit_manipulation/binary_count_trailing_zeros.rs >> "$probe/src/main.rs"
 sed -n '/^fn initialize_z_array_from_previous_match(/,/^}/p' "$src"/Rust/src/string/z_algorithm.rs >> "$probe/src/main.rs"

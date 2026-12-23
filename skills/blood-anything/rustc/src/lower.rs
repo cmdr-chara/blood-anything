@@ -284,6 +284,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             PatKind::Wild => Ok("_".into()),
             PatKind::Ref(p, ..) => self.pattern(p),
+            PatKind::Tuple(fields, rest)
+                if fields.len() >= 2
+                    && rest.as_opt_usize().is_none()
+                    && self.plain_copy_data(self.check.pat_ty(pat)) =>
+            {
+                let fields = fields
+                    .iter()
+                    .map(|field| self.pattern(field))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("({})", fields.join(", ")))
+            }
             PatKind::Or(alternatives) => {
                 let patterns = alternatives
                     .iter()

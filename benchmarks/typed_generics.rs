@@ -7,7 +7,51 @@ mod find_byte {
 use imageproc::{corners::Corner, point::Point};
 use itertools::EitherOrBoth::{self, Both, Left, Right};
 
+mod size_hint;
+use size_hint::SizeHint;
+
+fn check_index(call: &str, expected: Option<usize>) {
+    match expected {
+        Some(n) => println!("    assert match {call} {{ .Some(v) => v == {n}, .None => false }}"),
+        None => println!("    assert {call}.is_none()"),
+    }
+}
+
+fn size_hints() {
+    fn literal((lower, upper): SizeHint) -> String {
+        format!("({lower}, Option<u64>.{upper:?})")
+    }
+    let cases = [(0, None), (0, Some(0)), (1, Some(3)), (4, None), (usize::MAX, Some(usize::MAX))];
+    for (i, left) in cases.into_iter().enumerate() {
+        println!("test \"Size hint {i}\" {{");
+        println!("    let a: (u64, Option<u64>) = {}", literal(left));
+        for (j, right) in cases.into_iter().enumerate() {
+            println!("    let b{j}: (u64, Option<u64>) = {}", literal(right));
+            for (k, (name, expected)) in [
+                ("add", size_hint::add(left, right)),
+                ("mul", size_hint::mul(left, right)),
+                ("min_2", size_hint::min(left, right)),
+                ("max_2", size_hint::max(left, right)),
+                ("merge_join__MergeFuncLR_F__std__cmp__Ordering__size_hint<i32, i32, i32>", merge_hint_1(left, right)),
+                ("merge_join__MergeFuncLR_F__bool__size_hint<i32, i32, i32>", merge_hint_2(left, right)),
+                ("F_size_hint<i32, i32>", merge_hint_3(left, right)),
+                ("merge_join__MergeLte_size_hint<i32>", merge_hint_4(left, right)),
+                ("add_scalar", size_hint::add_scalar(left, right.0)),
+                ("sub_scalar", size_hint::sub_scalar(left, right.0)),
+            ].into_iter().enumerate() {
+                let arg = if name.ends_with("_scalar") { format!("b{j}.0") } else { format!("b{j}") };
+                let result = format!("hint{j}_{k}");
+                println!("    let {result} = {name}(a, {arg})");
+                println!("    assert {result}.0 == {}", expected.0);
+                check_index(&format!("{result}.1"), expected.1);
+            }
+        }
+        println!("}}");
+    }
+}
+
 fn either_or_both() {
+    size_hints();
     let cases: [EitherOrBoth<i32, u32>; 3] = [Left(-7), Right(42), Both(1, 2)];
     let prefix = "either_or_both__EitherOrBoth_A__B__";
     for (i, item) in cases.into_iter().enumerate() {
@@ -63,9 +107,44 @@ fn either_or_both() {
 
 #[allow(dead_code)]
 mod pixels {
+    fn layouts() {
+        use image::{flat::SampleLayout, FlatSamples};
+        for (i, (width, stride)) in [(3, 9), (0, 0), (2, 0), (1, usize::MAX - 2), (2, usize::MAX)].into_iter().enumerate() {
+            let layout = SampleLayout {
+                channels: 3, channel_stride: 1, width, width_stride: 3, height: 2, height_stride: stride,
+            };
+            let flat = FlatSamples { samples: 0u8, layout, color_hint: None };
+            println!("test \"Flat layout {i}\" {{");
+            println!("    let layout = SampleLayout {{ channels: 3, channel_stride: 1, width: {width}, width_stride: 3, height: 2, height_stride: {stride} }}");
+            println!("    let flat: FlatSamples_2<u8> = FlatSamples_2<u8> {{ samples: 0, layout: layout, color_hint: .None }}");
+            for (prefix, receiver, length) in [
+                ("images__flat__SampleLayout_", "layout", layout.min_length()),
+                ("images__flat__FlatSamples_Buffer__", "flat", flat.min_length()),
+            ] {
+                super::check_index(&format!("{prefix}min_length({receiver})"), length);
+                for len in [0, 17, 18, usize::MAX] {
+                    let expected = if receiver == "flat" { flat.fits(len) } else { layout.fits(len) };
+                    println!("    assert {prefix}fits({receiver}, {len}) == {expected}");
+                }
+                for (c, x, y) in [(0, 0, 0), (2, 0, 1), (2, 2, 1), (3, 0, 0), (0, 1, 2)] {
+                    let raw = (c as usize, x as usize, y as usize);
+                    let (checked, unchecked) = if receiver == "flat" {
+                        (flat.index(c, x, y), flat.index_ignoring_bounds(raw.0, raw.1, raw.2))
+                    } else {
+                        (layout.index(c, x, y), layout.index_ignoring_bounds(raw.0, raw.1, raw.2))
+                    };
+                    let args = format!("{receiver}, {c}, {x}, {y}");
+                    super::check_index(&format!("{prefix}index({args})"), checked);
+                    super::check_index(&format!("{prefix}index_ignoring_bounds({args})"), unchecked);
+                }
+            }
+            println!("}}");
+        }
+    }
     include!("image_helpers.rs");
 
     pub fn compare() {
+        layouts();
         println!("test \"Clipped overlay coordinates\" {{");
         for x in [i64::MIN, -8, -2, 0, 3, 10, i64::MAX] {
             for y in [-7, -1, 0, 1, 9] {
@@ -694,7 +773,41 @@ fn wide_fibonacci() {
     }
 }
 
+mod sudoku {
+    include!("sudoku.rs");
+
+    pub fn compare() {
+        let full: [[u8; 9]; 9] = std::array::from_fn(|r| {
+            std::array::from_fn(|c| ((3 * r + r / 3 + c) % 9 + 1) as u8)
+        });
+        let mut partial = full;
+        for i in 0..9 {
+            partial[i][i] = 0;
+        }
+        let mut impossible = full;
+        impossible[0][0] = 0;
+        impossible[0][1] = 1;
+        for (i, input) in [full, partial, impossible].into_iter().enumerate() {
+            println!("test \"Sudoku {i}\" {{");
+            println!("    let board: [[u8; 9]; 9] = {input:?}");
+            let mut solver = SudokuSolver::new(input);
+            println!("    let solver = SudokuSolver {{ board: board }}");
+            println!("    assert backtracking__sudoku__SudokuSolver_solve(mut solver) == {}", solver.solve());
+            println!("    let expected: [[u8; 9]; 9] = {:?}", solver.board);
+            println!("    for r in 0..9 {{ for c in 0..9 {{ assert solver.board[r][c] == expected[r][c] }} }}");
+            if let Some(result) = sudoku_solver(&input) {
+                assert_eq!(result, solver.board);
+                println!("    match sudoku_solver(board) {{ .Some(out) => {{ for r in 0..9 {{ for c in 0..9 {{ assert out[r][c] == expected[r][c] }} }} }}, .None => {{ assert false }} }}");
+            } else {
+                println!("    assert sudoku_solver(board).is_none()");
+            }
+            println!("}}");
+        }
+    }
+}
+
 fn algorithms() {
+    sudoku::compare();
     wide_fibonacci();
     let words = ["", "a", "aa", "kitten", "sitting", "café", "東京", "e\u{301}"];
     println!("test \"Optimized Levenshtein distance\" {{");

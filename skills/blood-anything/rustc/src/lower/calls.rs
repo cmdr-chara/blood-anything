@@ -598,6 +598,56 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
+    fn option_method(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        arg: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let ty = self.check.expr_ty(receiver).peel_refs();
+        let output = self.check.expr_ty(e);
+        if !self.plain_copy_data(ty)
+            || !self.plain_copy_data(output)
+            || self.program.types.borrowed(ty)
+            || self.program.types.borrowed(output)
+        {
+            return Err("non-scalar or borrowed Option callback".into());
+        }
+        let n = e.hir_id.local_id.as_u32();
+        let subject = self.unique_local(format!("baOption{n}"));
+        let payload = self.unique_local(format!("baPayload{n}"));
+        let mut lines = vec![format!(
+            "let {subject}: {} = {}",
+            self.ty(ty)?,
+            self.expr(receiver)?
+        )];
+        // Rust evaluates or even for Some. Callback bodies run only inside the Some arm.
+        let (some, none) = if name == "or" {
+            let fallback = self.unique_local(format!("baFallback{n}"));
+            lines.push(format!(
+                "let {fallback}: {} = {}",
+                self.ty(ty)?,
+                self.expr(arg)?
+            ));
+            (subject.clone(), fallback)
+        } else {
+            let body = self.closure(arg, &[&payload], &mut lines)?;
+            match name {
+                "map" => (format!("{}.Some({body})", self.ty(output)?), ".None".into()),
+                "and_then" => (body, ".None".into()),
+                _ => (body, "false".into()),
+            }
+        };
+        let result = self.unique_local(format!("baResult{n}"));
+        lines.push(format!(
+            "let {result}: {} = match {subject} {{ .Some({payload}) => {some}, .None => {none} }}",
+            self.ty(output)?
+        ));
+        lines.push(result);
+        Ok(block(&lines))
+    }
+
     pub(super) fn method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -729,6 +779,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let option = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::Option));
+        if option
+            && matches!(name, "map" | "and_then" | "is_some_and" | "or")
+            && let [arg] = args
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "core"
+        {
+            return self.option_method(e, receiver, name, arg);
+        }
         if option && self.is_option_unwrap(id) {
             let recv = self.expr(receiver)?;
             return self.unwrap_option(self.check.expr_ty(e), &recv);

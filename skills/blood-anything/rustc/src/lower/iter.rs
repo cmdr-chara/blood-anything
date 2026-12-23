@@ -58,7 +58,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn closure(&mut self, expr: &'tcx Expr<'tcx>, names: &[&str], setup: &mut Vec<String>) -> Code {
+    pub(super) fn closure(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        names: &[&str],
+        setup: &mut Vec<String>,
+    ) -> Code {
         let E::Closure(closure) = expr.kind else {
             return Err("iterator callback is not a closure".into());
         };
