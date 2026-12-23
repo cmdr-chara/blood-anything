@@ -43,7 +43,9 @@ Scan counts file extensions. Inspect the actual module and call graph separately
 
 For inline Rust modules and per-function timings, read [advanced migration](references/advanced.md). Prefer migrate with --bench in a fresh directory. Only use an external agent when the user has authorized disclosure to that specific provider. For Python adapters, run hotspots after record. Check the real call graph before treating a name match as a dependency.
 
-For standalone Rust numeric functions, try translate with --verify before manual edits. For trusted crates, macros, borrows, traits or iterators, use [translate --rustc](references/automation.md#typed-rust-translation). Review blocked symbols and run blood check on the generated package. For trusted, read-only local HTTP services compare approved paths using live-http. Follow [automation](references/automation.md) for limits and examples. Report skipped comparisons and candidate errors separately.
+For standalone Rust numeric functions, try translate with --verify before manual edits. For trusted crates, macros, borrows, traits or iterators, use the experimental [translate --rustc](references/automation.md#typed-rust-translation). Review blocked symbols and run blood check on the generated package. Lead the report with generated bodies out of total bodies, the percentage and remaining TODOs. Mark partial ports explicitly. Give type-check results and runtime comparisons separately, including zero comparisons.
+
+For trusted, read-only local HTTP services compare approved paths using live-http. Follow [automation](references/automation.md) for limits and examples. Report skipped comparisons and candidate errors separately.
 
 ```sh
 python3 "$BA" record . --unit parser

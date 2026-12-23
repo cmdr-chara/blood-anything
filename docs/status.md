@@ -19,20 +19,25 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-On the ten [pinned sources](../benchmarks/sources.json), the typed driver emitted 461 functions and marked 6,235 with TODOs. All ten partial packages passed `blood check`. The counts cover active library bodies including private functions, methods and macro expansions, excluding automatically derived implementations. The [syntax inventory](../benchmarks/README.md) scans a different population including examples, tests and inactive source. Only the standalone fixture received differential checks in this comparison.
+**The experimental driver generated 6.88% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 6,235 bodies (93.12%) as TODOs, including callers of blocked functions. Both `itoa` and `regex` produced only TODOs for functions.
 
-| Library | Generated | Blocked |
-| --- | ---: | ---: |
-| Rust | 146 | 1,191 |
-| imageproc | 45 | 459 |
-| itertools | 19 | 895 |
-| itoa | 0 | 26 |
-| ryu | 4 | 36 |
-| regex | 0 | 311 |
-| log | 5 | 76 |
-| json | 15 | 994 |
-| image | 75 | 1,366 |
-| libm | 152 | 881 |
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **We ran zero differential comparisons on these libraries.** The 192 matching Rust/Blood samples came from six numeric exports in a separate [standalone example](../examples/translate/typed.rs).
+
+| Library | Active bodies | Generated | Blocked | Generated share |
+| --- | ---: | ---: | ---: | ---: |
+| Rust | 1,337 | 146 | 1,191 | 10.92% |
+| imageproc | 504 | 45 | 459 | 8.93% |
+| itertools | 914 | 19 | 895 | 2.08% |
+| itoa | 26 | 0 | 26 | 0.00% |
+| ryu | 40 | 4 | 36 | 10.00% |
+| regex | 311 | 0 | 311 | 0.00% |
+| log | 81 | 5 | 76 | 6.17% |
+| json | 1,009 | 15 | 994 | 1.49% |
+| image | 1,441 | 75 | 1,366 | 5.20% |
+| libm | 1,033 | 152 | 881 | 14.71% |
+| **Total** | **6,696** | **461** | **6,235** | **6.88%** |
+
+Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
 Follow the [typed setup](../skills/blood-anything/references/automation.md#typed-rust-translation) and check out each pinned revision under `../clones/<basename>`. Review the crates before running Cargo. Dependency resolution, platform and active features can change the counts. Generic data types, escaping borrows, unsafe operations and unsupported dependency calls account for many blocked functions.
 

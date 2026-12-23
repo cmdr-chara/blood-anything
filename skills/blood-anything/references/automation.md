@@ -10,6 +10,10 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
+`translate --rustc` is experimental. On ten Rust libraries it emitted 461 of 6,696 active function bodies (6.88%) and left 6,235 TODOs (93.12%). All ten partial packages passed `blood check`, including two with zero generated functions. All ten still require manual work. Runtime equivalence on those libraries remains untested.
+
+When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
+
 Use trusted inputs. Cargo resolves dependencies, writes build artifacts and can execute build scripts and procedural macros. The driver uses private compiler APIs pinned by `rustc/rust-toolchain.toml`. Its first build needs Cargo access to the locked dependencies.
 
 ~~~sh
