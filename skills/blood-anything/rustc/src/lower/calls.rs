@@ -329,6 +329,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let E::Path(ref path) = fun.kind
+            && let Res::Local(key) = self.check.qpath_res(path, fun.hir_id)
+            && let Some(&closure) = self.local_closures.get(&key)
+        {
+            let mut lines = Vec::new();
+            let mut names = Vec::new();
+            for (index, arg) in args.iter().enumerate() {
+                let ty = self.check.expr_ty_adjusted(arg);
+                if !ty.is_primitive() || ty != self.check.expr_ty(arg) {
+                    return Err("non-scalar closure argument".into());
+                }
+                let name =
+                    self.unique_local(format!("baArg{}_{index}", e.hir_id.local_id.as_u32()));
+                lines.push(format!(
+                    "let {name}: {} = {}",
+                    self.ty(ty)?,
+                    self.expr(arg)?
+                ));
+                names.push(name);
+            }
+            let names = names.iter().map(String::as_str).collect::<Vec<_>>();
+            let body = self.closure(closure, &names, &mut lines)?;
+            lines.push(body);
+            return Ok(block(&lines));
+        }
         let ty::FnDef(id, generic_args) = *self.check.expr_ty(fun).kind() else {
             return Err("indirect call".into());
         };

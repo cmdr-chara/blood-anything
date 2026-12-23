@@ -71,7 +71,25 @@ pub struct Lower<'a, 'tcx> {
     bindings: HashMap<hir::HirId, String>,
     origins: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
+    local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     in_closure: bool,
+}
+
+// Only discard operands that Rust itself short-circuits, including
+// target-specific code guarded by a macro-expanded cfg! literal.
+fn literal_condition(expr: &Expr<'_>) -> Option<bool> {
+    match expr.kind {
+        E::Lit(lit) if let LitKind::Bool(value) = lit.node => Some(value),
+        E::DropTemps(inner) | E::Use(inner, _) => literal_condition(inner),
+        E::Unary(UnOp::Not, inner) => Some(!literal_condition(inner)?),
+        E::Binary(op, left, right) => match (op.node.as_str(), literal_condition(left)?) {
+            ("&&", false) => Some(false),
+            ("||", true) => Some(true),
+            ("&&" | "||", _) => literal_condition(right),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 fn block(lines: &[String]) -> String {
@@ -150,6 +168,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             bindings,
             origins,
             aliases: HashMap::new(),
+            local_closures: HashMap::new(),
             calls: Vec::new(),
             request: None,
             in_closure: false,
@@ -383,6 +402,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             match stmt.kind {
                 StmtKind::Let(local) => {
                     let ty = self.check.pat_ty(local.pat);
+                    if let Some(init) = local.init
+                        && let E::Closure(closure) = init.kind
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && self.check.expr_ty(init) == ty
+                        && self.tcx.closure_captures(closure.def_id).is_empty()
+                        && local.els.is_none()
+                    {
+                        self.local_closures.insert(key, init);
+                        continue;
+                    }
                     if wide_int(ty)
                         && let Some(init) = local.init
                         && let PatKind::Binding(
@@ -535,6 +565,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn path(&self, e: &Expr<'_>, path: &hir::QPath<'_>) -> Code {
         match self.check.qpath_res(path, e.hir_id) {
+            Res::Local(id) if self.local_closures.contains_key(&id) => {
+                Err("escaping closure".into())
+            }
             Res::Local(id) => Ok(self
                 .bindings
                 .get(&id)
@@ -881,6 +914,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     format!("let {rhs}: {source} = {value}"),
                     assignment,
                 ]))
+            }
+            E::If(cond, yes, no) if let Some(value) = literal_condition(cond) => {
+                match (value, no) {
+                    (true, _) => self.expr(yes),
+                    (false, Some(other)) => self.expr(other),
+                    (false, None) => Ok("()".into()),
+                }
             }
             // After macro expansion, assert!(ok) is an if with a single
             // panic call. Keep the condition and its effects in place.

@@ -934,6 +934,11 @@ mod sudoku {
 }
 
 fn algorithms() {
+    println!("test \"local tuple step\" {{");
+    for x in (-16..=16).filter(|&x| x != 0) {
+        println!("    assert mod_inverse_2({x}, 17) == {}", mod_inverse(x, 17));
+    }
+    println!("}}");
     sudoku::compare();
     wide_fibonacci();
     let words = ["", "a", "aa", "kitten", "sitting", "café", "東京", "e\u{301}"];
@@ -1148,7 +1153,7 @@ where
 fn rounding() {
     use libm::support::{Float, FpResult, Status};
     macro_rules! check {
-        ($ty:ident, $suffix:literal, $sign:ident, $($name:ident => $entry:ident),+) => {{
+        ($ty:ident, $suffix:literal, $sign:ident, $even:ident, $wrapper:ident, $($name:ident => $entry:ident),+) => {{
             let ty = stringify!($ty);
             let half = 0.5 as $ty;
             for (i, x) in [
@@ -1159,6 +1164,10 @@ fn rounding() {
             ].into_iter().enumerate() {
                 println!("test \"{ty} rounding {i}\" {{");
                 let arg = format!("{ty}.from_bits({})", x.to_bits());
+                let even = libm::$even(x).to_bits();
+                let wrapper = libm::Libm::<$ty>::$wrapper(x).to_bits();
+                println!("    assert {}({arg}).to_bits() == {even}", stringify!($even));
+                println!("    assert libm_helper__Libm_{ty}__{}({arg}).to_bits() == {wrapper}", stringify!($wrapper));
                 $(
                     let op = stringify!($name);
                     let result = libm::$entry(x).to_bits();
@@ -1192,8 +1201,9 @@ fn rounding() {
             }
         }};
     }
-    check!(f32, "f", copysignf, ceil => ceilf, floor => floorf, round => roundf, trunc => truncf);
-    check!(f64, "_2", copysign, ceil => ceil, floor => floor, round => round, trunc => trunc);
+    check!(f32, "f", copysignf, roundevenf, roundeven, ceil => ceilf, floor => floorf, round => roundf, trunc => truncf);
+    // The pinned f64 wrapper is spelled roundevem upstream.
+    check!(f64, "_2", copysign, roundeven, roundevem, ceil => ceil, floor => floor, round => round, trunc => trunc);
 
     println!("test \"gamma argument reduction\" {{");
     for i in 0..64 {

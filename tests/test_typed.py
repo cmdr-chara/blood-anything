@@ -61,6 +61,42 @@ pub fn ordinary(x: i32) -> i32 { custom::PhantomData(x).0 }
         self.assertIn("Quantity<u8>", code)
         self.assertIn("Quantity<u16>", code)
 
+    def test_local_closure_order_and_short_circuit(self):
+        source = self.root / "closures.rs"
+        source.write_text("""
+pub fn nested(x: i32) -> i32 {
+    let pair = |a, b| (b, a - b);
+    let mut n = x % 9;
+    let (a, b) = pair({ n += 1; n }, { n *= 3; n });
+    pair(a, pair(a, b).1).1 + n
+}
+pub fn cfg_branch(x: i32) -> i32 {
+    let force = |x: i32| {
+        if cfg!(any()) && std::hint::black_box(true) {
+            std::hint::black_box(x)
+        } else { x }
+    };
+    force(force(x))
+}
+pub fn effect(x: i32) -> i32 {
+    let mut n = x % 7;
+    if { n += 1; n > 0 } || true { n } else { 0 }
+}
+pub fn captured(x: i32) -> i32 {
+    let f = || x;
+    f()
+}
+pub fn escape(x: i32) -> i32 {
+    let f = |v: i32| v;
+    let g = f;
+    g(x)
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["nested", "cfg_branch", "effect"])
+        self.assertEqual(report["verified_samples"], 96)
+        self.assertEqual(report["blocked"], 2)
+
     def test_transitive_specializations_and_recursion(self):
         source = self.root / "instances.rs"
         source.write_text("""
