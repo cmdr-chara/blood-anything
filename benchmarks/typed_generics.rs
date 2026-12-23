@@ -16,6 +16,8 @@ fn either_or_both() {
         println!("    assert {prefix}is_left(v) == {}", item.is_left());
         println!("    assert {prefix}is_right(v) == {}", item.is_right());
         for (method, result) in [
+            ("left", item.left().map(i64::from)),
+            ("right", item.right().map(i64::from)),
             ("just_left", item.just_left().map(i64::from)),
             ("just_right", item.just_right().map(i64::from)),
         ] {
@@ -26,8 +28,67 @@ fn either_or_both() {
                 None => println!("    assert {prefix}{method}(v).is_none()"),
             }
         }
+        if let Some((left, right)) = item.both() {
+            println!("    let pair = {prefix}both(v).unwrap_or((0, 0))");
+            println!("    assert pair.0 == {left} && pair.1 == {right}");
+        } else {
+            println!("    assert {prefix}both(v).is_none()");
+        }
+        let (left, right) = item.or(-99, 99);
+        println!("    let selected = {prefix}or(v, -99, 99)");
+        println!("    assert selected.0 == {left} && selected.1 == {right}");
+        let flipped = match item.flip() {
+            Left(x) => format!(".Left(a) => a == {x}"),
+            Right(y) => format!(".Right(b) => b == {y}"),
+            Both(x, y) => format!(".Both {{ field0: a, field1: b }} => a == {x} && b == {y}"),
+        };
+        println!("    assert match {prefix}flip(v) {{ {flipped}, _ => false }}");
         println!("}}");
     }
+    use itertools::FoldWhile::{Continue, Done};
+    println!("test \"FoldWhile alternatives\" {{");
+    for (name, item) in [("Continue", Continue(-5)), ("Done", Done(10))] {
+        let expected = item.into_inner();
+        println!(
+            "    assert FoldWhile_T__into_inner(FoldWhile<i32>.{name} {{ field0: {expected} }}) == {expected}"
+        );
+    }
+    println!("}}");
+}
+
+fn colors() {
+    use image::{ColorType::*, ExtendedColorType, metadata::Orientation};
+    for color in [
+        L8, La8, Rgb8, Rgba8, L16, La16, Rgb16, Rgba16, L32F, La32F, Rgb32F, Rgba32F,
+    ] {
+        println!("test \"Color {color:?}\" {{");
+        println!(
+            "    assert color__ColorType_bytes_per_pixel(.{color:?}) == {}",
+            color.bytes_per_pixel()
+        );
+        println!(
+            "    assert color__ColorType_has_alpha(.{color:?}) == {}",
+            color.has_alpha()
+        );
+        println!(
+            "    assert color__ColorType_has_color(.{color:?}) == {}",
+            color.has_color()
+        );
+        println!(
+            "    assert color__ExtendedColorType_channel_count(.{color:?}) == {}",
+            ExtendedColorType::from(color).channel_count()
+        );
+        println!("}}");
+    }
+    println!("test \"Exif orientations\" {{");
+    for code in 1..=8 {
+        let orientation = Orientation::from_exif(code).unwrap();
+        println!(
+            "    assert metadata__Orientation_to_exif(.{orientation:?}) == {}",
+            orientation.to_exif()
+        );
+    }
+    println!("}}");
 }
 
 fn points() {
@@ -61,6 +122,51 @@ fn points() {
 }
 
 fn algorithms() {
+    use the_algorithms_rust::conversions::{
+        EnergyUnit, VolumeUnit, convert_energy, convert_volume,
+    };
+    use the_algorithms_rust::dynamic_programming::snail;
+    let energy = [
+        EnergyUnit::WattSecond,
+        EnergyUnit::NewtonMeter,
+        EnergyUnit::KilowattHour,
+        EnergyUnit::CalorieIT,
+    ];
+    let volume = [
+        VolumeUnit::CubicMeter,
+        VolumeUnit::Liter,
+        VolumeUnit::Milliliter,
+        VolumeUnit::CubicFoot,
+    ];
+    println!("test \"Unit conversions\" {{");
+    for from in energy {
+        for to in energy {
+            let bits = convert_energy(2.5, from, to).to_bits();
+            println!("    assert convert_energy(2.5, .{from:?}, .{to:?}).to_bits() == {bits}");
+        }
+    }
+    for from in volume {
+        for to in volume {
+            let bits = convert_volume(2.5, from, to).to_bits();
+            println!("    assert convert_volume(2.5, .{from:?}, .{to:?}).to_bits() == {bits}");
+        }
+    }
+    println!("}}");
+    // The pinned Rust implementation underflows max_col on a 4x1 matrix.
+    for (rows, columns) in [(1, 4), (4, 2), (3, 3), (3, 5)] {
+        let matrix: Vec<Vec<i32>> = (0..rows)
+            .map(|r| (0..columns).map(|c| r * columns + c).collect())
+            .collect();
+        let expected = snail(&matrix);
+        println!("test \"Spiral {rows} x {columns}\" {{");
+        println!("    let matrix: Vec<Vec<i32>> = {matrix:?}");
+        println!("    let actual = snail(matrix)");
+        println!("    assert actual.len() == {}", expected.len());
+        for (i, value) in expected.iter().enumerate() {
+            println!("    assert actual[{i}] == {value}");
+        }
+        println!("}}");
+    }
     use the_algorithms_rust::dynamic_programming::{
         catalan_numbers, last_digit_of_the_sum_of_nth_fibonacci_number as fibonacci_digit,
     };
@@ -301,6 +407,9 @@ fn json_numbers() {
         println!("test \"JSON unsigned {i}\" {{");
         println!("    let v = number__Number_from_5({n})");
         let expected = number.as_u64().unwrap();
+        println!("    assert number__Number_is_u64(v) == {}", number.is_u64());
+        println!("    assert number__Number_is_f64(v) == {}", number.is_f64());
+        println!("    assert number__Number_as_u64(v).unwrap_or(42) == {expected}");
         println!("    assert match v.n {{ .PosInt(u) => u == {expected}, _ => false }}");
         println!("    assert number__Number_is_i64(v) == {}", number.is_i64());
         match number.as_i64() {
@@ -330,9 +439,20 @@ fn json_numbers() {
             f.to_bits()
         );
         if let Some(number) = Number::from_f64(f) {
+            println!("    let parsed = v.unwrap_or(number__Number_from_5(0))");
+            println!(
+                "    assert number__Number_is_u64(parsed) == {}",
+                number.is_u64()
+            );
+            println!(
+                "    assert number__Number_is_f64(parsed) == {}",
+                number.is_f64()
+            );
+            assert_eq!(number.as_u64(), None);
+            println!("    assert number__Number_as_u64(parsed).is_none()");
             let bits = number.as_f64().unwrap().to_bits();
             println!(
-                "    assert match v {{ .Some(n) => number__Number_as_f64(n).unwrap_or(-1.0f64).to_bits() == {bits}, .None => false }}"
+                "    assert number__Number_as_f64(parsed).unwrap_or(-1.0f64).to_bits() == {bits}"
             );
         } else {
             println!("    assert v.is_none()");
@@ -355,10 +475,11 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("itertools") => either_or_both(),
         Some("imageproc") => points(),
+        Some("image") => colors(),
         Some("Rust") => algorithms(),
         Some("libm") => integers(),
         Some("log") => levels(),
         Some("json") => json_numbers(),
-        _ => panic!("expected itertools, imageproc, Rust, libm, log or json"),
+        _ => panic!("expected itertools, imageproc, image, Rust, libm, log or json"),
     }
 }

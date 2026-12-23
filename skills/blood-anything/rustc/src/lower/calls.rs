@@ -255,7 +255,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 fields.push(format!("field{i}: {}", self.expr(arg)?));
             }
             let variant = if tcx.def_kind(parent) == DefKind::Variant {
-                format!(".{}", tcx.item_name(parent))
+                format!(".{}", ident(tcx.item_name(parent)))
             } else {
                 String::new()
             };
@@ -440,6 +440,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err(format!("method {}", tcx.def_path_str(id)));
         }
         let recv = self.expr(receiver)?;
+        if vector
+            && name == "push"
+            && let [item] = args
+            && matches!(self.check.expr_ty(item).kind(), ty::Param(_))
+        {
+            // A generic value read through a view needs an owned Copy for push.
+            return Ok(format!("{recv}.push(({}).clone())", self.expr(item)?));
+        }
         let values = args
             .iter()
             .map(|x| self.expr(x))

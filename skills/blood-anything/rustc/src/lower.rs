@@ -140,19 +140,52 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn pattern(&self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
-            PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None) => {
+            PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
+                // Match ergonomics can bind a reference even without an
+                // explicit ref modifier. Blood captures a separate value.
+                if let ty::Ref(_, inner, mutability) = self.check.pat_ty(pat).kind()
+                    && (*mutability == hir::Mutability::Mut
+                        || !inner
+                            .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id)))
+                {
+                    return Err("mutable pattern alias".into());
+                }
                 Ok(self.local_name(key))
             }
             PatKind::Wild => Ok("_".into()),
             PatKind::Ref(p, ..) => self.pattern(p),
-            PatKind::TupleStruct(ref path, [inner], _) => {
+            PatKind::Or(alternatives) => {
+                let patterns = alternatives
+                    .iter()
+                    .map(|part| self.pattern(part))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(patterns.join(" | "))
+            }
+            PatKind::TupleStruct(ref path, parts, dots) => {
                 let id = self
                     .check
                     .qpath_res(path, pat.hir_id)
                     .opt_def_id()
                     .ok_or("pattern constructor")?;
-                let variant = self.tcx.item_name(self.tcx.parent(id));
-                Ok(format!(".{variant}({})", self.pattern(inner)?))
+                let parent = self.tcx.parent(id);
+                let variant = self.tcx.item_name(parent);
+                if !parent.is_local()
+                    && let [inner] = parts
+                {
+                    return Ok(format!(".{variant}({})", self.pattern(inner)?));
+                }
+                if self.tcx.def_kind(parent) != hir::def::DefKind::Variant
+                    || dots.as_opt_usize().is_some()
+                    || parts.is_empty()
+                {
+                    return Err("tuple constructor pattern".into());
+                }
+                // Local tuple variants use named fields in the generated enum.
+                let mut fields = Vec::new();
+                for (index, part) in parts.iter().enumerate() {
+                    fields.push(format!("field{index}: {}", self.pattern(part)?));
+                }
+                Ok(format!(".{} {{ {} }}", ident(variant), fields.join(", ")))
             }
             PatKind::Expr(p) => match p.kind {
                 PatExprKind::Lit { ref lit, negated } => Ok(format!(
@@ -163,13 +196,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 PatExprKind::Path(ref path) => {
                     let id = self
                         .check
-                        .qpath_res(path, pat.hir_id)
+                        .qpath_res(path, p.hir_id)
                         .opt_def_id()
                         .ok_or("pattern path")?;
                     if !matches!(self.tcx.def_kind(id), hir::def::DefKind::Ctor(..)) {
                         return Err("constant pattern".into());
                     }
-                    Ok(format!(".{}", self.tcx.item_name(self.tcx.parent(id))))
+                    Ok(format!(
+                        ".{}",
+                        ident(self.tcx.item_name(self.tcx.parent(id)))
+                    ))
                 }
             },
             _ => Err("pattern".into()),
@@ -253,7 +289,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         self.bindings.insert(key, value);
                         continue;
                     }
-                    let pat = self.pattern(local.pat)?;
+                    let pat = match local.pat.kind {
+                        PatKind::Binding(hir::BindingMode::MUT, key, _, None) => {
+                            self.local_name(key)
+                        }
+                        PatKind::Or(_) => return Err("local alternative pattern".into()),
+                        _ => self.pattern(local.pat)?,
+                    };
                     let mut line = if let Some(else_block) = local.els {
                         format!("let {pat} = {value} else {}", self.statements(else_block)?)
                     } else {
@@ -307,7 +349,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return Ok(".None".into());
                 }
                 if self.tcx.def_kind(parent) == hir::def::DefKind::Variant {
-                    Ok(format!("{name}.{}", self.tcx.item_name(parent)))
+                    Ok(format!("{name}.{}", ident(self.tcx.item_name(parent))))
                 } else {
                     Ok(format!("{name} {{}}"))
                 }
@@ -334,6 +376,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(format!("({code}).clone()"));
         }
         Ok(code)
+    }
+
+    fn match_subject(&mut self, head: &'tcx Expr<'tcx>) -> Code {
+        let subject = self.value(head)?;
+        // A leading-dot constructor has no expected type in this position.
+        if subject.starts_with('.') {
+            return Ok(format!("{}{subject}", self.ty(self.check.expr_ty(head))?));
+        }
+        Ok(subject)
     }
 
     // A debug assertion can format an integer local without invoking user
@@ -462,6 +513,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::If(cond, yes, None) if self.integer_debug_panic(yes) => {
                 Ok(format!("assert !({})", self.expr(cond)?))
             }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && matches!(local.pat.kind, PatKind::Or(_)) =>
+            {
+                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                    return Err("conditional Result binding".into());
+                }
+                let subject = self.match_subject(local.init)?;
+                let pattern = self.pattern(local.pat)?;
+                let yes = self.expr(yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
+                ))
+            }
             E::If(cond, yes, no) => {
                 let mut code = format!("if {} {}", self.expr(cond)?, self.expr(yes)?);
                 if let Some(no) = no {
@@ -470,12 +539,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(code)
             }
             E::Let(local) => {
+                if matches!(local.pat.kind, PatKind::Or(_)) {
+                    return Err("conditional alternative pattern".into());
+                }
                 if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
                     return Err("conditional Result binding".into());
                 }
                 Ok(format!(
                     "{} is {}",
-                    self.expr(local.init)?,
+                    self.match_subject(local.init)?,
                     self.pattern(local.pat)?
                 ))
             }
@@ -575,7 +647,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let subject = if result {
                     self.capture_result(head)?
                 } else {
-                    self.value(head)?
+                    self.match_subject(head)?
                 };
                 let mut cases = Vec::new();
                 for arm in arms {

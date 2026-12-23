@@ -953,6 +953,50 @@ pub fn neg_mid(x: i16) -> i16 { if x == NEG_MID { 0 } else { x } }
             report["verified_symbols"], ["small", "neg_small", "mid", "neg_mid"]
         )
 
+    def test_enum_alternatives_share_bindings(self):
+        source = self.root / "alternatives.rs"
+        source.write_text("""
+#[derive(Clone, Copy)]
+enum Event { Idle, Closed, Single(i32), Pair(i32, i32) }
+impl Event {
+    fn read(self) -> i32 {
+        match self {
+            Self::Idle | Self::Closed => -1,
+            Self::Single(x) | Self::Pair(_, x) => x,
+        }
+    }
+}
+pub fn read(n: i32) -> i32 {
+    let mut calls = 0;
+    let value = match { calls += 1; n & 3 } {
+        0 => Event::Idle,
+        1 => Event::Closed,
+        2 => Event::Single(n),
+        _ => Event::Pair(100, n),
+    };
+    calls + value.read()
+}
+pub fn conditional(n: i32) -> i32 {
+    let event = if n > 0 { Event::Single(1) } else { Event::Pair(3, 4) };
+    if let Event::Single(x) | Event::Pair(x, _) = event { x } else { 0 }
+}
+pub fn nested(n: i32) -> i32 {
+    match Some(n & 3) { Some(0 | 1) => 1, _ => 0 }
+}
+pub fn mutable(n: i32) -> i32 {
+    let mut event = Event::Single(n);
+    match &mut event {
+        Event::Single(x) | Event::Pair(_, x) => *x += 5,
+        _ => (),
+    }
+    event.read()
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify")
+        self.assertEqual(report["verified_symbols"], ["read", "conditional", "nested"])
+        self.assertEqual(report["verified_samples"], 96)
+        self.assertIn("mutable pattern alias", items["mutable"]["todo"])
+
     def test_string_constants(self):
         source = self.root / "text.rs"
         source.write_text("""
