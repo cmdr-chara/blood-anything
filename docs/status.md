@@ -37,7 +37,7 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | libm | 1,033 | 768 | 265 | 74.35% |
 | **Total** | **6,696** | **1,834** | **4,862** | **27.39%** |
 
-The report lists 521 local specializations under `instances`. The driver emitted 163 of them and recorded a TODO for 418. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The report lists 565 local specializations under `instances`. The driver emitted 163 of them and recorded a TODO for 402. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
