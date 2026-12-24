@@ -63,6 +63,9 @@ pub struct Function<'tcx> {
     pub traits: Vec<(DefId, u32)>,
     pub projections: BTreeSet<String>,
     pub projection_types: BTreeMap<String, String>,
+    // Type parameters exactly equal to an associated projection are printed
+    // as that projection so operation witnesses typecheck.
+    pub projection_substitutions: HashMap<u32, (String, String)>,
     // Fn parameters become Blood function values.
     pub callables: HashMap<u32, Callable>,
     // Iterator parameters received as a slice of their items.
@@ -895,6 +898,37 @@ impl<'tcx> Function<'tcx> {
                 _ => return Err("const generic".into()),
             }
         }
+        for clause in tcx.param_env(id).caller_bounds() {
+            let Some(bound) = clause.as_projection_clause() else {
+                continue;
+            };
+            let bound = bound.skip_binder();
+            let (ty::Param(implementation), Some(term)) =
+                (bound.projection_term.self_ty().kind(), bound.term.as_type())
+            else {
+                continue;
+            };
+            let ty::Param(target) = term.kind() else {
+                continue;
+            };
+            let owner = tcx.parent(bound.def_id());
+            if target.index == implementation.index
+                || !self.traits.contains(&(owner, implementation.index))
+            {
+                continue;
+            }
+            let from = if target.name == kw::SelfUpper {
+                "BaSelf".into()
+            } else {
+                ident(target.name)
+            };
+            let to = projection_name(tcx, implementation.name, bound.def_id());
+            self.projection_substitutions
+                .insert(target.index, (from, to));
+        }
+        types
+            .projection_substitutions
+            .replace(self.projection_substitutions.values().cloned().collect());
         types.projections.replace(self.projections.clone());
         types
             .projection_types
@@ -1241,6 +1275,13 @@ impl<'tcx> Program<'tcx> {
         self.types
             .projection_types
             .replace(self.functions[&key].projection_types.clone());
+        let previous_substitutions = self.types.projection_substitutions.replace(
+            self.functions[&key]
+                .projection_substitutions
+                .values()
+                .cloned()
+                .collect(),
+        );
         let previous_env = self
             .types
             .typing_env
@@ -1257,6 +1298,9 @@ impl<'tcx> Program<'tcx> {
             lower.expr(body.value)
         })
         .map(|code| lower.wrap_prologue(code));
+        self.types
+            .projection_substitutions
+            .replace(previous_substitutions);
         self.types.typing_env.replace(previous_env);
         (code, lower)
     }
@@ -1628,6 +1672,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         io_error_used: false.into(),
         projections: Default::default(),
         projection_types: Default::default(),
+        projection_substitutions: Default::default(),
         typing_env: std::cell::RefCell::new(None),
         external_definitions: Default::default(),
         external_validating: Default::default(),
@@ -1802,7 +1847,15 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             continue;
         }
         let mut lowered = program.body(id);
-        let trait_risk = lowered.0.is_ok() && !lowered.1.operations.is_empty();
+        let trait_risk = lowered.0.is_ok()
+            && lowered.1.operations.iter().any(|operation| {
+                operation.concrete_witness
+                    || primitive_operation(
+                        tcx.item_name(operation.method).as_str(),
+                        operation.arg_count,
+                    )
+                    .is_some()
+            });
         if (lowered.0.is_err() || trait_risk)
             && program.functions[&id].copy_relaxed
             && lowered.1.request.is_none()
@@ -1852,10 +1905,25 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             ids.push(key);
             continue;
         }
+        let projection_trait_conflict = body.is_ok()
+            && lower.operations.iter().any(|operation| {
+                program.functions[&id]
+                    .projection_substitutions
+                    .keys()
+                    .any(|index| {
+                        program.functions[&id]
+                            .traits
+                            .contains(&(operation.owner, *index))
+                    })
+            });
         let (effects, calls, operations) = (lower.effects, lower.calls, lower.operations);
         let f = program.functions.get_mut(&id).unwrap();
         f.operations = operations;
-        f.todo = body.err();
+        f.todo = if projection_trait_conflict {
+            Some("projected trait witness equality".into())
+        } else {
+            body.err()
+        };
         f.effects = effects;
         f.calls = calls;
         cursor += 1;

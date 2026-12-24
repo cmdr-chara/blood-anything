@@ -880,15 +880,15 @@ pub struct Sum { base: u64 }
 pub struct Name { tag: i32 }
 impl BaTrait_Visit<u64> for Sum {
     fn plain(arg0: Self, arg1: i32) -> i32 { arg1 * 2 }
-    fn small_Fault(arg0: Self, arg1: u64) -> std.Result<u64, BaError0> {
+    fn small_Fault(move arg0: Self, arg1: u64) -> std.Result<u64, BaError0> {
         if arg1 == 3 { std.Result<u64, BaError0>.Err(BaError0 { value: Fault { code: 3 } }) } else { std.Result<u64, BaError0>.Ok(arg0.base + arg1) }
     }
-    fn text_Fault(arg0: Self, arg1: str) -> std.Result<u64, BaError0> { std.Result<u64, BaError0>.Ok(arg1.len()) }
+    fn text_Fault(move arg0: Self, arg1: str) -> std.Result<u64, BaError0> { std.Result<u64, BaError0>.Ok(arg1.len()) }
 }
 impl BaTrait_Visit<str> for Name {
     fn plain(arg0: Self, arg1: i32) -> i32 { arg0.tag }
-    fn small_Fault(arg0: Self, arg1: u64) -> std.Result<str, BaError0> { std.Result<str, BaError0>.Ok("n") }
-    fn text_Fault(arg0: Self, arg1: str) -> std.Result<str, BaError0> { std.Result<str, BaError0>.Ok(arg1.clone()) }
+    fn small_Fault(move arg0: Self, arg1: u64) -> std.Result<str, BaError0> { std.Result<str, BaError0>.Ok("n") }
+    fn text_Fault(move arg0: Self, arg1: str) -> std.Result<str, BaError0> { std.Result<str, BaError0>.Ok(arg1.clone()) }
 }
 fn number(r: std.Result<u64, BaError0>) -> i32 { match r { .Ok(v) => v.to_i32(), .Err(e) => 0 - e.value.code } }
 test "associated types" {
@@ -2318,7 +2318,7 @@ fn missing(x: Option<Vec<u32>>) -> Vec<u32> { x.unwrap() }
         self.assertCountEqual(report["verified_symbols"], ["present", "mapped", "direct"])
         self.assertEqual(report["verified_samples"], 96)
         self.assertIn("iterator callback", items["callback"]["todo"])
-        self.assertIn("non-Copy", items["missing"]["todo"])
+        self.assertIsNone(items["missing"]["todo"])
         (port / "unwrap_test.blood").write_text("""namespace baport
 test "some" { assert increment(0) == 1 }
 test "none" { let ignored = increment(4294967295) }

@@ -59,6 +59,6 @@ pub fn order(n: i32) -> i32 { let mut i = n % 9; let a = M({ i += 1; i }).add(M(
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             todos = {item["name"]: item["todo"] for item in report["functions"]}
-            self.assertEqual(report["verified_symbols"], ["dflt", "mutate", "stat", "order"])
+            self.assertEqual(report["verified_symbols"], ["dflt", "mutate", "stat", "fall", "order"])
             self.assertEqual(todos["assoc"], "generic argument that moves")
-            self.assertEqual(todos["fall"], "generic argument that moves")
+            self.assertIsNone(todos["fall"])

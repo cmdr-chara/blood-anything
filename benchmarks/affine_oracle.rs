@@ -119,6 +119,9 @@ fn prelude() {
     println!(
         "@derive(Copy)\npub struct AffineDoubleIter {{ values: [i32; 4], front: u32, back: u32 }}"
     );
+    println!("@derive(Copy)\npub struct AffineLongIter {{ values: [i32; 16], at: u32 }}");
+    println!("pub struct AffineToken {{ value: u32 }}");
+    println!("@derive(Copy)\npub struct AffineMakeIter {{ at: u32 }}");
     println!("pub struct AffineNonCopyIter {{ values: Vec<u8>, at: u32 }}");
     println!("@derive(Copy)\npub struct AffineUnitFn {{  }}");
     println!("@derive(Copy)\npub struct AffineHasher {{ seed: u64 }}");
@@ -139,7 +142,7 @@ fn prelude() {
     println!("    }}");
     println!("    if seen {{ Option<i32>.Some(best) }} else {{ Option<i32>.None }}\n}}");
     println!("impl BaTrait_std_iter_IntoIterator<i32, AffineProbeIter> for AffineProbeIter {{");
-    println!("    fn into_iter(arg0: Self) -> AffineProbeIter {{ arg0 }}");
+    println!("    fn into_iter(move arg0: Self) -> AffineProbeIter {{ arg0 }}");
     println!("    fn into_iter_enumerate(move arg0: AffineProbeIter) -> Ext_std__iter__Enumerate<AffineProbeIter> {{");
     println!(
         "        Ext_std__iter__Enumerate<AffineProbeIter> {{ iter: arg0, count: 0 }}\n    }}"
@@ -150,9 +153,21 @@ fn prelude() {
     println!("    fn into_iter_min(move arg0: AffineProbeIter) -> Option<i32> {{ affine_probe_min(move arg0) }}");
     println!("    fn into_iter_rev(move arg0: AffineProbeIter) -> Ext_std__iter__Rev<AffineProbeIter> {{");
     println!("        Ext_std__iter__Rev<AffineProbeIter> {{ iter: arg0 }}\n    }}");
+    println!(
+        "{}",
+        r##"    fn into_iter_next(mut arg0: AffineProbeIter) -> Option<i32> {"##
+    );
+    println!(
+        "{}",
+        r##"        if arg0.at < 4 { let value = arg0.values[arg0.at]"##
+    );
+    println!("{}", r##"            arg0.at = arg0.at + 1"##);
+    println!("{}", r##"            Option<i32>.Some(value)"##);
+    println!("{}", r##"        } else { Option<i32>.None }"##);
+    println!("{}", r##"    }"##);
     println!("}}");
     println!("impl BaTrait_std_iter_IntoIterator<((i32, i32), i32), AffinePairIter> for AffinePairIter {{");
-    println!("    fn into_iter(arg0: Self) -> AffinePairIter {{ arg0 }}");
+    println!("    fn into_iter(move arg0: Self) -> AffinePairIter {{ arg0 }}");
     println!("    fn into_iter_enumerate(move arg0: AffinePairIter) -> Ext_std__iter__Enumerate<AffinePairIter> {{");
     println!("        Ext_std__iter__Enumerate<AffinePairIter> {{ iter: arg0, count: 0 }}\n    }}");
     println!("    fn into_iter_fuse(move arg0: AffinePairIter) -> Ext_std__iter__Fuse<AffinePairIter> {{");
@@ -163,9 +178,13 @@ fn prelude() {
         "    fn into_iter_rev(move arg0: AffinePairIter) -> Ext_std__iter__Rev<AffinePairIter> {{"
     );
     println!("        Ext_std__iter__Rev<AffinePairIter> {{ iter: arg0 }}\n    }}");
+    println!(
+        "{}",
+        r##"    fn into_iter_next(mut _arg0: AffinePairIter) -> Option<((i32, i32), i32)> { Option<((i32, i32), i32)>.None }"##
+    );
     println!("}}");
     println!("impl BaTrait_std_iter_IntoIterator<i32, AffineDoubleIter> for AffineDoubleIter {{");
-    println!("    fn into_iter(arg0: Self) -> AffineDoubleIter {{ arg0 }}");
+    println!("    fn into_iter(move arg0: Self) -> AffineDoubleIter {{ arg0 }}");
     println!("    fn into_iter_enumerate(move arg0: AffineDoubleIter) -> Ext_std__iter__Enumerate<AffineDoubleIter> {{");
     println!(
         "        Ext_std__iter__Enumerate<AffineDoubleIter> {{ iter: arg0, count: 0 }}\n    }}"
@@ -180,6 +199,18 @@ fn prelude() {
     );
     println!("    fn into_iter_rev(move arg0: AffineDoubleIter) -> Ext_std__iter__Rev<AffineDoubleIter> {{");
     println!("        Ext_std__iter__Rev<AffineDoubleIter> {{ iter: arg0 }}\n    }}");
+    println!(
+        "{}",
+        r##"    fn into_iter_next(mut arg0: AffineDoubleIter) -> Option<i32> {"##
+    );
+    println!(
+        "{}",
+        r##"        if arg0.front < arg0.back { let value = arg0.values[arg0.front]"##
+    );
+    println!("{}", r##"            arg0.front = arg0.front + 1"##);
+    println!("{}", r##"            Option<i32>.Some(value)"##);
+    println!("{}", r##"        } else { Option<i32>.None }"##);
+    println!("{}", r##"    }"##);
     println!("}}");
     println!("fn affine_u8_max(move arg0: AffineU8Iter) -> Option<u8> {{");
     println!("    let best = 0\n    let seen = false");
@@ -196,7 +227,7 @@ fn prelude() {
     println!("    }}");
     println!("    if seen {{ Option<u8>.Some(best) }} else {{ Option<u8>.None }}\n}}");
     println!("impl BaTrait_std_iter_IntoIterator<u8, AffineU8Iter> for AffineU8Iter {{");
-    println!("    fn into_iter(arg0: Self) -> AffineU8Iter {{ arg0 }}");
+    println!("    fn into_iter(move arg0: Self) -> AffineU8Iter {{ arg0 }}");
     println!("    fn into_iter_enumerate(move arg0: AffineU8Iter) -> Ext_std__iter__Enumerate<AffineU8Iter> {{");
     println!("        Ext_std__iter__Enumerate<AffineU8Iter> {{ iter: arg0, count: 0 }}\n    }}");
     println!(
@@ -209,12 +240,137 @@ fn prelude() {
         "    fn into_iter_rev(move arg0: AffineU8Iter) -> Ext_std__iter__Rev<AffineU8Iter> {{"
     );
     println!("        Ext_std__iter__Rev<AffineU8Iter> {{ iter: arg0 }}\n    }}");
+    println!(
+        "{}",
+        r##"    fn into_iter_next(mut arg0: AffineU8Iter) -> Option<u8> {"##
+    );
+    println!(
+        "{}",
+        r##"        if arg0.at < 4 { let value = arg0.values[arg0.at]"##
+    );
+    println!("{}", r##"            arg0.at = arg0.at + 1"##);
+    println!("{}", r##"            Option<u8>.Some(value)"##);
+    println!("{}", r##"        } else { Option<u8>.None }"##);
+    println!("{}", r##"    }"##);
     println!("}}");
+    println!(
+        "{}",
+        r##"impl BaTrait_std_iter_IntoIterator<i32, AffineLongIter> for AffineLongIter {"##
+    );
+    println!(
+        "{}",
+        r##"    fn into_iter(move arg0: Self) -> AffineLongIter { arg0 }"##
+    );
+    println!(
+        "{}",
+        r##"    fn into_iter_enumerate(move arg0: AffineLongIter) -> Ext_std__iter__Enumerate<AffineLongIter> {"##
+    );
+    println!(
+        "{}",
+        r##"        Ext_std__iter__Enumerate<AffineLongIter> { iter: arg0, count: 0 }"##
+    );
+    println!("{}", r##"    }"##);
+    println!(
+        "{}",
+        r##"    fn into_iter_fuse(move arg0: AffineLongIter) -> Ext_std__iter__Fuse<AffineLongIter> {"##
+    );
+    println!(
+        "{}",
+        r##"        Ext_std__iter__Fuse<AffineLongIter> { iter: Option<AffineLongIter>.Some(arg0) }"##
+    );
+    println!("{}", r##"    }"##);
+    println!(
+        "{}",
+        r##"    fn into_iter_max(move _arg0: AffineLongIter) -> Option<i32> { assert false }"##
+    );
+    println!(
+        "{}",
+        r##"    fn into_iter_min(move _arg0: AffineLongIter) -> Option<i32> { assert false }"##
+    );
+    println!(
+        "{}",
+        r##"    fn into_iter_next(mut arg0: AffineLongIter) -> Option<i32> {"##
+    );
+    println!(
+        "{}",
+        r##"        if arg0.at < 16 { let value = arg0.values[arg0.at]"##
+    );
+    println!("{}", r##"            arg0.at = arg0.at + 1"##);
+    println!("{}", r##"            Option<i32>.Some(value)"##);
+    println!("{}", r##"        } else { Option<i32>.None }"##);
+    println!("{}", r##"    }"##);
+    println!(
+        "{}",
+        r##"    fn into_iter_rev(move arg0: AffineLongIter) -> Ext_std__iter__Rev<AffineLongIter> {"##
+    );
+    println!(
+        "{}",
+        r##"        Ext_std__iter__Rev<AffineLongIter> { iter: arg0 }"##
+    );
+    println!("{}", r##"    }"##);
+    println!("{}", r##"}"##);
+    println!(
+        "{}",
+        r##"impl BaTrait_std_iter_IntoIterator<AffineToken, AffineMakeIter> for AffineMakeIter {"##
+    );
+    println!(
+        "{}",
+        r##"    fn into_iter(move arg0: Self) -> AffineMakeIter { arg0 }"##
+    );
+    println!(
+        "{}",
+        r##"    fn into_iter_enumerate(move arg0: AffineMakeIter) -> Ext_std__iter__Enumerate<AffineMakeIter> {"##
+    );
+    println!(
+        "{}",
+        r##"        Ext_std__iter__Enumerate<AffineMakeIter> { iter: arg0, count: 0 }"##
+    );
+    println!("{}", r##"    }"##);
+    println!(
+        "{}",
+        r##"    fn into_iter_fuse(move arg0: AffineMakeIter) -> Ext_std__iter__Fuse<AffineMakeIter> {"##
+    );
+    println!(
+        "{}",
+        r##"        Ext_std__iter__Fuse<AffineMakeIter> { iter: Option<AffineMakeIter>.Some(arg0) }"##
+    );
+    println!("{}", r##"    }"##);
+    println!(
+        "{}",
+        r##"    fn into_iter_max(move _arg0: AffineMakeIter) -> Option<AffineToken> { assert false }"##
+    );
+    println!(
+        "{}",
+        r##"    fn into_iter_min(move _arg0: AffineMakeIter) -> Option<AffineToken> { assert false }"##
+    );
+    println!(
+        "{}",
+        r##"    fn into_iter_next(mut arg0: AffineMakeIter) -> Option<AffineToken> {"##
+    );
+    println!("{}", r##"        if arg0.at < 16 { let value = arg0.at"##);
+    println!("{}", r##"            arg0.at = arg0.at + 1"##);
+    println!(
+        "{}",
+        r##"            Option<AffineToken>.Some(AffineToken { value: value })"##
+    );
+    println!("{}", r##"        } else { Option<AffineToken>.None }"##);
+    println!("{}", r##"    }"##);
+    println!(
+        "{}",
+        r##"    fn into_iter_rev(move arg0: AffineMakeIter) -> Ext_std__iter__Rev<AffineMakeIter> {"##
+    );
+    println!(
+        "{}",
+        r##"        Ext_std__iter__Rev<AffineMakeIter> { iter: arg0 }"##
+    );
+    println!("{}", r##"    }"##);
+    println!("{}", r##"}"##);
     println!("impl BaTrait_std_hash_BuildHasher<AffineHasher> for AffineHasher {{  }}");
     println!("fn affine_probe(first: i32) -> AffineProbeIter {{ AffineProbeIter {{ values: [first, first + 1, first + 2, first + 3], at: 0 }} }}");
     println!("fn affine_probe_values(values: [i32; 4], at: u32) -> AffineProbeIter {{ AffineProbeIter {{ values: values, at: at }} }}");
     println!("fn affine_u8_values(values: [u8; 4], at: u32) -> AffineU8Iter {{ AffineU8Iter {{ values: values, at: at }} }}");
     println!("fn affine_double_values(values: [i32; 4], front: u32, back: u32) -> AffineDoubleIter {{ AffineDoubleIter {{ values: values, front: front, back: back }} }}");
+    println!("fn affine_long_values(values: [i32; 16], at: u32) -> AffineLongIter {{ AffineLongIter {{ values: values, at: at }} }}");
     println!("fn affine_pair_probe(first: i32) -> AffinePairIter {{ AffinePairIter {{ values: [first, first + 1, first + 2, first + 3], at: 0 }} }}");
     println!("fn affine_noncopy(first: u8) -> AffineNonCopyIter {{ AffineNonCopyIter {{ values: [first, first + 1, first + 2], at: 0 }} }}");
 }
@@ -297,6 +453,184 @@ pub fn itertools_affine_constructors() {
     println!("}}");
 }
 
+fn tuple_impl_name(n: usize, suffix: &str) -> String {
+    let mut name = String::new();
+    for _ in 0..n {
+        name.push_str("_A_");
+    }
+    name.push_str(suffix);
+    name
+}
+
+fn blood_long_input(len: usize) -> String {
+    let start = 16 - len;
+    let values: Vec<String> = (0..16)
+        .map(|index| {
+            if index >= start && index < start + len {
+                (index - start + 1).to_string()
+            } else {
+                "0".to_string()
+            }
+        })
+        .collect();
+    format!("affine_long_values([{}], {})", values.join(", "), start)
+}
+
+fn print_tuple_assert(result: &str, n: usize) {
+    let fields: Vec<String> = (0..n)
+        .map(|index| format!("t.{index} == {}", index + 1))
+        .collect();
+    println!(
+        "    assert match {} {{ .Some(t) => {}, .None => false }}",
+        result,
+        fields.join(" && ")
+    );
+}
+
+fn print_tuple_collect_test(n: usize) {
+    let collect = tuple_impl_name(n, "_collect_from_iter");
+    let no_buf = tuple_impl_name(n, "_collect_from_iter_no_buf");
+    let args = "<i32, i32, AffineLongIter, AffineLongIter>";
+    println!("test \"tuple collect arity {n}\" {{");
+    println!("    let completebuf = [Option<i32>.None; {}]", n - 1);
+    println!("    let completeinput = {}", blood_long_input(n));
+    println!("    let complete = {collect}{args}(move completeinput, mut completebuf)");
+    print_tuple_assert("complete", n);
+    println!("    let extrabuf = [Option<i32>.None; {}]", n - 1);
+    println!("    let extrainput = {}", blood_long_input(n + 1));
+    println!("    let extra = {collect}{args}(move extrainput, mut extrabuf)");
+    print_tuple_assert("extra", n);
+    println!("    let shortbuf = [Option<i32>.None; {}]", n - 1);
+    println!("    let shortinput = {}", blood_long_input(n - 1));
+    println!("    let incomplete = {collect}{args}(move shortinput, mut shortbuf)");
+    println!("    assert incomplete.is_none()");
+    for index in 0..(n - 1) {
+        println!(
+            "    assert match shortbuf[{index}] {{ .Some(v) => v == {}, .None => false }}",
+            index + 1
+        );
+    }
+    println!("    let emptybuf = [Option<i32>.None; {}]", n - 1);
+    println!("    let emptyinput = {}", blood_long_input(0));
+    println!("    let empty = {collect}{args}(move emptyinput, mut emptybuf)");
+    println!("    assert empty.is_none()");
+    for index in 0..(n - 1) {
+        println!("    assert emptybuf[{index}].is_none()");
+    }
+    println!("    let nbinput = {}", blood_long_input(n));
+    println!("    let nb = {no_buf}{args}(move nbinput)");
+    print_tuple_assert("nb", n);
+    println!("    let nbshortinput = {}", blood_long_input(n - 1));
+    println!("    let nbshort = {no_buf}{args}(move nbshortinput)");
+    println!("    assert nbshort.is_none()");
+    println!("    let nbemptyinput = {}", blood_long_input(0));
+    println!("    let nbempty = {no_buf}{args}(move nbemptyinput)");
+    println!("    assert nbempty.is_none()");
+    println!("}}");
+}
+
+macro_rules! compare_tuple_collect {
+    ($n:expr, ($($ty:ty),+), ($($value:expr),+)) => {{
+        use itertools::Itertools;
+        let complete: Vec<i32> = vec![$($value),+];
+        let mut complete_tuples = complete.clone().into_iter().tuples::<($($ty),+)>();
+        assert_eq!(complete_tuples.next(), Some(($($value),+)));
+        let mut extra_input = complete.clone();
+        extra_input.push(99);
+        let mut extra_tuples = extra_input.into_iter().tuples::<($($ty),+)>();
+        assert_eq!(extra_tuples.next(), Some(($($value),+)));
+        let short: Vec<i32> = complete[..complete.len() - 1].to_vec();
+        let mut short_tuples = short.clone().into_iter().tuples::<($($ty),+)>();
+        assert_eq!(short_tuples.next(), None);
+        let buffered: Vec<i32> = short_tuples.into_buffer().collect();
+        assert_eq!(buffered, short);
+        let empty: Vec<i32> = Vec::new();
+        let mut empty_tuples = empty.into_iter().tuples::<($($ty),+)>();
+        assert_eq!(empty_tuples.next(), None);
+        assert_eq!(empty_tuples.into_buffer().count(), 0);
+        let mut windows = complete.clone().into_iter().tuple_windows::<($($ty),+)>();
+        assert_eq!(windows.next(), Some(($($value),+)));
+        let mut short_windows = short.into_iter().tuple_windows::<($($ty),+)>();
+        assert_eq!(short_windows.next(), None);
+        print_tuple_collect_test($n);
+    }};
+}
+
+pub fn itertools_tuple_collect() {
+    compare_tuple_collect!(2, (i32, i32), (1, 2));
+    compare_tuple_collect!(3, (i32, i32, i32), (1, 2, 3));
+    compare_tuple_collect!(4, (i32, i32, i32, i32), (1, 2, 3, 4));
+    compare_tuple_collect!(5, (i32, i32, i32, i32, i32), (1, 2, 3, 4, 5));
+    compare_tuple_collect!(6, (i32, i32, i32, i32, i32, i32), (1, 2, 3, 4, 5, 6));
+    compare_tuple_collect!(
+        7,
+        (i32, i32, i32, i32, i32, i32, i32),
+        (1, 2, 3, 4, 5, 6, 7)
+    );
+    compare_tuple_collect!(
+        8,
+        (i32, i32, i32, i32, i32, i32, i32, i32),
+        (1, 2, 3, 4, 5, 6, 7, 8)
+    );
+    compare_tuple_collect!(
+        9,
+        (i32, i32, i32, i32, i32, i32, i32, i32, i32),
+        (1, 2, 3, 4, 5, 6, 7, 8, 9)
+    );
+    compare_tuple_collect!(
+        10,
+        (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32),
+        (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+    );
+    compare_tuple_collect!(
+        11,
+        (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32),
+        (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11)
+    );
+    compare_tuple_collect!(
+        12,
+        (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32),
+        (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
+    );
+
+    #[derive(Debug, PartialEq)]
+    struct Token(u32);
+    struct MakeIter(u32);
+    impl Iterator for MakeIter {
+        type Item = Token;
+        fn next(&mut self) -> Option<Token> {
+            (self.0 < 16).then(|| {
+                let value = Token(self.0);
+                self.0 += 1;
+                value
+            })
+        }
+    }
+    {
+        use itertools::Itertools;
+        let mut complete_tuples = MakeIter(14).tuples::<(Token, Token)>();
+        assert_eq!(complete_tuples.next(), Some((Token(14), Token(15))));
+        let mut short_tuples = MakeIter(15).tuples::<(Token, Token)>();
+        assert_eq!(short_tuples.next(), None);
+        assert_eq!(short_tuples.into_buffer().next(), Some(Token(15)));
+        println!("test \"tuple collect affine arity 2\" {{");
+        println!("    let completebuf = [Option<AffineToken>.None; 1]");
+        println!("    let completeinput = AffineMakeIter {{ at: 14 }}");
+        println!("    let complete = _A__A__collect_from_iter<AffineToken, AffineToken, AffineMakeIter, AffineMakeIter>(move completeinput, mut completebuf)");
+        println!("    assert match complete {{ .Some(t) => t.0.value == 14 && t.1.value == 15, .None => false }}");
+        println!("    let shortbuf = [Option<AffineToken>.None; 1]");
+        println!("    let shortinput = AffineMakeIter {{ at: 15 }}");
+        println!("    let incomplete = _A__A__collect_from_iter<AffineToken, AffineToken, AffineMakeIter, AffineMakeIter>(move shortinput, mut shortbuf)");
+        println!("    assert incomplete.is_none() && match shortbuf[0] {{ .Some(v) => v.value == 15, .None => false }}");
+        println!("    let nbinput = AffineMakeIter {{ at: 14 }}");
+        println!("    let nb = _A__A__collect_from_iter_no_buf<AffineToken, AffineToken, AffineMakeIter, AffineMakeIter>(move nbinput)");
+        println!("    assert match nb {{ .Some(t) => t.0.value == 14 && t.1.value == 15, .None => false }}");
+        println!("    let nbshortinput = AffineMakeIter {{ at: 15 }}");
+        println!("    let nbshort = _A__A__collect_from_iter_no_buf<AffineToken, AffineToken, AffineMakeIter, AffineMakeIter>(move nbshortinput)");
+        println!("    assert nbshort.is_none()");
+        println!("}}");
+    }
+}
 pub fn itertools_copy_iterators() {
     let a = probe(10);
     let b = probe(20);
@@ -549,18 +883,30 @@ pub fn itertools_free_functions() {
 mod copied_io_read {
     // Exact small methods copied from serde_json src/read.rs and src/iter.rs;
     // the real types are private, so the oracle instantiates this extraction.
+    use std::io::{Bytes, Read};
+
     pub struct Position {
         pub line: usize,
         pub column: usize,
     }
 
-    pub struct LineColIterator {
+    pub struct LineColIterator<I> {
+        pub iter: I,
         pub line: usize,
         pub col: usize,
         pub start_of_line: usize,
     }
 
-    impl LineColIterator {
+    impl<I> LineColIterator<I> {
+        pub fn new(iter: I) -> LineColIterator<I> {
+            LineColIterator {
+                iter,
+                line: 1,
+                col: 0,
+                start_of_line: 0,
+            }
+        }
+
         pub fn line(&self) -> usize {
             self.line
         }
@@ -574,12 +920,19 @@ mod copied_io_read {
         }
     }
 
-    pub struct IoRead {
-        pub iter: LineColIterator,
+    pub struct IoRead<R: Read> {
+        pub iter: LineColIterator<Bytes<R>>,
         pub ch: Option<u8>,
     }
 
-    impl IoRead {
+    impl<R: Read> IoRead<R> {
+        pub fn new(reader: R) -> Self {
+            IoRead {
+                iter: LineColIterator::new(reader.bytes()),
+                ch: None,
+            }
+        }
+
         pub fn discard(&mut self) {
             self.ch = None;
         }
@@ -612,8 +965,11 @@ pub fn json_affine_constructors() {
     let writer: Vec<u8> = Vec::new();
     let serializer = serde_json::Serializer::new(writer);
     drop(serializer);
+    let backing = std::io::Cursor::new(Vec::<u8>::new());
+    let backing_bytes = std::io::Read::bytes(backing);
     let mut io = copied_io_read::IoRead {
         iter: copied_io_read::LineColIterator {
+            iter: backing_bytes,
             line: 3,
             col: 7,
             start_of_line: 20,
@@ -630,7 +986,56 @@ pub fn json_affine_constructors() {
     io.discard();
     assert_eq!(io.ch, None);
     assert_eq!(io.byte_offset(), 27);
-    println!("impl BaTrait_core_io_Write for Vec<u8> {{  }}");
+    let mut constructed = copied_io_read::IoRead::new(std::io::Cursor::new(vec![1, 2]));
+    assert_eq!(constructed.iter.line, 1);
+    assert_eq!(constructed.iter.col, 0);
+    assert_eq!(constructed.iter.start_of_line, 0);
+    assert_eq!(constructed.ch, None);
+    assert_eq!(constructed.iter.iter.next().unwrap().unwrap(), 1);
+    println!("{}", r#"impl BaTrait_alloc_io_Read for Vec<u8> {"#);
+    println!(
+        "{}",
+        r#"    fn bytes(move arg0: Self) -> Ext_alloc__io__Bytes<Self> { Ext_alloc__io__Bytes<Self> { inner: arg0 } }"#
+    );
+    println!("{}", r#"}"#);
+    println!("{}", r#"test "json IoRead new constructor" {"#);
+    println!(
+        "{}",
+        r#"    let io = read__IoRead_R__new<Vec<u8>>(move [1, 2])"#
+    );
+    println!(
+        "{}",
+        r#"    assert io.iter.line == 1 && io.iter.col == 0 && io.iter.start_of_line == 0"#
+    );
+    println!(
+        "{}",
+        r#"    assert io.ch.is_none() && io.iter.iter.inner.len() == 2 && io.iter.iter.inner[0] == 1"#
+    );
+    println!("}}");
+    println!(
+        "{}",
+        r#"test "json deserializer from reader constructor" {"#
+    );
+    println!(
+        "{}",
+        r#"    let de = de__Deserializer_read__IoRead_R___from_reader<Vec<u8>>(move [3, 4, 5])"#
+    );
+    println!(
+        "{}",
+        r#"    assert de.remaining_depth == 128 && de.scratch.len() == 0"#
+    );
+    println!(
+        "{}",
+        r#"    assert de.read.iter.line == 1 && de.read.iter.col == 0 && de.read.iter.start_of_line == 0"#
+    );
+    println!(
+        "{}",
+        r#"    assert de.read.ch.is_none() && de.read.iter.iter.inner.len() == 3 && de.read.iter.iter.inner[2] == 5"#
+    );
+    println!("}}");
+    println!(
+        "impl BaTrait_core_io_Write for Vec<u8> {{\n    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaError1> {{\n        for b in bytes {{ s.push(b) }}\n        .Ok(())\n    }}\n}}"
+    );
     println!("test \"json serializer constructor\" {{");
     println!("    let ser = ser__Serializer_W__new<Vec<u8>>(move [])");
     println!("    assert ser.writer.len() == 0");
@@ -648,7 +1053,10 @@ pub fn json_affine_constructors() {
     println!("    read__IoRead_R__set_failed<Vec<u8>>(mut io, mut failed)");
     println!("    assert failed");
     println!("    read__IoRead_R__discard<Vec<u8>>(mut io)");
-    println!("    assert io.ch.is_none() && read__IoRead_R__byte_offset<Vec<u8>>(io) == 27");
+    println!(
+        "{}",
+        r#"    assert io.ch.is_none() && read__IoRead_R__byte_offset<Vec<u8>>(io) == 27"#
+    );
     println!("}}");
 }
 
@@ -656,12 +1064,14 @@ fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("itertools") => {
             itertools_affine_constructors();
+            itertools_tuple_collect();
             itertools_copy_iterators();
             itertools_free_functions();
         }
         Some("json") => json_affine_constructors(),
         _ => {
             itertools_affine_constructors();
+            itertools_tuple_collect();
             itertools_copy_iterators();
             itertools_free_functions();
             json_affine_constructors();

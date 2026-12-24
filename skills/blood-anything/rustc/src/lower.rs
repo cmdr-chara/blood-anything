@@ -443,6 +443,41 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn local_reassigned(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
+        struct Scan<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            key: hir::HirId,
+            found: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, '_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                let direct = match e.kind {
+                    E::Assign(place, ..) | E::AssignOp(_, place, _) => {
+                        let mut place = place;
+                        while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+                            place = inner;
+                        }
+                        matches!(place.kind, E::Path(ref path)
+                        if matches!(
+                            self.lower.check.qpath_res(path, place.hir_id),
+                            Res::Local(id) if id == self.key
+                        ))
+                    }
+                    _ => false,
+                };
+                self.found |= direct;
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut scan = Scan {
+            lower: self,
+            key,
+            found: false,
+        };
+        intravisit::walk_block(&mut scan, block);
+        scan.found
+    }
+
     fn fixed_local(&self, expr: &Expr<'tcx>) -> bool {
         if let E::Path(ref path) = expr.kind
             && let Res::Local(id) = self.check.qpath_res(path, expr.hir_id)
@@ -549,6 +584,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
                 lines.push(format!("assert {at} < {base}.len()"));
                 Ok(Some(format!("{base}[{at}]")))
+            }
+            E::MethodCall(_, receiver, [], _)
+                if self
+                    .check
+                    .type_dependent_def_id(expr.hir_id)
+                    .is_some_and(|id| self.tcx.item_name(id).as_str() == "as_mut")
+                    && matches!(
+                        self.check.expr_ty(receiver).peel_refs().kind(),
+                        ty::Array(..) | ty::Slice(_)
+                    ) =>
+            {
+                self.exclusive_place(receiver, lines)
             }
             E::MethodCall(..) => self.mutable_slice_place_at(expr, Some(lines)),
             _ => Ok(None),
@@ -2969,7 +3016,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn tuple_binding(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         let ty = self.check.pat_ty(pat);
-        if !self.plain_copy_data(ty) && !self.program.types.owned_text(ty) {
+        if !self.plain_copy_data(ty)
+            && !self.program.types.owned_text(ty)
+            && self.program.types.borrowed(ty)
+        {
             return Err("non-scalar tuple binding".into());
         }
         match pat.kind {
@@ -3835,8 +3885,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         // The borrow is exclusive while the name is in use, so
                         // the name can stand for the place itself.
                         if let Some(init) = local.init
-                            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
-                                local.pat.kind
+                            && let PatKind::Binding(mode, key, _, None) = local.pat.kind
+                            && (mode == hir::BindingMode::NONE
+                                || mode == hir::BindingMode::MUT && !self.local_reassigned(b, key))
                             && self.check.expr_ty(init) == ty
                             && let Some(place) = self.exclusive_place(init, &mut lines)?
                         {

@@ -1168,7 +1168,7 @@ pub fn json() {
         ("unit", "", 4, "0"),
     ] {
         println!(
-            "    fn visit_{name}_error__Error(arg0: Self{arg}) -> std.Result<Seen, BaError0> {{ traced(arg0, {kind}, {bits}) }}"
+            "    fn visit_{name}_error__Error(move arg0: Self{arg}) -> std.Result<Seen, BaError0> {{ traced(arg0, {kind}, {bits}) }}"
         );
     }
     println!("}}");
@@ -1355,9 +1355,9 @@ pub fn rust_generic_counting_sort() {
 }
 
 pub fn imageproc_weighted_channel_sum() {
-    println!("impl BaTrait_std_convert_Into for u8 {{\n    fn into_f32(x: u8) -> f32 {{ x.to_f32() }}\n}}");
+    println!("impl BaTrait_std_convert_Into for u8 {{\n    fn into_f32(move x: u8) -> f32 {{ x.to_f32() }}\n}}");
     println!("impl BaTrait_definitions_Clamp for u8 {{\n    fn clamp_f32(x: f32) -> u8 {{ u8_clamp_5(x) }}\n}}");
-    println!("impl BaTrait_std_convert_Into for u16 {{\n    fn into_f32(x: u16) -> f32 {{ x.to_f32() }}\n}}");
+    println!("impl BaTrait_std_convert_Into for u16 {{\n    fn into_f32(move x: u16) -> f32 {{ x.to_f32() }}\n}}");
     println!("impl BaTrait_definitions_Clamp for u16 {{\n    fn clamp_f32(x: f32) -> u16 {{ u16_clamp_2(x) }}\n}}");
     println!("test \"direct generic weighted channel sum\" {{");
     for (left, right, lw, rw) in [(10u8, 20u8, 0.5f32, 0.5f32), (150, 150, 1.8, 0.8), (0, 255, 0.0, 1.0)] {
@@ -1437,8 +1437,8 @@ pub fn image_direct_generic_blend() {
 }
 
 pub fn json_direct_generic_option_from() {
-    println!("impl BaTrait_core_convert_Into for bool {{\n    fn into_value__Value(x: bool) -> Value {{ Value.Bool {{ field0: x }} }}\n}}");
-    println!("impl BaTrait_core_convert_Into for u64 {{\n    fn into_value__Value(x: u64) -> Value {{ Value.Number {{ field0: number__Number_from_5(x) }} }}\n}}");
+    println!("impl BaTrait_core_convert_Into for bool {{\n    fn into_value__Value(move x: bool) -> Value {{ Value.Bool {{ field0: x }} }}\n}}");
+    println!("impl BaTrait_core_convert_Into for u64 {{\n    fn into_value__Value(move x: u64) -> Value {{ Value.Number {{ field0: number__Number_from_5(x) }} }}\n}}");
     println!("test \"direct generic Value from Option\" {{");
     println!("    assert match value__Value_from_23<bool>(.Some(true)) {{ .Bool {{ field0: x }} => x == true, _ => false }}");
     println!("    assert match value__Value_from_23<bool>(.None) {{ .Null => true, _ => false }}");
