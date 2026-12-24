@@ -10,6 +10,26 @@ cp benchmarks/typed_errors.rs "$probe/src/"
 cp benchmarks/typed_values.rs "$probe/src/"
 cp benchmarks/typed_traits.rs "$probe/src/"
 cp benchmarks/typed_floats.rs benchmarks/typed_kernels.rs "$probe/src/"
+{
+  echo 'pub mod pnm_header_original {'
+  echo 'use image::codecs::pnm::{BitmapHeader, PixmapHeader, SampleEncoding};'
+  echo 'use image::ImageResult;'
+  echo 'pub trait CopiedHeaderReader {'
+  echo '    fn read_next_u32(&mut self) -> ImageResult<u32>;'
+  sed -n '487,495p; 513,523p' "$src/image/src/codecs/pnm/decoder.rs"
+  echo '}'
+  echo '}'
+} > "$probe/src/pnm_header_trait.rs"
+{
+  echo 'pub mod encoder_original {'
+  echo 'use image::DynamicImage;'
+  echo '#[derive(Clone, Copy)]'
+  echo 'pub struct MethodSealedToImage;'
+  echo 'pub trait CopiedImageEncoder {'
+  sed -n '109,115p' "$src/image/src/io/encoder.rs"
+  echo '}'
+  echo '}'
+} > "$probe/src/encoder_default_trait.rs"
 for f in rem_pio2 rem_pio2_large rem_pio2f; do
   sed '/^#!\[allow(unused_unsafe)\]/d; s/^pub(crate) fn/pub fn/' "$src/libm/libm/src/math/$f.rs" > "$probe/src/$f.rs"
 done

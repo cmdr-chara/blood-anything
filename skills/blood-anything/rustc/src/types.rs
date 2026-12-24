@@ -1,5 +1,5 @@
 use hir::def_id::DefId;
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, Upcast, consts::ConstExt};
+use rustc_middle::ty::{self, Interner, Ty, TyCtxt, TypeVisitableExt, Upcast, consts::ConstExt};
 use rustc_span::sym;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -78,6 +78,25 @@ pub fn associated_types(tcx: TyCtxt<'_>, tr: DefId) -> Vec<DefId> {
 
 pub fn projection_name(tcx: TyCtxt<'_>, owner: impl ToString, id: DefId) -> String {
     format!("{}_{}", owner.to_string(), tcx.item_name(id))
+}
+
+fn copy_bound(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+    tcx.is_lang_item(tr, crate::LangItem::Copy)
+        || tcx
+            .supertrait_def_ids(tr)
+            .any(|parent| tcx.is_lang_item(parent, crate::LangItem::Copy))
+}
+
+pub fn projection_copy(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    let args = ty::GenericArgs::identity_for_item(tcx, id);
+    tcx.explicit_item_bounds(id)
+        .iter_instantiated_copied(tcx, args)
+        .any(|clause| {
+            let (clause, _) = clause.skip_norm_wip();
+            clause
+                .as_trait_clause()
+                .is_some_and(|bound| copy_bound(tcx, bound.skip_binder().def_id()))
+        })
 }
 
 pub fn dynamic(ty: Ty<'_>) -> Option<DefId> {
@@ -375,6 +394,7 @@ impl<'tcx> Types<'tcx> {
                 Ok(format!("({})", fields.join(", ")))
             }
             ty::Param(p) if p.name != rustc_span::kw::SelfUpper => Ok(ident(p.name)),
+            ty::Param(p) if p.name == rustc_span::kw::SelfUpper => Ok("BaSelf".into()),
             // The enclosing ADT retains its generic arguments. The marker
             // itself has one possible value and carries no runtime data.
             ty::Adt(def, _) if def.is_phantom_data() => Ok("()".into()),

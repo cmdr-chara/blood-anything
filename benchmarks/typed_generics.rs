@@ -4490,6 +4490,7 @@ fn main() {
             either_or_both();
             typed_kernels::itertools();
             typed_asserts::itertools();
+            typed_traits::itertools_constructor_defaults();
         }
         Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
@@ -4530,6 +4531,7 @@ fn main() {
             }
             println!("}}");
             typed_searches::imageproc();
+            typed_traits::imageproc_trait_defaults();
             for (x, y, w, h) in [(0, 0, 1, 1), (-4, 2, 5, 7), (3, -3, 8, 1)] {
                 let rect = imageproc::rect::Rect::at(x, y).of_size(w, h);
                 println!("test \"rectangle {x} {y}\" {{");
@@ -4563,6 +4565,7 @@ fn main() {
             subimage_projection_snapshots();
             typed_errors::image_errors::compare();
             typed_traits::image();
+            typed_traits::image_trait_defaults();
             typed_floats::image();
             typed_kernels::image();
             typed_searches::image();
@@ -4672,6 +4675,7 @@ fn main() {
             typed_kernels::libm();
             typed_asserts::libm();
             typed_kernels::wide();
+            typed_traits::libm_trait_defaults();
         }
         Some("log") => {
             levels();

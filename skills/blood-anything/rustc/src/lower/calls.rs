@@ -299,6 +299,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &[&'tcx Expr<'tcx>],
         payload: Option<&str>,
     ) -> Code {
+        self.invoke_instantiated(key, args, payload, None)
+    }
+
+    fn invoke_instantiated(
+        &mut self,
+        key: Key<'tcx>,
+        args: &[&'tcx Expr<'tcx>],
+        payload: Option<&str>,
+        instantiation: Option<ty::GenericArgsRef<'tcx>>,
+    ) -> Code {
         let Some(function) = self.program.functions.get(&key) else {
             if key.args.is_some() && self.program.functions.contains_key(&Key::original(key.id)) {
                 // A concrete Result may need a different error wrapper. Resume
@@ -325,6 +335,33 @@ impl<'tcx> Lower<'_, 'tcx> {
                 })
             {
                 return Err("aliased mutable argument".into());
+            }
+        }
+        // Generated type parameters are Copy unless the driver could prove a
+        // move is enough, so a concrete type that moves cannot be passed.
+        let declared = self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder();
+        for (input, &arg) in declared.iter().zip(args) {
+            let ty::Param(param) = input.peel_refs().kind() else {
+                continue;
+            };
+            let name = if param.name == rustc_span::kw::SelfUpper {
+                "BaSelf".to_owned()
+            } else {
+                ident(param.name)
+            };
+            let actual = self.check.expr_ty_adjusted(arg).peel_refs();
+            if key.args.is_none()
+                && !matches!(actual.kind(), ty::Param(_))
+                && function
+                    .generics
+                    .iter()
+                    .any(|generic| generic.starts_with(&format!("{name}: Copy")))
+                && !self.tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    actual,
+                )
+            {
+                return Err("generic argument that moves".into());
             }
         }
         let streams = (!function.streams.is_empty() || !function.readers.is_empty())
@@ -380,12 +417,29 @@ impl<'tcx> Lower<'_, 'tcx> {
             origins: args.iter().map(|x| self.origin(x)).collect(),
         });
         let name = &function.name;
+        let mut generic_suffix = String::new();
+        if key.args.is_none()
+            && !function.generics.is_empty()
+            && let Some(instantiation) = instantiation
+        {
+            let types: Vec<_> = instantiation.types().collect();
+            if types.len() == function.generics.len() {
+                let mapped = types
+                    .iter()
+                    .map(|&ty| self.ty(ty))
+                    .collect::<Result<Vec<_>, _>>()?;
+                generic_suffix = format!("<{}>", mapped.join(", "));
+            }
+        }
         let suffix = if function.effects.fails.is_empty() {
             ""
         } else {
             "?"
         };
-        Ok(format!("{name}({}){suffix}", values.join(", ")))
+        Ok(format!(
+            "{name}{generic_suffix}({}){suffix}",
+            values.join(", ")
+        ))
     }
 
     // A std Range value cannot be represented in Blood, but a slice such as
@@ -478,6 +532,23 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn capture_result(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
         if let Some(code) = self.trait_operation(expr, true) {
             return code;
+        }
+        if let E::Call(fun, args) = expr.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+        {
+            let enclosing = self.tcx.parent(self.id);
+            if self.key.args.is_none()
+                && matches!(self.tcx.def_kind(enclosing), DefKind::Trait)
+                && self.tcx.trait_of_assoc(id) == Some(enclosing)
+            {
+                return self.call_operation(
+                    expr,
+                    enclosing,
+                    id,
+                    &args.iter().collect::<Vec<_>>(),
+                    true,
+                );
+            }
         }
         if let E::MethodCall(_, receiver, args, _) = expr.kind
             && let Some(tr) = dynamic(self.check.expr_ty(receiver))
@@ -1015,11 +1086,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok("\"\"".into());
             }
         }
+        let enclosing = tcx.parent(self.id);
+        if self.key.args.is_none()
+            && matches!(tcx.def_kind(enclosing), DefKind::Trait)
+            && tcx.trait_of_assoc(id) == Some(enclosing)
+        {
+            return self.call_operation(e, enclosing, id, &args.iter().collect::<Vec<_>>(), false);
+        }
         let (target, types) = self.resolved(id, generic_args.skip_binder());
-        self.invoke(
+        self.invoke_instantiated(
             self.call_key(target, types)?,
             &args.iter().collect::<Vec<_>>(),
             None,
+            Some(types),
         )
     }
 
@@ -1703,7 +1782,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
         if target.is_local() {
-            return self.invoke(self.call_key(target, types)?, &all, None);
+            return self.invoke_instantiated(
+                self.call_key(target, types)?,
+                &all,
+                None,
+                Some(types),
+            );
         }
         if ty.is_floating_point()
             && args.is_empty()
@@ -2452,7 +2536,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let Some((ftarget, ftypes)) = convert
                     && ftarget.is_local()
                 {
-                    return self.invoke(self.call_key(ftarget, ftypes)?, &[receiver], None);
+                    return self.invoke_instantiated(
+                        self.call_key(ftarget, ftypes)?,
+                        &[receiver],
+                        None,
+                        Some(ftypes),
+                    );
                 }
             }
             return Err(format!("method {}", tcx.def_path_str(id)));

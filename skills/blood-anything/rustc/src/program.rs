@@ -1,9 +1,11 @@
 use crate::lower::{Lower, Operation};
 use crate::types::{
-    Code, Types, associated_types, ident, projection_name, result_parts, trait_name,
+    Code, Types, associated_types, ident, projection_copy, projection_name, result_parts,
+    trait_name,
 };
 use hir::{PatKind, def::DefKind, def_id::DefId};
 use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, TypeckResults};
+use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -418,9 +420,43 @@ impl<'tcx> Function<'tcx> {
                     } else {
                         "Copy"
                     };
-                    let traits = self.projected_traits(tcx, id, param, sig);
-                    self.generics
-                        .push(format!("{}: {bounds}{traits}", ident(param.name)))
+                    let mut traits = self.projected_traits(tcx, id, param, sig);
+                    if param.name == kw::SelfUpper
+                        && matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait)
+                    {
+                        let owner = tcx.parent(id);
+                        if !self.traits.contains(&(owner, param.index)) {
+                            let names: Vec<_> = associated_types(tcx, owner)
+                                .into_iter()
+                                .map(|item| projection_name(tcx, param.name, item))
+                                .collect();
+                            let declarations: Vec<_> = associated_types(tcx, owner)
+                                .into_iter()
+                                .map(|item| {
+                                    let name = projection_name(tcx, param.name, item);
+                                    if projection_copy(tcx, item) {
+                                        format!("{name}: Copy")
+                                    } else {
+                                        name
+                                    }
+                                })
+                                .collect();
+                            self.traits.push((owner, param.index));
+                            self.generics.extend(declarations);
+                            traits.push_str(&if names.is_empty() {
+                                format!(" + {}", trait_name(tcx, owner))
+                            } else {
+                                format!(" + {}<{}>", trait_name(tcx, owner), names.join(", "))
+                            });
+                            self.projections.extend(names);
+                        }
+                    }
+                    let name = if param.name == kw::SelfUpper {
+                        "BaSelf".into()
+                    } else {
+                        ident(param.name)
+                    };
+                    self.generics.push(format!("{name}: {bounds}{traits}"))
                 }
                 ty::GenericParamDefKind::Lifetime => (),
                 // A specialized instance has every const argument resolved;
@@ -598,8 +634,19 @@ impl<'tcx> Function<'tcx> {
                 .into_iter()
                 .map(|item| projection_name(tcx, param.name, item))
                 .collect();
+            let declarations: Vec<_> = associated_types(tcx, owner)
+                .into_iter()
+                .map(|item| {
+                    let name = projection_name(tcx, param.name, item);
+                    if projection_copy(tcx, item) {
+                        format!("{name}: Copy")
+                    } else {
+                        name
+                    }
+                })
+                .collect();
             self.traits.push((owner, param.index));
-            self.generics.extend(names.iter().cloned());
+            self.generics.extend(declarations);
             bounds.push_str(&format!(
                 " + {}<{}>",
                 trait_name(tcx, owner),
@@ -939,7 +986,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             items.push(item);
         }
     }
-    let mut traits = BTreeMap::<String, (DefId, BTreeMap<String, String>)>::new();
+    let mut traits = BTreeMap::<String, (DefId, BTreeMap<String, Operation>)>::new();
     for f in program.functions.values().filter(|f| f.todo.is_none()) {
         for &(id, _) in &f.traits {
             traits
@@ -950,20 +997,150 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             let (_, operations) = traits
                 .entry(trait_name(tcx, op.owner))
                 .or_insert_with(|| (op.owner, BTreeMap::new()));
-            operations.insert(op.name.clone(), op.declaration.clone());
+            operations.insert(op.name.clone(), op.clone());
         }
     }
     for (name, (id, operations)) in traits {
-        let params: Vec<_> = associated_types(tcx, id)
-            .into_iter()
-            .map(|item| projection_name(tcx, "Self", item))
+        let associated = associated_types(tcx, id);
+        let params: Vec<_> = associated
+            .iter()
+            .map(|&item| projection_name(tcx, "Self", item))
             .collect();
-        let operations: Vec<_> = operations.into_values().collect();
+        let declarations: Vec<_> = operations
+            .values()
+            .map(|operation| operation.declaration.clone())
+            .collect();
+        let params = if params.is_empty() {
+            String::new()
+        } else {
+            format!("<{}>", params.join(", "))
+        };
         definitions.push(format!(
-            "pub trait {name}<{}> {{\n    {}\n}}",
-            params.join(", "),
-            operations.join("\n    ")
+            "pub trait {name}{params} {{\n    {}\n}}",
+            declarations.join("\n    ")
         ));
+        for &imp in program.types.implementations.get(&id).into_iter().flatten() {
+            let mut methods = Vec::new();
+            let mut supported = true;
+            for operation in operations.values() {
+                let Some(&target) = tcx.impl_item_implementor_ids(imp).get(&operation.method)
+                else {
+                    supported = false;
+                    break;
+                };
+                let key = Key::original(target);
+                let Some(function) = program.functions.get(&key) else {
+                    supported = false;
+                    break;
+                };
+                let error_matches = if operation.fallible {
+                    function.error.is_some()
+                        && function.effects.fails.len() == 1
+                        && function
+                            .error
+                            .as_ref()
+                            .is_some_and(|error| function.effects.fails.contains(error))
+                } else {
+                    function.error.is_none() && function.effects.fails.is_empty()
+                };
+                if function.todo.is_some()
+                    || !function.generics.is_empty()
+                    || !error_matches
+                    || !function.effects.needs.is_empty()
+                    || function.params.len() != operation.arg_count
+                {
+                    supported = false;
+                    break;
+                }
+                let mut params = Vec::new();
+                let mut forward = Vec::new();
+                for (index, (param, ty)) in function.params.iter().enumerate() {
+                    let mode = if function.effects.mutable.contains(&index) {
+                        "mut "
+                    } else if function.owned.contains(&index) {
+                        "move "
+                    } else {
+                        ""
+                    };
+                    params.push(format!("{mode}{param}: {ty}"));
+                    forward.push(format!("{mode}{param}"));
+                }
+                let value = if function.output == "()" {
+                    "()"
+                } else {
+                    function.output.as_str()
+                };
+                let (result, body) = if operation.fallible {
+                    let error = function.error.as_ref().unwrap();
+                    (
+                        format!("std.Result<{value}, {error}>"),
+                        format!(
+                            "match (try {}({})) {{ .Ok(baOk) => .Ok(baOk), .Err(baErr) => .Err(baErr) }}",
+                            function.name,
+                            forward.join(", ")
+                        ),
+                    )
+                } else {
+                    (
+                        value.to_owned(),
+                        format!("{}({})", function.name, forward.join(", ")),
+                    )
+                };
+                methods.push(format!(
+                    "fn {}({}) -> {} {{ {} }}",
+                    operation.name,
+                    params.join(", "),
+                    result,
+                    body
+                ));
+            }
+            if !supported {
+                continue;
+            }
+            let mut arguments = Vec::new();
+            for &item in &associated {
+                let implemented =
+                    tcx.associated_items(imp)
+                        .in_definition_order()
+                        .find(|candidate| {
+                            candidate.is_type() && candidate.trait_item_def_id() == Some(item)
+                        });
+                let Some(implemented) = implemented else {
+                    supported = false;
+                    break;
+                };
+                let ty = tcx
+                    .type_of(implemented.def_id)
+                    .instantiate_identity()
+                    .skip_normalization();
+                match program.types.blood(ty) {
+                    Ok(ty) => arguments.push(ty),
+                    Err(_) => {
+                        supported = false;
+                        break;
+                    }
+                }
+            }
+            if !supported {
+                continue;
+            }
+            let implementor = match program
+                .types
+                .blood(tcx.type_of(imp).instantiate_identity().skip_normalization())
+            {
+                Ok(ty) => ty,
+                Err(_) => continue,
+            };
+            let arguments = if arguments.is_empty() {
+                String::new()
+            } else {
+                format!("<{}>", arguments.join(", "))
+            };
+            definitions.push(format!(
+                "impl {name}{arguments} for {implementor} {{\n    {}\n}}",
+                methods.join("\n    ")
+            ));
+        }
     }
     let mut emitted = BTreeSet::new();
     for name in program.types.helpers.borrow().iter() {

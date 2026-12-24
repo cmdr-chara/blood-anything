@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::{result_parts, trait_name};
+use crate::types::{ident, result_parts, trait_name};
 use rustc_middle::ty::TypeVisitableExt;
 
 // A Blood trait cannot declare associated types or generic operations. Pass the
@@ -8,8 +8,70 @@ use rustc_middle::ty::TypeVisitableExt;
 #[derive(Clone)]
 pub struct Operation {
     pub owner: DefId,
+    pub method: DefId,
     pub name: String,
     pub declaration: String,
+    pub arg_count: usize,
+    pub fallible: bool,
+}
+
+fn self_type_token(ty: &str) -> bool {
+    let mut start = 0;
+    let bytes = ty.as_bytes();
+    for i in 0..=bytes.len() {
+        let part = i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_');
+        if part {
+            continue;
+        }
+        if &ty[start..i] == "Self" {
+            return true;
+        }
+        start = i + 1;
+    }
+    false
+}
+
+fn replace_self_type(ty: &str, replacement: &str) -> String {
+    let mut out = String::new();
+    let mut token = String::new();
+    for c in ty.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            token.push(c);
+        } else {
+            if token == "Self" {
+                out.push_str(replacement);
+            } else {
+                out.push_str(&token);
+            }
+            token.clear();
+            out.push(c);
+        }
+    }
+    if token == "Self" {
+        out.push_str(replacement);
+    } else {
+        out.push_str(&token);
+    }
+    out
+}
+
+fn nested_self_inner<'a>(ty: Ty<'a>, this: Ty<'a>) -> bool {
+    match ty.kind() {
+        ty::Param(param) => param.name == rustc_span::kw::SelfUpper,
+        ty::Alias(_, alias) if matches!(alias.args.type_at(0).kind(), ty::Param(param) if param.name == rustc_span::kw::SelfUpper) => {
+            false
+        }
+        ty::Ref(_, inner, _) => nested_self_inner(*inner, this),
+        ty::Slice(inner) => nested_self_inner(*inner, this),
+        ty::Array(inner, _) => nested_self_inner(*inner, this),
+        ty::Tuple(fields) => fields.iter().any(|field| nested_self_inner(field, this)),
+        ty::Adt(_, args) => args.types().any(|field| nested_self_inner(field, this)),
+        _ => false,
+    }
+}
+
+fn nested_self<'a>(ty: Ty<'a>, this: Ty<'a>) -> bool {
+    ty.peel_refs() != this && nested_self_inner(ty, this)
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
@@ -34,7 +96,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(self.call_operation(e, tr, method, &all, capture))
     }
 
-    fn call_operation(
+    pub(super) fn call_operation(
         &mut self,
         e: &'tcx Expr<'tcx>,
         tr: DefId,
@@ -63,13 +125,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("unsupported trait operation".into());
         }
         let this = tcx.types.self_param;
+        let shared = |arg| {
+            matches!(
+                self.check.expr_ty_adjusted(arg).kind(),
+                ty::Ref(_, _, hir::Mutability::Not)
+            )
+        };
+        for (index, (&arg, &ty)) in args.iter().zip(sig.inputs()).enumerate() {
+            if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                && shared(arg)
+                && let Some(root) = self.place_root(arg)
+                && args.iter().enumerate().any(|(i, other)| {
+                    i != index && shared(other) && self.place_root(other) == Some(root)
+                })
+            {
+                return Err("aliased mutable trait argument".into());
+            }
+        }
         let mut params = Vec::new();
         let mut values = Vec::new();
+        let mut input_self = false;
         for (index, (&arg, &ty)) in args.iter().zip(sig.inputs()).enumerate() {
             let place = matches!(arg.kind, E::Path(_) | E::Field(..));
             let value = self.direct_value(arg)?;
-            let mapped = if index == 0 && ty.peel_refs() == this {
+            let mapped = if ty.peel_refs() == this {
+                input_self = true;
                 "Self".into()
+            } else if nested_self(ty, this) {
+                return Err("nested Self trait operation".into());
             } else if ty.has_non_region_param() || dynamic(ty).is_some() {
                 return Err("generic trait operation argument".into());
             } else {
@@ -88,10 +171,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mode = if mode == "move " && !place { "" } else { mode };
             values.push(format!("{mode}{value}"));
         }
-        let output = |ty| {
-            self.program
-                .types
-                .in_trait(tr, |types| types.signature_type(ty))
+        let output = |ty: Ty<'tcx>| {
+            if ty.peel_refs() == this {
+                Ok("Self".into())
+            } else if nested_self(ty, this) {
+                Err("nested Self trait operation".into())
+            } else {
+                self.program
+                    .types
+                    .in_trait(tr, |types| types.signature_type(ty))
+            }
         };
         let mut wrapper = None;
         let result = if let Some((value, error)) = result_parts(tcx, sig.output()) {
@@ -110,6 +199,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             output(sig.output())?
         };
+        let output_self = self_type_token(&result);
+        if !input_self && !output_self {
+            return Err("uninferable static trait operation".into());
+        }
         let suffix: String = site
             .iter()
             .skip(parents)
@@ -120,10 +213,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         let owner = trait_name(tcx, tr);
         self.operations.push(Operation {
             owner: tr,
+            method,
             declaration: format!("fn {name}({}) -> {result}", params.join(", ")),
             name: name.clone(),
+            arg_count: args.len(),
+            fallible: wrapper.is_some(),
         });
-        let call = format!("{owner}.{name}({})", values.join(", "));
+        let mut call = format!("{owner}.{name}({})", values.join(", "));
+        if !input_self && output_self {
+            let implementor = self.program.functions[&self.key]
+                .traits
+                .iter()
+                .find(|(owner, _)| *owner == tr)
+                .and_then(|(_, index)| {
+                    let param = tcx.generics_of(self.id).param_at(*index as usize, tcx);
+                    Some(if param.name == rustc_span::kw::SelfUpper {
+                        "BaSelf".into()
+                    } else {
+                        ident(param.name)
+                    })
+                })
+                .ok_or("uninferable static trait operation")?;
+            let local = self.unique_local(format!("baTrait{}", e.hir_id.local_id.as_u32()));
+            let annotated = replace_self_type(&result, &implementor);
+            call = format!("{{ let {local}: {annotated} = {call}; {local} }}");
+        }
         if capture {
             wrapper.ok_or("non-Result call")?;
             return Ok(call);
