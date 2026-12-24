@@ -1868,6 +1868,50 @@ pub fn chunks_tail(n: u32) -> u64 {
     let x = data((n % 1000) as usize);
     x.chunks(3).map(|c| c.len() as u64 * 100 + c[0] as u64).sum()
 }
+fn byte_size<'a>(xs: impl ExactSizeIterator<Item = &'a [u8; 4]>) -> usize {
+    let n = xs.len();
+    let mut t = 0;
+    for p in xs { t += p[1] as usize; }
+    n * 1000 + t
+}
+pub fn as_chunks_arg(n: u32, raw_stride: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    let (p, _) = x.as_chunks::<4>();
+    byte_size(p.iter().step_by(raw_stride as usize % 7 + 1)) as u64
+}
+pub fn as_chunks_arg_plain(n: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    let (p, _) = x.as_chunks::<4>();
+    byte_size(p.iter()) as u64
+}
+pub fn as_chunks_arg_direct(n: u32, raw_stride: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    byte_size(x.as_chunks::<4>().0.iter().step_by(raw_stride as usize % 7 + 1)) as u64
+}
+pub fn as_chunks_positions(n: u32, raw_stride: u32, skip: u32, take: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    let (p, _) = x.as_chunks::<4>();
+    byte_size(p.iter().rev().skip((skip % 300) as usize).step_by(raw_stride as usize % 7 + 1).take((take % 300) as usize)) as u64
+}
+pub fn as_chunks_temporary(n: u32, raw_stride: u32) -> u64 {
+    byte_size(data((n % 1000) as usize).as_chunks::<4>().0.iter().step_by(raw_stride as usize % 7 + 1)) as u64
+}
+pub fn as_chunks_tail(n: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    let (p, rest) = x.as_chunks::<4>();
+    (p.len() * 100 + rest.len() + rest.first().copied().unwrap_or(0) as usize) as u64
+}
+pub fn as_chunks_direct_rest(n: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    let rest = x.as_chunks::<4>().1;
+    (rest.len() * 100 + rest.first().copied().unwrap_or(0) as usize) as u64
+}
+pub fn as_chunks_direct_read(n: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    let len = x.as_chunks::<4>().0.len() as u64;
+    let at = if len > 1 { x.as_chunks::<4>().0[1][1] as u64 } else { 0 };
+    len * 100 + at
+}
 pub fn windows_sum(n: u32) -> u64 {
     let x = data((n % 1000) as usize);
     x.windows(3).step_by(2).map(|w| w[0] as u64 + w[2] as u64).sum()
@@ -1936,10 +1980,45 @@ pub fn zip_grouped(n: u32) -> u64 {
     let b = data((n.wrapping_add(3) % 100) as usize);
     a.chunks_exact(3).step_by(2).zip(b.chunks_exact(2).rev()).map(|(x, y)| x[0] as u64 + y[0] as u64).sum()
 }
+pub fn split_empty_pattern(n: u32) -> u64 {
+    let text = if n % 2 == 0 { "aé" } else { "" };
+    text.split("").map(|x| x.len() as u64 * 10 + x.bytes().next().unwrap_or(0) as u64).sum()
+}
+pub fn split_multibyte_pattern(n: u32) -> u64 {
+    let text = if n % 2 == 0 { "aébxé" } else { "é" };
+    text.split("é").map(|x| x.len() as u64).sum()
+}
 pub fn split_store_lines(n: u32) -> u64 {
     let text = "a\\nbb\\nccc";
     let mut stored = Vec::new();
     for line in text.split('\\n') { stored.push(line); }
+    stored.len() as u64 + stored[(n % 3) as usize].len() as u64
+}
+pub fn split_rebind_store_lines(n: u32) -> u64 {
+    let text = "a\\nbb\\nccc";
+    let mut stored = Vec::new();
+    for line in text.split('\\n') {
+        let row = line;
+        stored.push(row);
+    }
+    stored.len() as u64 + stored[(n % 3) as usize].len() as u64
+}
+pub fn split_branch_store_lines(n: u32) -> u64 {
+    let text = "a\\nbb\\nccc";
+    let mut stored = Vec::new();
+    for line in text.split('\\n') {
+        let row = if line.len() > 1 { line } else { line };
+        stored.push(row);
+    }
+    stored.len() as u64 + stored[(n % 3) as usize].len() as u64
+}
+pub fn split_mixed_store_lines(n: u32) -> u64 {
+    let text = "a\\nbb\\nccc";
+    let mut stored = Vec::new();
+    for line in text.split('\\n') {
+        let row = if line.len() > 1 { line } else { "z" };
+        stored.push(row);
+    }
     stored.len() as u64 + stored[(n % 3) as usize].len() as u64
 }
 pub fn zip_map_left(n: u32) -> u64 {
@@ -2020,10 +2099,18 @@ fn zero_windows(n: u32) -> usize {
     let x = data((n % 32) as usize);
     x.windows(0).count()
 }
+fn zero_as_chunks_direct_step(n: u32) -> usize {
+    let x = data((n % 32) as usize);
+    byte_size(x.as_chunks::<4>().0.iter().step_by(0))
+}
+fn as_chunks_oob(n: u32) -> u8 {
+    let x = data((n % 8) as usize);
+    x.as_chunks::<4>().0[1][0]
+}
 """)
         port = self.root / "port"
         report, _ = self.translate(source, port, "--verify", "--edges", "--count", "8")
-        self.assertEqual(report["verified_samples"], 208)
+        self.assertEqual(report["verified_samples"], 304)
         code = (port / "port.blood").read_text()
         body = code.split("pub fn rev_temporary", 1)[1].split("pub fn reversed", 1)[0]
         self.assertNotIn("temporary_vec(n)[", body)
@@ -2037,10 +2124,35 @@ test "zero step_by" { let ignored = zero_step(8) }
 test "zero chunks" { let ignored = zero_chunks(8) }
 test "zero chunks_exact" { let ignored = zero_exact(8) }
 test "zero windows" { let ignored = zero_windows(8) }
+test "zero direct as_chunks step" { let ignored = zero_as_chunks_direct_step(8) }
+test "direct as_chunks out of bounds" { let ignored = as_chunks_oob(2) }
 """)
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("passed=1 failed=4", result.stdout + result.stderr)
+        self.assertIn("passed=1 failed=6", result.stdout + result.stderr)
+
+    def test_split_rows_read_without_text_copies(self):
+        source = self.root / "split_read.rs"
+        source.write_text("""
+pub fn read_rows(text: &str) -> usize {
+    let mut total = 0;
+    for line in text.split('\\n') {
+        total += line.len() * 10 + line.as_bytes().first().copied().unwrap_or(0) as usize;
+    }
+    total
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port)
+        self.assertIsNone(items["read_rows"]["todo"])
+        body = (port / "port.blood").read_text().split("pub fn read_rows", 1)[1]
+        self.assertNotIn("to_owned()", body)
+        self.assertNotIn("baPart8).clone()", body)
+        (port / "split_read_test.blood").write_text("""namespace baport
+test "read split rows" { assert read_rows("a\nbb\n") == 225 }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_unobservable_copy_elision(self):
         source = self.root / "copy_elision.rs"
@@ -2103,6 +2215,7 @@ pub fn filtered(x: u32) -> u32 {
     seen * 100 + count as u32
 }
 fn generic<T: Copy>(x: &[T]) -> Vec<T> { x.to_vec() }
+fn generic_index_push<T: Copy>(x: &[T]) -> Vec<T> { let mut out = Vec::new(); out.push(x[0]); out }
 fn strings(x: &[String]) -> Vec<String> { x.to_vec() }
 struct Data([u32; 2]);
 impl std::ops::Deref for Data {
@@ -2115,6 +2228,7 @@ fn custom(x: Data) -> Vec<u32> { x.to_vec() }
         self.assertCountEqual(report["verified_symbols"], ["copies", "skipped", "filtered"])
         self.assertEqual(report["verified_samples"], 96)
         self.assertIsNone(items["generic"]["todo"])
+        self.assertIsNone(items["generic_index_push"]["todo"])
         for name in ["strings", "custom"]:
             self.assertIn("to_vec", items[name]["todo"])
 
@@ -2433,6 +2547,9 @@ pub fn total(xs: impl Iterator<Item = u32>) -> u32 { let mut n = 0; for (i, x) i
 pub fn first(xs: impl Iterator<Item = u32>) -> u32 { for x in xs { return x; } 0 }
 pub fn size<'a>(xs: impl ExactSizeIterator<Item = &'a [u8; 4]>) -> usize { let n = xs.len(); let mut t = 0; for p in xs { t += p[1] as usize; } n * 1000 + t }
 pub fn chunks(v: &[u8], step: usize) -> usize { let (p, _) = v.as_chunks::<4>(); size(p.iter().step_by(step)) }
+pub fn chunks_direct(v: &[u8], step: usize) -> usize { size(v.as_chunks::<4>().0.iter().step_by(step)) }
+pub fn chunks_len(v: &[u8]) -> usize { v.as_chunks::<4>().0.len() }
+pub fn chunk_at(v: &[u8], i: usize) -> usize { v.as_chunks::<4>().0[i][1] as usize }
 pub fn mapped(v: &[u32]) -> u32 { total(v.iter().map(|x| x * 2)) }
 pub fn early(v: &[u32]) -> u32 { first(v.iter().map(|x| 10 / x)) }
 pub fn plain(v: &[u32]) -> u32 { first(v.iter().copied()) + total(v.iter().copied()) }
@@ -2453,6 +2570,10 @@ pub fn then(b: i64, n: &mut i64) -> Option<i64> { (b > 2).then(|| { *n += 1; 10 
             "some": "borrowed iterator parameter",
             "alt": "pattern",
         })
+        generated = (port / "port.blood").read_text()
+        self.assertIn("baChunksLen", generated)
+        self.assertNotIn("while baBytes", generated)
+        self.assertIn("baChunkValue", generated)
         (port / "stream_test.blood").write_text("""namespace baport
 test "iterator parameters" {
     let v: Vec<u32> = [5, 2, 3]
@@ -2460,8 +2581,10 @@ test "iterator parameters" {
     assert mapped(v) == 36 && mapped(none) == 0 && plain(v) == 23 && plain(none) == 0
     let b: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     assert chunks(b, 1) == 3018 && chunks(b, 2) == 2012 && chunks(b, 9) == 1002
+    assert chunks_direct(b, 1) == 3018 && chunks_direct(b, 2) == 2012 && chunks_direct(b, 9) == 1002
+    assert chunks_len(b) == 3 && chunk_at(b, 1) == 6 && chunk_at(b, 2) == 10
     let few: Vec<u8> = [1, 2, 3]
-    assert chunks(few, 1) == 0
+    assert chunks(few, 1) == 0 && chunks_direct(few, 1) == 0 && chunks_len(few) == 0
     assert up(7, 2) == 4 && up(8, 2) == 4 && up(0, 3) == 0 && up(18446744073709551615, 2) == 9223372036854775808
     assert arr(Option<[u16; 2]>.Some([4, 5])) == 45 && arr(Option<[u16; 2]>.None) == 9
     assert arrm(Option<[u16; 2]>.Some([4, 5])) == 4 && arrm(Option<[u16; 2]>.Some([3, 5])) == 105 && arrm(Option<[u16; 2]>.None) == 0

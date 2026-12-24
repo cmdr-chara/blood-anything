@@ -183,15 +183,27 @@ const STRIP_SUFFIX: &str = "fn baStripSuffix(s: str, by: str) -> Option<str> {
     if s.ends_with(by) { .Some((s[0..s.len() - by.len()]).clone()) } else { .None }
 }";
 
-const SPLIT: &str = "fn baSplit(s: str, by: str) -> Vec<str> {
-    let parts: Vec<str> = []
+const SPLIT: &str = "fn baSplit(s: str, by: str) -> Vec<view str> {
+    let parts: Vec<view str> = []
+    if by.len() == 0 {
+        parts.push(move s[0..0])
+        let at: u64 = 0
+        let bytes: [u8] = s
+        while at < s.len() {
+            let width: u64 = if bytes[at] < 128 { 1 } else if bytes[at] < 224 { 2 } else if bytes[at] < 240 { 3 } else { 4 }
+            parts.push(move s[at..at + width])
+            at += width
+        }
+        parts.push(move s[s.len()..])
+        return parts
+    }
     let at: u64 = 0
     while at <= s.len() {
         let next: u64 = match (try s.find_from(by, at)) { .Ok(i) => i, .Err(_) => break }
-        parts.push((s[at..next]).clone())
+        parts.push(move s[at..next])
         at = next + by.len()
     }
-    parts.push((s[at..]).clone())
+    parts.push(move s[at..])
     parts
 }";
 

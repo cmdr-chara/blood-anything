@@ -2687,6 +2687,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if args.is_empty() && matches!(name, "len" | "is_empty") {
+            if let Some((_, view)) = self.array_chunks_local(receiver) {
+                return Ok(if name == "len" {
+                    view.len
+                } else {
+                    format!("{} == 0", view.len)
+                });
+            }
+            if let Some((base, width, _, _)) = self.direct_array_chunks_parts(receiver) {
+                let len = format!("({}).len() / {width}", self.expr(base)?);
+                return Ok(if name == "len" {
+                    len
+                } else {
+                    format!("{len} == 0")
+                });
+            }
+        }
         if matches!(
             self.check.expr_ty_adjusted(receiver).kind(),
             ty::Ref(_, _, hir::Mutability::Mut)
@@ -4389,13 +4406,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         if vector
             && name == "push"
             && let [item] = args
-            && matches!(self.check.expr_ty(item).kind(), ty::Param(_))
         {
-            // A generic value read through a view needs an owned Copy for push.
-            if !self.program.types.is_copy(self.check.expr_ty(item)) {
-                return Ok(format!("{recv}.push({})", self.expr(item)?));
-            }
-            return Ok(format!("{recv}.push(({}).clone())", self.expr(item)?));
+            // Push keeps the value. A Rust shared string/slice therefore needs
+            // its snapshot copy, while an already owned value moves unchanged.
+            let value = if matches!(self.check.expr_ty(item).kind(), ty::Param(_))
+                && self.program.types.is_copy(self.check.expr_ty(item))
+            {
+                // A Copy generic read through a Blood view still needs an
+                // owned element for the vector to keep.
+                format!("({}).clone()", self.expr(item)?)
+            } else {
+                self.value(item)?
+            };
+            return Ok(format!("{recv}.push({value})"));
         }
         let values = args
             .iter()

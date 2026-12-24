@@ -111,6 +111,14 @@ struct SealedPosition {
     construction_len: usize,
 }
 
+#[derive(Clone)]
+struct ArrayChunks {
+    source: String,
+    len: String,
+    width: u64,
+    array_ty: String,
+}
+
 pub struct Lower<'a, 'tcx> {
     program: &'a Program<'tcx>,
     tcx: TyCtxt<'tcx>,
@@ -130,6 +138,9 @@ pub struct Lower<'a, 'tcx> {
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     pipeline_positions: HashMap<String, PipelinePosition>,
     sealed_positions: HashMap<String, SealedPosition>,
+    array_chunks: HashMap<hir::HirId, ArrayChunks>,
+    text_views: HashSet<String>,
+    own_text_views: bool,
     writebacks: Vec<ActiveWriteback>,
     suppress_box_copy: bool,
     in_closure: bool,
@@ -296,6 +307,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             lazy_iterators: HashMap::new(),
             pipeline_positions: HashMap::new(),
             sealed_positions: HashMap::new(),
+            array_chunks: HashMap::new(),
+            text_views: HashSet::new(),
+            own_text_views: false,
             writebacks: Vec::new(),
             suppress_box_copy: false,
             calls: Vec::new(),
@@ -660,11 +674,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let PatKind::Tuple([chunks, rest], dots) = pat.kind else {
             return Ok(false);
         };
-        let (PatKind::Binding(hir::BindingMode::NONE, key, _, None), PatKind::Wild, None) =
-            (chunks.kind, rest.kind, dots.as_opt_usize())
-        else {
-            return Ok(false);
+        let chunk_key = match chunks.kind {
+            PatKind::Wild => None,
+            PatKind::Binding(hir::BindingMode::NONE, key, _, None) => Some(key),
+            _ => return Ok(false),
         };
+        if dots.as_opt_usize().is_some() {
+            return Ok(false);
+        }
+        let rest_key = match rest.kind {
+            PatKind::Wild => None,
+            PatKind::Binding(hir::BindingMode::NONE, key, _, None) => Some(key),
+            _ => return Ok(false),
+        };
+        if chunk_key.is_none() && rest_key.is_none() {
+            return Ok(false);
+        }
         let ty::Slice(chunk) = self.check.pat_ty(chunks).peel_refs().kind() else {
             return Ok(false);
         };
@@ -676,24 +701,210 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(false);
         }
         let n = init.hir_id.local_id.as_u32();
-        let [source, at] = ["baBytes", "baAt"].map(|x| self.unique_local(format!("{x}{n}")));
-        let name = self.local_name(key);
+        let source = self.unique_local(format!("baBytes{n}"));
+        let len = self.unique_local(format!("baChunksLen{n}"));
         lines.push(format!(
             "let {source}: [{}] = {}",
             self.ty(*element)?,
             self.expr(receiver)?
         ));
-        lines.push(format!("let {name}: Vec<{}> = []", self.ty(*chunk)?));
-        lines.push(format!("let {at}: u64 = 0"));
-        let parts = (0..size)
-            .map(|i| format!("{source}[{at} + {i}]"))
+        lines.push(format!("let {len}: u64 = {source}.len() / {size}"));
+        if let Some(rest_key) = rest_key {
+            let rest_name = self.local_name(rest_key);
+            lines.push(format!(
+                "let {rest_name}: [{}] = {source}[{len} * {size}..]",
+                self.ty(*element)?
+            ));
+            self.bindings.insert(rest_key, rest_name);
+        }
+        if let Some(key) = chunk_key {
+            self.array_chunks.insert(
+                key,
+                ArrayChunks {
+                    source,
+                    len,
+                    width: size,
+                    array_ty: self.ty(*chunk)?,
+                },
+            );
+        }
+        Ok(true)
+    }
+
+    fn direct_array_chunks_parts(
+        &self,
+        expr: &Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, u64, Ty<'tcx>, Ty<'tcx>)> {
+        let E::Field(as_chunks, index) = expr.kind else {
+            return None;
+        };
+        if index.as_str() != "0" {
+            return None;
+        }
+        let E::MethodCall(_, base, [], _) = as_chunks.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(as_chunks.hir_id)?;
+        if self.tcx.crate_name(id.krate).as_str() != "core"
+            || self.tcx.item_name(id).as_str() != "as_chunks"
+        {
+            return None;
+        }
+        let ty::Slice(chunk) = self.check.expr_ty(expr).peel_refs().kind() else {
+            return None;
+        };
+        let ty::Array(element, size) = chunk.kind() else {
+            return None;
+        };
+        let size = size.try_to_target_usize(self.tcx)?;
+        if size == 0 || size > 64 || scalar_default(*element).is_none() || wide_int(*element) {
+            return None;
+        }
+        Some((base, size, *element, *chunk))
+    }
+
+    fn direct_array_chunks_rest_parts(
+        &self,
+        expr: &Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, u64, Ty<'tcx>)> {
+        let E::Field(as_chunks, index) = expr.kind else {
+            return None;
+        };
+        if index.as_str() != "1" {
+            return None;
+        }
+        let E::MethodCall(_, base, [], _) = as_chunks.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(as_chunks.hir_id)?;
+        if self.tcx.crate_name(id.krate).as_str() != "core"
+            || self.tcx.item_name(id).as_str() != "as_chunks"
+        {
+            return None;
+        }
+        let ty::Slice(element) = self.check.expr_ty(expr).peel_refs().kind() else {
+            return None;
+        };
+        let ty::Tuple(fields) = self.check.expr_ty(as_chunks).peel_refs().kind() else {
+            return None;
+        };
+        let ty::Slice(chunk) = fields[0].peel_refs().kind() else {
+            return None;
+        };
+        let ty::Array(_, size) = chunk.kind() else {
+            return None;
+        };
+        let size = size.try_to_target_usize(self.tcx)?;
+        if size == 0 || size > 64 || scalar_default(*element).is_none() || wide_int(*element) {
+            return None;
+        }
+        Some((base, size, *element))
+    }
+
+    fn text_view_local(&self, key: hir::HirId) -> bool {
+        let name = self
+            .bindings
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| self.local_name(key));
+        self.text_views.contains(&name)
+    }
+
+    fn text_view_expr(&self, expr: &Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Path(path) => {
+                let Res::Local(key) = self.check.qpath_res(&path, expr.hir_id) else {
+                    return false;
+                };
+                self.text_view_local(key)
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => self.text_view_expr(inner),
+            E::Block(block, _) => block.expr.is_some_and(|tail| self.text_view_expr(tail)),
+            E::If(_, yes, no) => {
+                self.text_view_expr(yes) && no.is_some_and(|no| self.text_view_expr(no))
+            }
+            E::Match(_, arms, _) => {
+                !arms.is_empty() && arms.iter().all(|arm| self.text_view_expr(arm.body))
+            }
+            _ => false,
+        }
+    }
+
+    fn contains_text_view(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        struct Scan<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            found: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, '_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if self.lower.text_view_expr(e) {
+                    self.found = true;
+                    return;
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let mut scan = Scan {
+            lower: self,
+            found: self.text_view_expr(expr),
+        };
+        if !scan.found {
+            intravisit::walk_expr(&mut scan, expr);
+        }
+        scan.found
+    }
+
+    fn owned_text_expr(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if !self.contains_text_view(expr) {
+            return self.expr(expr);
+        }
+        let old = self.own_text_views;
+        self.own_text_views = true;
+        let result = self.expr(expr);
+        self.own_text_views = old;
+        result
+    }
+
+    fn array_chunks_local(&self, expr: &Expr<'tcx>) -> Option<(hir::HirId, ArrayChunks)> {
+        let E::Path(path) = expr.kind else {
+            return None;
+        };
+        let Res::Local(key) = self.check.qpath_res(&path, expr.hir_id) else {
+            return None;
+        };
+        let view = self.array_chunks.get(&key)?.clone();
+        Some((key, view))
+    }
+
+    fn array_chunk_value(&self, view: &ArrayChunks, index: &str) -> String {
+        let parts = (0..view.width)
+            .map(|i| format!("{}[({index}) * {} + {i}]", view.source, view.width))
             .collect::<Vec<_>>()
             .join(", ");
+        format!("[{parts}]")
+    }
+
+    // Unsupported uses can still observe only immutable scalar data. Copy at
+    // the point of use; optimized len/index/iteration intercepts avoid this.
+    fn materialize_array_chunks(&mut self, key: hir::HirId, use_id: hir::HirId) -> Code {
+        let Some(view) = self.array_chunks.get(&key).cloned() else {
+            return Err("array chunks view".into());
+        };
+        let n = use_id.local_id.as_u32();
+        let items = self.unique_local(format!("baChunksItems{n}"));
+        let at = self.unique_local(format!("baChunksAt{n}"));
+        let mut lines = vec![
+            format!("let {items}: Vec<{}> = []", view.array_ty),
+            format!("let {at}: u64 = 0"),
+        ];
+        let value = self.array_chunk_value(&view, &at);
         lines.push(format!(
-            "while {source}.len() - {at} >= {size} {}",
-            block(&[format!("{name}.push([{parts}])"), format!("{at} += {size}")])
+            "while {at} < {} {}",
+            view.len,
+            block(&[format!("{items}.push({value})"), format!("{at} += 1")])
         ));
-        Ok(true)
+        lines.push(items);
+        Ok(block(&lines))
     }
 
     // A derived Default builds each field from its own Default.
@@ -3643,11 +3854,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         && let Some(init) = local.init
                         && local.els.is_none()
                     {
-                        lines.push(format!(
-                            "let {}: str = ({}).clone()",
-                            self.local_name(key),
-                            self.expr(init)?
-                        ));
+                        let text = if self.contains_text_view(init) {
+                            self.owned_text_expr(init)?
+                        } else {
+                            format!("({}).clone()", self.expr(init)?)
+                        };
+                        lines.push(format!("let {}: str = {text}", self.local_name(key)));
                         continue;
                     }
                     if ty.is_ref()
@@ -3700,10 +3912,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         // A shared str cannot observe writes. Materialize the
                         // text once, even if the initializer calls a getter.
                         if crate::types::shared_str(ty) {
-                            lines.push(format!(
-                                "let {}: str = ({value}).clone()",
-                                self.local_name(key)
-                            ));
+                            let text = if self.contains_text_view(init) {
+                                self.owned_text_expr(init)?
+                            } else {
+                                format!("({value}).clone()")
+                            };
+                            lines.push(format!("let {}: str = {text}", self.local_name(key)));
                             continue;
                         }
                         let place = match init.kind {
@@ -3861,11 +4075,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             Res::Local(id) if self.local_closures.contains_key(&id) => {
                 Err("escaping closure".into())
             }
-            Res::Local(id) => Ok(self
-                .bindings
-                .get(&id)
-                .cloned()
-                .unwrap_or_else(|| self.local_name(id))),
+            Res::Local(id) if self.array_chunks.contains_key(&id) => {
+                self.materialize_array_chunks(id, e.hir_id)
+            }
+            Res::Local(id) => {
+                let name = self
+                    .bindings
+                    .get(&id)
+                    .cloned()
+                    .unwrap_or_else(|| self.local_name(id));
+                if self.own_text_views && self.text_view_local(id) {
+                    Ok(format!("({name}).to_owned()"))
+                } else {
+                    Ok(name)
+                }
+            }
             Res::Def(hir::def::DefKind::Ctor(..), id) => {
                 if self.check.expr_ty(e).is_phantom_data() {
                     return Ok("()".into());
@@ -3897,6 +4121,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // A read parameter in Blood is a view. Explicitly copy generic
     // aggregates before storing them or taking ownership of a match payload.
     fn value(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if self.contains_text_view(e) {
+            return self.owned_text_expr(e);
+        }
         let code = self.expr(e)?;
         if self
             .program
@@ -4726,6 +4953,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(block(&lines))
             }
             E::Field(x, field) => {
+                if let Some((base, width, element)) = self.direct_array_chunks_rest_parts(e) {
+                    let n = e.hir_id.local_id.as_u32();
+                    let source = self.unique_local(format!("baDirectRest{n}"));
+                    let len = self.unique_local(format!("baDirectRestLen{n}"));
+                    return Ok(block(&[
+                        format!(
+                            "let {source}: [{}] = {}",
+                            self.ty(element)?,
+                            self.expr(base)?
+                        ),
+                        format!("let {len}: u64 = {source}.len() / {width}"),
+                        format!("{source}[{len} * {width}..]"),
+                    ]));
+                }
                 let name = if matches!(
                     self.check.expr_ty_adjusted(x).peel_refs().kind(),
                     ty::Tuple(_)
@@ -4761,6 +5002,40 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
             }
             E::Index(x, index, _) => {
+                if let Some((_, view)) = self.array_chunks_local(x) {
+                    let at =
+                        self.unique_local(format!("baChunkAt{}", index.hir_id.local_id.as_u32()));
+                    let value = self.array_chunk_value(&view, &at);
+                    return Ok(block(&[
+                        format!("let {at}: u64 = {}", self.expr(index)?),
+                        format!("assert {at} < {}", view.len),
+                        value,
+                    ]));
+                }
+                if let Some((base, width, element, _)) = self.direct_array_chunks_parts(x) {
+                    let n = index.hir_id.local_id.as_u32();
+                    let source = self.unique_local(format!("baDirectChunks{n}"));
+                    let len = self.unique_local(format!("baDirectChunksLen{n}"));
+                    let at = self.unique_local(format!("baChunkAt{n}"));
+                    let view = ArrayChunks {
+                        source: source.clone(),
+                        len: len.clone(),
+                        width,
+                        array_ty: String::new(),
+                    };
+                    let value = self.array_chunk_value(&view, &at);
+                    return Ok(block(&[
+                        format!(
+                            "let {source}: [{}] = {}",
+                            self.ty(element)?,
+                            self.expr(base)?
+                        ),
+                        format!("let {len}: u64 = {source}.len() / {width}"),
+                        format!("let {at}: u64 = {}", self.expr(index)?),
+                        format!("assert {at} < {len}"),
+                        value,
+                    ]));
+                }
                 let container = self.check.expr_ty(x).peel_refs();
                 if self.program.types.hash_map(container) || self.program.types.hash_set(container)
                 {

@@ -776,8 +776,75 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(parts) = self.text_parts(id, recv, args, setup)? {
                 let part = self.unique_local(format!("baPart{}", x.hir_id.local_id.as_u32()));
                 steps.push(format!("let {part} = {item}"));
+                self.text_views.insert(part.clone());
                 *item = part;
                 return Ok((format!("move {parts}"), false));
+            }
+            if matches!(op.as_str(), "iter" | "into_iter")
+                && args.is_empty()
+                && let Some((base, width, element, chunk)) = self.direct_array_chunks_parts(recv)
+            {
+                let n = x.hir_id.local_id.as_u32();
+                let source_name = self.unique_local(format!("baDirectChunks{n}"));
+                let len = self.unique_local(format!("baDirectChunksLen{n}"));
+                setup.push(format!(
+                    "let {source_name}: [{}] = {}",
+                    self.ty(element)?,
+                    self.expr(base)?
+                ));
+                setup.push(format!("let {len}: u64 = {source_name}.len() / {width}"));
+                let token = self.unique_local(format!("baChunkIndex{n}"));
+                let value = self.unique_local(format!("baChunkValue{n}"));
+                let view = ArrayChunks {
+                    source: source_name,
+                    len: len.clone(),
+                    width,
+                    array_ty: self.ty(chunk)?,
+                };
+                let ordinal = item.clone();
+                steps.push(format!(
+                    "let {value}: {} = {}",
+                    view.array_ty,
+                    self.array_chunk_value(&view, &token)
+                ));
+                *item = value;
+                let indexed = format!("0..{len}");
+                self.pipeline_positions.insert(
+                    indexed.clone(),
+                    PipelinePosition {
+                        len,
+                        ops: Vec::new(),
+                        token,
+                        ordinal,
+                    },
+                );
+                return Ok((indexed, false));
+            }
+            if matches!(op.as_str(), "iter" | "into_iter")
+                && args.is_empty()
+                && let Some((_, view)) = self.array_chunks_local(recv)
+            {
+                let n = x.hir_id.local_id.as_u32();
+                let token = self.unique_local(format!("baChunkIndex{n}"));
+                let value = self.unique_local(format!("baChunkValue{n}"));
+                let ordinal = item.clone();
+                steps.push(format!(
+                    "let {value}: {} = {}",
+                    view.array_ty,
+                    self.array_chunk_value(&view, &token)
+                ));
+                *item = value;
+                let indexed = format!("0..{}", view.len);
+                self.pipeline_positions.insert(
+                    indexed.clone(),
+                    PipelinePosition {
+                        len: view.len,
+                        ops: Vec::new(),
+                        token,
+                        ordinal,
+                    },
+                );
+                return Ok((indexed, false));
             }
             if !id.is_local()
                 && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")
