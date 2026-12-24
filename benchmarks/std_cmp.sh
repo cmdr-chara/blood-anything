@@ -31,6 +31,11 @@
 #                       cannot compile outside the crate, so Vec<String> fields stand in;
 #                       the compared logic (String::from(variant), constructor, len) is exact.
 #   bresenham_probe.rs  imageproc/src/drawing/line.rs     struct BresenhamLineIter + impl new
+#   subslice_probe.rs   hand-shaped shapes: v[a..b]/v[..b]/v[a..] copy_from_slice,
+#                       subslice sort, sort_unstable, sort of &str, fill, slice::swap
+#   sha1schedule_probe.rs  Rust/src/hashing/sha1.rs         fn schedule verbatim
+#   grundy_probe.rs     Rust/src/math/sprague_grundy_theorem.rs  calculate_grundy_number verbatim
+#   dutch_probe.rs      Rust/src/sorting/dutch_national_flag_sort.rs  verbatim incl. Colors
 #
 # Scaffolding deviations from the crate context, all outside the compared bodies:
 #   - salsa probe renames nothing: each cipher probe is a separate file so the

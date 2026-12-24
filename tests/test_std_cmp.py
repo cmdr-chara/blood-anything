@@ -40,6 +40,22 @@ CASES = {
         "serialize_tuple_variant/serialize_struct_variant",
     ),
     "bresenham_probe.rs": (["bresenham_new_check"], "BresenhamLineIter::new"),
+    "subslice_probe.rs": (
+        [
+            "copy_sub",
+            "copy_sub_to",
+            "copy_sub_from",
+            "sort_sub",
+            "sort_unstable_check",
+            "sort_strs",
+            "fill_check",
+            "swap_check",
+        ],
+        "subslice copy/sort/fill/swap shapes",
+    ),
+    "sha1schedule_probe.rs": (["schedule_check"], "sha1 schedule (w[..16].copy_from_slice)"),
+    "grundy_probe.rs": (["grundy_check"], "calculate_grundy_number (sort_unstable)"),
+    "dutch_probe.rs": (["dutch_check"], "dutch_national_flag_sort (slice::swap)"),
 }
 
 

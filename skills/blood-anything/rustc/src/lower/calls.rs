@@ -2916,15 +2916,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Ok(block(&lines));
         }
-        // slice::sort on primitive elements: equal elements are
-        // indistinguishable, so stability is unobservable and any correct
-        // sort is exact.
-        if name == "sort"
+        // slice::sort/sort_unstable on primitive elements: equal elements
+        // are indistinguishable, so stability is unobservable and any correct
+        // sort is exact. `&str` elements compare by value in both languages.
+        if matches!(name, "sort" | "sort_unstable")
             && args.is_empty()
             && !id.is_local()
             && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc")
             && tcx.trait_of_assoc(id).is_none()
-            && tcx.item_name(id).as_str() == "sort"
+            && matches!(tcx.item_name(id).as_str(), "sort" | "sort_unstable")
             && tcx.impl_of_assoc(id).is_some_and(|imp| {
                 tcx.type_of(imp)
                     .instantiate_identity()
@@ -2943,11 +2943,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             let scalar = elem.is_numeric() && !wide_int(elem)
                 || elem.is_bool()
                 || elem.is_char()
-                || elem.is_str();
+                || elem.peel_refs().is_str();
             if !scalar {
                 return Err("sort of a non-scalar element".into());
             }
             let mut lines = Vec::new();
+            if let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? {
+                // A Blood slice view is shared, so the ordered copy is
+                // written back element by element. Scalars copy bitwise, and
+                // the bounds have already been asserted above.
+                let suffix = e.hir_id.local_id.as_u32();
+                let tmp = self.unique_local(format!("baSortTmp{suffix}"));
+                let at = self.unique_local(format!("baSortAt{suffix}"));
+                lines.push(format!(
+                    "let {tmp}: Vec<{}> = {base}[{start}..{end}].to_vec()",
+                    self.ty(elem)?
+                ));
+                lines.push(format!("{tmp}.sort()"));
+                lines.push(format!("let {at}: u64 = 0"));
+                lines.push(format!(
+                    "while {at} < {tmp}.len() {{ {base}[{start} + {at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
+                ));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
             let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
                 return Err("sort of a non-place".into());
             };
@@ -2962,8 +2981,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.inherent_slice_method(id, &["copy_from_slice"])
         {
             let mut lines = Vec::new();
-            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
-                return Err("copy_from_slice of a non-place".into());
+            // A subslice destination evaluates its bounds and panics before
+            // the source argument, so the destination is resolved first.
+            let subslice = self.subslice_dest(receiver, &mut lines)?;
+            let place = if subslice.is_none() {
+                match self.exclusive_place(receiver, &mut lines)? {
+                    Some(place) => Some(place),
+                    None => return Err("copy_from_slice of a non-place".into()),
+                }
+            } else {
+                None
             };
             let suffix = e.hir_id.local_id.as_u32();
             let src = self.unique_local(format!("baCopySrc{suffix}"));
@@ -2989,10 +3016,96 @@ impl<'tcx> Lower<'_, 'tcx> {
                 source_expr = base;
             }
             lines.push(format!("let {src} = {}", self.expr(source_expr)?));
+            if let Some((base, start, end)) = &subslice {
+                lines.push(format!("assert {src}.len() == ({end} - {start})"));
+                lines.push(format!("let {at}: u64 = 0"));
+                lines.push(format!(
+                    "while {at} < {src}.len() {{ {base}[{start} + {at}] = {src}[{at}].clone(); {at} = {at} + 1 }}"
+                ));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            let Some(place) = place else {
+                return Err("copy_from_slice of a non-place".into());
+            };
             lines.push(format!("assert {src}.len() == {place}.len()"));
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
                 "while {at} < {src}.len() {{ {place}[{at}] = {src}[{at}].clone(); {at} = {at} + 1 }}"
+            ));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
+        // slice::fill with a scalar: Clone of a scalar copies bitwise, and
+        // the value is evaluated once before any write, as in Rust.
+        if name == "fill"
+            && let [value] = args
+            && self.inherent_slice_method(id, &["fill"])
+        {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            let elem = match receiver_ty.kind() {
+                ty::Slice(elem) | ty::Array(elem, _) => *elem,
+                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                    params.type_at(0)
+                }
+                _ => return Err("fill receiver".into()),
+            };
+            if !elem.is_numeric() && !elem.is_bool() && !elem.is_char() || wide_int(elem) {
+                return Err("fill of a non-scalar element".into());
+            }
+            let mut lines = Vec::new();
+            let subslice = self.subslice_dest(receiver, &mut lines)?;
+            let place = if subslice.is_none() {
+                match self.exclusive_place(receiver, &mut lines)? {
+                    Some(place) => Some(place),
+                    None => return Err("fill of a non-place".into()),
+                }
+            } else {
+                None
+            };
+            let suffix = e.hir_id.local_id.as_u32();
+            let held = self.unique_local(format!("baFillValue{suffix}"));
+            let at = self.unique_local(format!("baFillAt{suffix}"));
+            lines.push(format!(
+                "let {held}: {} = {}",
+                self.ty(elem)?,
+                self.expr(value)?
+            ));
+            lines.push(format!("let {at}: u64 = 0"));
+            if let Some((base, start, end)) = &subslice {
+                lines.push(format!(
+                    "while {start} + {at} < {end} {{ {base}[{start} + {at}] = {held}.clone(); {at} = {at} + 1 }}"
+                ));
+            } else {
+                let place = place.unwrap();
+                lines.push(format!(
+                    "while {at} < {place}.len() {{ {place}[{at}] = {held}.clone(); {at} = {at} + 1 }}"
+                ));
+            }
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
+        // slice::swap is native in Blood with the same bounds trap.
+        if name == "swap"
+            && let [first, second] = args
+            && self.inherent_slice_method(id, &["swap"])
+        {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            if !matches!(receiver_ty.kind(), ty::Slice(_) | ty::Array(..))
+                && !receiver_ty
+                    .ty_adt_def()
+                    .is_some_and(|d| tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did()))
+            {
+                return Err("swap receiver".into());
+            }
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("swap of a non-place".into());
+            };
+            lines.push(format!(
+                "{place}.swap({}, {})",
+                self.expr(first)?,
+                self.expr(second)?
             ));
             lines.push("()".into());
             return Ok(block(&lines));

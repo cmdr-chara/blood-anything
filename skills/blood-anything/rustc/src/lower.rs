@@ -473,6 +473,103 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // `v[a..b]` as a mutable destination: evaluates the bounds once in the
+    // range's written order and asserts the same limits Rust panics on,
+    // before any argument of the enclosing call is evaluated. Returns the
+    // base place and the start/end temporaries.
+    fn subslice_dest(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<(String, String, String)>, String> {
+        let mut target = expr;
+        while let E::AddrOf(_, _, inner) | E::DropTemps(inner) = target.kind {
+            target = inner;
+        }
+        let E::Index(base, index, _) = target.kind else {
+            return Ok(None);
+        };
+        if !self.partial_range(index) || self.range_full(index) {
+            return Ok(None);
+        }
+        let base_ty = self.check.expr_ty(base).peel_refs();
+        if !matches!(base_ty.kind(), ty::Slice(_) | ty::Array(..))
+            && !base_ty
+                .ty_adt_def()
+                .is_some_and(|d| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did()))
+        {
+            return Ok(None);
+        }
+        let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
+            return Ok(None);
+        };
+        let Some(base_place) = self.exclusive_place(base, lines)? else {
+            return Ok(None);
+        };
+        let n = index.hir_id.local_id.as_u32();
+        let start = self.unique_local(format!("baDsStart{n}"));
+        let end = self.unique_local(format!("baDsEnd{n}"));
+        let mut have_start = false;
+        let mut have_end = false;
+        // Rust evaluates the bound expressions in the order they are written.
+        // Only the canonical order is accepted; a reversed construction stays
+        // a TODO rather than reordering effects.
+        let ordered = fields
+            .iter()
+            .map(|f| f.ident.name.as_str())
+            .collect::<Vec<_>>();
+        let canonical: &[&str] = match ordered.as_slice() {
+            ["start", "end"] => &["start", "end"],
+            ["start"] => &["start"],
+            ["end"] => &["end"],
+            _ => return Ok(None),
+        };
+        if ordered != canonical {
+            return Ok(None);
+        }
+        // Inclusive ends need end < len rather than end <= len and an
+        // overflow-free increment; keep the rare shape a TODO.
+        use crate::LangItem::{Range, RangeFrom, RangeTo};
+        let Some(range_def) = self.check.expr_ty(index).ty_adt_def() else {
+            return Ok(None);
+        };
+        if ![Range, RangeFrom, RangeTo]
+            .iter()
+            .any(|&item| self.tcx.is_lang_item(range_def.did(), item))
+        {
+            return Ok(None);
+        }
+        for field in fields {
+            let value = self.expr(field.expr)?;
+            match field.ident.name.as_str() {
+                "start" => {
+                    lines.push(format!("let {start}: u64 = {value}"));
+                    have_start = true;
+                }
+                "end" => {
+                    lines.push(format!("let {end}: u64 = {value}"));
+                    have_end = true;
+                }
+                _ => return Ok(None),
+            }
+        }
+        let start_expr = if have_start {
+            start.clone()
+        } else {
+            "0u64".into()
+        };
+        let end_expr = if have_end {
+            end.clone()
+        } else {
+            format!("{base_place}.len()")
+        };
+        if have_start {
+            lines.push(format!("assert {start} <= {end_expr}"));
+        }
+        lines.push(format!("assert {end_expr} <= {base_place}.len()"));
+        Ok(Some((base_place, start_expr, end_expr)))
+    }
+
     // let (chunks, _) = slice.as_chunks::<N>(). Shared scalars cannot change
     // while the chunks are borrowed, so a grouped copy reads the same values.
     fn byte_chunks(
