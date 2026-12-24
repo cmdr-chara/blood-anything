@@ -543,7 +543,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(combined)
     }
 
-    fn order_local_reversible(&self, mut x: &'tcx Expr<'tcx>) -> bool {
+    fn order_local_source(&self, mut x: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
         if let E::Path(ref path) = x.kind
             && let Res::Local(key) = self.check.qpath_res(path, x.hir_id)
             && let Some(init) = self.lazy_iterators.get(&key)
@@ -575,14 +575,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || self.tcx.is_lang_item(def.did(), crate::LangItem::RangeInclusiveStruct)
         ) || self.direct_chars_receiver(x).is_some()
         {
-            return true;
+            return Some(x);
         }
         if let E::MethodCall(_, recv, [], _) = x.kind
             && let Some(id) = self.check.type_dependent_def_id(x.hir_id)
             && matches!(self.tcx.item_name(id).as_str(), "iter" | "into_iter")
         {
             let ty = self.check.expr_ty(recv).peel_refs();
-            return (ty.is_array()
+            let direct = (ty.is_array()
                 || ty.is_slice()
                 || ty
                     .ty_adt_def()
@@ -591,8 +591,56 @@ impl<'tcx> Lower<'_, 'tcx> {
                     self.check.expr_ty_adjusted(recv).kind(),
                     ty::Ref(_, _, hir::Mutability::Mut)
                 );
+            return direct.then_some(x);
         }
-        false
+        None
+    }
+
+    // Positional adapters over a grouped slice can be folded into the index
+    // arithmetic. The token is only materialized if the chain reaches a
+    // terminal without an intervening effectful or data-dependent adapter.
+    fn seal_positions(&mut self, source: &str, steps: &mut Vec<String>) {
+        let Some(positional) = self.pipeline_positions.remove(source) else {
+            return;
+        };
+        let mut index = positional.ordinal.clone();
+        for op in positional.ops.iter().rev() {
+            index = match op {
+                PositionOp::Step(step) => format!("({index}) * ({step})"),
+                PositionOp::Skip(count) => format!("({index}) + ({count})"),
+                PositionOp::Rev(len) => format!("({len}) - 1 - ({index})"),
+            };
+        }
+        self.sealed_positions.insert(
+            source.to_string(),
+            SealedPosition {
+                ordinal: positional.ordinal.clone(),
+                construction_len: steps.len() + 1,
+            },
+        );
+        steps.insert(0, format!("let {}: u64 = {index}", positional.token));
+    }
+
+    fn position_len(
+        &mut self,
+        source: String,
+        setup: &mut Vec<String>,
+        adapter: u32,
+        update: impl FnOnce(&str) -> (String, Option<PositionOp>),
+    ) -> (String, bool) {
+        let Some(mut positional) = self.pipeline_positions.remove(&source) else {
+            return (source, false);
+        };
+        let len = self.unique_local(format!("baPositionLen{}_{adapter}", positional.token));
+        let (formula, op) = update(&positional.len.clone());
+        setup.push(format!("let {len}: u64 = {formula}"));
+        if let Some(op) = op {
+            positional.ops.push(op);
+        }
+        positional.len = len.clone();
+        let source = format!("0..{len}");
+        self.pipeline_positions.insert(source.clone(), positional);
+        (source, true)
     }
 
     // Peel only compiler-resolved standard adapters. Preserve their order and
@@ -605,12 +653,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         steps: &mut Vec<String>,
         item: &mut String,
     ) -> Result<(String, bool), String> {
+        self.pipeline_mode(x, before_args, setup, steps, item, false)
+    }
+
+    fn pipeline_mode(
+        &mut self,
+        x: &'tcx Expr<'tcx>,
+        before_args: bool,
+        setup: &mut Vec<String>,
+        steps: &mut Vec<String>,
+        item: &mut String,
+        prefer_indexed: bool,
+    ) -> Result<(String, bool), String> {
         if let E::Path(ref path) = x.kind
             && let Res::Local(key) = self.check.qpath_res(path, x.hir_id)
             && self.lazy_iterators.contains_key(&key)
         {
             let init = self.lazy_iterators.remove(&key).expect("lazy iterator");
-            return self.pipeline(init, before_args, setup, steps, item);
+            return self.pipeline_mode(init, before_args, setup, steps, item, prefer_indexed);
         }
         if let E::MethodCall(_, recv, args, _) = x.kind {
             let id = self
@@ -619,6 +679,73 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
+            if matches!(op.as_str(), "chunks" | "chunks_exact" | "windows")
+                && let [width] = args
+                && !id.is_local()
+                && self.tcx.crate_name(id.krate).as_str() == "core"
+                && self.tcx.trait_of_assoc(id).is_none()
+                && (ty.is_array()
+                    || ty.is_slice()
+                    || ty
+                        .ty_adt_def()
+                        .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+            {
+                let element = match ty.kind() {
+                    ty::Array(element, _) | ty::Slice(element) => *element,
+                    ty::Adt(_, params) => params.type_at(0),
+                    _ => return Err("grouped slice element".into()),
+                };
+                self.ty(element)?;
+                let n = x.hir_id.local_id.as_u32();
+                let base = self.collection(recv, true, setup)?;
+                let size = self.unique_local(format!("baGroupWidth{n}"));
+                setup.push(format!("let {size}: u64 = {}", self.expr(width)?));
+                // All three constructors reject a zero width when the adapter
+                // is created, including on an empty slice.
+                setup.push(format!("assert {size} > 0"));
+                let count = self.unique_local(format!("baGroupLen{n}"));
+                let len = format!("{base}.len()");
+                let formula = match op.as_str() {
+                    "chunks_exact" => format!("{len} / {size}"),
+                    "chunks" => {
+                        format!("if {len} == 0 {{ 0 }} else {{ (({len} - 1) / {size}) + 1 }}")
+                    }
+                    _ => format!("if {size} > {len} {{ 0 }} else {{ ({len} - {size}) + 1 }}"),
+                };
+                setup.push(format!("let {count}: u64 = {formula}"));
+                let token = self.unique_local(format!("baGroupIndex{n}"));
+                let chunk = self.unique_local(format!("baGroup{n}"));
+                let start = if op.as_str() == "windows" {
+                    token.clone()
+                } else {
+                    format!("{token} * {size}")
+                };
+                let construction = if op.as_str() == "chunks" {
+                    let end = self.unique_local(format!("baGroupEnd{n}"));
+                    vec![
+                        format!(
+                            "let {end}: u64 = if {size} > ({base}.len() - {start}) {{ {base}.len() }} else {{ {start} + {size} }}"
+                        ),
+                        format!("let {chunk} = {base}[{start}..{end}]"),
+                    ]
+                } else {
+                    vec![format!("let {chunk} = {base}[{start}..{start} + {size}]")]
+                };
+                steps.extend(construction);
+                let ordinal = item.clone();
+                *item = chunk;
+                let source = format!("0..{count}");
+                self.pipeline_positions.insert(
+                    source.clone(),
+                    PipelinePosition {
+                        len: count,
+                        ops: Vec::new(),
+                        token,
+                        ordinal,
+                    },
+                );
+                return Ok((source, false));
+            }
             let bytes = op.as_str() == "bytes";
             if (bytes || op.as_str() == "chars")
                 && args.is_empty()
@@ -648,9 +775,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             if let Some(parts) = self.text_parts(id, recv, args, setup)? {
                 let part = self.unique_local(format!("baPart{}", x.hir_id.local_id.as_u32()));
-                steps.push(format!("let {part} = ({item}).clone()"));
+                steps.push(format!("let {part} = {item}"));
                 *item = part;
-                return Ok((parts, false));
+                return Ok((format!("move {parts}"), false));
             }
             if !id.is_local()
                 && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")
@@ -672,6 +799,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("mutable iteration over partial slice".into());
                 }
                 let source = self.collection(recv, before_args, setup)?;
+                if mode.is_empty() && prefer_indexed {
+                    let element = match ty.kind() {
+                        ty::Array(element, _) | ty::Slice(element) => *element,
+                        ty::Adt(_, params) => params.type_at(0),
+                        _ => return Err("iterator element".into()),
+                    };
+                    if element.is_numeric() || element.is_bool() || element.is_char() {
+                        let n = x.hir_id.local_id.as_u32();
+                        let len = self.unique_local(format!("baIterLen{n}"));
+                        let token = self.unique_local(format!("baIterIndex{n}"));
+                        setup.push(format!("let {len}: u64 = {source}.len()"));
+                        let ordinal = item.clone();
+                        let value = self.unique_local(format!("baIterValue{n}"));
+                        steps.push(format!("let {value} = {source}[{token}]"));
+                        *item = value;
+                        let indexed = format!("0..{len}");
+                        self.pipeline_positions.insert(
+                            indexed.clone(),
+                            PipelinePosition {
+                                len,
+                                ops: Vec::new(),
+                                token,
+                                ordinal,
+                            },
+                        );
+                        return Ok((indexed, false));
+                    }
+                }
                 return Ok((format!("{mode}{source}"), mode.is_empty()));
             }
             if self
@@ -730,7 +885,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Ok((format!("0..{len}"), false));
                 }
                 let before_args = before_args
-                    || matches!(op.as_str(), "zip" | "skip" | "take" | "step_by" | "scan")
+                    || matches!(
+                        op.as_str(),
+                        "zip" | "skip" | "take" | "step_by" | "scan" | "rev"
+                    )
                     || self.captures_by_value(args);
                 let mut reverse_input = recv;
                 if op.as_str() == "rev"
@@ -740,10 +898,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 {
                     reverse_input = init;
                 }
-                let (source, indexable) = self.pipeline(recv, before_args, setup, steps, item)?;
+                let child_prefer_indexed = prefer_indexed
+                    || matches!(op.as_str(), "step_by" | "take" | "skip" | "rev" | "zip");
+                let (mut source, indexable) = self.pipeline_mode(
+                    recv,
+                    before_args,
+                    setup,
+                    steps,
+                    item,
+                    child_prefer_indexed,
+                )?;
                 match (op.as_str(), args) {
                     ("copied", []) => return Ok((source, indexable)),
                     ("cloned", []) => {
+                        self.seal_positions(&source, steps);
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let item_ty = recv_item(self.tcx, env, self.check.expr_ty(recv))
                             .ok_or("cloned item")?;
@@ -759,6 +927,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         *item = cloned;
                     }
                     ("map", [f]) => {
+                        self.seal_positions(&source, steps);
                         let mapped = if let E::Path(_) = f.kind
                             && let ty::FnDef(fun, params) = *self.check.expr_ty(f).kind()
                             && self.is_option_unwrap(fun)
@@ -771,6 +940,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         steps.push(format!("let {item} = {mapped}"));
                     }
                     ("filter_map", [f]) => {
+                        self.seal_positions(&source, steps);
                         let ty::Closure(_, parts) = self.check.expr_ty(f).kind() else {
                             return Err("filter_map callback".into());
                         };
@@ -790,6 +960,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         *item = kept;
                     }
                     ("flatten", []) => {
+                        self.seal_positions(&source, steps);
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let inner = recv_item(self.tcx, env, self.check.expr_ty(recv))
                             .ok_or("flatten item")?;
@@ -808,12 +979,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                         *item = flat;
                     }
                     ("filter", [f]) => {
+                        self.seal_positions(&source, steps);
                         steps.push(format!(
                             "if !({}) {{ continue }}",
                             self.closure(f, &[item], setup)?
                         ));
                     }
                     ("scan", [init, f]) => {
+                        self.seal_positions(&source, steps);
                         let E::Closure(closure) = f.kind else {
                             return Err("scan callback is not a closure".into());
                         };
@@ -846,6 +1019,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         *item = value;
                     }
                     ("enumerate", []) => {
+                        self.seal_positions(&source, steps);
                         let n = x.hir_id.local_id.as_u32();
                         let count = format!("baEnumerate{n}");
                         let pair = format!("baEnumerated{n}");
@@ -879,30 +1053,75 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ("step_by", [stride]) => {
                         let n = x.hir_id.local_id.as_u32();
                         let step = self.stride(stride, setup)?;
-                        let remaining = self.unique_local(format!("baRemaining{n}"));
-                        setup.push(format!("let {remaining}: u64 = 0"));
-                        steps.push(format!(
-                            "if {remaining} > 0 {{\n    {remaining} -= 1\n    continue\n}}\n{remaining} = {step} - 1"
-                        ));
+                        let (next, folded) = self.position_len(source, setup, x.hir_id.local_id.as_u32(), |len| {
+                            (
+                                format!(
+                                    "if {len} == 0 {{ 0 }} else {{ (({len} - 1) / {step}) + 1 }}"
+                                ),
+                                Some(PositionOp::Step(step.clone())),
+                            )
+                        });
+                        source = next;
+                        if !folded {
+                            let remaining = self.unique_local(format!("baRemaining{n}"));
+                            setup.push(format!("let {remaining}: u64 = 0"));
+                            steps.push(format!(
+                                "if {remaining} > 0 {{\n    {remaining} -= 1\n    continue\n}}\n{remaining} = {step} - 1"
+                            ));
+                        }
                     }
                     ("take", [count]) => {
                         let n = x.hir_id.local_id.as_u32();
-                        let remaining = self.unique_local(format!("baTake{n}"));
-                        setup.push(format!("let {remaining}: u64 = {}", self.expr(count)?));
-                        // Stop before upstream closures run, even if the last
-                        // item was rejected by a downstream filter or skip.
-                        steps.insert(0, format!("if {remaining} == 0 {{ break }}"));
-                        steps.push(format!("{remaining} -= 1"));
+                        let amount = self.unique_local(format!("baTakeCount{n}"));
+                        setup.push(format!("let {amount}: u64 = {}", self.expr(count)?));
+                        let (next, folded) =
+                            self.position_len(source, setup, x.hir_id.local_id.as_u32(), |len| {
+                                (
+                                    format!("if {len} < {amount} {{ {len} }} else {{ {amount} }}"),
+                                    None,
+                                )
+                            });
+                        source = next;
+                        if !folded {
+                            let remaining = self.unique_local(format!("baTake{n}"));
+                            setup.push(format!("let {remaining}: u64 = {amount}"));
+                            // Stop before upstream closures run, even if the last
+                            // item was rejected by a downstream filter or skip.
+                            steps.insert(0, format!("if {remaining} == 0 {{ break }}"));
+                            steps.push(format!("{remaining} -= 1"));
+                        }
                     }
                     ("skip", [count]) => {
                         let n = x.hir_id.local_id.as_u32();
-                        let remaining = self.unique_local(format!("baSkip{n}"));
-                        setup.push(format!("let {remaining}: u64 = {}", self.expr(count)?));
-                        steps.push(format!(
-                            "if {remaining} > 0 {{\n    {remaining} -= 1\n    continue\n}}"
-                        ));
+                        let amount = self.unique_local(format!("baSkipCount{n}"));
+                        setup.push(format!("let {amount}: u64 = {}", self.expr(count)?));
+                        let (next, folded) =
+                            self.position_len(source, setup, x.hir_id.local_id.as_u32(), |len| {
+                                (
+                                    format!(
+                                        "if {amount} >= {len} {{ 0 }} else {{ {len} - {amount} }}"
+                                    ),
+                                    Some(PositionOp::Skip(amount.clone())),
+                                )
+                            });
+                        source = next;
+                        if !folded {
+                            let remaining = self.unique_local(format!("baSkip{n}"));
+                            setup.push(format!("let {remaining}: u64 = {amount}"));
+                            steps.push(format!(
+                                "if {remaining} > 0 {{\n    {remaining} -= 1\n    continue\n}}"
+                            ));
+                        }
                     }
                     ("rev", []) => {
+                        let (next, folded) =
+                            self.position_len(source, setup, x.hir_id.local_id.as_u32(), |len| {
+                                (len.to_string(), Some(PositionOp::Rev(len.to_string())))
+                            });
+                        source = next;
+                        if folded {
+                            return Ok((source, false));
+                        }
                         // Reversing is lazy in Rust, but direct immutable
                         // collections, characters and finite ranges have no
                         // per-item effects. Materialize those sources exactly;
@@ -920,17 +1139,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                             E::MethodCall(method, _, [], _)
                                 if method.ident.name.as_str() == "chars"
                         );
+                        let reverse_source = self.order_local_source(reverse_input);
                         if (!indexable
                             && !reversible_range
                             && !direct_chars
-                            && !self.order_local_reversible(reverse_input))
+                            && reverse_source.is_none())
                             || source.starts_with("mut ")
                         {
                             return Err("rev source".into());
                         }
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                        let item_ty =
-                            recv_item(self.tcx, env, self.check.expr_ty(recv)).ok_or("rev item")?;
+                        // The buffer holds source items; maps run while it is
+                        // read back, so their output type is not its type.
+                        let item_ty = recv_item(
+                            self.tcx,
+                            env,
+                            self.check.expr_ty(reverse_source.unwrap_or(recv)),
+                        )
+                        .ok_or("rev item")?;
                         if !self.plain_copy_data(item_ty) {
                             return Err("rev item".into());
                         }
@@ -939,21 +1165,151 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let value = self.unique_local(format!("baRevValue{n}"));
                         let mapped = self.ty(item_ty)?;
                         setup.push(format!("let {values}: Vec<{mapped}> = []"));
+                        let mut materialize = Vec::new();
+                        let mut loop_value = value.clone();
+                        let mut produced = value.clone();
+                        if let Some(sealed) = self.sealed_positions.get(&source).cloned()
+                            && sealed.construction_len <= steps.len()
+                        {
+                            materialize = steps.drain(..sealed.construction_len).collect();
+                            if let Some(last) = materialize.last()
+                                && let Some(rest) = last.trim_start().strip_prefix("let ")
+                                && let Some(name) =
+                                    rest.split(|c: char| c == ' ' || c == '=').next()
+                            {
+                                produced = name.to_string();
+                                loop_value = sealed.ordinal.clone();
+                                steps.insert(0, format!("let {produced} = {}", sealed.ordinal));
+                            }
+                        }
                         let pushed = if item_ty.is_char() {
                             let converted = self.unique_local(format!("baRevConverted{n}"));
                             format!(
-                                "let {converted}: {mapped} = {value}\n    {values}.push({converted})"
+                                "let {converted}: {mapped} = {produced}\n    {values}.push({converted})"
                             )
                         } else if item_ty.is_primitive() {
-                            format!("{values}.push({value})")
+                            format!("{values}.push({produced})")
                         } else {
-                            format!("{values}.push({value}.clone())")
+                            format!("{values}.push({produced}.clone())")
                         };
-                        setup.push(format!("for {value} in {source} {{\n    {pushed}\n}}"));
+                        materialize.push(pushed);
+                        setup.push(format!(
+                            "for {loop_value} in {source} {}",
+                            block(&materialize)
+                        ));
                         setup.push(format!("{values}.reverse()"));
                         return Ok((values, !direct_chars));
                     }
                     ("zip", [other]) => {
+                        let left_positional = self.pipeline_positions.get(&source).cloned();
+                        self.seal_positions(&source, steps);
+                        let left_ordinal = left_positional
+                            .as_ref()
+                            .map(|positional| positional.ordinal.clone())
+                            .or_else(|| {
+                                self.sealed_positions
+                                    .get(&source)
+                                    .map(|sealed| sealed.ordinal.clone())
+                            });
+                        if let Some(ordinal) = left_ordinal
+                            && let Some(left_len) = source.strip_prefix("0..")
+                            && !steps
+                                .iter()
+                                .any(|line| line.contains("continue") || line.contains("break"))
+                        {
+                            let left_len = left_len.to_string();
+                            let left_value = item.clone();
+                            let left_lines = std::mem::take(steps);
+                            let n = x.hir_id.local_id.as_u32();
+                            let len = format!("baZipLen{n}");
+                            let pair = format!("baZipPair{n}");
+                            let mut right_steps = Vec::new();
+                            let mut right_value = ordinal.clone();
+                            let right_chars = left_positional
+                                .is_some()
+                                .then(|| self.direct_chars_receiver(other))
+                                .flatten();
+                            let (right, right_indexable) = if right_chars.is_some() {
+                                (String::new(), false)
+                            } else {
+                                self.pipeline_mode(
+                                    other,
+                                    true,
+                                    setup,
+                                    &mut right_steps,
+                                    &mut right_value,
+                                    true,
+                                )?
+                            };
+                            let right_positional = self.pipeline_positions.get(&right).cloned();
+                            self.seal_positions(&right, &mut right_steps);
+                            let right_ordinal = right_positional
+                                .as_ref()
+                                .map(|positional| positional.ordinal.clone())
+                                .or_else(|| {
+                                    self.sealed_positions
+                                        .get(&right)
+                                        .map(|sealed| sealed.ordinal.clone())
+                                });
+                            let (right_len, right_lines) = if let Some(text) = right_chars {
+                                let text_name = self.unique_local(format!("baZipRightText{n}"));
+                                let values = self.unique_local(format!("baZipRightValues{n}"));
+                                let raw = self.unique_local(format!("baZipChar{n}"));
+                                let scalar = self.unique_local(format!("baZipScalar{n}"));
+                                setup.push(format!(
+                                    "let {text_name}: str = ({}).clone()",
+                                    self.expr(text)?
+                                ));
+                                setup.push(format!("let {values}: Vec<u32> = []"));
+                                setup.push(format!(
+                                    "for {raw} in std.text.chars({text_name}) {{\n    let {scalar}: u32 = {raw}\n    {values}.push({scalar})\n}}"
+                                ));
+                                right_value = format!("{values}[{ordinal}]");
+                                (format!("{values}.len()"), Vec::new())
+                            } else if let Some(right_ordinal) = right_ordinal
+                                && right_ordinal == ordinal
+                                && let Some(right_len) = right.strip_prefix("0..")
+                                && !right_steps
+                                    .iter()
+                                    .any(|line| line.contains("continue") || line.contains("break"))
+                            {
+                                (right_len.to_string(), right_steps)
+                            } else if right_indexable && right_steps.is_empty() {
+                                right_value = format!("{right}[{ordinal}]");
+                                (format!("{right}.len()"), Vec::new())
+                            } else {
+                                return Err("zip iterable".into());
+                            };
+                            setup.push(format!(
+                                "let {len} = if {left_len} < {right_len} {{ {left_len} }} else {{ {right_len} }}"
+                            ));
+                            steps.extend(left_lines);
+                            steps.extend(right_lines);
+                            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                            let pair_ty = recv_item(self.tcx, env, self.check.expr_ty(x));
+                            let part = |index: usize, value: String| {
+                                let owned = match pair_ty.map(|ty| ty.kind()) {
+                                    Some(ty::Tuple(parts)) => {
+                                        let ty = parts[index].peel_refs();
+                                        !self.program.types.is_copy(ty)
+                                            && self.program.types.cloneable_data(ty)
+                                    }
+                                    _ => false,
+                                };
+                                if owned {
+                                    format!("({value}).clone()")
+                                } else {
+                                    value
+                                }
+                            };
+                            steps.push(format!(
+                                "let {pair} = ({}, {})",
+                                part(0, left_value),
+                                part(1, right_value)
+                            ));
+                            *item = pair;
+                            return Ok((format!("0..{len}"), false));
+                        }
                         if !indexable {
                             return Err("zip source".into());
                         }
@@ -1018,6 +1374,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                             return Ok((format!("0..{len}"), false));
                         }
                         let (right, indexable) = self.pipeline(other, true, setup, steps, item)?;
+                        self.seal_positions(&right, steps);
                         if !indexable {
                             return Err("zip iterable".into());
                         }
@@ -1069,6 +1426,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let ty = self.check.expr_ty(x).peel_refs();
         if let Some((start, end, inclusive)) = self.range_bounds(x, setup)? {
+            if prefer_indexed
+                && !inclusive
+                && let ty::Adt(_, args) = ty.kind()
+                && args.type_at(0).is_usize()
+            {
+                let n = x.hir_id.local_id.as_u32();
+                let len = self.unique_local(format!("baRangeLen{n}"));
+                setup.push(format!(
+                    "let {len}: u64 = if {start} >= {end} {{ 0 }} else {{ {end} - {start} }}"
+                ));
+                let token = self.unique_local(format!("baRangeIndex{n}"));
+                let ordinal = item.clone();
+                let value = self.unique_local(format!("baRangeValue{n}"));
+                steps.push(format!("let {value} = {start} + {token}"));
+                *item = value;
+                let indexed = format!("0..{len}");
+                self.pipeline_positions.insert(
+                    indexed.clone(),
+                    PipelinePosition {
+                        len,
+                        ops: Vec::new(),
+                        token,
+                        ordinal,
+                    },
+                );
+                return Ok((indexed, false));
+            }
             let op = if inclusive { "..=" } else { ".." };
             return Ok((format!("{start}{op}{end}"), false));
         }
@@ -1131,6 +1515,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut value = binder.clone();
         let (mut setup, mut steps) = (Vec::new(), Vec::new());
         let (source, _) = self.pipeline(arg, false, &mut setup, &mut steps, &mut value)?;
+        self.seal_positions(&source, &mut steps);
         if source.starts_with("mut ") {
             return Err("mutable iterator argument".into());
         }
@@ -1226,6 +1611,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             matches!(name, "fold" | "rposition" | "nth") || self.captures_by_value(args);
         let (source, indexable) =
             self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)?;
+        self.seal_positions(&source, &mut steps);
         if let ("position" | "rposition", [f]) = (name, args) {
             let E::Closure(closure) = f.kind else {
                 return Err("position predicate".into());
@@ -1407,13 +1793,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                         ("[]".into(), format!("{acc}.push({item})"))
                     } else if refers || element.has_non_region_param() {
                         return Err("collect element".into());
-                    } else if self.plain_copy_data(element) {
-                        ("[]".into(), format!("{acc}.push(({item}).clone())"))
                     } else if fresh
                         && element
                             .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
                     {
                         ("[]".into(), format!("{acc}.push({item})"))
+                    } else if self.plain_copy_data(element) {
+                        ("[]".into(), format!("{acc}.push(({item}).clone())"))
                     } else {
                         return Err("collect element".into());
                     }
@@ -1628,6 +2014,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             // Write through the left element. A tuple would hold a copy.
             let (right, indexable) =
                 self.pipeline(right, true, &mut setup, &mut steps, &mut item)?;
+            self.seal_positions(&right, &mut steps);
             if !indexable || !steps.is_empty() {
                 return Err("zip iterable".into());
             }
@@ -1640,6 +2027,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&setup));
         }
         let (source, _) = self.pipeline(source, false, &mut setup, &mut steps, &mut item)?;
+        self.seal_positions(&source, &mut steps);
         self.bind_pattern(field.pat, &item, &mut steps)?;
         let mut body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
         if !steps.is_empty() {

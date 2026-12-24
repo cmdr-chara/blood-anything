@@ -2296,6 +2296,10 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             "extern service BaFfi {\n    fn sin(x: f64) -> f64 = \"sin\"\n    fn cos(x: f64) -> f64 = \"cos\"\n    fn tan(x: f64) -> f64 = \"tan\"\n    fn asin(x: f64) -> f64 = \"asin\"\n    fn acos(x: f64) -> f64 = \"acos\"\n    fn atan(x: f64) -> f64 = \"atan\"\n    fn sinh(x: f64) -> f64 = \"sinh\"\n    fn cosh(x: f64) -> f64 = \"cosh\"\n    fn tanh(x: f64) -> f64 = \"tanh\"\n    fn exp(x: f64) -> f64 = \"exp\"\n    fn exp2(x: f64) -> f64 = \"exp2\"\n    fn log(x: f64) -> f64 = \"log\"\n    fn log2(x: f64) -> f64 = \"log2\"\n    fn log10(x: f64) -> f64 = \"log10\"\n    fn atan2(y: f64, x: f64) -> f64 = \"atan2\"\n}".to_owned(),
         );
     }
+    if used_external.contains("baToUppercase(") || used_external.contains("baToLowercase(") {
+        // Unicode case tables, emitted only in packages that case text.
+        definitions.insert(0, crate::case_tables::CASE_HELPERS.trim().to_owned());
+    }
     definitions.extend(program.types.external_declarations(&used_external));
     json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics})
 }

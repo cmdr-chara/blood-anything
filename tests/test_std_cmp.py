@@ -33,6 +33,18 @@ CASES = {
         ["sincos_effect_probe", "literal_probe", "atan2_effect_probe"],
         "transcendental effects and literals",
     ),
+    "case_probe.rs": (
+        ["upper_probe", "lower_probe", "sigma_probe", "effect_probe"],
+        "unicode casing",
+    ),
+    "case_probe2.rs": (
+        ["rot13_probe", "vernam_probe", "time_probe", "roman_probe", "smith_probe"],
+        "casing chains",
+    ),
+    "case_probe3.rs": (
+        ["pressure_probe", "weight_probe", "metric_probe"],
+        "unit conversion casing",
+    ),
     "chacha_probe.rs": (["chacha20_check"], "chacha20"),
     "salsa_probe.rs": (["salsa20_check"], "salsa20"),
     "shiftrows_probe.rs": (["shift_rows_check"], "shift_rows"),
@@ -54,6 +66,24 @@ CASES = {
     "serde_probe.rs": (
         ["tuple_variant_check", "struct_variant_check"],
         "serialize_tuple_variant/serialize_struct_variant",
+    ),
+    "indexed_new_bodies.rs": (
+        [
+            "blake_g_probe",
+            "route_distance_probe",
+            "update_pheromones_probe",
+            "point_sub_probe",
+        ],
+        "blake2b g, ant colony distance/pheromones, Point sub",
+    ),
+    "indexed_order_probe.rs": (
+        [
+            "a1", "a2", "a3", "a4", "a6", "a8", "b1", "b2",
+            "b4", "b5", "c1", "c2", "c3", "c4", "r1", "r2",
+            "r3", "r4", "d1", "d2", "d3", "e1", "t1", "rv1",
+            "rv2", "rv3", "rv4", "rv5",
+        ],
+        "positional iterator adapters, closure order, shared aggregate arguments",
     ),
     "bresenham_probe.rs": (["bresenham_new_check"], "BresenhamLineIter::new"),
     "subslice_probe.rs": (
@@ -267,6 +297,22 @@ test "veb insert out of range" {
             f["name"] for f in report["functions"] if not f.get("todo")
         ]
         self.assertEqual(untranslated, [], "f32 transcendentals must stay TODO")
+
+    def test_case_negative_probes_stay_todo(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        output = Path(tmp.name) / "neg"
+        result = subprocess.run(
+            [*CLI, PROBES / "case_negprobe.rs", output],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-400:])
+        report = json.loads((output / "translation.json").read_text())
+        untranslated = [
+            f["name"] for f in report["functions"] if not f.get("todo")
+        ]
+        self.assertEqual(untranslated, [], "char casing must stay TODO")
 
     def test_text_negative_probes_stay_todo(self):
         # Forms that must remain TODO: native Blood equality ignores

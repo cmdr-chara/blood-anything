@@ -90,6 +90,27 @@ impl<'tcx> Checked<'tcx> {
     }
 }
 
+#[derive(Clone)]
+enum PositionOp {
+    Step(String),
+    Skip(String),
+    Rev(String),
+}
+
+#[derive(Clone)]
+struct PipelinePosition {
+    len: String,
+    ops: Vec<PositionOp>,
+    token: String,
+    ordinal: String,
+}
+
+#[derive(Clone)]
+struct SealedPosition {
+    ordinal: String,
+    construction_len: usize,
+}
+
 pub struct Lower<'a, 'tcx> {
     program: &'a Program<'tcx>,
     tcx: TyCtxt<'tcx>,
@@ -107,6 +128,8 @@ pub struct Lower<'a, 'tcx> {
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    pipeline_positions: HashMap<String, PipelinePosition>,
+    sealed_positions: HashMap<String, SealedPosition>,
     writebacks: Vec<ActiveWriteback>,
     suppress_box_copy: bool,
     in_closure: bool,
@@ -271,6 +294,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             lazy_iterators: HashMap::new(),
+            pipeline_positions: HashMap::new(),
+            sealed_positions: HashMap::new(),
             writebacks: Vec::new(),
             suppress_box_copy: false,
             calls: Vec::new(),

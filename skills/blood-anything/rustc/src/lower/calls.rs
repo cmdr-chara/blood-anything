@@ -604,29 +604,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && matches!(arg.kind, E::Path(_) | E::Field(..))
             {
                 value = format!("move {value}");
-            } else if !function.owned.contains(&index) && {
-                let mut inner = arg;
-                while let E::AddrOf(_, _, next) | E::Use(next, _) | E::DropTemps(next) = inner.kind
-                {
-                    inner = next;
-                }
-                matches!(inner.kind, E::Path(_) | E::Field(..))
-            } {
-                // Blood passes read-only aggregates by value, so the call
-                // moves a binding that Rust only borrows. Cloning the deep
-                // immutable snapshot preserves every later read exactly;
-                // interior mutability is excluded by cloneable_data.
-                let peeled = self.check.expr_ty_adjusted(arg).peel_refs();
-                if matches!(peeled.kind(), ty::Adt(..) | ty::Tuple(..))
-                    && !peeled.is_ref()
-                    && !self.tcx.type_is_copy_modulo_regions(
-                        ty::TypingEnv::post_analysis(self.tcx, self.id),
-                        peeled,
-                    )
-                    && self.program.types.cloneable_data(peeled)
-                {
-                    value = format!("({value}).clone()");
-                }
             }
             values.push(value);
         }
@@ -3709,6 +3686,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             let pattern = self.expr(pattern)?;
             return Ok(format!("(try {recv}.find({pattern})).ok()"));
         }
+        // str::to_uppercase/to_lowercase: full Unicode case mapping through
+        // the generated tables (see case_tables.rs) — byte-identical to Rust
+        // std over every valid scalar value, multi-character expansions and
+        // the final-sigma context rule included. The receiver appears once,
+        // so effects evaluate exactly as in Rust.
+        if (name == "to_uppercase" || name == "to_lowercase")
+            && args.is_empty()
+            && tcx.trait_of_assoc(id).is_none()
+            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "std" | "alloc")
+            && (ty.is_str()
+                || ty
+                    .ty_adt_def()
+                    .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String)))
+        {
+            let recv = self.expr(receiver)?;
+            let helper = if name == "to_uppercase" {
+                "baToUppercase"
+            } else {
+                "baToLowercase"
+            };
+            return Ok(format!("{helper}({recv})"));
+        }
         // str::is_char_boundary: same definition in both languages — the
         // byte index is zero or the length, or starts a UTF-8 sequence.
         if name == "is_char_boundary"
@@ -4576,7 +4575,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("custom string coercion".into());
             }
-            format!("({arg}).clone()")
+            arg
         } else {
             format!("std.text.from_scalar({arg})")
         };

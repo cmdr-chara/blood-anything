@@ -158,6 +158,19 @@ for probe in "$repo"/benchmarks/std_cmp/*_probe.rs; do
   #   effects and unsuffixed literals; trans_negprobe.rs asserts f32 stays TODO.
   #   Bitwise exactness of the BaFfi/libm path was established against the system
   #   libm on 373 inputs x 7 functions incl. +-0.0, subnormals and extremes.
+  # case_probe*.rs — block C (Unicode casing): the blood implementation uses
+  #   tables generated from the pinned toolchain's own std (every scalar value
+  #   mapped with char::to_uppercase/to_lowercase; cased/case-ignorable from the
+  #   same unstable char APIs std uses for final sigma). Before driver integration
+  #   the implementation was verified byte-identical to Rust std over ALL valid
+  #   Unicode scalar values (lengths + polynomial hashes) plus a 15-case final-sigma
+  #   context battery; that harness is preserved in benchmarks/case_tables_test/.
+  #   case_probe.rs: hand-shaped upper/lower/sigma-context/effect probes.
+  #   case_probe2.rs: verbatim pre-test extractions of ciphers/{rot13,vernam}.rs,
+  #   conversions/time.rs, conversions/roman_numerals.rs, dynamic_programming/
+  #   smith_waterman.rs. case_probe3.rs: verbatim pre-test extractions of
+  #   conversions/{pressure,weight,order_of_magnitude_conversion}.rs with duplicate
+  #   use-statements merged. char casing stays TODO (case_negprobe.rs).
   # multiprod documents a body that translates but cannot be runtime-compared
   # (instantiating it needs iterator values, out of scope by design).
   if [ "$name" = multiprod_probe ]; then

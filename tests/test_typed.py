@@ -1856,6 +1856,225 @@ test "zero even on empty input" { let ignored = empty(0) }
         self.assertIn("passed=1 failed=1", result.stdout + result.stderr)
         self.assertIn("assertion_failed", result.stdout + result.stderr)
 
+    def test_indexed_grouped_iterators(self):
+        source = self.root / "indexed.rs"
+        source.write_text("""
+fn data(n: usize) -> Vec<u8> { (0..n).map(|x| (x * 37 + x / 3) as u8).collect() }
+pub fn exact_step(n: u32, raw_stride: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    x.chunks_exact(4).step_by(raw_stride as usize % 7 + 1).map(|c| c[0] as u64 + c[3] as u64).sum()
+}
+pub fn chunks_tail(n: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    x.chunks(3).map(|c| c.len() as u64 * 100 + c[0] as u64).sum()
+}
+pub fn windows_sum(n: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    x.windows(3).step_by(2).map(|w| w[0] as u64 + w[2] as u64).sum()
+}
+pub fn positional(n: u32, raw_stride: u32, skip: u32, take: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    x.iter().copied().skip((skip % 1200) as usize).step_by(raw_stride as usize % 7 + 1).take((take % 1200) as usize).map(u64::from).sum()
+}
+fn temporary_vec(n: u32) -> Vec<u64> {
+    vec![n as u64, 2, 3, 4]
+}
+pub fn rev_temporary(n: u32) -> u64 {
+    temporary_vec(n).iter().rev().copied().sum::<u64>()
+}
+pub fn chunks_temporary(n: u32) -> u64 {
+    temporary_vec(n).chunks_exact(2).map(|c| c[0] + c[1]).sum::<u64>()
+}
+#[derive(Clone)]
+pub struct ZipPayload(pub u64);
+pub fn zip_noncopy_right(n: u32) -> u64 {
+    let right = [ZipPayload(n as u64), ZipPayload(7)];
+    [1u64, 2].iter().zip(right.iter()).map(|(a, b)| *a + b.0).sum::<u64>()
+}
+pub fn zip_noncopy_left(n: u32) -> u64 {
+    let left = [ZipPayload(n as u64), ZipPayload(7)];
+    left.iter().zip([1u64, 2].iter()).map(|(a, b)| a.0 + *b).sum::<u64>()
+}
+pub fn reversed(n: u32, skip: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    x.iter().copied().rev().skip((skip % 1200) as usize).step_by(2).map(u64::from).sum()
+}
+pub fn range_positions(n: u32, raw_stride: u32, skip: u32) -> u64 {
+    (0..(n % 1000) as usize).skip((skip % 1200) as usize).step_by(raw_stride as usize % 7 + 1).map(|x| x as u64).sum()
+}
+pub fn effect_order(n: u32) -> u64 {
+    let n = n % 1000;
+    let mut seen = 0u64;
+    let out = (0..n as usize).map(|x| { seen += 1; x as u64 }).step_by(2).sum::<u64>();
+    seen * 1000 + out
+}
+pub fn nested_steps(n: u32, a: u32, b: u32) -> u64 {
+    (0..(n % 1000) as usize).step_by((a % 5 + 1) as usize).step_by((b % 5 + 1) as usize).map(|x| x as u64).sum()
+}
+pub fn rev_take(n: u32, take: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    x.iter().copied().rev().take((take % 1200) as usize).map(u64::from).sum()
+}
+pub fn take_rev(n: u32, take: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    x.iter().copied().take((take % 1200) as usize).rev().map(u64::from).sum()
+}
+pub fn double_rev(n: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    x.iter().copied().rev().rev().step_by(3).map(u64::from).sum()
+}
+pub fn zip_ranges(n: u32, m: u32) -> u64 {
+    (0..(n % 100) as usize).zip(5..(m % 100) as usize).map(|(x, y)| (x + y) as u64).sum()
+}
+pub fn zip_positioned(n: u32) -> u64 {
+    let a = data((n % 100) as usize);
+    let b = data((n.wrapping_add(3) % 100) as usize);
+    a.iter().copied().step_by(2).zip(b.iter().copied().skip(1)).map(|(x, y)| x as u64 + y as u64).sum()
+}
+pub fn zip_grouped(n: u32) -> u64 {
+    let a = data((n % 100) as usize);
+    let b = data((n.wrapping_add(3) % 100) as usize);
+    a.chunks_exact(3).step_by(2).zip(b.chunks_exact(2).rev()).map(|(x, y)| x[0] as u64 + y[0] as u64).sum()
+}
+pub fn split_store_lines(n: u32) -> u64 {
+    let text = "a\\nbb\\nccc";
+    let mut stored = Vec::new();
+    for line in text.split('\\n') { stored.push(line); }
+    stored.len() as u64 + stored[(n % 3) as usize].len() as u64
+}
+pub fn zip_map_left(n: u32) -> u64 {
+    let calls = std::cell::Cell::new(0u64);
+    let total: u64 = [n % 3, 2].iter().map(|x| {
+        calls.set(calls.get() + 1);
+        (*x as u64) + 1
+    }).zip([4u64, 5, 6].iter()).map(|(a, b)| a + *b).sum();
+    total * 100 + calls.get()
+}
+pub fn zip_effect_order(n: u32) -> u64 {
+    let order = std::cell::Cell::new(0u64);
+    let total: u64 = [n % 3, 2].iter().map(|x| {
+        order.set(order.get() * 10 + 1);
+        (*x as u64) + 1
+    }).zip([4u64, 5].iter().map(|y| {
+        order.set(order.get() * 10 + 2);
+        *y
+    })).map(|(a, b)| a + b).sum();
+    total * 100000 + order.get()
+}
+pub fn zip_map_left_short(n: u32) -> u64 {
+    let calls = std::cell::Cell::new(0u64);
+    let total: u64 = [n % 3, 2].iter().map(|x| {
+        calls.set(calls.get() + 1);
+        (*x as u64) + 1
+    }).zip([4u64].iter()).map(|(a, b)| a + *b).sum();
+    total * 100 + calls.get()
+}
+pub fn zip_grouped_effect_short(n: u32) -> u64 {
+    let calls = std::cell::Cell::new(0u64);
+    let total: u64 = [n % 3, 2, 4, 8, 16].chunks(2).map(|x| {
+        calls.set(calls.get() + 1);
+        x[0] as u64
+    }).zip([4u64].iter()).map(|(a, b)| a + *b).sum();
+    total * 100 + calls.get()
+}
+pub fn zip_step_effect_short(n: u32) -> u64 {
+    let calls = std::cell::Cell::new(0u64);
+    let total: u64 = [n % 3, 2, 4, 8, 16].iter().step_by(2).map(|x| {
+        calls.set(calls.get() + 1);
+        (*x as u64) + 1
+    }).zip([4u64].iter()).map(|(a, b)| a + *b).sum();
+    total * 100 + calls.get()
+}
+pub fn index_overflow(x: u32) -> u64 {
+    let mut total = x as u64;
+    for value in (0..usize::MAX).step_by(usize::MAX) { total = total.rotate_left(1) ^ value as u64; }
+    for value in (0..usize::MAX).step_by(usize::MAX - 1) { total = total.rotate_left(1) ^ value as u64; }
+    for value in (0..usize::MAX).skip(usize::MAX - 2).step_by(1) { total = total.rotate_left(1) ^ value as u64; }
+    total
+}
+pub fn argument_order(n: u32) -> u64 {
+    let mut order = 0u64;
+    let x = data((n % 1000) as usize);
+    let sum = x
+        .chunks({ order = order * 10 + 1; 3 })
+        .skip({ order = order * 10 + 2; 1 })
+        .step_by({ order = order * 10 + 3; 2 })
+        .take({ order = order * 10 + 4; 5 })
+        .map(|c| c[0] as u64)
+        .sum::<u64>();
+    order * 1000 + sum
+}
+fn zero_step(n: u32) -> usize {
+    let x = data((n % 32) as usize);
+    x.chunks_exact(4).step_by(0).count()
+}
+fn zero_chunks(n: u32) -> usize {
+    let x = data((n % 32) as usize);
+    x.chunks(0).count()
+}
+fn zero_exact(n: u32) -> usize {
+    let x = data((n % 32) as usize);
+    x.chunks_exact(0).count()
+}
+fn zero_windows(n: u32) -> usize {
+    let x = data((n % 32) as usize);
+    x.windows(0).count()
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges", "--count", "8")
+        self.assertEqual(report["verified_samples"], 208)
+        code = (port / "port.blood").read_text()
+        body = code.split("pub fn rev_temporary", 1)[1].split("pub fn reversed", 1)[0]
+        self.assertNotIn("temporary_vec(n)[", body)
+        self.assertNotIn("temporary_vec(n).len()", body)
+        body = code.split("pub fn chunks_temporary", 1)[1].split("pub fn reversed", 1)[0]
+        self.assertNotIn("temporary_vec(n)[", body)
+        self.assertNotIn("temporary_vec(n).len()", body)
+        (port / "panic_test.blood").write_text("""namespace baport
+test "nonzero stride" { assert exact_step(8, 1) == exact_step(8, 9) }
+test "zero step_by" { let ignored = zero_step(8) }
+test "zero chunks" { let ignored = zero_chunks(8) }
+test "zero chunks_exact" { let ignored = zero_exact(8) }
+test "zero windows" { let ignored = zero_windows(8) }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=4", result.stdout + result.stderr)
+
+    def test_unobservable_copy_elision(self):
+        source = self.root / "copy_elision.rs"
+        source.write_text("""
+pub struct Big { pub data: [u64; 32] }
+fn read_big(x: &Big) -> u64 { x.data[0] + x.data[31] }
+fn read_box(x: &Box<Big>) -> u64 { x.data[1] }
+pub fn struct_args(n: u32) -> u64 {
+    let x = Big { data: [7; 32] };
+    let mut acc = 0u64;
+    for _ in 0..(n % 1000) { acc += read_big(&x); }
+    acc
+}
+pub fn box_reads(n: u32) -> u64 {
+    let x = Box::new(Big { data: [9; 32] });
+    let mut acc = 0u64;
+    for _ in 0..(n % 1000) { acc += read_box(&x); }
+    acc
+}
+pub fn push_text(n: u32) -> u64 {
+    let part = "abcdef";
+    let mut s = String::new();
+    for _ in 0..(n % 1000) { s.push_str(part); }
+    s.len() as u64
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges", "--count", "8")
+        self.assertEqual(report["verified_samples"], 24)
+        generated = (port / "port.blood").read_text()
+        self.assertNotIn("read_big((", generated)
+        self.assertNotIn("read_box((", generated)
+        self.assertNotIn("std.text.push(mut s_ba15, (part_ba7).clone())", generated)
+
     def test_copy_and_skip(self):
         source = self.root / "copy_skip.rs"
         source.write_text("""
@@ -4312,6 +4531,18 @@ pub fn zip_range(n: i32) -> i32 {
 pub fn zip_adapted_right(n: i32) -> i32 {
     [n, 2].iter().zip([4, 5].iter().map(|x| *x)).count() as i32
 }
+pub struct ZipPair(pub i32);
+pub fn zip_nonscalar_adapted_right(n: i32) -> i32 {
+    [n, 2].iter().zip([ZipPair(4), ZipPair(5)].iter().map(|x| x.0)).count() as i32
+}
+pub fn zip_chars_effect_left(n: i32) -> u32 {
+    let mut calls = 0u32;
+    let total: u32 = [1u32, 2, 3].iter().map(|x| {
+        calls += 1;
+        *x
+    }).zip("x".chars()).map(|(a, b)| a + b as u32).sum();
+    total * 100 + calls + n as u32
+}
 pub fn zip_interior_mutability(n: i32) -> i32 {
     let a = [Cell::new(n)];
     let b = [4];
@@ -4328,12 +4559,14 @@ pub fn enumerate_interior_mutability(n: i32) -> i32 {
 }
 """)
         report, items = self.translate(source, self.root / "port")
-        self.assertEqual(report["symbols"], ["zip_adapted_right"])
-        self.assertEqual(report["blocked"], 5)
-        self.assertIn("zip source", items["zip_after_map"]["todo"])
+        self.assertEqual(report["symbols"], ["zip_after_map", "zip_adapted_right"])
+        self.assertEqual(report["blocked"], 6)
+        self.assertIsNone(items["zip_after_map"]["todo"])
         self.assertIn("zip source", items["zip_mutable"]["todo"])
         self.assertIn("zip source", items["zip_range"]["todo"])
         self.assertIsNone(items["zip_adapted_right"]["todo"])
+        self.assertIn("zip iterable", items["zip_nonscalar_adapted_right"]["todo"])
+        self.assertIn("zip iterable", items["zip_chars_effect_left"]["todo"])
         self.assertIn("non-scalar iterator tuple", items["zip_interior_mutability"]["todo"])
         self.assertIn("non-scalar iterator tuple", items["enumerate_interior_mutability"]["todo"])
 
