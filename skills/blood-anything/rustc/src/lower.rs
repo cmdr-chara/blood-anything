@@ -3062,10 +3062,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             PatKind::Or(alternatives) => {
                 let guards = self.pattern_guards.borrow().len();
                 let mut arrays = false;
+                let mut noncopy_binding = false;
                 pat.walk(|part| {
                     arrays |= matches!(part.kind, PatKind::Slice(..));
+                    if matches!(part.kind, PatKind::Binding(..)) {
+                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                        let binding_ty = self.check.pat_ty(part).peel_refs();
+                        noncopy_binding |= !self.tcx.type_is_copy_modulo_regions(env, binding_ty)
+                            && self.plain_copy_data(binding_ty);
+                    }
                     true
                 });
+                if noncopy_binding {
+                    // Blood's ownership checker can duplicate moves of a
+                    // non-Copy plain-data binding introduced by an or-pattern.
+                    // Keep the whole pattern blocked: preserving one arm by
+                    // copying the payload would change Rust's move semantics.
+                    return Err("pattern".into());
+                }
                 if arrays {
                     return Err("pattern".into());
                 }

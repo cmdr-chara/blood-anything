@@ -5442,6 +5442,238 @@ fn segments() {
 }
 
 
+
+fn clone_aggregate_image_runtime() {
+    use image::error::{
+        DecodingError, EncodingError, ImageFormatHint, LimitError, LimitErrorKind,
+        ParameterError, ParameterErrorKind, UnsupportedError, UnsupportedErrorKind,
+    };
+    use image::{ExtendedColorType, ImageError, ImageFormat};
+
+    println!("test \"clone of image error aggregates\" {{");
+    for format in [ImageFormat::Png, ImageFormat::Tiff, ImageFormat::Jpeg] {
+        let hint = ImageFormatHint::from(format);
+        let unsupported = UnsupportedError::from_format_and_kind(
+            hint.clone(),
+            UnsupportedErrorKind::Color(ExtendedColorType::A8),
+        );
+        let UnsupportedErrorKind::Color(color) = unsupported.kind() else {
+            panic!()
+        };
+        let ImageFormatHint::Exact(source) = unsupported.format_hint() else {
+            panic!()
+        };
+        println!(
+            "    let unsupported{format:?} = UnsupportedError {{ format: ImageFormatHint.Exact {{ field0: .{format:?} }}, kind: UnsupportedErrorKind.Color {{ field0: .A8 }} }}"
+        );
+        println!(
+            "    assert match error__UnsupportedError_kind(unsupported{format:?}) {{ .Color {{ field0: .{color:?} }} => true, _ => false }}"
+        );
+        println!(
+            "    assert match error__UnsupportedError_format_hint(unsupported{format:?}) {{ .Exact {{ field0: .{source:?} }} => true, _ => false }}"
+        );
+
+        let decoding = DecodingError::from_format_hint(hint.clone());
+        let ImageFormatHint::Exact(decoded) = decoding.format_hint() else {
+            panic!()
+        };
+        println!(
+            "    let decoding{format:?} = DecodingError {{ format: ImageFormatHint.Exact {{ field0: .{format:?} }}, underlying: .None }}"
+        );
+        println!(
+            "    assert match error__DecodingError_format_hint(decoding{format:?}) {{ .Exact {{ field0: .{decoded:?} }} => true, _ => false }}"
+        );
+
+        let encoding = EncodingError::from_format_hint(hint.clone());
+        let ImageFormatHint::Exact(encoded) = encoding.format_hint() else {
+            panic!()
+        };
+        println!(
+            "    let encoding{format:?} = EncodingError {{ format: ImageFormatHint.Exact {{ field0: .{format:?} }}, underlying: .None }}"
+        );
+        println!(
+            "    assert match error__EncodingError_format_hint(encoding{format:?}) {{ .Exact {{ field0: .{encoded:?} }} => true, _ => false }}"
+        );
+
+        let converted = UnsupportedError::from(hint);
+        let ImageFormatHint::Exact(converted_format) = converted.format_hint() else {
+            panic!()
+        };
+        println!(
+            "    let converted{format:?} = error__UnsupportedError_from(move ImageFormatHint.Exact {{ field0: .{format:?} }})"
+        );
+        println!(
+            "    assert match error__UnsupportedError_format_hint(converted{format:?}) {{ .Exact {{ field0: .{converted_format:?} }} => true, _ => false }}"
+        );
+        println!(
+            "    assert match error__UnsupportedError_kind(converted{format:?}) {{ .Format {{ field0: .Exact {{ field0: .{converted_format:?} }} }} => true, _ => false }}"
+        );
+    }
+    println!("}}");
+
+    println!("test \"clone of parameter and limit error kinds\" {{");
+    for (name, blood, rust) in [
+        ("dimension", "DimensionMismatch", ParameterErrorKind::DimensionMismatch),
+        ("no_more_data", "NoMoreData", ParameterErrorKind::NoMoreData),
+        ("buffer", "BufferSizeMismatch", ParameterErrorKind::BufferSizeMismatch),
+    ] {
+        let error = ParameterError::from_kind(rust);
+        let kind = error.kind();
+        println!(
+            "    let parameter_{name} = ParameterError {{ kind: ParameterErrorKind.{blood}, underlying: .None }}"
+        );
+        println!(
+            "    assert match error__ParameterError_kind(parameter_{name}) {{ .{blood} => true, _ => false }}",
+            blood = if matches!(kind, ParameterErrorKind::DimensionMismatch) {
+                "DimensionMismatch"
+            } else if matches!(kind, ParameterErrorKind::NoMoreData) {
+                "NoMoreData"
+            } else {
+                "BufferSizeMismatch"
+            }
+        );
+    }
+    for (name, blood, rust) in [
+        ("dimension", "DimensionError", LimitErrorKind::DimensionError),
+        ("memory", "InsufficientMemory", LimitErrorKind::InsufficientMemory),
+    ] {
+        let error = LimitError::from_kind(rust);
+        let kind = error.kind();
+        println!("    let limit_{name} = LimitError {{ kind: LimitErrorKind.{blood} }}");
+        println!(
+            "    assert match error__LimitError_kind(limit_{name}) {{ .{blood} => true, _ => false }}",
+            blood = if matches!(kind, LimitErrorKind::DimensionError) {
+                "DimensionError"
+            } else {
+                "InsufficientMemory"
+            }
+        );
+    }
+    println!("}}");
+
+    println!("test \"clone in nested image end predicate\" {{");
+    for (name, blood, error, expected) in [
+        (
+            "no_more_data",
+            "ImageError.Parameter { field0: ParameterError { kind: ParameterErrorKind.NoMoreData, underlying: .None } }",
+            ImageError::Parameter(ParameterError::from_kind(ParameterErrorKind::NoMoreData)),
+            true,
+        ),
+        (
+            "dimension",
+            "ImageError.Parameter { field0: ParameterError { kind: ParameterErrorKind.DimensionMismatch, underlying: .None } }",
+            ImageError::Parameter(ParameterError::from_kind(ParameterErrorKind::DimensionMismatch)),
+            false,
+        ),
+    ] {
+        fn is_end_reached_original(err: &ImageError) -> bool {
+            if let ImageError::Parameter(param_err) = err {
+                matches!(param_err.kind(), ParameterErrorKind::NoMoreData)
+            } else {
+                false
+            }
+        }
+        let actual = is_end_reached_original(&error);
+        assert_eq!(actual, expected);
+        println!("    assert is_end_reached({blood}) == {actual}");
+    }
+    println!("}}");
+}
+
+fn clone_aggregate_hdr_runtime() {
+    use image::codecs::hdr::HdrDecoder;
+    let bytes = b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\nEXPOSURE=2.0\n\n-Y 2 +X 3\n";
+    let decoder = HdrDecoder::new(&bytes[..]).expect("valid HDR header");
+    let metadata = decoder.metadata();
+    let attributes = metadata
+        .custom_attributes
+        .iter()
+        .map(|(key, value)| format!("({key:?}, {value:?})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("test \"clone of HDR metadata\" {{");
+    println!(
+        "    let hdr = HdrDecoder<u8> {{ r: 0, meta: HdrMetadata {{ width: {}, height: {}, orientation: (({}, {}), ({}, {})), exposure: {}, color_correction: .None, pixel_aspect_ratio: .None, custom_attributes: [{}] }} }}",
+        metadata.width,
+        metadata.height,
+        metadata.orientation.0 .0,
+        metadata.orientation.0 .1,
+        metadata.orientation.1 .0,
+        metadata.orientation.1 .1,
+        metadata
+            .exposure
+            .map(|x| format!(".Some({x:?}f32)"))
+            .unwrap_or_else(|| ".None".into()),
+        attributes
+    );
+    println!("    let metadata = codecs__hdr__decoder__HdrDecoder_R__metadata<u8>(hdr)");
+    println!("    assert metadata.width == {} && metadata.height == {}", metadata.width, metadata.height);
+    println!(
+        "    assert metadata.orientation.0.0 == {} && metadata.orientation.0.1 == {} && metadata.orientation.1.0 == {} && metadata.orientation.1.1 == {}",
+        metadata.orientation.0 .0,
+        metadata.orientation.0 .1,
+        metadata.orientation.1 .0,
+        metadata.orientation.1 .1
+    );
+    println!("    assert metadata.custom_attributes.len() == {}", metadata.custom_attributes.len());
+    for (index, (key, value)) in metadata.custom_attributes.iter().enumerate() {
+        println!(
+            "    assert metadata.custom_attributes[{index}].0 == {key:?} && metadata.custom_attributes[{index}].1 == {value:?}"
+        );
+    }
+    println!("}}");
+}
+
+fn clone_aggregate_log_runtime() {
+    let mut builder = log::MetadataBuilder::new();
+    builder.level(log::Level::Warn).target("clone-target");
+    let metadata = builder.build();
+    println!("test \"clone of log metadata\" {{");
+    println!(
+        "    let built = MetadataBuilder__a__build(MetadataBuilder {{ metadata: Metadata {{ level: .Warn, target: \"clone-target\" }} }})"
+    );
+    println!(
+        "    assert match built.level {{ .{:?} => true, _ => false }}",
+        metadata.level()
+    );
+    println!("    assert built.target == {:?}", metadata.target());
+    println!("}}");
+}
+
+fn clone_aggregate_jarvis_runtime() {
+    use the_algorithms_rust::geometry::{jarvis_march, Point};
+    let cases: Vec<Vec<(f64, f64)>> = vec![
+        vec![],
+        vec![(0.0, 0.0), (0.0, 0.0), (0.0, 0.0)],
+        vec![(1.0, 1.0), (2.0, 1.0), (1.5, 2.0)],
+        vec![(1.0, 1.0), (2.0, 1.0), (2.0, 2.0), (1.0, 2.0)],
+        vec![(1.0, 0.0), (2.0, 0.0), (3.0, 0.0), (4.0, 0.0)],
+    ];
+    println!("test \"clone in jarvis march\" {{");
+    for (index, case) in cases.iter().enumerate() {
+        let input = case
+            .iter()
+            .map(|(x, y)| format!("geometry__point__Point_new({x:?}, {y:?})"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let points = case
+            .iter()
+            .map(|(x, y)| Point::new(*x, *y))
+            .collect::<Vec<_>>();
+        let expected = jarvis_march(points);
+        println!("    let out{index} = jarvis_march([{input}])");
+        println!("    assert out{index}.len() == {}", expected.len());
+        for (point_index, point) in expected.iter().enumerate() {
+            println!(
+                "    assert out{index}[{point_index}].x.to_bits() == {} && out{index}[{point_index}].y.to_bits() == {}",
+                point.x.to_bits(),
+                point.y.to_bits()
+            );
+        }
+    }
+    println!("}}");
+}
+
 fn byte_vec(bytes: &[u8]) -> String {
     format!(
         "[{}]",
@@ -5674,6 +5906,8 @@ fn main() {
             sample_layout_snapshots();
             subimage_projection_snapshots();
             typed_errors::image_errors::compare();
+            clone_aggregate_image_runtime();
+            clone_aggregate_hdr_runtime();
             typed_traits::image();
             typed_traits::image_direct_generic_blend();
             typed_traits::image_trait_defaults();
@@ -5705,6 +5939,7 @@ fn main() {
             typed_asserts::algorithms();
             typed_fmt::algorithms();
             typed_fmt::debug_algorithms();
+            clone_aggregate_jarvis_runtime();
             winning_lines();
             ordered_searches();
             comparison_results();
@@ -5806,6 +6041,7 @@ fn main() {
             typed_fmt::forward_pad_log();
             typed_fmt::debug_log();
             levels();
+            clone_aggregate_log_runtime();
             log_kvs_forwarding();
             typed_missing::log();
             maybe_static_str_snapshots();

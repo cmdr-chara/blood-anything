@@ -270,7 +270,7 @@ pub fn mapped(n: i32) -> Result<i32, i32> { fallible(n).map(|x| x / 2) }
 pub fn mapped_error(n: i32) -> Result<i32, i32> { let x = fallible(n).map_err(|x| x / 2)?; Ok(x) }
 """)
         _, functions = self.translate(source, self.root / "todo-out")
-        self.assertEqual(functions["clone_local"]["todo"], "clone of a local aggregate")
+        self.assertIsNone(functions["clone_local"]["todo"])
         for name in ("handwritten_in_vec", "handwritten_nested", "inherent_clone", "crossed_clone"):
             self.assertEqual(
                 functions[name]["todo"], "clone of a type with a handwritten Clone impl"

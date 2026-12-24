@@ -2758,22 +2758,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     None,
                 );
             }
-            // Local aggregate clones are only structural when the value
-            // cannot be a match payload moved more than once: Blood rejects
-            // moving a non-Copy payload binding twice, and the read params
-            // erase Rust's shared borrows. Containers copy their elements
-            // in place, so their structural clone stays exact.
-            let local_aggregate = matches!(ty.kind(), ty::Adt(def, _)
-                if def.did().is_local()
-                    && !self.tcx.is_lang_item(def.did(), LangItem::Option)
-                    && !tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()));
-            if local_aggregate {
-                // Blood rejects moving a non-Copy match payload twice, and
-                // read-only aggregate params erase Rust's shared borrows, so
-                // a structural clone of a local aggregate can produce invalid
-                // Blood in bodies the typecheck cannot predict here.
-                return Err("clone of a local aggregate".into());
-            }
             if self.program.types.cloneable_data(ty)
                 && !self.handwritten_clone_in_tree(ty, id, 0, &mut Vec::new())
             {
@@ -2963,15 +2947,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             && args.is_empty()
             && let Some((payload, _)) = result_parts(tcx, ty)
             && payload.is_integral()
-            && let E::Call(fun, [value]) = receiver.kind
-            && let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind()
-            && tcx
-                .trait_of_assoc(callee)
-                .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryFrom, tr))
             && tcx.trait_of_assoc(id).is_none()
             && tcx.crate_name(id.krate).as_str() == "core"
         {
-            return self.integer_try_from_unwrap(value, payload);
+            if let E::Call(fun, [value]) = receiver.kind
+                && let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind()
+                && tcx
+                    .trait_of_assoc(callee)
+                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryFrom, tr))
+            {
+                return self.integer_try_from_unwrap(value, payload);
+            }
+            if let E::MethodCall(_, value, [], _) = receiver.kind
+                && let Some(callee) = self.check.type_dependent_def_id(receiver.hir_id)
+                && tcx
+                    .trait_of_assoc(callee)
+                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryInto, tr))
+            {
+                return self.integer_try_from_unwrap(value, payload);
+            }
         }
         // Result::unwrap/expect are exact through the existing Option
         // machinery: `(try r).ok()` keeps the success payload and drops the

@@ -75,8 +75,8 @@ CASES = {
     "sha2_probe.rs": (["sha_check"], "sha256/sha224 full chain (pad, compress, hash, digests)"),
     "md5_probe.rs": (["md5_check"], "md5 full chain (pad, compress, iter_mut enumerate)"),
     "clone_probe.rs": (
-        ["clone_handwritten", "clone_vec"],
-        "Clone::clone handwritten invoked, Vec clone (local aggregates TODO)",
+        ["clone_derived", "clone_handwritten", "clone_vec"],
+        "Clone::clone derived/local, handwritten invoked, Vec clone",
     ),
     "unwrap_or_else_probe.rs": (
         ["unwrap_or_else_check"],
