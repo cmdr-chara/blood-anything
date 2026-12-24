@@ -19,25 +19,25 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 43.07% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,812 bodies (56.93%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 45.47% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,651 bodies (54.53%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 672 | 665 | 50.26% |
-| imageproc | 504 | 175 | 329 | 34.72% |
-| itertools | 914 | 143 | 771 | 15.65% |
+| Rust | 1,337 | 673 | 664 | 50.34% |
+| imageproc | 504 | 179 | 325 | 35.52% |
+| itertools | 914 | 264 | 650 | 28.88% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
 | regex | 311 | 24 | 287 | 7.72% |
 | log | 81 | 34 | 47 | 41.98% |
-| json | 1,009 | 336 | 673 | 33.30% |
-| image | 1,441 | 449 | 992 | 31.16% |
-| libm | 1,033 | 1,017 | 16 | 98.45% |
-| **Total** | **6,696** | **2,884** | **3,812** | **43.07%** |
+| json | 1,009 | 359 | 650 | 35.58% |
+| image | 1,441 | 460 | 981 | 31.92% |
+| libm | 1,033 | 1,018 | 15 | 98.55% |
+| **Total** | **6,696** | **3,045** | **3,651** | **45.47%** |
 
-The report lists 703 local specializations under `instances`. The driver emitted 219 of them and recorded a TODO for 484. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The report lists 739 local specializations under `instances`. The driver emitted 231 of them and recorded a TODO for 508. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -92,6 +92,8 @@ Cloning a struct or enum with a derived `Clone` copies its fields. A type whose 
 Chains of `step_by`, `skip`, `take`, `rev`, `enumerate` and `zip` over slices, ranges, `chunks`, `chunks_exact` and `windows` loop by index without an intermediate list. `as_chunks` reads each chunk from the source bytes. `to_vec`, `first` and `last` on its result, and iterators passed to another function, still build a list. `str::split` returns views, or copies the text first when a `&str` variable can be reassigned during the loop.
 
 Named functions and closures that only read their captures can be passed as values. Closures that change a capture, use `?` or destructure a parameter stay TODOs. Generic functions declare only the trait bounds their body uses, so some calls take fewer type arguments than before.
+
+Generic iterator functions take the item type as a type argument, functions can return mutable slice views, and `Result` values with a generic error are ordinary `std.Result` values. A concrete `Result` stored in a variable, a mutable view of a fixed-size array and a local alias of a mutable reference stay TODOs.
 
 The derived equality tests compare 54 results from the private tic-tac-toe win check on 18 boards for both players and the blank marker. The driver uses rustc structural equality for fieldless enums and preserves custom equality as a TODO.
 
