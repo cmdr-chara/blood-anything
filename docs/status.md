@@ -19,23 +19,23 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 41.62% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,909 bodies (58.38%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 42.32% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,862 bodies (57.68%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 662 | 675 | 49.51% |
-| imageproc | 504 | 165 | 339 | 32.74% |
-| itertools | 914 | 128 | 786 | 14.00% |
+| Rust | 1,337 | 669 | 668 | 50.04% |
+| imageproc | 504 | 173 | 331 | 34.33% |
+| itertools | 914 | 138 | 776 | 15.10% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
 | regex | 311 | 24 | 287 | 7.72% |
 | log | 81 | 34 | 47 | 41.98% |
-| json | 1,009 | 297 | 712 | 29.44% |
-| image | 1,441 | 426 | 1,015 | 29.56% |
+| json | 1,009 | 306 | 703 | 30.33% |
+| image | 1,441 | 439 | 1,002 | 30.46% |
 | libm | 1,033 | 1,017 | 16 | 98.45% |
-| **Total** | **6,696** | **2,787** | **3,909** | **41.62%** |
+| **Total** | **6,696** | **2,834** | **3,862** | **42.32%** |
 
 The report lists 703 local specializations under `instances`. The driver emitted 219 of them and recorded a TODO for 484. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
@@ -88,6 +88,8 @@ Cloning a struct or enum with a derived `Clone` copies its fields. A type whose 
 `str::to_uppercase` and `str::to_lowercase` use Unicode tables generated from the pinned toolchain, including multi-character mappings and the final sigma. The `char` versions stay TODOs.
 
 Chains of `step_by`, `skip`, `take`, `rev`, `enumerate` and `zip` over slices, ranges, `chunks`, `chunks_exact` and `windows` loop by index without an intermediate list. `as_chunks` and iterators passed to another function still build one.
+
+Named functions and closures that only read their captures can be passed as values. Closures that change a capture, use `?` or destructure a parameter stay TODOs. Generic functions declare only the trait bounds their body uses, so some calls take fewer type arguments than before.
 
 The derived equality tests compare 54 results from the private tic-tac-toe win check on 18 boards for both players and the blank marker. The driver uses rustc structural equality for fieldless enums and preserves custom equality as a TODO.
 
