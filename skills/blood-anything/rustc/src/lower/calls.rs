@@ -29,6 +29,24 @@ use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
+fn projection_has_trait<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, tr: DefId) -> bool {
+    let ty::Alias(_, alias) = ty.kind() else {
+        return false;
+    };
+    let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+        return false;
+    };
+    tcx.explicit_item_bounds(def_id)
+        .iter_instantiated_copied(tcx, alias.args)
+        .any(|clause| {
+            let (clause, _) = clause.skip_norm_wip();
+            clause.as_trait_clause().is_some_and(|bound| {
+                let bound = bound.skip_binder();
+                bound.def_id() == tr
+            })
+        })
+}
+
 fn param_substitution<'tcx>(pattern: Ty<'tcx>, actual: Ty<'tcx>, index: u32) -> Option<Ty<'tcx>> {
     if let ty::Param(param) = pattern.kind() {
         return (param.index == index).then_some(actual);
@@ -418,6 +436,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let forwarded = arg.is_some_and(|arg| {
                 matches!(arg.kind(), ty::Param(p)
                     if self.program.functions[&self.key].traits.contains(&(tr, p.index)))
+                    || projection_has_trait(self.tcx, arg, tr)
                     || !arg.has_non_region_param()
             });
             if !forwarded {
@@ -858,6 +877,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 })
                 .collect();
             let mut types = Vec::new();
+            let mut actual_types = HashMap::new();
             let mut type_index = 0usize;
             for index in 0..generics.count() {
                 let param = generics.param_at(index, self.tcx);
@@ -866,6 +886,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if !function.callables.contains_key(&param.index) && type_index < all_types.len() {
                     types.push(all_types[type_index]);
+                    actual_types.insert(param.index, all_types[type_index]);
                 }
                 type_index += 1;
             }
@@ -881,6 +902,43 @@ impl<'tcx> Lower<'_, 'tcx> {
                         type_index += 1;
                     } else if caller.iter().any(|generic| base(generic) == name) {
                         mapped.push(name.to_owned());
+                    } else if let Some(&(owner, owner_index, item)) =
+                        function.projection_sources.get(name)
+                        && self.tcx.is_lang_item(owner, crate::LangItem::Iterator)
+                        && let Some(&implementor) = actual_types.get(&owner_index)
+                    {
+                        let projection =
+                            Ty::new_projection(self.tcx, ty::IsRigid::No, item, [implementor]);
+                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                        let normalized = self
+                            .tcx
+                            .try_normalize_erasing_regions(
+                                env,
+                                ty::Unnormalized::new_wip(projection),
+                            )
+                            .unwrap_or(projection);
+                        let argument = match normalized.kind() {
+                            ty::Param(param) => {
+                                if param.name == rustc_span::kw::SelfUpper {
+                                    "BaSelf".into()
+                                } else {
+                                    ident(param.name)
+                                }
+                            }
+                            ty::Alias(_, alias)
+                                if let ty::AliasTyKind::Projection { def_id: assoc } =
+                                    alias.kind
+                                    && let ty::Param(owner) = alias.args.type_at(0).kind() =>
+                            {
+                                crate::types::projection_name(self.tcx, owner.name, assoc)
+                            }
+                            _ => self.ty(normalized)?,
+                        };
+                        if !argument.is_empty() {
+                            mapped.push(argument);
+                        } else {
+                            return Err("unresolved trait argument".into());
+                        }
                     } else {
                         let mut projected = None;
                         'traits: for clause in self.tcx.param_env(key.id).caller_bounds() {
@@ -3635,7 +3693,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
         }) {
-            return self.reduce(e, receiver, name, args);
+            let local_impl = self
+                .resolved(id, self.check.node_args(e.hir_id))
+                .0
+                .is_local();
+            if !local_impl {
+                return self.reduce(e, receiver, name, args);
+            }
         }
         if name == "into"
             && args.is_empty()

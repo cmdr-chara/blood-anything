@@ -140,44 +140,44 @@ fn generic_operator_snapshots() {
         assign += pb;
         let mut sub_assign = pa;
         sub_assign -= pb;
-        println!("    assert image__Luma_T__add<u32, u32>([{}], [{}]) == [{}]", a, b, <Luma<u32> as ArrayData>::add(la.0, lb.0)[0]);
-        println!("    assert image__Luma_T__sub<u32, u32>([{}], [{}]) == [{}]", a + 1000, b, <Luma<u32> as ArrayData>::sub([a + 1000], lb.0)[0]);
+        println!("    assert image__Luma_T__add<u32>([{}], [{}]) == [{}]", a, b, <Luma<u32> as ArrayData>::add(la.0, lb.0)[0]);
+        println!("    assert image__Luma_T__sub<u32>([{}], [{}]) == [{}]", a + 1000, b, <Luma<u32> as ArrayData>::sub([a + 1000], lb.0)[0]);
         println!(
-            "    assert image__Rgb_T__add<u32, u32>([{}, {}, {}], [{}, {}, {}]) == [{}, {}, {}]",
+            "    assert image__Rgb_T__add<u32>([{}, {}, {}], [{}, {}, {}]) == [{}, {}, {}]",
             a, a + 1, a + 2, b, b + 1, b + 2, <Rgb<u32> as ArrayData>::add(ra.0, rb.0)[0], <Rgb<u32> as ArrayData>::add(ra.0, rb.0)[1], <Rgb<u32> as ArrayData>::add(ra.0, rb.0)[2]
         );
         println!(
-            "    assert image__Rgb_T__sub<u32, u32>([{}, {}, {}], [{}, {}, {}]) == [{}, {}, {}]",
+            "    assert image__Rgb_T__sub<u32>([{}, {}, {}], [{}, {}, {}]) == [{}, {}, {}]",
             a + 1000, a + 1001, a + 1002, b, b + 1, b + 2,
             <Rgb<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002], rb.0)[0], <Rgb<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002], rb.0)[1], <Rgb<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002], rb.0)[2]
         );
         println!(
-            "    assert image__Rgba_T__add<u32, u32>([{}, {}, {}, {}], [{}, {}, {}, {}]) == [{}, {}, {}, {}]",
+            "    assert image__Rgba_T__add<u32>([{}, {}, {}, {}], [{}, {}, {}, {}]) == [{}, {}, {}, {}]",
             a, a + 1, a + 2, a + 3, b, b + 1, b + 2, b + 3,
             <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[0], <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[1], <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[2], <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[3]
         );
         println!(
-            "    assert image__Rgba_T__sub<u32, u32>([{}, {}, {}, {}], [{}, {}, {}, {}]) == [{}, {}, {}, {}]",
+            "    assert image__Rgba_T__sub<u32>([{}, {}, {}, {}], [{}, {}, {}, {}]) == [{}, {}, {}, {}]",
             a + 1000, a + 1001, a + 1002, a + 1003, b, b + 1, b + 2, b + 3,
             <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[0], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[1], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[2], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[3]
         );
         println!(
-            "    let po{a}_{b} = point__Point_T__add<i32, i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
+            "    let po{a}_{b} = point__Point_T__add<i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
             pa.x, pa.y, pb.x, pb.y
         );
         println!("    assert po{a}_{b}.x == {} && po{a}_{b}.y == {}", add.x, add.y);
         println!(
-            "    let ps{a}_{b} = point__Point_T__sub<i32, i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
+            "    let ps{a}_{b} = point__Point_T__sub<i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
             pa.x, pa.y, pb.x, pb.y
         );
         println!("    assert ps{a}_{b}.x == {} && ps{a}_{b}.y == {}", sub.x, sub.y);
         println!(
-            "    let pa{a}_{b} = Point<i32> {{ x: {}, y: {} }}\n    point__Point_T__add_assign<i32, i32>(mut pa{a}_{b}, Point<i32> {{ x: {}, y: {} }})",
+            "    let pa{a}_{b} = Point<i32> {{ x: {}, y: {} }}\n    point__Point_T__add_assign<i32>(mut pa{a}_{b}, Point<i32> {{ x: {}, y: {} }})",
             pa.x, pa.y, pb.x, pb.y
         );
         println!("    assert pa{a}_{b}.x == {} && pa{a}_{b}.y == {}", assign.x, assign.y);
         println!(
-            "    let pu{a}_{b} = Point<i32> {{ x: {}, y: {} }}\n    point__Point_T__sub_assign<i32, i32>(mut pu{a}_{b}, Point<i32> {{ x: {}, y: {} }})",
+            "    let pu{a}_{b} = Point<i32> {{ x: {}, y: {} }}\n    point__Point_T__sub_assign<i32>(mut pu{a}_{b}, Point<i32> {{ x: {}, y: {} }})",
             pa.x, pa.y, pb.x, pb.y
         );
         println!("    assert pu{a}_{b}.x == {} && pu{a}_{b}.y == {}", sub_assign.x, sub_assign.y);
@@ -197,6 +197,54 @@ fn generic_operator_snapshots() {
         println!("    let hc{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
         println!("    draw_hollow_circle_mut<u8, CanvasProbe>(mut hc{case}, ({}, {}), {}, 7u8)", center.0, center.1, radius);
         println!("    assert hc{case}.data == {:?}", probe.data);
+    }
+    let f32lit = |x: f32| format!("{:?}f32", x);
+    for (case, start, end) in [
+        (0usize, (0.0f32, 0.0f32), (3.0f32, 3.0f32)),
+        (1, (-1.0, 1.0), (4.0, 2.0)),
+    ] {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_line_segment_mut(&mut probe, start, end, imageproc::image::Luma([9]));
+        println!("    let ls{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!(
+            "    draw_line_segment_mut<u8, CanvasProbe>(mut ls{case}, ({}, {}), ({}, {}), 9u8)",
+            f32lit(start.0), f32lit(start.1), f32lit(end.0), f32lit(end.1)
+        );
+        println!("    assert ls{case}.data == {:?}", probe.data);
+    }
+    for (case, center, radius) in [(0usize, (2i32, 2i32), 2i32), (1, (1, 1), 3)] {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_filled_circle_mut(&mut probe, center, radius, imageproc::image::Luma([6]));
+        println!("    let fc{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!("    draw_filled_circle_mut<u8, CanvasProbe>(mut fc{case}, ({}, {}), {}, 6u8)", center.0, center.1, radius);
+        println!("    assert fc{case}.data == {:?}", probe.data);
+    }
+    for (case, rect) in [
+        (0usize, imageproc::rect::Rect::at(0, 0).of_size(3, 3)),
+        (1, imageproc::rect::Rect::at(-1, 1).of_size(4, 3)),
+    ] {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_hollow_rect_mut(&mut probe, rect, imageproc::image::Luma([5]));
+        println!("    let hr{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!(
+            "    draw_hollow_rect_mut<u8, CanvasProbe>(mut hr{case}, Rect {{ left: {}, top: {}, width: {}, height: {} }}, 5u8)",
+            rect.left(), rect.top(), rect.width(), rect.height()
+        );
+        println!("    assert hr{case}.data == {:?}", probe.data);
+    }
+    for (case, start, end, control_a, control_b) in [
+        (0usize, (0.0f32, 0.0f32), (3.0f32, 0.0f32), (1.0f32, 2.0f32), (2.0f32, 2.0f32)),
+        (1, (0.0, 3.0), (3.0, 3.0), (1.0, 0.0), (2.0, 0.0)),
+    ] {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_cubic_bezier_curve_mut(&mut probe, start, end, control_a, control_b, imageproc::image::Luma([8]));
+        println!("    let cb{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!(
+            "    draw_cubic_bezier_curve_mut<u8, CanvasProbe>(mut cb{case}, ({}, {}), ({}, {}), ({}, {}), ({}, {}), 8u8)",
+            f32lit(start.0), f32lit(start.1), f32lit(end.0), f32lit(end.1),
+            f32lit(control_a.0), f32lit(control_a.1), f32lit(control_b.0), f32lit(control_b.1)
+        );
+        println!("    assert cb{case}.data == {:?}", probe.data);
     }
     println!("}}");
 }
@@ -4203,6 +4251,25 @@ fn pixel_borrows() {
             "    assert color__Rgba_T__index(p, 2) == {}",
             pixel.index(2)
         );
+        println!(
+            "    assert color__Rgba_T__alpha__u8(p) == {}",
+            pixel.alpha()
+        );
+        println!("}}");
+    }
+    for (case, pixel) in [Rgba([300u16, 400, 500, 600]), Rgba([9, 8, 7, u16::MAX])]
+        .into_iter()
+        .enumerate()
+    {
+        println!("test \"Rgba u16 alpha {case}\" {{");
+        println!(
+            "    let p: Rgba<u16> = Rgba<u16> {{ field0: {:?} }}",
+            pixel.0
+        );
+        println!(
+            "    assert color__Rgba_T__alpha__u16(p) == {}",
+            pixel.alpha()
+        );
         println!("}}");
     }
     for (case, pixel) in [LumaA([8u8, 9]), LumaA([200, 255])].into_iter().enumerate() {
@@ -4218,6 +4285,25 @@ fn pixel_borrows() {
         println!(
             "    assert color__LumaA_T__index(p, 0) == {}",
             pixel.index(0)
+        );
+        println!(
+            "    assert color__LumaA_T__alpha__u8(p) == {}",
+            pixel.alpha()
+        );
+        println!("}}");
+    }
+    for (case, pixel) in [LumaA([300u16, 400]), LumaA([200, u16::MAX])]
+        .into_iter()
+        .enumerate()
+    {
+        println!("test \"LumaA u16 alpha {case}\" {{");
+        println!(
+            "    let p: LumaA<u16> = LumaA<u16> {{ field0: {:?} }}",
+            pixel.0
+        );
+        println!(
+            "    assert color__LumaA_T__alpha__u16(p) == {}",
+            pixel.alpha()
         );
         println!("}}");
     }

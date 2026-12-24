@@ -871,7 +871,7 @@ pub fn unbound<I: Iterator>(mut it: I) -> Option<I::Item> { it.next() }
         for name in ("choose", "outer", "inspect", "both"):
             self.assertIsNone(functions[name]["todo"])
         self.assertTrue(functions["hidden"]["todo"])
-        self.assertTrue(functions["unbound"]["todo"])
+        self.assertIsNone(functions["unbound"]["todo"])
         (out / "visit_test.blood").write_text("""
 namespace baport
 @derive(Copy)

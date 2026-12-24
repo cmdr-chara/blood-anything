@@ -9,7 +9,7 @@ use hir::{
     def_id::DefId,
 };
 use rustc_abi::Size;
-use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, TypeckResults};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -66,6 +66,11 @@ pub struct Function<'tcx> {
     // Type parameters exactly equal to an associated projection are printed
     // as that projection so operation witnesses typecheck.
     pub projection_substitutions: HashMap<u32, (String, String)>,
+    // Synthetic associated-type parameter -> (trait, owner type parameter, associated item).
+    pub projection_sources: BTreeMap<String, (DefId, u32, DefId)>,
+    // Traits required by bounds on associated types, even when no operation
+    // of the trait is used directly by this body.
+    pub nested_traits: HashSet<DefId>,
     // Fn parameters become Blood function values.
     pub callables: HashMap<u32, Callable>,
     // Iterator parameters received as a slice of their items.
@@ -728,6 +733,116 @@ fn none_output<'tcx>(
     }
 }
 
+fn same_projection<'tcx>(ty: Ty<'tcx>, item: DefId, param: &ty::GenericParamDef) -> bool {
+    matches!(ty.kind(), ty::Alias(_, alias)
+        if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == item)
+            && matches!(alias.args.type_at(0).kind(), ty::Param(p) if p.index == param.index))
+}
+
+// Bounds declared on an associated type are part of the Rust witness. Blood
+// has no associated types, so they become bounds on the synthetic type
+// parameter that stands for the projection.
+fn projection_item_bounds<'tcx>(
+    types: &crate::types::Types<'tcx>,
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    concrete: &HashMap<DefId, String>,
+    param: &ty::GenericParamDef,
+    item: DefId,
+) -> Vec<(Option<DefId>, String)> {
+    let identity = ty::GenericArgs::identity_for_item(tcx, item);
+    if identity.len() != 1 {
+        return Vec::new();
+    }
+    let implementor = Ty::new_param(tcx, param.index, param.name);
+    let args = tcx.mk_args(&[implementor.into()]);
+    let clauses: Vec<_> = tcx
+        .explicit_item_bounds(item)
+        .iter_instantiated_copied(tcx, args)
+        .map(|clause| clause.skip_norm_wip().0)
+        .collect();
+    let mut result = Vec::new();
+    for clause in &clauses {
+        let Some(bound) = clause.as_trait_clause() else {
+            continue;
+        };
+        let bound = bound.skip_binder();
+        if !same_projection(bound.self_ty(), item, param) {
+            continue;
+        }
+        let nested = bound.def_id();
+        if crate::types::copy_bound(tcx, nested) {
+            result.push((None, "Copy".into()));
+            continue;
+        }
+        if marker_or_auto_trait(tcx, nested)
+            || tcx.is_diagnostic_item(rustc_span::sym::Ord, nested)
+            || matches!(
+                tcx.def_path_str(nested).as_str(),
+                "core::clone::Clone" | "std::clone::Clone" | "core::fmt::Debug" | "std::fmt::Debug"
+            )
+        {
+            continue;
+        }
+        if tcx.generics_of(nested).count() > 1 {
+            continue;
+        }
+        let mut arguments = Vec::new();
+        let mut complete = true;
+        for assoc in associated_types(tcx, nested) {
+            let mut mapped = None;
+            for clause in &clauses {
+                let Some(equality) = clause.as_projection_clause() else {
+                    continue;
+                };
+                let equality = equality.skip_binder();
+                if equality.def_id() != assoc
+                    || !same_projection(equality.projection_term.self_ty(), item, param)
+                {
+                    continue;
+                }
+                let Some(term) = equality.term.as_type() else {
+                    continue;
+                };
+                mapped = if let ty::Alias(_, alias) = term.kind()
+                    && let ty::AliasTyKind::Projection { def_id: term_item } = alias.kind
+                    && let ty::Param(owner_param) = alias.args.type_at(0).kind()
+                {
+                    if owner_param.index == param.index && tcx.parent(term_item) == owner {
+                        concrete
+                            .get(&term_item)
+                            .cloned()
+                            .or_else(|| Some(projection_name(tcx, owner_param.name, term_item)))
+                    } else {
+                        Some(projection_name(tcx, owner_param.name, term_item))
+                    }
+                } else if !term.has_aliases() {
+                    types.blood(term).ok()
+                } else {
+                    None
+                };
+                break;
+            }
+            if let Some(mapped) = mapped {
+                arguments.push(mapped);
+            } else {
+                complete = false;
+                break;
+            }
+        }
+        if complete {
+            let name = trait_name(tcx, nested);
+            let text = if arguments.is_empty() {
+                name
+            } else {
+                format!("{}<{}>", name, arguments.join(", "))
+            };
+            result.push((Some(nested), text));
+        }
+    }
+    result
+}
+
 impl<'tcx> Function<'tcx> {
     fn signature(
         &mut self,
@@ -877,6 +992,10 @@ impl<'tcx> Function<'tcx> {
                             } else {
                                 format!(" + {}<{}>", trait_name(tcx, owner), names.join(", "))
                             });
+                            for (name, item) in names.iter().zip(associated_types(tcx, owner)) {
+                                self.projection_sources
+                                    .insert(name.clone(), (owner, param.index, item));
+                            }
                             self.projections.extend(names);
                         }
                     }
@@ -1151,6 +1270,7 @@ impl<'tcx> Function<'tcx> {
                 })
             });
             let needed = needed_traits.contains(&(owner, param.index));
+
             if !(used || needed)
                 || !is_param(tr.self_ty())
                 || tr
@@ -1165,7 +1285,6 @@ impl<'tcx> Function<'tcx> {
                         }
                         None => arg.as_region().is_none(),
                     })
-                || tcx.is_lang_item(owner, crate::LangItem::Iterator)
                 || tcx.fn_trait_kind_from_def_id(owner).is_some()
                 || self.traits.contains(&(owner, param.index))
             {
@@ -1185,10 +1304,22 @@ impl<'tcx> Function<'tcx> {
                 let Some(term) = bound.term.as_type() else {
                     continue;
                 };
-                if term.has_non_region_param() || term.has_aliases() {
+                let symbolic = if let ty::Alias(_, alias) = term.kind()
+                    && let ty::AliasTyKind::Projection { def_id: item } = alias.kind
+                    && tcx.parent(item) == owner
+                    && let ty::Param(owner_param) = alias.args.type_at(0).kind()
+                {
+                    Some(projection_name(tcx, owner_param.name, item))
+                } else {
+                    None
+                };
+                if let Some(term) = symbolic {
+                    concrete.insert(bound.def_id(), term);
                     continue;
                 }
-                if let Ok(term) = types.blood(term) {
+                if !term.has_aliases()
+                    && let Ok(term) = types.blood(term)
+                {
                     concrete.insert(bound.def_id(), term);
                 }
             }
@@ -1197,6 +1328,8 @@ impl<'tcx> Function<'tcx> {
             let mut symbolic_names = Vec::new();
             for item in associated {
                 let name = projection_name(tcx, param.name, item);
+                self.projection_sources
+                    .insert(name.clone(), (owner, param.index, item));
                 if let Some(term) = concrete.get(&item) {
                     arguments.push(term.clone());
                     self.projection_types.insert(name, term.clone());
@@ -1216,10 +1349,25 @@ impl<'tcx> Function<'tcx> {
                                         && matches!(alias.args.type_at(0).kind(), ty::Param(p) if p.index == param.index)
                             )
                     });
-                    if projection_copy(tcx, item) || caller_copy {
-                        declarations.push(format!("{name}: Copy"));
-                    } else {
+                    let mut bound_pairs =
+                        projection_item_bounds(types, tcx, owner, &concrete, param, item);
+                    for (nested, _) in &bound_pairs {
+                        if let Some(nested) = nested {
+                            self.nested_traits.insert(*nested);
+                        }
+                    }
+                    let mut bounds: Vec<_> = bound_pairs.drain(..).map(|(_, text)| text).collect();
+                    bounds.sort();
+                    bounds.dedup();
+                    if (projection_copy(tcx, item) || caller_copy)
+                        && !bounds.iter().any(|bound| bound == "Copy")
+                    {
+                        bounds.insert(0, "Copy".into());
+                    }
+                    if bounds.is_empty() {
                         declarations.push(name);
+                    } else {
+                        declarations.push(format!("{name}: {}", bounds.join(" + ")));
                     }
                 }
             }
@@ -2044,6 +2192,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     users.sort_by(|a, b| a.name.cmp(&b.name));
     for f in users {
         for &(id, _) in &f.traits {
+            traits
+                .entry(trait_name(tcx, id))
+                .or_insert_with(|| (id, BTreeMap::new()));
+        }
+        for &id in &f.nested_traits {
             traits
                 .entry(trait_name(tcx, id))
                 .or_insert_with(|| (id, BTreeMap::new()));

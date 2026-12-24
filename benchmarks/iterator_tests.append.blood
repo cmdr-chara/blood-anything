@@ -1,0 +1,446 @@
+@derive(Copy)
+pub struct ScalarProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
+
+impl baport.BaTrait_std_iter_Iterator<i32> for ScalarProbe {
+    fn count(arg0: Self) -> u64 {
+        4u64 - arg0.at.to_u64()
+    }
+    fn next(mut arg0: Self) -> Option<i32> {
+        if arg0.at == 0 {
+            arg0.at = 1
+            Option<i32>.Some(arg0.v0)
+        } else if arg0.at == 1 {
+            arg0.at = 2
+            Option<i32>.Some(arg0.v1)
+        } else if arg0.at == 2 {
+            arg0.at = 3
+            Option<i32>.Some(arg0.v2)
+        } else if arg0.at == 3 {
+            arg0.at = 4
+            Option<i32>.Some(arg0.v3)
+        } else {
+            Option<i32>.None
+        }
+    }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<i32> {
+        let target = arg0.at.to_u64() + arg1
+        if target == 0 {
+            arg0.at = 1
+            Option<i32>.Some(arg0.v0)
+        } else if target == 1 {
+            arg0.at = 2
+            Option<i32>.Some(arg0.v1)
+        } else if target == 2 {
+            arg0.at = 3
+            Option<i32>.Some(arg0.v2)
+        } else if target == 3 {
+            arg0.at = 4
+            Option<i32>.Some(arg0.v3)
+        } else {
+            arg0.at = 4
+            Option<i32>.None
+        }
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        let left = 4u64 - arg0.at.to_u64()
+        (left, Option<u64>.Some(left))
+    }
+}
+
+fn scalar_probe(first: i32) -> ScalarProbe {
+    ScalarProbe { v0: first, v1: first + 1, v2: first + 2, v3: first + 3, at: 0 }
+}
+
+
+@derive(Copy)
+pub struct OptionProbe { v0: Option<i32>, v1: Option<i32>, v2: Option<i32>, v3: Option<i32>, at: u32 }
+
+impl baport.BaTrait_std_iter_Iterator<Option<i32>> for OptionProbe {
+    fn count(arg0: Self) -> u64 {
+        4u64 - arg0.at.to_u64()
+    }
+    fn next(mut arg0: Self) -> Option<Option<i32>> {
+        if arg0.at == 0 {
+            arg0.at = 1
+            Option<Option<i32>>.Some(arg0.v0)
+        } else if arg0.at == 1 {
+            arg0.at = 2
+            Option<Option<i32>>.Some(arg0.v1)
+        } else if arg0.at == 2 {
+            arg0.at = 3
+            Option<Option<i32>>.Some(arg0.v2)
+        } else if arg0.at == 3 {
+            arg0.at = 4
+            Option<Option<i32>>.Some(arg0.v3)
+        } else {
+            Option<Option<i32>>.None
+        }
+    }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<Option<i32>> {
+        let target = arg0.at.to_u64() + arg1
+        if target == 0 {
+            arg0.at = 1
+            Option<Option<i32>>.Some(arg0.v0)
+        } else if target == 1 {
+            arg0.at = 2
+            Option<Option<i32>>.Some(arg0.v1)
+        } else if target == 2 {
+            arg0.at = 3
+            Option<Option<i32>>.Some(arg0.v2)
+        } else if target == 3 {
+            arg0.at = 4
+            Option<Option<i32>>.Some(arg0.v3)
+        } else {
+            arg0.at = 4
+            Option<Option<i32>>.None
+        }
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        let left = 4u64 - arg0.at.to_u64()
+        (left, Option<u64>.Some(left))
+    }
+}
+
+@derive(Copy)
+pub struct ResultProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
+
+impl baport.BaTrait_std_iter_Iterator<baport.Ext_std__result__Result<i32, bool>> for ResultProbe {
+    fn count(arg0: Self) -> u64 {
+        4u64 - arg0.at.to_u64()
+    }
+    fn next(mut arg0: Self) -> Option<baport.Ext_std__result__Result<i32, bool>> {
+        if arg0.at == 0 {
+            arg0.at = 1
+            Option<baport.Ext_std__result__Result<i32, bool>>.Some(baport.Ext_std__result__Result<i32, bool>.Ok { field0: arg0.v0 })
+        } else if arg0.at == 1 {
+            arg0.at = 2
+            Option<baport.Ext_std__result__Result<i32, bool>>.Some(baport.Ext_std__result__Result<i32, bool>.Ok { field0: arg0.v1 })
+        } else if arg0.at == 2 {
+            arg0.at = 3
+            Option<baport.Ext_std__result__Result<i32, bool>>.Some(baport.Ext_std__result__Result<i32, bool>.Ok { field0: arg0.v2 })
+        } else if arg0.at == 3 {
+            arg0.at = 4
+            Option<baport.Ext_std__result__Result<i32, bool>>.Some(baport.Ext_std__result__Result<i32, bool>.Ok { field0: arg0.v3 })
+        } else {
+            Option<baport.Ext_std__result__Result<i32, bool>>.None
+        }
+    }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<baport.Ext_std__result__Result<i32, bool>> {
+        let target = arg0.at.to_u64() + arg1
+        if target == 0 {
+            arg0.at = 1
+            Option<baport.Ext_std__result__Result<i32, bool>>.Some(baport.Ext_std__result__Result<i32, bool>.Ok { field0: arg0.v0 })
+        } else if target == 1 {
+            arg0.at = 2
+            Option<baport.Ext_std__result__Result<i32, bool>>.Some(baport.Ext_std__result__Result<i32, bool>.Ok { field0: arg0.v1 })
+        } else if target == 2 {
+            arg0.at = 3
+            Option<baport.Ext_std__result__Result<i32, bool>>.Some(baport.Ext_std__result__Result<i32, bool>.Ok { field0: arg0.v2 })
+        } else if target == 3 {
+            arg0.at = 4
+            Option<baport.Ext_std__result__Result<i32, bool>>.Some(baport.Ext_std__result__Result<i32, bool>.Ok { field0: arg0.v3 })
+        } else {
+            arg0.at = 4
+            Option<baport.Ext_std__result__Result<i32, bool>>.None
+        }
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        let left = 4u64 - arg0.at.to_u64()
+        (left, Option<u64>.Some(left))
+    }
+}
+
+@derive(Copy)
+pub struct InexactProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
+
+impl baport.BaTrait_std_iter_Iterator<i32> for InexactProbe {
+    fn count(arg0: Self) -> u64 {
+        4u64 - arg0.at.to_u64()
+    }
+    fn next(mut arg0: Self) -> Option<i32> {
+        if arg0.at == 0 {
+            arg0.at = 1
+            Option<i32>.Some(arg0.v0)
+        } else if arg0.at == 1 {
+            arg0.at = 2
+            Option<i32>.Some(arg0.v1)
+        } else if arg0.at == 2 {
+            arg0.at = 3
+            Option<i32>.Some(arg0.v2)
+        } else if arg0.at == 3 {
+            arg0.at = 4
+            Option<i32>.Some(arg0.v3)
+        } else {
+            Option<i32>.None
+        }
+    }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<i32> {
+        let target = arg0.at.to_u64() + arg1
+        if target == 0 {
+            arg0.at = 1
+            Option<i32>.Some(arg0.v0)
+        } else if target == 1 {
+            arg0.at = 2
+            Option<i32>.Some(arg0.v1)
+        } else if target == 2 {
+            arg0.at = 3
+            Option<i32>.Some(arg0.v2)
+        } else if target == 3 {
+            arg0.at = 4
+            Option<i32>.Some(arg0.v3)
+        } else {
+            arg0.at = 4
+            Option<i32>.None
+        }
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        let left = 4u64 - arg0.at.to_u64()
+        (left, Option<u64>.None)
+    }
+}
+
+fn option_probe(first: i32) -> OptionProbe {
+    OptionProbe { v0: Option<i32>.Some(first), v1: Option<i32>.Some(first + 1), v2: Option<i32>.Some(first + 2), v3: Option<i32>.Some(first + 3), at: 0 }
+}
+fn result_probe(first: i32) -> ResultProbe {
+    ResultProbe { v0: first, v1: first + 1, v2: first + 2, v3: first + 3, at: 0 }
+}
+fn inexact_probe(first: i32) -> InexactProbe {
+    InexactProbe { v0: first, v1: first + 1, v2: first + 2, v3: first + 3, at: 0 }
+}
+impl baport.BaTrait_Itertools for InexactProbe {  }
+fn scalar_max_from(mut p: ScalarProbe, best: i32) -> i32 {
+    match baport.BaTrait_std_iter_Iterator.next(mut p) {
+        .Some(x) => scalar_max_from(mut p, if x > best { x } else { best }),
+        .None => best,
+    }
+}
+fn scalar_min_from(mut p: ScalarProbe, best: i32) -> i32 {
+    match baport.BaTrait_std_iter_Iterator.next(mut p) {
+        .Some(x) => scalar_min_from(mut p, if x < best { x } else { best }),
+        .None => best,
+    }
+}
+
+impl baport.BaTrait_std_iter_IntoIterator<i32, ScalarProbe> for ScalarProbe {
+    fn into_iter(arg0: Self) -> ScalarProbe { arg0 }
+    fn into_iter_enumerate(move arg0: ScalarProbe) -> baport.Ext_std__iter__Enumerate<ScalarProbe> {
+        baport.Ext_std__iter__Enumerate<ScalarProbe> { iter: arg0, count: 0 }
+    }
+    fn into_iter_fuse(move arg0: ScalarProbe) -> baport.Ext_std__iter__Fuse<ScalarProbe> {
+        baport.Ext_std__iter__Fuse<ScalarProbe> { iter: Option<ScalarProbe>.Some(arg0) }
+    }
+    fn into_iter_max(move arg0: ScalarProbe) -> Option<i32> {
+        let rest = arg0
+        match baport.BaTrait_std_iter_Iterator.next(mut rest) {
+            .Some(x) => Option<i32>.Some(scalar_max_from(mut rest, x)),
+            .None => Option<i32>.None,
+        }
+    }
+    fn into_iter_min(move arg0: ScalarProbe) -> Option<i32> {
+        let rest = arg0
+        match baport.BaTrait_std_iter_Iterator.next(mut rest) {
+            .Some(x) => Option<i32>.Some(scalar_min_from(mut rest, x)),
+            .None => Option<i32>.None,
+        }
+    }
+    fn into_iter_rev(move arg0: ScalarProbe) -> baport.Ext_std__iter__Rev<ScalarProbe> {
+        baport.Ext_std__iter__Rev<ScalarProbe> { iter: arg0 }
+    }
+}
+
+@derive(Copy)
+pub struct UnitF {  }
+impl baport.BaTrait_Itertools for ScalarProbe {  }
+
+test "iterator core method comparisons" {
+    let p = scalar_probe(10)
+    let ms = baport.MapSpecialCase<ScalarProbe, UnitF> { iter: p, f: UnitF {  } }
+    assert baport.adaptors__map__MapSpecialCase_I__R__size_hint(ms) == (4u64, Option<u64>.Some(4u64))
+
+    let il = baport.InterleaveShortest<ScalarProbe, ScalarProbe> { i: scalar_probe(10), j: scalar_probe(20), next_coming_from_j: false }
+    let x = baport.adaptors__InterleaveShortest_I__J__next(mut il)
+    assert x == Option<i32>.Some(10)
+    assert il.next_coming_from_j && il.i.at == 1 && il.j.at == 0
+    let y = baport.adaptors__InterleaveShortest_I__J__next(mut il)
+    assert y == Option<i32>.Some(20)
+    assert !il.next_coming_from_j && il.i.at == 1 && il.j.at == 1
+    assert baport.adaptors__InterleaveShortest_I__J__size_hint(il) == (6u64, Option<u64>.Some(6u64))
+
+    let pb0 = baport.PutBack<ScalarProbe, i32> { top: Option<i32>.None, iter: scalar_probe(10) }
+    assert baport.adaptors__PutBack_I__size_hint(pb0) == (4u64, Option<u64>.Some(4u64))
+    assert baport.adaptors__PutBack_I__count(move pb0) == 4u64
+    let pb1 = baport.PutBack<ScalarProbe, i32> { top: Option<i32>.Some(9), iter: scalar_probe(10) }
+    assert baport.adaptors__PutBack_I__size_hint(pb1) == (5u64, Option<u64>.Some(5u64))
+    assert baport.adaptors__PutBack_I__count(move pb1) == 5u64
+
+    let a = scalar_probe(10)
+    let first = baport.BaTrait_std_iter_Iterator.next(mut a)
+    let prod = baport.Product<ScalarProbe, ScalarProbe, i32> { a: a, a_cur: Option<Option<i32>>.Some(first), b: scalar_probe(20), b_orig: scalar_probe(20) }
+    assert baport.adaptors__Product_I__J__size_hint(prod) == (16u64, Option<u64>.Some(16u64))
+
+    let t1 = baport.Tuple1Combination<ScalarProbe> { iter: scalar_probe(10) }
+    assert baport.adaptors__Tuple1Combination_I__size_hint(t1) == (4u64, Option<u64>.Some(4u64))
+    assert baport.adaptors__Tuple1Combination_I__count(move t1) == 4u64
+
+    let ht = baport.HeadTail<ScalarProbe, i32> { head: 9, tail: scalar_probe(10) }
+    assert baport.kmerge_impl__HeadTail_I__size_hint(ht) == (5u64, Option<u64>.Some(5u64))
+
+    let pn = baport.PutBackN<ScalarProbe, i32> { top: [], iter: scalar_probe(10) }
+    baport.put_back_n_impl__PutBackN_I__put_back(mut pn, move 8)
+    assert pn.top.len() == 1
+    assert baport.put_back_n_impl__PutBackN_I__size_hint(pn) == (5u64, Option<u64>.Some(5u64))
+
+    let zq = baport.ZipEq<ScalarProbe, ScalarProbe> { a: scalar_probe(10), b: scalar_probe(20) }
+    assert baport.zip_eq_impl__ZipEq_I__J__size_hint(zq) == (4u64, Option<u64>.Some(4u64))
+
+    let dr = scalar_probe(10)
+    let dd = baport.dropping(move dr, 2)
+    assert dd.at == 2
+    assert baport.BaTrait_std_iter_Iterator.next(mut dd) == Option<i32>.Some(12)
+    assert baport.BaTrait_std_iter_Iterator.next(mut dd) == Option<i32>.Some(13)
+    assert baport.BaTrait_std_iter_Iterator.next(mut dd) == Option<i32>.None
+    assert (baport.try_len(scalar_probe(10))?) == 4u64
+    let failed_len = try { baport.try_len<i32, InexactProbe>(inexact_probe(1))? } catch { baport.BaError0 { .. } => 99u64 }
+    assert failed_len == 99u64
+}
+
+test "iterator remaining adapter comparisons" {
+    let ws = baport.WhileSome<OptionProbe> { iter: option_probe(10) }
+    assert baport.adaptors__WhileSome_I__size_hint(ws) == (0u64, Option<u64>.Some(4u64))
+    let fo = baport.FilterOk<ResultProbe, UnitF> { iter: result_probe(10), f: UnitF {  } }
+    assert baport.adaptors__FilterOk_I__F__size_hint<ResultProbe, UnitF, i32, bool>(fo) == (0u64, Option<u64>.Some(4u64))
+    let fmo = baport.FilterMapOk<ResultProbe, UnitF> { iter: result_probe(10), f: UnitF {  } }
+    assert baport.adaptors__FilterMapOk_I__F__size_hint<ResultProbe, UnitF, i32, i32, bool>(fmo) == (0u64, Option<u64>.Some(4u64))
+    let eo0 = baport.exactly_one_err__ExactlyOneError_I__new<i32, ScalarProbe>(move Option<baport.Ext_either__Either<[i32; 2], i32>>.None, move scalar_probe(10))
+    assert eo0.first_two.is_none() && eo0.inner.at == 0
+    let either = baport.Ext_either__Either<[i32; 2], i32>.Left { field0: [7, 8] }
+    let eo1 = baport.exactly_one_err__ExactlyOneError_I__new<i32, ScalarProbe>(move Option<baport.Ext_either__Either<[i32; 2], i32>>.Some(either), move scalar_probe(10))
+    assert eo1.first_two.is_some() && eo1.inner.v0 == 10
+    let tw0 = baport.TakeWhileInclusive<ScalarProbe, UnitF> { iter: scalar_probe(10), predicate: UnitF {  }, done: false }
+    assert baport.take_while_inclusive__TakeWhileInclusive_I__F__size_hint(tw0) == (0u64, Option<u64>.Some(4u64))
+    let tw1 = baport.TakeWhileInclusive<ScalarProbe, UnitF> { iter: scalar_probe(10), predicate: UnitF {  }, done: true }
+    assert baport.take_while_inclusive__TakeWhileInclusive_I__F__size_hint(tw1) == (0u64, Option<u64>.Some(0u64))
+    let tc2 = baport.adaptors__Tuple2Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc2.item == Option<i32>.Some(10) && tc2.iter.at == 1
+    let tc3 = baport.adaptors__Tuple3Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc3.item == Option<i32>.Some(10) && tc3.iter.at == 1
+    let tc4 = baport.adaptors__Tuple4Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc4.item == Option<i32>.Some(10) && tc4.iter.at == 1
+    let tc5 = baport.adaptors__Tuple5Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc5.item == Option<i32>.Some(10) && tc5.iter.at == 1
+    let tc6 = baport.adaptors__Tuple6Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc6.item == Option<i32>.Some(10) && tc6.iter.at == 1
+    let tc7 = baport.adaptors__Tuple7Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc7.item == Option<i32>.Some(10) && tc7.iter.at == 1
+    let tc8 = baport.adaptors__Tuple8Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc8.item == Option<i32>.Some(10) && tc8.iter.at == 1
+    let tc9 = baport.adaptors__Tuple9Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc9.item == Option<i32>.Some(10) && tc9.iter.at == 1
+    let tc10 = baport.adaptors__Tuple10Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc10.item == Option<i32>.Some(10) && tc10.iter.at == 1
+    let tc11 = baport.adaptors__Tuple11Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc11.item == Option<i32>.Some(10) && tc11.iter.at == 1
+    let tc12 = baport.adaptors__Tuple12Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert tc12.item == Option<i32>.Some(10) && tc12.iter.at == 1
+}
+
+test "ziptuple size hints" {
+    let zs2 = baport.Zip<(ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20)) }
+    assert baport.ziptuple__Zip__A__B___size_hint(zs2) == (4u64, Option<u64>.Some(4u64))
+    let zs3 = baport.Zip<(ScalarProbe, ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20), scalar_probe(30)) }
+    assert baport.ziptuple__Zip__A__B__C___size_hint(zs3) == (4u64, Option<u64>.Some(4u64))
+    let zs4 = baport.Zip<(ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20), scalar_probe(30), scalar_probe(40)) }
+    assert baport.ziptuple__Zip__A__B__C__D___size_hint(zs4) == (4u64, Option<u64>.Some(4u64))
+    let zs5 = baport.Zip<(ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20), scalar_probe(30), scalar_probe(40), scalar_probe(50)) }
+    assert baport.ziptuple__Zip__A__B__C__D__E___size_hint(zs5) == (4u64, Option<u64>.Some(4u64))
+    let zs6 = baport.Zip<(ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20), scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60)) }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F___size_hint(zs6) == (4u64, Option<u64>.Some(4u64))
+    let zs7 = baport.Zip<(ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20), scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70)) }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G___size_hint(zs7) == (4u64, Option<u64>.Some(4u64))
+    let zs8 = baport.Zip<(ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20), scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80)) }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H___size_hint(zs8) == (4u64, Option<u64>.Some(4u64))
+    let zs9 = baport.Zip<(ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20), scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80), scalar_probe(90)) }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I___size_hint(zs9) == (4u64, Option<u64>.Some(4u64))
+    let zs10 = baport.Zip<(ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20), scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80), scalar_probe(90), scalar_probe(100)) }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J___size_hint(zs10) == (4u64, Option<u64>.Some(4u64))
+    let zs11 = baport.Zip<(ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20), scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80), scalar_probe(90), scalar_probe(100), scalar_probe(110)) }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K___size_hint(zs11) == (4u64, Option<u64>.Some(4u64))
+    let zs12 = baport.Zip<(ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe, ScalarProbe)> { t: (scalar_probe(10), scalar_probe(20), scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80), scalar_probe(90), scalar_probe(100), scalar_probe(110), scalar_probe(120)) }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K__L___size_hint(zs12) == (4u64, Option<u64>.Some(4u64))
+}
+
+test "ziptuple from constructors" {
+    let zf2 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter___from<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40)))
+    assert zf2.t.0.at == 0 && zf2.t.0.v0 == 30
+    let zf3 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter____bae7c9a31f57e35ced<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40), scalar_probe(50)))
+    assert zf3.t.0.at == 0 && zf3.t.0.v0 == 30
+    let zf4 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter____ba49b6022f7b202576<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60)))
+    assert zf4.t.0.at == 0 && zf4.t.0.v0 == 30
+    let zf5 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter____ba4f25766459a4b454<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70)))
+    assert zf5.t.0.at == 0 && zf5.t.0.v0 == 30
+    let zf6 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter____ba7b6270895d4eac9d<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80)))
+    assert zf6.t.0.at == 0 && zf6.t.0.v0 == 30
+    let zf7 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter____bae35368d2c9f4c3dd<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80), scalar_probe(90)))
+    assert zf7.t.0.at == 0 && zf7.t.0.v0 == 30
+    let zf8 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter____ba827180f927dd9d8a<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80), scalar_probe(90), scalar_probe(100)))
+    assert zf8.t.0.at == 0 && zf8.t.0.v0 == 30
+    let zf9 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter____badd49577ae3ba2e24<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80), scalar_probe(90), scalar_probe(100), scalar_probe(110)))
+    assert zf9.t.0.at == 0 && zf9.t.0.v0 == 30
+    let zf10 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter____bafb5f3bef9775d571<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80), scalar_probe(90), scalar_probe(100), scalar_probe(110), scalar_probe(120)))
+    assert zf10.t.0.at == 0 && zf10.t.0.v0 == 30
+    let zf11 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter____ba10e8c163be0b5a25<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80), scalar_probe(90), scalar_probe(100), scalar_probe(110), scalar_probe(120), scalar_probe(130)))
+    assert zf11.t.0.at == 0 && zf11.t.0.v0 == 30
+    let zf12 = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter___B_as_std__iter__IntoIterator___IntoIter____ba3d4a314697a0ee96<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move (scalar_probe(30), scalar_probe(40), scalar_probe(50), scalar_probe(60), scalar_probe(70), scalar_probe(80), scalar_probe(90), scalar_probe(100), scalar_probe(110), scalar_probe(120), scalar_probe(130), scalar_probe(140)))
+    assert zf12.t.0.at == 0 && zf12.t.0.v0 == 30
+}
+
+
+test "tuple combination counts and hints" {
+    let tk2 = baport.adaptors__Tuple2Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple2Combination_I__size_hint<ScalarProbe, i32>(tk2) == (6u64, Option<u64>.Some(6u64))
+    assert baport.adaptors__Tuple2Combination_I__count<ScalarProbe, i32>(move tk2) == 6u64
+    let tk3 = baport.adaptors__Tuple3Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple3Combination_I__size_hint<ScalarProbe, i32>(tk3) == (4u64, Option<u64>.Some(4u64))
+    assert baport.adaptors__Tuple3Combination_I__count<ScalarProbe, i32>(move tk3) == 4u64
+    let tk4 = baport.adaptors__Tuple4Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple4Combination_I__size_hint<ScalarProbe, i32>(tk4) == (1u64, Option<u64>.Some(1u64))
+    assert baport.adaptors__Tuple4Combination_I__count<ScalarProbe, i32>(move tk4) == 1u64
+    let tk5 = baport.adaptors__Tuple5Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple5Combination_I__size_hint<ScalarProbe, i32>(tk5) == (0u64, Option<u64>.Some(0u64))
+    assert baport.adaptors__Tuple5Combination_I__count<ScalarProbe, i32>(move tk5) == 0u64
+    let tk6 = baport.adaptors__Tuple6Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple6Combination_I__size_hint<ScalarProbe, i32>(tk6) == (0u64, Option<u64>.Some(0u64))
+    assert baport.adaptors__Tuple6Combination_I__count<ScalarProbe, i32>(move tk6) == 0u64
+    let tk7 = baport.adaptors__Tuple7Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple7Combination_I__size_hint<ScalarProbe, i32>(tk7) == (0u64, Option<u64>.Some(0u64))
+    assert baport.adaptors__Tuple7Combination_I__count<ScalarProbe, i32>(move tk7) == 0u64
+    let tk8 = baport.adaptors__Tuple8Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple8Combination_I__size_hint<ScalarProbe, i32>(tk8) == (0u64, Option<u64>.Some(0u64))
+    assert baport.adaptors__Tuple8Combination_I__count<ScalarProbe, i32>(move tk8) == 0u64
+    let tk9 = baport.adaptors__Tuple9Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple9Combination_I__size_hint<ScalarProbe, i32>(tk9) == (0u64, Option<u64>.Some(0u64))
+    assert baport.adaptors__Tuple9Combination_I__count<ScalarProbe, i32>(move tk9) == 0u64
+    let tk10 = baport.adaptors__Tuple10Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple10Combination_I__size_hint<ScalarProbe, i32>(tk10) == (0u64, Option<u64>.Some(0u64))
+    assert baport.adaptors__Tuple10Combination_I__count<ScalarProbe, i32>(move tk10) == 0u64
+    let tk11 = baport.adaptors__Tuple11Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple11Combination_I__size_hint<ScalarProbe, i32>(tk11) == (0u64, Option<u64>.Some(0u64))
+    assert baport.adaptors__Tuple11Combination_I__count<ScalarProbe, i32>(move tk11) == 0u64
+    let tk12 = baport.adaptors__Tuple12Combination_I__from<i32, ScalarProbe>(move scalar_probe(10))
+    assert baport.adaptors__Tuple12Combination_I__size_hint<ScalarProbe, i32>(tk12) == (0u64, Option<u64>.Some(0u64))
+    assert baport.adaptors__Tuple12Combination_I__count<ScalarProbe, i32>(move tk12) == 0u64
+}
+
+fn accept_seven(x: i32) -> bool { x == 7 }
+fn accept_eight(x: i32) -> bool { x == 8 }
+
+test "repeatn backward and peeking" {
+    let rn = baport.RepeatN<i32> { elt: Option<i32>.Some(7), n: 2 }
+    assert baport.repeatn__RepeatN_A__next_back<i32>(mut rn) == Option<i32>.Some(7)
+    assert baport.repeatn__RepeatN_A__next_back<i32>(mut rn) == Option<i32>.Some(7)
+    assert baport.repeatn__RepeatN_A__next_back<i32>(mut rn) == Option<i32>.None
+    let rp = baport.RepeatN<i32> { elt: Option<i32>.Some(7), n: 2 }
+    assert baport.repeatn__RepeatN_T__peeking_next<i32>(mut rp, accept_seven) == Option<i32>.Some(7)
+    assert baport.repeatn__RepeatN_T__peeking_next<i32>(mut rp, accept_eight) == Option<i32>.None
+}

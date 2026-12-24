@@ -1,0 +1,168 @@
+//! Runtime oracle for generic iterator witness bodies in itertools.
+//! Run as a small Cargo binary depending on the pinned itertools crate.
+
+use itertools::Itertools;
+
+#[derive(Clone, Copy, Debug)]
+struct ScalarProbe {
+    v: [i32; 4],
+    at: usize,
+}
+
+impl ScalarProbe {
+    fn new(first: i32) -> Self {
+        Self { v: [first, first + 1, first + 2, first + 3], at: 0 }
+    }
+}
+
+impl Iterator for ScalarProbe {
+    type Item = i32;
+    fn next(&mut self) -> Option<Self::Item> {
+        let out = *self.v.get(self.at)?;
+        self.at += 1;
+        Some(out)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = 4 - self.at;
+        (left, Some(left))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OptionProbe {
+    at: usize,
+}
+
+impl Iterator for OptionProbe {
+    type Item = Option<i32>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at >= 4 { return None; }
+        self.at += 1;
+        Some(Some(self.at as i32))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = 4 - self.at;
+        (left, Some(left))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ResultProbe {
+    at: usize,
+}
+
+impl Iterator for ResultProbe {
+    type Item = Result<i32, bool>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at >= 4 { return None; }
+        self.at += 1;
+        Some(Ok(self.at as i32))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = 4 - self.at;
+        (left, Some(left))
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InexactProbe {
+    at: usize,
+}
+
+impl Iterator for InexactProbe {
+    type Item = i32;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.at >= 4 { return None; }
+        self.at += 1;
+        Some(self.at as i32)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (4 - self.at, None)
+    }
+}
+
+fn main() {
+    assert_eq!(ScalarProbe::new(10).map_into::<i64>().size_hint(), (4, Some(4)));
+
+    let mut interleave = ScalarProbe::new(10).interleave_shortest(ScalarProbe::new(20));
+    assert_eq!(interleave.next(), Some(10));
+    assert_eq!(interleave.next(), Some(20));
+    assert_eq!(interleave.next(), Some(11));
+    assert_eq!(interleave.size_hint(), (5, Some(5)));
+    assert_eq!(interleave.collect::<Vec<_>>(), vec![21, 12, 22, 13, 23]);
+
+    assert_eq!(itertools::put_back(ScalarProbe::new(10)).size_hint(), (4, Some(4)));
+    assert_eq!(itertools::put_back(ScalarProbe::new(10)).count(), 4);
+    let mut put_back = itertools::put_back(ScalarProbe::new(10));
+    assert_eq!(put_back.put_back(9), None);
+    assert_eq!(put_back.size_hint(), (5, Some(5)));
+    assert_eq!(put_back.count(), 5);
+
+    assert_eq!(ScalarProbe::new(10).cartesian_product(ScalarProbe::new(20)).size_hint(), (16, Some(16)));
+    assert_eq!(OptionProbe { at: 0 }.while_some().size_hint(), (0, Some(4)));
+
+    let tuple1 = ScalarProbe::new(10).tuple_combinations::<(i32,)>();
+    assert_eq!(tuple1.size_hint(), (4, Some(4)));
+    assert_eq!(tuple1.count(), 4);
+
+    let t2 = ScalarProbe::new(10).tuple_combinations::<(i32, i32)>(); assert_eq!(t2.size_hint(), (6, Some(6))); assert_eq!(t2.count(), 6);
+    let t3 = ScalarProbe::new(10).tuple_combinations::<(i32, i32, i32)>(); assert_eq!(t3.size_hint(), (4, Some(4))); assert_eq!(t3.count(), 4);
+    let t4 = ScalarProbe::new(10).tuple_combinations::<(i32, i32, i32, i32)>(); assert_eq!(t4.size_hint(), (1, Some(1))); assert_eq!(t4.count(), 1);
+    let t5 = ScalarProbe::new(10).tuple_combinations::<(i32, i32, i32, i32, i32)>(); assert_eq!(t5.size_hint(), (0, Some(0))); assert_eq!(t5.count(), 0);
+    let t6 = ScalarProbe::new(10).tuple_combinations::<(i32, i32, i32, i32, i32, i32)>(); assert_eq!(t6.size_hint(), (0, Some(0))); assert_eq!(t6.count(), 0);
+    let t7 = ScalarProbe::new(10).tuple_combinations::<(i32, i32, i32, i32, i32, i32, i32)>(); assert_eq!(t7.size_hint(), (0, Some(0))); assert_eq!(t7.count(), 0);
+    let t8 = ScalarProbe::new(10).tuple_combinations::<(i32, i32, i32, i32, i32, i32, i32, i32)>(); assert_eq!(t8.size_hint(), (0, Some(0))); assert_eq!(t8.count(), 0);
+    let t9 = ScalarProbe::new(10).tuple_combinations::<(i32, i32, i32, i32, i32, i32, i32, i32, i32)>(); assert_eq!(t9.size_hint(), (0, Some(0))); assert_eq!(t9.count(), 0);
+    let t10 = ScalarProbe::new(10).tuple_combinations::<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>(); assert_eq!(t10.size_hint(), (0, Some(0))); assert_eq!(t10.count(), 0);
+    let t11 = ScalarProbe::new(10).tuple_combinations::<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>(); assert_eq!(t11.size_hint(), (0, Some(0))); assert_eq!(t11.count(), 0);
+    let t12 = ScalarProbe::new(10).tuple_combinations::<(i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32)>(); assert_eq!(t12.size_hint(), (0, Some(0))); assert_eq!(t12.count(), 0);
+
+    assert_eq!(ResultProbe { at: 0 }.filter_ok(|_| true).size_hint(), (0, Some(4)));
+    assert_eq!(ResultProbe { at: 0 }.filter_map_ok(|x| Some(x)).size_hint(), (0, Some(4)));
+
+    let err = ScalarProbe::new(10).exactly_one().unwrap_err();
+    drop(err);
+
+    let merged = vec![ScalarProbe::new(10)].into_iter().kmerge();
+    assert_eq!(merged.size_hint(), (4, Some(4)));
+
+    let mut put_back_n = itertools::put_back_n(ScalarProbe::new(10));
+    put_back_n.put_back(9);
+    assert_eq!(put_back_n.size_hint(), (5, Some(5)));
+
+    assert_eq!(ScalarProbe::new(10).take_while_inclusive(|_| true).size_hint(), (0, Some(4)));
+    assert_eq!(ScalarProbe::new(10).zip_eq(ScalarProbe::new(20)).size_hint(), (4, Some(4)));
+
+    macro_rules! zip_size {
+        ($name:ident, $($value:expr),+) => {
+            let $name = itertools::Zip::from(($($value,)+));
+            assert_eq!($name.size_hint(), (4, Some(4)));
+        };
+    }
+    zip_size!(z2, ScalarProbe::new(30), ScalarProbe::new(40));
+    zip_size!(z3, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50));
+    zip_size!(z4, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60));
+    zip_size!(z5, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70));
+    zip_size!(z6, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70), ScalarProbe::new(80));
+    zip_size!(z7, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70), ScalarProbe::new(80), ScalarProbe::new(90));
+    zip_size!(z8, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70), ScalarProbe::new(80), ScalarProbe::new(90), ScalarProbe::new(100));
+    zip_size!(z9, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70), ScalarProbe::new(80), ScalarProbe::new(90), ScalarProbe::new(100), ScalarProbe::new(110));
+    zip_size!(z10, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70), ScalarProbe::new(80), ScalarProbe::new(90), ScalarProbe::new(100), ScalarProbe::new(110), ScalarProbe::new(120));
+    zip_size!(z11, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70), ScalarProbe::new(80), ScalarProbe::new(90), ScalarProbe::new(100), ScalarProbe::new(110), ScalarProbe::new(120), ScalarProbe::new(130));
+    zip_size!(z12, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70), ScalarProbe::new(80), ScalarProbe::new(90), ScalarProbe::new(100), ScalarProbe::new(110), ScalarProbe::new(120), ScalarProbe::new(130), ScalarProbe::new(140));
+
+    let mut backward = itertools::repeat_n(7, 2);
+    assert_eq!(backward.next_back(), Some(7));
+    assert_eq!(backward.next_back(), Some(7));
+    assert_eq!(backward.next_back(), None);
+    let mut peeking = itertools::repeat_n(7, 2);
+    assert_eq!(itertools::PeekingNext::peeking_next(&mut peeking, |x| *x == 7), Some(7));
+    assert_eq!(itertools::PeekingNext::peeking_next(&mut peeking, |x| *x == 8), None);
+
+    let mut dropped = ScalarProbe::new(10).dropping(2);
+    assert_eq!(dropped.next(), Some(12));
+    assert_eq!(dropped.next(), Some(13));
+    assert_eq!(dropped.next(), None);
+    assert_eq!(ScalarProbe::new(10).try_len(), Ok(4));
+    assert!(InexactProbe { at: 0 }.try_len().is_err());
+}
