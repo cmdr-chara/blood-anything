@@ -80,7 +80,7 @@ A function returning a shared reference to immutable cloneable data returns a co
 
 A default trait method that uses `Self` becomes a generic function over `BaSelf`, and overrides keep their own bodies. A call with a type that is not `Copy` stays a TODO. An inherited default needs a hand-written wrapper when the host implements the trait.
 
-Associated types become extra trait parameters. A function taking `V: Visitor` and returning `V::Value` takes a `V_Value` parameter and requires `BaTrait_serde_de_Visitor<V_Value>`. The generated trait lists only the operations used. Implement it in Blood for each type passed in. Those types must be `Copy`. Iterator and closure traits, traits with type arguments and generic error types remain TODOs.
+Associated types become extra trait parameters. A function taking `V: Visitor` and returning `V::Value` takes a `V_Value` parameter and requires `BaTrait_serde_de_Visitor<V_Value>`. The generated trait lists only the operations used. Implement it in Blood for each type passed in. Those types must be `Copy`. Operators, associated constants and static methods on a bounded parameter also become trait operations. The driver writes the implementations for primitives and for local types it can represent; supply the others by hand. A call stays a TODO when a later argument changes an aggregate passed by value. Iterator and closure traits, traits with type arguments and generic error types remain TODOs.
 
 The driver uses the compiler’s `Ordering` enum for `Ord::cmp` and handles `min` and `max` on supported scalar and `Ord`-bounded operands. It evaluates both arguments once, from left to right. Generic calls that require a custom Rust ordering remain TODOs.
 

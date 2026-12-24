@@ -19,29 +19,29 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 36.32% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 4,264 bodies (63.68%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 37.75% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 4,168 bodies (62.25%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **89,641 Rust/Blood comparisons passed on 1,724 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,579 Rust/Blood comparisons passed on 1,820 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 508 | 829 | 38.00% |
-| imageproc | 504 | 128 | 376 | 25.40% |
-| itertools | 914 | 98 | 816 | 10.72% |
+| Rust | 1,337 | 522 | 815 | 39.04% |
+| imageproc | 504 | 151 | 353 | 29.96% |
+| itertools | 914 | 102 | 812 | 11.16% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
 | regex | 311 | 22 | 289 | 7.07% |
-| log | 81 | 29 | 52 | 35.80% |
-| json | 1,009 | 264 | 745 | 26.16% |
-| image | 1,441 | 370 | 1,071 | 25.68% |
-| libm | 1,033 | 979 | 54 | 94.77% |
-| **Total** | **6,696** | **2,432** | **4,264** | **36.32%** |
+| log | 81 | 31 | 50 | 38.27% |
+| json | 1,009 | 282 | 727 | 27.95% |
+| image | 1,441 | 380 | 1,061 | 26.37% |
+| libm | 1,033 | 1,004 | 29 | 97.19% |
+| **Total** | **6,696** | **2,528** | **4,168** | **37.75%** |
 
 The report lists 655 local specializations under `instances`. The driver emitted 218 of them and recorded a TODO for 437. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
-On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unsupported items (1,551), callers of blocked functions (416), standard library methods (331), unsupported calls (299), external types (254) and escaping borrows (144). For example, the generated code lacks a representation of the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
+On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unsupported items (1,546), callers of blocked functions (391), external types (253), unsupported calls (199), escaping borrows (144) and unresolved trait arguments (114). For example, the generated code lacks a representation of the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
 
 Follow the [typed setup](../skills/blood-anything/references/automation.md#typed-rust-translation) and check out each pinned revision under `../clones/<basename>`. Review the crates before running Cargo. Dependency resolution, platform and active features can change the counts.
 
