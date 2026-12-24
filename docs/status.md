@@ -19,23 +19,23 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 42.32% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,862 bodies (57.68%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 42.40% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,857 bodies (57.60%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 669 | 668 | 50.04% |
-| imageproc | 504 | 173 | 331 | 34.33% |
+| imageproc | 504 | 175 | 329 | 34.72% |
 | itertools | 914 | 138 | 776 | 15.10% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
 | regex | 311 | 24 | 287 | 7.72% |
 | log | 81 | 34 | 47 | 41.98% |
 | json | 1,009 | 306 | 703 | 30.33% |
-| image | 1,441 | 439 | 1,002 | 30.46% |
+| image | 1,441 | 442 | 999 | 30.67% |
 | libm | 1,033 | 1,017 | 16 | 98.45% |
-| **Total** | **6,696** | **2,834** | **3,862** | **42.32%** |
+| **Total** | **6,696** | **2,839** | **3,857** | **42.40%** |
 
 The report lists 703 local specializations under `instances`. The driver emitted 219 of them and recorded a TODO for 484. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
@@ -81,7 +81,7 @@ The [hash probes](../benchmarks/std_cmp/hash_probe.rs) copy the 19 TheAlgorithms
 
 Mutable methods run through `Box` and `Option<Box>` by moving the content out and restoring it on every structured exit. Direct field writes through a box, returned borrows and arguments that read the same box stay TODOs.
 
-`f64` trigonometric, hyperbolic, exponential and logarithm methods call the platform libm through a `BaFfi` extern service, as Rust std does. Results are compared bit for bit on the same system; the sign of a NaN produced by combining several NaNs can differ. The `f32` versions stay TODOs.
+`f32` and `f64` trigonometric, hyperbolic, exponential and logarithm methods call the platform libm through a `BaFfi` extern service, as Rust std does. Results are compared bit for bit on the same system; the sign of a NaN produced by combining several NaNs can differ. `hypot`, `exp_m1`, `ln_1p` and `log` with a base stay TODOs.
 
 Cloning a struct or enum with a derived `Clone` copies its fields. A type whose tree contains a handwritten `Clone` stays a TODO unless that implementation is translated and called directly. An or-pattern that binds a non-`Copy` plain-data value is a TODO.
 
