@@ -2934,9 +2934,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(elem) = match self.check.expr_ty(receiver).peel_refs().kind() {
                 ty::Slice(elem) => Some(*elem),
                 ty::Array(elem, _) => Some(*elem),
-                ty::Adt(def, params)
-                    if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) =>
-                {
+                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
                     Some(params.type_at(0))
                 }
                 _ => None,
