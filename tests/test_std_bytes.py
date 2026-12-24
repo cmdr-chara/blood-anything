@@ -275,8 +275,9 @@ pub fn mapped_error(n: i32) -> Result<i32, i32> { let x = fallible(n).map_err(|x
             self.assertEqual(
                 functions[name]["todo"], "clone of a type with a handwritten Clone impl"
             )
-        for name in ("mapped", "mapped_error"):
-            self.assertIsNotNone(functions[name]["todo"], name)
+        self.assertIsNotNone(functions["mapped"]["todo"], "mapped")
+        # map_err with a same-type scalar conversion through ? is supported.
+        self.assertIsNone(functions["mapped_error"]["todo"], "mapped_error")
 
 
 if __name__ == "__main__":

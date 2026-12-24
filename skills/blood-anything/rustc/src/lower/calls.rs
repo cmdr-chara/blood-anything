@@ -1160,6 +1160,73 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("{container}.with_capacity({capacity})"));
             }
         }
+        // io::Error constructors build the structural pair directly. The
+        // Display text of a custom error is exactly its payload's text, so
+        // string payloads are exact; other error payloads stay TODO until
+        // their own Display is translated.
+        if !id.is_local() {
+            let io_impl = tcx.def_kind(id) == crate::hir::def::DefKind::AssocFn
+                && tcx
+                    .fn_sig(id)
+                    .skip_binder()
+                    .output()
+                    .skip_binder()
+                    .ty_adt_def()
+                    .is_some_and(|def| crate::types::is_io_error(tcx, def.did()))
+                && matches!(tcx.crate_name(id.krate).as_str(), "std" | "core" | "alloc");
+            if io_impl
+                && tcx.item_name(id).as_str() == "new"
+                && let [kind, message] = args
+            {
+                let message_ty = self.check.expr_ty(message).peel_refs();
+                if !message_ty.is_str()
+                    && !message_ty
+                        .ty_adt_def()
+                        .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
+                {
+                    return Err("non-text io error payload".into());
+                }
+                let kind = self.expr(kind)?;
+                let message = self.expr(message)?;
+                return Ok(format!(
+                    "BaIoError {{ kind: {kind}, message: ({message}).clone() }}"
+                ));
+            }
+            if io_impl
+                && tcx.item_name(id).as_str() == "other"
+                && let [message] = args
+            {
+                let message_ty = self.check.expr_ty(message).peel_refs();
+                if !message_ty.is_str()
+                    && !message_ty
+                        .ty_adt_def()
+                        .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
+                {
+                    return Err("non-text io error payload".into());
+                }
+                let message = self.expr(message)?;
+                return Ok(format!(
+                    "BaIoError {{ kind: BaIoErrorKind.Other, message: ({message}).clone() }}"
+                ));
+            }
+            // From<ErrorKind> for io::Error: the Display text is the kind's
+            // pinned description.
+            if io_impl
+                && tcx.item_name(id).as_str() == "from"
+                && let [kind] = args
+                && crate::types::is_io_error_kind(
+                    tcx,
+                    self.check
+                        .expr_ty(kind)
+                        .ty_adt_def()
+                        .map(|d| d.did())
+                        .unwrap_or(id),
+                )
+            {
+                let code = self.expr(kind)?;
+                return Ok(self.io_error_from_kind(kind, &code));
+            }
+        }
         if matches!(
             tcx.def_path_str(id).as_str(),
             "std::num::NonZero::<T>::new" | "core::num::NonZero::<T>::new"
@@ -2269,6 +2336,81 @@ impl<'tcx> Lower<'_, 'tcx> {
         }))
     }
 
+    fn io_error_from_kind(&self, e: &'tcx Expr<'tcx>, kind: &str) -> String {
+        let local = self.unique_local(format!("baIoKind{}", e.hir_id.local_id.as_u32()));
+        crate::lower::block(&[
+            format!("let {local}: BaIoErrorKind = {kind}"),
+            format!("BaIoError {{ kind: {local}, message: baIoErrorKindMessage({local}) }}"),
+        ])
+    }
+
+    // u64::from_str_radix(text, radix) and kin collapse to the same Option
+    // shape as parse(): error detail is never observable in Blood.
+    fn parse_radix(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let E::Call(fun, [text, radix]) = call.kind else {
+            return Ok(None);
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return Ok(None);
+        };
+        if self.tcx.item_name(id).as_str() != "from_str_radix" {
+            return Ok(None);
+        }
+        let Some(integer) = self.integer_impl(id) else {
+            return Ok(None);
+        };
+        if wide_int(integer) {
+            return Ok(None);
+        }
+        let radix_ty = self.check.expr_ty(radix);
+        if !radix_ty.is_integral() || wide_int(radix_ty) {
+            return Ok(None);
+        }
+        let signed = integer.is_signed();
+        let helper = if signed {
+            "baParseRadixSigned"
+        } else {
+            "baParseRadixUnsigned"
+        };
+        self.helper(helper);
+        let number = self.ty(integer)?;
+        let wide = if signed { "i64" } else { "u64" };
+        let bits: u32 = number[1..].parse().map_err(|_| "integer width")?;
+        let max = u64::MAX >> (64 - bits + signed as u32);
+        // Rust evaluates text before radix; the blood helper arguments keep
+        // the same order. Narrow radix to the helper width after evaluation.
+        let radix_wide = if signed { "i64" } else { "u64" };
+        let radix_ty_str = self.ty(radix_ty)?;
+        // A bare literal radix is untyped in Blood: bind it with the Rust
+        // parameter type first, then widen in the helper call.
+        // Arguments evaluate in Rust order: text first, then radix.
+        let suffix = call.hir_id.local_id.as_u32();
+        let text_local = format!("baRadixText{suffix}");
+        let radix_local = format!("baRadix{suffix}");
+        let radix_expr = self.expr(radix)?;
+        let radix_wide_expr = if radix_ty_str == radix_wide {
+            radix_local.clone()
+        } else {
+            format!("({radix_local}).to_{radix_wide}()")
+        };
+        let text_expr = self.expr(text)?;
+        let inner = format!("{helper}({text_local}, {radix_wide_expr}, {max})");
+        let inner = if number == wide {
+            inner
+        } else {
+            format!(
+                "(match {inner} {{ .Some(baValue) => Option<{number}>.Some(baValue.to_{number}()), .None => Option<{number}>.None }})"
+            )
+        };
+        let text_ty_str = self.ty(self.check.expr_ty(text))?;
+        Ok(Some(crate::lower::block(&[
+            format!("let {text_local}: {text_ty_str} = {text_expr}"),
+            format!("let {radix_local}: {radix_ty_str} = {radix_expr}"),
+            format!("assert {radix_local} >= 2 && {radix_local} <= 36"),
+            inner,
+        ])))
+    }
+
     // Sort a permutation of precomputed keys, then rebuild the elements.
     fn sort_by_key(
         &mut self,
@@ -2677,6 +2819,204 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // The conversion `?` inserts before propagating a mismatched error:
+    // exactly one From impl must convert the source error type into the
+    // target. Only local, effect-free implementations can run; anything else
+    // stays an implicit conversion TODO.
+    pub(super) fn error_conversion(
+        &mut self,
+        value: &'tcx Expr<'tcx>,
+        source: Ty<'tcx>,
+        target: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let Some(from) = tcx.get_diagnostic_item(sym::From) else {
+            return Ok(None);
+        };
+        let mut matches = Vec::new();
+        for imp in tcx.all_impls(from) {
+            let tref = tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            if tref.has_non_region_param() {
+                continue;
+            }
+            let pair: Vec<_> = tref.args.types().collect();
+            if pair.len() == 2
+                && tcx.erase_and_anonymize_regions(pair[0])
+                    == tcx.erase_and_anonymize_regions(target)
+                && tcx.erase_and_anonymize_regions(pair[1])
+                    == tcx.erase_and_anonymize_regions(source)
+            {
+                matches.push(imp);
+            }
+        }
+        let [imp] = matches[..] else {
+            return Ok(None);
+        };
+        let Some(method) = tcx
+            .associated_items(imp)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "from")
+        else {
+            return Ok(None);
+        };
+        if !method.def_id.is_local() {
+            return Ok(None);
+        }
+        let key = Key::original(method.def_id);
+        let Some(function) = self.program.functions.get(&key) else {
+            return Ok(None);
+        };
+        if !function.effects.fails.is_empty() || !function.effects.needs.is_empty() {
+            return Ok(None);
+        }
+        let wrapper = self.program.functions[&self.key]
+            .error
+            .clone()
+            .ok_or("conversion outside Result function")?;
+        let captured = self.capture_result(value)?;
+        let suffix = value.hir_id.local_id.as_u32();
+        let cap = self.unique_local(format!("baCvCap{suffix}"));
+        let payload = self.unique_local(format!("baCvOk{suffix}"));
+        let failed = self.unique_local(format!("baCvErr{suffix}"));
+        let name = function.name.clone();
+        self.calls.push(crate::program::Call {
+            target: key,
+            handles_error: false,
+            origins: vec![None],
+        });
+        let conversion = format!("{name}({failed}.value)");
+        Ok(Some(crate::lower::block(&[
+            format!("let {cap} = {captured}"),
+            format!(
+                "match {cap} {{ .Ok({payload}) => {payload}, .Err({failed}) => fail {wrapper} {{ value: {conversion} }} }}"
+            ),
+        ])))
+    }
+
+    // x.map_err(f) in a propagation position (body tail or operand of ?)
+    // captures the receiver and applies the conversion only on the failure
+    // path, exactly once, matching Rust's control flow.
+    pub(super) fn map_err_block(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        conversion: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let tcx = self.tcx;
+        let Some((_, converted)) = result_parts(tcx, self.check.expr_ty(expr)) else {
+            return Err("map_err output".into());
+        };
+        let ret = crate::program::normalized_signature(tcx, self.key)?.output();
+        if result_parts(tcx, ret).map(|pair| tcx.erase_and_anonymize_regions(pair.1))
+            != Some(tcx.erase_and_anonymize_regions(converted))
+        {
+            return Err("implicit error conversion".into());
+        }
+        let wrapper = self.program.functions[&self.key]
+            .error
+            .clone()
+            .ok_or("map_err outside Result function")?;
+        // parse().map_err(f): the parse machinery produces an Option, not a
+        // fail channel. The conversion still runs only on the failure path,
+        // so the shapes coincide exactly when the conversion never reads the
+        // unobservable ParseIntError payload.
+        if let Some(parsed) = self
+            .parse_integer(receiver)?
+            .or(self.parse_radix(receiver)?)
+        {
+            if let ty::FnDef(..) = *self.check.expr_ty(conversion).kind() {
+                return Err("map_err parse fn-path payload".into());
+            }
+            let marker = format!("baMeParsePayload{}", expr.hir_id.local_id.as_u32());
+            let mut lines = Vec::new();
+            let conversion_code = self.closure(conversion, &[&marker], &mut lines)?;
+            if conversion_code.contains(&marker) || lines.iter().any(|l| l.contains(&marker)) {
+                return Err("map_err parse conversion reads the error payload".into());
+            }
+            let suffix = expr.hir_id.local_id.as_u32();
+            let cap = self.unique_local(format!("baMeCap{suffix}"));
+            let payload = self.unique_local(format!("baMeOk{suffix}"));
+            let mut all = vec![format!("let {cap} = {parsed}")];
+            all.extend(lines);
+            all.push(format!(
+                "match {cap} {{ .Some({payload}) => {payload}, .None => fail {wrapper} {{ value: {conversion_code} }} }}"
+            ));
+            return Ok(crate::lower::block(&all));
+        }
+        let captured = self.capture_result(receiver)?;
+        let suffix = expr.hir_id.local_id.as_u32();
+        let cap = self.unique_local(format!("baMeCap{suffix}"));
+        let payload = self.unique_local(format!("baMeOk{suffix}"));
+        let failed = self.unique_local(format!("baMeErr{suffix}"));
+        let mut lines = vec![format!("let {cap} = {captured}")];
+        let operand = format!("{failed}.value");
+        // A function path conversion is a plain call of the error payload;
+        // the primitive-input restriction of iterator callbacks does not
+        // apply to a once-only error conversion.
+        let conversion = if let ty::FnDef(id, _) = *self.check.expr_ty(conversion).kind()
+            && id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let key = Key::original(id);
+            let sig = normalized_signature(tcx, key)?;
+            if sig.inputs().len() != 1 {
+                return Err("map_err conversion arity".into());
+            }
+            if result_parts(tcx, sig.output()).is_some() {
+                return Err("map_err conversion failure".into());
+            }
+            let function = self
+                .program
+                .functions
+                .get(&key)
+                .ok_or("map_err conversion function")?;
+            if !function.effects.fails.is_empty() || !function.effects.needs.is_empty() {
+                return Err("map_err conversion effects".into());
+            }
+            let name = function.name.clone();
+            self.calls.push(crate::program::Call {
+                target: key,
+                handles_error: false,
+                origins: vec![None],
+            });
+            format!("{name}({operand})")
+        } else {
+            self.closure(conversion, &[&operand], &mut lines)?
+        };
+        lines.push(format!(
+            "match {cap} {{ .Ok({payload}) => {payload}, .Err({failed}) => fail {wrapper} {{ value: {conversion} }} }}"
+        ));
+        Ok(crate::lower::block(&lines))
+    }
+
+    // The tail expression of the enclosing body block, with compiler
+    // wrappers peeled: only there a Result value is the return value.
+    pub(super) fn is_body_tail(&self, e: &'tcx Expr<'tcx>) -> bool {
+        if self.in_closure {
+            return false;
+        }
+        let Some(local) = self.id.as_local() else {
+            return false;
+        };
+        let body = self.tcx.hir_body_owned_by(local);
+        let E::Block(block, _) = body.value.kind else {
+            return false;
+        };
+        let Some(mut tail) = block.expr else {
+            return false;
+        };
+        loop {
+            match tail.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => tail = inner,
+                _ => break,
+            }
+        }
+        tail.hir_id == e.hir_id
+    }
+
     pub(super) fn method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -2713,6 +3053,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 });
             }
         }
+        if name == "map_err"
+            && let [conversion] = args
+            && result_parts(tcx, self.check.expr_ty(e)).is_some()
+            && self.is_body_tail(e)
+        {
+            return self.map_err_block(e, receiver, conversion);
+        }
         if matches!(
             self.check.expr_ty_adjusted(receiver).kind(),
             ty::Ref(_, _, hir::Mutability::Mut)
@@ -2729,6 +3076,44 @@ impl<'tcx> Lower<'_, 'tcx> {
             && crate::types::nonzero_primitive(tcx, self.check.expr_ty(receiver)).is_some()
         {
             return self.expr(receiver);
+        }
+        // ErrorKind.into() with an io::Error target is the From conversion:
+        // kind preserved, Display text the pinned description.
+        if name == "into"
+            && args.is_empty()
+            && self
+                .check
+                .expr_ty(receiver)
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| crate::types::is_io_error_kind(tcx, def.did()))
+            && self
+                .check
+                .expr_ty(e)
+                .ty_adt_def()
+                .is_some_and(|def| crate::types::is_io_error(tcx, def.did()))
+        {
+            let kind = self.expr(receiver)?;
+            return Ok(self.io_error_from_kind(e, &kind));
+        }
+        // io::Error accessors read the structural pair: kind() copies the
+        // Copy kind, to_string produces the stored Display text.
+        if !id.is_local()
+            && self
+                .check
+                .expr_ty(receiver)
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| crate::types::is_io_error(tcx, def.did()))
+        {
+            if name == "kind" && args.is_empty() {
+                let recv = self.expr(receiver)?;
+                return Ok(format!("({recv}).kind"));
+            }
+            if name == "to_string" && args.is_empty() {
+                let recv = self.expr(receiver)?;
+                return Ok(format!("({recv}).message.clone()"));
+            }
         }
         if args.is_empty()
             && (crate::types::cow_str(tcx, self.check.expr_ty(receiver).peel_refs())
@@ -2933,6 +3318,60 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
         {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
+        }
+        // Into::into resolving to a crate-local From impl calls the user's
+        // conversion directly — same value, same effects as Rust.
+        if name == "into"
+            && args.is_empty()
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Into, tr))
+        {
+            let source = tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(receiver));
+            let target_ty = tcx.erase_and_anonymize_regions(self.check.expr_ty(e));
+            if let Some(from_tr) = tcx.get_diagnostic_item(sym::From) {
+                let mut matches = Vec::new();
+                for imp in tcx.all_impls(from_tr) {
+                    let tref = tcx
+                        .impl_trait_ref(imp)
+                        .instantiate_identity()
+                        .skip_normalization();
+                    let pair = tref.args.types().collect::<Vec<_>>();
+                    if tref.has_non_region_param() || pair.len() != 2 {
+                        continue;
+                    }
+                    if tcx.erase_and_anonymize_regions(pair[0]) == target_ty
+                        && tcx.erase_and_anonymize_regions(pair[1]) == source
+                    {
+                        matches.push(imp);
+                    }
+                }
+                if matches.len() == 1 {
+                    if let Some(method) = tcx
+                        .associated_items(matches[0])
+                        .in_definition_order()
+                        .find(|item| item.name().as_str() == "from")
+                    {
+                        if method.def_id.is_local()
+                            && self
+                                .program
+                                .functions
+                                .contains_key(&Key::original(method.def_id))
+                        {
+                            let fname = self.program.functions[&Key::original(method.def_id)]
+                                .name
+                                .clone();
+                            let recv = self.expr(receiver)?;
+                            self.calls.push(crate::program::Call {
+                                target: Key::original(method.def_id),
+                                handles_error: false,
+                                origins: vec![None],
+                            });
+                            return Ok(format!("{fname}({recv})"));
+                        }
+                    }
+                }
+            }
         }
         // Clone::clone on representable data. A handwritten local impl is
         // user code with its own effects, so it is invoked as a function.
@@ -3258,6 +3697,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(code) = self.parse_integer(receiver)? {
                 return Ok(code);
             }
+            if let Some(code) = self.parse_radix(receiver)? {
+                return Ok(code);
+            }
             if let Some(code) = self.read_text(receiver)? {
                 return Ok(code);
             }
@@ -3265,12 +3707,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "unwrap_or"
             && let [default] = args
             && result_parts(tcx, ty).is_some()
-            && let Some(parsed) = self.parse_integer(receiver)?
+            && let Some(parsed) = self
+                .parse_integer(receiver)?
+                .or(self.parse_radix(receiver)?)
         {
             return Ok(format!("({parsed}).unwrap_or({})", self.expr(default)?));
         }
         if result_parts(tcx, ty).is_some() && matches!(name, "ok" | "is_err" | "is_ok") {
             return Ok(format!("{}.{name}()", self.capture_result(receiver)?));
+        }
+        // err() moves the error out as an Option. The fail channel carries
+        // the BaError wrapper, so the payload is unwrapped back to the
+        // error value Rust observes. The scrutinee evaluates the receiver
+        // exactly once, preserving effect order.
+        if name == "err" && args.is_empty() && result_parts(tcx, ty).is_some() {
+            let captured = self.capture_result(receiver)?;
+            let option = self.ty(self.check.expr_ty(e))?;
+            return Ok(format!(
+                "(match {captured} {{ .Ok(_) => {option}.None, .Err(baErr) => {option}.Some(baErr.value) }})"
+            ));
         }
         let is = |sym| adt.is_some_and(|id| tcx.is_diagnostic_item(sym, id));
         let primitive_cell = matches!(ty.kind(), ty::Adt(def, cell_args)

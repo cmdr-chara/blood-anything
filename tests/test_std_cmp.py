@@ -199,6 +199,20 @@ CASES = {
         ],
         "edge checks: clone-on-pass order/handwritten, extend zero/self, iter_mut break/continue/return, unwrap_or_else outer mutation",
     ),
+    "error_probe.rs": (
+        ["observe_kind", "observe_conversion", "observe_map_err", "observe_fromkind", "observe_into", "propagate_strerr", "metric_wrapper", "metric_err_wrapper", "radix_hex", "radix_octal_signed", "radix_overflow", "radix_badinput", "radix_u8_wrapper", "radix_maperr_probe", "hex_octal_verbatim", "oct_dec_verbatim"],
+        "io error chains",
+    ),
+    "error_edgeprobe.rs": (
+        ["twice_into", "kind_match", "into_ref", "rads", "errm", "unw", "effrad"]
+        + [f"w{n}" for n in range(1, 11)]
+        + ["shadowed"],
+        "error conversions and radix edges",
+    ),
+    "error_fxprobe.rs": (
+        ["effectful_construction", "literal_arms", "effectful_kind_check"],
+        "error effects and literals",
+    ),
 }
 
 
@@ -329,6 +343,25 @@ test "veb insert out of range" {
             f["name"] for f in report["functions"] if not f.get("todo")
         ]
         self.assertEqual(untranslated, [], "char casing must stay TODO")
+
+    def test_error_negative_probes_stay_todo(self):
+        # io::Error::new with a non-text payload cannot capture the Display
+        # chain exactly; nested enum-variant destructuring in error position
+        # is unsupported. Both must stay TODO.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        output = Path(tmp.name) / "neg"
+        result = subprocess.run(
+            [*CLI, PROBES / "error_negprobe.rs", output],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-400:])
+        report = json.loads((output / "translation.json").read_text())
+        by_name = {f["name"]: f for f in report["functions"]}
+        for name in ("payload_error", "nested_destructure", "parse_payload_read", "parse_fnpath"):
+            self.assertIn(name, by_name)
+            self.assertTrue(by_name[name].get("todo"), f"{name} must stay TODO")
 
     def test_text_negative_probes_stay_todo(self):
         # Forms that must remain TODO: native Blood equality ignores

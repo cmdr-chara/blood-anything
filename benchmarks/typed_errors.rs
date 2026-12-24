@@ -30,7 +30,7 @@ pub mod json_errors {
             (Message("data".into()), "Message { field0: \"data\" }"),
             (
                 Io(io::Error::other("read")),
-                "Io { field0: BaOpaqueIoError { handle: 42 } }",
+                "Io { field0: BaIoError { kind: .Other, message: \"read\" } }",
             ),
             (ExpectedColon, "ExpectedColon"),
             (EofWhileParsingString, "EofWhileParsingString"),
@@ -67,6 +67,31 @@ pub mod json_errors {
             }
             println!("}}");
         }
+        println!("test \"JSON io errors\" {{");
+        for (i, (kind, text)) in [
+            (io::ErrorKind::InvalidData, "bad data"),
+            (io::ErrorKind::UnexpectedEof, "eof now"),
+            (io::ErrorKind::Other, "plain"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let raw = io::Error::new(kind, text);
+            let error = Error::io(raw);
+            let kindname = format!("{:?}", kind);
+            println!("    let raw{i} = BaIoError {{ kind: .{kindname}, message: \"{text}\" }}");
+            println!("    let err{i} = error__Error_io(move raw{i})");
+            println!("    assert error__Error_is_io(err{i}) == {}", error.is_io());
+            println!(
+                "    let errb{i} = error__Error_io(move BaIoError {{ kind: .{kindname}, message: \"{text}\" }})"
+            );
+            let expect = error.io_error_kind() == Some(kind);
+            println!(
+                "    assert match error__Error_io_error_kind(errb{i}) {{ .Some(k) => (k == .{kindname}) == {expect}, .None => !{expect} }}"
+            );
+        }
+        println!("}}");
+        super::writers::json();
         println!("test \"JSON key errors\" {{");
         for (name, e) in [
             ("key_must_be_a_string", key_must_be_a_string()),
@@ -387,6 +412,29 @@ pub mod image_errors {
         dimensions();
         allocation_limits();
         metadata();
+        super::writers::image();
+        // io error conversion into ImageError, bitwise on kind and message.
+        println!("test \"Image io error conversion\" {{");
+        for (i, (kind, text)) in [
+            (std::io::ErrorKind::InvalidData, "truncated"),
+            (std::io::ErrorKind::UnexpectedEof, "eof"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let err = ImageError::from(std::io::Error::new(kind, text));
+            let kindname = format!("{:?}", kind);
+            let (expect_kind, expect_msg) = match &err {
+                ImageError::IoError(e) => (format!("{:?}", e.kind()), e.to_string()),
+                _ => panic!("unexpected conversion"),
+            };
+            println!("    let raw{i} = BaIoError {{ kind: .{kindname}, message: \"{text}\" }}");
+            println!("    let conv{i} = error__ImageError_from(move raw{i})");
+            println!(
+                "    assert match conv{i} {{ .IoError {{ field0: e }} => e.kind == .{expect_kind} && e.message == \"{expect_msg}\", _ => false }}"
+            );
+        }
+        println!("}}");
         println!("test \"Image format errors\" {{");
         for format in [ImageFormat::Png, ImageFormat::Tiff, ImageFormat::Jpeg] {
             let hint = ImageFormatHint::from(format);
@@ -461,5 +509,335 @@ pub mod image_errors {
             );
             println!("}}");
         }
+    }
+}
+
+// Bodies that only write through a generic writer: a hashing writer that can
+// fail on a chosen call observes the bytes, the call count and the error.
+mod writers {
+    use image::error::{ImageError, ImageResult};
+    use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
+    use std::io::{self, Read, Seek, SeekFrom, Write};
+
+    #[derive(Clone, Copy)]
+    struct Sink {
+        hash: u64,
+        calls: u64,
+        fail_at: u64,
+    }
+
+    impl Sink {
+        fn new(fail_at: u64) -> Self {
+            Sink {
+                hash: 7,
+                calls: 0,
+                fail_at,
+            }
+        }
+        fn step(&mut self) -> io::Result<()> {
+            self.calls += 1;
+            if self.calls == self.fail_at {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stop"));
+            }
+            Ok(())
+        }
+    }
+
+    impl Write for Sink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.write_all(bytes)?;
+            Ok(bytes.len())
+        }
+        fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+            self.step()?;
+            for &b in bytes {
+                self.hash = self
+                    .hash
+                    .wrapping_mul(1099511628211)
+                    .wrapping_add(b as u64 + 1);
+            }
+            Ok(())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Read for Sink {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Ok(0)
+        }
+    }
+
+    impl Seek for Sink {
+        fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+            self.step()?;
+            let SeekFrom::Start(at) = to else {
+                return Ok(0);
+            };
+            self.hash = self.hash.wrapping_mul(31).wrapping_add(at);
+            Ok(at.wrapping_mul(3))
+        }
+    }
+
+    fn blood_sink(write: Option<(&str, &str)>, seek: Option<(&str, &str)>) {
+        println!("@derive(Copy)\nstruct Sink {{ hash: u64, calls: u64, fail_at: u64 }}");
+        let step = |wrapper: &str| {
+            println!("        s.calls += 1");
+            println!(
+                "        if s.calls == s.fail_at {{ return .Err({wrapper} {{ value: BaIoError {{ kind: .BrokenPipe, message: \"stop\" }} }}) }}"
+            );
+        };
+        if let Some((tr, wrapper)) = write {
+            println!(
+                "impl {tr} for Sink {{\n    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), {wrapper}> {{"
+            );
+            step(wrapper);
+            println!(
+                "        for b in bytes {{ s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(b.to_u64() + 1) }}"
+            );
+            println!("        .Ok(())\n    }}\n}}");
+        }
+        if let Some((tr, wrapper)) = seek {
+            println!(
+                "impl {tr} for Sink {{\n    fn seek(mut s: Self, to: Ext_std__io__SeekFrom) -> std.Result<u64, {wrapper}> {{"
+            );
+            step(wrapper);
+            println!(
+                "        match to {{ .Start {{ field0: at }} => {{\n            s.hash = s.hash.wrapping_mul(31).wrapping_add(at)\n            .Ok(at.wrapping_mul(3))\n        }}, _ => .Ok(0) }}\n    }}\n}}"
+            );
+        }
+    }
+
+    // `outcome` is "ok", or the kind and text of the error.
+    fn case(
+        n: usize,
+        fail_at: u64,
+        call: &str,
+        value: &str,
+        error: &str,
+        after: Sink,
+        outcome: Result<u64, String>,
+    ) {
+        println!("    let s{n} = Sink {{ hash: 7, calls: 0, fail_at: {fail_at} }}");
+        let expected = match &outcome {
+            Ok(v) => v.to_string(),
+            Err(_) => "0".into(),
+        };
+        let failed = outcome.as_ref().err().cloned().unwrap_or_default();
+        println!(
+            "    let r{n} = match (try {call}) {{ .Ok(v) => ({value}, \"\"), .Err(e) => (0u64, {error}) }}",
+            call = call.replace("$", &format!("mut s{n}"))
+        );
+        println!("    assert r{n}.0 == {expected}");
+        println!("    assert r{n}.1 == {failed:?}");
+        println!(
+            "    assert s{n}.hash == {} && s{n}.calls == {}",
+            after.hash, after.calls
+        );
+    }
+
+    fn text(e: &io::Error) -> String {
+        e.to_string()
+    }
+
+    // Private body of `serde_json`, with its `tri!` expanded.
+    fn indent<W: ?Sized + Write>(wr: &mut W, n: usize, s: &[u8]) -> io::Result<()> {
+        for _ in 0..n {
+            match wr.write_all(s) {
+                Ok(val) => val,
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    pub fn json() {
+        blood_sink(Some(("BaTrait_core_io_Write", "BaError1")), None);
+        println!("@derive(Copy)\nstruct Plain {{}}\nimpl BaTrait_ser_Formatter for Plain {{}}");
+        println!("test \"JSON formatter writers\" {{\n    let fmt = Plain {{}}");
+        let mut n = 0;
+        let mut emit = |fail: u64, call: String, run: &dyn Fn(&mut Sink) -> io::Result<()>| {
+            let mut sink = Sink::new(fail);
+            let result = run(&mut sink).map(|()| 1).map_err(|e| text(&e));
+            case(n, fail, &call, "1u64", "e.value.message", sink, result);
+            n += 1;
+        };
+        for fail in [0, 1] {
+            for t in ["", "12.5e3", "h\u{e9}llo"] {
+                emit(fail, format!("write_number_str(mut fmt, $, {t:?})"), &|w| {
+                    CompactFormatter.write_number_str(w, t)
+                });
+                emit(
+                    fail,
+                    format!("write_raw_fragment(mut fmt, $, {t:?})"),
+                    &|w| CompactFormatter.write_raw_fragment(w, t),
+                );
+                emit(
+                    fail,
+                    format!("write_string_fragment(mut fmt, $, {t:?})"),
+                    &|w| CompactFormatter.write_string_fragment(w, t),
+                );
+            }
+            for (name, make) in [
+                ("Quote", (|| CharEscape::Quote) as fn() -> CharEscape),
+                ("ReverseSolidus", || CharEscape::ReverseSolidus),
+                ("Solidus", || CharEscape::Solidus),
+                ("Backspace", || CharEscape::Backspace),
+                ("FormFeed", || CharEscape::FormFeed),
+                ("LineFeed", || CharEscape::LineFeed),
+                ("CarriageReturn", || CharEscape::CarriageReturn),
+                ("Tab", || CharEscape::Tab),
+            ] {
+                emit(
+                    fail,
+                    format!("write_char_escape(mut fmt, $, CharEscape.{name})"),
+                    &|w| CompactFormatter.write_char_escape(w, make()),
+                );
+            }
+            for b in [0u8, 9, 31, 127, 171, 255] {
+                emit(
+                    fail,
+                    format!(
+                        "write_char_escape(mut fmt, $, CharEscape.AsciiControl {{ field0: {b} }})"
+                    ),
+                    &|w| CompactFormatter.write_char_escape(w, CharEscape::AsciiControl(b)),
+                );
+            }
+            emit(fail, "end_array_value(mut fmt, $)".into(), &|w| {
+                CompactFormatter.end_array_value(w)
+            });
+            emit(fail, "end_object_key(mut fmt, $)".into(), &|w| {
+                CompactFormatter.end_object_key(w)
+            });
+            emit(fail, "end_object_value(mut fmt, $)".into(), &|w| {
+                CompactFormatter.end_object_value(w)
+            });
+        }
+        for fail in [0, 1, 3] {
+            for (count, unit) in [(0usize, "  "), (1, ""), (4, "\t ")] {
+                emit(fail, format!("indent($, {count}, {unit:?})"), &|w| {
+                    indent(w, count, unit.as_bytes())
+                });
+            }
+        }
+        for name in ["array", "object"] {
+            println!("    let pretty_{name} = ser__PrettyFormatter__a__with_indent(\"  \")");
+            println!("    let sink_{name} = Sink {{ hash: 7, calls: 0, fail_at: 0 }}");
+            println!(
+                "    ser__PrettyFormatter__a__end_{name}_value(mut pretty_{name}, mut sink_{name}) catch {{ _ => {{ assert false }} }}"
+            );
+            println!("    assert pretty_{name}.has_value && sink_{name}.calls == 0");
+        }
+        let fmt = io::Error::new(io::ErrorKind::Other, "fmt error");
+        println!("    let io = io_error(Ext_core__fmt__Error {{}})");
+        println!(
+            "    assert io.kind == .{:?} && io.message == {:?}",
+            fmt.kind(),
+            fmt.to_string()
+        );
+        println!("}}");
+    }
+
+    // Private bodies of `image`, copied verbatim apart from receivers.
+    struct Rgbe8Pixel {
+        c: [u8; 3],
+        e: u8,
+    }
+
+    fn write_rgbe8<W: Write>(w: &mut W, v: Rgbe8Pixel) -> io::Result<()> {
+        w.write_all(&[v.c[0], v.c[1], v.c[2], v.e])
+    }
+
+    fn seek_start_with_offset<R: Read + Seek>(
+        r: &mut R,
+        reader_offset: u64,
+        offset: u64,
+    ) -> io::Result<u64> {
+        let Some(offset) = reader_offset.checked_add(offset) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "offset overflow",
+            ));
+        };
+        r.seek(SeekFrom::Start(offset))
+    }
+
+    fn seek_to_start<R: Read + Seek>(
+        image_offset: u32,
+        r: &mut R,
+        reader_offset: u64,
+    ) -> ImageResult<()> {
+        seek_start_with_offset(r, reader_offset, u64::from(image_offset))?;
+        Ok(())
+    }
+
+    pub fn image() {
+        blood_sink(
+            Some(("BaTrait_std_io_Write", "BaError4")),
+            Some(("BaTrait_std_io_Seek", "BaError4")),
+        );
+        println!("test \"Image generic writers\" {{");
+        let mut n = 0;
+        for fail in [0, 1] {
+            for (c, e) in [([0, 0, 0], 0), ([1, 128, 255], 129)] {
+                let mut sink = Sink::new(fail);
+                let result = write_rgbe8(&mut sink, Rgbe8Pixel { c, e })
+                    .map(|()| 1)
+                    .map_err(|e| text(&e));
+                case(
+                    n,
+                    fail,
+                    &format!("write_rgbe8($, Rgbe8Pixel {{ c: {c:?}, e: {e} }})"),
+                    "1u64",
+                    "e.value.message",
+                    sink,
+                    result,
+                );
+                n += 1;
+            }
+            for (base, offset) in [
+                (0, 0),
+                (5, 9),
+                (u64::MAX - 1, 1),
+                (u64::MAX, 1),
+                (1, u32::MAX),
+            ] {
+                let mut sink = Sink::new(fail);
+                let result =
+                    seek_start_with_offset(&mut sink, base, offset as u64).map_err(|e| text(&e));
+                case(
+                    n,
+                    fail,
+                    &format!("seek_start_with_offset($, {base}, {offset})"),
+                    "v",
+                    "e.value.message",
+                    sink,
+                    result,
+                );
+                n += 1;
+                let mut sink = Sink::new(fail);
+                let result =
+                    seek_to_start(offset, &mut sink, base)
+                        .map(|()| 1)
+                        .map_err(|e| match e {
+                            ImageError::IoError(e) => text(&e),
+                            _ => unreachable!(),
+                        });
+                case(
+                    n,
+                    fail,
+                    &format!(
+                        "codecs__ico__decoder__DirEntry_seek_to_start(DirEntry {{ width: 1, height: 1, color_count: 0, reserved: 0, num_color_planes: 1, bits_per_pixel: 8, image_length: 4, image_offset: {offset} }}, $, {base})"
+                    ),
+                    "1u64",
+                    "match e.value { .IoError { field0: io } => io.message, _ => \"other\" }",
+                    sink,
+                    result,
+                );
+                n += 1;
+            }
+        }
+        println!("}}");
     }
 }

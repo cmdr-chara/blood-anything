@@ -337,11 +337,13 @@ img="$src/image/src"
 # read or written by the pinned codec methods are needed in their receivers.
 json="$src/json/src"
 {
+  echo 'use std::io::ErrorKind;'
   sed -n '/^pub struct Error {/,/^}/p; /^struct ErrorImpl {/,/^}/p; /^pub(crate) enum ErrorCode {/,/^}/p' "$json/error.rs"
   echo 'impl Error {'
   sed -nE '/^    pub fn is_(io|syntax|data|eof)\(/,/^    }/p' "$json/error.rs"
-  sed -n '/^    pub fn line(/,/^    }/p; /^    pub fn column(/,/^    }/p; /^    pub fn classify(/,/^    }/p; /^    pub(crate) fn syntax(/,/^    }/p; /^    pub(crate) fn fix_position/,/^    }/p' "$json/error.rs"
+  sed -n '/^    pub fn line(/,/^    }/p; /^    pub fn column(/,/^    }/p; /^    pub fn classify(/,/^    }/p; /^    pub(crate) fn syntax(/,/^    }/p; /^    pub(crate) fn fix_position/,/^    }/p; /^    pub fn io(/,/^    }/p; /^    pub fn io_error_kind(/,/^    }/p' "$json/error.rs"
   echo '}'
+  sed -n '/^impl From<io::Error> for Error {/,/^}/p' "$json/error.rs"
   sed -n '/^fn key_must_be_a_string(/,/^}/p; /^fn float_key_must_be_finite(/,/^}/p' "$json/ser.rs"
   echo 'mod value { use super::*;'
   sed -n '/^fn key_must_be_a_string(/,/^}/p; /^fn float_key_must_be_finite(/,/^}/p' "$json/value/ser.rs" | sed 's/^fn /pub(super) fn /'

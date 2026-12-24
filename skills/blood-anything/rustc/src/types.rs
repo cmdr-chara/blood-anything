@@ -212,6 +212,7 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 
 pub struct Types<'tcx> {
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
+    pub io_error_used: std::cell::Cell<bool>,
     pub ordering_used: std::cell::Cell<bool>,
     pub helpers: RefCell<BTreeSet<&'static str>>,
     // Associated types declared as parameters of the current function.
@@ -573,6 +574,12 @@ impl<'tcx> Types<'tcx> {
     // generated package.
     pub fn external_type(&self, id: DefId) -> Code {
         let tcx = self.tcx;
+        // ErrorKind resolves to the structural kind type so every consumer
+        // (fields, ctor paths, signatures) shares the one representation.
+        if is_io_error_kind(tcx, id) {
+            self.io_error_used.set(true);
+            return Ok("BaIoErrorKind".into());
+        }
         let builtin = tcx.is_lang_item(id, crate::LangItem::Option)
             || tcx.is_lang_item(id, crate::LangItem::String)
             || tcx.is_diagnostic_item(sym::Vec, id)
@@ -910,6 +917,17 @@ impl<'tcx> Types<'tcx> {
                     }
                     return Ok(format!("Set<{}>", self.blood(args.type_at(0))?));
                 }
+                // io::Error and ErrorKind get a structural representation:
+                // the kind, its equality and the Display text are all a
+                // program can observe, and the generated pair preserves them.
+                if is_io_error(tcx, id) {
+                    self.io_error_used.set(true);
+                    return Ok("BaIoError".into());
+                }
+                if is_io_error_kind(tcx, id) {
+                    self.io_error_used.set(true);
+                    return Ok("BaIoErrorKind".into());
+                }
                 let name = if id.is_local() {
                     self.name(id)?
                 } else {
@@ -1228,8 +1246,11 @@ impl<'tcx> Types<'tcx> {
             ) {
             "BaOpaqueError"
         } else if !def.did().is_local() {
+            if is_io_error(tcx, def.did()) {
+                self.io_error_used.set(true);
+                return Ok("BaIoError".into());
+            }
             match tcx.def_path_str(def.did()).as_str() {
-                "std::io::Error" | "core::io::Error" => "BaOpaqueIoError",
                 "std::path::PathBuf" => "BaOpaquePathBuf",
                 _ => return self.blood(ty),
             }
@@ -1365,4 +1386,24 @@ impl<'tcx> Types<'tcx> {
             variants.join(", ")
         ))
     }
+}
+
+fn in_std_io(tcx: TyCtxt<'_>, id: DefId, name: &str) -> bool {
+    !id.is_local()
+        && matches!(tcx.crate_name(id.krate).as_str(), "std" | "core" | "alloc")
+        && tcx.item_name(id).as_str() == name
+        && tcx
+            .def_path(id)
+            .data
+            .first()
+            .is_some_and(|part| part.data.get_opt_name().is_some_and(|n| n.as_str() == "io"))
+}
+
+/// `std::io::Error`, never a same-named type of the program or a dependency.
+pub fn is_io_error(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    in_std_io(tcx, id, "Error")
+}
+
+pub fn is_io_error_kind(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    in_std_io(tcx, id, "ErrorKind")
 }

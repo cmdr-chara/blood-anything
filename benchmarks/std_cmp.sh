@@ -183,6 +183,18 @@ for probe in "$repo"/benchmarks/std_cmp/*_probe.rs; do
   #   f32_shapeprobe.rs: hand-shaped sin/sin_cos/atan2/ln forms.
   #   Effect and literal probes cover receiver/argument side effects and
   #   unsuffixed literals per the standing rule.
+  # error_probe.rs — error chains: verbatim extraction of
+  #   Rust/src/conversions/order_of_magnitude_conversion.rs before #[cfg(test)]
+  #   (MetricLengthUnit, handwritten FromStr impl, convert_metric_length,
+  #   metric_length_conversion with map_err+? on String errors); wrappers hash
+  #   success bits (to_bits) and error text length+bytes. Hand-shaped io error
+  #   chains: same-type and cross-type ? propagation through a handwritten
+  #   From impl, map_err with closure, ErrorKind.into(), Result::err+into,
+  #   str errors; observers compare kind equality branches and Display text
+  #   lengths bitwise. error_fxprobe.rs: effectful kind arguments/receivers
+  #   (exactly-once evaluation) and unsuffixed literals. error_negprobe.rs
+  #   documents forms that must stay TODO: non-text io error payloads and
+  #   nested enum-variant destructuring in error position.
   # multiprod documents a body that translates but cannot be runtime-compared
   # (instantiating it needs iterator values, out of scope by design).
   if [ "$name" = multiprod_probe ]; then

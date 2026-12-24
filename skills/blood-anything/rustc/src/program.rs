@@ -1625,6 +1625,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         ordering_used: Default::default(),
         helpers: Default::default(),
         opaque_fields: Default::default(),
+        io_error_used: false.into(),
         projections: Default::default(),
         projection_types: Default::default(),
         typing_env: std::cell::RefCell::new(None),
@@ -1862,6 +1863,14 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     for (ty, name) in &errors {
         definitions.push(format!("pub struct {name} {{ value: {ty} }}"));
     }
+    if program.types.io_error_used.get() {
+        definitions.push("@derive(Copy, Eq)\npub enum BaIoErrorKind { NotFound, PermissionDenied, ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable, ConnectionAborted, NotConnected, AddrInUse, AddrNotAvailable, NetworkDown, BrokenPipe, AlreadyExists, WouldBlock, NotADirectory, IsADirectory, DirectoryNotEmpty, ReadOnlyFilesystem, FilesystemLoop, StaleNetworkFileHandle, InvalidInput, InvalidData, TimedOut, WriteZero, StorageFull, NotSeekable, QuotaExceeded, FileTooLarge, ResourceBusy, ExecutableFileBusy, Deadlock, CrossesDevices, TooManyLinks, InvalidFilename, ArgumentListTooLong, Interrupted, Unsupported, UnexpectedEof, OutOfMemory, InProgress, TooManyOpenFiles, InputOutputError, Other, Uncategorized }".to_owned());
+        definitions.push("pub struct BaIoError { kind: BaIoErrorKind, message: str }".to_owned());
+        definitions.push(
+            "fn baIoErrorKindMessage(kind: BaIoErrorKind) -> str { match kind { .NotFound => \"entity not found\", .PermissionDenied => \"permission denied\", .ConnectionRefused => \"connection refused\", .ConnectionReset => \"connection reset\", .HostUnreachable => \"host unreachable\", .NetworkUnreachable => \"network unreachable\", .ConnectionAborted => \"connection aborted\", .NotConnected => \"not connected\", .AddrInUse => \"address in use\", .AddrNotAvailable => \"address not available\", .NetworkDown => \"network down\", .BrokenPipe => \"broken pipe\", .AlreadyExists => \"entity already exists\", .WouldBlock => \"operation would block\", .NotADirectory => \"not a directory\", .IsADirectory => \"is a directory\", .DirectoryNotEmpty => \"directory not empty\", .ReadOnlyFilesystem => \"read-only filesystem or storage medium\", .FilesystemLoop => \"filesystem loop or indirection limit (e.g. symlink loop)\", .StaleNetworkFileHandle => \"stale network file handle\", .InvalidInput => \"invalid input parameter\", .InvalidData => \"invalid data\", .TimedOut => \"timed out\", .WriteZero => \"write zero\", .StorageFull => \"no storage space\", .NotSeekable => \"seek on unseekable file\", .QuotaExceeded => \"quota exceeded\", .FileTooLarge => \"file too large\", .ResourceBusy => \"resource busy\", .ExecutableFileBusy => \"executable file busy\", .Deadlock => \"deadlock\", .CrossesDevices => \"cross-device link or rename\", .TooManyLinks => \"too many links\", .InvalidFilename => \"invalid filename\", .ArgumentListTooLong => \"argument list too long\", .Interrupted => \"operation interrupted\", .Unsupported => \"unsupported\", .UnexpectedEof => \"unexpected end of file\", .OutOfMemory => \"out of memory\", .InProgress => \"in progress\", .TooManyOpenFiles => \"too many open files\", .InputOutputError => \"input/output error\", .Other => \"other error\", .Uncategorized => \"uncategorized error\" } }".to_owned(),
+        );
+    }
+
     program.propagate(&ids);
     // Inferred mutability can invalidate a previously legal coercion. Recheck
     // call sites with final effects before committing any generated body.

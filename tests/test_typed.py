@@ -984,10 +984,10 @@ fn recursive() -> Node { Node { edge: None } }
         (out / "handle_test.blood").write_text("""
 namespace baport
 test "External error identity" {
-    let code = Code.Io { field0: BaOpaqueIoError { handle: 123 } }
+    let code = Code.Io { field0: BaIoError { kind: .NotFound, message: "x" } }
     let f = Failure { detail: Detail { code: code, line: 42 } }
     let copy = passthrough(move f)
-    assert match copy.detail.code { .Io { field0: e } => e.handle == 123, _ => false }
+    assert match copy.detail.code { .Io { field0: e } => e.kind == .NotFound && e.message == "x", _ => false }
 }
 """)
         subprocess.run(["blood", "test"], cwd=out, check=True)

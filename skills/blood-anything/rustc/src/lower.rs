@@ -4095,6 +4095,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return Ok("()".into());
                 }
                 let parent = self.tcx.parent(id);
+                if self.tcx.def_kind(parent) == hir::def::DefKind::Variant {
+                    let enum_id = self.tcx.parent(parent);
+                    if crate::types::is_io_error_kind(self.tcx, enum_id) {
+                        return Ok(format!(
+                            "BaIoErrorKind.{}",
+                            ident(self.tcx.item_name(parent))
+                        ));
+                    }
+                }
                 let name = self.constructor_ty(self.check.expr_ty(e))?;
                 if self.tcx.def_kind(parent) == hir::def::DefKind::Variant {
                     Ok(format!("{name}.{}", ident(self.tcx.item_name(parent))))
@@ -4548,6 +4557,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Binary(op, x, y) => {
                 let left = self.check.expr_ty(x);
+                // BaIoErrorKind derives Eq in Blood, so kind equality is the
+                // native comparison — no discriminant lowering needed.
+                if matches!(op.node.as_str(), "==" | "!=")
+                    && left == self.check.expr_ty(y)
+                    && left
+                        .ty_adt_def()
+                        .is_some_and(|def| crate::types::is_io_error_kind(self.tcx, def.did()))
+                {
+                    let lhs = self.expr(x)?;
+                    let rhs = self.expr(y)?;
+                    return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
+                }
                 if matches!(op.node.as_str(), "==" | "!=")
                     && left == self.check.expr_ty(y)
                     && let Some(def) = left.ty_adt_def()
@@ -5293,8 +5314,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 let (_, error) =
                     result_parts(self.tcx, self.check.expr_ty(value)).ok_or("non-Result ?")?;
-                if result_parts(self.tcx, ret).map(|pair| pair.1) != Some(error) {
+                if result_parts(self.tcx, ret)
+                    .map(|pair| self.tcx.erase_and_anonymize_regions(pair.1))
+                    != Some(self.tcx.erase_and_anonymize_regions(error))
+                {
+                    // `?` applies From::from to the error before propagating.
+                    // When exactly one impl converts the source error into the
+                    // function's error type, run it on the failure path alone.
+                    let target = result_parts(self.tcx, ret).map(|pair| pair.1);
+                    if let Some(target) = target
+                        && let Some(converted) = self.error_conversion(value, error, target)?
+                    {
+                        return Ok(converted);
+                    }
                     return Err("implicit error conversion".into());
+                }
+                // x.map_err(f)? applies the conversion on the failure path
+                // alone, then propagates like any other error.
+                if let E::MethodCall(segment, receiver, [conversion], _) = value.kind
+                    && segment.ident.name.as_str() == "map_err"
+                    && result_parts(self.tcx, self.check.expr_ty(receiver)).is_some()
+                {
+                    return self.map_err_block(value, receiver, conversion);
                 }
                 self.expr(value)
             }

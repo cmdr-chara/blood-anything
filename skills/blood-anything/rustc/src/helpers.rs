@@ -97,6 +97,73 @@ const PARSE_UNSIGNED: &str = "fn baParseUnsigned(s: str, max: u64) -> Option<u64
     .Some(value)
 }";
 
+const PARSE_RADIX_SIGNED: &str =
+    "fn baParseRadixSigned(s: str, radix: i64, max: i64) -> Option<i64> {
+    let bytes: [u8] = s
+    let at: u64 = 0
+    let negative: bool = false
+    if bytes.len() > 0 && (bytes[0] == 43 || bytes[0] == 45) {
+        negative = bytes[0] == 45
+        at = 1
+    }
+    if at == bytes.len() {
+        return .None
+    }
+    let low: i64 = if negative { -max - 1 } else { -max }
+    let value: i64 = 0
+    while at < bytes.len() {
+        let digit: i64 = baRadixDigit(bytes[at])
+        if digit < 0 || digit >= radix {
+            return .None
+        }
+        if value < (low + digit) / radix {
+            return .None
+        }
+        value = value * radix - digit
+        at += 1
+    }
+    .Some(if negative { value } else { -value })
+}";
+
+const PARSE_RADIX_UNSIGNED: &str =
+    "fn baParseRadixUnsigned(s: str, radix: u64, max: u64) -> Option<u64> {
+    let bytes: [u8] = s
+    let at: u64 = 0
+    if bytes.len() > 0 && bytes[0] == 43 {
+        at = 1
+    }
+    if at == bytes.len() {
+        return .None
+    }
+    let value: u64 = 0
+    while at < bytes.len() {
+        let digit: i64 = baRadixDigit(bytes[at])
+        if digit < 0 || digit >= radix.to_i64() {
+            return .None
+        }
+        let d: u64 = digit.to_u64()
+        if d > max || value > (max - d) / radix {
+            return .None
+        }
+        value = value * radix + d
+        at += 1
+    }
+    .Some(value)
+}";
+
+const RADIX_DIGIT: &str = "fn baRadixDigit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        return (b - 48).to_i64()
+    }
+    if b >= 97 && b <= 122 {
+        return (b - 87).to_i64()
+    }
+    if b >= 65 && b <= 90 {
+        return (b - 55).to_i64()
+    }
+    -1
+}";
+
 const CHAR_WIDTH: &str = "fn baCharWidth(c: u32) -> u64 {
     if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
 }";
@@ -370,6 +437,8 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baSplitOnce" => &[SPLIT_ONCE],
         "baParseSigned" => &[PARSE_SIGNED],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
+        "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
+        "baParseRadixUnsigned" => &[RADIX_DIGIT, PARSE_RADIX_UNSIGNED],
         _ => unreachable!("unknown helper {name}"),
     }
 }
