@@ -167,7 +167,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("generic trait operation".into());
         }
         let mut declarations = std::collections::HashSet::new();
-        if !replacements.iter().all(|(_, to)| declarations.insert(to.clone())) {
+        if !replacements
+            .iter()
+            .all(|(_, to)| declarations.insert(to.clone()))
+        {
             return Err("generic trait operation".into());
         }
         let mut mapped = self.program.types.signature_type(ty)?;

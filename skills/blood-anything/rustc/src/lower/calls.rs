@@ -2148,7 +2148,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let n = e.hir_id.local_id.as_u32();
         let source_name = self.unique_local(format!("baAccess{n}"));
-        let source_ty = self.ty(self.check.expr_ty_adjusted(receiver))?;
+        let source_ty = match self.array_chunks_local(receiver) {
+            Some((_, view)) => format!("Vec<{}>", view.array_ty),
+            None => self.ty(self.check.expr_ty_adjusted(receiver))?,
+        };
         let option = self.ty(output)?;
         let mut lines = vec![format!(
             "let {source_name}: {source_ty} = {}",
@@ -2687,6 +2690,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if name == "to_vec"
+            && args.is_empty()
+            && let Some((key, _)) = self.array_chunks_local(receiver)
+        {
+            return self.materialize_array_chunks(key, receiver.hir_id);
+        }
         if args.is_empty() && matches!(name, "len" | "is_empty") {
             if let Some((_, view)) = self.array_chunks_local(receiver) {
                 return Ok(if name == "len" {

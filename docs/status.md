@@ -19,7 +19,7 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 42.40% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,857 bodies (57.60%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 42.77% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,832 bodies (57.23%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
@@ -27,15 +27,15 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | --- | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 669 | 668 | 50.04% |
 | imageproc | 504 | 175 | 329 | 34.72% |
-| itertools | 914 | 138 | 776 | 15.10% |
+| itertools | 914 | 143 | 771 | 15.65% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
 | regex | 311 | 24 | 287 | 7.72% |
 | log | 81 | 34 | 47 | 41.98% |
-| json | 1,009 | 306 | 703 | 30.33% |
-| image | 1,441 | 442 | 999 | 30.67% |
+| json | 1,009 | 323 | 686 | 32.01% |
+| image | 1,441 | 445 | 996 | 30.88% |
 | libm | 1,033 | 1,017 | 16 | 98.45% |
-| **Total** | **6,696** | **2,839** | **3,857** | **42.40%** |
+| **Total** | **6,696** | **2,864** | **3,832** | **42.77%** |
 
 The report lists 703 local specializations under `instances`. The driver emitted 219 of them and recorded a TODO for 484. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
@@ -75,7 +75,7 @@ The [float probes](../benchmarks/typed_floats.rs) run 694 assertions on 56 funct
 
 The [trait probes](../benchmarks/typed_traits.rs) run the same visitor in Rust and Blood on 65 `serde_json` functions. They compare 630 results: the callback selected, the exact value received and errors returned by the visitor. Three more checks copy a color space between `image` buffers whose pixel type implements the generated trait.
 
-The [move probes](../benchmarks/affine_oracle.rs) cover 23 `itertools` constructors and six `serde_json` reader and writer methods. They run the pinned Rust code, then check the matching Blood bodies against fixed expected values in 32 assertions. Closures are replaced by an empty value in Blood, so these probes check how the constructors move their inputs, not iteration.
+The [move probes](../benchmarks/affine_oracle.rs) cover 28 `itertools` functions and six `serde_json` reader and writer methods. They run the pinned Rust code, then check the matching Blood bodies against fixed expected values. Closures are replaced by an empty value in Blood, so these probes check how the constructors move their inputs, not iteration.
 
 The [hash probes](../benchmarks/std_cmp/hash_probe.rs) copy the 19 TheAlgorithms/Rust functions that use `HashMap` or `HashSet` and compare 520 results. Keys are limited to scalars, text and tuples of them. Struct keys and anything that exposes iteration order stay TODOs.
 
@@ -87,7 +87,7 @@ Cloning a struct or enum with a derived `Clone` copies its fields. A type whose 
 
 `str::to_uppercase` and `str::to_lowercase` use Unicode tables generated from the pinned toolchain, including multi-character mappings and the final sigma. The `char` versions stay TODOs.
 
-Chains of `step_by`, `skip`, `take`, `rev`, `enumerate` and `zip` over slices, ranges, `chunks`, `chunks_exact` and `windows` loop by index without an intermediate list. `as_chunks` and iterators passed to another function still build one.
+Chains of `step_by`, `skip`, `take`, `rev`, `enumerate` and `zip` over slices, ranges, `chunks`, `chunks_exact` and `windows` loop by index without an intermediate list. `as_chunks` reads each chunk from the source bytes. `to_vec`, `first` and `last` on its result, and iterators passed to another function, still build a list. `str::split` returns views, or copies the text first when a `&str` variable can be reassigned during the loop.
 
 Named functions and closures that only read their captures can be passed as values. Closures that change a capture, use `?` or destructure a parameter stay TODOs. Generic functions declare only the trait bounds their body uses, so some calls take fewer type arguments than before.
 

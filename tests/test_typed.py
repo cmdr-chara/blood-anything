@@ -1912,6 +1912,24 @@ pub fn as_chunks_direct_read(n: u32) -> u64 {
     let at = if len > 1 { x.as_chunks::<4>().0[1][1] as u64 } else { 0 };
     len * 100 + at
 }
+pub fn split_reassigned(seed: u32) -> u32 {
+    let t = ["a,b;c,,d", ",", "", "è,ù;x", "one,two,three"][(seed % 5) as usize];
+    let mut s: &str = t; let mut keep: Vec<&str> = Vec::new(); let mut last = "none"; let mut h = 0u32;
+    for p in s.split(',') { s = "changed"; keep.push(p); if p.len() > last.len() % 3 { last = p; } h = h * 7 + s.len() as u32 + p.len() as u32; }
+    h + keep.iter().map(|x| x.len() as u32).sum::<u32>() + last.len() as u32 * 3
+}
+pub fn split_temporary(seed: u32) -> u32 {
+    let t = ["a,b;c,,d", ",", "", "è,ù;x", " one,two,three "][(seed % 5) as usize];
+    let mut n = 0u32; for p in t.to_uppercase().split(',') { n = n * 3 + p.len() as u32; }
+    for p in t.trim().split(',') { n = n * 3 + p.len() as u32; }
+    let mut m = t; for p in m.trim().split(',') { m = p; n = n * 3 + m.len() as u32; } n
+}
+pub fn as_chunks_owned(n: u32) -> u64 {
+    let x = data((n % 1000) as usize);
+    let (p, _) = x.as_chunks::<4>();
+    let v: Vec<[u8; 4]> = p.to_vec();
+    v.len() as u64 + p.first().map_or(0, |c| c[3] as u64) + p.last().map_or(0, |c| c[1] as u64)
+}
 pub fn windows_sum(n: u32) -> u64 {
     let x = data((n % 1000) as usize);
     x.windows(3).step_by(2).map(|w| w[0] as u64 + w[2] as u64).sum()
@@ -2110,7 +2128,7 @@ fn as_chunks_oob(n: u32) -> u8 {
 """)
         port = self.root / "port"
         report, _ = self.translate(source, port, "--verify", "--edges", "--count", "8")
-        self.assertEqual(report["verified_samples"], 304)
+        self.assertEqual(report["verified_samples"], 328)
         code = (port / "port.blood").read_text()
         body = code.split("pub fn rev_temporary", 1)[1].split("pub fn reversed", 1)[0]
         self.assertNotIn("temporary_vec(n)[", body)

@@ -886,7 +886,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     // Unsupported uses can still observe only immutable scalar data. Copy at
     // the point of use; optimized len/index/iteration intercepts avoid this.
-    fn materialize_array_chunks(&mut self, key: hir::HirId, use_id: hir::HirId) -> Code {
+    pub(super) fn materialize_array_chunks(&mut self, key: hir::HirId, use_id: hir::HirId) -> Code {
         let Some(view) = self.array_chunks.get(&key).cloned() else {
             return Err("array chunks view".into());
         };
@@ -903,7 +903,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             view.len,
             block(&[format!("{items}.push({value})"), format!("{at} += 1")])
         ));
-        lines.push(items);
+        lines.push(format!("move {items}"));
         Ok(block(&lines))
     }
 
@@ -4598,9 +4598,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) => {
                             !wide_int(ty)
                         }
-                        ty::Tuple(fields) => fields
-                            .iter()
-                            .all(|field| structural_eq(field, depth + 1)),
+                        ty::Tuple(fields) => {
+                            fields.iter().all(|field| structural_eq(field, depth + 1))
+                        }
                         ty::Array(inner, _) => structural_eq(*inner, depth + 1),
                         _ => false,
                     }

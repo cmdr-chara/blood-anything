@@ -4,6 +4,26 @@ use rustc_span::sym;
 use hir::intravisit::Visitor;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Text that keeps its storage while views into it are alive. A `&str`
+    // local can be pointed elsewhere during the loop; Blood stores it by value.
+    fn steady_text(&self, e: &'tcx Expr<'tcx>) -> bool {
+        match e.kind {
+            E::Lit(_) => true,
+            E::Path(_) => {
+                self.place_root(e).is_some()
+                    && (self.fixed_local(e) || !self.check.expr_ty(e).is_ref())
+            }
+            E::Field(base, _) => !self.check.expr_ty(e).is_ref() && self.steady_text(base),
+            E::DropTemps(x) | E::AddrOf(_, _, x) | E::Unary(UnOp::Deref, x) => self.steady_text(x),
+            E::MethodCall(_, receiver, args, _) => {
+                self.check.expr_ty(e).is_ref()
+                    && self.steady_text(receiver)
+                    && args.iter().all(|arg| self.steady_text(arg))
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn bind_pattern(
         &mut self,
         pat: &'tcx Pat<'tcx>,
@@ -226,7 +246,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let parts = self.unique_local(format!("baParts{n}"));
                 let by = self.text_pattern(by)?.ok_or("split pattern")?;
                 self.program.types.helpers.borrow_mut().insert("baSplit");
-                setup.push(format!("let {parts} = baSplit({}, {by})", self.expr(recv)?));
+                let mut text = self.expr(recv)?;
+                if !self.steady_text(recv) {
+                    let copy = self.unique_local(format!("baPartsText{n}"));
+                    setup.push(format!("let {copy}: str = ({text}).clone()"));
+                    text = copy;
+                }
+                setup.push(format!("let {parts} = baSplit({text}, {by})"));
                 return Ok(Some(parts));
             }
             ("encode_utf16", []) => ("baUtf16", None),
