@@ -332,6 +332,19 @@ fn objects() {
     println!("    let m = Map<str, Value> {{ map: move pairs }}");
     println!("    assert {MAP}len(m) == {}", map.len());
     println!("    assert {MAP}is_empty(m) == {}", map.is_empty());
+    let mut copied = map.clone();
+    copied.insert("b".into(), Value::Null);
+    println!("    let dup = {MAP}clone(m)");
+    println!("    dup.map.push((\"b\", Value.Null))");
+    println!("    assert dup.map.len() == {} && {MAP}len(m) == {}", copied.len(), map.len());
+    for (index, key) in ["a", "z", "b"].iter().enumerate() {
+        let value = &copied[*key];
+        println!(
+            "    assert dup.map[{index}].0 == {key:?} && match (dup.map[{index}].1).clone() {{ .Null => {}, .Array {{ field0: a }} => a.len() == {}, _ => false }}",
+            value.is_null(),
+            value.as_array().map_or(usize::MAX, Vec::len)
+        );
+    }
     map.sort_keys();
     println!("    {MAP}sort_keys(mut m)");
     let keys: Vec<_> = map.keys().collect();

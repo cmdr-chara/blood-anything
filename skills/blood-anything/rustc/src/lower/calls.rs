@@ -3935,6 +3935,83 @@ impl<'tcx> Lower<'_, 'tcx> {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // A handwritten Clone impl that only clones or copies each field into the
+    // same field of Self is observably equal to the structural clone.
+    fn structural_clone_body(&self, impl_fn: DefId) -> bool {
+        let tcx = self.tcx;
+        if !impl_fn.is_local() {
+            return false;
+        }
+        let body = tcx.hir_body_owned_by(impl_fn.expect_local());
+        let [param] = body.params else {
+            return false;
+        };
+        let PatKind::Binding(_, self_key, _, None) = param.pat.kind else {
+            return false;
+        };
+        let mut tail = body.value;
+        loop {
+            match tail.kind {
+                E::Block(block, None) if block.stmts.is_empty() && block.expr.is_some() => {
+                    tail = block.expr.unwrap();
+                }
+                E::DropTemps(inner) | E::Use(inner, _) => tail = inner,
+                _ => break,
+            }
+        }
+        let E::Struct(_, fields, hir::StructTailExpr::None) = tail.kind else {
+            return false;
+        };
+        let check = tcx.typeck(impl_fn.expect_local());
+        let Some(adt) = check.node_type(tail.hir_id).ty_adt_def() else {
+            return false;
+        };
+        if fields.len() != adt.all_fields().count() {
+            return false;
+        }
+        for field in fields {
+            let mut value = field.expr;
+            while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
+                value = inner;
+            }
+            // f: self.f.clone() — a clone call on the same field of self.
+            let cloned = if let E::MethodCall(_, receiver, [], _) = value.kind
+                && check
+                    .type_dependent_def_id(value.hir_id)
+                    .and_then(|id| tcx.trait_of_assoc(id))
+                    .is_some_and(|id| tcx.is_lang_item(id, LangItem::Clone))
+                && let E::Field(base, name) = receiver.kind
+                && name.as_str() == field.ident.name.as_str()
+                && let E::Path(hir::QPath::Resolved(None, path)) = base.kind
+                && let hir::def::Res::Local(hir_id) = path.res
+                && hir_id == self_key
+            {
+                true
+            } else {
+                false
+            };
+            // f: self.f — a plain copy, exact only for Copy fields.
+            let plain = if let E::Field(base, name) = value.kind
+                && name.as_str() == field.ident.name.as_str()
+                && let E::Path(hir::QPath::Resolved(None, path)) = base.kind
+                && let hir::def::Res::Local(hir_id) = path.res
+                && hir_id == self_key
+            {
+                let field_ty = check.expr_ty(value);
+                tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(tcx, impl_fn.expect_local()),
+                    field_ty,
+                )
+            } else {
+                false
+            };
+            if !cloned && !plain {
+                return false;
+            }
+        }
+        true
+    }
+
     // True when any type in the tree has a handwritten local Clone impl.
     // Derived impls recurse into their fields, so only leaf handwritten
     // impls distinguish a deep structural copy from user code. Non-local
@@ -3970,6 +4047,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                             && tcx
                                 .impl_of_assoc(instance.def_id())
                                 .is_some_and(|imp| !tcx.is_automatically_derived(imp))
+                            && !lower.structural_clone_body(instance.def_id())
                         {
                             return true;
                         }

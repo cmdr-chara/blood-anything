@@ -224,6 +224,14 @@ pub fn full_view(seed: u64) -> u64 {
     let c = &v[..];
     c[0].wrapping_add(c.len() as u64)
 }
+pub struct Plain { pub v: Vec<u64>, pub k: u32 }
+impl Clone for Plain { fn clone(&self) -> Plain { Plain { v: self.v.clone(), k: self.k } } }
+pub fn structural_clone(seed: u64) -> u64 {
+    let v = vec![Plain { v: vec![seed, 2], k: 3 }];
+    let mut c = v.clone();
+    c[0].k = 5;
+    c[0].v[0].wrapping_add((v[0].k * 10 + c[0].k) as u64)
+}
 pub fn callback_order(seed: u64) -> u64 {
     let mut k = seed as i32;
     let r = fallible({ k = k.wrapping_add(1); k }).unwrap_or_else(|e| e.wrapping_add(k));
@@ -235,7 +243,7 @@ pub fn callback_order(seed: u64) -> u64 {
         )
         self.assertEqual(
             sorted(report["verified_symbols"]),
-            ["callback_order", "full_range", "full_view", "passing_never_clones", "reused_source"],
+            ["callback_order", "full_range", "full_view", "passing_never_clones", "reused_source", "structural_clone"],
         )
 
     def test_unsupported_clones_and_results_stay_todo(self):
@@ -251,12 +259,19 @@ fn fallible(x: i32) -> Result<i32, i32> { if x > 0 { Ok(x) } else { Err(x) } }
 pub fn clone_local(p: &Part) -> u64 { let q = p.clone(); q.x as u64 }
 pub fn handwritten_in_vec(n: i32) -> i32 { let v = vec![H { n }]; v.clone()[0].n }
 pub fn handwritten_nested(n: i32) -> i32 { let v = vec![vec![Wrap { h: H { n } }]]; v.clone()[0][0].h.n }
+impl H { fn clone(&self) -> H { H { n: self.n + 2 } } }
+pub struct Inherent { pub h: H }
+impl Clone for Inherent { fn clone(&self) -> Inherent { Inherent { h: self.h.clone() } } }
+pub fn inherent_clone(n: i32) -> i32 { let v = vec![Inherent { h: H { n } }]; v.clone()[0].h.n }
+pub struct Crossed { pub a: i32, pub b: i32 }
+impl Clone for Crossed { fn clone(&self) -> Crossed { Crossed { a: self.b, b: self.a } } }
+pub fn crossed_clone(n: i32) -> i32 { let v = vec![Crossed { a: n, b: 1 }]; v.clone()[0].a }
 pub fn mapped(n: i32) -> Result<i32, i32> { fallible(n).map(|x| x / 2) }
 pub fn mapped_error(n: i32) -> Result<i32, i32> { let x = fallible(n).map_err(|x| x / 2)?; Ok(x) }
 """)
         _, functions = self.translate(source, self.root / "todo-out")
         self.assertEqual(functions["clone_local"]["todo"], "clone of a local aggregate")
-        for name in ("handwritten_in_vec", "handwritten_nested"):
+        for name in ("handwritten_in_vec", "handwritten_nested", "inherent_clone", "crossed_clone"):
             self.assertEqual(
                 functions[name]["todo"], "clone of a type with a handwritten Clone impl"
             )
