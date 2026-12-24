@@ -19,29 +19,29 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 35.66% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 4,308 bodies (64.34%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper and `Error::description`.
+**The experimental driver generated 36.32% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 4,264 bodies (63.68%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **89,482 Rust/Blood comparisons passed on 1,680 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **89,641 Rust/Blood comparisons passed on 1,724 functions across all ten partial Cargo packages.** In standalone files, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 504 | 833 | 37.70% |
-| imageproc | 504 | 112 | 392 | 22.22% |
-| itertools | 914 | 94 | 820 | 10.28% |
+| Rust | 1,337 | 508 | 829 | 38.00% |
+| imageproc | 504 | 128 | 376 | 25.40% |
+| itertools | 914 | 98 | 816 | 10.72% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
-| regex | 311 | 21 | 290 | 6.75% |
-| log | 81 | 27 | 54 | 33.33% |
+| regex | 311 | 22 | 289 | 7.07% |
+| log | 81 | 29 | 52 | 35.80% |
 | json | 1,009 | 264 | 745 | 26.16% |
-| image | 1,441 | 353 | 1,088 | 24.50% |
+| image | 1,441 | 370 | 1,071 | 25.68% |
 | libm | 1,033 | 979 | 54 | 94.77% |
-| **Total** | **6,696** | **2,388** | **4,308** | **35.66%** |
+| **Total** | **6,696** | **2,432** | **4,264** | **36.32%** |
 
-The report lists 652 local specializations under `instances`. The driver emitted 217 of them and recorded a TODO for 435. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The report lists 655 local specializations under `instances`. The driver emitted 218 of them and recorded a TODO for 437. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
-On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unavailable declarations (1,878), callers of blocked functions (482), unsupported types (436), generic types (386), unsupported calls (230) and escaping borrows (227). For example, the generated code lacks a representation of the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
+On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unsupported items (1,551), callers of blocked functions (416), standard library methods (331), unsupported calls (299), external types (254) and escaping borrows (144). For example, the generated code lacks a representation of the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
 
 Follow the [typed setup](../skills/blood-anything/references/automation.md#typed-rust-translation) and check out each pinned revision under `../clones/<basename>`. Review the crates before running Cargo. Dependency resolution, platform and active features can change the counts.
 
