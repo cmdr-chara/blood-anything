@@ -242,7 +242,10 @@ fn print_field_impls() {
     for (name, modulus) in [("FieldMod7", 7u64), ("FieldMod13", 13u64)] {
         println!("@derive(Copy)");
         println!("pub struct {name} {{ a: u64 }}");
-        println!("impl BaTrait_math_field_Field<()> for {name} {{");
+        println!("@derive(Copy)");
+        println!("pub struct {name}Elements {{  }}");
+        println!("impl BaTrait_std_iter_Iterator<{name}> for {name}Elements {{  }}");
+        println!("impl BaTrait_math_field_Field<{name}Elements> for {name} {{");
         println!("    fn ONE() -> Self {{ {name} {{ a: 1 }} }}");
         println!("    fn integer_mul(arg0: Self, arg1: i64) -> Self {{");
         println!("        let acc = {name} {{ a: 0 }}");
@@ -411,11 +414,11 @@ where
     for index in 0..capacity {
         let expected = oracle.point_query(index).unwrap();
         println!(
-            "    assert match (try data_structures__fenwick_tree__FenwickTree_T__point_query<{ty}, {ty}>(fw_{ty}, {index})) {{ .Ok(v) => v == {expected}{suffix}, .Err(_) => false }}"
+            "    assert match (try data_structures__fenwick_tree__FenwickTree_T__point_query<{ty}>(fw_{ty}, {index})) {{ .Ok(v) => v == {expected}{suffix}, .Err(_) => false }}"
         );
     }
     println!(
-        "    assert match (try data_structures__fenwick_tree__FenwickTree_T__point_query<{ty}, {ty}>(fw_{ty}, {capacity})) {{ .Err(e) => match e.value {{ .IndexOutOfBounds => true, _ => false }}, .Ok(_) => false }}"
+        "    assert match (try data_structures__fenwick_tree__FenwickTree_T__point_query<{ty}>(fw_{ty}, {capacity})) {{ .Err(e) => match e.value {{ .IndexOutOfBounds => true, _ => false }}, .Ok(_) => false }}"
     );
     let mut ranges = vec![(0usize, 0usize), (0, capacity - 1), (capacity / 2, capacity - 1)];
     ranges.sort();
@@ -423,12 +426,12 @@ where
     for (left, right) in ranges {
         let expected = oracle.range_query(left, right).unwrap();
         println!(
-            "    assert match (try data_structures__fenwick_tree__FenwickTree_T__range_query<{ty}, {ty}>(fw_{ty}, {left}, {right})) {{ .Ok(v) => v == {expected}{suffix}, .Err(_) => false }}"
+            "    assert match (try data_structures__fenwick_tree__FenwickTree_T__range_query<{ty}>(fw_{ty}, {left}, {right})) {{ .Ok(v) => v == {expected}{suffix}, .Err(_) => false }}"
         );
     }
     for (left, right) in [(1usize, 0usize), (0, capacity)] {
         println!(
-            "    assert match (try data_structures__fenwick_tree__FenwickTree_T__range_query<{ty}, {ty}>(fw_{ty}, {left}, {right})) {{ .Err(e) => match e.value {{ .InvalidRange => true, _ => false }}, .Ok(_) => false }}"
+            "    assert match (try data_structures__fenwick_tree__FenwickTree_T__range_query<{ty}>(fw_{ty}, {left}, {right})) {{ .Err(e) => match e.value {{ .InvalidRange => true, _ => false }}, .Ok(_) => false }}"
         );
     }
 }
@@ -490,7 +493,7 @@ pub fn rust() {
                 <FieldMod13 as field_original::Field>::from_integer(a).0
             };
             println!(
-                "    assert from_integer<(), {type_name}>({a}).a == {expected}"
+                "    assert from_integer<{type_name}Elements, {type_name}>({a}).a == {expected}"
             );
         }
     }
@@ -503,20 +506,20 @@ pub fn rust() {
     ] {
         let blood = blood_debug(&values);
         let rust_sum: i64 = values.iter().map(|x| i64::from(*x)).sum();
-        println!("    assert sum<{ty}, {ty}>({blood}) == {rust_sum}");
+        println!("    assert sum<{ty}>({blood}) == {rust_sum}");
     }
     let fvals = [0.0, -0.0, 1.5, f64::MAX, f64::MAX];
     println!(
-        "    assert sum<f64, f64>([{}]).to_bits() == {}",
+        "    assert sum<f64>([{}]).to_bits() == {}",
         blood_vec_f64(&fvals),
         fvals.iter().sum::<f64>().to_bits()
     );
     for (a, b) in [(-7i32, 8i32), (i32::MIN + 1, -1), (0, 0)] {
-        println!("    assert mean_of_two<i32, i32>({a}, {b}) == {}", (a + b) / 2);
+        println!("    assert mean_of_two<i32>({a}, {b}) == {}", (a + b) / 2);
     }
     for (a, b) in [(0.0, -0.0), (1.5, 2.5), (f64::MAX, f64::MAX), (f64::MIN, f64::MAX)] {
         println!(
-            "    assert mean_of_two<f64, f64>({}, {}).to_bits() == {}",
+            "    assert mean_of_two<f64>({}, {}).to_bits() == {}",
             f64_expr(a),
             f64_expr(b),
             ((a + b) / 2.0).to_bits()
@@ -605,10 +608,10 @@ pub fn rust() {
 
     println!("test \"missing generic abs\" {{");
     for value in [0i32, -1, 17, i32::MIN + 1] {
-        println!("    assert abs<i32, i32>({value}) == {}", the_algorithms_rust::math::abs(value));
+        println!("    assert abs<i32>({value}) == {}", the_algorithms_rust::math::abs(value));
     }
     for value in [0.0f64, -0.0, -2.5, 9.25] {
-        println!("    assert abs<f64, f64>({}).to_bits() == {}", f64_expr(value), the_algorithms_rust::math::abs(value).to_bits());
+        println!("    assert abs<f64>({}).to_bits() == {}", f64_expr(value), the_algorithms_rust::math::abs(value).to_bits());
     }
     println!("}}");
 
@@ -738,8 +741,10 @@ pub fn itertools() {
 
     println!("impl BaTrait_tuple_impl_HomogeneousTuple for (u32, u32) {{  }}");
     println!("impl BaTrait_tuple_impl_TupleCollect<u32, [Option<u32>; 1]> for (u32, u32) {{  }}");
+    println!("impl BaTrait_std_default_Default for [Option<u32>; 1] {{ fn default() -> Self {{ [Option<u32>.None; 1] }} }}");
     println!("impl BaTrait_tuple_impl_HomogeneousTuple for (u16, u16, u16) {{  }}");
     println!("impl BaTrait_tuple_impl_TupleCollect<u16, [Option<u16>; 2]> for (u16, u16, u16) {{  }}");
+    println!("impl BaTrait_std_default_Default for [Option<u16>; 2] {{ fn default() -> Self {{ [Option<u16>.None; 2] }} }}");
     println!("test \"missing tuple buffer new\" {{");
     let buf2: [Option<u32>; 1] = [Some(7)];
     let oracle2 = tuplebuffer_original::TupleBuffer::<(u32, u32)>::new(buf2);
@@ -1081,12 +1086,12 @@ pub fn image() {
             invert_original::Invert::invert(&mut oracle);
             let arr = blood_debug(&$values);
             println!("    let inv{} = {}<{}> {{ field0: {} }}", $case, stringify!($color), $blood, arr);
-            println!("    color__{}_T__invert_2<{}, {}>(mut inv{})", stringify!($color), $blood, $blood, $case);
+            println!("    color__{}_T__invert_2<{}>(mut inv{})", stringify!($color), $blood, $case);
             for channel in 0..oracle.0.len() {
                 println!("    assert inv{}.field0[{}] == {}{}", $case, channel, oracle.0[channel], $suffix);
             }
             println!("    let ing{} = {}<{}> {{ field0: {} }}", $case, stringify!($color), $blood, arr);
-            println!("    color__{}_T__invert<{}, {}>(mut ing{})", stringify!($color), $blood, $blood, $case);
+            println!("    color__{}_T__invert<{}>(mut ing{})", stringify!($color), $blood, $case);
             for channel in 0..oracle.0.len() {
                 println!("    assert ing{}.field0[{}] == {}{}", $case, channel, oracle.0[channel], $suffix);
             }
@@ -1149,6 +1154,8 @@ pub fn image() {
     println!("}}");
     println!("impl BaTrait_num_traits_NumCast for u32 {{  }}");
     println!("impl BaTrait_num_traits_Bounded for u32 {{  }}");
+    println!("impl BaTrait_num_traits_NumCast for u64 {{  }}");
+    println!("impl BaTrait_num_traits_Bounded for u64 {{  }}");
     println!("test \"missing image thumbnail zeroed\" {{");
     let z8 = crate::missing_image_thumbnail::thumbnail_original::ThumbnailSum::<u8>::zeroed();
     println!("    let z8 = imageops__sample__ThumbnailSum_S__zeroed<u32, u8>()");

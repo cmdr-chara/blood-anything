@@ -140,44 +140,44 @@ fn generic_operator_snapshots() {
         assign += pb;
         let mut sub_assign = pa;
         sub_assign -= pb;
-        println!("    assert image__Luma_T__add<u32, u32>([{}], [{}]) == [{}]", a, b, <Luma<u32> as ArrayData>::add(la.0, lb.0)[0]);
-        println!("    assert image__Luma_T__sub<u32, u32>([{}], [{}]) == [{}]", a + 1000, b, <Luma<u32> as ArrayData>::sub([a + 1000], lb.0)[0]);
+        println!("    assert image__Luma_T__add<u32>([{}], [{}]) == [{}]", a, b, <Luma<u32> as ArrayData>::add(la.0, lb.0)[0]);
+        println!("    assert image__Luma_T__sub<u32>([{}], [{}]) == [{}]", a + 1000, b, <Luma<u32> as ArrayData>::sub([a + 1000], lb.0)[0]);
         println!(
-            "    assert image__Rgb_T__add<u32, u32>([{}, {}, {}], [{}, {}, {}]) == [{}, {}, {}]",
+            "    assert image__Rgb_T__add<u32>([{}, {}, {}], [{}, {}, {}]) == [{}, {}, {}]",
             a, a + 1, a + 2, b, b + 1, b + 2, <Rgb<u32> as ArrayData>::add(ra.0, rb.0)[0], <Rgb<u32> as ArrayData>::add(ra.0, rb.0)[1], <Rgb<u32> as ArrayData>::add(ra.0, rb.0)[2]
         );
         println!(
-            "    assert image__Rgb_T__sub<u32, u32>([{}, {}, {}], [{}, {}, {}]) == [{}, {}, {}]",
+            "    assert image__Rgb_T__sub<u32>([{}, {}, {}], [{}, {}, {}]) == [{}, {}, {}]",
             a + 1000, a + 1001, a + 1002, b, b + 1, b + 2,
             <Rgb<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002], rb.0)[0], <Rgb<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002], rb.0)[1], <Rgb<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002], rb.0)[2]
         );
         println!(
-            "    assert image__Rgba_T__add<u32, u32>([{}, {}, {}, {}], [{}, {}, {}, {}]) == [{}, {}, {}, {}]",
+            "    assert image__Rgba_T__add<u32>([{}, {}, {}, {}], [{}, {}, {}, {}]) == [{}, {}, {}, {}]",
             a, a + 1, a + 2, a + 3, b, b + 1, b + 2, b + 3,
             <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[0], <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[1], <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[2], <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[3]
         );
         println!(
-            "    assert image__Rgba_T__sub<u32, u32>([{}, {}, {}, {}], [{}, {}, {}, {}]) == [{}, {}, {}, {}]",
+            "    assert image__Rgba_T__sub<u32>([{}, {}, {}, {}], [{}, {}, {}, {}]) == [{}, {}, {}, {}]",
             a + 1000, a + 1001, a + 1002, a + 1003, b, b + 1, b + 2, b + 3,
             <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[0], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[1], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[2], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[3]
         );
         println!(
-            "    let po{a}_{b} = point__Point_T__add<i32, i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
+            "    let po{a}_{b} = point__Point_T__add<i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
             pa.x, pa.y, pb.x, pb.y
         );
         println!("    assert po{a}_{b}.x == {} && po{a}_{b}.y == {}", add.x, add.y);
         println!(
-            "    let ps{a}_{b} = point__Point_T__sub<i32, i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
+            "    let ps{a}_{b} = point__Point_T__sub<i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
             pa.x, pa.y, pb.x, pb.y
         );
         println!("    assert ps{a}_{b}.x == {} && ps{a}_{b}.y == {}", sub.x, sub.y);
         println!(
-            "    let pa{a}_{b} = Point<i32> {{ x: {}, y: {} }}\n    point__Point_T__add_assign<i32, i32>(mut pa{a}_{b}, Point<i32> {{ x: {}, y: {} }})",
+            "    let pa{a}_{b} = Point<i32> {{ x: {}, y: {} }}\n    point__Point_T__add_assign<i32>(mut pa{a}_{b}, Point<i32> {{ x: {}, y: {} }})",
             pa.x, pa.y, pb.x, pb.y
         );
         println!("    assert pa{a}_{b}.x == {} && pa{a}_{b}.y == {}", assign.x, assign.y);
         println!(
-            "    let pu{a}_{b} = Point<i32> {{ x: {}, y: {} }}\n    point__Point_T__sub_assign<i32, i32>(mut pu{a}_{b}, Point<i32> {{ x: {}, y: {} }})",
+            "    let pu{a}_{b} = Point<i32> {{ x: {}, y: {} }}\n    point__Point_T__sub_assign<i32>(mut pu{a}_{b}, Point<i32> {{ x: {}, y: {} }})",
             pa.x, pa.y, pb.x, pb.y
         );
         println!("    assert pu{a}_{b}.x == {} && pu{a}_{b}.y == {}", sub_assign.x, sub_assign.y);

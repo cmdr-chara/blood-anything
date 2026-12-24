@@ -214,3 +214,86 @@ pub fn into_buffer<I: Iterator, T: Homogeneous>(this: Hybrid<I, T>) -> T::Buffer
             self.assertIsNone(functions["into_buffer"]["todo"])
             generated = (port / "port.blood").read_text()
             self.assertNotIn("T_Buffer: Copy", generated)
+
+    def test_generic_iterator_projections_and_nested_witness_bounds(self):
+        source = r"""
+pub struct M<I> { pub iter: I }
+impl<I: Iterator> Iterator for M<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> { self.iter.next() }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
+}
+
+#[derive(Clone, Copy)]
+pub struct Counter { pub left: usize, pub value: u64 }
+impl Iterator for Counter {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.left == 0 { None } else {
+            self.left -= 1;
+            self.value += 1;
+            Some(self.value)
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) { (self.left, Some(self.left)) }
+}
+
+pub struct Pair<I, J> { pub i: I, pub j: J, pub use_j: bool }
+pub fn pair_next<I: Iterator, J: Iterator<Item = I::Item>>(mut p: Pair<I, J>) -> Option<I::Item> {
+    let out = if p.use_j { p.j.next() } else { p.i.next() };
+    if out.is_some() { p.use_j = !p.use_j; }
+    out
+}
+
+
+pub struct Is<I, J> { pub i: I, pub j: J }
+pub fn is<I: Iterator, J: Iterator<Item = I::Item>>(i: I, j: J) -> Is<I, J> { Is { i, j } }
+pub trait IntoIt: Iterator {
+    fn go<J>(self, other: J) -> Is<Self, J::IntoIter>
+    where J: IntoIterator<Item = Self::Item>, Self: Sized {
+        is(self, other.into_iter())
+    }
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            port, report = self.translate(root, source, verify=False)
+            functions = {item["name"]: item for item in report["functions"]}
+            for name in ["M_I__next", "M_I__size_hint", "pair_next", "go"]:
+                self.assertIsNone(functions[name]["todo"], name)
+            generated = (port / "port.blood").read_text()
+            pair_signature = next(
+                line for line in generated.splitlines()
+                if line.startswith("pub fn pair_next<")
+            )
+            self.assertIn("I: Copy + BaTrait_std_iter_Iterator<I_Item>", pair_signature)
+            self.assertIn("J: Copy + BaTrait_std_iter_Iterator<I_Item>", pair_signature)
+            go_signature = next(
+                line for line in generated.splitlines() if line.startswith("pub fn go<")
+            )
+            self.assertIn(
+                "J_IntoIter: BaTrait_std_iter_Iterator<J_Item>", go_signature
+            )
+            (port / "iterator_witnesses.blood").write_text(
+                'namespace baport\n\n'
+                'impl BaTrait_std_iter_Iterator<u64> for Counter {\n'
+                '    fn next(mut arg0: Self) -> Option<u64> { Counter_next(mut arg0) }\n'
+                '    fn size_hint(arg0: Self) -> (u64, Option<u64>) { Counter_size_hint(arg0) }\n'
+                '}\n\n'
+                'test "generic iterator witnesses" {\n'
+                '    let m = M<Counter> { iter: Counter { left: 2, value: 10 } }\n'
+                '    let x0 = M_I__next<u64, Counter>(mut m)\n'
+                '    assert x0 == Option<u64>.Some(11u64)\n'
+                '    assert m.iter.left == 1 && m.iter.value == 11\n'
+                '    let x1 = M_I__next<u64, Counter>(mut m)\n'
+                '    assert x1 == Option<u64>.Some(12u64)\n'
+                '    assert M_I__size_hint<u64, Counter>(m) == (0u64, Option<u64>.Some(0u64))\n'
+                '}\n'
+            )
+            blood = subprocess.run(
+                ["blood", "test", "generic iterator witnesses"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(blood.returncode, 0, blood.stdout + blood.stderr)
