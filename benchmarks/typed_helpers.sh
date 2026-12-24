@@ -132,6 +132,12 @@ sed -n '/^type Word =/p; /^const BB:/p; /^const U64BYTES:/p; /^type Block =/p; /
 sed -n '/^fn histogram_lut(/,/^}/p' "$src/imageproc/src/contrast.rs" >> "$probe/src/main.rs"
 sed -n '/^const fn build_hex_table(/,/^}/p' "$src/json/src/read.rs" >> "$probe/src/main.rs"
 sed -n '/^fn starts_with_digit(/,/^}/p' "$src/json/src/error.rs" >> "$probe/src/main.rs"
+{
+  echo 'mod log_kvs_extract {'
+  sed -n '9,12p;16,18p;23,35p' "$src"/log/src/__private_api.rs | sed 's/super:://g'
+  echo '}'
+  echo 'use log_kvs_extract::KVs;'
+} >> "$probe/src/main.rs"
 sed -n '/^fn mod_inverse(/,/^}/p' "$alg/math/field.rs" >> "$probe/src/main.rs"
 {
   sed -n '/^pub struct Item {/,/^}/p; /^pub struct KnapsackSolution {/,/^}/p; /^pub fn knapsack(/,/^}/p; /^fn generate_knapsack_matrix(/,/^}/p' "$alg/dynamic_programming/knapsack.rs"

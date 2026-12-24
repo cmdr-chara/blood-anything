@@ -3,7 +3,7 @@ use crate::types::{
     Code, Types, associated_types, ident, projection_name, result_parts, trait_name,
 };
 use hir::{PatKind, def::DefKind, def_id::DefId};
-use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt};
+use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, TypeckResults};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
@@ -203,6 +203,139 @@ fn reader(tcx: TyCtxt<'_>, id: DefId, param: &ty::GenericParamDef) -> bool {
         })
         .collect();
     matches!(bounds[..], [bound] if is_io_read(tcx, bound))
+}
+
+// A shared slice already carries its lender in Blood. Forwarding that same
+// slice (or lifting it into Option) does not create a new borrow, unlike
+// copying a temporary array into a slice return.
+fn forwarded_slice_payload<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    output: ty::Ty<'tcx>,
+) -> Option<(ty::Ty<'tcx>, bool)> {
+    let shared_slice = |ty: ty::Ty<'tcx>| matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if matches!(inner.kind(), ty::Slice(element) if types.cloneable_data(*element)));
+    if shared_slice(output) {
+        return Some((output, false));
+    }
+    let ty::Adt(def, args) = output.kind() else {
+        return None;
+    };
+    if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+        && args.len() == 1
+        && shared_slice(args.type_at(0))
+    {
+        return Some((args.type_at(0), true));
+    }
+    None
+}
+
+fn forwarded_output_expr<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    inputs: &HashSet<hir::HirId>,
+    optional: bool,
+    expr: &hir::Expr<'tcx>,
+) -> bool {
+    use hir::ExprKind as E;
+    let mut expr = expr;
+    loop {
+        match expr.kind {
+            E::DropTemps(inner) | E::Use(inner, _) => expr = inner,
+            _ => break,
+        }
+    }
+    match expr.kind {
+        E::Block(block, None) => block
+            .expr
+            .is_some_and(|tail| forwarded_output_expr(tcx, check, inputs, optional, tail)),
+        E::If(_, yes, Some(no)) => {
+            forwarded_output_expr(tcx, check, inputs, optional, yes)
+                && forwarded_output_expr(tcx, check, inputs, optional, no)
+        }
+        E::Match(_, arms, ..) => arms
+            .iter()
+            .all(|arm| forwarded_output_expr(tcx, check, inputs, optional, arm.body)),
+        E::Path(ref path) if optional => {
+            matches!(
+                check.qpath_res(path, expr.hir_id),
+                hir::def::Res::Def(DefKind::Ctor(..), ctor)
+                    if tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionNone)
+            )
+        }
+        E::Call(fun, [arg]) if optional => {
+            let some = matches!(fun.kind,
+            E::Path(ref path)
+                if matches!(
+                    check.qpath_res(path, fun.hir_id),
+                    hir::def::Res::Def(DefKind::Ctor(..), ctor)
+                        if tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionSome)
+                ));
+            some && forwarded_slice_input(check, inputs, arg)
+        }
+        _ => !optional && forwarded_slice_input(check, inputs, expr),
+    }
+}
+
+fn forwarded_slice_input<'tcx>(
+    check: &TypeckResults<'tcx>,
+    inputs: &HashSet<hir::HirId>,
+    expr: &hir::Expr<'tcx>,
+) -> bool {
+    use hir::ExprKind as E;
+    let mut expr = expr;
+    loop {
+        match expr.kind {
+            E::DropTemps(inner) | E::Use(inner, _) => expr = inner,
+            _ => break,
+        }
+    }
+    if !matches!(
+        check.expr_ty(expr).kind(),
+        ty::Ref(_, inner, hir::Mutability::Not) if matches!(inner.kind(), ty::Slice(_))
+    ) {
+        return false;
+    }
+    matches!(expr.kind,
+        E::Path(ref path)
+            if matches!(check.qpath_res(path, expr.hir_id), hir::def::Res::Local(id) if inputs.contains(&id)))
+}
+
+struct HasReturn {
+    found: bool,
+}
+
+impl<'tcx> hir::intravisit::Visitor<'tcx> for HasReturn {
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if matches!(expr.kind, hir::ExprKind::Ret(_)) {
+            self.found = true;
+        }
+        hir::intravisit::walk_expr(self, expr);
+    }
+}
+
+fn forwards_input_slice<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    body: &hir::Body<'tcx>,
+    output: ty::Ty<'tcx>,
+) -> bool {
+    let Some((_, optional)) = forwarded_slice_payload(tcx, types, output) else {
+        return false;
+    };
+    let mut inputs = HashSet::new();
+    for param in body.params {
+        if let PatKind::Binding(_, key, _, None) = param.pat.kind {
+            inputs.insert(key);
+        }
+        inputs.insert(param.pat.hir_id);
+    }
+    let mut scan = HasReturn { found: false };
+    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+    if scan.found {
+        return false;
+    }
+    let check = tcx.typeck(body.id().hir_id.owner.def_id);
+    forwarded_output_expr(tcx, check, &inputs, optional, body.value)
 }
 
 impl<'tcx> Function<'tcx> {
@@ -405,7 +538,8 @@ impl<'tcx> Function<'tcx> {
             self.effects.fails.insert(wrapper);
             output = value;
         }
-        self.snapshot_text = self.error.is_none() && types.snapshot_output(output);
+        self.snapshot_text = self.error.is_none()
+            && (types.snapshot_output(output) || forwards_input_slice(tcx, types, body, output));
         if !self.snapshot_text && types.borrowed(output) {
             return Err("escaping borrow".into());
         }

@@ -3158,6 +3158,33 @@ fn json_reader_snapshots() {
     println!("}}");
 }
 
+fn log_kvs_forwarding() {
+    let input: &[(&str, &str)] = &[("alpha", "a"), ("water", "水")];
+    let forwarded = <&[(&str, &str)] as KVs>::into_kvs(input).unwrap();
+    let rendered = input
+        .iter()
+        .map(|(key, value)| format!("({key:?}, {value:?})"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!("test \"log key-value slice forwarding\" {{");
+    println!(
+        "    let pairs: [(str, str); {}] = [{}]",
+        input.len(),
+        rendered
+    );
+    println!("    let got = __a_____a_str____a_str___into_kvs(pairs)");
+    println!(
+        "    assert match got {{ .Some(out) => out.len() == {}u64",
+        forwarded.len()
+    );
+    for (index, (key, value)) in forwarded.iter().enumerate() {
+        println!("        && out[{index}].0 == {key:?} && out[{index}].1 == {value:?}");
+    }
+    println!("        , .None => false }}");
+    println!("    assert ___into_kvs(()) == .None");
+    println!("}}");
+}
+
 fn levels() {
     for (i, (constructor, builder)) in [
         ("Metadata__a__builder", log::Metadata::builder()),
@@ -4646,7 +4673,10 @@ fn main() {
             typed_asserts::libm();
             typed_kernels::wide();
         }
-        Some("log") => levels(),
+        Some("log") => {
+            levels();
+            log_kvs_forwarding();
+        }
         Some("json") => {
             typed_fmt::json();
             json_numbers();

@@ -398,3 +398,45 @@ pub fn probe(x: u32) -> u32 {
         self.assertEqual(report["verified_symbols"], ["probe"])
         self.assertEqual(report["verified_samples"], 32)
         self.assertIsNone(items["probe"]["todo"])
+
+    def test_forwarded_input_slices_and_temporary_negative(self):
+        source = self.root / "forwarded_slices.rs"
+        source.write_text(r'''
+use std::cell::Cell;
+pub fn forward_pairs<'a>(xs: &'a [(&'a str, &'a str)]) -> Option<&'a [(&'a str, &'a str)]> { Some(xs) }
+pub fn echo_pairs<'a>(xs: &'a [(&'a str, &'a str)]) -> &'a [(&'a str, &'a str)] { xs }
+pub fn choose_pairs<'a>(xs: &'a [(&'a str, &'a str)], empty: bool) -> Option<&'a [(&'a str, &'a str)]> { if empty { None } else { Some(xs) } }
+pub fn no_pairs<'a>(_unit: ()) -> Option<&'a [(&'a str, &'a str)]> { None }
+pub fn temporary_pairs() -> &'static [(&'static str, &'static str)] { &[("a", "b")] }
+pub fn forward_mutable<'a>(xs: &'a [&'a mut u32]) -> Option<&'a [&'a mut u32]> { Some(xs) }
+pub fn forward_cells<'a>(xs: &'a [Cell<u32>]) -> Option<&'a [Cell<u32>]> { Some(xs) }
+pub fn forwarded_len(x: u32) -> u32 {
+    let pairs = [("alpha", "a"), ("beta", "b")];
+    match forward_pairs(&pairs) { Some(xs) => xs.len() as u32 + x % 2, None => 0 }
+}
+''')
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["forwarded_len"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertIsNone(items["forward_pairs"]["todo"])
+        self.assertIsNone(items["echo_pairs"]["todo"])
+        self.assertIsNone(items["choose_pairs"]["todo"])
+        self.assertIsNone(items["no_pairs"]["todo"])
+        self.assertEqual(items["temporary_pairs"]["todo"], "escaping borrow")
+        self.assertEqual(items["forward_mutable"]["todo"], "escaping borrow")
+        self.assertEqual(items["forward_cells"]["todo"], "escaping borrow")
+        (port / "forward_test.blood").write_text('''namespace baport
+test "forwarded slices" {
+    let pairs: [(str, str); 2] = [("alpha", "a"), ("beta", "b")]
+    let got = forward_pairs(pairs)
+    assert got == .Some(pairs)
+    assert echo_pairs(pairs) == pairs
+    assert choose_pairs(pairs, false) == .Some(pairs)
+    assert choose_pairs(pairs, true) == .None
+    assert no_pairs(()) == .None
+    assert forwarded_len(0) == 2 && forwarded_len(1) == 3
+}
+''')
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
