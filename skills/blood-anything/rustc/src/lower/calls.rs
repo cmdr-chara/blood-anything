@@ -712,6 +712,49 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
+        // A trait method instantiated back on its own concrete implementor
+        // needs the complete witness inside the impl itself. Blood traits are
+        // all-or-nothing, so reject this recursive concrete instantiation
+        // instead of emitting a package that names a missing impl.
+        if let Some(instantiation) = instantiation
+            && let Some(imp) = self.tcx.impl_of_assoc(self.id)
+            && self
+                .tcx
+                .impl_item_implementor_ids(imp)
+                .items()
+                .any(|(_, &implemented)| implemented == self.id)
+        {
+            let imp_trait = self
+                .tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization()
+                .def_id;
+            let imp_ty = self
+                .tcx
+                .type_of(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            let generics = self.tcx.generics_of(key.id);
+            for &(owner, index) in &function.traits {
+                if owner != imp_trait {
+                    continue;
+                }
+                let actual = generics
+                    .own_params
+                    .iter()
+                    .find(|param| param.index == index)
+                    .and_then(|param| instantiation.get(param.index as usize))
+                    .and_then(|arg| arg.as_type());
+                if actual.is_some_and(|actual| {
+                    !actual.has_non_region_param()
+                        && self.tcx.erase_and_anonymize_regions(actual)
+                            == self.tcx.erase_and_anonymize_regions(imp_ty)
+                }) {
+                    return Err("recursive concrete trait witness".into());
+                }
+            }
+        }
         if self.overwritten_argument(args) {
             return Err("argument changed by a later argument".into());
         }
@@ -839,7 +882,47 @@ impl<'tcx> Lower<'_, 'tcx> {
                     } else if caller.iter().any(|generic| base(generic) == name) {
                         mapped.push(name.to_owned());
                     } else {
-                        return Err("unresolved trait argument".into());
+                        let mut projected = None;
+                        'traits: for clause in self.tcx.param_env(key.id).caller_bounds() {
+                            let Some(bound) = clause.as_trait_clause() else {
+                                continue;
+                            };
+                            let tr = bound.skip_binder();
+                            let ty::Param(owner) = tr.self_ty().kind() else {
+                                continue;
+                            };
+                            if !function.traits.contains(&(tr.def_id(), owner.index)) {
+                                continue;
+                            }
+                            for item in crate::types::associated_types(self.tcx, tr.def_id()) {
+                                if crate::types::projection_name(self.tcx, owner.name, item) != name
+                                {
+                                    continue;
+                                }
+                                let args = ty::EarlyBinder::bind(self.tcx, tr.trait_ref.args)
+                                    .instantiate(self.tcx, instantiation)
+                                    .skip_normalization();
+                                let alias = Ty::new_projection_from_args(
+                                    self.tcx,
+                                    ty::IsRigid::No,
+                                    item,
+                                    args,
+                                );
+                                projected = Some(
+                                    self.tcx
+                                        .try_normalize_erasing_regions(
+                                            ty::TypingEnv::post_analysis(self.tcx, self.id),
+                                            ty::Unnormalized::new_wip(alias),
+                                        )
+                                        .unwrap_or(alias),
+                                );
+                                break 'traits;
+                            }
+                        }
+                        let Some(projected) = projected else {
+                            return Err("unresolved trait argument".into());
+                        };
+                        mapped.push(self.ty(projected)?);
                     }
                 }
                 if type_index == types.len() {
@@ -2615,12 +2698,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Ref(_, inner, hir::Mutability::Not) if scalar_default(*inner).is_some() => *inner,
             _ => value,
         };
-        if self.program.types.borrowed(value) || !self.program.types.is_copy(value) {
+        if self.program.types.borrowed(value) {
             return Err("non-Copy or borrowed Option payload".into());
         }
         // Match evaluates the receiver once. A missing value traps in Blood.
+        // An affine payload must move out of an owned receiver; Rust has
+        // already rejected moving it out of a shared borrow.
+        let mode = if self.program.types.is_copy(value) {
+            ""
+        } else {
+            "move "
+        };
         Ok(format!(
-            "(match {receiver} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
+            "(match {mode}{receiver} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
         ))
     }
 

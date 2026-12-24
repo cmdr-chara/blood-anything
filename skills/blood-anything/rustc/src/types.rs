@@ -188,6 +188,29 @@ fn tcx_type_is_copy<'tcx>(tcx: TyCtxt<'tcx>, env: ty::TypingEnv<'tcx>, value: Ty
     tcx.type_is_copy_modulo_regions(env, value)
 }
 
+fn replace_type_token(ty: &str, token: &str, replacement: &str) -> String {
+    let mut out = String::new();
+    let mut part = String::new();
+    let flush = |part: &mut String, out: &mut String| {
+        if part == token {
+            out.push_str(replacement);
+        } else {
+            out.push_str(part);
+        }
+        part.clear();
+    };
+    for c in ty.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            part.push(c);
+        } else {
+            flush(&mut part, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut part, &mut out);
+    out
+}
+
 // Higher-ranked references in a closure bound are calling-convention
 // lifetimes. Blood passes the immutable values themselves, so those regions
 // are erased before measuring or naming the value type.
@@ -218,6 +241,9 @@ pub struct Types<'tcx> {
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
     pub projection_types: RefCell<std::collections::BTreeMap<String, String>>,
+    // Exact associated-type equalities in the current Rust caller, printed
+    // using the projection because operation witnesses use that namespace.
+    pub projection_substitutions: RefCell<Vec<(String, String)>>,
     pub typing_env: RefCell<Option<ty::TypingEnv<'tcx>>>,
     pub external_definitions: RefCell<HashMap<DefId, String>>,
     pub external_validating: RefCell<HashSet<DefId>>,
@@ -678,6 +704,14 @@ impl<'tcx> Types<'tcx> {
     }
 
     // Wide values and tuple results (including overflow flags) use pairs.
+    fn substitute_projection_tokens(&self, text: &str) -> String {
+        let mut out = text.to_owned();
+        for (from, to) in self.projection_substitutions.borrow().iter() {
+            out = replace_type_token(&out, from, to);
+        }
+        out
+    }
+
     pub fn signature_type(&self, ty: Ty<'tcx>) -> Code {
         if wide_int(ty) {
             return Ok("(u64, u64)".into());
@@ -822,6 +856,11 @@ impl<'tcx> Types<'tcx> {
     }
 
     pub fn blood(&self, ty: Ty<'tcx>) -> Code {
+        self.blood_inner(ty)
+            .map(|text| self.substitute_projection_tokens(&text))
+    }
+
+    fn blood_inner(&self, ty: Ty<'tcx>) -> Code {
         let tcx = self.tcx;
         if wide_int(ty) {
             return Ok("(u64, u64)".into());

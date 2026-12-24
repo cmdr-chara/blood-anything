@@ -1,6 +1,6 @@
 #!/bin/sh
 # Build and run the affine-generic oracle against pinned itertools/serde_json.
-# Usage: sh benchmarks/affine_helpers.sh /path/to/benchclones /path/to/workdir > affine-tests.blood
+# Usage: sh benchmarks/affine_helpers.sh /path/to/benchclones /path/to/workdir [itertools|json] > affine-tests.blood
 set -eu
 src=$1
 probe=$2
@@ -20,4 +20,4 @@ EOF
 if [ -f benchmarks/affine_oracle.lock ]; then
     cp benchmarks/affine_oracle.lock "$probe/Cargo.lock"
 fi
-cargo run --offline --quiet --manifest-path "$probe/Cargo.toml"
+cargo run --offline --quiet --manifest-path "$probe/Cargo.toml" -- "${3:-}"

@@ -19,6 +19,7 @@ pub struct Operation {
     pub error_value: bool,
     pub constant: bool,
     pub projection: Option<DefId>,
+    pub concrete_witness: bool,
 }
 
 fn self_type_token(ty: &str) -> bool {
@@ -148,6 +149,52 @@ impl<'tcx> Lower<'_, 'tcx> {
                 true
             }
             ty::Array(inner, _) => self.projection_operands(owner, *inner, replacements),
+            ty::Ref(_, inner, hir::Mutability::Not) if self.program.types.is_copy(*inner) => {
+                self.projection_operands(owner, *inner, replacements)
+            }
+            ty::Param(param) if function.traits.contains(&(owner, param.index)) => {
+                let caller = if param.name == rustc_span::kw::SelfUpper {
+                    "BaSelf".into()
+                } else {
+                    ident(param.name)
+                };
+                if !replacements.iter().any(|(from, _)| *from == caller) {
+                    replacements.push((caller, "Self".into()));
+                }
+                true
+            }
+            ty::Param(_param) => {
+                let mut found = None;
+                for clause in tcx.param_env(self.id).caller_bounds() {
+                    let Some(bound) = clause.as_projection_clause() else {
+                        continue;
+                    };
+                    let bound = bound.skip_binder();
+                    if bound.term.as_type().is_none_or(|term| term != ty) {
+                        continue;
+                    }
+                    let ty::Param(implementation) = bound.projection_term.self_ty().kind() else {
+                        continue;
+                    };
+                    if tcx.parent(bound.def_id()) != owner
+                        || !function.traits.contains(&(owner, implementation.index))
+                    {
+                        continue;
+                    }
+                    found = Some((
+                        projection_name(tcx, implementation.name, bound.def_id()),
+                        projection_name(tcx, "Self", bound.def_id()),
+                    ));
+                    break;
+                }
+                let Some((from, to)) = found else {
+                    return false;
+                };
+                if !replacements.iter().any(|(old, _)| *old == from) {
+                    replacements.push((from, to));
+                }
+                true
+            }
             ty::Tuple(fields) => fields
                 .iter()
                 .all(|field| self.projection_operands(owner, field, replacements)),
@@ -308,6 +355,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             error_value: false,
             constant: true,
             projection,
+            concrete_witness: false,
         });
         let owner = trait_name(tcx, owner);
         Ok(format!("{owner}.{name}<{implementor}>()"))
@@ -594,6 +642,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             // declaration cannot depend on the concrete type a caller happened
             // to choose, even for an ordinary instance method.
             let owned_projection_abi = projection_operand;
+            let abi_ty = if self_input || ty.peel_refs() == this {
+                implementor.unwrap_or(ty)
+            } else {
+                ty
+            };
             let mode = match ty.kind() {
                 ty::Ref(_, _, hir::Mutability::Mut) if place => "mut ",
                 ty::Ref(_, _, hir::Mutability::Mut) => {
@@ -603,8 +656,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // Associated-type parameters of a Blood trait are affine in
                 // the trait declaration even when one caller can prove the
                 // projection Copy. Keep the witness ABI owned and independent
-                // of which caller happened to emit the operation.
-                _ if owned_projection_abi || !self.program.types.is_copy(ty) => "move ",
+                // of which caller happened to emit the operation. A by-value
+                // Self input is owned by the Rust method as the implementor,
+                // not as the opaque trait-self placeholder.
+                _ if owned_projection_abi || !self.program.types.is_copy(abi_ty) => "move ",
                 _ => "",
             };
             params.push(format!("{mode}arg{index}: {mapped}"));
@@ -704,6 +759,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             format!("{method_name}{suffix}")
         };
+        if let Some(imp) = tcx.impl_of_assoc(self.id)
+            && tcx
+                .impl_item_implementor_ids(imp)
+                .items()
+                .any(|(_, &implemented)| implemented == self.id)
+            && tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization()
+                .def_id
+                == owner
+            && implementor.is_some_and(|implementor| {
+                !implementor.has_non_region_param()
+                    && tcx.erase_and_anonymize_regions(implementor)
+                        == tcx.erase_and_anonymize_regions(
+                            tcx.type_of(imp).instantiate_identity().skip_normalization(),
+                        )
+            })
+        {
+            return Err("recursive concrete trait witness".into());
+        }
         let owner_name = trait_name(tcx, owner);
         self.operations.push(Operation {
             owner,
@@ -716,6 +792,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             error_value,
             constant: false,
             projection,
+            concrete_witness: implementor
+                .is_some_and(|implementor| !implementor.has_non_region_param()),
         });
         let static_implementor = if !input_self && output_self {
             let output_ty = self.check.expr_ty(e).peel_refs();

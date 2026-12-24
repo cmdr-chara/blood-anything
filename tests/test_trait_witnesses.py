@@ -214,3 +214,35 @@ pub fn into_buffer<I: Iterator, T: Homogeneous>(this: Hybrid<I, T>) -> T::Buffer
             self.assertIsNone(functions["into_buffer"]["todo"])
             generated = (port / "port.blood").read_text()
             self.assertNotIn("T_Buffer: Copy", generated)
+
+    def test_affine_option_unwrap_and_tuple_destructuring_move(self):
+        source = r"""
+pub fn unwrap_owned<T>(x: Option<T>) -> T { x.unwrap() }
+pub fn swap_owned<T>(x: (T, T)) -> (T, T) { let (a, b) = x; (b, a) }
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            port, report = self.translate(root, source, verify=False)
+            functions = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(functions["unwrap_owned"]["todo"])
+            self.assertIsNone(functions["swap_owned"]["todo"])
+            generated = (port / "port.blood").read_text()
+            self.assertIn("match move x", generated)
+            self.assertIn("let (a_ba", generated)
+            (port / "direct_affine_moves.blood").write_text(
+                'namespace baport\n\n'
+                'test "affine owned moves" {\n'
+                "    let x = unwrap_owned<Vec<u8>>(Option<Vec<u8>>.Some([1, 2]))\n"
+                "    assert x.len() == 2 && x[1] == 2\n"
+                "    let y = swap_owned<Vec<u8>>(([1], [2, 3]))\n"
+                "    assert y.0.len() == 2 && y.0[0] == 2\n"
+                "    assert y.1.len() == 1 && y.1[0] == 1\n"
+                "}\n"
+            )
+            blood = subprocess.run(
+                ["blood", "test", "affine owned moves"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(blood.returncode, 0, blood.stdout + blood.stderr)
