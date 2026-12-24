@@ -45,6 +45,42 @@ pub fn shared_slice(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if matches!(inner.kind(), ty::Slice(element) if !element.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))))
 }
 
+// A mutable slice reference is representable as Blood's mutable slice view:
+// writes through the view reach the original storage. Nested references stay
+// outside this value representation.
+pub fn mutable_slice(ty: Ty<'_>) -> bool {
+    matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if matches!(inner.kind(), ty::Slice(element) if !element.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))))
+}
+
+pub fn mutable_view(_tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    // A vector reference also permits resizing. A slice view cannot offer
+    // that operation, so only an actual slice reference is exact here.
+    mutable_slice(ty)
+}
+
+// A mutable reference to a sized scalar, array element, or type parameter can be represented
+// as a one-element mutable slice when its source is already contiguous vector,
+// slice, or array storage. The value API is a strict subset, so unsupported
+// uses fail instead of diverging.
+pub fn mutable_unit(ty: Ty<'_>) -> bool {
+    let ty::Ref(_, inner, hir::Mutability::Mut) = ty.kind() else {
+        return false;
+    };
+    matches!(
+        inner.kind(),
+        ty::Bool
+            | ty::Char
+            | ty::Int(_)
+            | ty::Uint(_)
+            | ty::Float(_)
+            | ty::Param(_)
+            | ty::Array(..)
+    ) && !inner.walk().any(|arg| {
+        arg.as_type()
+            .is_some_and(|ty| ty.is_ref() || matches!(ty.kind(), ty::Dynamic(..) | ty::Foreign(..)))
+    })
+}
+
 // References are erased in Blood. Recognize a shared slice through any
 // immutable reborrow chain so constructor snapshots can restore owned storage.
 pub fn shared_slice_through_refs(ty: Ty<'_>) -> bool {
@@ -512,6 +548,42 @@ impl<'tcx> Types<'tcx> {
         self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && args.len() == 1
             && self.snapshot_value(args.type_at(0), 0)
+    }
+
+    pub fn mutable_view_type(&self, ty: Ty<'tcx>) -> Code {
+        if mutable_slice(ty) {
+            return self.signature_type(ty);
+        }
+        if mutable_unit(ty) {
+            let ty::Ref(_, inner, _) = ty.kind() else {
+                return Err(format!("not a mutable unit view {ty}"));
+            };
+            return Ok(format!("[{}]", self.blood(*inner)?));
+        }
+        if let ty::Adt(def, args) = ty.kind()
+            && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            && args.len() == 1
+        {
+            return Ok(format!(
+                "Option<{}>",
+                self.mutable_view_type(args.type_at(0))?
+            ));
+        }
+        Err(format!("not a mutable view {ty}"))
+    }
+
+    // Mutable slices are live views in Blood, including inside Option where
+    // the None case carries no payload. Other composites stay conservative.
+    pub fn mutable_view_output(&self, ty: Ty<'tcx>) -> bool {
+        if mutable_view(self.tcx, ty) || mutable_unit(ty) {
+            return true;
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            && args.len() == 1
+            && mutable_view(self.tcx, args.type_at(0))
     }
 
     // Static string literals can outlive any caller. Other references,

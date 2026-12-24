@@ -111,6 +111,15 @@
 #                       monomorphized to u32 because Blood 0.0.19 cannot build concrete
 #                       instances of generic recursive types, while every compared function
 #                       body remains verbatim
+#   tuple_shift_probe.rs  itertools/src/tuple_impl.rs left_shift_push macro expansions
+#                       verbatim for widths 2..12, instantiated at u64 for numeric verification
+#   pixel_views_probe.rs  image/src/color.rs channels_mut/index_mut bodies verbatim over
+#                       field-identical Luma/LumaA/Rgb/Rgba scaffolds
+#   unit_views_probe.rs   Rust/src/math/matrix_ops.rs Matrix IndexMut verbatim with its
+#                       trait/struct context; image bmp get_row_mut verbatim
+#   json_borrow_probe.rs  json/src/value/mod.rs Value::take verbatim over a variant-faithful
+#                       scaffold; both deserialize_ignored_any bodies verbatim over local
+#                       Visitor/Deserializer scaffolds
 #   edge_probe.rs       hand-shaped edge checks: clone-on-pass ordering and handwritten
 #                       Clone non-invocation, extend_from_slice zero-length and cloned-source,
 #                       iter_mut().enumerate() on Vec with break/continue/return,

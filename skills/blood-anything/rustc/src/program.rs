@@ -1035,11 +1035,13 @@ impl<'tcx> Function<'tcx> {
         if self.snapshot_borrows {
             self.snapshot_text = true;
         }
-        if !self.snapshot_text && types.borrowed(output) {
+        if !self.snapshot_text && types.borrowed(output) && !types.mutable_view_output(output) {
             return Err("escaping borrow".into());
         }
         self.output = if let Some(snapshot) = snapshot_borrow_type {
             snapshot
+        } else if types.mutable_view_output(output) {
+            types.mutable_view_type(output)?
         } else {
             types.signature_type(output)?
         };
@@ -1851,8 +1853,30 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             ids.push(key);
             continue;
         }
+        let storable = lower.storable.clone();
         let (effects, calls, operations) = (lower.effects, lower.calls, lower.operations);
         let f = program.functions.get_mut(&id).unwrap();
+        for index in storable {
+            if index >= tcx.generics_of(id.id).count() as u32 {
+                continue;
+            }
+            let param = tcx.generics_of(id.id).param_at(index as usize, tcx);
+            let name = if param.name == rustc_span::kw::SelfUpper {
+                "BaSelf".to_string()
+            } else {
+                crate::types::ident(param.name)
+            };
+            for declaration in &mut f.generics {
+                if declaration == &name {
+                    *declaration = format!("{name}: std.Storable");
+                } else if let Some((head, _)) = declaration.split_once(':')
+                    && head.trim() == name
+                    && !declaration.contains("std.Storable")
+                {
+                    declaration.push_str(" + std.Storable");
+                }
+            }
+        }
         f.operations = operations;
         f.todo = body.err();
         f.effects = effects;
