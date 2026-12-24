@@ -835,6 +835,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "std::num::NonZero::<T>::new" | "core::num::NonZero::<T>::new"
+        ) && let [value] = args
+        {
+            let inner = self.check.expr_ty(value);
+            if !inner.is_primitive() || self.check.expr_ty(value) != inner {
+                return Err("non-scalar NonZero input".into());
+            }
+            let output = self.ty(self.check.expr_ty(e))?;
+            let zero = if inner.is_floating_point() {
+                "0.0".into()
+            } else {
+                format!("0{}", self.ty(inner)?)
+            };
+            let input = self.unique_local(format!("baNonZero{}", e.hir_id.local_id.as_u32()));
+            let input_ty = self.ty(inner)?;
+            let value = self.expr(value)?;
+            return Ok(format!(
+                "{{ let {input}: {input_ty} = {value}\nif {input} == {zero} {{ {output}.None }} else {{ {output}.Some({input}) }} }}"
+            ));
+        }
         // Formatter writes can also reach here as plain calls when a derive
         // or macro refers to the method by path.
         if tcx.def_path_str(id).contains("fmt::Formatter")
@@ -2087,6 +2109,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if name == "get"
+            && args.is_empty()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "std::num::NonZero::<T>::get" | "core::num::NonZero::<T>::get"
+            )
+            && crate::types::nonzero_primitive(tcx, self.check.expr_ty(receiver)).is_some()
+        {
+            return self.expr(receiver);
+        }
         if let Some(buf) = self.fmt_buffer()
             && (name == "finish" || name.starts_with("debug_"))
         {

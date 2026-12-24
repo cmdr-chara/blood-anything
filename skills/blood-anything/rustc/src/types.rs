@@ -109,6 +109,21 @@ pub fn projection_copy(tcx: TyCtxt<'_>, id: DefId) -> bool {
         })
 }
 
+// Valid Rust executions only construct nonzero values of these transparent
+// wrappers; the supported constructors preserve that invariant in Blood.
+pub fn nonzero_primitive<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(def, args) = ty.kind() else {
+        return None;
+    };
+    let path = tcx.def_path_str(def.did());
+    if (path == "std::num::NonZero" || path == "core::num::NonZero")
+        && args.type_at(0).is_primitive()
+    {
+        return Some(args.type_at(0));
+    }
+    None
+}
+
 pub fn dynamic(ty: Ty<'_>) -> Option<DefId> {
     if let ty::Dynamic(preds, ..) = ty.peel_refs().kind() {
         return preds.principal().map(|p| p.def_id());
@@ -241,6 +256,7 @@ impl<'tcx> Types<'tcx> {
                 self.cloneable_data_at(*inner, depth + 1, visiting)
             }
             ty::Ref(..) => false,
+            _ if nonzero_primitive(self.tcx, ty).is_some() => true,
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
@@ -639,6 +655,9 @@ impl<'tcx> Types<'tcx> {
         let tcx = self.tcx;
         if wide_int(ty) {
             return Ok("(u64, u64)".into());
+        }
+        if let Some(inner) = nonzero_primitive(tcx, ty) {
+            return self.blood(inner);
         }
         match *ty.kind() {
             ty::Bool => Ok("bool".into()),

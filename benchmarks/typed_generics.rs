@@ -9,6 +9,12 @@ mod maybe_static_original {
 mod pnm_snapshot_original {
     include!("pnm_snapshot_sources.rs");
 }
+mod animation_original {
+    include!("animation_sources.rs");
+}
+mod jpeg_color_original {
+    include!("jpeg_color_sources.rs");
+}
 
 use imageproc::{corners::Corner, point::Point};
 use itertools::EitherOrBoth::{self, Both, Left, Right};
@@ -4110,6 +4116,158 @@ fn pnm_reference_snapshots() {
     println!("}}");
 }
 
+fn animation_nonzero_snapshots() {
+    use animation_original::Ratio;
+    use image::{Delay, Frame, RgbaImage};
+    use std::num::NonZeroU32;
+
+    println!("test \"animation nonzero ratios\" {{");
+    for (case, numerator, denominator) in [
+        (0, 0u32, 1u32),
+        (1, 3, 1),
+        (2, 6, 4),
+        (3, 5, 7),
+        (4, u32::MAX, u32::MAX),
+    ] {
+        let nz = NonZeroU32::new(denominator).unwrap();
+        let reduced = Ratio::new(numerator, nz);
+        let whole = Ratio::from_whole(numerator);
+        println!(
+            "    let r{case} = animation__Ratio_new({numerator}u32, {denominator}u32)"
+        );
+        println!(
+            "    assert r{case}.numer == {}u32 && r{case}.denom == {}u32",
+            reduced.parts().0,
+            reduced.parts().1
+        );
+        println!(
+            "    let w{case} = animation__Ratio_from_whole({numerator}u32)"
+        );
+        println!(
+            "    assert w{case}.numer == {}u32 && w{case}.denom == {}u32",
+            whole.parts().0,
+            whole.parts().1
+        );
+    }
+    let left = Ratio::new(3, NonZeroU32::new(7).unwrap());
+    let right = Ratio::new(5, NonZeroU32::new(8).unwrap());
+    for (case, a, b) in [(0, left, right), (1, right, left), (2, left, left)] {
+        let ordering = match a.cmp(&b) {
+            std::cmp::Ordering::Less => ".Less",
+            std::cmp::Ordering::Equal => ".Equal",
+            std::cmp::Ordering::Greater => ".Greater",
+        };
+        println!(
+            "    assert match animation__Ratio_cmp(animation__Ratio_new({}u32, {}u32), animation__Ratio_new({}u32, {}u32)) {{ {ordering} => true, _ => false }}",
+            a.parts().0,
+            a.parts().1,
+            b.parts().0,
+            b.parts().1
+        );
+        let some = a.partial_cmp(&b).is_some();
+        println!(
+            "    assert match animation__Ratio_partial_cmp(animation__Ratio_new({}u32, {}u32), animation__Ratio_new({}u32, {}u32)) {{ .Some(o) => match o {{ {ordering} => true, _ => false }}, .None => false }}",
+            a.parts().0,
+            a.parts().1,
+            b.parts().0,
+            b.parts().1
+        );
+        assert!(some);
+    }
+    println!("}}");
+
+    println!("test \"animation delays\" {{");
+    for (case, numerator, denominator) in [
+        (0, 0u32, 1u32),
+        (1, 10, 1),
+        (2, 100, 10),
+        (3, 30, 3),
+        (4, 5, 7),
+    ] {
+        let delay = Delay::from_numer_denom_ms(numerator, denominator);
+        let (numer, denom) = delay.numer_denom_ms();
+        println!(
+            "    let d{case} = animation__Delay_from_numer_denom_ms({numerator}u32, {denominator}u32)"
+        );
+        println!(
+            "    assert animation__Delay_numer_denom_ms(d{case}) == ({numer}u32, {denom}u32)"
+        );
+        println!(
+            "    assert animation__Delay_as_millis(d{case}) == {}u32",
+            delay.as_millis()
+        );
+        println!(
+            "    assert animation__Delay_fmt_debug(d{case}) == {:?}",
+            format!("{delay:?}")
+        );
+    }
+    for (case, millis) in [(5, 0u32), (6, 20), (7, u32::MAX)] {
+        let delay = Delay::from_millis(millis);
+        let (numer, denom) = delay.numer_denom_ms();
+        println!(
+            "    assert animation__Delay_numer_denom_ms(animation__Delay_from_millis({millis}u32)) == ({numer}u32, {denom}u32)"
+        );
+    }
+    println!("}}");
+
+    println!("test \"animation frames\" {{");
+    let buffer = RgbaImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    let delay = Delay::from_numer_denom_ms(100, 10);
+    let frame = Frame::from_parts(buffer.clone(), 11, 13, delay);
+    println!("    let color = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+    println!("    let buf = ImageBuffer<Rgba<u8>, Vec<u8>> {{ width: 2, height: 1, _phantom: (), color: color, data: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8] }}");
+    println!("    let fdelay = animation__Delay_from_numer_denom_ms(100u32, 10u32)");
+    println!("    let frame = animation__Frame_from_parts(move buf, 11u32, 13u32, fdelay)");
+    println!("    assert animation__Frame_left(frame) == {}u32 && animation__Frame_top(frame) == {}u32", frame.left(), frame.top());
+    let (numer, denom) = frame.delay().numer_denom_ms();
+    println!("    assert animation__Delay_numer_denom_ms(animation__Frame_delay(frame)) == ({numer}u32, {denom}u32)");
+    let borrowed = frame.buffer();
+    println!("    let copied = animation__Frame_buffer(frame)");
+    println!("    assert copied.width == {} && copied.height == {} && copied.data == [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]", borrowed.width(), borrowed.height());
+    let into = frame.clone().into_buffer();
+    println!("    let owned = animation__Frame_into_buffer(move frame)");
+    println!("    assert owned.width == {} && owned.height == {} && owned.data == copied.data", into.width(), into.height());
+    println!("}}");
+
+    println!("test \"jpeg color spaces\" {{");
+    use zune_core::colorspace::ColorSpace as ZuneColorSpace;
+    let spaces = [
+        (ZuneColorSpace::RGB, "Ext_zune_core__colorspace__ColorSpace.RGB"),
+        (ZuneColorSpace::RGBA, "Ext_zune_core__colorspace__ColorSpace.RGBA"),
+        (ZuneColorSpace::Luma, "Ext_zune_core__colorspace__ColorSpace.Luma"),
+        (ZuneColorSpace::LumaA, "Ext_zune_core__colorspace__ColorSpace.LumaA"),
+        (ZuneColorSpace::YCbCr, "Ext_zune_core__colorspace__ColorSpace.YCbCr"),
+        (ZuneColorSpace::CMYK, "Ext_zune_core__colorspace__ColorSpace.CMYK"),
+        (ZuneColorSpace::MultiBand(NonZeroU32::new(5).unwrap()), "Ext_zune_core__colorspace__ColorSpace.MultiBand { field0: 5u32 }"),
+    ];
+    for (case, (space, input)) in spaces.iter().enumerate() {
+        let supported = jpeg_color_original::to_supported_color_space(*space);
+        let converted = jpeg_color_original::color_type_from_jpeg(*space);
+        let supported_variant = format!("{supported:?}");
+        let color_variant = match converted {
+            image::ColorType::Rgb8 => ".Rgb8",
+            image::ColorType::Rgba8 => ".Rgba8",
+            image::ColorType::L8 => ".L8",
+            image::ColorType::La8 => ".La8",
+            other => panic!("unexpected jpeg color {other:?}"),
+        };
+        println!(
+            "    assert match to_supported_color_space({input}) {{ .{supported_variant} => true, _ => false }}"
+        );
+        println!(
+            "    assert match color__ColorType_from_jpeg({input}) {{ {color_variant} => true, _ => false }}"
+        );
+        let _ = case;
+    }
+    println!("}}");
+
+    println!("test \"animation decoder defaults\" {{");
+    let default = image::io::DecodedAnimationAttributes::default();
+    assert!(matches!(default.loop_count, image::metadata::LoopCount::Infinite));
+    println!("    assert match io__decoder__DecodedAnimationAttributes_default().loop_count {{ .Infinite => true, _ => false }}");
+    println!("}}");
+}
+
 fn maybe_static_str_snapshots() {
     use maybe_static_original::MaybeStaticStr;
     let owned = String::from("borrowed text");
@@ -5170,6 +5328,7 @@ fn main() {
             typed_errors::image_errors::compare();
             typed_traits::image();
             typed_traits::image_trait_defaults();
+            animation_nonzero_snapshots();
             typed_floats::image();
             typed_kernels::image();
             typed_searches::image();

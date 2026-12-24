@@ -355,6 +355,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     fn scalar_width(&self, ty: Ty<'tcx>) -> Option<u64> {
+        if let Some(inner) = crate::types::nonzero_primitive(self.tcx, ty) {
+            return self.scalar_width(inner);
+        }
         match ty.kind() {
             ty::Bool | ty::Int(ty::IntTy::I8) | ty::Uint(ty::UintTy::U8) => Some(8),
             ty::Int(ty::IntTy::I16) | ty::Uint(ty::UintTy::U16) => Some(16),
@@ -455,6 +458,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     fn render_scalar(&self, ty: Ty<'tcx>, bits: u128, width: u64, suffix: &str) -> Code {
+        if let Some(inner) = crate::types::nonzero_primitive(self.tcx, ty) {
+            return self.render_scalar(inner, bits, width, suffix);
+        }
         let signed = ((bits << (128 - width)) as i128) >> (128 - width);
         match ty.kind() {
             ty::Bool => Ok(if bits == 0 { "false" } else { "true" }.into()),

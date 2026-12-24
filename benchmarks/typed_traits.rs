@@ -747,6 +747,10 @@ pub fn image_trait_defaults() {
         "    assert (more_images<TestDecoder>(d) is .MaybeMore) == {}",
         matches!(decoder.more_images(), SequenceControl::MaybeMore)
     );
+    println!(
+        "    assert animation_attributes<TestDecoder>(mut d).is_none() == {}",
+        decoder.animation_attributes().is_none()
+    );
     println!("    finish<TestDecoder>(mut d)?");
     for (case, width, height) in [(0, 4, 3), (1, 3, 3), (2, 4, 2)] {
         let mut limits = image::Limits::no_limits();

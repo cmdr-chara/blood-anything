@@ -778,6 +778,22 @@ rx="$src/regex"
   echo '    }'
   echo '}'
 } > "$probe/src/pnm_snapshot_sources.rs"
+{
+  echo 'use std::cmp::Ordering;'
+  echo 'use std::num::NonZeroU32;'
+  sed -n '331,392p' "$src/image/src/animation.rs" | sed 's/^struct Ratio/pub struct Ratio/; s/^    fn new/    pub fn new/; s/^    const fn from_whole/    pub const fn from_whole/'
+  echo 'impl Ratio {'
+  echo '    pub fn parts(&self) -> (u32, u32) { (self.numer, self.denom.get()) }'
+  echo '}'
+} > "$probe/src/animation_sources.rs"
+{
+  echo 'use image::ColorType;'
+  echo 'use zune_core::colorspace::ColorSpace as ZuneColorSpace;'
+  echo 'pub fn color_type_from_jpeg(colorspace: ZuneColorSpace) -> ColorType {'
+  sed -n '184,195p' "$src/image/src/codecs/jpeg/decoder.rs"
+  echo '}'
+  sed -n '199,206p' "$src/image/src/codecs/jpeg/decoder.rs" | sed 's/^fn to_supported_color_space/pub fn to_supported_color_space/'
+} > "$probe/src/jpeg_color_sources.rs"
 cp benchmarks/typed_asserts.rs "$probe/src/"
 {
   sed -n '/^const AES_WORD_SIZE:/p; /^fn bytes_to_word(/,/^}/p' "$src/Rust/src/ciphers/aes.rs" | sed 's/^fn/pub fn/'

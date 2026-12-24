@@ -171,6 +171,7 @@ serde_json = { path = "$PWD/../clones/json" }
 serde_core = "1.0.220"
 regex = { path = "$PWD/../clones/regex" }
 memchr = "=2.8.4"
+zune-core = "=0.5.6"
 [features]
 default = ["perf-literal"]
 perf-literal = []
