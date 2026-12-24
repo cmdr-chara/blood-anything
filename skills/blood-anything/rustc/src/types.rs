@@ -285,6 +285,9 @@ impl<'tcx> Types<'tcx> {
             {
                 true
             }
+            ty::Adt(def, args) if def.is_box() && self.global_allocator(args) => {
+                self.cloneable_data_at(args.type_at(0), depth + 1, visiting)
+            }
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
@@ -360,6 +363,35 @@ impl<'tcx> Types<'tcx> {
             return shared_slice(ty) && self.cloneable_data(*element);
         }
         self.cloneable_data(*inner)
+    }
+
+    // Sized Rust boxes have the same unique ownership as Blood's std.Box.
+    // Unsized box contents and interiors whose mutation/destruction would be
+    // observable stay outside this representation.
+    fn erased_box(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
+        let inner = args.type_at(0);
+        inner.is_primitive()
+            || inner.is_str()
+            || matches!(inner.kind(), ty::Adt(d, params)
+                if d.did().is_local() && params.is_empty() && !self.recursive_box(*d))
+    }
+
+    pub fn boxed_value(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !def.is_box() || !self.global_allocator(args) || self.erased_box(args) {
+            return None;
+        }
+        let inner = args.type_at(0);
+        if matches!(
+            inner.kind(),
+            ty::Str | ty::Slice(_) | ty::Dynamic(..) | ty::Param(_)
+        ) || !self.cloneable_data(inner)
+        {
+            return None;
+        }
+        Some(inner)
     }
 
     // An Option carrying one immutable snapshot has no value in its None case,
@@ -723,10 +755,11 @@ impl<'tcx> Types<'tcx> {
             ty::Adt(def, _) if def.is_phantom_data() => Ok("()".into()),
             ty::Adt(def, args) if def.is_box() && self.global_allocator(args) => {
                 let inner = args.type_at(0);
-                let local_data = matches!(inner.kind(), ty::Adt(d, params)
-                    if d.did().is_local() && params.is_empty() && !self.recursive_box(*d));
-                if inner.is_primitive() || inner.is_str() || local_data {
+                if self.erased_box(args) {
                     return self.blood(inner);
+                }
+                if self.boxed_value(ty).is_some() {
+                    return Ok(format!("std.Box<{}>", self.blood(inner)?));
                 }
                 Err(format!("unsupported box {ty}"))
             }

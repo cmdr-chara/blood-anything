@@ -361,6 +361,47 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         })
     }
 
+    // A builtin Box autoderef makes the expression denote the boxed value.
+    // Copying is exact for the immutable, destructor-free shapes admitted by
+    // boxed_value; mutable uses are rejected separately.
+    fn box_copy_adjustment(&self, expr: &Expr<'tcx>) -> bool {
+        let raw = self.check.expr_ty(expr);
+        let boxed = raw.peel_refs();
+        let Some(inner) = self.program.types.boxed_value(boxed) else {
+            return false;
+        };
+        self.check.expr_adjustments(expr).iter().any(|adjustment| {
+            matches!(adjustment.kind, Adjust::Deref(_)) && {
+                let target = self.check.instantiate(adjustment.target);
+                target == inner
+            }
+        })
+    }
+
+    // Whether writing this place would write through a Box. Blood std.Box has
+    // no mutable field projection, so these places need an explicit writeback
+    // and are rejected until one is emitted.
+    fn box_write_place(&self, place: &Expr<'tcx>) -> bool {
+        if self.box_copy_adjustment(place) {
+            return true;
+        }
+        match place.kind {
+            E::Field(base, _) | E::Index(base, _, _) => self.box_write_place(base),
+            E::Unary(UnOp::Deref, inner) => {
+                self.program
+                    .types
+                    .boxed_value(self.check.expr_ty(inner).peel_refs())
+                    .is_some()
+                    || self.box_write_place(inner)
+            }
+            E::AddrOf(_, _, inner) | E::DropTemps(inner) | E::Use(inner, _) => {
+                self.box_write_place(inner)
+            }
+            E::MethodCall(_, receiver, ..) => self.box_write_place(receiver),
+            _ => false,
+        }
+    }
+
     fn fixed_local(&self, expr: &Expr<'tcx>) -> bool {
         if let E::Path(ref path) = expr.kind
             && let Res::Local(id) = self.check.qpath_res(path, expr.hir_id)
@@ -4020,6 +4061,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        let box_copy = self.box_copy_adjustment(e);
+        if box_copy
+            && matches!(
+                self.check.expr_ty_adjusted(e).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+        {
+            return Err("mutable Box dereference".into());
+        }
+        if let E::AddrOf(_, hir::Mutability::Mut, place) = e.kind
+            && self.box_write_place(place)
+        {
+            return Err("mutable Box dereference".into());
+        }
+        let code = self.expr_unadjusted(e)?;
+        if box_copy {
+            return Ok(format!("({code}).get()"));
+        }
+        Ok(code)
+    }
+
+    fn expr_unadjusted(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let ty = self.check.expr_ty(e);
         if ty.is_box() && self.check.expr_ty_adjusted(e).is_box() {
             self.ty(self.check.expr_ty_adjusted(e))?;
@@ -4103,8 +4166,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::DropTemps(x) | E::AddrOf(_, _, x) | E::Use(x, _) => self.expr(x),
             E::Unary(UnOp::Deref, x) if self.check.expr_ty(x).is_ref() => self.expr(x),
             E::Unary(UnOp::Deref, x) if self.check.expr_ty(x).is_box() => {
-                self.ty(self.check.expr_ty(x))?;
-                self.expr(x)
+                let boxed = self.check.expr_ty(x);
+                self.ty(boxed)?;
+                let value = self.expr(x)?;
+                if self.program.types.boxed_value(boxed).is_some() {
+                    Ok(format!("({value}).get()"))
+                } else {
+                    Ok(value)
+                }
             }
             E::Unary(UnOp::Deref, _) => Err("overloaded dereference".into()),
             E::Unary(op, x) => {
@@ -4248,6 +4317,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if self.box_write_place(x) {
+                    return Err("mutable Box dereference".into());
+                }
                 let place = self.expr(x)?;
                 let value = self.value(y)?;
                 let writebacks = self.assignment_writebacks(x);
@@ -4268,6 +4340,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(block(&lines))
             }
             E::AssignOp(op, x, y) => {
+                if self.box_write_place(x) {
+                    return Err("mutable Box dereference".into());
+                }
                 // A generic operator on a plain numeric local becomes a
                 // primitive operation after specialization. Keep computed
                 // places blocked because trait calls evaluate the place first.
@@ -4516,12 +4591,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(block(&lines))
             }
             E::Field(x, field) => {
-                let name = if matches!(self.check.expr_ty(x).peel_refs().kind(), ty::Tuple(_)) {
+                let name = if matches!(
+                    self.check.expr_ty_adjusted(x).peel_refs().kind(),
+                    ty::Tuple(_)
+                ) {
                     field.to_string()
                 } else if self
                     .program
                     .types
-                    .integer_range(self.check.expr_ty(x).peel_refs())
+                    .integer_range(self.check.expr_ty_adjusted(x).peel_refs())
                 {
                     (if field.name.as_str() == "start" {
                         "0"

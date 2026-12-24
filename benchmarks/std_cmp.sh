@@ -58,6 +58,11 @@
 #   intersperse_probe.rs  itertools/src/intersperse.rs    trait + struct + impl generate verbatim
 #   imagebuffer_probe.rs  image/src/images/buffer.rs      impl Clone verbatim over scaffold
 #                       Pixel/CicpRgb/ImageBuffer with identical field names and shapes
+#   box_probe.rs        Rust compression/data-structures/general/machine-learning/sorting
+#                       owned-Box constructors, accessors and read-only traversals verbatim;
+#                       generic recursive scaffolding is monomorphized to u32 because Blood
+#                       0.0.19 cannot build concrete instances of generic recursive types,
+#                       while every compared function body remains verbatim
 #   edge_probe.rs       hand-shaped edge checks: clone-on-pass ordering and handwritten
 #                       Clone non-invocation, extend_from_slice zero-length and cloned-source,
 #                       iter_mut().enumerate() on Vec with break/continue/return,

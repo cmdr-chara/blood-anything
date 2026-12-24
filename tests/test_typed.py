@@ -840,7 +840,7 @@ fn recursive() -> Node { Node { edge: None } }
         report, functions = self.translate(source, out, "--verify", "--edges")
         self.assertEqual(report["verified_symbols"], ["boxed"])
         self.assertEqual(report["verified_samples"], 32)
-        self.assertTrue(functions["recursive"]["todo"])
+        self.assertFalse(functions["recursive"]["todo"])
         self.assertTrue(functions["inspect"]["todo"])
         (out / "handle_test.blood").write_text("""
 namespace baport
@@ -852,6 +852,50 @@ test "External error identity" {
 }
 """)
         subprocess.run(["blood", "test"], cwd=out, check=True)
+
+    def test_owned_boxes_read_and_mutation_cutoff(self):
+        source = self.root / "owned_boxes.rs"
+        source.write_text("""
+use std::cell::Cell;
+struct Node { value: u64, next: Option<Box<Node>> }
+impl Node {
+    fn get_value(&self) -> u64 { self.value }
+    fn set_value(&mut self, n: u64) { self.value = n }
+}
+fn pass_box(b: Box<Node>) -> Box<Node> { b }
+fn read_box(b: &Box<Node>) -> u64 { b.value + (*b).get_value() }
+pub fn roundtrip(x: u32) -> u32 {
+    let leaf = Node { value: x as u64, next: None };
+    let root = Node { value: 1, next: Some(Box::new(leaf)) };
+    let owned = pass_box(Box::new(root));
+    let direct = read_box(&owned) as u32;
+    let nested = match owned.next { Some(leaf) => leaf.value as u32, None => 0 };
+    direct.wrapping_add(nested)
+}
+pub fn tuple(x: u32) -> u32 {
+    let mut pair = Box::new((x, x ^ 5));
+    let old = pair.clone();
+    pair = Box::new((old.1, 7));
+    pair.0.wrapping_add(old.0) ^ pair.1
+}
+fn write_field(b: &mut Box<Node>, n: u64) { b.value = n; }
+fn write_explicit(b: &mut Box<Node>, n: u64) { (*b).value = n; }
+fn call_mut(b: &mut Box<Node>, n: u64) { b.set_value(n); }
+struct MutNode { cell: Cell<u64>, next: Option<Box<MutNode>> }
+fn bad_cell(n: u64) -> MutNode { MutNode { cell: Cell::new(n), next: None } }
+struct DropNode { next: Option<Box<DropNode>> }
+impl Drop for DropNode { fn drop(&mut self) {} }
+fn bad_drop() -> DropNode { DropNode { next: None } }
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["roundtrip", "tuple"])
+        self.assertFalse(functions["pass_box"].get("todo"))
+        self.assertFalse(functions["read_box"].get("todo"))
+        self.assertEqual(functions["write_field"]["todo"], "mutable Box dereference")
+        self.assertEqual(functions["write_explicit"]["todo"], "mutable Box dereference")
+        self.assertEqual(functions["call_mut"]["todo"], "mutable Box dereference")
+        self.assertEqual(functions["bad_cell"]["todo"], "unsupported item MutNode")
+        self.assertEqual(functions["bad_drop"]["todo"], "unsupported item DropNode")
 
     def test_array_repeat_evaluates_once(self):
         source = self.root / "repeated.rs"

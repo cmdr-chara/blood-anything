@@ -85,6 +85,10 @@ CASES = {
         ["imagebuffer_clone_check"],
         "ImageBuffer clone handwritten (scaffold Pixel/CicpRgb)",
     ),
+    "box_probe.rs": (
+        ["box_check"],
+        "owned Box Huffman/AVL/BST/treap/VEB/decision-forest/tree-sort constructors, accessors and traversals",
+    ),
     "edge_probe.rs": (
         [
             "pass_check",

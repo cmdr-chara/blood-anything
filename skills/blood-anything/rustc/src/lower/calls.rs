@@ -1590,8 +1590,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && tcx.crate_name(id.krate).as_str() == "alloc"
                 && let [arg] = args
             {
-                self.ty(self.check.expr_ty(e))?;
-                return self.expr(arg);
+                let boxed = self.check.expr_ty(e);
+                self.ty(boxed)?;
+                let value = self.expr(arg)?;
+                if self.program.types.boxed_value(boxed).is_some() {
+                    return Ok(format!("std.Box.new({value})"));
+                }
+                return Ok(value);
             }
             if tcx.is_diagnostic_item(sym::Cell, def.did())
                 && matches!(self.check.expr_ty(e).kind(), ty::Adt(_, cell_args) if cell_args.type_at(0).is_primitive())
@@ -2237,6 +2242,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if matches!(
+            self.check.expr_ty_adjusted(receiver).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        ) && self.box_write_place(receiver)
+        {
+            return Err("mutable Box dereference".into());
+        }
         if name == "get"
             && args.is_empty()
             && matches!(
