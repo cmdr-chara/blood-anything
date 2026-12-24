@@ -40,6 +40,27 @@ class GenericTraitOperations(unittest.TestCase):
         return json.loads((port / "translation.json").read_text())
 
 
+    def test_view_method_name_and_stored_concrete_result(self):
+        source = """
+            pub struct Grid { data: Vec<u32> }
+            impl Grid { fn view(&mut self) -> &mut [u32] { &mut self.data[1..] } }
+            pub fn write(x: u32) -> u32 {
+                let mut g = Grid { data: vec![1, 2, 3] };
+                g.view()[1] = x;
+                g.data[2]
+            }
+            fn make(x: u32) -> Result<Option<u32>, u32> { if x == 0 { Err(1) } else { Ok(Some(x)) } }
+            fn first<T: Clone, E>(r: Result<Option<T>, E>, d: T) -> Result<T, E> { Ok(r?.unwrap_or(d)) }
+            pub fn stored(x: u32) -> u32 { let r: Result<Option<u32>, u32> = make(x); match first(r, 8) { Ok(v) => v, Err(e) => e } }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            result = self.translate(root, source)
+            functions = {f["name"]: f["todo"] for f in result["functions"]}
+            self.assertIn("Grid_view", functions)
+            self.assertIsNone(functions["write"])
+            self.assertEqual(functions["stored"], "stored Result")
+
     def test_unimplemented_literal_diverges_at_runtime(self):
         source = r"""
 fn always_unimplemented() -> u32 { unimplemented!("intentionally not implemented") }

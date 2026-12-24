@@ -941,9 +941,10 @@ impl<'tcx> Types<'tcx> {
         // A Result whose error type leaves the concrete world is Blood's own
         // std.Result value; the fail-channel representation only exists for
         // concrete errors in return position.
-        if let Some((value, error)) = result_parts(tcx, ty)
-            && self.error_needs_value(error)
-        {
+        if let Some((value, error)) = result_parts(tcx, ty) {
+            if !self.error_needs_value(error) {
+                return Err("stored Result".into());
+            }
             return Ok(format!(
                 "std.Result<{}, {}>",
                 self.blood(value)?,

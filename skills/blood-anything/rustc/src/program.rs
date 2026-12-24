@@ -1924,7 +1924,8 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 receiver
                     .to_string()
                     .replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
-                base
+                // Raw identifiers only exist as whole Blood names.
+                base.trim_start_matches("r#")
             );
             // A type can implement both Display and Debug; keep the Display
             // name stable and disambiguate the Debug one deterministically.
