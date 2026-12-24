@@ -56,6 +56,19 @@
 #                                                       is not part of the compared body)
 #   minmax_probe.rs     itertools/src/minmax.rs           enum MinMaxResult + impl into_option verbatim
 #   intersperse_probe.rs  itertools/src/intersperse.rs    trait + struct + impl generate verbatim
+#   hash_probe.rs       Rust crate verbatim bodies unlocked by HashMap/HashSet support:
+#                       src/string/boyer_moore_search.rs build_bad_char_table/calc_match_shift/
+#                       calc_mismatch_shift/boyer_moore_search; src/string/isomorphism.rs
+#                       is_isomorphic/check_mapping; src/general/two_sum.rs two_sum;
+#                       src/math/baby_step_giant_step.rs baby_step_giant_step (+ greatest_common_divisor_stein
+#                       verbatim from src/math/greatest_common_divisor.rs); src/ciphers/trifid.rs
+#                       encrypt_part (type alias inlined); src/dynamic_programming/task_assignment.rs
+#                       count_ways_until; src/graph/decremental_connectivity.rs connected over a
+#                       scaffold struct with the same field shape; src/data_structures/graph.rs
+#                       DirectedGraph/UndirectedGraph trait impl ctors and accessors verbatim.
+#                       Numeric wrappers are scaffolding outside the compared bodies.
+#   hash_negative.rs    hand-shaped negative probes: custom hasher, map iteration order,
+#                       entry API must stay TODO.
 #   imagebuffer_probe.rs  image/src/images/buffer.rs      impl Clone verbatim over scaffold
 #                       Pixel/CicpRgb/ImageBuffer with identical field names and shapes
 #   box_probe.rs        Rust compression/data-structures/general/machine-learning/sorting

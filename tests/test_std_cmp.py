@@ -89,6 +89,25 @@ CASES = {
         ["box_check"],
         "owned Box Huffman/AVL/BST/treap/VEB/decision-forest/tree-sort constructors, accessors and traversals",
     ),
+    "hash_probe.rs": (
+        [
+            "greatest_common_divisor_stein",
+            "boyer_probe",
+            "iso_probe",
+            "twosum_probe",
+            "bsgs_probe",
+            "encrypt_part_probe",
+            "count_ways_probe",
+            "connected_probe",
+            "graph_probe",
+            "hashset_probe",
+            "hash_receiver_probe",
+            "huffman_codes_probe",
+            "trie_probe",
+        ],
+        "HashMap/HashSet verbatim bodies: boyer_moore chain, is_isomorphic/check_mapping, "
+        "two_sum, baby_step_giant_step, encrypt_part, count_ways_until, connected, graph ctors",
+    ),
     "edge_probe.rs": (
         [
             "pass_check",
@@ -137,6 +156,26 @@ class StdCmp(unittest.TestCase):
                     f"{probe} ({bodies}): verified {report.get('verified_symbols')}"
                 )
         self.assertEqual(failures, [])
+
+    def test_hash_negative_probes_stay_todo(self):
+        # Forms that must remain TODO: iteration order of hash containers is
+        # observable through `for` and Blood cannot reproduce it; custom
+        # hashers and the entry API are not modelled.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        output = Path(tmp.name) / "neg"
+        result = subprocess.run(
+            [*CLI, PROBES / "hash_negative.rs", output],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0)
+        report = json.loads((output / "translation.json").read_text())
+        todos = {f["name"]: f["todo"] or "" for f in report["functions"]}
+        self.assertIn("with_hasher", todos["custom_hasher"])
+        self.assertEqual(todos["custom_key"], "hash container key")
+        self.assertTrue(todos["iterate_map"])
+        self.assertTrue(todos["entry_api"])
 
 
 if __name__ == "__main__":

@@ -334,6 +334,13 @@ impl<'tcx> Types<'tcx> {
                     return self.cloneable_data_at(args.type_at(0), depth + 1, visiting)
                         && self.cloneable_data_at(args.type_at(1), depth + 1, visiting);
                 }
+                if self.hash_map(ty) {
+                    return self.cloneable_data_at(args.type_at(0), depth + 1, visiting)
+                        && self.cloneable_data_at(args.type_at(1), depth + 1, visiting);
+                }
+                if self.hash_set(ty) {
+                    return self.cloneable_data_at(args.type_at(0), depth + 1, visiting);
+                }
                 let structural = id.is_local() || self.external_type(id).is_ok();
                 let interior = tcx.is_diagnostic_item(sym::Cell, id)
                     || matches!(
@@ -650,6 +657,7 @@ impl<'tcx> Types<'tcx> {
                     self.snapshot_type(args.type_at(0))?
                 ))
             }
+            ty::Adt(..) if self.hash_map(ty) || self.hash_set(ty) => self.blood(ty),
             ty::Adt(def, args) if args.types().next().is_some() => {
                 let id = def.did();
                 if !id.is_local() {
@@ -829,6 +837,22 @@ impl<'tcx> Types<'tcx> {
                         self.blood(args.type_at(1))?
                     ));
                 }
+                if self.hash_map(ty) {
+                    if !self.hash_key(args.type_at(0)) {
+                        return Err("hash container key".into());
+                    }
+                    return Ok(format!(
+                        "Map<{}, {}>",
+                        self.blood(args.type_at(0))?,
+                        self.blood(args.type_at(1))?
+                    ));
+                }
+                if self.hash_set(ty) {
+                    if !self.hash_key(args.type_at(0)) {
+                        return Err("hash container key".into());
+                    }
+                    return Ok(format!("Set<{}>", self.blood(args.type_at(0))?));
+                }
                 let name = if id.is_local() {
                     self.name(id)?
                 } else {
@@ -913,6 +937,41 @@ impl<'tcx> Types<'tcx> {
 
     pub fn tree_map(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Adt(def,args) if self.tcx.is_diagnostic_item(sym::BTreeMap, def.did()) && self.global_allocator(args))
+    }
+
+    // Blood hashes these types with the same equality as Rust. Nominal keys
+    // need Blood trait impls and may define their own equality in Rust.
+    fn hash_key(&self, ty: Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Str => true,
+            ty::Ref(_, inner, hir::Mutability::Not) => self.hash_key(*inner),
+            ty::Tuple(fields) => !fields.is_empty() && fields.iter().all(|f| self.hash_key(f)),
+            ty::Adt(def, _) => self.tcx.is_lang_item(def.did(), crate::LangItem::String),
+            _ => false,
+        }
+    }
+
+    pub fn hash_map(&self, ty: Ty<'tcx>) -> bool {
+        self.hash_container(ty, sym::HashMap, 2)
+    }
+
+    pub fn hash_set(&self, ty: Ty<'tcx>) -> bool {
+        self.hash_container(ty, sym::HashSet, 1)
+    }
+
+    fn hash_container(&self, ty: Ty<'tcx>, name: rustc_span::Symbol, payload: usize) -> bool {
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        self.tcx.is_diagnostic_item(name, def.did())
+            && args.types().skip(payload).all(|extra| {
+                extra.ty_adt_def().is_some_and(|def| {
+                    let id = def.did();
+                    self.tcx.is_lang_item(id, crate::LangItem::GlobalAlloc)
+                        || (self.tcx.crate_name(id.krate).as_str() == "std"
+                            && self.tcx.item_name(id).as_str() == "RandomState")
+                })
+            })
     }
 
     fn tree_wrapper(&self, id: DefId) -> bool {

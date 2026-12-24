@@ -1,3 +1,28 @@
+// Portions of this file are derived from rs2blood
+// (https://github.com/Diridibindy/rs2blood, revision db76361):
+// the standard library method mappings for hash containers in
+// hash_container_method are adapted from src/stdmap.rs.
+//
+// Copyright (c) 2026 Diridibindy
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
+
 use super::*;
 use crate::LangItem;
 use hir::def::DefKind;
@@ -928,6 +953,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // Hash container constructors lower to the native Blood ones. The
+        // hasher is never spelled out in a new/with_capacity call, so the
+        // receiver type alone decides.
+        if tcx.crate_name(id.krate).as_str() == "std"
+            && matches!(tcx.item_name(id).as_str(), "new" | "with_capacity")
+            && args.len() == usize::from(tcx.item_name(id).as_str() == "with_capacity")
+        {
+            let out = self.check.expr_ty(e);
+            if self.program.types.hash_map(out) || self.program.types.hash_set(out) {
+                self.ty(out)?;
+                let container = if self.program.types.hash_map(out) {
+                    "Map"
+                } else {
+                    "Set"
+                };
+                if tcx.item_name(id).as_str() == "new" {
+                    return Ok(format!("{container}.new()"));
+                }
+                let capacity = self.expr(&args[0])?;
+                return Ok(format!("{container}.with_capacity({capacity})"));
+            }
+        }
         if matches!(
             tcx.def_path_str(id).as_str(),
             "std::num::NonZero::<T>::new" | "core::num::NonZero::<T>::new"
@@ -3664,6 +3711,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.edit_map(receiver, ty, name, args);
         }
+
+        if (self.program.types.hash_map(ty) || self.program.types.hash_set(ty))
+            && tcx.trait_of_assoc(id).is_none()
+            && matches!(tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
+        {
+            return self.hash_container_method(e, receiver, ty, name, args);
+        }
         let map = self.program.types.tree_map(ty)
             && args.is_empty()
             && tcx.crate_name(id.krate).as_str() == "alloc"
@@ -3813,6 +3867,98 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => return None,
         };
         Some(self.float_operation(e, ty, receiver, name, blood, args))
+    }
+
+    // Methods that expose iteration order stay TODOs.
+    fn hash_container_method(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let is_map = self.program.types.hash_map(ty);
+        let key_ty = match ty.kind() {
+            ty::Adt(_, targs) => targs.type_at(0),
+            _ => return Err("hash container shape".into()),
+        };
+        if !self.program.types.cloneable_data(key_ty) {
+            return Err("hash container key".into());
+        }
+        let n = e.hir_id.local_id.as_u32();
+        match (name, args) {
+            ("len" | "is_empty" | "clear", []) => {
+                let recv = self.expr(receiver)?;
+                return Ok(format!("{recv}.{name}()"));
+            }
+            ("contains_key" | "contains", [key]) => {
+                let recv = self.expr(receiver)?;
+                let key = self.expr(key)?;
+                return Ok(format!("{recv}.contains({key})"));
+            }
+            ("insert", [key, value]) if is_map => {
+                // Rust answers the replaced value. Blood's insert returns
+                // unit, so the exact shape removes first: a remove followed
+                // by an insert of the same key is indistinguishable inside
+                // one expression, and key/value still evaluate left to right
+                // before either map operation.
+                let value_ty = self.check.expr_ty(value);
+                if !self.program.types.cloneable_data(value_ty) {
+                    return Err("hash insert value".into());
+                }
+                // The receiver appears twice, so its index runs only once here.
+                let mut lines = Vec::new();
+                let Some(recv) = self.exclusive_place(receiver, &mut lines)? else {
+                    return Err("hash insert receiver".into());
+                };
+                let k = self.unique_local(format!("baHashKey{n}"));
+                let v = self.unique_local(format!("baHashValue{n}"));
+                let old = self.unique_local(format!("baHashOld{n}"));
+                let kt = self.ty(key_ty)?;
+                let vt = self.ty(value_ty)?;
+                let key = self.expr(key)?;
+                let value = self.expr(value)?;
+                lines.extend([
+                    format!("let {k}: {kt} = {key}"),
+                    format!("let {v}: {vt} = {value}"),
+                    format!("let {old} = {recv}.remove({k})"),
+                    format!("{recv}.insert({k}, {v})"),
+                    old,
+                ]);
+                return Ok(block(&lines));
+            }
+            ("insert", [key]) if !is_map => {
+                // HashSet::insert answers bool: exact because Blood's Set
+                // insert already reports whether the element was new.
+                let recv = self.expr(receiver)?;
+                let key = self.expr(key)?;
+                return Ok(format!("{recv}.insert({key})"));
+            }
+            ("get", [key]) if is_map => {
+                let ty::Adt(_, targs) = ty.kind() else {
+                    return Err("hash get shape".into());
+                };
+                let value_ty = targs.type_at(1);
+                if !self.program.types.cloneable_data(value_ty) {
+                    return Err("hash get value".into());
+                }
+                let recv = self.expr(receiver)?;
+                let key = self.expr(key)?;
+                return Ok(format!("(try {recv}.get({key})).ok()"));
+            }
+            ("remove", [key]) => {
+                let recv = self.expr(receiver)?;
+                let key = self.expr(key)?;
+                return Ok(format!("{recv}.remove({key})"));
+            }
+            _ => {}
+        }
+        Err(format!(
+            "method std::collections::{}::{name}",
+            if is_map { "HashMap" } else { "HashSet" }
+        )
+        .into())
     }
 
     fn float_operation(
