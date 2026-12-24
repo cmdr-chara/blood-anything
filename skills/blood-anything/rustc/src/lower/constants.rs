@@ -442,46 +442,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_slice()
     }
 
-    // Recognize a scalar projection, optionally used in arithmetic or
-    // passed to a safe local helper. Reject other unsafe blocks wholesale.
-    pub(super) fn table_expression(&self, expr: &Expr<'tcx>) -> bool {
-        match expr.kind {
-            E::Field(value, _) | E::Unary(UnOp::Deref, value) => self.table_read(value),
-            E::Binary(_, value, rhs) if matches!(rhs.kind, E::Lit(_)) => {
-                self.table_expression(value)
-            }
-            E::Call(fun, args) if matches!(fun.kind, E::Path(_)) => {
-                let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
-                    return false;
-                };
-                if !id.is_local()
-                    || !self.program.functions.contains_key(&Key::original(id))
-                    || self
-                        .tcx
-                        .fn_sig(id)
-                        .instantiate_identity()
-                        .skip_normalization()
-                        .safety()
-                        .is_unsafe()
-                {
-                    return false;
-                }
-                let mut read = false;
-                for arg in args {
-                    if matches!(arg.kind, E::Path(_) | E::Lit(_)) {
-                        continue;
-                    }
-                    if !self.table_expression(arg) {
-                        return false;
-                    }
-                    read = true;
-                }
-                read
-            }
-            _ => false,
-        }
-    }
-
     fn decode(&self, raw: &[u8]) -> u128 {
         let stride = raw.len();
         let mut wide = [0u8; 16];

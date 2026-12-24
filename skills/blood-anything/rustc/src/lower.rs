@@ -12,7 +12,7 @@ use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
     def::Res, def_id::DefId,
 };
-use rustc_ast::LitKind;
+use rustc_ast::{AsmMacro, InlineAsmOptions, InlineAsmTemplatePiece, LitKind};
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::util::IntTypeExt;
@@ -1549,15 +1549,68 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(id) if id != key))
     }
 
-    fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
-        if !matches!(b.rules, hir::BlockCheckMode::DefaultBlock)
-            && !(b.stmts.is_empty()
-                && b.expr.is_some_and(|expr| {
-                    self.table_expression(expr) || self.float_bit_transmute(expr).is_some()
-                }))
-        {
-            return Err("unsafe block".into());
+    // Exact pure single-instruction square roots. Only a direct local place is
+    // accepted: a computed asm place would be evaluated once in Rust but twice
+    // by a naive read-write expansion.
+    fn pure_sqrt_asm(&mut self, asm: &'tcx hir::InlineAsm<'tcx>) -> Result<Option<String>, String> {
+        if !matches!(asm.asm_macro, AsmMacro::Asm) {
+            return Ok(None);
         }
+        let required = InlineAsmOptions::PURE | InlineAsmOptions::NOMEM | InlineAsmOptions::NOSTACK;
+        if asm.options != required {
+            return Ok(None);
+        }
+        let mut template = String::new();
+        for piece in asm.template {
+            match piece {
+                InlineAsmTemplatePiece::String(text) => template.push_str(text),
+                InlineAsmTemplatePiece::Placeholder {
+                    operand_idx,
+                    modifier,
+                    ..
+                } => match modifier {
+                    Some(modifier) => template.push_str(&format!("{{{operand_idx}:{modifier}}}")),
+                    None => template.push_str(&format!("{{{operand_idx}}}")),
+                },
+            }
+        }
+        let (class, float) = match template.as_str() {
+            "sqrtss {0}, {0}" => ("xmm_reg", self.tcx.types.f32),
+            "sqrtsd {0}, {0}" => ("xmm_reg", self.tcx.types.f64),
+            "fsqrt {0:s}, {0:s}" => ("vreg", self.tcx.types.f32),
+            "fsqrt {0:d}, {0:d}" => ("vreg", self.tcx.types.f64),
+            _ => return Ok(None),
+        };
+        let [
+            (
+                hir::InlineAsmOperand::InOut {
+                    reg,
+                    late: false,
+                    expr,
+                },
+                _,
+            ),
+        ] = asm.operands
+        else {
+            return Ok(None);
+        };
+        if reg.reg_class().name().as_str() != class || self.check.expr_ty(expr) != float {
+            return Ok(None);
+        }
+        if !matches!(expr.kind, E::Path(ref path)
+            if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)))
+        {
+            return Ok(None);
+        }
+        let place = self.expr(expr)?;
+        Ok(Some(format!("{place} = {place}.sqrt()")))
+    }
+
+    fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
+        // The unsafe keyword itself does not change evaluation. Operations that
+        // require unsafe proof still have to lower through an exact or safely
+        // refined form below; unknown raw memory, volatile and assembly forms
+        // remain errors.
         let mut lines = Vec::new();
         let body = self.tcx.hir_body_owned_by(self.id.expect_local());
         if let E::Block(root, _) = body.value.kind
@@ -3037,6 +3090,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 Ok(format!("match {subject} {{ {} }}", cases.join(", ")))
             }
+            E::InlineAsm(asm) => self
+                .pure_sqrt_asm(asm)?
+                .ok_or_else(|| "unsupported inline assembly".into()),
             E::Closure(_) => Err("escaping closure".into()),
             _ => Err(format!(
                 "unsupported expression at {}",

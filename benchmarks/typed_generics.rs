@@ -2144,6 +2144,134 @@ fn floats() {
         println!("    assert f64_narrow(f64.from_bits({bits})).to_bits() == {narrow}");
     }
     println!("}}");
+    sqrt_chain();
+}
+
+
+fn sqrt_chain() {
+    let mut bits32 = vec![
+        0x0000_0000,
+        0x8000_0000,
+        0x0000_0001,
+        0x007f_ffff,
+        0x0080_0000,
+        0x3f00_0000,
+        0x3f80_0000,
+        0x4000_0000,
+        0x4080_0000,
+        0xbf80_0000,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_0001,
+        0x7f80_0001,
+        0xffc0_0001,
+    ];
+    let mut state32 = 0x1234_5671u32;
+    for _ in 0..24 {
+        state32 = state32.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        bits32.push(state32);
+    }
+    let mut bits64 = vec![
+        0x0000_0000_0000_0000,
+        0x8000_0000_0000_0000,
+        0x0000_0000_0000_0001,
+        0x000f_ffff_ffff_ffff,
+        0x0010_0000_0000_0000,
+        0x3fe0_0000_0000_0000,
+        0x3ff0_0000_0000_0000,
+        0x4000_0000_0000_0000,
+        0x4010_0000_0000_0000,
+        0xbff0_0000_0000_0000,
+        0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0x7ff8_0000_0000_0001,
+        0x7ff0_0000_0000_0001,
+        0xfff8_0000_0000_0001,
+    ];
+    let mut state64 = 0x1234_5678_9abc_def1u64;
+    for _ in 0..24 {
+        state64 = state64
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        bits64.push(state64);
+    }
+
+    macro_rules! unary {
+        ($ty:ident, $bits:expr, $arch:literal, $public:literal, $sqrt:ident, $acos:ident, $asin:ident) => {{
+            let ty = stringify!($ty);
+            println!("test \"{ty} square root and inverse trig chain\" {{");
+            for bits in $bits {
+                let x = <$ty>::from_bits(bits);
+                let arg = format!("{ty}.from_bits({bits})");
+                for (name, result) in [
+                    ($arch.to_string(), libm::$sqrt(x)),
+                    ($public.to_string(), libm::$sqrt(x)),
+                    (
+                        format!("libm_helper__Libm_{ty}__sqrt"),
+                        libm::Libm::<$ty>::sqrt(x),
+                    ),
+                    (stringify!($acos).to_string(), libm::$acos(x)),
+                    (
+                        format!("libm_helper__Libm_{ty}__acos"),
+                        libm::Libm::<$ty>::acos(x),
+                    ),
+                    (stringify!($asin).to_string(), libm::$asin(x)),
+                    (
+                        format!("libm_helper__Libm_{ty}__asin"),
+                        libm::Libm::<$ty>::asin(x),
+                    ),
+                ] {
+                    println!(
+                        "    assert {name}({arg}).to_bits() == {}",
+                        result.to_bits()
+                    );
+                }
+            }
+            println!("}}");
+        }};
+    }
+    unary!(f32, bits32.clone(), "sqrtf", "sqrtf_2", sqrtf, acosf, asinf);
+    unary!(f64, bits64.clone(), "sqrt_2", "sqrt_3", sqrt, acos, asin);
+
+    macro_rules! binary {
+        ($ty:ident, $xs:expr, $ys:expr, $hypot:ident, $pow:ident) => {{
+            let ty = stringify!($ty);
+            println!("test \"{ty} hypot and pow chain\" {{");
+            for xbits in $xs {
+                let x = <$ty>::from_bits(xbits);
+                for ybits in $ys.clone() {
+                    let y = <$ty>::from_bits(ybits);
+                    let args = format!("{ty}.from_bits({xbits}), {ty}.from_bits({ybits})");
+                    for (name, result) in [
+                        (stringify!($hypot).to_string(), libm::$hypot(x, y)),
+                        (
+                            format!("libm_helper__Libm_{ty}__hypot"),
+                            libm::Libm::<$ty>::hypot(x, y),
+                        ),
+                        (stringify!($pow).to_string(), libm::$pow(x, y)),
+                        (
+                            format!("libm_helper__Libm_{ty}__pow"),
+                            libm::Libm::<$ty>::pow(x, y),
+                        ),
+                    ] {
+                        println!(
+                            "    assert {name}({args}).to_bits() == {}",
+                            result.to_bits()
+                        );
+                    }
+                }
+            }
+            println!("}}");
+        }};
+    }
+    let x32 = &bits32[..12];
+    let y32 = bits32[4..16].to_vec();
+    binary!(f32, x32.to_vec(), y32, hypotf, powf);
+    let x64 = &bits64[..12];
+    let y64 = bits64[4..16].to_vec();
+    binary!(f64, x64.to_vec(), y64, hypot, pow);
 }
 
 fn words(bits: u128) -> String {

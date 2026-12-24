@@ -939,8 +939,11 @@ pub fn other(x: u32) -> u32 {
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertCountEqual(report["verified_symbols"], ["bits", "wide", "read"])
         self.assertEqual(report["verified_samples"], 96)
-        for name in ("invalid", "other"):
-            self.assertIn("unsafe block", items[name]["todo"])
+        self.assertEqual(items["invalid"]["todo"], "call to std::intrinsics::transmute")
+        self.assertIn(
+            items["other"]["todo"],
+            ["call to std::ptr::read_volatile", "call to core::ptr::read_volatile"],
+        )
 
     def test_owned_generic_vector_and_shared_variant(self):
         source = self.root / "buffer.rs"
