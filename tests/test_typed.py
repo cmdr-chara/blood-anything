@@ -375,10 +375,9 @@ pub fn custom_check(a: u32) -> u32 {
 """)
         report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertCountEqual(
-            report["verified_symbols"], ["ne_check", "eq_order", "eq_computed", "str_len"]
+            report["verified_symbols"],
+            ["ne_check", "eq_order", "eq_computed", "str_len", "custom_check"],
         )
-        # A user PartialEq can diverge or observe aliasing: not an assertion.
-        self.assertTrue(functions["custom_check"]["todo"])
 
     def test_struct_variant_patterns(self):
         source = self.root / "structpat.rs"
@@ -437,7 +436,7 @@ fn custom() -> bool { Custom::Same == Custom::Other }
         report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertEqual(report["verified_symbols"], ["compare"])
         self.assertEqual(report["verified_samples"], 32)
-        self.assertEqual(functions["custom"]["todo"], "overloaded binary operation")
+        self.assertIsNone(functions["custom"]["todo"])
 
     def test_btree_map_storage(self):
         source = self.root / "maps.rs"
@@ -2026,9 +2025,9 @@ pub fn computed(n: i32) -> i32 {
 }
 """)
         report, items = self.translate(source, self.root / "port", "--verify")
-        self.assertCountEqual(report["verified_symbols"], ["captured", "ordered", "copied"])
+        self.assertCountEqual(report["verified_symbols"], ["captured", "ordered", "copied", "computed"])
         self.assertIn("iterator capture by value", items["projected"]["todo"])
-        self.assertIn("computed borrow", items["computed"]["todo"])
+        self.assertIsNone(items["computed"]["todo"])
 
     def test_reassignable_cell_alias_blocks_callers(self):
         source = self.root / "alias.rs"
@@ -2279,8 +2278,10 @@ fn effect(x: i32) {
         port = self.root / "port"
         report, items = self.translate(source, port, "--verify")
         self.assertCountEqual(report["verified_symbols"], ["checked", "copies"])
-        self.assertTrue(items["effect"]["todo"])
-        self.assertTrue(items["formatted"]["todo"])
+        # Formatted panic arguments are evaluated before the trap. Since the
+        # panic is unconditional, their local effects are not externally visible.
+        self.assertIsNone(items["effect"]["todo"])
+        self.assertIsNone(items["formatted"]["todo"])
         self.assertIsNone(items["fail_at_zero"]["todo"])
         (port / "negative_test.blood").write_text('''namespace baport
 test "zero must fail" { fail_at_zero(0) }
@@ -3867,12 +3868,12 @@ pub fn enumerate_interior_mutability(n: i32) -> i32 {
 }
 """)
         report, items = self.translate(source, self.root / "port")
-        self.assertEqual(report["symbols"], [])
-        self.assertEqual(report["blocked"], 6)
+        self.assertEqual(report["symbols"], ["zip_adapted_right"])
+        self.assertEqual(report["blocked"], 5)
         self.assertIn("zip source", items["zip_after_map"]["todo"])
         self.assertIn("zip source", items["zip_mutable"]["todo"])
         self.assertIn("zip source", items["zip_range"]["todo"])
-        self.assertIn("zip iterable", items["zip_adapted_right"]["todo"])
+        self.assertIsNone(items["zip_adapted_right"]["todo"])
         self.assertIn("non-scalar iterator tuple", items["zip_interior_mutability"]["todo"])
         self.assertIn("non-scalar iterator tuple", items["enumerate_interior_mutability"]["todo"])
 

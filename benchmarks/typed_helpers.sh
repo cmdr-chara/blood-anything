@@ -32,6 +32,8 @@ done
   sed -n '/^fn start_positions(/,/^}/p' "$src"/imageproc/src/haar.rs
   sed -n '/^fn index(/,/^}/p' "$src"/Rust/src/big_integer/fast_factorial.rs
   sed -n '/^fn floor(/,/^}/p' "$src"/Rust/src/math/trial_division.rs
+  sed -n '/^fn bc_cubic_spline(/,/^}/p; /^pub(crate) fn catmullrom_kernel(/,/^}/p' "$src"/image/src/imageops/sample.rs
+  sed -n '/^const fn gcd(/,/^}/p' "$src"/image/src/animation.rs | sed 's/^const fn/pub const fn/'
   sed -n '/^fn center_data(/,/^}/p' "$src"/Rust/src/machine_learning/principal_component_analysis.rs
   sed -n '/^fn extract_remaining_primes(/,/^}/p' "$src"/Rust/src/math/sieve_of_eratosthenes.rs
   sed -n '/^fn find_full_matches(/,/^}/p' "$src"/Rust/src/string/z_algorithm.rs
@@ -348,3 +350,19 @@ cp benchmarks/typed_asserts.rs "$probe/src/"
   sed -n '/^const U8BITS:/p; /^fn h2b(/,/^}/p' "$src/Rust/src/hashing/sha3.rs" | sed 's/^fn/pub fn/'
   sed -n '/^fn add_then_div(/,/^}/p' "$src/itertools/src/tuple_impl.rs" | sed 's/^fn/pub fn/'
 } > "$probe/src/assert_helpers.rs"
+{
+  echo 'use the_algorithms_rust::geometry::Point;'
+  sed -n '/^const B:/p; /^const W:/p; /^macro_rules! iterate {/,/^}/p; /^type State =/p; /^fn state_new(/,/^}/p; /^fn state_copy(/,/^}/p; /^fn rho(/,/^}/p' "$alg/hashing/sha3.rs" | sed 's/^type/pub type/'
+  sed -n '/^fn base85_to_10(/,/^}/p' "$alg/ciphers/base85.rs"
+  sed -n '/^fn char_to_value(/,/^}/p' "$alg/conversions/roman_numerals.rs"
+  echo 'pub struct HillCipher; impl HillCipher {'
+  sed -n '/^    fn mod_inverse(/,/^    }/p' "$alg/ciphers/hill_cipher.rs" | sed 's/^    fn/    pub fn/'
+  echo '} use std::f64::consts::E;'
+  sed -n '/^fn tanh(/,/^}/p' "$alg/math/gaussian_error_linear_unit.rs"
+  sed -n '/^ *fn round_to_decimals(/,/^ *}/p' "$alg/math/least_square_approx.rs" | sed 's/^ *fn/fn/'
+  sed -n '/^ *fn round_up_to_decimal(/,/^ *}/p' "$alg/math/trig_functions.rs" | sed 's/^ *fn/fn/'
+  sed -n '/^fn perpendicular_distance(/,/^}/p' "$alg/geometry/ramer_douglas_peucker.rs"
+  sed -n '/^fn gradient_magnitude(/,/^}/p' "$src/imageproc/src/gradients.rs"
+  sed -n '/^fn limit_string_len(/,/^}/p' "$src/image/src/codecs/hdr/decoder.rs"
+} | sed 's/^fn/pub fn/' > "$probe/src/search_helpers.rs"
+cp benchmarks/typed_searches.rs "$probe/src/"

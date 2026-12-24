@@ -2199,6 +2199,7 @@ mod typed_errors;
 mod typed_floats;
 mod typed_kernels;
 mod typed_patterns;
+mod typed_searches;
 mod typed_texts;
 mod typed_traits;
 mod typed_values;
@@ -3421,6 +3422,7 @@ fn main() {
         Some("imageproc") => {
             typed_floats::imageproc();
             typed_kernels::imageproc();
+            typed_searches::imageproc();
             for (x, y, w, h) in [(0, 0, 1, 1), (-4, 2, 5, 7), (3, -3, 8, 1)] {
                 let rect = imageproc::rect::Rect::at(x, y).of_size(w, h);
                 println!("test \"rectangle {x} {y}\" {{");
@@ -3454,6 +3456,7 @@ fn main() {
             typed_traits::image();
             typed_floats::image();
             typed_kernels::image();
+            typed_searches::image();
             typed_patterns::image();
         }
         Some("regex") => {
@@ -3463,6 +3466,7 @@ fn main() {
         Some("Rust") => {
             typed_floats::algorithms();
             typed_kernels::algorithms();
+            typed_searches::algorithms();
             typed_patterns::algorithms();
             typed_texts::algorithms();
             typed_asserts::algorithms();

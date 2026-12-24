@@ -164,6 +164,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!("while {y} > 0 {{\n    if ({y} & 1) == 1 {{ {power} = {power} * {x} }}\n    {y} = {y} >> 1\n    if {y} > 0 {{ {x} = {x} * {x} }}\n}}"));
                 power
             }
+            ("rem_euclid", [_]) => {
+                let rem = format!("baRemEuclid{suffix}");
+                lines.push(format!("let {rem}: {ty} = {x} % {y}"));
+                if integer.is_signed() {
+                    format!(
+                        "if {rem} < 0 {{ if {y} < 0 {{ {rem} - {y} }} else {{ {rem} + {y} }} }} else {{ {rem} }}"
+                    )
+                } else {
+                    rem
+                }
+            }
             ("saturating_sub", [_]) => {
                 let min = if integer.is_signed() {
                     -(1i128 << (width - 1))

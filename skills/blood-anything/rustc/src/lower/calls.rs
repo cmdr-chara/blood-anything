@@ -135,7 +135,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.resolved(id, self.check.node_args(site)).0
     }
 
-    fn resolved(
+    pub(super) fn resolved(
         &self,
         id: DefId,
         args: ty::GenericArgsRef<'tcx>,
@@ -151,7 +151,11 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Restrict substitutions to a finite set. In particular a recursive
     // call growing T into Vec<T> must not spawn an unbounded worklist.
-    fn call_key(&self, target: DefId, args: ty::GenericArgsRef<'tcx>) -> Result<Key<'tcx>, String> {
+    pub(super) fn call_key(
+        &self,
+        target: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Result<Key<'tcx>, String> {
         self.check_ordering(target, args)?;
         if !target.is_local() || args.iter().all(|a| a.as_region().is_some()) {
             return Ok(Key::original(target));
@@ -278,7 +282,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
-    fn invoke(&mut self, key: Key<'tcx>, args: &[&'tcx Expr<'tcx>], payload: Option<&str>) -> Code {
+    pub(super) fn invoke(
+        &mut self,
+        key: Key<'tcx>,
+        args: &[&'tcx Expr<'tcx>],
+        payload: Option<&str>,
+    ) -> Code {
         let Some(function) = self.program.functions.get(&key) else {
             if key.args.is_some() && self.program.functions.contains_key(&Key::original(key.id)) {
                 // A concrete Result may need a different error wrapper. Resume
@@ -643,6 +652,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 lines.push(dummy);
             }
+            return Ok(block(&lines));
+        }
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::panicking::panic_assert_failed" | "core::panicking::assert_failed"
+        ) {
+            return Ok("assert false".into());
+        }
+        // Formatting primitive scalars or text reads has no observable
+        // effect; the panic payload itself is outside the supported ABI.
+        if tcx.is_lang_item(id, LangItem::PanicFmt)
+            && let [message] = args
+            && let Some(values) = self.scalar_format_args(message)
+        {
+            let mut lines = Vec::new();
+            for (index, value) in values.into_iter().enumerate() {
+                let name =
+                    self.unique_local(format!("baPanicArg{}_{index}", e.hir_id.local_id.as_u32()));
+                lines.push(format!(
+                    "let {name}: {} = {}",
+                    self.ty(self.check.expr_ty(value))?,
+                    self.expr(value)?
+                ));
+            }
+            lines.push("assert false".into());
             return Ok(block(&lines));
         }
         // Only omit a literal diagnostic. Formatted arguments can invoke
@@ -1334,6 +1368,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    fn scalar_format_args<'a>(&self, message: &'a Expr<'tcx>) -> Option<Vec<&'a Expr<'tcx>>> {
+        let E::Block(args, None) = message.kind else {
+            return None;
+        };
+        let [inputs, _] = args.stmts else {
+            return None;
+        };
+        let StmtKind::Let(local) = inputs.kind else {
+            return None;
+        };
+        let tuple = local.init?;
+        let E::Tup(values) = tuple.kind else {
+            return None;
+        };
+        if values.is_empty() {
+            return None;
+        }
+        values
+            .iter()
+            .map(|arg| {
+                let mut value = arg;
+                while let E::AddrOf(_, _, inner) = value.kind {
+                    value = inner;
+                }
+                let ty = self.check.expr_ty(value).peel_refs();
+                (ty.is_primitive() || ty.is_str()).then_some(value)
+            })
+            .collect()
+    }
+
     pub(super) fn method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -1371,6 +1435,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
         }) {
             return self.reduce(e, receiver, name, args);
+        }
+        if name == "into"
+            && args.is_empty()
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Into, tr))
+            && ty.is_str()
+            && self
+                .check
+                .expr_ty(e)
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+        {
+            return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
         if target.is_local() {
@@ -1734,7 +1812,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ) {
                     return Err("generic to_vec requires a shared Copy slice".into());
                 }
-            } else if !element.is_numeric() && !element.is_bool() && !element.is_char() {
+            } else if !element.is_numeric()
+                && !element.is_bool()
+                && !element.is_char()
+                && !self.plain_copy_data(element)
+            {
                 return Err("to_vec element".into());
             }
             let source = match receiver.kind {
@@ -1764,6 +1846,36 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("({copy}.0, {copy}.1)"),
                 ]));
             }
+        }
+        if name == "clone"
+            && args.is_empty()
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Clone))
+            && self.plain_copy_data(ty)
+        {
+            return Ok(format!("({}).clone()", self.expr(receiver)?));
+        }
+        if name == "to_owned"
+            && args.is_empty()
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.def_path_str(tr).ends_with("borrow::ToOwned"))
+        {
+            if !self.plain_copy_data(ty) && !text {
+                return Err("to_owned receiver".into());
+            }
+            let recv = self.expr(receiver)?;
+            if ty.is_slice() {
+                return Ok(format!("({recv}).to_vec()"));
+            }
+            if vector || ty.is_array() || text || ty.is_primitive() {
+                return Ok(format!("({recv}).clone()"));
+            }
+            if self.plain_copy_data(ty) {
+                return Ok(format!("({recv}).clone()"));
+            }
+            return Err("to_owned receiver".into());
         }
         if name == "is_empty" && self.program.types.integer_range(ty) && !id.is_local() {
             let range = self.unique_local(format!("baRange{}", e.hir_id.local_id.as_u32()));
@@ -1907,6 +2019,44 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
+        if vector
+            && name == "append"
+            && let [source] = args
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+            && let ty::Adt(_, params) = ty.kind()
+        {
+            let element = params.type_at(0);
+            if !self.plain_copy_data(element) || !matches!(receiver.kind, E::Path(_)) {
+                return Err("append requires a direct receiver and copyable data".into());
+            }
+            let recv = self.expr(receiver)?;
+            let source_value = self.expr(source)?;
+            let mut place = source;
+            while let E::AddrOf(_, _, inner) = place.kind {
+                place = inner;
+            }
+            let clear_source = matches!(place.kind, E::Path(_));
+            let n = e.hir_id.local_id.as_u32();
+            let values = self.unique_local(format!("baAppendValues{n}"));
+            let item = self.unique_local(format!("baAppendItem{n}"));
+            let vector_ty = self.ty(ty)?;
+            let initial = if clear_source {
+                format!("({source_value}).clone()")
+            } else {
+                source_value.clone()
+            };
+            let mut lines = vec![
+                format!("let {values}: {vector_ty} = {initial}"),
+                format!("for {item} in {values} {{\n    {recv}.push({item}.clone())\n}}"),
+            ];
+            if clear_source {
+                lines.push(format!("{source_value}.clear()"));
+            }
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
         if name == "as_bytes" && args.is_empty() && text && tcx.trait_of_assoc(id).is_none() {
             return self.expr(receiver);
         }
@@ -1921,6 +2071,38 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.expr(receiver)?,
                 self.expr(count)?
             ));
+        }
+        if name == "to_string"
+            && args.is_empty()
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.def_path_str(tr).ends_with("string::ToString"))
+        {
+            let value = self.expr(receiver)?;
+            if ty.is_bool() {
+                return Ok(format!("if {value} {{ \"true\" }} else {{ \"false\" }}"));
+            }
+            if ty.is_char() {
+                return Ok(format!("std.text.from_scalar({value})"));
+            }
+            if ty.is_integral() && !wide_int(ty) {
+                let n = e.hir_id.local_id.as_u32();
+                let out = self.unique_local(format!("baToString{n}"));
+                let signed = matches!(ty.kind(), ty::Int(_));
+                let target = if signed { "i64" } else { "u64" };
+                let source = self.ty(ty)?;
+                let scalar = if source == target {
+                    value
+                } else {
+                    format!("({value}).to_{target}()")
+                };
+                let push = if signed { "push_i64" } else { "push_u64" };
+                return Ok(block(&[
+                    format!("let {out}: str = \"\""),
+                    format!("std.text.{push}(mut {out}, {scalar})"),
+                    out,
+                ]));
+            }
         }
         if text
             && name == "to_string"
@@ -2043,6 +2225,37 @@ impl<'tcx> Lower<'_, 'tcx> {
         name: &str,
         args: &'tcx [Expr<'tcx>],
     ) -> Option<Code> {
+        if name == "powi" && args.len() == 1 {
+            return Some((|| {
+                let [exponent] = args else {
+                    return Err("powi exponent".into());
+                };
+                if !self.check.expr_ty(exponent).is_integral() {
+                    return Err("powi exponent".into());
+                }
+                let n = e.hir_id.local_id.as_u32();
+                let base = self.unique_local(format!("baPowBase{n}"));
+                let exponent_name = self.unique_local(format!("baPowExponent{n}"));
+                let left = self.unique_local(format!("baPowLeft{n}"));
+                let power = self.unique_local(format!("baPower{n}"));
+                let float = self.ty(ty)?;
+                let exponent_ty = self.ty(self.check.expr_ty(exponent))?;
+                Ok(block(&[
+                    format!("let {base}: {float} = {}", self.expr(receiver)?),
+                    format!(
+                        "let {exponent_name}: {exponent_ty} = {}",
+                        self.expr(exponent)?
+                    ),
+                    // Square and multiply like the compiler's own powi, so the bits match.
+                    format!("let {left}: {exponent_ty} = {exponent_name}"),
+                    format!("let {power}: {float} = 1.0"),
+                    format!(
+                        "while true {{\n    if {left} % 2 != 0 {{ {power} = {power} * {base} }}\n    {left} = {left} / 2\n    if {left} == 0 {{ break }}\n    {base} = {base} * {base}\n}}"
+                    ),
+                    format!("if {exponent_name} < 0 {{ 1.0 / {power} }} else {{ {power} }}"),
+                ]))
+            })());
+        }
         let blood = match (name, args.len()) {
             ("min" | "max", 1) | ("round" | "ceil" | "trunc", 0) => name,
             ("powf", 1) => "pow",

@@ -78,6 +78,7 @@ pub struct Lower<'a, 'tcx> {
     origins: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     in_closure: bool,
 }
 
@@ -175,6 +176,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             origins,
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
+            lazy_iterators: HashMap::new(),
             calls: Vec::new(),
             operations: Vec::new(),
             request: None,
@@ -657,7 +659,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
                 self.plain_copy_data_at(args.type_at(0), depth + 1)
             }
-            ty::Array(inner, _) => self.plain_copy_data_at(*inner, depth + 1),
+            ty::Array(inner, _) | ty::Slice(inner) => self.plain_copy_data_at(*inner, depth + 1),
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                self.plain_copy_data_at(args.type_at(0), depth + 1)
+            }
             // A local aggregate of plain fields duplicates bitwise without
             // observable aliasing, which is all destructuring a fresh tuple
             // does. Types with identity are unreachable: references are
@@ -683,6 +688,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     || self.program.types.integer_range(ty)
             }
             _ => ty.is_primitive() || ty.is_str(),
+        }
+    }
+
+    fn irrefutable_tuple_pattern(&self, pat: &'tcx Pat<'tcx>) -> bool {
+        match pat.kind {
+            PatKind::Tuple(fields, rest) => {
+                rest.as_opt_usize().is_none()
+                    && fields
+                        .iter()
+                        .all(|field| self.irrefutable_tuple_pattern(field))
+            }
+            PatKind::Ref(inner, ..) => self.irrefutable_tuple_pattern(inner),
+            PatKind::Binding(..) | PatKind::Wild => true,
+            _ => false,
         }
     }
 
@@ -1018,6 +1037,41 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    /// Whether nothing that could change a value runs in expr before it reads key.
+    fn evaluates_first(&self, expr: &Expr<'_>, key: hir::HirId) -> bool {
+        let first = |parts: Vec<&Expr<'_>>| {
+            parts
+                .into_iter()
+                .find(|part| !matches!(part.kind, E::Lit(_)) && !self.other_local(part, key))
+                .is_some_and(|part| self.evaluates_first(part, key))
+        };
+        match expr.kind {
+            E::Path(ref path) => {
+                matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(id) if id == key)
+            }
+            E::MethodCall(_, recv, args, _) => first(std::iter::once(recv).chain(args).collect()),
+            E::Call(callee, args) => {
+                matches!(callee.kind, E::Path(_)) && first(args.iter().collect())
+            }
+            E::Binary(_, x, y) => first(vec![x, y]),
+            E::Tup(parts) => first(parts.iter().collect()),
+            E::Unary(_, x)
+            | E::Cast(x, _)
+            | E::DropTemps(x)
+            | E::AddrOf(_, _, x)
+            | E::Field(x, _)
+            | E::Match(x, ..)
+            | E::If(x, ..) => self.evaluates_first(x, key),
+            E::Let(binding) => self.evaluates_first(binding.init, key),
+            _ => false,
+        }
+    }
+
+    fn other_local(&self, expr: &Expr<'_>, key: hir::HirId) -> bool {
+        matches!(expr.kind, E::Path(ref path)
+            if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(id) if id != key))
+    }
+
     fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
         if !matches!(b.rules, hir::BlockCheckMode::DefaultBlock)
             && !(b.stmts.is_empty()
@@ -1047,10 +1101,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
             }
         }
-        for stmt in b.stmts {
+        for (statement_index, stmt) in b.stmts.iter().enumerate() {
             match stmt.kind {
                 StmtKind::Let(local) => {
                     let ty = self.check.pat_ty(local.pat);
+                    // assert_eq!/assert_ne! construct a panic-only AssertKind
+                    // payload. The panic call is lowered to a trap without its
+                    // diagnostic payload, so this binding is dead in Blood.
+                    if ty.ty_adt_def().is_some_and(|def| {
+                        self.tcx.def_path_str(def.did()) == "core::panicking::AssertKind"
+                    }) {
+                        continue;
+                    }
                     if let Some(init) = local.init
                         && let E::Closure(closure) = init.kind
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
@@ -1077,6 +1139,46 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         && local.els.is_none()
                         && self.byte_chunks(local.pat, init, &mut lines)?
                     {
+                        continue;
+                    }
+                    if let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && local.els.is_none()
+                        && let E::MethodCall(_, _, _, _) = init.kind
+                        && self
+                            .check
+                            .type_dependent_def_id(init.hir_id)
+                            .is_some_and(|id| {
+                                self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                                    self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                                }) && matches!(
+                                    self.tcx.item_name(id).as_str(),
+                                    "map"
+                                        | "filter"
+                                        | "copied"
+                                        | "cloned"
+                                        | "enumerate"
+                                        | "zip"
+                                        | "rev"
+                                        | "scan"
+                                        | "skip"
+                                        | "take"
+                                        | "step_by"
+                                        | "chain"
+                                        | "filter_map"
+                                        | "flatten"
+                                )
+                            })
+                        && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
+                            Some(StmtKind::Let(next)) => next.init,
+                            Some(StmtKind::Semi(next) | StmtKind::Expr(next)) => Some(next),
+                            Some(StmtKind::Item(_)) => None,
+                            None => b.expr,
+                        }
+                        .is_some_and(|next| self.evaluates_first(next, key))
+                    {
+                        self.lazy_iterators.insert(key, init);
                         continue;
                     }
                     if wide_int(ty)
@@ -1288,6 +1390,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             } else {
                 lines.push(self.direct_value(tail)?);
             }
+        }
+        if !self.lazy_iterators.is_empty() {
+            return Err("unused lazy iterator".into());
         }
         Ok(block(&lines))
     }
@@ -1702,12 +1807,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         format!("({a} {} {b})", op.node.as_str()),
                     ]));
                 }
-                if self.check.type_dependent_def_id(e.hir_id).is_some()
+                let textual = |ty: Ty<'tcx>| {
+                    let peeled = ty.peel_refs();
+                    peeled.is_str()
+                        || peeled.ty_adt_def().is_some_and(|def| {
+                            self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                        })
+                };
+                let both_textual = textual(left) && textual(self.check.expr_ty(y));
+                if let Some(id) = self.check.type_dependent_def_id(e.hir_id)
                     && !left.peel_refs().is_primitive()
-                    && !left.peel_refs().is_str()
+                    && !both_textual
                     && !ordered
                 {
-                    return Err("overloaded binary operation".into());
+                    let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+                    if !target.is_local() {
+                        return Err("overloaded binary operation".into());
+                    }
+                    return self.invoke(self.call_key(target, types)?, &[x, y], None);
                 }
                 let lhs = self.expr(x)?;
                 let rhs = if matches!(op.node.as_str(), "<<" | ">>") {
@@ -1715,6 +1832,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     self.expr(y)?
                 };
+                if op.node.as_str() == "+" && both_textual {
+                    return Ok(format!("std.text.concat({lhs}, {rhs})"));
+                }
                 if ty.is_bool() && matches!(op.node.as_str(), "&" | "|") {
                     // Rust evaluates both operands before applying the operator.
                     let suffix = e.hir_id.local_id.as_u32();
@@ -1842,6 +1962,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             {
                 if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
                     return Err("conditional Result binding".into());
+                }
+                if matches!(local.pat.kind, PatKind::Tuple(..))
+                    && self.irrefutable_tuple_pattern(local.pat)
+                {
+                    return Err("irrefutable tuple condition".into());
                 }
                 let subject = self.value(local.init)?;
                 let pattern = self.pattern(local.pat)?;
@@ -1987,6 +2112,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     .iter()
                     .map(|x| {
                         let value = self.direct_value(x)?;
+                        // A tuple does not propagate a numeric type to its
+                        // elements in Blood, while rustc has already inferred it.
+                        let value = if {
+                            let mut inner = x;
+                            while let E::AddrOf(_, _, next) | E::DropTemps(next) | E::Use(next, _) =
+                                inner.kind
+                            {
+                                inner = next;
+                            }
+                            matches!(inner.kind, E::Lit(_))
+                                && self.check.expr_ty(x).peel_refs().is_integral()
+                                && !wide_int(self.check.expr_ty(x).peel_refs())
+                        } {
+                            format!("{value}{}", self.ty(self.check.expr_ty(x).peel_refs())?)
+                        } else {
+                            value
+                        };
                         // A literal owns its items, and str items are read views.
                         Ok(if crate::types::shared_str(self.check.expr_ty(x)) {
                             format!("({value}).clone()")

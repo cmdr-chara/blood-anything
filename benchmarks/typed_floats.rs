@@ -173,6 +173,23 @@ pub fn image() {
             );
         }
     }
+    println!("}}\ntest \"image interpolation kernels and gcd\" {{");
+    for (i, x) in [-2.5f32, -1.0, -0.25, 0.0, 0.5, 1.0, 1.5, 2.0, 3.0]
+        .into_iter()
+        .enumerate()
+    {
+        let input = format!("{x:?}f32");
+        for (b, c) in [(0.0f32, 0.5f32), (0.25, 0.75)] {
+            float32(
+                &format!("bc_cubic_spline({input}, {b:?}f32, {c:?}f32)"),
+                bc_cubic_spline(x, b, c),
+            );
+        }
+        float32(&format!("catmullrom_kernel({input})"), catmullrom_kernel(x));
+    }
+    for (a, b) in [(0u32, 0u32), (1, 0), (12, 18), (48, 180), (17, 5)] {
+        println!("    assert gcd({a}, {b}) == {}", gcd(a, b));
+    }
     println!("}}");
 }
 
@@ -453,6 +470,55 @@ pub fn algorithms() {
     );
     for (i, x) in tree.decomposition.iter().enumerate() {
         println!("    assert t.decomposition[{i}] == {x}");
+    }
+    println!("}}\ntest \"financial and geometric floating ports\" {{");
+    for (i, rate) in [-0.2f64, 0.0, 0.05, 0.25].into_iter().enumerate() {
+        let flows = [120.0, -40.0, 7.5, 300.0];
+        let input = format!("{}, {rate:?}f64", list(&flows));
+        float64(&format!("npv({input})"), financial::npv(&flows, rate));
+        println!(
+            "    let n{i} = npv_sensitivity({}, [{rate:?}f64])",
+            list(&flows)
+        );
+        for (j, x) in financial::npv_sensitivity(&flows, &[rate]).iter().enumerate() {
+            float64(&format!("n{i}[{j}]"), *x);
+        }
+    }
+    for (i, rate) in [-0.2f64, 0.0, 0.05].into_iter().enumerate() {
+        let flows = vec![100.0, -10.0, 25.0];
+        let call = format!("present_value({rate:?}f64, {})", list(&flows));
+        result64(&call, financial::present_value(rate, flows));
+    }
+    for (first, ratio, count) in [(1.0f64, 2.0f64, 10), (9.0, 2.5, 5), (10.0, 1.0, 3)] {
+        float64(
+            &format!("sum_of_geometric_progression({first:?}f64, {ratio:?}f64, {count})"),
+            math::sum_of_geometric_progression(first, ratio, count),
+        );
+    }
+    for (x, y) in [(vec![1.0f64, 2.0], vec![4.0f64, 6.0]), (vec![], vec![])] {
+        float64(
+            &format!("euclidean_distance({}, {})", list(&x), list(&y)),
+            math::euclidean_distance(&x, &y),
+        );
+        let padded = [
+            x.first().copied().unwrap_or(0.0),
+            x.get(1).copied().unwrap_or(0.0),
+            x.get(2).copied().unwrap_or(0.0),
+        ];
+        float64(
+            &format!("vector_magnitude({padded:?})"),
+            math::vector_magnitude(padded),
+        );
+    }
+    println!(
+        "    let points: Vec<(f64, f64)> = [(1.0f64, 2.0f64), (2.0f64, 3.0f64), (4.0f64, 5.0f64)]"
+    );
+    match machine_learning::linear_regression(vec![(1.0, 2.0), (2.0, 3.0), (4.0, 5.0)]) {
+        Some((a, b)) => println!(
+            "    assert match linear_regression(move points) {{ .Some(v) => v.0.to_bits() == {} && v.1.to_bits() == {}, .None => false }}",
+            a.to_bits(), b.to_bits()
+        ),
+        None => println!("    assert linear_regression(move points).is_none()"),
     }
     println!("}}");
 }
