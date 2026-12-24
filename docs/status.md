@@ -181,7 +181,7 @@ itoa = { path = "$PWD/../clones/itoa" }
 ryu = { path = "$PWD/../clones/ryu" }
 itertools = { path = "$PWD/../clones/itertools" }
 imageproc = { path = "$PWD/../clones/imageproc" }
-image = { path = "$PWD/../clones/image", default-features = false, features = ["pnm"] }
+image = { path = "$PWD/../clones/image", default-features = false, features = ["hdr", "pnm", "tga"] }
 the_algorithms_rust = { path = "$PWD/../clones/Rust" }
 libm = { path = "$PWD/../clones/libm/libm", features = ["unstable-public-internals"] }
 log = { path = "$PWD/../clones/log" }

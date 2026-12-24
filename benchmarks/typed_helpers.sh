@@ -156,6 +156,7 @@ cp benchmarks/typed_errors.rs "$probe/src/"
 cp benchmarks/typed_values.rs "$probe/src/"
 cp benchmarks/typed_traits.rs "$probe/src/"
 cp benchmarks/typed_missing.rs "$probe/src/"
+cp benchmarks/typed_merged.rs "$probe/src/"
 cp benchmarks/typed_floats.rs benchmarks/typed_kernels.rs "$probe/src/"
 {
   echo 'pub mod pnm_header_original {'

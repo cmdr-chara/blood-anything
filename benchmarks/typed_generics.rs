@@ -33,6 +33,7 @@ mod hexparse;
 #[path = "hill_cipher.rs"]
 mod hill_extract;
 mod typed_external;
+mod typed_merged;
 mod typed_missing;
 mod missing_image_thumbnail;
 mod size_hint;
@@ -6076,6 +6077,7 @@ fn main() {
             imageproc_borrow_snapshots();
         }
         Some("image") => {
+            typed_merged::image();
             typed_fmt::forward_image_ico();
             typed_fmt::debug_image_errors();
             typed_fmt::image();
@@ -6112,6 +6114,7 @@ fn main() {
             regex_cow_snapshots();
         }
         Some("Rust") => {
+            typed_merged::rust();
             digests();
             typed_external::rust();
             typed_missing::rust();
@@ -6213,6 +6216,7 @@ fn main() {
             cipher_expect_snapshots();
         }
         Some("libm") => {
+            typed_merged::libm();
             typed_fmt::debug_libm();
             hex_float_parser();
             integers();
@@ -6232,6 +6236,7 @@ fn main() {
             maybe_static_str_snapshots();
         }
         Some("json") => {
+            typed_merged::json();
             typed_fmt::json();
             typed_fmt::debug_json();
             json_numbers();

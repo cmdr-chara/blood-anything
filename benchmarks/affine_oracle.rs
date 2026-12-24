@@ -126,6 +126,16 @@ fn prelude() {
     println!("@derive(Copy)\npub struct AffineUnitFn {{  }}");
     println!("@derive(Copy)\npub struct AffineHasher {{ seed: u64 }}");
     println!("impl BaTrait_Itertools for AffineProbeIter {{  }}");
+    for (name, item, left) in [
+        ("AffineProbeIter", "i32", "4u32 - arg0.at"),
+        ("AffineU8Iter", "u8", "4u32 - arg0.at"),
+        ("AffinePairIter", "((i32, i32), i32)", "0u32"),
+        ("AffineDoubleIter", "i32", "arg0.back - arg0.front"),
+        ("AffineLongIter", "i32", "16u32 - arg0.at"),
+        ("AffineMakeIter", "AffineToken", "16u32 - arg0.at"),
+    ] {
+        iterator_witness(name, item, left);
+    }
     println!("impl BaTrait_Itertools for AffineNonCopyIter {{  }}");
     println!("fn affine_probe_max(move arg0: AffineProbeIter) -> Option<i32> {{");
     println!("    let best = 0\n    let seen = false");
@@ -490,7 +500,7 @@ fn print_tuple_assert(result: &str, n: usize) {
 fn print_tuple_collect_test(n: usize) {
     let collect = tuple_impl_name(n, "_collect_from_iter");
     let no_buf = tuple_impl_name(n, "_collect_from_iter_no_buf");
-    let args = "<i32, i32, AffineLongIter, AffineLongIter>";
+    let args = "<i32, AffineLongIter, AffineLongIter>";
     println!("test \"tuple collect arity {n}\" {{");
     println!("    let completebuf = [Option<i32>.None; {}]", n - 1);
     println!("    let completeinput = {}", blood_long_input(n));
@@ -616,17 +626,17 @@ pub fn itertools_tuple_collect() {
         println!("test \"tuple collect affine arity 2\" {{");
         println!("    let completebuf = [Option<AffineToken>.None; 1]");
         println!("    let completeinput = AffineMakeIter {{ at: 14 }}");
-        println!("    let complete = _A__A__collect_from_iter<AffineToken, AffineToken, AffineMakeIter, AffineMakeIter>(move completeinput, mut completebuf)");
+        println!("    let complete = _A__A__collect_from_iter<AffineToken, AffineMakeIter, AffineMakeIter>(move completeinput, mut completebuf)");
         println!("    assert match complete {{ .Some(t) => t.0.value == 14 && t.1.value == 15, .None => false }}");
         println!("    let shortbuf = [Option<AffineToken>.None; 1]");
         println!("    let shortinput = AffineMakeIter {{ at: 15 }}");
-        println!("    let incomplete = _A__A__collect_from_iter<AffineToken, AffineToken, AffineMakeIter, AffineMakeIter>(move shortinput, mut shortbuf)");
+        println!("    let incomplete = _A__A__collect_from_iter<AffineToken, AffineMakeIter, AffineMakeIter>(move shortinput, mut shortbuf)");
         println!("    assert incomplete.is_none() && match shortbuf[0] {{ .Some(v) => v.value == 15, .None => false }}");
         println!("    let nbinput = AffineMakeIter {{ at: 14 }}");
-        println!("    let nb = _A__A__collect_from_iter_no_buf<AffineToken, AffineToken, AffineMakeIter, AffineMakeIter>(move nbinput)");
+        println!("    let nb = _A__A__collect_from_iter_no_buf<AffineToken, AffineMakeIter, AffineMakeIter>(move nbinput)");
         println!("    assert match nb {{ .Some(t) => t.0.value == 14 && t.1.value == 15, .None => false }}");
         println!("    let nbshortinput = AffineMakeIter {{ at: 15 }}");
-        println!("    let nbshort = _A__A__collect_from_iter_no_buf<AffineToken, AffineToken, AffineMakeIter, AffineMakeIter>(move nbshortinput)");
+        println!("    let nbshort = _A__A__collect_from_iter_no_buf<AffineToken, AffineMakeIter, AffineMakeIter>(move nbshortinput)");
         println!("    assert nbshort.is_none()");
         println!("}}");
     }
@@ -864,7 +874,7 @@ pub fn itertools_free_functions() {
     println!("    assert rv.iter.front == 1 && rv.iter.back == 3 && rv.iter.values[0] == 5 && rv.iter.values[3] == 8");
     println!("    let left = affine_probe_values([10, 11, 12, 13], 1)");
     println!("    let right = affine_probe_values([20, 21, 22, 23], 2)");
-    println!("    let il = interleave<i32, AffineProbeIter, AffineProbeIter, i32, AffineProbeIter, AffineProbeIter>(move left, move right)");
+    println!("    let il = interleave<i32, AffineProbeIter, AffineProbeIter, AffineProbeIter, AffineProbeIter>(move left, move right)");
     println!("    assert !il.next_coming_from_j");
     println!("    assert match il.i.iter {{ .Some(v) => v.at == 1 && v.values[0] == 10, .None => false }}");
     println!("    assert match il.j.iter {{ .Some(v) => v.at == 2 && v.values[0] == 20, .None => false }}");
@@ -873,7 +883,7 @@ pub fn itertools_free_functions() {
     println!("    assert enu8.count == 0 && enu8.iter.at == 2 && enu8.iter.values[0] == 9 && enu8.iter.values[2] == 250");
     println!("    let mixedleft = affine_probe_values([30, 31, 32, 33], 1)");
     println!("    let mixedright = affine_double_values([40, 41, 42, 43], 2, 4)");
-    println!("    let mixed = interleave<i32, AffineProbeIter, AffineProbeIter, i32, AffineDoubleIter, AffineDoubleIter>(move mixedleft, move mixedright)");
+    println!("    let mixed = interleave<i32, AffineProbeIter, AffineProbeIter, AffineDoubleIter, AffineDoubleIter>(move mixedleft, move mixedright)");
     println!("    assert !mixed.next_coming_from_j");
     println!("    assert match mixed.i.iter {{ .Some(v) => v.at == 1 && v.values[0] == 30, .None => false }}");
     println!("    assert match mixed.j.iter {{ .Some(v) => v.front == 2 && v.back == 4 && v.values[0] == 40, .None => false }}");
@@ -1060,6 +1070,160 @@ pub fn json_affine_constructors() {
     println!("}}");
 }
 
+// Compare the remaining constructors, tuple shifts and small consuming methods.
+fn itertools_merged() {
+    let probe = |at: usize| probe_values([5, 6, 7, 8], at);
+    println!("impl BaTrait_std_iter_ExactSizeIterator for AffineProbeIter {{ fn len(arg0: Self) -> u64 {{ (4u32 - arg0.at).to_u64() }} }}");
+    println!("impl BaTrait_adaptors_HasCombination<Tuple2Combination<AffineProbeIter, i32>> for (i32, i32) {{");
+    println!("    fn combination_count(move arg0: Tuple2Combination<AffineProbeIter, i32>) -> u64 {{ adaptors__Tuple2Combination_I__count<AffineProbeIter, i32>(move arg0) }}");
+    println!("    fn combination_size_hint(arg0: Tuple2Combination<AffineProbeIter, i32>) -> (u64, Option<u64>) {{ adaptors__Tuple2Combination_I__size_hint<AffineProbeIter, i32>(arg0) }}\n}}");
+
+    println!("test \"tuple combinations through the trait\" {{");
+    for at in 0..=4 {
+        let count = probe(at).tuple_combinations::<(i32, i32)>().count();
+        for (name, call) in [
+            ("h", "size_hint<AffineProbeIter, Tuple2Combination<AffineProbeIter, i32>, (i32, i32)>("),
+            ("n", "count<AffineProbeIter, Tuple2Combination<AffineProbeIter, i32>, (i32, i32)>(move "),
+        ] {
+            println!("    let {name}c{at} = TupleCombinations<AffineProbeIter, (i32, i32), Tuple2Combination<AffineProbeIter, i32>> {{ iter: adaptors__Tuple2Combination_I__from<i32, AffineProbeIter>(affine_probe_values([5, 6, 7, 8], {at})), _mi: () }}");
+            println!("    let {name}{at} = adaptors__TupleCombinations_I__T__{call}{name}c{at})");
+        }
+        // The Blood probe reports exact hints, unlike this file's Rust probe.
+        let (low, high) = (at..4).tuple_combinations::<(usize, usize)>().size_hint();
+        println!("    assert h{at}.0 == {low} && h{at}.1 is .Some(high{at}) && high{at} == {}", high.unwrap());
+        println!("    assert n{at} == {count}");
+    }
+    println!("}}");
+
+    println!("test \"exactly one and at most one\" {{");
+    for at in 0..=4 {
+        let input = format!("affine_probe_values([5, 6, 7, 8], {at})");
+        let one = match probe(at).exactly_one() {
+            Ok(value) => format!(".Ok(v) => v == {value}, .Err(_) => false"),
+            Err(rest) => {
+                let rest: Vec<i32> = rest.collect();
+                match rest[..] {
+                    [] => ".Ok(_) => false, .Err(e) => e.first_two.is_none() && e.inner.at == 4".into(),
+                    [a, b, ..] => format!(".Ok(_) => false, .Err(e) => (match e.first_two {{ .Some(.Left {{ field0: f }}) => f[0] == {a} && f[1] == {b}, _ => false }}) && e.inner.at == {}", at + 2),
+                    _ => unreachable!(),
+                }
+            }
+        };
+        println!("    assert match exactly_one<i32, AffineProbeIter>(move {input}) {{ {one} }}");
+        let most = match probe(at).at_most_one() {
+            Ok(Some(value)) => format!(".Ok(.Some(v)) => v == {value}, _ => false"),
+            Ok(None) => ".Ok(.None) => true, _ => false".into(),
+            Err(rest) => {
+                let rest: Vec<i32> = rest.collect();
+                format!(".Err(e) => (match e.first_two {{ .Some(.Left {{ field0: f }}) => f[0] == {} && f[1] == {}, _ => false }}) && e.inner.at == {}, _ => false", rest[0], rest[1], at + 2)
+            }
+        };
+        println!("    assert match at_most_one<i32, AffineProbeIter>(move {input}) {{ {most} }}");
+    }
+    println!("}}");
+
+    println!("test \"tuple left shifts\" {{");
+    macro_rules! shift {
+        ($($n:literal: $t:ty),*) => {$({
+            let start: Vec<i32> = (1..=$n).collect();
+            let shifted = (1..=$n + 1).tuple_windows::<$t>().nth(1).unwrap();
+            let name = tuple_impl_name($n, "_left_shift_push");
+            println!("    let t{0}: ({2}) = ({1})", $n, start.iter().map(i32::to_string).collect::<Vec<_>>().join(", "), vec!["i32"; $n].join(", "));
+            println!("    {name}<i32>(mut t{}, {})", $n, $n + 1);
+            let shifted = format!("{shifted:?}");
+            for (at, value) in shifted.trim_matches(['(', ')']).split(", ").enumerate() {
+                println!("    assert t{}.{at} == {value}", $n);
+            }
+        })*};
+    }
+    shift!(2: (i32, i32), 3: (i32, i32, i32), 4: (i32, i32, i32, i32), 5: (i32, i32, i32, i32, i32),
+        6: (i32, i32, i32, i32, i32, i32), 7: (i32, i32, i32, i32, i32, i32, i32),
+        8: (i32, i32, i32, i32, i32, i32, i32, i32), 9: (i32, i32, i32, i32, i32, i32, i32, i32, i32),
+        10: (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32),
+        11: (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32),
+        12: (i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32, i32));
+    println!("}}");
+
+    println!("test \"iterator range indexing\" {{");
+    for (n, at) in [(0usize, 0usize), (2, 1), (9, 3)] {
+        assert_eq!(probe(at).get(n..).collect::<Vec<_>>(), probe(at).skip(n).collect::<Vec<_>>());
+        assert_eq!(probe(at).get(..n).collect::<Vec<_>>(), probe(at).take(n).collect::<Vec<_>>());
+        assert_eq!(probe(at).get(..=n).collect::<Vec<_>>(), probe(at).take(n + 1).collect::<Vec<_>>());
+        let input = format!("move affine_probe_values([5, 6, 7, 8], {at})");
+        for (name, field, count) in [("RangeFrom", "start", n), ("RangeTo", "end", n), ("RangeToInclusive", "end", n + 1)] {
+            println!("    let {name}{n} = std__ops__{name}_usize__index<i32, AffineProbeIter>({}Ext_std__ops__{name}<u64> {{ {field}: {n} }}, {input})", if field == "start" { "move " } else { "" });
+            println!("    assert {name}{n}.n == {count} && {name}{n}.iter.at == {at}");
+        }
+    }
+    println!("}}");
+
+    println!("test \"remaining lazy constructors\" {{");
+    let input = "affine_probe_values([5, 6, 7, 8], 1)";
+    let probe_debug = "ProbeIter { values: [5, 6, 7, 8], at: 1 }";
+    let fused = format!("Fuse {{ iter: Some({probe_debug}) }}");
+    println!("    let u = AffineUnitFn {{ }}");
+    for (case, name) in ["pad_using", "pad_using_2"].into_iter().enumerate() {
+        assert_eq!(format!("{:?}", probe(1).pad_using(9, |x| x as i32)), format!("PadUsing {{ iter: {fused}, elements_from_next: 0, elements_from_next_back: 0, elements_required: 9 }}"));
+        println!("    let p{case} = {name}<i32, AffineProbeIter, AffineUnitFn>(move {input}, 9, move AffineUnitFn {{ }})");
+        println!("    assert p{case}.elements_from_next == 0 && p{case}.elements_from_next_back == 0 && p{case}.elements_required == 9 && (match p{case}.iter.iter {{ .Some(v) => v.at == 1, .None => false }})");
+    }
+    for (case, name) in ["positions", "positions_2"].into_iter().enumerate() {
+        assert_eq!(probe(1).positions(|x| x > 6).collect::<Vec<_>>(), [1, 2]);
+        println!("    let q{case} = {name}<i32, AffineProbeIter, AffineUnitFn>(move {input}, move AffineUnitFn {{ }})");
+        println!("    assert q{case}.iter.count == 0 && q{case}.iter.iter.at == 1");
+    }
+    assert_eq!(format!("{:?}", probe(1).zip_longest(probe(1))), format!("ZipLongest {{ a: {fused}, b: {fused} }}"));
+    for (case, (name, types)) in [("zip_longest", "i32, AffineProbeIter, i32, AffineProbeIter"), ("zip_longest_2", "i32, AffineProbeIter, i32, AffineProbeIter, AffineProbeIter")].into_iter().enumerate() {
+        println!("    let z{case} = {name}<{types}>(move {input}, move affine_probe_values([5, 6, 7, 8], 2))");
+        println!("    assert (match z{case}.a.iter {{ .Some(v) => v.at == 1, .None => false }}) && (match z{case}.b.iter {{ .Some(v) => v.at == 2, .None => false }})");
+    }
+    assert_eq!(probe(1).intersperse(0).collect::<Vec<_>>(), [6, 0, 7, 0, 8]);
+    for (case, name) in ["intersperse_2", "intersperse_3"].into_iter().enumerate() {
+        println!("    let i{case} = {name}<i32, AffineProbeIter>(move {input}, 77)");
+        println!("    assert i{case}.peek.is_none() && i{case}.element.field0 == 77 && (match i{case}.iter.iter {{ .Some(v) => v.at == 1, .None => false }})");
+    }
+    for (case, name) in ["intersperse_with_2", "intersperse_with_3"].into_iter().enumerate() {
+        println!("    let w{case} = {name}<i32, AffineProbeIter, u8>(move {input}, 7)");
+        println!("    assert w{case}.peek.is_none() && w{case}.element == 7 && (match w{case}.iter.iter {{ .Some(v) => v.at == 1, .None => false }})");
+    }
+    println!("    let l = lazy_buffer__LazyBuffer_I__new<i32, AffineProbeIter>(move {input})");
+    println!("    assert l.buffer.len() == 0 && (match l.it.iter {{ .Some(v) => v.at == 1, .None => false }})");
+    println!("}}");
+
+    println!("test \"heap heads and transposed results\" {{");
+    let mut tail = probe(1);
+    let mut head = 40;
+    println!("    let h = HeadTail<AffineProbeIter, i32> {{ head: 40, tail: affine_probe_values([5, 6, 7, 8], 1) }}");
+    for _ in 0..4 {
+        let expected = tail.next().map(|next| std::mem::replace(&mut head, next));
+        let arm = expected.map_or(".None => true, .Some(_) => false".into(), |v| format!(".Some(v) => v == {v}, .None => false"));
+        println!("    assert match kmerge_impl__HeadTail_I__next<i32, AffineProbeIter>(mut h) {{ {arm} }}");
+        println!("    assert h.head == {head} && h.tail.at == {}", tail.at);
+    }
+    for (input, arm) in [
+        (Ok(Some(3)), ".Some(.Ok(v)) => v == 3, _ => false"),
+        (Ok(None), ".None => true, _ => false"),
+        (Err(true), ".Some(.Err(e)) => e, _ => false"),
+    ] {
+        let expected: Option<Result<i32, bool>> = Result::<Option<i32>, bool>::transpose(input);
+        assert_eq!(expected, match input { Ok(Some(v)) => Some(Ok(v)), Ok(None) => None, Err(e) => Some(Err(e)) });
+        let blood = match input { Ok(Some(v)) => format!("Ok(Option<i32>.Some({v}))"), Ok(None) => "Ok(Option<i32>.None)".into(), Err(e) => format!("Err({e})") };
+        println!("    assert match transpose_result<i32, bool>(move std.Result<Option<i32>, bool>.{blood}) {{ {arm} }}");
+    }
+    println!("}}");
+
+    println!("test \"circular tuple windows constructors\" {{");
+    for at in [0usize, 1, 3] {
+        let len = 4 - at;
+        assert_eq!((at..4).circular_tuple_windows::<(usize, usize)>().count(), len);
+        for (case, name) in ["circular_tuple_windows", "circular_tuple_windows_2"].into_iter().enumerate() {
+            println!("    let c{case}{at} = {name}<i32, AffineProbeIter, (i32, i32)>(move affine_probe_values([5, 6, 7, 8], {at}))");
+            println!("    assert c{case}{at}.len == {len} && c{case}{at}.iter.last.is_none() && c{case}{at}.iter.iter.orig.at == {at} && c{case}{at}.iter.iter.iter.at == {at}");
+        }
+    }
+    println!("}}");
+}
+
 fn main() {
     match std::env::args().nth(1).as_deref() {
         Some("itertools") => {
@@ -1067,6 +1231,7 @@ fn main() {
             itertools_tuple_collect();
             itertools_copy_iterators();
             itertools_free_functions();
+            itertools_merged();
         }
         Some("json") => json_affine_constructors(),
         _ => {
@@ -1074,7 +1239,25 @@ fn main() {
             itertools_tuple_collect();
             itertools_copy_iterators();
             itertools_free_functions();
+            itertools_merged();
             json_affine_constructors();
         }
     }
+}
+
+// A Blood iterator witness over a Copy probe that owns its `at` cursor.
+fn iterator_witness(name: &str, item: &str, left: &str) {
+    println!("impl BaTrait_std_iter_Iterator<{item}> for {name} {{");
+    println!("    fn next(mut arg0: Self) -> Option<{item}> {{ BaTrait_std_iter_IntoIterator.into_iter_next<{name}>(mut arg0) }}");
+    println!("    fn count(move arg0: Self) -> u64 {{ BaTrait_std_iter_Iterator.size_hint(arg0).0 }}");
+    println!("    fn nth(mut arg0: Self, arg1: u64) -> Option<{item}> {{");
+    println!("        let left: u64 = arg1");
+    println!("        while left > 0 {{ if BaTrait_std_iter_Iterator.next(mut arg0).is_none() {{ return .None }}; left -= 1 }}");
+    println!("        BaTrait_std_iter_Iterator.next(mut arg0)\n    }}");
+    println!("    fn size_hint(arg0: Self) -> (u64, Option<u64>) {{ let left: u64 = ({left}).to_u64(); (left, Option<u64>.Some(left)) }}");
+    println!("    fn cycle(move arg0: Self) -> Ext_std__iter__Cycle<{name}> {{ Ext_std__iter__Cycle<{name}> {{ orig: arg0, iter: arg0 }} }}");
+    println!("    fn enumerate(move arg0: Self) -> Ext_std__iter__Enumerate<{name}> {{ Ext_std__iter__Enumerate<{name}> {{ iter: arg0, count: 0u64 }} }}");
+    println!("    fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<{name}> {{ Ext_std__iter__Fuse<{name}> {{ iter: Option<{name}>.Some(arg0) }} }}");
+    println!("    fn skip(move arg0: Self, arg1: u64) -> Ext_std__iter__Skip<{name}> {{ Ext_std__iter__Skip<{name}> {{ iter: arg0, n: arg1 }} }}");
+    println!("    fn take(move arg0: Self, arg1: u64) -> Ext_std__iter__Take<{name}> {{ Ext_std__iter__Take<{name}> {{ iter: arg0, n: arg1 }} }}\n}}");
 }
