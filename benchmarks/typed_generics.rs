@@ -148,7 +148,7 @@ mod pixels {
         use image::{DynamicImage, GenericImageView, ImageBuffer, Luma, LumaA, Rgba};
         let prefix = "images__dynimage__DynamicImage_";
         macro_rules! check {
-            ($pixel:ident, $ty:ident, $channels:literal, $variant:ident, $suffix:literal) => {{
+            ($pixel:ident, $ty:ident, $channels:literal, $variant:ident, $suffix:literal, $accessor:ident, $negative:ident) => {{
                 let samples: Vec<$ty> = (1..=2 * $channels).map(|i| i as $ty).collect();
                 let image = ImageBuffer::<$pixel<$ty>, _>::from_raw(2, 1, samples.clone()).unwrap();
                 let dynamic = DynamicImage::from(image);
@@ -167,6 +167,27 @@ mod pixels {
                 let (w, h) = dynamic.dimensions();
                 println!("    let dims = {prefix}dimensions(dynamic)");
                 println!("    assert dims.0 == {w} && dims.1 == {h}");
+                let accessed = dynamic.$accessor().expect("matching image variant");
+                let (aw, ah) = accessed.dimensions();
+                let accessed_values: Vec<_> = accessed.as_raw().iter().copied().collect();
+                println!(
+                    "    assert match {prefix}{}(dynamic) {{ .Some(x) => {{",
+                    stringify!($accessor)
+                );
+                println!(
+                    "        assert x.width == {aw} && x.height == {ah} && x.data.len() == {}",
+                    accessed_values.len()
+                );
+                for (i, value) in accessed_values.iter().enumerate() {
+                    println!("        assert x.data[{i}] == {value:?}");
+                }
+                println!("        true
+    }}, _ => false }}");
+                println!(
+                    "    assert {prefix}{}(dynamic).is_none() == {}",
+                    stringify!($negative),
+                    dynamic.$negative().is_none()
+                );
                 let DynamicImage::$variant(buffer) = dynamic else { panic!("unexpected image variant") };
                 let values = buffer.into_raw();
                 println!("    assert match dynamic {{ .{variant} {{ field0: v }} => {{");
@@ -177,18 +198,26 @@ mod pixels {
                 println!("        true\n    }}, _ => false }}\n}}");
             }};
         }
-        check!(Luma, u8, 1, ImageLuma8, "");
-        check!(LumaA, u8, 2, ImageLumaA8, "_2");
-        check!(Rgb, u8, 3, ImageRgb8, "_3");
-        check!(Rgba, u8, 4, ImageRgba8, "_4");
-        check!(Luma, u16, 1, ImageLuma16, "_5");
-        check!(LumaA, u16, 2, ImageLumaA16, "_6");
-        check!(Rgb, u16, 3, ImageRgb16, "_7");
-        check!(Rgba, u16, 4, ImageRgba16, "_8");
-        check!(Rgb, f32, 3, ImageRgb32F, "_9");
-        check!(Rgba, f32, 4, ImageRgba32F, "_10");
-        check!(Luma, f32, 1, ImageLuma32F, "_11");
-        check!(LumaA, f32, 2, ImageLumaA32F, "_12");
+        check!(Luma, u8, 1, ImageLuma8, "", as_luma8, as_rgb8);
+        check!(LumaA, u8, 2, ImageLumaA8, "_2", as_luma_alpha8, as_rgb8);
+        check!(Rgb, u8, 3, ImageRgb8, "_3", as_rgb8, as_luma8);
+        check!(Rgba, u8, 4, ImageRgba8, "_4", as_rgba8, as_rgb8);
+        check!(Luma, u16, 1, ImageLuma16, "_5", as_luma16, as_rgb16);
+        check!(LumaA, u16, 2, ImageLumaA16, "_6", as_luma_alpha16, as_rgb16);
+        check!(Rgb, u16, 3, ImageRgb16, "_7", as_rgb16, as_luma16);
+        check!(Rgba, u16, 4, ImageRgba16, "_8", as_rgba16, as_rgb16);
+        check!(Rgb, f32, 3, ImageRgb32F, "_9", as_rgb32f, as_luma32f);
+        check!(Rgba, f32, 4, ImageRgba32F, "_10", as_rgba32f, as_rgb32f);
+        check!(Luma, f32, 1, ImageLuma32F, "_11", as_luma32f, as_rgb32f);
+        check!(
+            LumaA,
+            f32,
+            2,
+            ImageLumaA32F,
+            "_12",
+            as_luma_alpha32f,
+            as_rgb32f
+        );
     }
 
     fn image_buffers() {
@@ -2165,6 +2194,7 @@ fn json_numbers() {
     }
 }
 
+mod typed_asserts;
 mod typed_errors;
 mod typed_floats;
 mod typed_kernels;
@@ -3384,6 +3414,7 @@ fn main() {
         Some("itertools") => {
             either_or_both();
             typed_kernels::itertools();
+            typed_asserts::itertools();
         }
         Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
@@ -3434,6 +3465,7 @@ fn main() {
             typed_kernels::algorithms();
             typed_patterns::algorithms();
             typed_texts::algorithms();
+            typed_asserts::algorithms();
             winning_lines();
             ordered_searches();
             comparison_results();
@@ -3455,6 +3487,7 @@ fn main() {
         Some("libm") => {
             integers();
             typed_kernels::libm();
+            typed_asserts::libm();
             typed_kernels::wide();
         }
         Some("log") => levels(),

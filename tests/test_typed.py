@@ -339,6 +339,47 @@ pub fn reflexive(x: u32) -> u32 {
         report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertEqual(sorted(report["verified_symbols"]), ["lookup", "plain", "reflexive"])
 
+
+    def test_assert_eq_ne_macro_shapes(self):
+        source = self.root / "asserts.rs"
+        source.write_text("""
+pub fn ne_check(a: u32) -> u32 {
+    assert_ne!(a % 4, 4u32);
+    a.wrapping_add(1)
+}
+pub fn eq_order(a: u32) -> u32 {
+    let mut log = 0u32;
+    assert_eq!(log, 0u32);
+    log = a;
+    assert_eq!(log, a);
+    log
+}
+pub fn eq_computed(a: u32, b: u32) -> u32 {
+    assert_eq!(a.wrapping_add(b), b.wrapping_add(a));
+    a ^ b
+}
+pub fn str_len(a: u32) -> u32 {
+    assert_eq!("ab".len(), 2usize);
+    a
+}
+#[derive(Debug)]
+struct Custom(u32);
+impl PartialEq for Custom {
+    fn eq(&self, _: &Self) -> bool { true }
+}
+impl Eq for Custom {}
+pub fn custom_check(a: u32) -> u32 {
+    assert_eq!(Custom(a), Custom(a));
+    a
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(
+            report["verified_symbols"], ["ne_check", "eq_order", "eq_computed", "str_len"]
+        )
+        # A user PartialEq can diverge or observe aliasing: not an assertion.
+        self.assertTrue(functions["custom_check"]["todo"])
+
     def test_struct_variant_patterns(self):
         source = self.root / "structpat.rs"
         source.write_text("""

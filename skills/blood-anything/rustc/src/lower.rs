@@ -451,6 +451,125 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // assert_eq! and assert_ne! expand to a match on a tuple of two shared
+    // references whose single arm panics through core::panicking::
+    // panic_assert_failed when the comparison fails. Blood cannot represent
+    // the reference tuple or the AssertKind payload, but the whole shape is
+    // exactly `assert (left == right)` — or `!=` — because the panic
+    // diverges and the payload values are effect-free borrows. Operands are
+    // evaluated once each in tuple order, matching the macro. A non-
+    // primitive operand could use a diverging user PartialEq, and any other
+    // deviation from the shape is not an assertion.
+    fn assert_macro_comparison(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let miss = Ok(None);
+        let [arm] = arms else {
+            return miss;
+        };
+        if arm.guard.is_some() {
+            return miss;
+        }
+        let E::Tup(pair) = head.kind else {
+            return miss;
+        };
+        let [left_ref, right_ref] = pair else {
+            return miss;
+        };
+        let (E::AddrOf(_, hir::Mutability::Not, left), E::AddrOf(_, hir::Mutability::Not, right)) =
+            (left_ref.kind, right_ref.kind)
+        else {
+            return miss;
+        };
+        let PatKind::Tuple(pats, _) = arm.pat.kind else {
+            return miss;
+        };
+        let [pl, pr] = pats else {
+            return miss;
+        };
+        let (
+            PatKind::Binding(hir::BindingMode::NONE, kl, _, None),
+            PatKind::Binding(hir::BindingMode::NONE, kr, _, None),
+        ) = (pl.kind, pr.kind)
+        else {
+            return miss;
+        };
+        let body = match arm.body.kind {
+            E::Block(block, None) => {
+                if let Some(tail) = block.expr {
+                    if !block.stmts.is_empty() {
+                        return miss;
+                    }
+                    tail
+                } else if let [only] = block.stmts {
+                    match only.kind {
+                        StmtKind::Expr(e) | StmtKind::Semi(e) => e,
+                        _ => return miss,
+                    }
+                } else {
+                    return miss;
+                }
+            }
+            _ => arm.body,
+        };
+        let E::If(cond, then, None) = body.kind else {
+            return miss;
+        };
+        // assert_eq panics on `!(l == r)`, assert_ne on `l == r` or
+        // `!(l != r)` depending on the macro version. The assertion is the
+        // negation of the panic condition either way.
+        let (cmp, invert) = match cond.kind {
+            E::Unary(UnOp::Not, inner) => (inner, false),
+            _ => (cond, true),
+        };
+        let E::Binary(op, bl, br) = cmp.kind else {
+            return miss;
+        };
+        let operator = match (op.node, invert) {
+            (hir::BinOpKind::Eq, false) | (hir::BinOpKind::Ne, true) => "==",
+            (hir::BinOpKind::Ne, false) | (hir::BinOpKind::Eq, true) => "!=",
+            _ => return miss,
+        };
+        let deref_of = |e: &'tcx Expr<'tcx>, key: hir::HirId| {
+            let E::Unary(UnOp::Deref, inner) = e.kind else {
+                return false;
+            };
+            let E::Path(ref path) = inner.kind else {
+                return false;
+            };
+            matches!(
+                self.check.qpath_res(path, inner.hir_id),
+                Res::Local(id) if id == key
+            )
+        };
+        if !((deref_of(bl, kl) && deref_of(br, kr)) || (deref_of(bl, kr) && deref_of(br, kl))) {
+            return miss;
+        }
+        let mut scan = PanicAssertScan {
+            tcx: self.tcx,
+            check: &self.check,
+            found: false,
+        };
+        intravisit::walk_expr(&mut scan, then);
+        if !scan.found {
+            return miss;
+        }
+        for operand in [left, right] {
+            let ty = self.check.expr_ty_adjusted(operand);
+            if !ty.is_primitive() && !ty.is_str() {
+                return miss;
+            }
+        }
+        Ok(Some(format!(
+            "{{ assert ({} {} {}) }}",
+            self.expr(left)?,
+            operator,
+            self.expr(right)?
+        )))
+    }
+
     // A ref mut binding on a local enum matched by value cannot write
     // through in Blood, because the payload is copied. The exact rewrite is
     // a functional reconstruction: copy the payload, run the arm against the
@@ -1947,6 +2066,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.expr(value)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                if let Some(assertion) = self.assert_macro_comparison(head, arms)? {
+                    return Ok(assertion);
+                }
                 if arms.iter().any(|arm| match arm.pat.kind {
                     PatKind::Range(..) => true,
                     PatKind::Or(parts) => {
@@ -2100,6 +2222,27 @@ impl<'tcx> intravisit::Visitor<'tcx> for KeyUseScan<'_, 'tcx> {
             && matches!(
                 self.check.qpath_res(path, e.hir_id),
                 Res::Local(id) if id == self.key
+            )
+        {
+            self.found = true;
+        }
+        intravisit::walk_expr(self, e);
+    }
+}
+
+struct PanicAssertScan<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    check: &'a Checked<'tcx>,
+    found: bool,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for PanicAssertScan<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        if let E::Call(fun, _) = e.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && matches!(
+                self.tcx.def_path_str(id).as_str(),
+                "core::panicking::panic_assert_failed" | "core::panicking::assert_failed"
             )
         {
             self.found = true;

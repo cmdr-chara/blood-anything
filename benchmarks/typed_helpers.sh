@@ -340,3 +340,11 @@ cp benchmarks/typed_texts.rs "$probe/src/"
   sed -n '/^macro_rules! impl_kmeans/,/^}/p; /^impl_kmeans!/p' "$rust/general/kmeans.rs" | sed 's/^            fn recompute/            pub fn recompute/'
   echo '}'
 } > "$probe/src/text_helpers.rs"
+
+# Private bodies guarded by assertion macros.
+cp benchmarks/typed_asserts.rs "$probe/src/"
+{
+  sed -n '/^const AES_WORD_SIZE:/p; /^fn bytes_to_word(/,/^}/p' "$src/Rust/src/ciphers/aes.rs" | sed 's/^fn/pub fn/'
+  sed -n '/^const U8BITS:/p; /^fn h2b(/,/^}/p' "$src/Rust/src/hashing/sha3.rs" | sed 's/^fn/pub fn/'
+  sed -n '/^fn add_then_div(/,/^}/p' "$src/itertools/src/tuple_impl.rs" | sed 's/^fn/pub fn/'
+} > "$probe/src/assert_helpers.rs"

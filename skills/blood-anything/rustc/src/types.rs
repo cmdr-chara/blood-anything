@@ -187,6 +187,9 @@ impl<'tcx> Types<'tcx> {
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
+                if def.is_phantom_data() {
+                    return true;
+                }
                 if tcx.is_lang_item(id, crate::LangItem::Option) {
                     return self.cloneable_data_at(args.type_at(0), depth + 1);
                 }

@@ -314,3 +314,34 @@ pub fn mutable<'a>(x: &'a mut u32) -> Option<&'a mut u32> { Some(x) }
         self.assertEqual(items["Store_word_at"]["todo"], "escaping borrow")
         self.assertEqual(items["mutable"]["todo"], "escaping borrow")
         self.assertIsNotNone(items["same_word"]["todo"])
+
+    def test_phantom_data_does_not_block_immutable_snapshots(self):
+        source = self.root / "phantom_snapshot.rs"
+        source.write_text(r'''
+use std::marker::PhantomData;
+pub struct Marker;
+pub struct Image {
+    data: Vec<u32>,
+    phantom: PhantomData<Marker>,
+}
+pub enum Dynamic { Image(Image), Empty }
+impl Dynamic {
+    pub fn as_image(&self) -> Option<&Image> {
+        match self { Dynamic::Image(image) => Some(image), Dynamic::Empty => None }
+    }
+}
+pub fn probe(x: u32) -> u32 {
+    let dynamic = Dynamic::Image(Image {
+        data: vec![x, x.wrapping_add(1)],
+        phantom: PhantomData,
+    });
+    dynamic.as_image().map(|image| image.data[0] + image.data.len() as u32).unwrap_or(0)
+}
+''')
+        report, items = self.translate(
+            source, self.root / "verify-port", "--verify", "--count", "32"
+        )
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertIsNone(items["Dynamic_as_image"]["todo"])
