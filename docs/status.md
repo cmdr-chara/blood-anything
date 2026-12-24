@@ -19,14 +19,14 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 40.96% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,953 bodies (59.04%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 41.19% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,938 bodies (58.81%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 629 | 708 | 47.05% |
-| imageproc | 504 | 164 | 340 | 32.54% |
+| Rust | 1,337 | 643 | 694 | 48.09% |
+| imageproc | 504 | 165 | 339 | 32.74% |
 | itertools | 914 | 128 | 786 | 14.00% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
@@ -35,7 +35,7 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | json | 1,009 | 297 | 712 | 29.44% |
 | image | 1,441 | 417 | 1,024 | 28.94% |
 | libm | 1,033 | 1,017 | 16 | 98.45% |
-| **Total** | **6,696** | **2,743** | **3,953** | **40.96%** |
+| **Total** | **6,696** | **2,758** | **3,938** | **41.19%** |
 
 The report lists 703 local specializations under `instances`. The driver emitted 219 of them and recorded a TODO for 484. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
@@ -80,6 +80,8 @@ The [move probes](../benchmarks/affine_oracle.rs) cover 23 `itertools` construct
 The [hash probes](../benchmarks/std_cmp/hash_probe.rs) copy the 19 TheAlgorithms/Rust functions that use `HashMap` or `HashSet` and compare 520 results. Keys are limited to scalars, text and tuples of them. Struct keys and anything that exposes iteration order stay TODOs.
 
 Mutable methods run through `Box` and `Option<Box>` by moving the content out and restoring it on every structured exit. Direct field writes through a box, returned borrows and arguments that read the same box stay TODOs.
+
+`f64` trigonometric, hyperbolic, exponential and logarithm methods call the platform libm through a `BaFfi` extern service, as Rust std does. Results are compared bit for bit on the same system; the sign of a NaN produced by combining several NaNs can differ. The `f32` versions stay TODOs.
 
 The derived equality tests compare 54 results from the private tic-tac-toe win check on 18 boards for both players and the blank marker. The driver uses rustc structural equality for fieldless enums and preserves custom equality as a TODO.
 
