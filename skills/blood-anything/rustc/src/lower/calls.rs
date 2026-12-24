@@ -1300,6 +1300,44 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.option_method(e, receiver, name, arg, None);
         }
+        let core = tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
+        if option && core && name == "take" && args.is_empty() {
+            let ty = self.check.expr_ty(receiver).peel_refs();
+            let mut place = receiver;
+            while let E::Field(base, _) = place.kind {
+                place = base;
+            }
+            if !matches!(place.kind, E::Path(_)) || !self.plain_copy_data(ty) {
+                return Err("Option::take on a computed place or owned payload".into());
+            }
+            let taken = self.unique_local(format!("baTaken{}", e.hir_id.local_id.as_u32()));
+            let place = self.expr(receiver)?;
+            let ty = self.ty(ty)?;
+            return Ok(block(&[
+                format!("let {taken}: {ty} = {place}"),
+                format!("{place} = {ty}.None"),
+                taken,
+            ]));
+        }
+        if core
+            && name == "then_some"
+            && self.check.expr_ty(receiver).is_bool()
+            && let [value] = args
+        {
+            let output = self.check.expr_ty(e);
+            if !self.plain_copy_data(output) || self.program.types.borrowed(output) {
+                return Err("then_some payload".into());
+            }
+            // Rust evaluates the payload even when the condition is false.
+            let n = e.hir_id.local_id.as_u32();
+            let [test, some] = ["baTest", "baThen"].map(|x| self.unique_local(format!("{x}{n}")));
+            let ty = self.ty(output)?;
+            return Ok(block(&[
+                format!("let {test}: bool = {}", self.expr(receiver)?),
+                format!("let {some}: {ty} = {ty}.Some({})", self.expr(value)?),
+                format!("if {test} {{ {some} }} else {{ {ty}.None }}"),
+            ]));
+        }
         if option
             && name == "map_or"
             && let [default, callback] = args
@@ -1446,9 +1484,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let inherent =
             text && tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
-        if inherent && name == "trim" && args.is_empty() {
+        if inherent && args.is_empty() && matches!(name, "trim" | "trim_start" | "trim_end") {
             self.program.types.helpers.borrow_mut().insert("baTrim");
-            return Ok(format!("baTrim({})", self.expr(receiver)?));
+            let text = self.expr(receiver)?;
+            if name == "trim" {
+                return Ok(format!("baTrim({text})"));
+            }
+            let copy = self.unique_local(format!("baTrimmed{}", e.hir_id.local_id.as_u32()));
+            let range = if name == "trim_start" {
+                format!("baTrimStart({copy})..")
+            } else {
+                format!("0..baTrimEnd({copy})")
+            };
+            return Ok(block(&[
+                format!("let {copy}: str = ({text}).clone()"),
+                format!("({copy}[{range}]).clone()"),
+            ]));
         }
         if inherent
             && name == "split_once"

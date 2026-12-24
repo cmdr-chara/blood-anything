@@ -32,6 +32,9 @@ done
   sed -n '/^fn start_positions(/,/^}/p' "$src"/imageproc/src/haar.rs
   sed -n '/^fn index(/,/^}/p' "$src"/Rust/src/big_integer/fast_factorial.rs
   sed -n '/^fn floor(/,/^}/p' "$src"/Rust/src/math/trial_division.rs
+  sed -n '/^fn center_data(/,/^}/p' "$src"/Rust/src/machine_learning/principal_component_analysis.rs
+  sed -n '/^fn extract_remaining_primes(/,/^}/p' "$src"/Rust/src/math/sieve_of_eratosthenes.rs
+  sed -n '/^fn find_full_matches(/,/^}/p' "$src"/Rust/src/string/z_algorithm.rs
   sed -n '/^fn dp_fits_u64(/,/^}/p' "$src"/imageproc/src/seam_carving.rs
   echo 'impl Projection {'
   sed -n '/^    fn map_projective(/,/^    }/p; /^    fn map_affine(/,/^    }/p; /^    fn map_translation(/,/^    }/p' "$src"/imageproc/src/geometric_transformations.rs

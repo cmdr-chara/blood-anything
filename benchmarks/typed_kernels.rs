@@ -1,7 +1,8 @@
 // Compare libm kernels, enum pairs and matrix products through the original code.
 use crate::typed_floats::original::{
-    HogOptions, HogSpec, N, Projection as Matrix, TransformationClass, checked_binomial,
-    dp_fits_u64, floor, index, start_positions,
+    HogOptions, HogSpec, N, Projection as Matrix, TransformationClass, center_data,
+    checked_binomial, dp_fits_u64, extract_remaining_primes, find_full_matches, floor, index,
+    start_positions,
 };
 use image::flat::NormalForm;
 use libm::support::{HInt, Int};
@@ -523,6 +524,54 @@ pub fn algorithms() {
                     get_nth_frizzy(base, n)
                 )
             );
+        }
+    }
+    let mut collected = 0;
+    let mut list = |call: String, ty: &str, values: Vec<usize>| {
+        println!(
+            "    let collected{collected}: Vec<u64> = {call}\n    let expected{collected}: {ty} = {values:?}\n    assert collected{collected} == expected{collected}"
+        );
+        collected += 1;
+    };
+    for sieve in [
+        vec![],
+        vec![true],
+        vec![false, false, true, true, false, true],
+        vec![false; 4],
+    ] {
+        for start in 0..=sieve.len() {
+            let call = format!("extract_remaining_primes({sieve:?}, {start})");
+            list(call, "Vec<u64>", extract_remaining_primes(&sieve, start));
+        }
+    }
+    for z in [vec![], vec![3], vec![0, 3, 1, 3, 3], vec![0, 0, 2]] {
+        for size in 0..4 {
+            let call = format!("find_full_matches({z:?}, {size})");
+            list(call, "Vec<u64>", find_full_matches(&z, size));
+        }
+    }
+    for (case, (data, means)) in [
+        (vec![], vec![1.0]),
+        (vec![vec![]], vec![1.0]),
+        (vec![vec![1.5, -2.0], vec![0.1, 1e300]], vec![0.2, -1e300]),
+        (vec![vec![1.0, 2.0, 3.0], vec![4.0]], vec![0.5, 0.25]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows = center_data(&data, &means);
+        println!(
+            "    let centered{case}: Vec<Vec<f64>> = center_data({data:?}, {means:?})\n    assert centered{case}.len() == {}",
+            rows.len()
+        );
+        for (i, row) in rows.iter().enumerate() {
+            println!("    assert centered{case}[{i}].len() == {}", row.len());
+            for (j, value) in row.iter().enumerate() {
+                println!(
+                    "    assert centered{case}[{i}][{j}].to_bits() == {}",
+                    value.to_bits()
+                );
+            }
         }
     }
     for p in [2, 3, 5, 7, 97] {

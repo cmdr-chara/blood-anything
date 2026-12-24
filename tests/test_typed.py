@@ -179,6 +179,52 @@ test "splitting text" {
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_option_take_filter_map_and_text_slices(self):
+        source = self.root / "kept.rs"
+        source.write_text("""
+use std::cell::Cell;
+pub struct S { pub o: Option<i64> }
+pub struct W { pub at: std::ops::Range<usize>, pub text: String }
+pub fn taken(x: Option<i64>) -> i64 { let mut o = x; let a = o.take(); let b = o.take(); a.unwrap_or(-1) * 10 + b.unwrap_or(-7) }
+pub fn field(s: &mut S) -> Option<i64> { s.o.take() }
+pub fn then(b: bool, n: &mut i64) -> Option<i64> { b.then_some({ *n += 1; *n }) }
+pub fn start(s: &str) -> &str { s.trim_start() }
+pub fn end(s: &str) -> usize { s.trim_end().len() }
+pub fn kept(v: &[i64]) -> Vec<i64> { let mut n = 0; v.iter().filter_map(|x| { n += *x; (n > 2).then_some(n * 2) }).collect() }
+pub fn cut(s: &str, a: usize, b: usize) -> usize { let p = &s[a + 1..b]; p.len() * 10 + s[..a].len() }
+pub fn grown(s: &mut String, a: usize) -> String { let p = s[a..].to_owned(); s.push('z'); p }
+pub fn built(v: &[&str]) -> Vec<W> { v.iter().enumerate().map(|(i, s)| W { at: i..i + s.len(), text: s.to_string() }).collect() }
+pub fn cells(v: &[i64]) -> Vec<Cell<i64>> { v.iter().map(|x| Cell::new(*x)).collect() }
+""")
+        port = self.root / "port"
+        _, functions = self.translate(source, port)
+        for name, function in functions.items():
+            self.assertEqual(bool(function["todo"]), name == "cells", name)
+        # Expected values come from running the same Rust source.
+        (port / "kept_test.blood").write_text("""namespace baport
+test "taking and keeping" {
+    assert taken(.Some(4)) == 33 && taken(.None) == -17
+    let s: S = S { o: .Some(5) }
+    assert field(mut s) == .Some(5)
+    assert s.o.is_none()
+    let n: i64 = 1
+    assert then(false, mut n).is_none()
+    assert n == 2
+    assert then(true, mut n) == .Some(3)
+    assert start("\\u{3000} a ") == "a " && end(" a\\u{a0} ") == 2
+    let k: Vec<i64> = kept([1, 1, 1, -2, 5])
+    assert k.len() == 2 && k[0] == 6 && k[1] == 12
+    assert cut("abcdef", 1, 4) == 21
+    let t: str = "abc".clone()
+    assert grown(mut t, 1) == "bc"
+    assert t == "abcz"
+    let w: Vec<W> = built(["ab", "c"])
+    assert w.len() == 2 && w[0].at == (0, 2) && w[1].at == (1, 2) && w[1].text == "c"
+}
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_refmut_writeback_rejects_alias_escape(self):
         source = self.root / "writeback_bad.rs"
         source.write_text("""
@@ -2262,7 +2308,7 @@ pub fn recursive(n: u32) -> u32 { children::<u8>(n as usize).len() as u32 }
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertCountEqual(report["verified_symbols"], ["unicode", "order", "values"])
         self.assertEqual(report["verified_samples"], 96)
-        self.assertEqual(items["nested"]["todo"], "collect element")
+        self.assertIsNone(items["nested"]["todo"])
         self.assertIn("is_alphabetic", items["unsupported"]["todo"])
         self.assertIsNone(items["other"]["todo"])
         self.assertEqual(items["children"]["todo"], "recursive generic vector capacity")

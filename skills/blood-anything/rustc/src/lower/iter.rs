@@ -482,6 +482,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                         *item = format!("baMapped{}", x.hir_id.local_id.as_u32());
                         steps.push(format!("let {item} = {mapped}"));
                     }
+                    ("filter_map", [f]) => {
+                        let ty::Closure(_, parts) = self.check.expr_ty(f).kind() else {
+                            return Err("filter_map callback".into());
+                        };
+                        let found = parts.as_closure().sig().output().skip_binder();
+                        if !self.plain_copy_data(found) || self.program.types.borrowed(found) {
+                            return Err("filter_map item".into());
+                        }
+                        let kept =
+                            self.unique_local(format!("baKept{}", x.hir_id.local_id.as_u32()));
+                        let some = self.unique_local(format!("{kept}Some"));
+                        let result = self.closure(f, &[item], setup)?;
+                        let ty = self.ty(found)?;
+                        steps.push(format!("let {kept}Option: {ty} = {result}"));
+                        steps.push(format!(
+                            "let {kept} = match {kept}Option {{ .Some({some}) => {some}, .None => continue }}"
+                        ));
+                        *item = kept;
+                    }
                     ("flatten", []) => {
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let inner = recv_item(self.tcx, env, self.check.expr_ty(recv))
@@ -511,7 +530,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let count = format!("baEnumerate{n}");
                         let pair = format!("baEnumerated{n}");
                         setup.push(format!("let {count}: u64 = 0"));
-                        steps.push(format!("let {pair} = ({count}, {item})"));
+                        // A pair owns its text, while the loop only lends it.
+                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                        let text = recv_item(self.tcx, env, self.check.expr_ty(recv))
+                            .is_some_and(|ty| ty.peel_refs().is_str());
+                        let value = if text {
+                            format!("({item}).clone()")
+                        } else {
+                            item.clone()
+                        };
+                        steps.push(format!("let {pair} = ({count}, {value})"));
                         // Advance before downstream adapters, even if one rejects the pair.
                         steps.push(format!("{count} += 1"));
                         *item = pair;
@@ -828,12 +856,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                         format!("std.text.push_scalar(mut {acc}, {item})"),
                     )
                 } else if self.tcx.is_diagnostic_item(sym::Vec, def.did()) {
-                    // Blood push copies the value. Restrict it to alias-free scalars.
+                    // Blood push copies scalars. Other elements must be plain
+                    // data to clone, or values a closure has just built.
                     let element = args.type_at(0);
-                    if !element.is_numeric() && !element.is_bool() && !element.is_char() {
+                    let scalar = element.is_numeric() || element.is_bool() || element.is_char();
+                    let refers = element
+                        .walk()
+                        .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()));
+                    let fresh = matches!(recv.kind, E::MethodCall(path, _, [f], _)
+                        if path.ident.name.as_str() == "map" && matches!(f.kind, E::Closure(_)));
+                    if scalar {
+                        ("[]".into(), format!("{acc}.push({item})"))
+                    } else if refers || element.has_non_region_param() {
+                        return Err("collect element".into());
+                    } else if self.plain_copy_data(element) {
+                        ("[]".into(), format!("{acc}.push(({item}).clone())"))
+                    } else if fresh
+                        && element
+                            .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+                    {
+                        ("[]".into(), format!("{acc}.push({item})"))
+                    } else {
                         return Err("collect element".into());
                     }
-                    ("[]".into(), format!("{acc}.push({item})"))
                 } else {
                     return Err("collect target".into());
                 }

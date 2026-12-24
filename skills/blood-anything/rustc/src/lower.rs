@@ -402,7 +402,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     !field_ty.has_non_region_param() && self.plain_copy_data_at(field_ty, depth + 1)
                 })
             }
-            ty::Adt(def, _) => Some(def.did()) == self.tcx.lang_items().ordering_enum(),
+            ty::Adt(def, _) => {
+                Some(def.did()) == self.tcx.lang_items().ordering_enum()
+                    || self.program.types.integer_range(ty)
+            }
             _ => ty.is_primitive() || ty.is_str(),
         }
     }
@@ -1064,11 +1067,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn partial_slice(&mut self, base: &'tcx Expr<'tcx>, index: &'tcx Expr<'tcx>) -> Code {
+        let ty = self.check.expr_ty(base).peel_refs();
+        let text = ty.is_str()
+            || ty
+                .ty_adt_def()
+                .is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String));
         let element = match self.check.expr_ty(base).peel_refs().kind() {
             ty::Slice(element) | ty::Array(element, _) => *element,
             ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
                 args.type_at(0)
             }
+            _ if text => self.tcx.types.u8,
             _ => return Err("unsupported slice base".into()),
         };
         if !element.is_primitive() && !matches!(element.kind(), ty::Param(_)) {
