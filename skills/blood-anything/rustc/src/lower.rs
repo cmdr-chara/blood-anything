@@ -22,6 +22,30 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 pub use traits::Operation;
 
+#[derive(Clone, Copy, PartialEq)]
+pub enum FmtCtor {
+    Display,
+    Debug,
+    Usize,
+}
+
+pub enum FmtToken {
+    Lit(String),
+    Hole {
+        position: u16,
+        spec: Option<FmtSpec>,
+    },
+}
+
+#[derive(Default)]
+pub struct FmtSpec {
+    pub fill: u32,
+    pub align: u8,
+    pub sign_plus: bool,
+    pub zero_pad: bool,
+    pub width: Option<(bool, u16)>,
+}
+
 // Typeck results describe the generic HIR. Rebind type-bearing queries
 // using the same rustc arguments that instantiated the signature.
 struct Checked<'tcx> {
@@ -966,9 +990,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // length-prefixed literal chunks (lengths 1..=191), holes as byte 192 in
     // argument order, terminated by 0. Anything else — explicit indices,
     // width or precision spec bytes — is not a simple template.
-    fn fmt_template(bytes: &[u8]) -> Option<Vec<Option<String>>> {
+    // One template hole: the args-array position plus the format spec, when
+    // the hole carries one. Counts are (indirect, value): indirect counts
+    // index into the args array as usize arguments.
+    // The encoding is the compiler's binary template: literal chunks are a
+    // length byte below 0x80 (or 0x80 plus a u16 length) followed by UTF-8,
+    // holes start at 0xC0 with option bits for a flags word, width,
+    // precision and explicit position, and a zero byte terminates.
+    fn fmt_template(bytes: &[u8]) -> Option<Vec<FmtToken>> {
         let mut tokens = Vec::new();
         let mut at = 0;
+        let mut implicit = 0u16;
         while at < bytes.len() {
             let byte = bytes[at];
             if byte == 0 {
@@ -978,22 +1010,91 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     None
                 };
             }
-            if byte == 192 {
-                tokens.push(None);
+            if byte < 0x80 {
+                let len = byte as usize;
                 at += 1;
+                if at + len > bytes.len() {
+                    return None;
+                }
+                let piece = std::str::from_utf8(&bytes[at..at + len]).ok()?;
+                tokens.push(FmtToken::Lit(piece.to_string()));
+                at += len;
                 continue;
             }
-            if byte > 191 {
+            if byte == 0x80 {
+                if at + 2 >= bytes.len() {
+                    return None;
+                }
+                let len = u16::from_le_bytes([bytes[at + 1], bytes[at + 2]]) as usize;
+                at += 3;
+                if len == 0 || at + len > bytes.len() {
+                    return None;
+                }
+                let piece = std::str::from_utf8(&bytes[at..at + len]).ok()?;
+                tokens.push(FmtToken::Lit(piece.to_string()));
+                at += len;
+                continue;
+            }
+            if byte < 0xC0 {
                 return None;
             }
-            let len = byte as usize;
             at += 1;
-            if at + len > bytes.len() {
+            let bits = byte - 0xC0;
+            let mut spec = FmtSpec::default();
+            let mut has_spec = false;
+            if bits & 1 != 0 {
+                if at + 4 > bytes.len() {
+                    return None;
+                }
+                let flags =
+                    u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+                at += 4;
+                let fill = flags & 0x1F_FFFF;
+                if fill > 0x10FFFF || (0xD800..0xE000).contains(&fill) {
+                    return None;
+                }
+                spec.fill = fill;
+                spec.sign_plus = flags & (1 << 21) != 0;
+                spec.zero_pad = flags & (1 << 24) != 0;
+                // Alternate, debug-hex and an explicit minus sign change the
+                // text in ways this lowering does not reproduce.
+                if flags & (1 << 22 | 1 << 23 | 1 << 25 | 1 << 26) != 0 {
+                    return None;
+                }
+                spec.align = ((flags >> 29) & 3) as u8;
+                has_spec = true;
+            }
+            if bits & 2 != 0 {
+                if at + 2 > bytes.len() {
+                    return None;
+                }
+                spec.width = Some((
+                    bits & 16 != 0,
+                    u16::from_le_bytes([bytes[at], bytes[at + 1]]),
+                ));
+                at += 2;
+                has_spec = true;
+            }
+            if bits & 4 != 0 {
+                // Precision applies to floats and string truncation: neither
+                // is byte-exact in this lowering yet.
                 return None;
             }
-            let piece = std::str::from_utf8(&bytes[at..at + len]).ok()?;
-            tokens.push(Some(piece.to_string()));
-            at += len;
+            let position = if bits & 8 != 0 {
+                if at + 2 > bytes.len() {
+                    return None;
+                }
+                let pos = u16::from_le_bytes([bytes[at], bytes[at + 1]]);
+                at += 2;
+                pos
+            } else {
+                implicit
+            };
+            implicit = position + 1;
+            tokens.push(FmtToken::Hole {
+                position,
+                spec: if has_spec { Some(spec) } else { None },
+            });
         }
         None
     }
@@ -1025,12 +1126,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     fn fmt_parse_write(
         &self,
         e: &'tcx Expr<'tcx>,
-    ) -> Option<(Vec<Result<String, usize>>, Vec<&'tcx Expr<'tcx>>)> {
+    ) -> Option<(Vec<FmtToken>, Vec<FmtCtor>, Vec<&'tcx Expr<'tcx>>)> {
         struct Scan<'a, 'tcx> {
             check: &'a Checked<'tcx>,
             tcx: TyCtxt<'tcx>,
             template: Option<Vec<u8>>,
-            args: Vec<&'tcx Expr<'tcx>>,
+            args: Vec<(FmtCtor, &'tcx Expr<'tcx>)>,
             tuple: Vec<&'tcx Expr<'tcx>>,
             strs: Vec<String>,
             bad: bool,
@@ -1038,36 +1139,66 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
             fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
                 match e.kind {
-                    E::Lit(lit) if let LitKind::ByteStr(ref bytes, ..) = lit.node => {
-                        if self.template.is_some() {
-                            self.bad = true;
-                        }
-                        self.template = Some(bytes.as_byte_str().to_vec());
-                    }
                     E::Lit(lit) if let LitKind::Str(sym, ..) = lit.node => {
                         self.strs.push(sym.as_str().to_string());
                     }
                     E::Tup(items)
-                        if !items.is_empty()
+                        if self.tuple.is_empty()
+                            && !items.is_empty()
                             && items.iter().all(|item| matches!(item.kind, E::AddrOf(..))) =>
                     {
+                        // The outermost operand tuple, first in pre-order.
+                        // Its elements hold nested expansions, so only this
+                        // one is recorded.
                         for item in items {
                             let E::AddrOf(_, _, inner) = item.kind else {
                                 unreachable!()
                             };
                             self.tuple.push(inner);
                         }
+                        return;
                     }
                     E::Call(fun, args) => {
                         if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() {
                             let path = self.tcx.def_path_str(id);
+                            if path.contains("fmt::Arguments") && path.ends_with("::new") {
+                                // The template is the direct first argument;
+                                // nested expansions carry their own and are
+                                // never reached here.
+                                if self.template.is_none()
+                                    && let Some(first) = args.first()
+                                    && let E::Lit(lit) = first.kind
+                                    && let LitKind::ByteStr(ref bytes, ..) = lit.node
+                                {
+                                    self.template = Some(bytes.as_byte_str().to_vec());
+                                }
+                                // The constructors live in the remaining
+                                // arguments; the template itself is inert.
+                                for rest in &args[1..] {
+                                    self.visit_expr(rest);
+                                }
+                                return;
+                            }
                             if path.contains("fmt::rt::Argument") {
                                 let name = self.tcx.item_name(id);
-                                if name.as_str() != "new_display" {
+                                let ctor = match name.as_str() {
+                                    "new_display" => FmtCtor::Display,
+                                    "new_debug" => FmtCtor::Debug,
+                                    "from_usize" => FmtCtor::Usize,
+                                    _ => {
+                                        self.bad = true;
+                                        return;
+                                    }
+                                };
+                                if let [arg] = args {
+                                    self.args.push((ctor, arg));
+                                } else {
                                     self.bad = true;
-                                } else if let [arg] = args {
-                                    self.args.push(arg);
                                 }
+                                // Do not descend into the operand: nested
+                                // format expansions inside it have their own
+                                // template, tuple and constructors.
+                                return;
                             }
                         }
                     }
@@ -1094,99 +1225,143 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             // A hole-free template is a single literal: `Arguments::from_str`.
             None if scan.args.is_empty() => match scan.strs.as_slice() {
                 [] => vec![],
-                [piece] => vec![Some(piece.clone())],
+                [piece] => vec![FmtToken::Lit(piece.clone())],
                 _ => return None,
             },
             None => return None,
         };
-        let holes = template.iter().filter(|t| t.is_none()).count();
-        if holes != scan.args.len() {
+        if scan.args.is_empty() && template.iter().any(|t| matches!(t, FmtToken::Hole { .. })) {
             return None;
         }
         // The macro borrows operands inline, or stores them in a tuple and
-        // reads its fields. The tuple keeps evaluation order, while the reads
-        // follow the holes: "{1}{0}" reads the second operand first.
-        let (order, operands) = if scan
+        // reads its fields. The tuple keeps evaluation order; the holes name
+        // args-array positions directly, so reuse and reordering cost nothing.
+        let ctors: Vec<FmtCtor> = scan.args.iter().map(|(ctor, _)| *ctor).collect();
+        let operands: Vec<&'tcx Expr<'tcx>> = if scan
             .args
             .iter()
-            .all(|arg| matches!(arg.kind, E::AddrOf(..)))
+            .all(|(_, arg)| matches!(arg.kind, E::AddrOf(..)))
         {
-            let operands = scan
-                .args
+            scan.args
                 .iter()
-                .map(|arg| match arg.kind {
+                .map(|(_, arg)| match arg.kind {
                     E::AddrOf(_, _, inner) => inner,
                     _ => unreachable!(),
                 })
-                .collect::<Vec<_>>();
-            ((0..operands.len()).collect::<Vec<_>>(), operands)
+                .collect()
         } else {
             let order = scan
                 .args
                 .iter()
-                .map(|arg| match arg.kind {
+                .map(|(_, arg)| match arg.kind {
                     E::Field(_, name) => name.as_str().parse().ok(),
                     _ => None,
                 })
                 .collect::<Option<Vec<usize>>>()?;
-            if scan.tuple.len() != order.len() || order.iter().any(|at| *at >= order.len()) {
+            if scan.tuple.len() < order.iter().max().map(|m| m + 1).unwrap_or(0) {
                 return None;
             }
-            (order, scan.tuple)
+            order.into_iter().map(|at| scan.tuple[at]).collect()
         };
-        let mut holes = order.into_iter();
-        let tokens = template
-            .into_iter()
-            .map(|token| match token {
-                Some(piece) => Some(Ok(piece)),
-                None => holes.next().map(Err),
-            })
-            .collect::<Option<Vec<_>>>()?;
-        Some((tokens, operands))
+        if operands.len() != ctors.len() {
+            return None;
+        }
+        // Validate hole positions and constructor roles: usize constructors
+        // feed widths only, never holes.
+        for token in &template {
+            if let FmtToken::Hole { position, spec } = token {
+                let at = *position as usize;
+                if at >= ctors.len() || ctors[at] == FmtCtor::Usize {
+                    return None;
+                }
+                if let Some(spec) = spec
+                    && let Some((true, width_at)) = spec.width
+                {
+                    let at = width_at as usize;
+                    if at >= ctors.len() || ctors[at] != FmtCtor::Usize {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some((template, ctors, operands))
     }
 
-    // Render one simple `{}` argument: text passes through, integers use the
-    // decimal push primitives (byte-identical to Rust for every value), bool
-    // branches. Anything else — floats, char, hex — is not simple.
+    // Render the holes of one template. Operands are bound once in order
+    // before any literal is written, exactly like the macro evaluates them;
+    // holes then reference the bound text by position, so reuse and
+    // reordering cannot duplicate side effects.
     fn fmt_emit(
         &mut self,
         buf: &str,
-        tokens: &[Result<String, usize>],
+        tokens: &[FmtToken],
+        ctors: Vec<FmtCtor>,
         values: Vec<&'tcx Expr<'tcx>>,
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
-        // Rust evaluates every argument once, in order, before any literal is
-        // written. Bind them upfront so interleaving with the pushes cannot
-        // reorder side effects.
-        let mut bound = Vec::new();
+        let mut bound: Vec<(ty::Ty<'tcx>, String, &'tcx Expr<'tcx>)> = Vec::new();
         for (index, value) in values.into_iter().enumerate() {
             let ty = self.check.expr_ty_adjusted(value).peel_refs();
-            let simple = Self::fmt_repeatable(value);
-            let text = if simple {
+            let text = if Self::fmt_repeatable(value) {
                 self.expr(value)?
             } else {
                 let name = self.unique_local(format!("baFmtArg{index}"));
                 let init = self.expr(value)?;
-                lines.push(format!("let {name} = {init}"));
+                let annotated = self.ty(ty)?;
+                lines.push(format!("let {name}: {annotated} = {init}"));
                 name
             };
             bound.push((ty, text, value));
         }
         for token in tokens {
             match token {
-                Ok(piece) => {
+                FmtToken::Lit(piece) => {
                     if piece.is_empty() {
                         continue;
                     }
                     lines.push(format!("{buf}.push(\"{}\")", Self::fmt_escape(piece)))
                 }
-                Err(at) => {
-                    let (ty, text, arg) = bound.get(*at).ok_or("fmt hole count")?;
-                    self.fmt_push_typed(buf, *ty, text.clone(), arg, lines)?;
+                FmtToken::Hole { position, spec } => {
+                    let at = *position as usize;
+                    let (ty, text, arg) = bound.get(at).ok_or("fmt hole count")?;
+                    let debug = ctors.get(at) == Some(&FmtCtor::Debug);
+                    self.fmt_push_typed(
+                        buf,
+                        *ty,
+                        text.clone(),
+                        arg,
+                        spec.as_ref(),
+                        debug,
+                        &ctors,
+                        &bound,
+                        lines,
+                    )?;
                 }
             }
         }
         Ok(())
+    }
+
+    // Width value emission: literals are plain constants, indirect counts
+    // read the bound usize operand (already evaluated once in order).
+    fn fmt_width(
+        &mut self,
+        spec: &FmtSpec,
+        ctors: &[FmtCtor],
+        bound: &[(ty::Ty<'tcx>, String, &'tcx Expr<'tcx>)],
+    ) -> Result<String, String> {
+        let Some((indirect, value)) = spec.width else {
+            return Err("fmt width missing".into());
+        };
+        if !indirect {
+            return Ok(format!("{value}u64"));
+        }
+        let at = value as usize;
+        if ctors.get(at) != Some(&FmtCtor::Usize) {
+            return Err("fmt width source".into());
+        }
+        let (_, text, _) = bound.get(at).ok_or("fmt width count")?;
+        Ok(text.clone())
     }
 
     fn fmt_repeatable(e: &Expr<'_>) -> bool {
@@ -1203,8 +1378,25 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ty: ty::Ty<'tcx>,
         value: String,
         arg: &'tcx Expr<'tcx>,
+        spec: Option<&FmtSpec>,
+        debug: bool,
+        ctors: &[FmtCtor],
+        bound: &[(ty::Ty<'tcx>, String, &'tcx Expr<'tcx>)],
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
+        if let Some(spec) = spec {
+            return self.fmt_push_spec(buf, ty, value, arg, spec, debug, ctors, bound, lines);
+        }
+        if debug {
+            // Debug text for integers and bool is the Display text, byte for
+            // byte. Strings and chars quote and escape; floats differ.
+            if ty.is_str()
+                || matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+                || matches!(ty.kind(), ty::Char | ty::Float(..))
+            {
+                return Err("fmt debug text".into());
+            }
+        }
         if ty.is_str()
             || matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
         {
@@ -1242,21 +1434,574 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 lines.push(format!("std.text.push_i64(mut {buf}, {conv})"));
                 Ok(())
             }
-            ty::Char => {
+            ty::Char if !debug => {
                 lines.push(format!(
                     "std.text.push_char(mut {buf}, std.text.Char({value}))"
                 ));
                 Ok(())
             }
-            ty::Adt(..) => {
+            ty::Adt(..) if !debug => {
                 // A local type with a translated Display: the format hole
                 // produces exactly its Display text.
                 let text = self.fmt_display_text(arg, value)?;
                 lines.push(format!("{buf}.push({text})"));
                 Ok(())
             }
+            ty::Adt(..) if debug => {
+                // A local type with a translated Debug implementation.
+                let text = self.fmt_debug_text(arg)?;
+                lines.push(format!("{buf}.push({text})"));
+                Ok(())
+            }
             _ => Err("fmt argument type".into()),
         }
+    }
+
+    // Render a hole carrying a format spec. The content is materialized into
+    // a temporary string and then padded, which matches Rust byte for byte:
+    // fill padding treats the sign as part of the text, widths count chars,
+    // and content longer than the width is never truncated. The combinations
+    // left out — sign-aware zero padding on signed integers, center
+    // alignment — do not reduce to the padding primitives exactly.
+    fn fmt_push_spec(
+        &mut self,
+        buf: &str,
+        ty: ty::Ty<'tcx>,
+        value: String,
+        arg: &'tcx Expr<'tcx>,
+        spec: &FmtSpec,
+        debug: bool,
+        ctors: &[FmtCtor],
+        bound: &[(ty::Ty<'tcx>, String, &'tcx Expr<'tcx>)],
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if debug {
+            return Err("fmt debug spec".into());
+        }
+        let numeric = matches!(ty.kind(), ty::Uint(..) | ty::Int(..))
+            && !matches!(
+                ty.kind(),
+                ty::Uint(rustc_middle::ty::UintTy::U128) | ty::Int(rustc_middle::ty::IntTy::I128)
+            );
+        let text_kind = ty.is_str()
+            || matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+            || matches!(ty.kind(), ty::Bool | ty::Char);
+        let display_adt = !numeric && !text_kind && matches!(ty.kind(), ty::Adt(..));
+        if !numeric && !text_kind && !display_adt {
+            return Err("fmt spec type".into());
+        }
+        if display_adt {
+            // Width, fill and alignment ride on the Formatter object; an
+            // implementation writing through write!/write_str never pads.
+            // Without a width the spec is a no-op either way, so the plain
+            // Display text is exact in both cases. Anything else — padding,
+            // forwarding, unknown uses — stays TODO.
+            if spec.width.is_none() || self.fmt_spec_ignored(arg)? {
+                let text = self.fmt_display_text(arg, value)?;
+                lines.push(format!("{buf}.push({text})"));
+                return Ok(());
+            }
+            return Err("fmt spec adt".into());
+        }
+        if spec.sign_plus && !numeric {
+            return Err("fmt sign type".into());
+        }
+        // Zero padding is sign-aware in Rust: exact for unsigned integers
+        // through the pad primitive, but negative signed values move the
+        // zeros after the sign, which the primitive does not reproduce.
+        let signed = matches!(ty.kind(), ty::Int(..));
+        if spec.zero_pad && signed {
+            return Err("fmt zero signed".into());
+        }
+        if spec.zero_pad && !numeric {
+            return Err("fmt zero type".into());
+        }
+        // Center alignment distributes the padding with the odd unit on the
+        // right; emit it by hand.
+        let width = if spec.width.is_some() {
+            Some(self.fmt_width(spec, ctors, bound)?)
+        } else {
+            None
+        };
+        let fill = format!(
+            "std.text.Char({}u32)",
+            if spec.zero_pad { 48 } else { spec.fill }
+        );
+
+        // Fast path: zero-padded unsigned integers. The zero flag overrides
+        // both fill and alignment, and a plus sign precedes the zeros.
+        if spec.zero_pad {
+            let width = width.clone().ok_or("fmt zero width")?;
+            let conv = self.fmt_int_conv(ty, value)?;
+            if spec.sign_plus {
+                if matches!(spec.width, Some((true, _))) {
+                    // A dynamic width can be zero, where subtracting the sign
+                    // column would underflow.
+                    return Err("fmt zero dynamic sign".into());
+                }
+                lines.push(format!("{buf}.push(\"+\")"));
+                lines.push(format!(
+                    "std.text.push_u64_pad_start(mut {buf}, {conv}, {width} - 1u64, {fill})"
+                ));
+            } else {
+                lines.push(format!(
+                    "std.text.push_u64_pad_start(mut {buf}, {conv}, {width}, {fill})"
+                ));
+            }
+            return Ok(());
+        }
+
+        // Materialize the content.
+        let part = self.unique_local(format!("baFmtPart{}", arg.hir_id.local_id.as_u32()));
+        lines.push(format!("let {part} = \"\".clone()"));
+        if numeric {
+            if spec.sign_plus {
+                let positive = if signed {
+                    format!("if {value} >= 0 {{ {part}.push(\"+\") }}")
+                } else {
+                    format!("{part}.push(\"+\")")
+                };
+                lines.push(positive);
+            }
+            let conv = self.fmt_int_conv(ty, value.clone())?;
+            let push = if signed { "push_i64" } else { "push_u64" };
+            lines.push(format!("std.text.{push}(mut {part}, {conv})"));
+        } else if matches!(ty.kind(), ty::Bool) {
+            lines.push(format!(
+                "if {value} {{ {part}.push(\"true\") }} else {{ {part}.push(\"false\") }}"
+            ));
+        } else if matches!(ty.kind(), ty::Char) {
+            lines.push(format!(
+                "std.text.push_char(mut {part}, std.text.Char({value}))"
+            ));
+        } else if display_adt {
+            // The spec lives on the Formatter; unless the implementation
+            // only writes through the write helpers it is not applied to
+            // the text at all, so nothing may be padded here.
+            return Err("fmt spec adt".into());
+        } else {
+            lines.push(format!("{part}.push({value})"));
+        }
+
+        let Some(width) = width else {
+            lines.push(format!("{buf}.push({part})"));
+            return Ok(());
+        };
+        // Alignment: the default is right for numbers, left for text. Zero
+        // padding reaches here only for unsigned integers with an explicit
+        // alignment, where fill wins over the zero flag.
+        let align = if spec.align == 3 {
+            if numeric { 1 } else { 0 }
+        } else {
+            spec.align
+        };
+        let count = self.unique_local(format!("baFmtCount{}", arg.hir_id.local_id.as_u32()));
+        let pad = self.unique_local(format!("baFmtPad{}", arg.hir_id.local_id.as_u32()));
+        match align {
+            1 => {
+                lines.push(format!(
+                    "{{ let {count} = std.text.char_count({part}); if {width} > {count} {{ std.text.push_pad_start(mut {buf}, {part}, {width}, {fill}) }} else {{ {buf}.push({part}) }} }}"
+                ));
+            }
+            0 => {
+                lines.push(format!(
+                    "{{ let {count} = std.text.char_count({part}); if {width} > {count} {{ std.text.push_pad_end(mut {buf}, {part}, {width}, {fill}) }} else {{ {buf}.push({part}) }} }}"
+                ));
+            }
+            2 => {
+                let left = self.unique_local(format!("baFmtLeft{}", arg.hir_id.local_id.as_u32()));
+                let fillstr = format!("std.text.from_scalar({}u32)", spec.fill);
+                lines.push(format!(
+                    "{{ let {count} = std.text.char_count({part}); if {width} > {count} {{ let {pad} = {width} - {count}; let {left} = {pad} / 2u64; {buf}.push(std.text.repeat({fillstr}, {left})); {buf}.push({part}); {buf}.push(std.text.repeat({fillstr}, {pad} - {left})) }} else {{ {buf}.push({part}) }} }}"
+                ));
+            }
+            _ => return Err("fmt align".into()),
+        }
+        Ok(())
+    }
+
+    fn fmt_int_conv(&self, ty: ty::Ty<'tcx>, value: String) -> Result<String, String> {
+        match ty.kind() {
+            ty::Uint(k) if !matches!(k, rustc_middle::ty::UintTy::U128) => Ok(
+                if matches!(
+                    *k,
+                    rustc_middle::ty::UintTy::U64 | rustc_middle::ty::UintTy::Usize
+                ) {
+                    value
+                } else {
+                    format!("({value}).to_u64()")
+                },
+            ),
+            ty::Int(k) if !matches!(k, rustc_middle::ty::IntTy::I128) => Ok(
+                if matches!(
+                    *k,
+                    rustc_middle::ty::IntTy::I64 | rustc_middle::ty::IntTy::Isize
+                ) {
+                    value
+                } else {
+                    format!("({value}).to_i64()")
+                },
+            ),
+            _ => Err("fmt int type".into()),
+        }
+    }
+
+    // Emit the Debug text of one value into the buffer. Integers and bool
+    // are their Display text byte for byte; local types forward to their
+    // translated Debug implementation. Strings, chars and floats escape or
+    // round-trip differently and stay out.
+    fn fmt_debug_push(
+        &mut self,
+        buf: &str,
+        arg: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let ty = self.check.expr_ty_adjusted(arg).peel_refs();
+        if ty.is_bool() {
+            let text = self.expr(arg)?;
+            lines.push(format!(
+                "if {text} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }}"
+            ));
+            return Ok(());
+        }
+        match ty.kind() {
+            ty::Uint(..) | ty::Int(..)
+                if !matches!(
+                    ty.kind(),
+                    ty::Uint(rustc_middle::ty::UintTy::U128)
+                        | ty::Int(rustc_middle::ty::IntTy::I128)
+                ) =>
+            {
+                let text = self.expr(arg)?;
+                let conv = self.fmt_int_conv(ty, text)?;
+                let push = if matches!(ty.kind(), ty::Int(..)) {
+                    "push_i64"
+                } else {
+                    "push_u64"
+                };
+                lines.push(format!("std.text.{push}(mut {buf}, {conv})"));
+                return Ok(());
+            }
+            ty::Adt(..) => {
+                let text = self.fmt_debug_text(arg)?;
+                lines.push(format!("{buf}.push({text})"));
+                return Ok(());
+            }
+            _ => Err("fmt debug value".into()),
+        }
+    }
+
+    // Invoke the local Debug implementation of a value, like Display: the
+    // body is a text producer over the memory buffer.
+    fn fmt_debug_text(&mut self, arg: &'tcx Expr<'tcx>) -> Result<String, String> {
+        let tcx = self.tcx;
+        let tr = tcx.get_diagnostic_item(sym::Debug).ok_or("no Debug")?;
+        let fmt = tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "fmt")
+            .ok_or("no fmt")?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let recv = self.check.expr_ty_adjusted(arg).peel_refs();
+        if recv.is_ref() || recv.is_primitive() {
+            return Err("fmt debug type".into());
+        }
+        let targs = tcx.mk_args(&[recv.into()]);
+        let instance = ty::Instance::try_resolve(tcx, env, fmt.def_id, targs)
+            .ok()
+            .flatten()
+            .ok_or("fmt debug resolve")?;
+        if !instance.def_id().is_local() {
+            return Err("fmt debug nonlocal".into());
+        }
+        let key = self.call_key(instance.def_id(), instance.args)?;
+        self.invoke(key, &[arg], None)
+    }
+
+    // Lower one derived-Debug write. debug_struct_field*_finish and
+    // debug_tuple_field*_finish carry the whole record in one call; longer
+    // chains nest field() over debug_struct/debug_tuple and are peeled here.
+    // The emitted text matches the derive byte for byte: structs use
+    // `Name { x: 1, y: 2 }`, tuples `Name(1, 2)`, unit forms the bare name.
+    fn fmt_debug_write(
+        &mut self,
+        buf: &str,
+        name: &str,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        // Convenience forms on the formatter itself.
+        for prefix in ["debug_struct_field", "debug_tuple_field"] {
+            if name.starts_with(prefix) && name.ends_with("_finish") && self.fmt_param_use(receiver)
+            {
+                let tuple = prefix == "debug_tuple_field";
+                let digits = name[prefix.len()..name.len() - "_finish".len()]
+                    .parse::<usize>()
+                    .map_err(|_| "fmt debug shape")?;
+                let type_name = match args.first().map(|a| a.kind) {
+                    Some(E::Lit(lit)) if let LitKind::Str(sym, ..) = lit.node => {
+                        sym.as_str().to_string()
+                    }
+                    _ => return Err("fmt debug name".into()),
+                };
+                let mut fields: Vec<(Option<String>, &'tcx Expr<'tcx>)> = Vec::new();
+                let mut at = 1;
+                for _ in 0..digits {
+                    if tuple {
+                        let value = args.get(at).ok_or("fmt debug argc")?;
+                        fields.push((None, value));
+                        at += 1;
+                    } else {
+                        let field_name = match args.get(at).map(|a| a.kind) {
+                            Some(E::Lit(lit)) if let LitKind::Str(sym, ..) = lit.node => {
+                                sym.as_str().to_string()
+                            }
+                            _ => return Err("fmt debug field".into()),
+                        };
+                        let value = args.get(at + 1).ok_or("fmt debug argc")?;
+                        fields.push((Some(field_name), value));
+                        at += 2;
+                    }
+                }
+                return self.fmt_debug_record(buf, &type_name, tuple, &fields, lines);
+            }
+        }
+        // Longer chains nest field() over debug_struct/debug_tuple and end
+        // in finish(). Peel them back to the formatter.
+        if name == "finish" {
+            let mut fields: Vec<(Option<String>, &'tcx Expr<'tcx>)> = Vec::new();
+            let mut at = receiver;
+            loop {
+                let E::MethodCall(segment, inner, margs, _) = at.kind else {
+                    return Err("fmt debug chain".into());
+                };
+                let Some(mid) = self.check.type_dependent_def_id(at.hir_id) else {
+                    return Err("fmt debug chain resolve".into());
+                };
+                let mname = self.tcx.item_name(mid);
+                match mname.as_str() {
+                    "field" => {
+                        let (field_name, value) = if margs.len() == 2 {
+                            match margs[0].kind {
+                                E::Lit(lit) if let LitKind::Str(sym, ..) = lit.node => {
+                                    (Some(sym.as_str().to_string()), &margs[1])
+                                }
+                                _ => return Err("fmt debug field name".into()),
+                            }
+                        } else if margs.len() == 1 {
+                            (None, &margs[0])
+                        } else {
+                            return Err("fmt debug field argc".into());
+                        };
+                        fields.push((field_name, value));
+                        at = inner;
+                    }
+                    "debug_struct" | "debug_tuple" => {
+                        if !self.fmt_param_use(inner) {
+                            return Err("fmt debug base".into());
+                        }
+                        let type_name = match margs.first().map(|a| a.kind) {
+                            Some(E::Lit(lit)) if let LitKind::Str(sym, ..) = lit.node => {
+                                sym.as_str().to_string()
+                            }
+                            _ => return Err("fmt debug type name".into()),
+                        };
+                        fields.reverse();
+                        return self.fmt_debug_record(
+                            buf,
+                            &type_name,
+                            mname.as_str() == "debug_tuple",
+                            &fields,
+                            lines,
+                        );
+                    }
+                    _ => return Err("fmt debug chain method".into()),
+                }
+                let _ = segment;
+            }
+        }
+        Err("fmt debug method".into())
+    }
+
+    fn fmt_debug_record(
+        &mut self,
+        buf: &str,
+        type_name: &str,
+        tuple: bool,
+        fields: &[(Option<String>, &'tcx Expr<'tcx>)],
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if fields.is_empty() {
+            lines.push(format!("{buf}.push(\"{}\")", Self::fmt_escape(type_name)));
+            return Ok(());
+        }
+        let open = if tuple {
+            format!("{type_name}(")
+        } else {
+            format!("{type_name} {{ ")
+        };
+        lines.push(format!("{buf}.push(\"{}\")", Self::fmt_escape(&open)));
+        for (index, (field_name, value)) in fields.iter().enumerate() {
+            if index > 0 {
+                lines.push(format!("{buf}.push(\", \")"));
+            }
+            if let Some(field_name) = field_name {
+                lines.push(format!(
+                    "{buf}.push(\"{}\")",
+                    Self::fmt_escape(&format!("{field_name}: "))
+                ));
+            }
+            // The derive passes &self.x: peel the shared reference.
+            let mut inner = *value;
+            while let E::AddrOf(_, _, next) = inner.kind {
+                inner = next;
+            }
+            self.fmt_debug_push(buf, inner, lines)?;
+        }
+        let close = if tuple { ")" } else { " }" };
+        lines.push(format!("{buf}.push(\"{close}\")"));
+        Ok(())
+    }
+
+    // Width, fill and alignment on a local type are carried by the
+    // Formatter, not applied to its text: an implementation that only
+    // writes through write!/write_str never pads. Detect exactly that case
+    // by scanning the resolved Display body: every use of the formatter
+    // parameter must be the receiver of a write method. Forwarding the
+    // formatter into another fmt call, padding explicitly or any other use
+    // leaves the hole TODO.
+    fn fmt_spec_ignored(&mut self, arg: &'tcx Expr<'tcx>) -> Result<bool, String> {
+        use intravisit::{Visitor, walk_expr};
+        let tcx = self.tcx;
+        let tr = tcx.get_diagnostic_item(sym::Display).ok_or("no Display")?;
+        let fmt = tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "fmt")
+            .ok_or("no fmt")?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let recv = self.check.expr_ty_adjusted(arg).peel_refs();
+        let targs = tcx.mk_args(&[recv.into()]);
+        let instance = ty::Instance::try_resolve(tcx, env, fmt.def_id, targs)
+            .ok()
+            .flatten()
+            .ok_or("fmt display resolve")?;
+        if !instance.def_id().is_local() {
+            return Err("fmt display nonlocal".into());
+        }
+        let local = instance.def_id().expect_local();
+        let body = tcx.hir_body_owned_by(local);
+        let params = body.params;
+        if params.len() != 2 {
+            return Ok(false);
+        }
+        let PatKind::Binding(_, target, _, _) = params[1].pat.kind else {
+            return Ok(false);
+        };
+        #[derive(Debug)]
+        enum Use {
+            Write,
+            Forward,
+            Unknown,
+        }
+        struct Scan<'a, 'tcx> {
+            check: &'a rustc_middle::ty::TypeckResults<'tcx>,
+            tcx: ty::TyCtxt<'tcx>,
+            target: hir::HirId,
+            uses: Vec<Use>,
+        }
+        impl<'tcx> Visitor<'tcx> for Scan<'_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                match e.kind {
+                    E::MethodCall(_, receiver, args, _) if self.is_use(receiver) => {
+                        // The receiver position is a write only for the write
+                        // helpers; any other method on the formatter may use
+                        // the spec.
+                        let name = self
+                            .check
+                            .type_dependent_def(e.hir_id)
+                            .map(|(_, id)| self.check_ty_name(id));
+                        match name.as_deref() {
+                            Some(n) if n.starts_with("write_") || n.starts_with("debug_") => {
+                                self.uses.push(Use::Write)
+                            }
+                            _ => self.uses.push(Use::Unknown),
+                        }
+                        for arg in args {
+                            if self.is_use(arg) {
+                                self.uses.push(Use::Forward);
+                            } else {
+                                self.visit_expr(arg);
+                            }
+                        }
+                    }
+                    E::MethodCall(_, receiver, args, _) => {
+                        self.visit_expr(receiver);
+                        for arg in args {
+                            if self.is_use(arg) {
+                                self.uses.push(Use::Forward);
+                            } else {
+                                self.visit_expr(arg);
+                            }
+                        }
+                    }
+                    E::Call(fun, args) => {
+                        for (index, arg) in args.iter().enumerate() {
+                            if self.is_use(arg) {
+                                // UFCS write calls take the formatter first;
+                                // anything else forwards it.
+                                let write = index == 0
+                                    && matches!(self.check.type_dependent_def(e.hir_id), Some((_, id)) if {
+                                        let n = self.check_ty_name(id);
+                                        n.starts_with("write_") || n.starts_with("debug_")
+                                    });
+                                self.uses
+                                    .push(if write { Use::Write } else { Use::Forward });
+                            } else {
+                                self.visit_expr(arg);
+                            }
+                        }
+                        if self.is_use(fun) {
+                            self.uses.push(Use::Unknown);
+                        } else {
+                            self.visit_expr(fun);
+                        }
+                    }
+                    _ => {
+                        if self.is_use(e) {
+                            self.uses.push(Use::Unknown);
+                        }
+                        walk_expr(self, e);
+                    }
+                }
+            }
+        }
+        impl Scan<'_, '_> {
+            fn is_use(&self, e: &Expr<'_>) -> bool {
+                match e.kind {
+                    E::Path(ref path) => matches!(
+                        self.check.qpath_res(path, e.hir_id),
+                        Res::Local(id) if id == self.target
+                    ),
+                    E::DropTemps(inner) | E::Use(inner, _) => self.is_use(inner),
+                    E::Unary(UnOp::Deref, inner) | E::AddrOf(_, _, inner) => self.is_use(inner),
+                    _ => false,
+                }
+            }
+            fn check_ty_name(&self, id: rustc_span::def_id::DefId) -> String {
+                self.tcx.item_name(id).to_string()
+            }
+        }
+        let check = tcx.typeck(local);
+        let mut scan = Scan {
+            check,
+            tcx,
+            target,
+            uses: Vec::new(),
+        };
+        scan.visit_expr(body.value);
+        Ok(scan.uses.iter().all(|u| matches!(u, Use::Write)) && !scan.uses.is_empty())
     }
 
     fn fmt_display_text(&mut self, arg: &'tcx Expr<'tcx>, value: String) -> Result<String, String> {
@@ -3386,17 +4131,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         };
                         // A literal owns its items, and str items are read views.
                         // So does a snapshot returned to the caller.
-                        Ok(if crate::types::shared_str(self.check.expr_ty(x))
-                            || self.program.functions[&self.key].snapshot_text
-                                && self
-                                    .program
-                                    .types
-                                    .snapshot_ref(self.check.expr_ty_adjusted(x))
-                        {
-                            format!("({value}).clone()")
-                        } else {
-                            value
-                        })
+                        Ok(
+                            if crate::types::shared_str(self.check.expr_ty(x))
+                                || self.program.functions[&self.key].snapshot_text
+                                    && self
+                                        .program
+                                        .types
+                                        .snapshot_ref(self.check.expr_ty_adjusted(x))
+                            {
+                                format!("({value}).clone()")
+                            } else {
+                                value
+                            },
+                        )
                     })
                     .collect::<Result<Vec<_>, String>>()?
                     .join(", ");

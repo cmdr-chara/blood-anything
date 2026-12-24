@@ -199,3 +199,203 @@ pub fn imageproc() {
     writeln!(out, "}}").unwrap();
     print!("{out}");
 }
+
+fn debug_unit_tests(
+    out: &mut String,
+    title: &str,
+    port_fn: &str,
+    instances: Vec<(&str, String)>,
+) {
+    writeln!(out, "test \"fmt debug {title} byte exact\" {{").unwrap();
+    for (variant, expected) in instances {
+        writeln!(out, "    assert {port_fn}(.{variant}) == \"{}\"", esc(&expected)).unwrap();
+    }
+    writeln!(out, "}}").unwrap();
+}
+
+macro_rules! dbg_list {
+    ($ty:ty, [$($v:ident),+ $(,)?]) => {
+        vec![
+            $((stringify!($v), format!("{:?}", <$ty>::$v))),+
+        ]
+    };
+}
+
+pub fn debug_algorithms() {
+    let mut out = String::new();
+    debug_unit_tests(
+        &mut out,
+        "SVCError",
+        "machine_learning__support_vector_classifier__SVCError_fmt_debug",
+        dbg_list!(svc::SVCError, [InvalidGamma, InvalidRegularization, EmptyData, MismatchedDimensions]),
+    );
+    print!("{out}");
+}
+
+pub fn debug_log() {
+    let mut out = String::new();
+    use debug_types::{Level, LevelFilter};
+    debug_unit_tests(&mut out, "Level", "Level_fmt_debug",
+        dbg_list!(Level, [Error, Warn, Info, Debug, Trace]));
+    debug_unit_tests(&mut out, "LevelFilter", "LevelFilter_fmt_debug",
+        dbg_list!(LevelFilter, [Off, Error, Warn, Info, Debug, Trace]));
+    print!("{out}");
+}
+
+pub fn debug_json() {
+    let mut out = String::new();
+    use debug_types::Category;
+    debug_unit_tests(&mut out, "Category", "error__Category_fmt_debug",
+        dbg_list!(Category, [Io, Syntax, Data, Eof]));
+    print!("{out}");
+}
+
+pub fn debug_imageproc() {
+    let mut out = String::new();
+    use debug_types::{BorderType, Interpolation, Norm, Orientation};
+    debug_unit_tests(&mut out, "Norm", "distance_transform__Norm_fmt_debug",
+        dbg_list!(Norm, [L1, L2, LInf]));
+    debug_unit_tests(&mut out, "BorderType", "contours__BorderType_fmt_debug",
+        dbg_list!(BorderType, [Outer, Hole]));
+    debug_unit_tests(&mut out, "Interpolation", "geometric_transformations__Interpolation_fmt_debug",
+        dbg_list!(Interpolation, [Nearest, Bilinear, Bicubic]));
+    debug_unit_tests(&mut out, "Orientation", "geometry__Orientation_fmt_debug",
+        dbg_list!(Orientation, [Collinear, Clockwise, CounterClockwise]));
+    writeln!(out, "test \"fmt debug TestPair byte exact\" {{").unwrap();
+    for (x, y) in [(0u32, 0u32), (u32::MAX, 1u32), (7u32, 13u32)] {
+        let pair = debug_types::TestPair {
+            p0: debug_types::Point { x, y },
+            p1: debug_types::Point { x: y, y: x },
+        };
+        writeln!(
+            out,
+            "    assert binary_descriptors__brief__TestPair_fmt_debug(TestPair {{ p0: Point {{ x: {x}u32, y: {y}u32 }}, p1: Point {{ x: {y}u32, y: {x}u32 }} }}) == \"{}\"",
+            esc(&format!("{:?}", pair))
+        )
+        .unwrap();
+    }
+    writeln!(out, "}}").unwrap();
+    print!("{out}");
+}
+
+pub fn debug_libm() {
+    let mut out = String::new();
+    use debug_types::Round;
+    debug_unit_tests(&mut out, "Round", "math__support__env__Round_fmt_debug",
+        dbg_list!(Round, [Nearest, Negative, Positive, Zero]));
+    writeln!(out, "test \"fmt debug Status byte exact\" {{").unwrap();
+    for bits in [0u8, 1u8, 63u8, u8::MAX] {
+        let status = debug_types::Status(bits);
+        writeln!(
+            out,
+            "    assert math__support__env__Status_fmt_debug(Status {{ field0: {bits}u8 }}) == \"{}\"",
+            esc(&format!("{:?}", status))
+        )
+        .unwrap();
+    }
+    writeln!(out, "}}").unwrap();
+    print!("{out}");
+}
+
+pub fn debug_image() {
+    let mut out = String::new();
+    use debug_types::ChromaSubsampling;
+    debug_unit_tests(&mut out, "ChromaSubsampling", "codecs__jpeg__encoder__ChromaSubsampling_fmt_debug",
+        dbg_list!(ChromaSubsampling, [S444, S422, S420]));
+    print!("{out}");
+}
+pub fn debug_itertools() {
+    let mut out = String::new();
+    use itertools_debug::{DedupEq, DedupKey, DedupPred2CoalescePred, NoCount, WithCount};
+    writeln!(out, "test \"fmt debug itertools byte exact\" {{").unwrap();
+    let dedup_eq = format!("{:?}", DedupEq);
+    writeln!(out, "    assert adaptors__coalesce__DedupEq_fmt_debug(DedupEq {{  }}) == \"{}\"", esc(&dedup_eq)).unwrap();
+    let no_count = format!("{:?}", NoCount);
+    writeln!(out, "    assert adaptors__coalesce__NoCount_fmt_debug(NoCount {{  }}) == \"{}\"", esc(&no_count)).unwrap();
+    let with_count = format!("{:?}", WithCount);
+    writeln!(out, "    assert adaptors__coalesce__WithCount_fmt_debug(WithCount {{  }}) == \"{}\"", esc(&with_count)).unwrap();
+    let key = format!("{:?}", DedupKey(3i32));
+    writeln!(out, "    assert adaptors__coalesce__DedupKey_F__fmt_debug(DedupKey {{ field0: 3i32 }}) == \"{}\"", esc(&key)).unwrap();
+    let pred = format!("{:?}", DedupPred2CoalescePred(7i32));
+    writeln!(out, "    assert adaptors__coalesce__DedupPred2CoalescePred_DP__fmt_debug(DedupPred2CoalescePred {{ field0: 7i32 }}) == \"{}\"", esc(&pred)).unwrap();
+    use itertools_debug::{ByFn, GroupingMapFn, MapSpecialCaseFnOk, MapSpecialCaseFnUpdate};
+    let msok = format!("{:?}", MapSpecialCaseFnOk(11i32));
+    writeln!(out, "    assert adaptors__map__MapSpecialCaseFnOk_F__fmt_debug(MapSpecialCaseFnOk {{ field0: 11i32 }}) == \"{}\"", esc(&msok)).unwrap();
+    let msu = format!("{:?}", MapSpecialCaseFnUpdate(13i32));
+    writeln!(out, "    assert adaptors__map__MapSpecialCaseFnUpdate_U__fmt_debug(MapSpecialCaseFnUpdate {{ field0: 13i32 }}) == \"{}\"", esc(&msu)).unwrap();
+    let byfn = format!("{:?}", ByFn(17i32));
+    writeln!(out, "    assert duplicates_impl__private__ByFn_F__fmt_debug(ByFn {{ field0: 17i32 }}) == \"{}\"", esc(&byfn)).unwrap();
+    let gmf = format!("{:?}", GroupingMapFn(19i32));
+    writeln!(out, "    assert grouping_map__GroupingMapFn_F__fmt_debug(GroupingMapFn {{ field0: 19i32 }}) == \"{}\"", esc(&gmf)).unwrap();
+    writeln!(out, "}}").unwrap();
+    print!("{out}");
+}
+
+pub fn debug_image_errors() {
+    let mut out = String::new();
+    use image_errors_debug::{ExtendedColorType, NormalForm, NormalFormRequiredError, TryFromExtendedColorError};
+    writeln!(out, "test \"fmt debug image errors byte exact\" {{").unwrap();
+    for variant in [
+        ("A8", ExtendedColorType::A8),
+        ("Rgb8", ExtendedColorType::Rgb8),
+        ("YCbCr8", ExtendedColorType::YCbCr8),
+    ] {
+        let err = TryFromExtendedColorError { was: variant.1 };
+        let display = format!("{}", err);
+        let debug = format!("{:?}", err);
+        writeln!(
+            out,
+            "    assert error__TryFromExtendedColorError_fmt(TryFromExtendedColorError {{ was: .{} }}) == \"{}\"",
+            variant.0,
+            esc(&display)
+        )
+        .unwrap();
+        writeln!(
+            out,
+            "    assert error__TryFromExtendedColorError_fmt_debug(TryFromExtendedColorError {{ was: .{} }}) == \"{}\"",
+            variant.0,
+            esc(&debug)
+        )
+        .unwrap();
+    }
+    for (name, form) in [
+        ("Unaliased", NormalForm::Unaliased),
+        ("RowMajorPacked", NormalForm::RowMajorPacked),
+    ] {
+        let err = NormalFormRequiredError(form);
+        let display = format!("{}", err);
+        writeln!(
+            out,
+            "    assert images__flat___impl_std__convert__From_images__flat__Error__for_error__ImageError___from__NormalFormRequiredError_fmt(NormalFormRequiredError {{ field0: .{name} }}) == \"{}\"",
+            esc(&display)
+        )
+        .unwrap();
+    }
+    use image_errors_debug::{ColorType, Error as FlatError};
+    let flat_cases: [(String, String); 4] = [
+        ("TooLarge".to_string(), format!("{}", FlatError::TooLarge)),
+        (
+            "NormalFormRequired { field0: .ColumnMajorPacked }".to_string(),
+            format!("{}", FlatError::NormalFormRequired(NormalForm::ColumnMajorPacked)),
+        ),
+        (
+            "ChannelCountMismatch { field0: 3u8, field1: 4u8 }".to_string(),
+            format!("{}", FlatError::ChannelCountMismatch(3u8, 4u8)),
+        ),
+        (
+            "WrongColor { field0: .Rgb8 }".to_string(),
+            format!("{}", FlatError::WrongColor(ColorType::Rgb8)),
+        ),
+    ];
+    for (construct, display) in flat_cases {
+        writeln!(
+            out,
+            "    assert images__flat__Error_fmt(Error.{}) == \"{}\"",
+            construct,
+            esc(&display)
+        )
+        .unwrap();
+    }
+    writeln!(out, "}}").unwrap();
+    print!("{out}");
+}

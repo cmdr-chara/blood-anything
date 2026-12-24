@@ -4151,6 +4151,33 @@ fn cipher_expect_snapshots() {
         }
     }
     println!("}}");
+    println!("test \"hill key construction\" {{");
+    for (case, key) in [
+        vec![vec![1i32, 2], vec![3, 5]],
+        vec![vec![-35i32, 38], vec![75, -31]],
+        vec![vec![1i32, 2, 3], vec![0, 1, 4], vec![0, 0, 1]],
+        vec![],
+        vec![vec![1i32, 2], vec![3]],
+        vec![vec![2i32, 0], vec![0, 1]],
+        vec![vec![1i32, 2], vec![2, 4]],
+        vec![vec![3i32, 1], vec![0, -1]],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("    let hk{case}: Vec<Vec<i32>> = {key:?}");
+        println!("    let hr{case} = try ciphers__hill_cipher__HillCipher_new(hk{case})");
+        match hill_extract::HillCipher::new(key) {
+            Ok(cipher) => {
+                println!("    let hw{case}: Vec<Vec<i32>> = {:?}", cipher.encrypt_key);
+                println!("    assert match hr{case} {{ Ok(h) => h.encrypt_key == hw{case} && h.break_key == {}u64, Err(_) => false }}", cipher.break_key);
+            }
+            Err(text) => {
+                println!("    assert match hr{case} {{ Ok(_) => false, Err(e) => e.value == {text:?} }}");
+            }
+        }
+    }
+    println!("}}");
     println!("test \"rsa keypair snapshots\" {{");
     for (case, (p, q)) in [(61u64, 53u64), (71, 67)].into_iter().enumerate() {
         let (public, private) = the_algorithms_rust::ciphers::generate_keypair(p, q);
@@ -4813,6 +4840,7 @@ fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
         Some("itertools") => {
+            typed_fmt::debug_itertools();
             cons_tuple_projection_snapshots();
             either_or_both();
             typed_kernels::itertools();
@@ -4823,6 +4851,7 @@ fn main() {
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
         Some("imageproc") => {
             typed_fmt::imageproc();
+            typed_fmt::debug_imageproc();
             canvas_projection_snapshots();
             typed_floats::imageproc();
             typed_kernels::imageproc();
@@ -4884,7 +4913,9 @@ fn main() {
             imageproc_borrow_snapshots();
         }
         Some("image") => {
+            typed_fmt::debug_image_errors();
             typed_fmt::image();
+            typed_fmt::debug_image();
             colors();
             pixel_borrows();
             image_private_borrow_snapshots();
@@ -4914,6 +4945,7 @@ fn main() {
             typed_texts::algorithms();
             typed_asserts::algorithms();
             typed_fmt::algorithms();
+            typed_fmt::debug_algorithms();
             winning_lines();
             ordered_searches();
             comparison_results();
@@ -5002,6 +5034,7 @@ fn main() {
             cipher_expect_snapshots();
         }
         Some("libm") => {
+            typed_fmt::debug_libm();
             hex_float_parser();
             integers();
             typed_kernels::libm();
@@ -5011,11 +5044,13 @@ fn main() {
             typed_traits::libm_trait_defaults();
         }
         Some("log") => {
+            typed_fmt::debug_log();
             levels();
             log_kvs_forwarding();
         }
         Some("json") => {
             typed_fmt::json();
+            typed_fmt::debug_json();
             json_numbers();
             typed_errors::json_errors::compare();
             typed_values::compare();

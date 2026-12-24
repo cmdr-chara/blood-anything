@@ -163,7 +163,7 @@ sed -n '/^fn starts_with_digit(/,/^}/p' "$src/json/src/error.rs" >> "$probe/src/
   echo 'use log_kvs_extract::KVs;'
 } >> "$probe/src/main.rs"
 sed -n '/^fn mod_inverse(/,/^}/p' "$alg/math/field.rs" >> "$probe/src/main.rs"
-sed 's/^    fn make_decrypt_key/    pub fn make_decrypt_key/' "$alg/ciphers/hill_cipher.rs" > "$probe/src/hill_cipher.rs"
+sed 's/^    fn make_decrypt_key/    pub fn make_decrypt_key/; s/^    encrypt_key: Vec/    pub encrypt_key: Vec/; s/^    break_key: usize,/    pub break_key: usize,/' "$alg/ciphers/hill_cipher.rs" > "$probe/src/hill_cipher.rs"
 {
   sed -n '/^pub struct Item {/,/^}/p; /^pub struct KnapsackSolution {/,/^}/p; /^pub fn knapsack(/,/^}/p; /^fn generate_knapsack_matrix(/,/^}/p' "$alg/dynamic_programming/knapsack.rs"
   sed -n '/^pub struct YinResult {/,/^}/p; /^impl YinResult {/,/^}/p; /^fn parabolic_interpolation(/,/^}/p' "$alg/signal_analysis/yin.rs"
@@ -504,7 +504,86 @@ json="$src/json/src"
   sed -n '/^enum Color {/,/^}/p' "$src/imageproc/src/utils.rs" | sed 's/^enum/pub enum/'
   sed -n '/^fn colored(/,/^}/p' "$src/imageproc/src/utils.rs" | sed 's/^fn/pub fn/'
   echo '}'
+  echo 'pub mod debug_types {'
+  echo 'use std::fmt;'
+  echo '#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]'
+  sed -n '/^pub enum Level {/,/^}/p' "$src/log/src/lib.rs"
+  echo '#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]'
+  sed -n '/^pub enum LevelFilter {/,/^}/p' "$src/log/src/lib.rs"
+  echo '#[derive(Copy, Clone, PartialEq, Eq, Debug)]'
+  sed -n '/^pub enum Category {/,/^}/p' "$json/error.rs"
+  echo '#[derive(Clone, Copy, Debug, PartialEq)]'
+  sed -n '/^pub enum Round {/,/^}/p' "$src/libm/libm/src/math/support/env.rs"
+  echo '#[derive(Clone, Copy, Debug, PartialEq, Eq)]'
+  sed -n '/^pub struct Status(u8)/p' "$src/libm/libm/src/math/support/env.rs" | sed 's/Status(u8)/Status(pub u8)/'
+  echo '#[derive(Copy, Clone, Debug, PartialEq, Eq)]'
+  sed -n '/^pub enum Norm {/,/^}/p' "$src/imageproc/src/distance_transform.rs"
+  echo '#[derive(Copy, Clone, Debug, Eq, PartialEq)]'
+  sed -n '/^pub enum BorderType {/,/^}/p' "$src/imageproc/src/contours.rs"
+  echo '#[derive(Copy, Clone, Debug, PartialEq, Eq)]'
+  sed -n '/^pub enum Interpolation {/,/^}/p' "$src/imageproc/src/geometric_transformations.rs"
+  echo '#[derive(Copy, Clone, Debug, PartialEq, Eq)]'
+  sed -n '/^enum Orientation {/,/^}/p' "$src/imageproc/src/geometry.rs" | sed 's/^enum/pub enum/'
+  echo '#[derive(Clone, Copy, Debug, Eq, PartialEq)]'
+  echo '#[non_exhaustive]'
+  sed -n '/^pub enum ChromaSubsampling {/,/^}/p' "$img/codecs/jpeg/encoder.rs"
+  echo '#[derive(Clone, Copy, Debug)]'
+  sed -n '/^pub struct TestPair {/,/^}/p' "$src/imageproc/src/binary_descriptors/brief.rs"
+  echo '#[derive(Clone, Copy, Debug)]'
+  sed -n '/^pub struct Point<T> {/,/^}/p' "$src/imageproc/src/point.rs"
+  echo '}'
+  echo 'pub mod itertools_debug {'
+  echo 'use std::fmt;'
+  sed -n '/^macro_rules! debug_fmt_fields/,/^}/p' "$src/itertools/src/impl_macros.rs"
+  echo '#[derive(Clone, Debug)]'
+  sed -n '/^pub struct DedupEq;/p' "$src/itertools/src/adaptors/coalesce.rs"
+  echo '#[derive(Debug)]'
+  sed -n '/^pub struct NoCount;/p' "$src/itertools/src/adaptors/coalesce.rs"
+  echo '#[derive(Debug)]'
+  sed -n '/^pub struct WithCount;/p' "$src/itertools/src/adaptors/coalesce.rs"
+  echo '#[derive(Clone)]'
+  sed -n '/^pub struct DedupKey<F>(F);/p' "$src/itertools/src/adaptors/coalesce.rs" | sed 's/DedupKey<F>(F)/DedupKey<F>(pub F)/'
+  echo '#[derive(Clone)]'
+  sed -n '/^pub struct DedupPred2CoalescePred<DP>(DP);/p' "$src/itertools/src/adaptors/coalesce.rs" | sed 's/DedupPred2CoalescePred<DP>(DP)/DedupPred2CoalescePred<DP>(pub DP)/'
+  sed -n '/^impl<DP> fmt::Debug for DedupPred2CoalescePred<DP> {/,/^}/p' "$src/itertools/src/adaptors/coalesce.rs"
+  sed -n '/^impl<F> fmt::Debug for DedupKey<F> {/,/^}/p' "$src/itertools/src/adaptors/coalesce.rs"
+  echo '#[derive(Clone)]'
+  sed -n '/^pub struct MapSpecialCaseFnOk<F>(F);/p' "$src/itertools/src/adaptors/map.rs" | sed 's/MapSpecialCaseFnOk<F>(F)/MapSpecialCaseFnOk<F>(pub F)/'
+  sed -n '/^impl<F> std::fmt::Debug for MapSpecialCaseFnOk<F> {/,/^}/p' "$src/itertools/src/adaptors/map.rs"
+  echo '#[derive(Clone)]'
+  sed -n '/^pub struct MapSpecialCaseFnUpdate<F>(F);/p' "$src/itertools/src/adaptors/map.rs" | sed 's/MapSpecialCaseFnUpdate<F>(F)/MapSpecialCaseFnUpdate<F>(pub F)/'
+  sed -n '/^impl<U> std::fmt::Debug for MapSpecialCaseFnUpdate<U> {/,/^}/p' "$src/itertools/src/adaptors/map.rs"
+  echo '#[derive(Clone)]'
+  sed -n '/^    pub struct ByFn<F>(pub(crate) F);/p' "$src/itertools/src/duplicates_impl.rs" | sed 's/^    //; s/ByFn<F>(pub(crate) F)/ByFn<F>(pub F)/'
+  sed -n '/^    impl<F> fmt::Debug for ByFn<F> {/,/^    }/p' "$src/itertools/src/duplicates_impl.rs"
+  echo '#[derive(Clone)]'
+  sed -n '/^pub struct GroupingMapFn<F>(F);/p' "$src/itertools/src/grouping_map.rs" | sed 's/GroupingMapFn<F>(F)/GroupingMapFn<F>(pub F)/'
+  sed -n '/^impl<F> std::fmt::Debug for GroupingMapFn<F> {/,/^}/p' "$src/itertools/src/grouping_map.rs"
+  echo '}'
+  echo 'pub mod image_errors_debug {'
+  echo 'use std::fmt;'
+  echo '#[derive(Copy, PartialEq, Eq, Debug, Clone, Hash)]'
+  sed -n '/^pub enum ExtendedColorType {/,/^}/p' "$img/color.rs"
+  echo 'pub struct TryFromExtendedColorError { pub was: ExtendedColorType }'
+  sed -n '/^impl fmt::Debug for TryFromExtendedColorError {/,/^}/p' "$err"
+  sed -n '/^impl fmt::Display for TryFromExtendedColorError {/,/^}/p' "$err"
+  echo '#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]'
+  sed -n '/^pub enum NormalForm {/,/^}/p' "$img/images/flat.rs"
+  echo '#[derive(Copy, PartialEq, Eq, Debug, Clone, Hash)]'
+  sed -n '/^pub enum ColorType {/,/^}/p' "$img/color.rs"
+  echo '#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]'
+  sed -n '/^pub enum Error {/,/^}/p' "$img/images/flat.rs"
+  sed -n '/^impl fmt::Display for Error {/,/^}/p' "$img/images/flat.rs"
+  echo '#[derive(Debug)]'
+  echo 'pub struct NormalFormRequiredError(pub NormalForm);'
+  echo 'impl fmt::Display for NormalFormRequiredError {'
+  echo '    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {'
+  echo '        write!(f, "Required sample buffer in normal form {:?}", self.0)'
+  echo '    }'
+  echo '}'
+  echo '}'
   echo 'pub mod serde_shims {'
+
   echo 'use std::fmt;'
   echo 'pub struct KeyClassifier; pub struct ValueVisitor; pub struct NumberVisitor; pub struct MapVisitor;'
   echo 'pub trait ExpectingShim { fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result; }'

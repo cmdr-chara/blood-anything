@@ -65,12 +65,15 @@ def translate(args, verify):
         result = analyze(source, stage, args.edition)
         require(digest == hashlib.sha256(source.read_bytes()).hexdigest(), "source changed")
         items = result["functions"]
+        # Derived implementations are emitted so callers can use them, but
+        # they are not inventory and never count as translated or blocked.
+        derived = result.pop("derived", [])
         translated = [item for item in items if not item["todo"]]
         header = "namespace baport\n\n"
         definitions = result.pop("definitions")
         exports = {}
         public = []
-        for item in items:
+        for item in items + derived:
             code = item.pop("code")
             if args.verify and item["verifiable"]:
                 try:
@@ -113,6 +116,9 @@ def translate(args, verify):
             pkg.mkdir()
             (pkg / "package.blood").write_text('Package {\n    name: "baport"\n    version: "0.1.0"\n}\n')
             (pkg / "port.blood").write_text(header + "\n\n".join(definitions) + "\n")
+        result["derived"] = [
+            {key: value for key, value in item.items() if key != "code"} for item in derived
+        ]
         result.update(
             parser="rustc_driver", toolchain=TOOLCHAIN, source_sha256=digest, origin=source.name,
             directory=str(args.target), symbols=[item["name"] for item in translated],

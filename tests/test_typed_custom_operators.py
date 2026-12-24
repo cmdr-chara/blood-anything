@@ -67,7 +67,11 @@ pub fn point_real(n: i32) -> i32 {
 }
 """)
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        # The derived Debug impl is attempted but float fields stay TODO; derived
+        # implementations are reported separately from the function inventory.
         self.assertEqual(report["blocked"], 0)
+        derived = {item["name"]: item for item in report["derived"]}
+        self.assertEqual(derived["Point_fmt_debug"]["todo"], "fmt debug value")
         self.assertEqual(report["verified_symbols"], ["point_real"])
         self.assertEqual(report["verified_samples"], 32)
         self.assertIsNone(items["Point_consecutive_orientation"]["todo"])

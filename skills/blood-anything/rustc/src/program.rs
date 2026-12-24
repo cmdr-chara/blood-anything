@@ -810,9 +810,22 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         .map(|id| id.to_def_id())
         .filter(|&id| {
             matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
-                && !tcx
+                && (!tcx
                     .impl_of_assoc(id)
                     .is_some_and(|imp| tcx.is_automatically_derived(imp))
+                    // Derived Debug is the one derive whose expansion this
+                    // lowering reproduces byte for byte through the debug
+                    // builder methods; other derives stay excluded.
+                    || tcx.impl_of_assoc(id).is_some_and(|imp| {
+                        tcx.is_automatically_derived(imp)
+                            && tcx.is_diagnostic_item(
+                                rustc_span::sym::Debug,
+                                tcx.impl_trait_ref(imp)
+                                    .instantiate_identity()
+                                    .skip_normalization()
+                                    .def_id,
+                            )
+                    }))
         })
         .collect();
     let mut data = Vec::new();
@@ -845,13 +858,28 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             format!("Dyn{base}")
         } else if let Some(imp) = tcx.impl_of_assoc(id) {
             let receiver = tcx.type_of(imp).instantiate_identity().skip_normalization();
-            format!(
+            let stem = format!(
                 "{}_{}",
                 receiver
                     .to_string()
                     .replace(|c: char| !c.is_ascii_alphanumeric(), "_"),
                 base
-            )
+            );
+            // A type can implement both Display and Debug; keep the Display
+            // name stable and disambiguate the Debug one deterministically.
+            let debug_impl = matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true })
+                && tcx.is_diagnostic_item(
+                    rustc_span::sym::Debug,
+                    tcx.impl_trait_ref(imp)
+                        .instantiate_identity()
+                        .skip_normalization()
+                        .def_id,
+                );
+            if debug_impl {
+                format!("{stem}_debug")
+            } else {
+                stem
+            }
         } else {
             base
         };
@@ -973,6 +1001,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     }
     program.propagate(&ids);
     let mut items = Vec::new();
+    let mut derived = Vec::new();
     let mut instances = Vec::new();
     for &id in &ids {
         let f = &program.functions[&id];
@@ -1001,7 +1030,17 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             definitions.push(code);
         } else {
             item["code"] = json!(code);
-            items.push(item);
+            // Automatically derived implementations are lowered so callers
+            // can use them, but they are not inventory: the count of bodies
+            // rustc writes by hand does not include them.
+            if tcx
+                .impl_of_assoc(id.id)
+                .is_some_and(|imp| tcx.is_automatically_derived(imp))
+            {
+                derived.push(item);
+            } else {
+                items.push(item);
+            }
         }
     }
     let mut traits = BTreeMap::<String, (DefId, BTreeMap<String, Operation>)>::new();
@@ -1173,5 +1212,5 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     {
         definitions.insert(0, program.types.declaration(ordering).unwrap());
     }
-    json!({"functions":items, "instances":instances, "definitions":definitions, "diagnostics":diagnostics})
+    json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics})
 }

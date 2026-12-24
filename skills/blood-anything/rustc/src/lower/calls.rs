@@ -799,6 +799,46 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // Formatter writes can also reach here as plain calls when a derive
+        // or macro refers to the method by path.
+        if tcx.def_path_str(id).contains("fmt::Formatter")
+            && let Some(buf) = self.fmt_buffer()
+            && let [receiver, rest @ ..] = args
+            && self.fmt_param_use(receiver)
+        {
+            match tcx.item_name(id).as_str() {
+                "write_str" if let [piece] = rest => {
+                    let piece = self.expr(piece)?;
+                    return Ok(format!("{{ {buf}.push({piece}) }}"));
+                }
+                "write_char" if let [c] = rest => {
+                    let c = self.expr(c)?;
+                    return Ok(format!(
+                        "{{ std.text.push_char(mut {buf}, std.text.Char({c})) }}"
+                    ));
+                }
+                "write_fmt" if let [template] = rest => {
+                    let Some((tokens, ctors, values)) = self.fmt_parse_write(template) else {
+                        return Err("fmt write shape".into());
+                    };
+                    let mut lines = Vec::new();
+                    self.fmt_emit(&buf, &tokens, ctors, values, &mut lines)?;
+                    return Ok(block(&lines));
+                }
+                _ => (),
+            }
+        }
+        // The derive emits the debug record helpers as plain calls with the
+        // formatter as the first argument.
+        if tcx.item_name(id).as_str().starts_with("debug_")
+            && tcx.def_path_str(id).contains("fmt::Formatter")
+            && let Some(buf) = self.fmt_buffer()
+            && let [receiver, rest @ ..] = args
+        {
+            let mut lines = Vec::new();
+            self.fmt_debug_write(&buf, tcx.item_name(id).as_str(), receiver, rest, &mut lines)?;
+            return Ok(block(&lines));
+        }
         // must_use is the identity function.
         if tcx.item_name(id).as_str() == "must_use"
             && matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
@@ -812,12 +852,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             "core::fmt::format" | "std::fmt::format"
         ) && let [template] = args
         {
-            let Some((tokens, values)) = self.fmt_parse_write(template) else {
+            let Some((tokens, ctors, values)) = self.fmt_parse_write(template) else {
                 return Err("fmt format shape".into());
             };
             let buf = self.unique_local(format!("baFmtText{}", e.hir_id.local_id.as_u32()));
             let mut lines = vec!["let ".to_string() + &buf + " = \"\".clone()"];
-            self.fmt_emit(&buf, &tokens, values, &mut lines)?;
+            self.fmt_emit(&buf, &tokens, ctors, values, &mut lines)?;
             lines.push(buf);
             return Ok(block(&lines));
         }
@@ -854,6 +894,33 @@ impl<'tcx> Lower<'_, 'tcx> {
             "core::panicking::panic_assert_failed" | "core::panicking::assert_failed"
         ) {
             return Ok("assert false".into());
+        }
+        // panic_display formats one argument through Display before
+        // unwinding. The value is still evaluated for its own effects;
+        // the formatting itself reads through a shared reference, and the
+        // payload is outside the supported ABI, so diverging afterwards is
+        // exact.
+        if tcx.def_path_str(id).as_str() == "core::panicking::panic_display"
+            && let [message] = args
+        {
+            let mut value = message;
+            while let E::AddrOf(_, _, inner) = value.kind {
+                value = inner;
+            }
+            let name = self.unique_local(format!("baPanicDisp{}", e.hir_id.local_id.as_u32()));
+            let target = self.check.expr_ty_adjusted(e);
+            let mut lines = vec![format!("let {name} = {}", self.expr(value)?)];
+            lines.push("assert false".into());
+            if !target.is_unit() {
+                let Some(dummy) = scalar_default(target)
+                    .map(str::to_string)
+                    .or_else(|| self.plain_default(target))
+                else {
+                    return Err("panic in non-scalar position".into());
+                };
+                lines.push(dummy);
+            }
+            return Ok(block(&lines));
         }
         // Formatting primitive scalars or text reads has no observable
         // effect; the panic payload itself is outside the supported ABI.
@@ -1771,6 +1838,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = tcx.item_name(id);
         let name = name.as_str();
         if let Some(buf) = self.fmt_buffer()
+            && (name == "finish" || name.starts_with("debug_"))
+        {
+            let mut lines = Vec::new();
+            self.fmt_debug_write(&buf, name, receiver, args, &mut lines)?;
+            return Ok(block(&lines));
+        }
+        if let Some(buf) = self.fmt_buffer()
             && self.fmt_param_use(receiver)
         {
             if name == "write_str"
@@ -1782,11 +1856,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             if name == "write_fmt"
                 && let [template] = args
             {
-                let Some((tokens, values)) = self.fmt_parse_write(template) else {
+                let Some((tokens, ctors, values)) = self.fmt_parse_write(template) else {
                     return Err("fmt write shape".into());
                 };
                 let mut lines = Vec::new();
-                self.fmt_emit(&buf, &tokens, values, &mut lines)?;
+                self.fmt_emit(&buf, &tokens, ctors, values, &mut lines)?;
                 return Ok(block(&lines));
             }
             if name == "write_char"
