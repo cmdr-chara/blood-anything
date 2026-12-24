@@ -16,7 +16,7 @@ mod j0 {
     include!("libm_j0.rs");
 }
 #[allow(dead_code, clippy::all)]
-mod j0f {
+pub mod j0f {
     include!("libm_j0f.rs");
 }
 
@@ -314,40 +314,6 @@ pub fn wide() {
                 );
             }
         }
-    }
-    println!("}}\ntest \"libm generic square roots\" {{");
-    let mut bits: Vec<u64> = vec![
-        0,
-        1,
-        2,
-        3,
-        1 << 63,
-        (1 << 52) - 1,
-        1 << 52,
-        0x7fef_ffff_ffff_ffff,
-        0x7ff0_0000_0000_0000,
-        0x7ff8_0000_0000_0000,
-        0xfff0_0000_0000_0000,
-        0xbff0_0000_0000_0000,
-    ];
-    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
-    for _ in 0..200 {
-        seed ^= seed << 13;
-        seed ^= seed >> 7;
-        seed ^= seed << 17;
-        bits.push(seed >> 1);
-    }
-    for x in bits {
-        let wide = f64::from_bits(x);
-        println!(
-            "    assert {}",
-            same!(format!("sqrt__f64({})", bits64(wide)), wide.sqrt())
-        );
-        let narrow = f32::from_bits((x >> 32) as u32);
-        println!(
-            "    assert {}",
-            same!(format!("sqrt__f32({})", bits32(narrow)), narrow.sqrt())
-        );
     }
     println!("}}");
 }

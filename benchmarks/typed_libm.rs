@@ -129,10 +129,10 @@ pub fn libm() {
     let narrow = bits32();
     unary!(f64, wide; acosh acosh, asinh asinh, atan atan, atanh atanh, cosh cosh, erf erf, erfc erfc,
         exp exp, exp10 exp10, exp2 exp2, expm1 expm1, j0 j0, j1 j1, log1p log1p, sin sin, cos cos, sinh sinh,
-        tanh tanh, tgamma tgamma, y0 y0, y1 y1);
+        tan tan, cbrt cbrt, rint rint, tanh tanh, tgamma tgamma, y0 y0, y1 y1);
     unary!(f32, narrow; acoshf acosh, asinhf asinh, atanf atan, atanhf atanh, cosf cos, coshf cosh,
-        erff erf, erfcf erfc, expf exp, exp10f exp10, exp2f exp2, expm1f expm1, log1pf log1p, sinhf sinh,
-        tanhf tanh, tgammaf tgamma);
+        erff erf, erfcf erfc, expf exp, exp10f exp10, exp2f exp2, expm1f expm1, log1pf log1p, sinf sin, sinhf sinh,
+        tanf tan, cbrtf cbrt, rintf rint, j0f j0, j1f j1, y0f y0, y1f y1, tanhf tanh, tgammaf tgamma);
     binary!(f64, wide; atan2 atan2, nextafter nextafter);
     binary!(f32, narrow; atan2f atan2, nextafterf nextafter);
     shaped!(f64, wide, sincos, ilogb);
@@ -150,9 +150,99 @@ pub fn libm() {
             ] {
                 println!("    assert {name}({n}, f64.from_bits({bits})).to_bits() == {}", result.to_bits());
             }
+            let x32 = f32::from_bits(bits as u32);
+            for (name, result) in [
+                ("jnf", libm::jnf(n, x32)),
+                ("ynf", libm::ynf(n, x32)),
+                ("libm_helper__Libm_f32__jn", libm::Libm::<f32>::jn(n, x32)),
+                ("libm_helper__Libm_f32__yn", libm::Libm::<f32>::yn(n, x32)),
+            ] {
+                println!("    assert {name}({n}, f32.from_bits({})).to_bits() == {}", bits as u32, result.to_bits());
+            }
         }
         println!("}}");
     }
+
+    println!("test \"fma and rounding modes\" {{");
+    for (index, &xb) in wide.iter().step_by(3).enumerate() {
+        let yb = wide[(index * 5 + 1) % wide.len()];
+        let zb = wide[(index * 7 + 2) % wide.len()];
+        let (x, y, z) = (f64::from_bits(xb), f64::from_bits(yb), f64::from_bits(zb));
+        let result = libm::fma(x, y, z).to_bits();
+        let args = format!("f64.from_bits({xb}), f64.from_bits({yb}), f64.from_bits({zb})");
+        for name in ["fma", "fma_2", "f64_fma", "libm_helper__Libm_f64__fma"] {
+            println!("    assert {name}({args}).to_bits() == {result}");
+        }
+        let (x, y, z) = (
+            f32::from_bits(xb as u32),
+            f32::from_bits(yb as u32),
+            f32::from_bits(zb as u32),
+        );
+        let result = libm::fmaf(x, y, z).to_bits();
+        let args = format!(
+            "f32.from_bits({}), f32.from_bits({}), f32.from_bits({})",
+            xb as u32, yb as u32, zb as u32
+        );
+        for name in ["fmaf", "fmaf_2", "f32_fma", "libm_helper__Libm_f32__fma"] {
+            println!("    assert {name}({args}).to_bits() == {result}");
+        }
+    }
+    for &bits in wide.iter().step_by(2) {
+        let x = f64::from_bits(bits);
+        let result = libm::rint(x).to_bits();
+        for name in ["rint", "rint_2", "libm_helper__Libm_f64__rint"] {
+            println!("    assert {name}(f64.from_bits({bits})).to_bits() == {result}");
+        }
+        let x32 = f32::from_bits(bits as u32);
+        let result = libm::rintf(x32).to_bits();
+        for name in ["rintf", "rintf_2", "libm_helper__Libm_f32__rint"] {
+            println!("    assert {name}(f32.from_bits({})).to_bits() == {result}", bits as u32);
+        }
+    }
+    println!("}}");
+
+    println!("test \"private f32 Bessel common\" {{");
+    for &bits in narrow.iter().step_by(3) {
+        let x = f32::from_bits(bits);
+        let ix = x.to_bits() & 0x7fff_ffff;
+        for y0 in [false, true] {
+            let result = crate::typed_kernels::j0f::order0::common(ix, x, y0);
+            println!(
+                "    assert common_2({ix}u32, f32.from_bits({bits}), {y0}).to_bits() == {}",
+                result.to_bits()
+            );
+        }
+        for (y1, sign) in [(false, false), (true, false), (false, true), (true, true)] {
+            let result = crate::typed_kernels::j0f::order1::common(ix, x, y1, sign);
+            println!(
+                "    assert common_4({ix}u32, f32.from_bits({bits}), {y1}, {sign}).to_bits() == {}",
+                result.to_bits()
+            );
+        }
+    }
+    println!("}}");
+
+    println!("test \"normalize and private cbrt rounding\" {{");
+    use libm::support::{Float, Round};
+    for bits in [0u32, 1, 2, 0x007f_ffff, 0x0080_0000, 0x00ff_ffff] {
+        let (exp, sig) = <f32 as Float>::normalize(bits);
+        println!("    let n32_{bits} = f32_normalize({bits}u32)");
+        println!("    assert n32_{bits}.0 == {exp} && n32_{bits}.1 == {sig}u32");
+    }
+    for bits in [0u64, 1, 2, 0x000f_ffff_ffff_ffff, 0x0010_0000_0000_0000, 0x001f_ffff_ffff_ffff] {
+        let (exp, sig) = <f64 as Float>::normalize(bits);
+        println!("    let n64_{bits} = f64_normalize({bits}u64)");
+        println!("    assert n64_{bits}.0 == {exp} && n64_{bits}.1 == {sig}u64");
+    }
+    for (index, &bits) in wide.iter().step_by(4).enumerate() {
+        let round = [Round::Nearest, Round::Negative, Round::Positive, Round::Zero][index % 4];
+        let result = crate::libm_private::cbrt_original::cbrt_round(f64::from_bits(bits), round);
+        let variant = format!("Round.{round:?}");
+        println!("    let cr{index} = cbrt_round(f64.from_bits({bits}), {variant})");
+        println!("    assert cr{index}.val.to_bits() == {}", result.val.to_bits());
+        println!("    assert cr{index}.status.field0 == 0u8");
+    }
+    println!("}}");
 
     println!("test \"private exponential scaling\" {{");
     for x in [709.0f64, 710.0, 745.5, 1000.0, 1430.0, 1500.0] {

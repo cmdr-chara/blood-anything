@@ -96,7 +96,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::Path(ref path) => {
                 matches!(self.check.qpath_res(path, place.hir_id), Res::Local(_))
             }
-            E::Binary(..) | E::Cast(..) | E::Lit(_) | E::Call(..) | E::MethodCall(..) => true,
+            E::Binary(..)
+            | E::Cast(..)
+            | E::Lit(_)
+            | E::Call(..)
+            | E::MethodCall(..)
+            | E::If(..) => true,
             E::Unary(op, _) => op != UnOp::Deref,
             _ => false,
         };
@@ -2580,7 +2585,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && matches!(args, [other] if self.check.expr_ty(other).peel_refs().is_str())
             }
             "is_none" | "is_some" | "unwrap_or" => option,
-            "abs" => ty.is_floating_point(),
+            "abs" | "copysign" => ty.is_floating_point(),
             "is_nan" | "is_infinite" | "is_finite" | "floor" | "sqrt" | "to_bits" => {
                 ty.is_floating_point()
             }

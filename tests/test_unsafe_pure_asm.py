@@ -110,6 +110,24 @@ pub fn volatile_expression(x: f64) -> f64 {
     unsafe { core::ptr::read_volatile(&(x + 1.0)) }
 }
 
+pub fn volatile_if(x: f64) -> f64 {
+    unsafe { core::ptr::read_volatile(&(if x < 8.0 { x + 1.0 } else { x * 2.0 })) }
+}
+
+pub fn selected_architecture(x: u64) -> u64 {
+    if true {
+        return x ^ 3
+    }
+    unsafe { *(&x as *const u64) }
+}
+
+pub fn selected_architecture_semicolon(x: u64) -> u64 {
+    if true {
+        return x ^ 5;
+    }
+    unsafe { *(&x as *const u64) }
+}
+
 pub fn volatile_index(x: f64) -> f64 {
     let xs = [x, 1.0];
     unsafe { core::ptr::read_volatile(&xs[(x as usize) % 2]) }
@@ -118,7 +136,55 @@ pub fn volatile_index(x: f64) -> f64 {
 pub fn raw_dereference(x: u64) -> u64 {
     unsafe { *(&x as *const u64) }
 }
-"""))
+""" + ("""
+pub fn exact_rint32(mut x: f32) -> f32 {
+    unsafe {
+        core::arch::asm!(
+            "frintn {x:s}, {x:s}",
+            x = inout(vreg) x,
+            options(nostack, nomem, pure),
+        )
+    };
+    x
+}
+
+pub fn exact_rint64(mut x: f64) -> f64 {
+    unsafe {
+        core::arch::asm!(
+            "frintn {x:d}, {x:d}",
+            x = inout(vreg) x,
+            options(nostack, nomem, pure),
+        )
+    };
+    x
+}
+
+pub fn exact_fma32(mut x: f32, y: f32, z: f32) -> f32 {
+    unsafe {
+        core::arch::asm!(
+            "fmadd {x:s}, {x:s}, {y:s}, {z:s}",
+            x = inout(vreg) x,
+            y = in(vreg) y,
+            z = in(vreg) z,
+            options(nostack, nomem, pure),
+        )
+    };
+    x
+}
+
+pub fn exact_fma64(mut x: f64, y: f64, z: f64) -> f64 {
+    unsafe {
+        core::arch::asm!(
+            "fmadd {x:d}, {x:d}, {y:d}, {z:d}",
+            x = inout(vreg) x,
+            y = in(vreg) y,
+            z = in(vreg) z,
+            options(nostack, nomem, pure),
+        )
+    };
+    x
+}
+""" if platform.machine() in ("arm64", "aarch64") else "")))
             port = root / "port"
             result = subprocess.run(
                 [*CLI, source, port, "--verify", "--edges", "--count", "64"],
@@ -128,13 +194,27 @@ pub fn raw_dereference(x: u64) -> u64 {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            exact = ["unsafe_arithmetic", "sqrt32", "sqrt64", "volatile_read", "volatile_expression"]
+            exact = [
+                "unsafe_arithmetic",
+                "sqrt32",
+                "sqrt64",
+                "volatile_read",
+                "volatile_expression",
+                "volatile_if",
+                "selected_architecture",
+                "selected_architecture_semicolon",
+            ]
+            if platform.machine() in ("arm64", "aarch64"):
+                exact.extend(["exact_rint32", "exact_rint64", "exact_fma32", "exact_fma64"])
             for name in exact:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(
                 report["verified_symbols"], exact
             )
-            self.assertEqual(report["verified_samples"], 320)
+            self.assertEqual(report["verified_samples"], 64 * len(exact))
+            if platform.machine() in ("arm64", "aarch64"):
+                for name in ["exact_rint32", "exact_rint64", "exact_fma32", "exact_fma64"]:
+                    self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["wrong_instruction"]["todo"], "unsupported inline assembly")
             self.assertEqual(items["impure_sqrt"]["todo"], "unsupported inline assembly")
             self.assertEqual(items["computed_place"]["todo"], "unsupported inline assembly")

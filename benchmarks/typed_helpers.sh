@@ -36,7 +36,11 @@ done
 for kind in "" f; do
   for order in 0 1; do
     echo "pub mod order$order {"
-    sed -n "/^const [PQ][RS][8532]:/,/^];/p; /^fn [pq][a-z]*(/,/^}/p" "$src/libm/libm/src/math/j$order$kind.rs"
+    if [ "$kind" = f ]; then
+      sed 's/use super::{cosf, fabsf, logf, sinf, sqrtf};/use libm::{cosf, fabsf, logf, sinf, sqrtf};/' "$src/libm/libm/src/math/j$order$kind.rs"
+    else
+      sed -n "/^const [PQ][RS][8532]:/,/^];/p; /^fn [pq][a-z]*(/,/^}/p" "$src/libm/libm/src/math/j$order$kind.rs"
+    fi
     echo '}'
   done | sed 's/^fn/pub fn/; s/get_high_word(x)/((x.to_bits() >> 32) as u32)/' > "$probe/src/libm_j0$kind.rs"
 done
@@ -437,6 +441,11 @@ cp benchmarks/typed_fmt.rs benchmarks/typed_libm.rs "$probe/src/"
     sed '/^use /d; /^#\[cfg_attr/d; s/^pub(crate) fn/pub fn/' "$src/libm/libm/src/math/$f.rs"
     echo '}'
   done
+  echo 'pub mod cbrt_original {'
+  echo 'use libm::support::{cold_path, Float, FpResult, Round};'
+  echo 'macro_rules! hf64 { ($s:literal) => {{ const X: f64 = libm::support::hf64($s); X }} }'
+  sed '/^use super::Float;/d; /^use super::support::{FpResult, Round, cold_path};/d; /^#\[cfg_attr/d' "$src/libm/libm/src/math/cbrt.rs"
+  echo '}'
 } > "$probe/src/libm_private.rs"
 # Verbatim Display/fmt originals: conversion enums in full (self-contained),
 # error enums plus their Display impls, the serde expecting shims.

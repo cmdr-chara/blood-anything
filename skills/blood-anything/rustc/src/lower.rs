@@ -88,6 +88,7 @@ pub struct Lower<'a, 'tcx> {
     loop_depth: usize,
     loop_labels: HashMap<hir::HirId, usize>,
     fmt_target: Option<(hir::HirId, String)>,
+    terminated_blocks: HashSet<hir::HirId>,
 }
 
 // Only discard operands that Rust itself short-circuits, including
@@ -104,6 +105,25 @@ fn literal_condition(expr: &Expr<'_>) -> Option<bool> {
             _ => None,
         },
         _ => None,
+    }
+}
+
+fn definite_divergence(expr: &Expr<'_>) -> bool {
+    match expr.kind {
+        E::Ret(_) => true,
+        E::Block(body, _) => {
+            body.stmts.iter().any(|stmt| match stmt.kind {
+                StmtKind::Expr(x) | StmtKind::Semi(x) => definite_divergence(x),
+                StmtKind::Let(_) | StmtKind::Item(_) => false,
+            }) || body.expr.is_some_and(definite_divergence)
+        }
+        E::If(cond, yes, no) => match literal_condition(cond) {
+            Some(true) => definite_divergence(yes),
+            Some(false) => no.is_some_and(|no| definite_divergence(no)),
+            None => no.is_some_and(|no| definite_divergence(yes) && definite_divergence(no)),
+        },
+        E::DropTemps(inner) | E::Use(inner, _) => definite_divergence(inner),
+        _ => false,
     }
 }
 
@@ -235,6 +255,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             loop_depth: 0,
             loop_labels: HashMap::new(),
             fmt_target: None,
+            terminated_blocks: HashSet::new(),
         }
     }
 
@@ -1983,10 +2004,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(id) if id != key))
     }
 
-    // Exact pure single-instruction square roots. Only a direct local place is
-    // accepted: a computed asm place would be evaluated once in Rust but twice
-    // by a naive read-write expansion.
-    fn pure_sqrt_asm(&mut self, asm: &'tcx hir::InlineAsm<'tcx>) -> Result<Option<String>, String> {
+    // Exact pure single-instruction floating-point operations. Only direct
+    // local places are accepted: a computed asm place would be evaluated once
+    // in Rust but could be duplicated by a naive read-write expansion.
+    fn pure_float_asm(
+        &mut self,
+        asm: &'tcx hir::InlineAsm<'tcx>,
+    ) -> Result<Option<String>, String> {
         if !matches!(asm.asm_macro, AsmMacro::Asm) {
             return Ok(None);
         }
@@ -2008,36 +2032,92 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 },
             }
         }
-        let (class, float) = match template.as_str() {
-            "sqrtss {0}, {0}" => ("xmm_reg", self.tcx.types.f32),
-            "sqrtsd {0}, {0}" => ("xmm_reg", self.tcx.types.f64),
-            "fsqrt {0:s}, {0:s}" => ("vreg", self.tcx.types.f32),
-            "fsqrt {0:d}, {0:d}" => ("vreg", self.tcx.types.f64),
+        let op = match template.as_str() {
+            "sqrtss {0}, {0}" => ("sqrt", "xmm_reg", self.tcx.types.f32, 1),
+            "sqrtsd {0}, {0}" => ("sqrt", "xmm_reg", self.tcx.types.f64, 1),
+            "fsqrt {0:s}, {0:s}" => ("sqrt", "vreg", self.tcx.types.f32, 1),
+            "fsqrt {0:d}, {0:d}" => ("sqrt", "vreg", self.tcx.types.f64, 1),
+            "frintn {0:s}, {0:s}" => ("rint", "vreg", self.tcx.types.f32, 1),
+            "frintn {0:d}, {0:d}" => ("rint", "vreg", self.tcx.types.f64, 1),
+            "fmadd {0:s}, {0:s}, {1:s}, {2:s}" => ("fma", "vreg", self.tcx.types.f32, 3),
+            "fmadd {0:d}, {0:d}, {1:d}, {2:d}" => ("fma", "vreg", self.tcx.types.f64, 3),
             _ => return Ok(None),
         };
-        let [
-            (
-                hir::InlineAsmOperand::InOut {
-                    reg,
-                    late: false,
-                    expr,
-                },
-                _,
-            ),
-        ] = asm.operands
-        else {
-            return Ok(None);
+        let (name, class, float, inputs) = op;
+        let direct_local = |expr: &Expr<'tcx>| {
+            matches!(expr.kind, E::Path(ref path)
+                if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)))
         };
-        if reg.reg_class().name().as_str() != class || self.check.expr_ty(expr) != float {
-            return Ok(None);
-        }
-        if !matches!(expr.kind, E::Path(ref path)
-            if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)))
-        {
-            return Ok(None);
-        }
-        let place = self.expr(expr)?;
-        Ok(Some(format!("{place} = {place}.sqrt()")))
+        let check_reg =
+            |reg: &hir::InlineAsmRegOrRegClass| reg.reg_class().name().as_str() == class;
+        let result = match (name, inputs, asm.operands) {
+            (
+                "sqrt",
+                1,
+                [
+                    (
+                        hir::InlineAsmOperand::InOut {
+                            reg,
+                            late: false,
+                            expr,
+                        },
+                        _,
+                    ),
+                ],
+            ) if check_reg(reg) && self.check.expr_ty(expr) == float && direct_local(expr) => {
+                let place = self.expr(expr)?;
+                format!("{place} = {place}.sqrt()")
+            }
+            (
+                "rint",
+                1,
+                [
+                    (
+                        hir::InlineAsmOperand::InOut {
+                            reg,
+                            late: false,
+                            expr,
+                        },
+                        _,
+                    ),
+                ],
+            ) if check_reg(reg) && self.check.expr_ty(expr) == float && direct_local(expr) => {
+                let place = self.expr(expr)?;
+                format!("{place} = {place}.round_ties_even()")
+            }
+            (
+                "fma",
+                3,
+                [
+                    (
+                        hir::InlineAsmOperand::InOut {
+                            reg: xreg,
+                            late: false,
+                            expr: x,
+                        },
+                        _,
+                    ),
+                    (hir::InlineAsmOperand::In { reg: yreg, expr: y }, _),
+                    (hir::InlineAsmOperand::In { reg: zreg, expr: z }, _),
+                ],
+            ) if check_reg(xreg)
+                && check_reg(yreg)
+                && check_reg(zreg)
+                && self.check.expr_ty(x) == float
+                && self.check.expr_ty(y) == float
+                && self.check.expr_ty(z) == float
+                && direct_local(x)
+                && direct_local(y)
+                && direct_local(z) =>
+            {
+                let x = self.expr(x)?;
+                let y = self.expr(y)?;
+                let z = self.expr(z)?;
+                format!("{x} = {x}.fma({y}, {z})")
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(result))
     }
 
     fn statement_lines(&mut self, b: &'tcx hir::Block<'tcx>) -> Result<Vec<String>, String> {
@@ -2330,6 +2410,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     if result_parts(self.tcx, ty).is_some() {
                         return Err("discarded Result".into());
                     }
+                    // A macro-selected architecture branch is often
+                    // `if true { return arch(...) }`. After constant-folding
+                    // the condition, the rest of the function is unreachable
+                    // in Rust and must not impose unsupported fallback code.
+                    let terminates = matches!(x.kind, E::If(cond, yes, _)
+                        if literal_condition(cond) == Some(true) && definite_divergence(yes));
                     let value = self.expr(x)?;
                     if !ty.is_unit() && !ty.is_never() {
                         lines.push(format!(
@@ -2338,6 +2424,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         ));
                     } else {
                         lines.push(value);
+                    }
+                    if terminates {
+                        self.terminated_blocks.insert(b.hir_id);
+                        break;
                     }
                 }
                 StmtKind::Item(_) => (),
@@ -2348,7 +2438,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn statements(&mut self, b: &'tcx hir::Block<'tcx>) -> Code {
         let mut lines = self.statement_lines(b)?;
-        if let Some(tail) = b.expr {
+        if let Some(tail) = b.expr
+            && !self.terminated_blocks.contains(&b.hir_id)
+        {
             if let E::Block(root, _) = self
                 .tcx
                 .hir_body_owned_by(self.id.expect_local())
@@ -2409,9 +2501,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     Ok(format!("{name} {{}}"))
                 }
             }
-            Res::Def(hir::def::DefKind::AssocConst, id)
-                if self.key.args.is_some() && self.check.expr_ty(e).is_primitive() =>
-            {
+            Res::Def(hir::def::DefKind::AssocConst, id) if self.check.expr_ty(e).is_primitive() => {
                 self.associated_scalar(id, e)
             }
             Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, id) => {
@@ -3547,7 +3637,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("match {subject} {{ {} }}", cases.join(", ")))
             }
             E::InlineAsm(asm) => self
-                .pure_sqrt_asm(asm)?
+                .pure_float_asm(asm)?
                 .ok_or_else(|| "unsupported inline assembly".into()),
             E::Closure(_) => Err("escaping closure".into()),
             _ => Err(format!(
