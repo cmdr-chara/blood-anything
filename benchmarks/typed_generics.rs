@@ -68,9 +68,7 @@ impl imageproc::image::GenericImage for CanvasProbe {
     }
 }
 
-fn canvas_projection_snapshots() {
-    use imageproc::drawing::{Blend, Canvas};
-
+fn print_canvas_probe() {
     println!("@derive(Copy)\npub struct CanvasProbe {{ data: [u8; 16] }}");
     println!("impl BaTrait_image_GenericImageView<u8> for CanvasProbe {{");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
@@ -88,6 +86,12 @@ fn canvas_projection_snapshots() {
     println!("        let at: u64 = ((y * 4) + x).to_u64()");
     println!("        arg0.data[at] = pixel");
     println!("    }}\n}}");
+}
+
+fn canvas_projection_snapshots() {
+    use imageproc::drawing::{Blend, Canvas};
+
+    print_canvas_probe();
     for (case, (x, y)) in [(0u32, 0u32), (3, 2), (1, 3)].into_iter().enumerate() {
         let data = core::array::from_fn(|i| (i * 7 + case) as u8);
         let probe = CanvasProbe { data };
@@ -193,6 +197,210 @@ fn generic_operator_snapshots() {
         println!("    draw_hollow_circle_mut<u8, CanvasProbe>(mut hc{case}, ({}, {}), {}, 7u8)", center.0, center.1, radius);
         println!("    assert hc{case}.data == {:?}", probe.data);
     }
+    println!("}}");
+}
+
+fn rect_tryfrom_runtime_tests() {
+    use imageproc::kernel::Kernel;
+    use imageproc::rect::{Rect, Region};
+
+    println!("test \"rectangle conversion boundaries\" {{");
+    for (case, x, y, width, height) in [
+        (0usize, 0i32, 0i32, 1u32, 1u32),
+        (1, -4, 2, 5, 7),
+        (2, 3, -3, 8, 1),
+        (3, 0, 0, i32::MAX as u32, 2),
+        (4, 0, 0, 2, i32::MAX as u32),
+        (5, i32::MAX - 1, i32::MAX - 1, 1, 1),
+    ] {
+        let rect = Rect::at(x, y).of_size(width, height);
+        println!("    let r{case} = Rect {{ left: {x}, top: {y}, width: {width}, height: {height} }}");
+        println!(
+            "    assert rect__Rect_bottom(r{case}) == {} && rect__Rect_right(r{case}) == {}",
+            rect.bottom(),
+            rect.right()
+        );
+        for (px, py) in [(x, y), (rect.right(), rect.bottom()), (x - 1, y - 1)] {
+            let int_contains = <Rect as Region<i32>>::contains(&rect, px, py);
+            let float_contains = <Rect as Region<f32>>::contains(&rect, px as f32 + 0.25, py as f32 + 0.25);
+            println!(
+                "    assert rect__Rect_contains(r{case}, {px}, {py}) == {int_contains}"
+            );
+            println!(
+                "    assert rect__Rect_contains_2(r{case}, {:.2}f32, {:.2}f32) == {float_contains}",
+                px as f32 + 0.25,
+                py as f32 + 0.25
+            );
+        }
+    }
+    println!("}}");
+
+    println!("test \"rectangle intersections\" {{");
+    for (case, first, second) in [
+        (0usize, (0i32, 0i32, 5u32, 5u32), (1i32, 1i32, 3u32, 3u32)),
+        (1, (0, 0, 5, 5), (-2, 2, 4, 8)),
+        (2, (0, 0, 5, 5), (10, 10, 3, 3)),
+        (3, (-4, -4, 4, 4), (-2, -3, 5, 2)),
+        (4, (0, 0, i32::MAX as u32, 2), (5, 0, 7, 1)),
+    ] {
+        let a = Rect::at(first.0, first.1).of_size(first.2, first.3);
+        let b = Rect::at(second.0, second.1).of_size(second.2, second.3);
+        println!(
+            "    let ia{case} = Rect {{ left: {}, top: {}, width: {}, height: {} }}",
+            first.0, first.1, first.2, first.3
+        );
+        println!(
+            "    let ib{case} = Rect {{ left: {}, top: {}, width: {}, height: {} }}",
+            second.0, second.1, second.2, second.3
+        );
+        match a.intersect(b) {
+            Some(hit) => {
+                println!("    match rect__Rect_intersect(ia{case}, ib{case}) {{");
+                println!("        .Some(hit) => assert hit.left == {} && hit.top == {} && hit.width == {} && hit.height == {}", hit.left(), hit.top(), hit.width(), hit.height());
+                println!("        .None => assert false");
+                println!("    }}");
+            }
+            None => println!("    assert rect__Rect_intersect(ia{case}, ib{case}).is_none()"),
+        }
+    }
+    println!("}}");
+
+    println!("test \"kernel conversion indexing\" {{");
+    for (case, data, width, height, x, y) in [
+        (0usize, vec![3i32, 4, 5, 6, 7, 8], 3u32, 2u32, 2u32, 1u32),
+        (1, vec![-1, 0, 1, 2], 2, 2, 0, 1),
+        (2, vec![9, 8, 7, 6, 5, 4, 3, 2, 1, 0, -1, -2], 4, 3, 3, 2),
+    ] {
+        let kernel = Kernel::new(&data, width, height);
+        println!("    let kd{case}: [i32] = {data:?}");
+        println!("    let k{case} = kernel__Kernel__a__K__new<i32>(kd{case}, {width}, {height})");
+        println!(
+            "    assert kernel__Kernel__a__K__get<i32>(k{case}, {x}, {y}) == {}",
+            kernel.get(x, y)
+        );
+    }
+    println!("}}");
+
+    println!("test \"filled rectangle conversion clipping\" {{");
+    for (case, x, y, width, height, color) in [
+        (0usize, 1i32, 1i32, 2u32, 2u32, 9u8),
+        (1, -1, 0, 3, 2, 7),
+        (2, 3, 3, 4, 4, 5),
+        (3, -3, -3, 2, 2, 4),
+    ] {
+        let rect = Rect::at(x, y).of_size(width, height);
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_filled_rect_mut(
+            &mut probe,
+            rect,
+            imageproc::image::Luma([color]),
+        );
+        println!("    let fc{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!(
+            "    draw_filled_rect_mut<u8, CanvasProbe>(mut fc{case}, Rect {{ left: {x}, top: {y}, width: {width}, height: {height} }}, {color}u8)"
+        );
+        println!("    assert fc{case}.data == {:?}", probe.data);
+    }
+    println!("}}");
+}
+
+fn rect_tryfrom_panic_tests() {
+    use imageproc::rect::{Rect, Region};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    let overflowing_width = i32::MAX as u32 + 1;
+    let overflowing_height = i32::MAX as u32 + 1;
+    let right_rect = Rect::at(0, 0).of_size(overflowing_width, 1);
+    let bottom_rect = Rect::at(0, 0).of_size(1, overflowing_height);
+    assert!(catch_unwind(|| right_rect.right()).is_err());
+    assert!(catch_unwind(|| bottom_rect.bottom()).is_err());
+    assert!(catch_unwind(|| right_rect.intersect(bottom_rect)).is_err());
+    assert!(catch_unwind(|| <Rect as Region<i32>>::contains(&right_rect, 0, 0)).is_err());
+    assert!(catch_unwind(|| <Rect as Region<f32>>::contains(&right_rect, 0.0, 0.0)).is_err());
+    let overflowing_addition = Rect::at(i32::MAX, i32::MAX).of_size(1, 1);
+    assert!(catch_unwind(|| overflowing_addition.right()).is_err());
+    assert!(catch_unwind(|| overflowing_addition.bottom()).is_err());
+    assert!(catch_unwind(|| overflowing_addition.intersect(overflowing_addition)).is_err());
+    assert!(catch_unwind(|| <Rect as Region<i32>>::contains(
+        &overflowing_addition,
+        i32::MAX,
+        i32::MAX
+    ))
+    .is_err());
+    assert!(catch_unwind(|| <Rect as Region<f32>>::contains(
+        &overflowing_addition,
+        f32::MAX,
+        f32::MAX
+    ))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_filled_rect_mut(
+            &mut probe,
+            right_rect,
+            imageproc::image::Luma([9]),
+        );
+    }))
+    .is_err());
+    assert!(catch_unwind(AssertUnwindSafe(|| {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_filled_rect_mut(
+            &mut probe,
+            overflowing_addition,
+            imageproc::image::Luma([9]),
+        );
+    }))
+    .is_err());
+
+    print_canvas_probe();
+    println!("test \"rect right conversion panic\" {{");
+    println!("    let r = Rect {{ left: 0, top: 0, width: {overflowing_width}, height: 1 }}");
+    println!("    assert rect__Rect_right(r) >= 0");
+    println!("}}");
+    println!("test \"rect bottom conversion panic\" {{");
+    println!("    let r = Rect {{ left: 0, top: 0, width: 1, height: {overflowing_height} }}");
+    println!("    assert rect__Rect_bottom(r) >= 0");
+    println!("}}");
+    println!("test \"rect intersect conversion panic\" {{");
+    println!("    let a = Rect {{ left: 0, top: 0, width: {overflowing_width}, height: 1 }}");
+    println!("    let b = Rect {{ left: 0, top: 0, width: 1, height: {overflowing_height} }}");
+    println!("    assert rect__Rect_intersect(a, b).is_none()");
+    println!("}}");
+    println!("test \"rect contains conversion panic\" {{");
+    println!("    let r = Rect {{ left: 0, top: 0, width: {overflowing_width}, height: 1 }}");
+    println!("    assert rect__Rect_contains(r, 0, 0)");
+    println!("}}");
+    println!("test \"rect right addition overflow panic\" {{");
+    println!("    let r = Rect {{ left: 2147483647, top: 2147483647, width: 1, height: 1 }}");
+    println!("    assert rect__Rect_right(r) >= 0");
+    println!("}}");
+    println!("test \"rect bottom addition overflow panic\" {{");
+    println!("    let r = Rect {{ left: 2147483647, top: 2147483647, width: 1, height: 1 }}");
+    println!("    assert rect__Rect_bottom(r) >= 0");
+    println!("}}");
+    println!("test \"rect intersect addition overflow panic\" {{");
+    println!("    let r = Rect {{ left: 2147483647, top: 2147483647, width: 1, height: 1 }}");
+    println!("    assert rect__Rect_intersect(r, r).is_none()");
+    println!("}}");
+    println!("test \"rect contains addition overflow panic\" {{");
+    println!("    let r = Rect {{ left: 2147483647, top: 2147483647, width: 1, height: 1 }}");
+    println!("    assert rect__Rect_contains(r, 2147483647, 2147483647)");
+    println!("}}");
+    println!("test \"rect float contains addition overflow panic\" {{");
+    println!("    let r = Rect {{ left: 2147483647, top: 2147483647, width: 1, height: 1 }}");
+    println!("    assert rect__Rect_contains_2(r, 3.4028235e38, 3.4028235e38)");
+    println!("}}");
+    println!("test \"filled rect addition overflow panic\" {{");
+    println!("    let c = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+    println!("    draw_filled_rect_mut<u8, CanvasProbe>(mut c, Rect {{ left: 2147483647, top: 2147483647, width: 1, height: 1 }}, 9u8)");
+    println!("}}");
+    println!("test \"rect float contains conversion panic\" {{");
+    println!("    let r = Rect {{ left: 0, top: 0, width: {overflowing_width}, height: 1 }}");
+    println!("    assert rect__Rect_contains_2(r, 0.0, 0.0)");
+    println!("}}");
+    println!("test \"filled rect conversion panic\" {{");
+    println!("    let c = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+    println!("    draw_filled_rect_mut<u8, CanvasProbe>(mut c, Rect {{ left: 0, top: 0, width: {overflowing_width}, height: 1 }}, 9u8)");
     println!("}}");
 }
 
@@ -5381,6 +5589,7 @@ fn main() {
         }
         Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
+        Some("imageproc-panics") => rect_tryfrom_panic_tests(),
         Some("imageproc") => {
             typed_fmt::imageproc();
             typed_fmt::debug_imageproc();
@@ -5442,6 +5651,7 @@ fn main() {
                 );
                 println!("}}");
             }
+            rect_tryfrom_runtime_tests();
             lookup_tables();
             points();
             forest::constructors();
