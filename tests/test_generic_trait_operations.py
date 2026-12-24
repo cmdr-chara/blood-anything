@@ -440,3 +440,68 @@ pub fn go(a: i32, b: i32) -> i32 { nx(a as f32).to_bits() as i32 ^ nx((b & 1) as
                 self.assertEqual([i["name"] for i in report["functions"] if i["todo"]], [])
                 ports.add((Path(temporary) / "port/module.blood").read_text())
         self.assertEqual(len(ports), 1)
+
+    def test_projection_operations_accept_nested_projection_types(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report = self.translate(
+                Path(temporary),
+                r"""
+use std::ops::{Add, Div, Mul};
+pub trait NumCast32: Copy { fn cast32(n: u32) -> Option<Self>; }
+pub trait Enlargeable: Copy {
+    type Larger: Copy
+        + NumCast32
+        + Add<Output = Self::Larger>
+        + Mul<Output = Self::Larger>
+        + Div<Output = Self::Larger>;
+    fn to_larger(self) -> Self::Larger;
+    fn clamp_from(n: Self::Larger) -> Self;
+}
+impl NumCast32 for u32 { fn cast32(n: u32) -> Option<Self> { Some(n) } }
+impl Enlargeable for u16 {
+    type Larger = u32;
+    fn to_larger(self) -> u32 { self as u32 }
+    fn clamp_from(n: u32) -> u16 { if n > u16::MAX as u32 { u16::MAX } else { n as u16 } }
+}
+pub fn weighted<T: Enlargeable>(a: T, b: T) -> T {
+    let l = T::Larger::cast32(2).unwrap() * a.to_larger()
+        + T::Larger::cast32(3).unwrap() * b.to_larger();
+    T::clamp_from(l / T::Larger::cast32(5).unwrap())
+}
+pub fn use_weighted(a: u16, b: u16) -> u16 { weighted(a, b) }
+""",
+            )
+            todos = {
+                item["name"]: item["todo"] for item in report["functions"] if item["todo"]
+            }
+            self.assertEqual(todos, {})
+            self.assertEqual(report["verified_symbols"], ["use_weighted"])
+
+    def test_structural_tuple_array_and_option_float_equality(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report = self.translate(
+                Path(temporary),
+                r"""
+pub fn nested_eq(a: (i32, [u8; 2]), b: (i32, [u8; 2])) -> bool { a == b }
+pub fn nested_ne(a: (i32, [u8; 2]), b: (i32, [u8; 2])) -> bool { a != b }
+fn float_tuple_nan() -> bool { (f32::NAN, [1u8; 1]) == (f32::NAN, [1u8; 1]) }
+fn float_tuple_eq() -> bool { (1.5f32, [1u8; 1]) == (1.5f32, [1u8; 1]) }
+fn option_float_nan() -> bool { Some(f32::NAN) == Some(f32::NAN) }
+fn option_float_zero() -> bool { Some(-0.0f32) == Some(0.0f32) }
+fn option_str_eq() -> bool { Some("é") == Some("é") }
+pub fn use_nested(a: i32, b: i32) -> u32 {
+    (nested_eq((a, [1, 2]), (b, [1, 2])) as u32)
+        | ((nested_ne((a, [1, 2]), (b, [1, 2])) as u32) << 1)
+        | ((float_tuple_nan() as u32) << 2)
+        | ((float_tuple_eq() as u32) << 3)
+        | ((option_float_nan() as u32) << 4)
+        | ((option_float_zero() as u32) << 5)
+        | ((option_str_eq() as u32) << 6)
+}
+""",
+            )
+            todos = {
+                item["name"]: item["todo"] for item in report["functions"] if item["todo"]
+            }
+            self.assertEqual(todos, {})
+            self.assertEqual(report["verified_symbols"], ["use_nested"])

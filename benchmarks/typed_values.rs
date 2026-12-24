@@ -605,7 +605,143 @@ fn variants() {
     }
 }
 
+fn equality_snapshots() {
+    fn blood_string(text: &str) -> String {
+        format!("Value.String {{ field0: {text:?} }}")
+    }
+
+    println!("test \"JSON string partial equality\" {{");
+    for (case, text) in ["", "abc", "é", "a\n b"].into_iter().enumerate() {
+        let value = Value::from(text);
+        let input = blood_string(text);
+        let wrong = blood_string("other");
+        for (suffix, expected) in [("eq", value == *text), ("ne", value != *text)] {
+            let _ = (suffix, expected);
+        }
+        println!("    let s{case} = {input}");
+        println!(
+            "    assert value__Value_eq(s{case}, {text:?}) == {}",
+            value == *text
+        );
+        println!(
+            "    assert value__Value_eq_2(s{case}, {text:?}) == {}",
+            value == text
+        );
+        println!("    assert str_eq({text:?}, s{case}) == {}", *text == value);
+        println!("    assert _str_eq({text:?}, s{case}) == {}", text == value);
+        println!(
+            "    assert value__Value_eq_3(s{case}, {text:?}) == {}",
+            value == text.to_owned()
+        );
+        println!(
+            "    assert alloc__string__String_eq({text:?}, s{case}) == {}",
+            text.to_owned() == value
+        );
+        println!(
+            "    assert value__Value_eq(s{case}, \"other\") == {}",
+            value == *"other"
+        );
+        let nonstring = Value::Bool(true);
+        println!(
+            "    assert value__Value_eq(Value.Bool {{ field0: true }}, {text:?}) == {}",
+            nonstring == *text
+        );
+        let _ = wrong;
+    }
+    println!("}}");
+
+    println!("test \"JSON float partial equality\" {{");
+    for (case, value, other) in [
+        (0, 1.5f32, 1.5f32),
+        (1, 1.5f32, 1.25f32),
+        (2, -0.0f32, 0.0f32),
+        (3, 1.0e20f32, 1.0e20f32),
+    ] {
+        let json = Value::from(value);
+        let blood = format!(
+            "Value.Number {{ field0: Number {{ n: N.Float {{ field0: {:?}f64 }} }} }}",
+            f64::from(value)
+        );
+        println!("    let f{case} = {blood}");
+        println!(
+            "    assert value__Value_eq_14(f{case}, {other:?}f32) == {}",
+            json == other
+        );
+        println!(
+            "    assert f32_eq({other:?}f32, f{case}) == {}",
+            other == json
+        );
+        println!(
+            "    assert __a_value__Value_eq_11(f{case}, {other:?}f32) == {}",
+            (&json) == other
+        );
+        println!(
+            "    assert __a_mut_value__Value_eq_11(f{case}, {other:?}f32) == {}",
+            (&mut json.clone()) == other
+        );
+        println!(
+            "    assert value__Value_eq_14(Value.Bool {{ field0: true }}, {other:?}f32) == {}",
+            Value::Bool(true) == other
+        );
+    }
+    for (case, value, other) in [
+        (0, 1.5f64, 1.5f64),
+        (1, 1.5f64, 1.25f64),
+        (2, -0.0f64, 0.0f64),
+        (3, 1.0e300f64, 1.0e300f64),
+    ] {
+        let json = Value::from(value);
+        let blood = format!(
+            "Value.Number {{ field0: Number {{ n: N.Float {{ field0: {:?}f64 }} }} }}",
+            value
+        );
+        println!("    let d{case} = {blood}");
+        println!(
+            "    assert value__Value_eq_15(d{case}, {other:?}f64) == {}",
+            json == other
+        );
+        println!(
+            "    assert f64_eq({other:?}f64, d{case}) == {}",
+            other == json
+        );
+        println!(
+            "    assert __a_value__Value_eq_12(d{case}, {other:?}f64) == {}",
+            (&json) == other
+        );
+        println!(
+            "    assert __a_mut_value__Value_eq_12(d{case}, {other:?}f64) == {}",
+            (&mut json.clone()) == other
+        );
+        println!(
+            "    assert value__Value_eq_15(Value.Bool {{ field0: true }}, {other:?}f64) == {}",
+            Value::Bool(true) == other
+        );
+    }
+    for (case, n, other) in [(0u64, 1u64, 1.0f32), (1, 16_777_217, 16_777_216.0)] {
+        let json = Value::from(n);
+        println!("    let if{case} = Value.Number {{ field0: Number {{ n: N.PosInt {{ field0: {n} }} }} }}");
+        println!("    assert value__Value_eq_14(if{case}, {other:?}f32) == {}", json == other);
+        println!("    assert f32_eq({other:?}f32, if{case}) == {}", other == json);
+        println!("    assert __a_value__Value_eq_11(if{case}, {other:?}f32) == {}", (&json) == other);
+        println!("    assert __a_mut_value__Value_eq_11(if{case}, {other:?}f32) == {}", (&mut json.clone()) == other);
+    }
+    let overflow32 = Value::from(1.0e300f64);
+    println!("    let of32 = Value.Number {{ field0: Number {{ n: N.Float {{ field0: 1e300f64 }} }} }}");
+    println!("    assert value__Value_eq_14(of32, f32.from_bits(2139095040)) == {}", overflow32 == f32::INFINITY);
+    println!("    assert f32_eq(f32.from_bits(2139095040), of32) == {}", f32::INFINITY == overflow32);
+    let max_u64 = Value::from(u64::MAX);
+    println!("    let iu64 = Value.Number {{ field0: Number {{ n: N.PosInt {{ field0: {} }} }} }}", u64::MAX);
+    println!("    assert value__Value_eq_15(iu64, {:?}f64) == {}", u64::MAX as f64, max_u64 == (u64::MAX as f64));
+    println!("    assert f64_eq({:?}f64, iu64) == {}", u64::MAX as f64, (u64::MAX as f64) == max_u64);
+    let min_i64 = Value::from(i64::MIN);
+    println!("    let ii64 = Value.Number {{ field0: Number {{ n: N.NegInt {{ field0: {} }} }} }}", i64::MIN);
+    println!("    assert value__Value_eq_15(ii64, {:?}f64) == {}", i64::MIN as f64, min_i64 == (i64::MIN as f64));
+    println!("    assert f64_eq({:?}f64, ii64) == {}", i64::MIN as f64, (i64::MIN as f64) == min_i64);
+    println!("}}");
+}
+
 pub fn compare() {
+    equality_snapshots();
     type_display_snapshots();
     unexpected_snapshots();
     let cases = [

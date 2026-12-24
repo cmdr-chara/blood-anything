@@ -20,6 +20,44 @@ impl Iterator for ProbeIter {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct DoubleProbeIter {
+    values: [i32; 4],
+    front: usize,
+    back: usize,
+}
+
+impl Iterator for DoubleProbeIter {
+    type Item = i32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        let value = self.values[self.front];
+        self.front += 1;
+        Some(value)
+    }
+}
+
+impl DoubleEndedIterator for DoubleProbeIter {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back {
+            return None;
+        }
+        self.back -= 1;
+        Some(self.values[self.back])
+    }
+}
+
+fn double_probe(values: [i32; 4], front: usize, back: usize) -> DoubleProbeIter {
+    DoubleProbeIter {
+        values,
+        front,
+        back,
+    }
+}
+
 #[derive(Clone, Debug)]
 struct NonCopyProbe {
     values: Vec<u8>,
@@ -50,22 +88,133 @@ fn probe(first: i32) -> ProbeIter {
     }
 }
 
+fn probe_values(values: [i32; 4], at: usize) -> ProbeIter {
+    ProbeIter { values, at }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct U8ProbeIter {
+    values: [u8; 4],
+    at: usize,
+}
+
+impl Iterator for U8ProbeIter {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let value = *self.values.get(self.at)?;
+        self.at += 1;
+        Some(value)
+    }
+}
+
+fn u8_probe(values: [u8; 4], at: usize) -> U8ProbeIter {
+    U8ProbeIter { values, at }
+}
+
 fn prelude() {
     println!("@derive(Copy)\npub struct AffineProbeIter {{ values: [i32; 4], at: u32 }}");
     println!("@derive(Copy)\npub struct AffinePairIter {{ values: [i32; 4], at: u32 }}");
+    println!("@derive(Copy)\npub struct AffineU8Iter {{ values: [u8; 4], at: u32 }}");
+    println!(
+        "@derive(Copy)\npub struct AffineDoubleIter {{ values: [i32; 4], front: u32, back: u32 }}"
+    );
     println!("pub struct AffineNonCopyIter {{ values: Vec<u8>, at: u32 }}");
     println!("@derive(Copy)\npub struct AffineUnitFn {{  }}");
     println!("@derive(Copy)\npub struct AffineHasher {{ seed: u64 }}");
     println!("impl BaTrait_Itertools for AffineProbeIter {{  }}");
     println!("impl BaTrait_Itertools for AffineNonCopyIter {{  }}");
+    println!("fn affine_probe_max(move arg0: AffineProbeIter) -> Option<i32> {{");
+    println!("    let best = 0\n    let seen = false");
+    println!("    while arg0.at < 4 {{");
+    println!("        let v = arg0.values[arg0.at]\n        arg0.at = arg0.at + 1");
+    println!("        if !seen || v > best {{ best = v\n            seen = true\n        }}");
+    println!("    }}");
+    println!("    if seen {{ Option<i32>.Some(best) }} else {{ Option<i32>.None }}\n}}");
+    println!("fn affine_probe_min(move arg0: AffineProbeIter) -> Option<i32> {{");
+    println!("    let best = 0\n    let seen = false");
+    println!("    while arg0.at < 4 {{");
+    println!("        let v = arg0.values[arg0.at]\n        arg0.at = arg0.at + 1");
+    println!("        if !seen || v < best {{ best = v\n            seen = true\n        }}");
+    println!("    }}");
+    println!("    if seen {{ Option<i32>.Some(best) }} else {{ Option<i32>.None }}\n}}");
     println!("impl BaTrait_std_iter_IntoIterator<i32, AffineProbeIter> for AffineProbeIter {{");
     println!("    fn into_iter(arg0: Self) -> AffineProbeIter {{ arg0 }}");
+    println!("    fn into_iter_enumerate(move arg0: AffineProbeIter) -> Ext_std__iter__Enumerate<AffineProbeIter> {{");
+    println!(
+        "        Ext_std__iter__Enumerate<AffineProbeIter> {{ iter: arg0, count: 0 }}\n    }}"
+    );
+    println!("    fn into_iter_fuse(move arg0: AffineProbeIter) -> Ext_std__iter__Fuse<AffineProbeIter> {{");
+    println!("        Ext_std__iter__Fuse<AffineProbeIter> {{ iter: Option<AffineProbeIter>.Some(arg0) }}\n    }}");
+    println!("    fn into_iter_max(move arg0: AffineProbeIter) -> Option<i32> {{ affine_probe_max(move arg0) }}");
+    println!("    fn into_iter_min(move arg0: AffineProbeIter) -> Option<i32> {{ affine_probe_min(move arg0) }}");
+    println!("    fn into_iter_rev(move arg0: AffineProbeIter) -> Ext_std__iter__Rev<AffineProbeIter> {{");
+    println!("        Ext_std__iter__Rev<AffineProbeIter> {{ iter: arg0 }}\n    }}");
     println!("}}");
     println!("impl BaTrait_std_iter_IntoIterator<((i32, i32), i32), AffinePairIter> for AffinePairIter {{");
     println!("    fn into_iter(arg0: Self) -> AffinePairIter {{ arg0 }}");
+    println!("    fn into_iter_enumerate(move arg0: AffinePairIter) -> Ext_std__iter__Enumerate<AffinePairIter> {{");
+    println!("        Ext_std__iter__Enumerate<AffinePairIter> {{ iter: arg0, count: 0 }}\n    }}");
+    println!("    fn into_iter_fuse(move arg0: AffinePairIter) -> Ext_std__iter__Fuse<AffinePairIter> {{");
+    println!("        Ext_std__iter__Fuse<AffinePairIter> {{ iter: Option<AffinePairIter>.Some(arg0) }}\n    }}");
+    println!("    fn into_iter_max(move _arg0: AffinePairIter) -> Option<((i32, i32), i32)> {{ assert false }}");
+    println!("    fn into_iter_min(move _arg0: AffinePairIter) -> Option<((i32, i32), i32)> {{ assert false }}");
+    println!(
+        "    fn into_iter_rev(move arg0: AffinePairIter) -> Ext_std__iter__Rev<AffinePairIter> {{"
+    );
+    println!("        Ext_std__iter__Rev<AffinePairIter> {{ iter: arg0 }}\n    }}");
+    println!("}}");
+    println!("impl BaTrait_std_iter_IntoIterator<i32, AffineDoubleIter> for AffineDoubleIter {{");
+    println!("    fn into_iter(arg0: Self) -> AffineDoubleIter {{ arg0 }}");
+    println!("    fn into_iter_enumerate(move arg0: AffineDoubleIter) -> Ext_std__iter__Enumerate<AffineDoubleIter> {{");
+    println!(
+        "        Ext_std__iter__Enumerate<AffineDoubleIter> {{ iter: arg0, count: 0 }}\n    }}"
+    );
+    println!("    fn into_iter_fuse(move arg0: AffineDoubleIter) -> Ext_std__iter__Fuse<AffineDoubleIter> {{");
+    println!("        Ext_std__iter__Fuse<AffineDoubleIter> {{ iter: Option<AffineDoubleIter>.Some(arg0) }}\n    }}");
+    println!(
+        "    fn into_iter_max(move _arg0: AffineDoubleIter) -> Option<i32> {{ assert false }}"
+    );
+    println!(
+        "    fn into_iter_min(move _arg0: AffineDoubleIter) -> Option<i32> {{ assert false }}"
+    );
+    println!("    fn into_iter_rev(move arg0: AffineDoubleIter) -> Ext_std__iter__Rev<AffineDoubleIter> {{");
+    println!("        Ext_std__iter__Rev<AffineDoubleIter> {{ iter: arg0 }}\n    }}");
+    println!("}}");
+    println!("fn affine_u8_max(move arg0: AffineU8Iter) -> Option<u8> {{");
+    println!("    let best = 0\n    let seen = false");
+    println!("    while arg0.at < 4 {{");
+    println!("        let v = arg0.values[arg0.at]\n        arg0.at = arg0.at + 1");
+    println!("        if !seen || v > best {{ best = v\n            seen = true\n        }}");
+    println!("    }}");
+    println!("    if seen {{ Option<u8>.Some(best) }} else {{ Option<u8>.None }}\n}}");
+    println!("fn affine_u8_min(move arg0: AffineU8Iter) -> Option<u8> {{");
+    println!("    let best = 0\n    let seen = false");
+    println!("    while arg0.at < 4 {{");
+    println!("        let v = arg0.values[arg0.at]\n        arg0.at = arg0.at + 1");
+    println!("        if !seen || v < best {{ best = v\n            seen = true\n        }}");
+    println!("    }}");
+    println!("    if seen {{ Option<u8>.Some(best) }} else {{ Option<u8>.None }}\n}}");
+    println!("impl BaTrait_std_iter_IntoIterator<u8, AffineU8Iter> for AffineU8Iter {{");
+    println!("    fn into_iter(arg0: Self) -> AffineU8Iter {{ arg0 }}");
+    println!("    fn into_iter_enumerate(move arg0: AffineU8Iter) -> Ext_std__iter__Enumerate<AffineU8Iter> {{");
+    println!("        Ext_std__iter__Enumerate<AffineU8Iter> {{ iter: arg0, count: 0 }}\n    }}");
+    println!(
+        "    fn into_iter_fuse(move arg0: AffineU8Iter) -> Ext_std__iter__Fuse<AffineU8Iter> {{"
+    );
+    println!("        Ext_std__iter__Fuse<AffineU8Iter> {{ iter: Option<AffineU8Iter>.Some(arg0) }}\n    }}");
+    println!("    fn into_iter_max(move arg0: AffineU8Iter) -> Option<u8> {{ affine_u8_max(move arg0) }}");
+    println!("    fn into_iter_min(move arg0: AffineU8Iter) -> Option<u8> {{ affine_u8_min(move arg0) }}");
+    println!(
+        "    fn into_iter_rev(move arg0: AffineU8Iter) -> Ext_std__iter__Rev<AffineU8Iter> {{"
+    );
+    println!("        Ext_std__iter__Rev<AffineU8Iter> {{ iter: arg0 }}\n    }}");
     println!("}}");
     println!("impl BaTrait_std_hash_BuildHasher<AffineHasher> for AffineHasher {{  }}");
     println!("fn affine_probe(first: i32) -> AffineProbeIter {{ AffineProbeIter {{ values: [first, first + 1, first + 2, first + 3], at: 0 }} }}");
+    println!("fn affine_probe_values(values: [i32; 4], at: u32) -> AffineProbeIter {{ AffineProbeIter {{ values: values, at: at }} }}");
+    println!("fn affine_u8_values(values: [u8; 4], at: u32) -> AffineU8Iter {{ AffineU8Iter {{ values: values, at: at }} }}");
+    println!("fn affine_double_values(values: [i32; 4], front: u32, back: u32) -> AffineDoubleIter {{ AffineDoubleIter {{ values: values, front: front, back: back }} }}");
     println!("fn affine_pair_probe(first: i32) -> AffinePairIter {{ AffinePairIter {{ values: [first, first + 1, first + 2, first + 3], at: 0 }} }}");
     println!("fn affine_noncopy(first: u8) -> AffineNonCopyIter {{ AffineNonCopyIter {{ values: [first, first + 1, first + 2], at: 0 }} }}");
 }
@@ -121,7 +270,7 @@ pub fn itertools_affine_constructors() {
     println!("    assert up2.iter.values[3] == 6");
     println!("    let mf = new_map_for_grouping<i32, AffineProbeIter, AffineUnitFn>(move it, move AffineUnitFn {{  }})");
     println!("    assert mf.iter.values[0] == 3");
-    println!("    let gm = into_grouping_map_by_with_hasher<AffineProbeIter, i32, i32, AffineUnitFn, AffineHasher, AffineHasher>(move it, move AffineUnitFn {{  }}, move AffineHasher {{ seed: 9 }})");
+    println!("    let gm = into_grouping_map_by_with_hasher<AffineProbeIter, i32, i32, AffineUnitFn, AffineHasher>(move it, move AffineUnitFn {{  }}, move AffineHasher {{ seed: 9 }})");
     println!("    assert gm.iter.iter.values[0] == 3 && gm.hash_builder.seed == 9");
     println!("    let n0 = affine_noncopy(7)");
     println!("    let nm = map_into<AffineNonCopyIter, u64>(move n0)");
@@ -132,7 +281,7 @@ pub fn itertools_affine_constructors() {
     );
     println!("    assert nu.iter.values[1] == 9");
     println!("    let n2 = affine_noncopy(9)");
-    println!("    let ng = into_grouping_map_by_with_hasher<AffineNonCopyIter, u8, u8, AffineUnitFn, AffineHasher, AffineHasher>(move n2, move AffineUnitFn {{  }}, move AffineHasher {{ seed: 4 }})");
+    println!("    let ng = into_grouping_map_by_with_hasher<AffineNonCopyIter, u8, u8, AffineUnitFn, AffineHasher>(move n2, move AffineUnitFn {{  }}, move AffineHasher {{ seed: 4 }})");
     println!("    assert ng.iter.iter.values[2] == 11 && ng.hash_builder.seed == 4");
     println!("}}");
 
@@ -295,6 +444,108 @@ pub fn itertools_copy_iterators() {
     println!("}}");
 }
 
+pub fn itertools_free_functions() {
+    let full_values = [7, 2, 9, 4];
+    assert_eq!(itertools::max(probe_values(full_values, 0)), Some(9));
+    assert_eq!(itertools::min(probe_values(full_values, 0)), Some(2));
+    assert_eq!(itertools::max(probe_values(full_values, 2)), Some(9));
+    assert_eq!(itertools::min(probe_values(full_values, 2)), Some(4));
+    assert_eq!(itertools::max(probe_values(full_values, 3)), Some(4));
+    assert_eq!(itertools::min(probe_values(full_values, 3)), Some(4));
+    assert_eq!(itertools::max(probe_values(full_values, 4)), None);
+    assert_eq!(itertools::min(probe_values(full_values, 4)), None);
+    assert_eq!(itertools::max(probe_values([5, 9, 9, 1], 0)), Some(9));
+    assert_eq!(itertools::min(probe_values([5, 1, 1, 9], 0)), Some(1));
+
+    println!("test \"itertools free max min edge cases\" {{");
+    println!("    let full = affine_probe_values([7, 2, 9, 4], 0)");
+    println!("    assert match max<i32, AffineProbeIter, AffineProbeIter>(move full) {{ .Some(v) => v == 9, .None => false }}");
+    println!("    assert match min<i32, AffineProbeIter, AffineProbeIter>(move full) {{ .Some(v) => v == 2, .None => false }}");
+    println!("    let tail = affine_probe_values([7, 2, 9, 4], 2)");
+    println!("    assert match max<i32, AffineProbeIter, AffineProbeIter>(move tail) {{ .Some(v) => v == 9, .None => false }}");
+    println!("    assert match min<i32, AffineProbeIter, AffineProbeIter>(move tail) {{ .Some(v) => v == 4, .None => false }}");
+    println!("    let one = affine_probe_values([7, 2, 9, 4], 3)");
+    println!("    assert match max<i32, AffineProbeIter, AffineProbeIter>(move one) {{ .Some(v) => v == 4, .None => false }}");
+    println!("    assert match min<i32, AffineProbeIter, AffineProbeIter>(move one) {{ .Some(v) => v == 4, .None => false }}");
+    println!("    let empty = affine_probe_values([7, 2, 9, 4], 4)");
+    println!("    assert match max<i32, AffineProbeIter, AffineProbeIter>(move empty) {{ .Some(_) => false, .None => true }}");
+    println!("    assert match min<i32, AffineProbeIter, AffineProbeIter>(move empty) {{ .Some(_) => false, .None => true }}");
+    println!("    let ties_max = affine_probe_values([5, 9, 9, 1], 0)");
+    println!("    assert match max<i32, AffineProbeIter, AffineProbeIter>(move ties_max) {{ .Some(v) => v == 9, .None => false }}");
+    println!("    let ties_min = affine_probe_values([5, 1, 1, 9], 0)");
+    println!("    assert match min<i32, AffineProbeIter, AffineProbeIter>(move ties_min) {{ .Some(v) => v == 1, .None => false }}");
+    println!("}}");
+
+    assert_eq!(itertools::max(u8_probe([9, 3, 250, 1], 0)), Some(250));
+    assert_eq!(itertools::min(u8_probe([9, 3, 250, 1], 0)), Some(1));
+    assert_eq!(itertools::max(u8_probe([9, 3, 250, 1], 4)), None);
+    assert_eq!(itertools::min(u8_probe([9, 3, 250, 1], 4)), None);
+    println!("test \"itertools free max min u8\" {{");
+    println!("    let values = affine_u8_values([9, 3, 250, 1], 0)");
+    println!("    assert match max<u8, AffineU8Iter, AffineU8Iter>(move values) {{ .Some(v) => v == 250, .None => false }}");
+    println!("    assert match min<u8, AffineU8Iter, AffineU8Iter>(move values) {{ .Some(v) => v == 1, .None => false }}");
+    println!("    let empty = affine_u8_values([9, 3, 250, 1], 4)");
+    println!("    assert match max<u8, AffineU8Iter, AffineU8Iter>(move empty) {{ .Some(_) => false, .None => true }}");
+    println!("    assert match min<u8, AffineU8Iter, AffineU8Iter>(move empty) {{ .Some(_) => false, .None => true }}");
+    println!("}}");
+
+    let enumerated = itertools::enumerate(probe_values([5, 6, 7, 8], 1));
+    assert_eq!(
+        format!("{enumerated:?}"),
+        "Enumerate { iter: ProbeIter { values: [5, 6, 7, 8], at: 1 }, count: 0 }"
+    );
+    let reversed = itertools::rev(double_probe([5, 6, 7, 8], 1, 3));
+    assert_eq!(
+        format!("{reversed:?}"),
+        "Rev { iter: DoubleProbeIter { values: [5, 6, 7, 8], front: 1, back: 3 } }"
+    );
+    let interleaved = itertools::interleave(
+        probe_values([10, 11, 12, 13], 1),
+        probe_values([20, 21, 22, 23], 2),
+    );
+    assert_eq!(
+        format!("{interleaved:?}"),
+        "Interleave { i: Fuse { iter: Some(ProbeIter { values: [10, 11, 12, 13], at: 1 }) }, j: Fuse { iter: Some(ProbeIter { values: [20, 21, 22, 23], at: 2 }) }, next_coming_from_j: false }"
+    );
+    let enumerated_u8 = itertools::enumerate(u8_probe([9, 3, 250, 1], 2));
+    assert_eq!(
+        format!("{enumerated_u8:?}"),
+        "Enumerate { iter: U8ProbeIter { values: [9, 3, 250, 1], at: 2 }, count: 0 }"
+    );
+    let mixed_interleaved = itertools::interleave(
+        probe_values([30, 31, 32, 33], 1),
+        double_probe([40, 41, 42, 43], 2, 4),
+    );
+    assert_eq!(
+        format!("{mixed_interleaved:?}"),
+        "Interleave { i: Fuse { iter: Some(ProbeIter { values: [30, 31, 32, 33], at: 1 }) }, j: Fuse { iter: Some(DoubleProbeIter { values: [40, 41, 42, 43], front: 2, back: 4 }) }, next_coming_from_j: false }"
+    );
+
+    println!("test \"itertools free lazy constructors\" {{");
+    println!("    let input = affine_probe_values([5, 6, 7, 8], 1)");
+    println!("    let en = enumerate<i32, AffineProbeIter, AffineProbeIter>(move input)");
+    println!("    assert en.count == 0 && en.iter.at == 1 && en.iter.values[0] == 5 && en.iter.values[3] == 8");
+    println!("    let revinput = affine_double_values([5, 6, 7, 8], 1, 3)");
+    println!("    let rv = rev<i32, AffineDoubleIter, AffineDoubleIter>(move revinput)");
+    println!("    assert rv.iter.front == 1 && rv.iter.back == 3 && rv.iter.values[0] == 5 && rv.iter.values[3] == 8");
+    println!("    let left = affine_probe_values([10, 11, 12, 13], 1)");
+    println!("    let right = affine_probe_values([20, 21, 22, 23], 2)");
+    println!("    let il = interleave<i32, AffineProbeIter, AffineProbeIter, i32, AffineProbeIter, AffineProbeIter>(move left, move right)");
+    println!("    assert !il.next_coming_from_j");
+    println!("    assert match il.i.iter {{ .Some(v) => v.at == 1 && v.values[0] == 10, .None => false }}");
+    println!("    assert match il.j.iter {{ .Some(v) => v.at == 2 && v.values[0] == 20, .None => false }}");
+    println!("    let inputu8 = affine_u8_values([9, 3, 250, 1], 2)");
+    println!("    let enu8 = enumerate<u8, AffineU8Iter, AffineU8Iter>(move inputu8)");
+    println!("    assert enu8.count == 0 && enu8.iter.at == 2 && enu8.iter.values[0] == 9 && enu8.iter.values[2] == 250");
+    println!("    let mixedleft = affine_probe_values([30, 31, 32, 33], 1)");
+    println!("    let mixedright = affine_double_values([40, 41, 42, 43], 2, 4)");
+    println!("    let mixed = interleave<i32, AffineProbeIter, AffineProbeIter, i32, AffineDoubleIter, AffineDoubleIter>(move mixedleft, move mixedright)");
+    println!("    assert !mixed.next_coming_from_j");
+    println!("    assert match mixed.i.iter {{ .Some(v) => v.at == 1 && v.values[0] == 30, .None => false }}");
+    println!("    assert match mixed.j.iter {{ .Some(v) => v.front == 2 && v.back == 4 && v.values[0] == 40, .None => false }}");
+    println!("}}");
+}
+
 mod copied_io_read {
     // Exact small methods copied from serde_json src/read.rs and src/iter.rs;
     // the real types are private, so the oracle instantiates this extraction.
@@ -406,11 +657,13 @@ fn main() {
         Some("itertools") => {
             itertools_affine_constructors();
             itertools_copy_iterators();
+            itertools_free_functions();
         }
         Some("json") => json_affine_constructors(),
         _ => {
             itertools_affine_constructors();
             itertools_copy_iterators();
+            itertools_free_functions();
             json_affine_constructors();
         }
     }

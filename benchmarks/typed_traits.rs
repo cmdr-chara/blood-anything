@@ -1449,7 +1449,12 @@ pub fn json_direct_generic_option_from() {
 
 pub fn image() {
     println!("@derive(Copy)\npub struct TestPixel {{ sample: u8 }}");
-    println!("impl BaTrait_traits_Pixel<u8> for TestPixel {{ fn CHANNEL_COUNT() -> u8 {{ 1 }} }}");
+    println!("impl BaTrait_traits_Pixel<u8> for TestPixel {{");
+    println!("    fn CHANNEL_COUNT() -> u8 {{ 1 }}");
+    println!("    fn HAS_ALPHA() -> bool {{ false }}");
+    println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
+    println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ assert false }}");
+    println!("}}");
     println!("test \"image color space copy\" {{");
     for (i, (primaries, transfer)) in [
         (CicpColorPrimaries::SRgb, CicpTransferCharacteristics::SRgb),

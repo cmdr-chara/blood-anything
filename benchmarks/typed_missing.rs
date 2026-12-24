@@ -12,6 +12,164 @@ pub mod json_fix_original {
 
 use std::fmt::Debug;
 
+#[derive(Clone, Copy)]
+struct DefaultAlphaNoPixel([u8; 2]);
+#[derive(Clone, Copy)]
+struct DefaultAlphaYesPixel([u8; 2]);
+
+macro_rules! impl_alpha_probe_pixel {
+    ($name:ident, $has_alpha:expr, $to_luma_alpha:expr) => {
+        impl image::Pixel for $name {
+            type Subpixel = u8;
+            const CHANNEL_COUNT: u8 = 2;
+            const COLOR_MODEL: &'static str = "alpha-probe";
+            const HAS_ALPHA: bool = $has_alpha;
+
+            fn channels(&self) -> &[u8] {
+                &self.0
+            }
+            fn channels_mut(&mut self) -> &mut [u8] {
+                &mut self.0
+            }
+            fn from_slice(_slice: &[u8]) -> &Self {
+                unimplemented!()
+            }
+            fn from_slice_mut(_slice: &mut [u8]) -> &mut Self {
+                unimplemented!()
+            }
+            fn pixels_from_channels(_slice: &[u8]) -> &[Self] {
+                unimplemented!()
+            }
+            fn pixels_from_channels_mut(_slice: &mut [u8]) -> &mut [Self] {
+                unimplemented!()
+            }
+            fn pixels_as_channels(_slice: &[Self]) -> &[u8] {
+                unimplemented!()
+            }
+            fn pixels_as_channels_mut(_slice: &mut [Self]) -> &mut [u8] {
+                unimplemented!()
+            }
+            fn broadcast(_value: u8) -> Self {
+                unimplemented!()
+            }
+            fn to_rgb(&self) -> image::Rgb<u8> {
+                unimplemented!()
+            }
+            fn to_rgba(&self) -> image::Rgba<u8> {
+                unimplemented!()
+            }
+            fn to_luma(&self) -> image::Luma<u8> {
+                unimplemented!()
+            }
+            fn to_luma_alpha(&self) -> image::LumaA<u8> {
+                ($to_luma_alpha)(self)
+            }
+            fn apply<F>(&mut self, _f: F)
+            where
+                F: FnMut(u8) -> u8,
+            {
+                unimplemented!()
+            }
+            fn apply_with_alpha<F, G>(&mut self, _f: F, _g: G)
+            where
+                F: FnMut(u8) -> u8,
+                G: FnMut(u8) -> u8,
+            {
+                unimplemented!()
+            }
+            fn apply2<F>(&mut self, _other: &Self, _f: F)
+            where
+                F: FnMut(u8, u8) -> u8,
+            {
+                unimplemented!()
+            }
+            fn invert(&mut self) {
+                unimplemented!()
+            }
+            fn blend(&mut self, _other: &Self) {
+                unimplemented!()
+            }
+        }
+    };
+}
+
+impl_alpha_probe_pixel!(
+    DefaultAlphaNoPixel,
+    false,
+    |_pixel: &DefaultAlphaNoPixel| {
+        unreachable!("the no-alpha branch never asks for luma-alpha")
+    }
+);
+impl_alpha_probe_pixel!(
+    DefaultAlphaYesPixel,
+    true,
+    |pixel: &DefaultAlphaYesPixel| { image::LumaA([pixel.0[0], pixel.0[1]]) }
+);
+
+trait CopiedEnlargeable: Sized + num::Bounded + num::NumCast {
+    type Larger: Copy
+        + num::NumCast
+        + num::Num
+        + PartialOrd<Self::Larger>
+        + Clone
+        + num::Bounded
+        + std::ops::AddAssign;
+
+    // Exact default bodies copied from the pinned Enlargeable trait.
+    fn clamp_from(n: Self::Larger) -> Self {
+        if n > Self::max_value().to_larger() {
+            Self::max_value()
+        } else if n < Self::min_value().to_larger() {
+            Self::min_value()
+        } else {
+            num::NumCast::from(n).unwrap()
+        }
+    }
+
+    fn to_larger(self) -> Self::Larger {
+        num::NumCast::from(self).unwrap()
+    }
+}
+impl CopiedEnlargeable for u16 { type Larger = u32; }
+impl CopiedEnlargeable for u32 { type Larger = u64; }
+
+trait CopiedRgbToLuma: Copy + Sized + CopiedEnlargeable {
+    // Exact default body copied from the pinned private RgbToLuma trait.
+    fn rgb_to_luma(r: Self, g: Self, b: Self) -> Self {
+        use num::NumCast;
+        const SRGB_LUMA: [u32; 3] = [2126, 7152, 722];
+        const SRGB_LUMA_DIV: u32 = 10000;
+        let l = <Self::Larger as NumCast>::from(SRGB_LUMA[0]).unwrap() * r.to_larger()
+            + <Self::Larger as NumCast>::from(SRGB_LUMA[1]).unwrap() * g.to_larger()
+            + <Self::Larger as NumCast>::from(SRGB_LUMA[2]).unwrap() * b.to_larger();
+        Self::clamp_from(l / <Self::Larger as NumCast>::from(SRGB_LUMA_DIV).unwrap())
+    }
+}
+impl CopiedRgbToLuma for u16 {}
+impl CopiedRgbToLuma for u32 {}
+
+fn rgb_to_luma_u16_oracle(r: u16, g: u16, b: u16) -> u16 {
+    <u16 as CopiedRgbToLuma>::rgb_to_luma(r, g, b)
+}
+fn rgb_to_luma_u32_oracle(r: u32, g: u32, b: u32) -> u32 {
+    <u32 as CopiedRgbToLuma>::rgb_to_luma(r, g, b)
+}
+
+#[derive(Clone, Copy)]
+struct Rgbe8PixelOracle {
+    c: [u8; 3],
+    e: u8,
+}
+
+fn rl_marker_oracle(pix: Rgbe8PixelOracle) -> Option<usize> {
+    // Exact nested body copied from the pinned HDR decoder.
+    if pix.c == [1, 1, 1] {
+        Some(pix.e as usize)
+    } else {
+        None
+    }
+}
+
 fn blood_debug<T: Debug>(values: &[T]) -> String {
     format!("{values:?}")
 }
@@ -888,14 +1046,29 @@ pub fn image() {
     println!("impl BaTrait_num_traits_ToPrimitive for u16 {{");
     println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
     println!("}}");
+    println!("impl BaTrait_num_traits_ToPrimitive for u32 {{");
+    println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+    println!("}}");
     println!("impl BaTrait_num_traits_ToPrimitive for i32 {{");
     println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
     println!("}}");
     println!("impl BaTrait_num_traits_ToPrimitive for f64 {{");
     println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
     println!("}}");
-    for (pixel, subpixel, count) in [("Luma<u8>", "u8", 1), ("LumaA<u8>", "u8", 2), ("Rgb<u8>", "u8", 3), ("Rgba<u8>", "u8", 4), ("Luma<u16>", "u16", 1), ("Rgb<u16>", "u16", 3)] {
-        println!("impl BaTrait_traits_Pixel<{subpixel}> for {pixel} {{ fn CHANNEL_COUNT() -> u8 {{ {count}u8 }} }}");
+    for (pixel, subpixel, count, has_alpha, max) in [
+        ("Luma<u8>", "u8", 1, false, "255u8"),
+        ("LumaA<u8>", "u8", 2, true, "255u8"),
+        ("Rgb<u8>", "u8", 3, false, "255u8"),
+        ("Rgba<u8>", "u8", 4, true, "255u8"),
+        ("Luma<u16>", "u16", 1, false, "65535u16"),
+        ("Rgb<u16>", "u16", 3, false, "65535u16"),
+    ] {
+        println!("impl BaTrait_traits_Pixel<{subpixel}> for {pixel} {{");
+        println!("    fn CHANNEL_COUNT() -> u8 {{ {count}u8 }}");
+        println!("    fn HAS_ALPHA() -> bool {{ {has_alpha} }}");
+        println!("    fn subpixel_DEFAULT_MAX_VALUE() -> {subpixel} {{ {max} }}");
+        println!("    fn to_luma_alpha(arg0: Self) -> LumaA<{subpixel}> {{ assert false }}");
+        println!("}}");
     }
     println!("impl BaTrait_std_ops_Deref<[u8]> for [u8] {{  }}");
     println!("impl BaTrait_std_ops_Deref<[u16]> for [u16] {{  }}");
@@ -950,8 +1123,32 @@ pub fn image() {
     broadcast_case!(7, Rgba, u16, "u16", "u16", 303u16);
     println!("}}");
 
-    println!("impl BaTrait_traits_Enlargeable<u32> for u8 {{ fn larger_zero() -> u32 {{ 0u32 }} }}");
-    println!("impl BaTrait_traits_Enlargeable<u32> for u16 {{ fn larger_zero() -> u32 {{ 0u32 }} }}");
+    for (ty, max) in [("u8", "255u32"), ("u16", "65535u32")] {
+        println!("impl BaTrait_traits_Enlargeable<u32> for {ty} {{");
+        println!("    fn clamp_from(move arg0: u32) -> {ty} {{ if arg0 > {max} {{ {max}.to_{ty}() }} else {{ arg0.to_{ty}() }} }}");
+        println!("    fn larger_add(move arg0: u32, move arg1: u32) -> u32 {{ arg0 + arg1 }}");
+        println!("    fn larger_div(move arg0: u32, move arg1: u32) -> u32 {{ arg0 / arg1 }}");
+        println!("    fn larger_from_u32(arg0: u32) -> Option<u32> {{ Option<u32>.Some(arg0) }}");
+        println!("    fn larger_mul(move arg0: u32, move arg1: u32) -> u32 {{ arg0 * arg1 }}");
+        println!("    fn larger_zero() -> u32 {{ 0u32 }}");
+        println!("    fn to_larger(arg0: {ty}) -> u32 {{ arg0.to_u32() }}");
+        println!("}}");
+        println!("impl BaTrait_num_traits_NumCast for {ty} {{  }}");
+        println!("impl BaTrait_num_traits_Bounded for {ty} {{  }}");
+    }
+    println!("impl BaTrait_traits_Enlargeable<u64> for u32 {{");
+    println!("    fn clamp_from(move arg0: u64) -> u32 {{ if arg0 > 4294967295u64 {{ 4294967295u32 }} else {{ arg0.to_u32() }} }}");
+    println!("    fn larger_add(move arg0: u64, move arg1: u64) -> u64 {{ arg0 + arg1 }}");
+    println!("    fn larger_div(move arg0: u64, move arg1: u64) -> u64 {{ arg0 / arg1 }}");
+    println!(
+        "    fn larger_from_u32(arg0: u32) -> Option<u64> {{ Option<u64>.Some(arg0.to_u64()) }}"
+    );
+    println!("    fn larger_mul(move arg0: u64, move arg1: u64) -> u64 {{ arg0 * arg1 }}");
+    println!("    fn larger_zero() -> u64 {{ 0u64 }}");
+    println!("    fn to_larger(arg0: u32) -> u64 {{ arg0.to_u64() }}");
+    println!("}}");
+    println!("impl BaTrait_num_traits_NumCast for u32 {{  }}");
+    println!("impl BaTrait_num_traits_Bounded for u32 {{  }}");
     println!("test \"missing image thumbnail zeroed\" {{");
     let z8 = crate::missing_image_thumbnail::thumbnail_original::ThumbnailSum::<u8>::zeroed();
     println!("    let z8 = imageops__sample__ThumbnailSum_S__zeroed<u32, u8>()");
@@ -962,6 +1159,86 @@ pub fn image() {
     println!("    let z16 = imageops__sample__ThumbnailSum_S__zeroed<u32, u16>()");
     for channel in 0..4 {
         println!("    assert z16.field0[{channel}] == {}u32", z16.0[channel]);
+    }
+    println!("}}");
+
+    println!("test \"missing image rgb to luma generic\" {{");
+    for (r, g, b) in [
+        (0u16, 0, 0),
+        (65535, 65535, 65535),
+        (1000, 2000, 3000),
+        (65535, 0, 1),
+    ] {
+        println!(
+            "    assert rgb_to_luma<u32, u16>(move {r}u16, move {g}u16, move {b}u16) == {}u16",
+            rgb_to_luma_u16_oracle(r, g, b)
+        );
+    }
+    for (r, g, b) in [
+        (0u32, 0, 0),
+        (u32::MAX, u32::MAX, u32::MAX),
+        (1000, 2000, 3000),
+        (u32::MAX, 0, 1),
+    ] {
+        let expected = rgb_to_luma_u32_oracle(r, g, b);
+        println!(
+            "    assert rgb_to_luma<u64, u32>(move {r}u32, move {g}u32, move {b}u32) == {expected}u32"
+        );
+    }
+    println!("}}");
+
+    println!("@derive(Copy)\npub struct DefaultAlphaNoPixel {{ field0: [u8; 2] }}");
+    println!("@derive(Copy)\npub struct DefaultAlphaYesPixel {{ field0: [u8; 2] }}");
+    println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaNoPixel {{");
+    println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
+    println!("    fn HAS_ALPHA() -> bool {{ false }}");
+    println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
+    println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ assert false }}");
+    println!("}}");
+    println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaYesPixel {{");
+    println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
+    println!("    fn HAS_ALPHA() -> bool {{ true }}");
+    println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
+    println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ LumaA<u8> {{ field0: [arg0.field0[0], arg0.field0[1]] }} }}");
+    println!("}}");
+    println!("test \"missing image default pixel alpha\" {{");
+    for (case, values) in [(0, [0u8, 0]), (1, [10, 20]), (2, [255, 255])] {
+        let no = DefaultAlphaNoPixel(values);
+        let yes = DefaultAlphaYesPixel(values);
+        println!(
+            "    let no{case} = DefaultAlphaNoPixel {{ field0: {:?} }}",
+            values
+        );
+        println!(
+            "    assert alpha<u8, DefaultAlphaNoPixel>(no{case}) == {}u8",
+            <DefaultAlphaNoPixel as image::Pixel>::alpha(&no)
+        );
+        println!(
+            "    let yes{case} = DefaultAlphaYesPixel {{ field0: {:?} }}",
+            values
+        );
+        println!(
+            "    assert alpha<u8, DefaultAlphaYesPixel>(yes{case}) == {}u8",
+            <DefaultAlphaYesPixel as image::Pixel>::alpha(&yes)
+        );
+    }
+    println!("}}");
+
+    println!("test \"missing image hdr run marker\" {{");
+    for (case, c, e) in [
+        (0, [1u8, 1, 1], 0u8),
+        (1, [1, 1, 1], 17),
+        (2, [1, 1, 1], 255),
+        (3, [1, 1, 0], 17),
+        (4, [0, 1, 1], 17),
+        (5, [1, 2, 1], 17),
+    ] {
+        let expected = rl_marker_oracle(Rgbe8PixelOracle { c, e });
+        println!("    let pix{case} = Rgbe8Pixel {{ c: {:?}, e: {e}u8 }}", c);
+        match expected {
+            Some(value) => println!("    assert match rl_marker(pix{case}) {{ .Some(v) => v == {value}, .None => false }}"),
+            None => println!("    assert match rl_marker(pix{case}) {{ .Some(_) => false, .None => true }}"),
+        }
     }
     println!("}}");
 

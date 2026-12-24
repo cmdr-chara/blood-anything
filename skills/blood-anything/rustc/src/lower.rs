@@ -4576,8 +4576,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     && left == self.check.expr_ty(y)
                     && matches!(left.kind(), ty::Adt(def, args)
                         if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
-                            && scalar_default(args.type_at(0)).is_some()
-                            && !args.type_at(0).is_floating_point()
+                            && (scalar_default(args.type_at(0)).is_some()
+                                || crate::types::shared_str(args.type_at(0)))
                             && !wide_int(args.type_at(0)));
                 if optional {
                     let option = self.ty(left)?;
@@ -4589,6 +4589,30 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         format!("let {b}: {option} = {}", self.expr(y)?),
                         format!("({a} {} {b})", op.node.as_str()),
                     ]));
+                }
+                fn structural_eq(ty: Ty<'_>, depth: u32) -> bool {
+                    if depth > 16 {
+                        return false;
+                    }
+                    match ty.kind() {
+                        ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) => {
+                            !wide_int(ty)
+                        }
+                        ty::Tuple(fields) => fields
+                            .iter()
+                            .all(|field| structural_eq(field, depth + 1)),
+                        ty::Array(inner, _) => structural_eq(*inner, depth + 1),
+                        _ => false,
+                    }
+                }
+                let structural = matches!(op.node.as_str(), "==" | "!=")
+                    && left == self.check.expr_ty(y)
+                    && !left.is_ref()
+                    && structural_eq(left, 0);
+                if structural {
+                    let lhs = self.expr(x)?;
+                    let rhs = self.expr(y)?;
+                    return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
                 let textual = |ty: Ty<'tcx>| {
                     let peeled = ty.peel_refs();

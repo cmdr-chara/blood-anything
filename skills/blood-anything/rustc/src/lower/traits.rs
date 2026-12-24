@@ -58,6 +58,29 @@ fn replace_self_type(ty: &str, replacement: &str) -> String {
     out
 }
 
+fn replace_type_token(ty: &str, token: &str, replacement: &str) -> String {
+    let mut out = String::new();
+    let mut part = String::new();
+    let flush = |part: &mut String, out: &mut String| {
+        if part == token {
+            out.push_str(replacement);
+        } else {
+            out.push_str(part);
+        }
+        part.clear();
+    };
+    for c in ty.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            part.push(c);
+        } else {
+            flush(&mut part, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut part, &mut out);
+    out
+}
+
 fn snake_case(name: &str) -> String {
     let mut out = String::new();
     for (index, c) in name.chars().enumerate() {
@@ -93,6 +116,67 @@ fn nested_self<'a>(ty: Ty<'a>, this: Ty<'a>) -> bool {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    fn projection_operands(
+        &self,
+        owner: DefId,
+        ty: Ty<'tcx>,
+        replacements: &mut Vec<(String, String)>,
+    ) -> bool {
+        let tcx = self.tcx;
+        let function = &self.program.functions[&self.key];
+        if !ty.has_non_region_param() {
+            return true;
+        }
+        match ty.kind() {
+            ty::Alias(_, alias)
+                if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                    && tcx.parent(assoc) == owner
+                    && let ty::Param(param) = alias.args.type_at(0).kind()
+                    && function.traits.contains(&(owner, param.index)) =>
+            {
+                let caller = projection_name(tcx, param.name, assoc);
+                if !function.projections.contains(&caller) {
+                    return false;
+                }
+                let declaration = projection_name(tcx, "Self", assoc);
+                if !replacements.iter().any(|(from, _)| *from == caller) {
+                    replacements.push((caller, declaration));
+                }
+                true
+            }
+            ty::Array(inner, _) => self.projection_operands(owner, *inner, replacements),
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.projection_operands(owner, field, replacements)),
+            ty::Adt(_, args) => args
+                .types()
+                .all(|field| self.projection_operands(owner, field, replacements)),
+            _ => false,
+        }
+    }
+
+    // Operation signatures live inside the witness trait, where an associated
+    // type is named after Self. A caller writes the same projection after its
+    // own type parameter. Translate the type in the caller scope first, then
+    // rebind every projection token to the witness declaration scope. Type
+    // parameters not represented by such a projection remain method-generic
+    // and therefore cannot appear in a Blood trait operation.
+    fn projected_operation_type(&self, owner: DefId, ty: Ty<'tcx>) -> Code {
+        let mut replacements = Vec::new();
+        if !self.projection_operands(owner, ty, &mut replacements) || replacements.is_empty() {
+            return Err("generic trait operation".into());
+        }
+        let mut declarations = std::collections::HashSet::new();
+        if !replacements.iter().all(|(_, to)| declarations.insert(to.clone())) {
+            return Err("generic trait operation".into());
+        }
+        let mut mapped = self.program.types.signature_type(ty)?;
+        for (from, to) in replacements {
+            mapped = replace_type_token(&mapped, &from, &to);
+        }
+        Ok(mapped)
+    }
+
     pub(super) fn bound_trait(&self, method: DefId, receiver: Ty<'tcx>) -> Option<DefId> {
         let tr = self.tcx.trait_of_assoc(method)?;
         let ty::Param(param) = receiver.peel_refs().kind() else {
@@ -488,8 +572,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "Self".into()
             } else if nested_self(ty, this) {
                 return Err("nested Self trait operation".into());
-            } else if ty.has_non_region_param() || dynamic(ty).is_some() {
+            } else if dynamic(ty).is_some() {
                 return Err("generic trait operation argument".into());
+            } else if ty.has_non_region_param() {
+                self.projected_operation_type(owner, ty)
+                    .map_err(|_| "generic trait operation argument".to_string())?
             } else {
                 self.program.types.signature_type(ty)?
             };
@@ -514,7 +601,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => "",
             };
             params.push(format!("{mode}arg{index}: {mapped}"));
-            let mode = if mode == "move " && !place { "" } else { mode };
             values.push(format!("{mode}{value}"));
         }
         let output = |ty: Ty<'tcx>| {
@@ -534,7 +620,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else if nested_self(ty, this) {
                 Err("nested Self trait operation".into())
             } else if ty.has_non_region_param() {
-                Err("generic trait operation".into())
+                self.projected_operation_type(owner, ty)
             } else {
                 self.program
                     .types
