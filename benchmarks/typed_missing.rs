@@ -1,0 +1,1356 @@
+//! Runtime comparisons for generic bodies that previously had no direct oracle.
+include!("missing_rust.rs");
+include!("missing_imageproc.rs");
+include!("missing_image.rs");
+
+use std::fmt::Debug;
+
+fn blood_debug<T: Debug>(values: &[T]) -> String {
+    format!("{values:?}")
+}
+
+fn f64_expr(x: f64) -> String {
+    format!("f64.from_bits({})", x.to_bits())
+}
+
+fn f32_expr(x: f32) -> String {
+    format!("f32.from_bits({})", x.to_bits())
+}
+
+fn blood_vec_f64(values: &[f64]) -> String {
+    values.iter().map(|x| f64_expr(*x)).collect::<Vec<_>>().join(", ")
+}
+
+
+fn blood_bytes(bytes: &[u8]) -> String {
+    format!("{bytes:?}")
+}
+
+fn json_slice_expr(bytes: &[u8], index: usize) -> String {
+    assert!(bytes.len() <= 64);
+    let mut padded = bytes.to_vec();
+    padded.resize(64, 0);
+    format!("MissingSliceRead {{ data: {}, len: {}, index: {index} }}", blood_bytes(&padded), bytes.len())
+}
+
+fn json_str_expr(bytes: &[u8], index: usize) -> String {
+    format!("MissingStrRead {{ delegate: {} }}", json_slice_expr(bytes, index))
+}
+
+fn json_index_expr(kind: &str, var: &str) -> String {
+    if kind == "MissingSliceRead" { format!("{var}.index") } else { format!("{var}.delegate.index") }
+}
+
+fn json_error_assert(call: &str, variant: &str, line: usize, column: usize) -> String {
+    format!(
+        "match (try {call}) {{ .Ok(_) => false, .Err(e) => json_error_line(e) == {line} && json_error_column(e) == {column} && json_err_is_{variant}(e) }}"
+    )
+}
+
+fn json_variant_prefix(message: &str) -> &'static str {
+    if message.starts_with("EOF while parsing a string") { "eof_string" }
+    else if message.starts_with("invalid escape") { "invalid_escape" }
+    else if message.starts_with("control character") { "control" }
+    else { panic!("unexpected json error message: {message}") }
+}
+
+fn opt_bits(value: Option<f64>) -> String {
+    value.map(|x| x.to_bits().to_string()).unwrap_or_else(|| "none".into())
+}
+
+fn print_rust_missing_impls() {
+    println!("impl BaTrait_std_default_Default for i32 {{ fn default() -> i32 {{ 0 }} }}");
+    println!("impl BaTrait_std_default_Default for i64 {{ fn default() -> i64 {{ 0 }} }}");
+    println!("impl BaTrait_std_default_Default for u32 {{ fn default() -> u32 {{ 0u32 }} }}");
+    println!("impl BaTrait_math_binomial_coefficient_num_traits_Zero for i32 {{ fn zero() -> i32 {{ 0 }} }}");
+    println!("impl BaTrait_math_binomial_coefficient_num_traits_Zero for u32 {{ fn zero() -> u32 {{ 0u32 }} }}");
+    println!("impl BaTrait_math_binomial_coefficient_num_traits_Zero for f64 {{ fn zero() -> f64 {{ 0.0 }} }}");
+    println!("impl BaTrait_math_binomial_coefficient_num_traits_One for i32 {{ fn one() -> i32 {{ 1 }} }}");
+    println!("impl BaTrait_math_binomial_coefficient_num_traits_One for u32 {{ fn one() -> u32 {{ 1u32 }} }}");
+    println!("impl BaTrait_math_binomial_coefficient_num_traits_One for f64 {{ fn one() -> f64 {{ 1.0 }} }}");
+}
+
+fn print_field_impls() {
+    for (name, modulus) in [("FieldMod7", 7u64), ("FieldMod13", 13u64)] {
+        println!("@derive(Copy)");
+        println!("pub struct {name} {{ a: u64 }}");
+        println!("impl BaTrait_math_field_Field<()> for {name} {{");
+        println!("    fn ONE() -> Self {{ {name} {{ a: 1 }} }}");
+        println!("    fn integer_mul(arg0: Self, arg1: i64) -> Self {{");
+        println!("        let acc = {name} {{ a: 0 }}");
+        println!("        let x = arg0");
+        println!("        let n = arg1");
+        println!("        if n < 0 {{");
+        println!("            x = {name} {{ a: if x.a == 0 {{ 0 }} else {{ {modulus} - x.a }} }}");
+        println!("            n = 0 - n");
+        println!("        }}");
+        println!("        while n > 0 {{");
+        println!("            if (n % 2) == 1 {{ acc = {name} {{ a: (acc.a + x.a) % {modulus} }} }}");
+        println!("            x = {name} {{ a: (x.a + x.a) % {modulus} }}");
+        println!("            n = n / 2");
+        println!("        }}");
+        println!("        acc");
+        println!("    }}");
+        println!("}}");
+    }
+}
+
+macro_rules! missing_test_field {
+    ($name:ident, $modulus:expr) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub struct $name(u64);
+        impl std::ops::Neg for $name {
+            type Output = Self;
+            fn neg(self) -> Self { Self(if self.0 == 0 { 0 } else { $modulus - self.0 }) }
+        }
+        impl std::ops::Add for $name {
+            type Output = Self;
+            fn add(self, rhs: Self) -> Self { Self((self.0 + rhs.0) % $modulus) }
+        }
+        impl std::ops::Sub for $name {
+            type Output = Self;
+            fn sub(self, rhs: Self) -> Self { self + (-rhs) }
+        }
+        impl std::ops::Mul for $name {
+            type Output = Self;
+            fn mul(self, rhs: Self) -> Self { Self((self.0 * rhs.0) % $modulus) }
+        }
+        impl std::ops::Div for $name {
+            type Output = Self;
+            fn div(self, rhs: Self) -> Self { self * <Self as field_original::Field>::inverse(rhs) }
+        }
+        impl field_original::Field for $name {
+            const CHARACTERISTIC: u64 = $modulus;
+            const ZERO: Self = Self(0);
+            const ONE: Self = Self(1);
+            fn inverse(self) -> Self {
+                assert_ne!(self.0, 0);
+                let mut result = 1u64;
+                let mut base = self.0;
+                let mut power = $modulus - 2;
+                while power > 0 {
+                    if power % 2 == 1 { result = result * base % $modulus; }
+                    base = base * base % $modulus;
+                    power /= 2;
+                }
+                Self(result)
+            }
+            fn integer_mul(self, a: i64) -> Self {
+                let mut acc = Self(0);
+                let mut x = self;
+                let mut n = a;
+                if n < 0 {
+                    x = -x;
+                    n = -n;
+                }
+                while n > 0 {
+                    if n % 2 == 1 { acc = acc + x; }
+                    x = x + x;
+                    n /= 2;
+                }
+                acc
+            }
+            type ElementsIter = std::vec::IntoIter<Self>;
+            fn elements() -> Self::ElementsIter { Vec::new().into_iter() }
+        }
+    };
+}
+
+missing_test_field!(FieldMod7, 7);
+missing_test_field!(FieldMod13, 13);
+
+fn fenwick_data<T>(capacity: usize, updates: &[(usize, T)]) -> Vec<T>
+where
+    T: Copy + std::ops::AddAssign + Default,
+{
+    let mut data = vec![T::default(); capacity + 1];
+    for &(index, value) in updates {
+        let mut idx = index + 1;
+        while idx < data.len() {
+            data[idx] += value;
+            idx += idx & (!idx + 1);
+        }
+    }
+    data
+}
+
+fn blood_usize_vec(values: &[usize]) -> String {
+    values.iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ")
+}
+
+fn blood_typed_vec<T: std::fmt::Display>(values: &[T], suffix: &str) -> String {
+    values.iter().map(|x| format!("{x}{suffix}")).collect::<Vec<_>>().join(", ")
+}
+
+fn print_rmq_case<T>(ty: &str, suffix: &str, input: &[T])
+where
+    T: Copy + PartialOrd + std::fmt::Debug + std::fmt::Display,
+{
+    let table = sparse_original::build_sparse_table(input);
+    let input_b = blood_typed_vec(input, suffix);
+    println!("    let st_{ty} = build_sparse_table<{ty}>([{input_b}])");
+    println!("    assert st_{ty}.len() == {}", table.len());
+    for (row_index, row) in table.iter().enumerate() {
+        println!("    assert st_{ty}[{row_index}].len() == {}", row.len());
+        println!("    assert st_{ty}[{row_index}] == [{}]", blood_usize_vec(row));
+    }
+    println!("    let rmq_{ty} = data_structures__range_minimum_query__RangeMinimumQuery_T__new<{ty}>([{input_b}])");
+    println!("    assert rmq_{ty}.data.len() == {}", input.len());
+    println!("    assert rmq_{ty}.sparse_table.len() == {}", table.len());
+    let oracle = the_algorithms_rust::data_structures::RangeMinimumQuery::new(input);
+    for start in 0..input.len() {
+        for end in start + 1..=input.len() {
+            let expected = oracle.get_range_min(start, end).unwrap();
+            println!(
+                "    assert match (try data_structures__range_minimum_query__RangeMinimumQuery_T__get_range_min<{ty}>(rmq_{ty}, {start}, {end})) {{ .Ok(v) => v == {expected}{suffix}, .Err(_) => false }}"
+            );
+        }
+    }
+    println!(
+        "    assert match (try data_structures__range_minimum_query__RangeMinimumQuery_T__get_range_min<{ty}>(rmq_{ty}, 1, 1)) {{ .Err(e) => match e.value {{ .InvalidRange => true, _ => false }}, .Ok(_) => false }}"
+    );
+    println!(
+        "    assert match (try data_structures__range_minimum_query__RangeMinimumQuery_T__get_range_min<{ty}>(rmq_{ty}, 0, 99)) {{ .Err(e) => match e.value {{ .IndexOutOfBound => true, _ => false }}, .Ok(_) => false }}"
+    );
+}
+
+fn print_fenwick_case<T>(ty: &str, suffix: &str, capacity: usize, updates: &[(usize, T)])
+where
+    T: Copy
+        + Default
+        + std::fmt::Debug
+        + std::fmt::Display
+        + std::ops::Add<Output = T>
+        + std::ops::AddAssign
+        + std::ops::Sub<Output = T>
+        + std::ops::SubAssign,
+{
+    let data = fenwick_data(capacity, updates);
+    let mut oracle = the_algorithms_rust::data_structures::FenwickTree::with_capacity(capacity);
+    for &(index, value) in updates {
+        oracle.update(index, value).unwrap();
+    }
+    println!("    let fw_{ty} = FenwickTree<{ty}> {{ data: [{}] }}", blood_typed_vec(&data, suffix));
+    for index in 0..capacity {
+        let expected = oracle.prefix_query(index).unwrap();
+        println!(
+            "    assert match (try data_structures__fenwick_tree__FenwickTree_T__prefix_query<{ty}>(fw_{ty}, {index})) {{ .Ok(v) => v == {expected}{suffix}, .Err(_) => false }}"
+        );
+    }
+    println!(
+        "    assert match (try data_structures__fenwick_tree__FenwickTree_T__prefix_query<{ty}>(fw_{ty}, {capacity})) {{ .Err(e) => match e.value {{ .IndexOutOfBounds => true, _ => false }}, .Ok(_) => false }}"
+    );
+}
+
+fn print_dinic_case<T>(ty: &str, suffix: &str, capacity: usize, edge_capacity: T)
+where
+    T: Clone
+        + Copy
+        + std::fmt::Display
+        + std::ops::Add<Output = T>
+        + std::ops::AddAssign
+        + std::ops::Sub<Output = T>
+        + std::ops::SubAssign
+        + std::ops::Neg
+        + Ord
+        + Default,
+{
+    let five = T::default() + T::default();
+    let _ = five;
+    let mut oracle: the_algorithms_rust::graph::DinicMaxFlow<T> = the_algorithms_rust::graph::DinicMaxFlow::new(1, 3, capacity);
+    oracle.add_edge(1, 2, edge_capacity);
+    oracle.add_edge(2, 3, T::default());
+    println!("    let flow_{ty}_{capacity} = graph__dinic_maxflow__DinicMaxFlow_T__new<{ty}>(1, 3, {capacity})");
+    println!("    graph__dinic_maxflow__DinicMaxFlow_T__add_edge<{ty}, {ty}>(mut flow_{ty}_{capacity}, 1, 2, {edge_capacity}{suffix})");
+    println!("    graph__dinic_maxflow__DinicMaxFlow_T__add_edge<{ty}, {ty}>(mut flow_{ty}_{capacity}, 2, 3, 0{suffix})");
+    println!("    assert flow_{ty}_{capacity}.num_edges == {}", oracle.num_edges);
+    for (edge_index, edge) in oracle.edges.iter().enumerate() {
+        println!("    assert flow_{ty}_{capacity}.edges[{edge_index}].sink == {}", edge.sink);
+        println!("    assert flow_{ty}_{capacity}.edges[{edge_index}].capacity == {}{suffix}", edge.capacity);
+        println!("    assert flow_{ty}_{capacity}.edges[{edge_index}].flow == 0{suffix}");
+    }
+    for node in 1..=capacity {
+        let adjacency = oracle.adj[node].iter().map(|x| x.to_string()).collect::<Vec<_>>().join(", ");
+        println!("    assert flow_{ty}_{capacity}.adj[{node}] == [{adjacency}]");
+    }
+    let direct = &oracle.edges[0];
+    println!("    let edge_{ty}_{capacity} = graph__dinic_maxflow__FlowEdge_T__new<{ty}>({}, {}{suffix})", direct.sink, direct.capacity);
+    println!("    assert edge_{ty}_{capacity}.sink == {} && edge_{ty}_{capacity}.capacity == {}{suffix} && edge_{ty}_{capacity}.flow == 0{suffix}", direct.sink, direct.capacity);
+}
+
+pub fn rust() {
+    use the_algorithms_rust::data_structures::{FenwickTree, RangeMinimumQuery};
+    use the_algorithms_rust::graph::DinicMaxFlow;
+    use the_algorithms_rust::searching::kth_smallest;
+    use the_algorithms_rust::sorting::{partition, quick_sort};
+
+    print_rust_missing_impls();
+    print_field_impls();
+
+    println!("test \"missing field from_integer modular\" {{");
+    for (name, type_name, values) in [
+        ("FieldMod7", "FieldMod7", vec![-9i64, -1, 0, 1, 2, 8, i64::MIN + 1]),
+        ("FieldMod13", "FieldMod13", vec![-9i64, -1, 0, 1, 2, 14, i64::MIN + 1]),
+    ] {
+        for a in values {
+            let expected = if name == "FieldMod7" {
+                <FieldMod7 as field_original::Field>::from_integer(a).0
+            } else {
+                <FieldMod13 as field_original::Field>::from_integer(a).0
+            };
+            println!(
+                "    assert from_integer<(), {type_name}>({a}).a == {expected}"
+            );
+        }
+    }
+    println!("}}");
+
+    println!("test \"missing average sum and mean_of_two\" {{");
+    for (ty, values) in [
+        ("i32", vec![-4, 0, 2, 9]),
+        ("u32", vec![0, 2, 9, 17]),
+    ] {
+        let blood = blood_debug(&values);
+        let rust_sum: i64 = values.iter().map(|x| i64::from(*x)).sum();
+        println!("    assert sum<{ty}, {ty}>({blood}) == {rust_sum}");
+    }
+    let fvals = [0.0, -0.0, 1.5, f64::MAX, f64::MAX];
+    println!(
+        "    assert sum<f64, f64>([{}]).to_bits() == {}",
+        blood_vec_f64(&fvals),
+        fvals.iter().sum::<f64>().to_bits()
+    );
+    for (a, b) in [(-7i32, 8i32), (i32::MIN + 1, -1), (0, 0)] {
+        println!("    assert mean_of_two<i32, i32>({a}, {b}) == {}", (a + b) / 2);
+    }
+    for (a, b) in [(0.0, -0.0), (1.5, 2.5), (f64::MAX, f64::MAX), (f64::MIN, f64::MAX)] {
+        println!(
+            "    assert mean_of_two<f64, f64>({}, {}).to_bits() == {}",
+            f64_expr(a),
+            f64_expr(b),
+            ((a + b) / 2.0).to_bits()
+        );
+    }
+    println!("}}");
+
+    println!("test \"missing quick sort partition and kth\" {{");
+    let i32_cases: Vec<Vec<i32>> = vec![
+        vec![],
+        vec![1],
+        vec![3, 1, 2],
+        vec![4, 3, 2, 1],
+        vec![2, 2, 1, 3, 1, 3],
+        vec![i32::MIN, 0, i32::MAX, -1, 1],
+    ];
+    for (case, input) in i32_cases.iter().enumerate() {
+        let mut rust_sorted = input.clone();
+        quick_sort(&mut rust_sorted);
+        let input_b = blood_debug(input);
+        let expected_b = blood_debug(&rust_sorted);
+        println!("    let qs{case}: [i32; {}] = {input_b}", input.len());
+        println!("    quick_sort<i32>(mut qs{case})");
+        for (i, expected) in rust_sorted.iter().enumerate() {
+            println!("    assert qs{case}[{i}] == {expected}");
+        }
+        if input.len() > 1 {
+            let mut direct_rust = input.clone();
+            quick_kth_original::_quick_sort(&mut direct_rust, 0, input.len() - 1);
+            println!("    let dqs{case}: [i32; {}] = {input_b}", input.len());
+            println!("    _quick_sort<i32>(mut dqs{case}, 0, {})", input.len() - 1);
+            for (i, expected) in direct_rust.iter().enumerate() {
+                println!("    assert dqs{case}[{i}] == {expected}");
+            }
+            let mut part_rust = input.clone();
+            let pivot = partition(&mut part_rust, 0, input.len() - 1);
+            println!("    let part{case}: [i32; {}] = {input_b}", input.len());
+            println!("    assert partition_4<i32>(mut part{case}, 0, {}) == {pivot}", input.len() - 1);
+            for (i, expected) in part_rust.iter().enumerate() {
+                println!("    assert part{case}[{i}] == {expected}");
+            }
+        }
+        if !input.is_empty() {
+            for k in [1, input.len()].into_iter().collect::<std::collections::BTreeSet<_>>() {
+                let mut oracle = input.clone();
+                let expected = kth_smallest(&mut oracle, k);
+                println!("    let kth{case}_{k}: [i32; {}] = {input_b}", input.len());
+                match expected {
+                    Some(value) => println!("    assert match kth_smallest<i32>(mut kth{case}_{k}, {k}) {{ .Some(v) => v == {value}, .None => false }}"),
+                    None => println!("    assert match kth_smallest<i32>(mut kth{case}_{k}, {k}) {{ .Some(_) => false, .None => true }}"),
+                }
+                println!("    let kthp{case}_{k}: [i32; {}] = {input_b}", input.len());
+                let mut direct_oracle = input.clone();
+                let direct_expected = quick_kth_original::_kth_smallest(&mut direct_oracle, k, 0, input.len() - 1);
+                println!(
+                    "    assert _kth_smallest<i32>(mut kthp{case}_{k}, {k}, 0, {}) == {}",
+                    input.len() - 1,
+                    direct_expected
+                );
+            }
+        } else {
+            println!("    assert match kth_smallest<i32>(mut qs{case}, 1) {{ .Some(_) => false, .None => true }}");
+        }
+    }
+    let u32_input = vec![9u32, 0, 4, 4, u32::MAX, 1];
+    let mut u32_sorted = u32_input.clone();
+    quick_sort(&mut u32_sorted);
+    println!("    let qsu: [u32; {}] = {}", u32_input.len(), blood_debug(&u32_input));
+    println!("    quick_sort<u32>(mut qsu)");
+    for (i, expected) in u32_sorted.iter().enumerate() {
+        println!("    assert qsu[{i}] == {expected}u32");
+    }
+    let mut u32_direct = u32_input.clone();
+    quick_kth_original::_quick_sort(&mut u32_direct, 0, u32_input.len() - 1);
+    println!("    let dqsu: [u32; {}] = {}", u32_input.len(), blood_debug(&u32_input));
+    println!("    _quick_sort<u32>(mut dqsu, 0, {})", u32_input.len() - 1);
+    for (i, expected) in u32_direct.iter().enumerate() {
+        println!("    assert dqsu[{i}] == {expected}u32");
+    }
+    println!("}}");
+
+    println!("test \"missing range minimum query\" {{");
+    print_rmq_case("i32", "", &[5i32, 1, 7, -2, 3, 3, 0]);
+    print_rmq_case("u32", "u32", &[5u32, 1, 7, 2, 3, 3, 0]);
+    println!("}}");
+
+    println!("test \"missing fenwick prefix query\" {{");
+    print_fenwick_case("i32", "", 5, &[(0usize, 3i32), (1, -2), (2, 7), (4, 5)]);
+    print_fenwick_case("u32", "u32", 5, &[(0usize, 3u32), (1, 2), (2, 7), (4, 11)]);
+    println!("}}");
+
+    println!("test \"missing dinic edge insertion\" {{");
+    print_dinic_case("i32", "", 3, 0i32);
+    print_dinic_case("i32", "", 4, i32::MAX);
+    print_dinic_case("i64", "i64", 3, 0i64);
+    print_dinic_case("i64", "i64", 4, i64::MAX);
+    println!("}}");
+}
+
+pub fn itertools() {
+    use crate::typed_external::merge_original::{MergeLte, OrderingOrBool};
+    println!("test \"missing merge lte ordering\" {{");
+    for (case, (left, right)) in [(-3i32, -3i32), (-4, 7), (9, -2), (i32::MIN, i32::MAX)].into_iter().enumerate() {
+        let mut oracle = MergeLte;
+        let (either, result) = oracle.merge(left, right);
+        let variant = match either.unwrap() {
+            either::Either::Left(value) => format!("match e {{ .Left(v) => v == {value}, _ => false }}"),
+            either::Either::Right(value) => format!("match e {{ .Right(v) => v == {value}, _ => false }}"),
+        };
+        println!("    let r_i32_{case} = merge_join__MergeLte_merge<i32>(mut MergeLte {{  }}, {left}, {right})");
+        println!("    assert r_i32_{case}.1 == {result}");
+        println!("    assert match r_i32_{case}.0 {{ .Some(e) => {variant}, .None => false }}");
+    }
+    for (case, (left, right)) in [(3u32, 3u32), (4, 7), (9, 2), (u32::MAX, 0)].into_iter().enumerate() {
+        let mut oracle = MergeLte;
+        let (either, result) = oracle.merge(left, right);
+        let variant = match either.unwrap() {
+            either::Either::Left(value) => format!("match e {{ .Left(v) => v == {value}u32, _ => false }}"),
+            either::Either::Right(value) => format!("match e {{ .Right(v) => v == {value}u32, _ => false }}"),
+        };
+        println!("    let r_u32_{case} = merge_join__MergeLte_merge<u32>(mut MergeLte {{  }}, {left}u32, {right}u32)");
+        println!("    assert r_u32_{case}.1 == {result}u32");
+        println!("    assert match r_u32_{case}.0 {{ .Some(e) => {variant}, .None => false }}");
+    }
+    println!("}}");
+}
+
+pub fn imageproc() {
+    use crate::CanvasProbe;
+    use imageproc::image::{GenericImage, GenericImageView, Luma};
+
+    #[derive(Clone, Copy)]
+    struct TinyCanvas {
+        data: [u8; 6],
+        width: u32,
+        height: u32,
+    }
+    impl GenericImageView for TinyCanvas {
+        type Pixel = Luma<u8>;
+        fn dimensions(&self) -> (u32, u32) { (self.width, self.height) }
+        fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel { Luma([self.data[(y * self.width + x) as usize]]) }
+    }
+    impl GenericImage for TinyCanvas {
+        fn get_pixel_mut(&mut self, _x: u32, _y: u32) -> &mut Self::Pixel { unimplemented!() }
+        fn put_pixel(&mut self, x: u32, y: u32, pixel: Self::Pixel) { self.data[(y * self.width + x) as usize] = pixel.0[0]; }
+        fn blend_pixel(&mut self, _x: u32, _y: u32, _pixel: Self::Pixel) { unimplemented!() }
+    }
+
+    println!("impl BaTrait_num_ToPrimitive for u32 {{");
+    println!("    fn to_f64(arg0: Self) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }}");
+    println!("    fn to_i16(arg0: Self) -> Option<i16> {{ if arg0 <= 32767u32 {{ Option<i16>.Some(arg0.to_i16()) }} else {{ Option<i16>.None }} }}");
+    println!("    fn to_i32(arg0: Self) -> Option<i32> {{ if arg0 <= 2147483647u32 {{ Option<i32>.Some(arg0.to_i32()) }} else {{ Option<i32>.None }} }}");
+    println!("}}");
+    println!("impl BaTrait_num_ToPrimitive for i32 {{");
+    println!("    fn to_f64(arg0: Self) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }}");
+    println!("    fn to_i16(arg0: Self) -> Option<i16> {{ if (arg0 >= -32768) && (arg0 <= 32767) {{ Option<i16>.Some(arg0.to_i16()) }} else {{ Option<i16>.None }} }}");
+    println!("    fn to_i32(arg0: Self) -> Option<i32> {{ Option<i32>.Some(arg0) }}");
+    println!("}}");
+    println!("@derive(Copy)");
+    println!("pub struct TinyCanvas {{ data: [u8; 6], width: u32, height: u32 }}");
+    println!("impl BaTrait_image_GenericImageView<u8> for TinyCanvas {{");
+    println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
+    println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
+    println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
+    println!("    fn get_pixel(arg0: Self, x: u32, y: u32) -> u8 {{ arg0.data[((y * arg0.width) + x).to_u64()] }}");
+    println!("}}");
+    println!("impl BaTrait_drawing_canvas_Canvas<u8> for TinyCanvas {{");
+    println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
+    println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
+    println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
+    println!("    fn draw_pixel(mut arg0: Self, x: u32, y: u32, move pixel: u8) -> () {{ arg0.data[((y * arg0.width) + x).to_u64()] = pixel }}");
+    println!("}}");
+
+    println!("test \"missing imageproc point conversions\" {{");
+    for (case, (x, y)) in [(0u32, 1), (u32::MAX, 42), (32767, 13)].into_iter().enumerate() {
+        println!("    let p_u32_{case} = Point<u32> {{ x: {x}u32, y: {y}u32 }}");
+        println!("    let pf_u32_{case} = point__Point_T__to_f64<u32>(p_u32_{case})");
+        println!("    assert pf_u32_{case}.x.to_bits() == {} && pf_u32_{case}.y.to_bits() == {}", (x as f64).to_bits(), (y as f64).to_bits());
+        if x <= i32::MAX as u32 && y <= i32::MAX as u32 {
+            println!("    let pi32_u32_{case} = point__Point_T__to_i32<u32>(p_u32_{case})");
+            println!("    assert pi32_u32_{case}.x == {} && pi32_u32_{case}.y == {}", x as i32, y as i32);
+        }
+        if x <= i16::MAX as u32 && y <= i16::MAX as u32 {
+            println!("    let pi16_u32_{case} = point__Point_T__to_i16<u32>(p_u32_{case})");
+            println!("    assert pi16_u32_{case}.x == {}i16 && pi16_u32_{case}.y == {}i16", x as i16, y as i16);
+        }
+    }
+    for (case, (x, y)) in [(-3i32, 4), (i32::MIN, -1), (32767, -32768)].into_iter().enumerate() {
+        println!("    let p_i32_{case} = Point<i32> {{ x: {x}, y: {y} }}");
+        println!("    let pf_i32_{case} = point__Point_T__to_f64<i32>(p_i32_{case})");
+        println!("    assert pf_i32_{case}.x.to_bits() == {} && pf_i32_{case}.y.to_bits() == {}", (x as f64).to_bits(), (y as f64).to_bits());
+        println!("    let pi32_i32_{case} = point__Point_T__to_i32<i32>(p_i32_{case})");
+        println!("    assert pi32_i32_{case}.x == {x} && pi32_i32_{case}.y == {y}");
+        if (i16::MIN as i32..=i16::MAX as i32).contains(&x) && (i16::MIN as i32..=i16::MAX as i32).contains(&y) {
+            println!("    let pi16_i32_{case} = point__Point_T__to_i16<i32>(p_i32_{case})");
+            println!("    assert pi16_i32_{case}.x == {}i16 && pi16_i32_{case}.y == {}i16", x as i16, y as i16);
+        }
+    }
+    println!("}}");
+
+    println!("test \"missing imageproc geometry predicates\" {{");
+    let canvas = CanvasProbe { data: [0; 16] };
+    let tiny = TinyCanvas { data: [0; 6], width: 2, height: 3 };
+    for (x, y) in [(-1i32, 0), (0, 0), (3, 3), (4, 0), (0, 4), (2, 2)] {
+        let expected_canvas = imageproc_missing_original::in_bounds((x, y), &canvas);
+        let expected_tiny = imageproc_missing_original::in_bounds((x, y), &tiny);
+        println!("    assert in_bounds<u8, CanvasProbe>(({x}, {y}), CanvasProbe {{ data: [0; 16] }}) == {expected_canvas}");
+        println!("    assert in_bounds<u8, TinyCanvas>(({x}, {y}), TinyCanvas {{ data: [0; 6], width: 2, height: 3 }}) == {expected_tiny}");
+    }
+    for (x, y) in [(-2.5f32, 9.0), (0.0, 0.0), (1.25, 2.75), (99.0, -1.0)] {
+        let expected_canvas = imageproc_missing_original::clamp_point((x, y), &canvas);
+        let expected_tiny = imageproc_missing_original::clamp_point((x, y), &tiny);
+        println!("    let cp0 = clamp_point<u8, CanvasProbe>(({}, {}), CanvasProbe {{ data: [0; 16] }})", f32_expr(x), f32_expr(y));
+        println!("    assert cp0.0.to_bits() == {} && cp0.1.to_bits() == {}", expected_canvas.0.to_bits(), expected_canvas.1.to_bits());
+        println!("    let cp1 = clamp_point<u8, TinyCanvas>(({}, {}), TinyCanvas {{ data: [0; 6], width: 2, height: 3 }})", f32_expr(x), f32_expr(y));
+        println!("    assert cp1.0.to_bits() == {} && cp1.1.to_bits() == {}", expected_tiny.0.to_bits(), expected_tiny.1.to_bits());
+    }
+    for (w, h) in [(0u32, 3u32), (2, 0), (2, 3)] {
+        let tiny_case = TinyCanvas { data: [0; 6], width: w, height: h };
+        let expected = imageproc_missing_original::is_empty(&tiny_case);
+        println!("    assert is_empty<u8, TinyCanvas>(TinyCanvas {{ data: [0; 6], width: {w}, height: {h} }}) == {expected}");
+    }
+    println!("    assert is_empty<u8, CanvasProbe>(CanvasProbe {{ data: [0; 16] }}) == {}", imageproc_missing_original::is_empty(&canvas));
+    println!("}}");
+
+    println!("test \"missing imageproc draw if in bounds\" {{");
+    for (case, x, y, color) in [(0u32, -1i32, 0i32, 99u8), (1, 0, 0, 77), (2, 3, 3, 55), (3, 4, 0, 33), (4, 1, 2, 22)] {
+        let initial = [0u8; 16];
+        let mut oracle = CanvasProbe { data: initial };
+        imageproc_missing_original::draw_if_in_bounds(&mut oracle, x, y, Luma([color]));
+        println!("    let dc{case} = CanvasProbe {{ data: [0; 16] }}");
+        println!("    draw_if_in_bounds<u8, CanvasProbe>(mut dc{case}, {x}, {y}, {color}u8)");
+        println!("    assert dc{case}.data == {:?}", oracle.data);
+    }
+    for (case, x, y, color) in [(0u32, -1i32, 0i32, 99u8), (1, 0, 0, 77), (2, 1, 2, 55), (3, 2, 0, 33)] {
+        let mut oracle = TinyCanvas { data: [0; 6], width: 2, height: 3 };
+        imageproc_missing_original::draw_if_in_bounds(&mut oracle, x, y, Luma([color]));
+        println!("    let dt{case} = TinyCanvas {{ data: [0; 6], width: 2, height: 3 }}");
+        println!("    draw_if_in_bounds<u8, TinyCanvas>(mut dt{case}, {x}, {y}, {color}u8)");
+        println!("    assert dt{case}.data == {:?}", oracle.data);
+    }
+    println!("}}");
+
+    #[derive(Clone, Copy)]
+    struct MissingSource {
+        data: [f64; 8],
+        len: usize,
+    }
+    impl distance_original::Source for MissingSource {
+        fn get(&self, idx: usize) -> f64 { self.data[idx] }
+        fn len(&self) -> usize { self.len }
+    }
+    #[derive(Clone, Copy)]
+    struct MissingSink {
+        data: [f64; 8],
+        len: usize,
+    }
+    impl distance_original::Sink for MissingSink {
+        fn put(&mut self, idx: usize, value: f64) { self.data[idx] = value; }
+        fn len(&self) -> usize { self.len }
+    }
+    #[derive(Clone, Copy)]
+    struct WideSink {
+        data: [f64; 8],
+        len: usize,
+    }
+    impl distance_original::Sink for WideSink {
+        fn put(&mut self, idx: usize, value: f64) { self.data[idx * 2] = value; }
+        fn len(&self) -> usize { self.len }
+    }
+
+    println!("@derive(Copy)");
+    println!("pub struct MissingSource {{ data: [f64; 8], len: u64 }}");
+    println!("impl BaTrait_distance_transform_Source for MissingSource {{");
+    println!("    fn get(arg0: Self, arg1: u64) -> f64 {{ arg0.data[arg1] }}");
+    println!("    fn len(arg0: Self) -> u64 {{ arg0.len }}");
+    println!("}}");
+    for (name, stride) in [("MissingSink", 1usize), ("WideSink", 2)] {
+        println!("@derive(Copy)");
+        println!("pub struct {name} {{ data: [f64; 8], len: u64 }}");
+        println!("impl BaTrait_distance_transform_Sink for {name} {{");
+        println!("    fn len(arg0: Self) -> u64 {{ arg0.len }}");
+        println!("    fn put(mut arg0: Self, arg1: u64, arg2: f64) -> () {{ arg0.data[arg1 * {stride}] = arg2 }}");
+        println!("}}");
+    }
+
+    println!("test \"missing imageproc distance intersection\" {{");
+    for (case, values, p, q) in [
+        (0usize, vec![1.0, 4.0, 9.0, 16.0], 0usize, 2usize),
+        (1, vec![f64::INFINITY, 0.0, 2.5, -1.0], 1, 3),
+    ] {
+        let expected = distance_original::intersection(values.as_slice(), p, q);
+        println!("    assert intersection<[f64]>([{}], {p}, {q}).to_bits() == {}", blood_vec_f64(&values), expected.to_bits());
+        let mut padded = [0.0; 8];
+        padded[..values.len()].copy_from_slice(&values);
+        let source = MissingSource { data: padded, len: values.len() };
+        let expected_custom = distance_original::intersection(&source, p, q);
+        println!("    assert intersection<MissingSource>(MissingSource {{ data: [{}], len: {} }}, {p}, {q}).to_bits() == {}", blood_vec_f64(&padded), values.len(), expected_custom.to_bits());
+    }
+    println!("}}");
+
+    println!("test \"missing imageproc distance transform one dimensional\" {{");
+    for (case, values) in [
+        (0usize, vec![0.0, 0.0, 0.0]),
+        (1, vec![7.0, 5.0, 3.0, 1.0]),
+        (2, vec![f64::INFINITY, 0.0, f64::INFINITY, 2.0]),
+        (3, vec![]),
+    ] {
+        for sink_kind in ["MissingSink", "WideSink"] {
+            let oracle_data = if sink_kind == "MissingSink" {
+                let mut oracle_sink = MissingSink { data: [0.0; 8], len: values.len() };
+                let mut envelope = distance_original::LowerEnvelope::new(values.len());
+                distance_original::distance_transform_1d_mut(&values, &mut oracle_sink, &mut envelope);
+                oracle_sink.data
+            } else {
+                let mut oracle_sink = WideSink { data: [0.0; 8], len: values.len() };
+                let mut envelope = distance_original::LowerEnvelope::new(values.len());
+                distance_original::distance_transform_1d_mut(&values, &mut oracle_sink, &mut envelope);
+                oracle_sink.data
+            };
+            println!("    let ds{case}_{sink_kind} = {sink_kind} {{ data: [0.0; 8], len: {} }}", values.len());
+            println!("    let env{case}_{sink_kind} = distance_transform__LowerEnvelope_new({})", values.len());
+            println!("    distance_transform_1d_mut<[f64], {sink_kind}>([{}], mut ds{case}_{sink_kind}, mut env{case}_{sink_kind})", blood_vec_f64(&values));
+            for (i, expected) in oracle_data.iter().enumerate() {
+                println!("    assert ds{case}_{sink_kind}.data[{i}].to_bits() == {}", expected.to_bits());
+            }
+        }
+    }
+    println!("}}");
+}
+
+pub fn image() {
+    println!("impl BaTrait_num_traits_ToPrimitive for u8 {{");
+    println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+    println!("}}");
+    println!("impl BaTrait_num_traits_ToPrimitive for u16 {{");
+    println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+    println!("}}");
+    println!("impl BaTrait_num_traits_ToPrimitive for i32 {{");
+    println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+    println!("}}");
+    println!("impl BaTrait_num_traits_ToPrimitive for f64 {{");
+    println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+    println!("}}");
+    for (pixel, subpixel, count) in [("Luma<u8>", "u8", 1), ("LumaA<u8>", "u8", 2), ("Rgb<u8>", "u8", 3), ("Rgba<u8>", "u8", 4), ("Luma<u16>", "u16", 1), ("Rgb<u16>", "u16", 3)] {
+        println!("impl BaTrait_traits_Pixel<{subpixel}> for {pixel} {{ fn CHANNEL_COUNT() -> u8 {{ {count}u8 }} }}");
+    }
+    println!("impl BaTrait_std_ops_Deref<[u8]> for [u8] {{  }}");
+    println!("impl BaTrait_std_ops_Deref<[u16]> for [u16] {{  }}");
+
+    println!("test \"missing image invert colors\" {{");
+    macro_rules! invert_case {
+        ($case:expr, $color:ident, $ty:ty, $blood:literal, $suffix:literal, $max:expr, $values:expr) => {{
+            let input = image::$color::<$ty>($values);
+            let mut oracle = input;
+            invert_original::Invert::invert(&mut oracle);
+            let arr = blood_debug(&$values);
+            println!("    let inv{} = {}<{}> {{ field0: {} }}", $case, stringify!($color), $blood, arr);
+            println!("    color__{}_T__invert_2<{}, {}>(mut inv{})", stringify!($color), $blood, $blood, $case);
+            for channel in 0..oracle.0.len() {
+                println!("    assert inv{}.field0[{}] == {}{}", $case, channel, oracle.0[channel], $suffix);
+            }
+        }};
+    }
+    invert_case!(0, Luma, u8, "u8", "u8", u8::MAX, [0u8]);
+    invert_case!(1, Luma, u8, "u8", "u8", u8::MAX, [255u8]);
+    invert_case!(2, LumaA, u8, "u8", "u8", u8::MAX, [0u8, 77]);
+    invert_case!(3, Rgb, u8, "u8", "u8", u8::MAX, [0, 128, 255]);
+    invert_case!(4, Rgba, u8, "u8", "u8", u8::MAX, [0, 128, 255, 66]);
+    invert_case!(5, Luma, u16, "u16", "u16", u16::MAX, [0u16]);
+    invert_case!(6, LumaA, u16, "u16", "u16", u16::MAX, [65535, 77]);
+    invert_case!(7, Rgb, u16, "u16", "u16", u16::MAX, [0, 32768, 65535]);
+    invert_case!(8, Rgba, u16, "u16", "u16", u16::MAX, [0, 32768, 65535, 66]);
+    println!("}}");
+
+    println!("test \"missing image numeric kernels\" {{");
+    for (case, value) in [(0, 0u8), (1, 255), (2, 128)] {
+        println!("    assert f32_from_primitive<u8>({value}u8).to_bits() == {}", (value as f32).to_bits());
+    }
+    for value in [0u16, 65535, 32768] {
+        println!("    assert f32_from_primitive<u16>({value}u16).to_bits() == {}", (value as f32).to_bits());
+    }
+    for value in [-3i32, 0, i32::MAX] {
+        println!("    assert f32_from_primitive<i32>({value}).to_bits() == {}", (value as f32).to_bits());
+    }
+    for value in [-0.0f64, 1.5, f64::MAX] {
+        println!("    assert f32_from_primitive<f64>({}).to_bits() == {}", f64_expr(value), (value as f32).to_bits());
+    }
+    // AArch64 with NEON compiles the fused variant, which stays a TODO.
+    if cfg!(target_arch = "x86_64") {
+        for (acc, a, b) in [(0u32, 3u32, 4u32), (u32::MAX - 20, 2, 10), (7, 0, u32::MAX)] {
+            println!("    assert multiply_accumulate<u32, u32>({acc}u32, {a}u32, {b}u32) == {}u32", acc.wrapping_add(a.wrapping_mul(b)));
+        }
+        for (acc, a, b) in [(-3i32, 3, -4), (9, -2, 5)] {
+            println!("    assert multiply_accumulate<i32, i32>({acc}, {a}, {b}) == {}", acc + a * b);
+        }
+    }
+    for (a, min, max) in [(0u32, 1, 9), (5, 1, 9), (20, 1, 9)] {
+        println!("    assert clamp<u32>({a}u32, {min}u32, {max}u32) == {}u32", a.clamp(min, max));
+    }
+    for (a, min, max) in [(-5i32, -1, 9), (5, -1, 9), (20, -1, 9)] {
+        println!("    assert clamp<i32>({a}, {min}, {max}) == {}", a.clamp(min, max));
+    }
+    for (a, min, max) in [(f64::NAN, -1.0, 9.0), (-5.0, -1.0, 9.0), (20.0, -1.0, 9.0)] {
+        let expected = if a < min { min } else if a > max { max } else { a };
+        println!("    assert clamp<f64>({}, {}, {}).to_bits() == {}", f64_expr(a), f64_expr(min), f64_expr(max), expected.to_bits());
+    }
+    println!("}}");
+
+    println!("test \"missing image buffer layout functions\" {{");
+    for (pixel, subpixel, container, channels, suffix) in [
+        ("Luma<u8>", "u8", "[u8]", 1usize, "u8"),
+        ("Rgb<u8>", "u8", "[u8]", 3, "u8"),
+        ("Luma<u16>", "u16", "[u16]", 1, "u16"),
+        ("Rgb<u16>", "u16", "[u16]", 3, "u16"),
+    ] {
+        let target = if subpixel == "u8" { "[u8]" } else { "[u16]" };
+        for (case, width, height) in [(0u32, 0u32, 0u32), (1, 2, 3), (2, u32::MAX, 2), (3, 46341, 46341)] {
+            let expected = (channels as u64).checked_mul(width as u64).and_then(|x| x.checked_mul(height as u64));
+            let call = format!("images__buffer__ImageBuffer_P__Container__image_buffer_len<{subpixel}, {pixel}, {container}>({width}u32, {height}u32)");
+            match expected {
+                Some(value) => println!("    assert match {call} {{ .Some(v) => v == {value}, .None => false }}"),
+                None => println!("    assert match {call} {{ .Some(_) => false, .None => true }}"),
+            }
+            for len in [0u64, expected.unwrap_or(0).saturating_sub(1), expected.unwrap_or(0), u64::MAX] {
+                let fits = expected.is_some_and(|minimum| minimum <= len);
+                println!(
+                    "    assert images__buffer__ImageBuffer_P__Container__check_image_fits<{subpixel}, {pixel}, {target}, {container}>({width}u32, {height}u32, {len}) == {fits}"
+                );
+            }
+        }
+    }
+    let srgb = "CicpRgb { primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }";
+    for (case, pixel, subpixel, container, channels, width, height, x, y, data) in [
+        (0, "Luma<u8>", "u8", "[u8]", 1u64, 4u32, 3u32, 2u32, 1u32, "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]"),
+        (1, "Rgb<u8>", "u8", "[u8]", 3, 2, 2, 1, 1, "[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]"),
+        (2, "Luma<u16>", "u16", "[u16]", 1, 4, 3, 2, 1, "[1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16, 10u16, 11u16, 12u16]"),
+    ] {
+        let min_index = ((y as u64 * width as u64) + x as u64) * channels;
+        println!("    let buf{case} = ImageBuffer<{pixel}, {container}> {{ width: {width}u32, height: {height}u32, color: {srgb}, data: {data}, _phantom: () }}");
+        println!("    let pi{case} = images__buffer__ImageBuffer_P__Container__pixel_indices_unchecked<{subpixel}, {pixel}, {container}>(buf{case}, {x}u32, {y}u32)");
+        println!("    assert pi{case}.0 == {min_index} && pi{case}.1 == {}", min_index + channels);
+        println!("    let sl{case} = images__buffer__ImageBuffer_P__Container__sample_layout<{subpixel}, {pixel}, {container}>(buf{case})");
+        let width_stride = channels;
+        let height_stride = width as u64 * width_stride;
+        println!("    assert sl{case}.channels == {channels}u8 && sl{case}.channel_stride == 1 && sl{case}.width_stride == {width_stride} && sl{case}.height_stride == {height_stride} && sl{case}.width == {width}u32 && sl{case}.height == {height}u32");
+    }
+    println!("}}");
+}
+
+pub fn log() {
+    use log::{Log, Metadata, Level};
+    #[derive(Clone, Copy)]
+    struct TargetLogger;
+    impl Log for TargetLogger {
+        fn enabled(&self, metadata: &Metadata) -> bool { metadata.target() == "core" }
+        fn log(&self, _record: &log::Record) {}
+        fn flush(&self) {}
+    }
+    #[derive(Clone, Copy)]
+    struct ErrorLogger;
+    impl Log for ErrorLogger {
+        fn enabled(&self, metadata: &Metadata) -> bool { metadata.level() == Level::Error }
+        fn log(&self, _record: &log::Record) {}
+        fn flush(&self) {}
+    }
+    println!("@derive(Copy)");
+    println!("pub struct TargetLogger {{  }}");
+    println!("impl BaTrait_Log for TargetLogger {{");
+    println!("    fn enabled(arg0: Self, arg1: Metadata) -> bool {{ arg1.target == \"core\" }}");
+    println!("    fn flush(arg0: Self) -> () {{ () }}");
+    println!("}}");
+    println!("@derive(Copy)");
+    println!("pub struct ErrorLogger {{  }}");
+    println!("impl BaTrait_Log for ErrorLogger {{");
+    println!("    fn enabled(arg0: Self, arg1: Metadata) -> bool {{ match arg1.level {{ .Error => true, _ => false }} }}");
+    println!("    fn flush(arg0: Self) -> () {{ () }}");
+    println!("}}");
+    println!("test \"missing log reference forwarding\" {{");
+    for (case, level, target) in [
+        (0, Level::Error, "core"),
+        (1, Level::Warn, "other"),
+        (2, Level::Info, "core"),
+        (3, Level::Debug, ""),
+        (4, Level::Trace, "core"),
+    ] {
+        let metadata = Metadata::builder().level(level).target(target).build();
+        let custom = TargetLogger;
+        let error = ErrorLogger;
+        let custom_expected = <&TargetLogger as Log>::enabled(&&custom, &metadata);
+        let error_expected = <&ErrorLogger as Log>::enabled(&&error, &metadata);
+        println!("    let meta{case} = Metadata {{ level: Level.{level:?}, target: \"{target}\" }}");
+        println!("    assert _T_enabled<TargetLogger>(TargetLogger {{  }}, meta{case}) == {custom_expected}");
+        println!("    assert _T_enabled<ErrorLogger>(ErrorLogger {{  }}, meta{case}) == {error_expected}");
+    }
+    println!("    _T_flush<TargetLogger>(TargetLogger {{  }})");
+    println!("    _T_flush<ErrorLogger>(ErrorLogger {{  }})");
+    println!("}}");
+}
+
+pub fn json() {
+    println!("{}", r#"@derive(Copy)
+pub struct MissingSliceRead { data: [u8; 64], len: u64, index: u64 }
+@derive(Copy)
+pub struct MissingStrRead { delegate: MissingSliceRead }
+fn json_position(data: [u8; 64], len: u64, index: u64) -> Position {
+    let upto = if index < len { index } else { len }
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < upto {
+        if data[i] == 10 {
+            start = i + 1
+        }
+        i = i + 1
+    }
+    let line: u64 = 1
+    let j: u64 = 0
+    while j < start {
+        if data[j] == 10 {
+            line = line + 1
+        }
+        j = j + 1
+    }
+    Position { line: line, column: upto - start }
+}
+fn json_error_line(e: BaError0) -> u64 { e.value.err.line }
+fn json_error_column(e: BaError0) -> u64 { e.value.err.column }
+fn json_err_is_eof_string(e: BaError0) -> bool {
+    match e.value.err.code { .EofWhileParsingString => true, _ => false }
+}
+fn json_err_is_invalid_escape(e: BaError0) -> bool {
+    match e.value.err.code { .InvalidEscape => true, _ => false }
+}
+fn json_err_is_control(e: BaError0) -> bool {
+    match e.value.err.code { .ControlCharacterWhileParsingString => true, _ => false }
+}
+fn json_plain_error_is(e: Error, code: u8, line: u64, column: u64) -> bool {
+    let line_ok = e.err.line == line
+    let column_ok = e.err.column == column
+    let code_ok = if code == 0 {
+        match e.err.code { .EofWhileParsingString => true, _ => false }
+    } else {
+        match e.err.code { .InvalidEscape => true, _ => false }
+    }
+    line_ok && column_ok && code_ok
+}
+fn json_result_error(position: Position, code: u8) -> BaError0 {
+    if code == 0 {
+        BaError0 { value: error__Error_syntax(ErrorCode.EofWhileParsingString, position.line, position.column) }
+    } else if code == 1 {
+        BaError0 { value: error__Error_syntax(ErrorCode.InvalidEscape, position.line, position.column) }
+    } else {
+        BaError0 { value: error__Error_syntax(ErrorCode.ControlCharacterWhileParsingString, position.line, position.column) }
+    }
+}
+fn json_hex_value(ch: u8) -> u16 {
+    if ch >= 48 && ch <= 57 { (ch - 48).to_u16() }
+    else if ch >= 65 && ch <= 70 { ((ch - 65) + 10).to_u16() }
+    else if ch >= 97 && ch <= 102 { ((ch - 97) + 10).to_u16() }
+    else { 65535u16 }
+}
+fn json_slice_decode_hex(mut arg0: MissingSliceRead) -> std.Result<u16, BaError0> {
+    if (arg0.index + 4) <= arg0.len {
+        let a = arg0.data[arg0.index]
+        let b = arg0.data[arg0.index + 1]
+        let c = arg0.data[arg0.index + 2]
+        let d = arg0.data[arg0.index + 3]
+        arg0.index = arg0.index + 4
+        let av = json_hex_value(a)
+        let bv = json_hex_value(b)
+        let cv = json_hex_value(c)
+        let dv = json_hex_value(d)
+        if av == 65535u16 || bv == 65535u16 || cv == 65535u16 || dv == 65535u16 {
+            std.Result<u16, BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 1))
+        } else {
+            std.Result<u16, BaError0>.Ok((((av * 16) + bv) * 256) + ((cv * 16) + dv))
+        }
+    } else {
+        arg0.index = arg0.len
+        std.Result<u16, BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 0))
+    }
+}
+fn json_slice_ignore_escape(mut arg0: MissingSliceRead) -> std.Result<(), BaError0> {
+    if arg0.index >= arg0.len {
+        return std.Result<(), BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 0))
+    }
+    let ch = arg0.data[arg0.index]
+    arg0.index = arg0.index + 1
+    if ch == 34 || ch == 92 || ch == 47 || ch == 98 || ch == 102 || ch == 110 || ch == 114 || ch == 116 {
+        std.Result<(), BaError0>.Ok(())
+    } else if ch == 117 {
+        match json_slice_decode_hex(mut arg0) {
+            .Ok(_) => std.Result<(), BaError0>.Ok(()),
+            .Err(e) => std.Result<(), BaError0>.Err(e),
+        }
+    } else {
+        std.Result<(), BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 1))
+    }
+}
+fn json_slice_ignore_str(mut arg0: MissingSliceRead) -> std.Result<(), BaError0> {
+    while true {
+        while arg0.index < arg0.len {
+            let ch = arg0.data[arg0.index]
+            if ch == 34 {
+                arg0.index = arg0.index + 1
+                return std.Result<(), BaError0>.Ok(())
+            }
+            if ch == 92 {
+                arg0.index = arg0.index + 1
+                match json_slice_ignore_escape(mut arg0) {
+                    .Ok(_) => (),
+                    .Err(e) => return std.Result<(), BaError0>.Err(e),
+                }
+            } else if ch < 32 {
+                return std.Result<(), BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 2))
+            } else {
+                arg0.index = arg0.index + 1
+            }
+        }
+        return std.Result<(), BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 0))
+    }
+    std.Result<(), BaError0>.Ok(())
+}
+impl BaTrait_read_Read for MissingSliceRead {
+    fn byte_offset(arg0: Self) -> u64 { arg0.index }
+    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, BaError0> { json_slice_decode_hex(mut arg0) }
+    fn discard(mut arg0: Self) -> () { arg0.index = arg0.index + 1 }
+    fn ignore_str(mut arg0: Self) -> std.Result<(), BaError0> { json_slice_ignore_str(mut arg0) }
+    fn next(mut arg0: Self) -> std.Result<Option<u8>, BaError0> { if arg0.index < arg0.len {
+            let ch = arg0.data[arg0.index]
+            arg0.index = arg0.index + 1
+            std.Result<Option<u8>, BaError0>.Ok(Option<u8>.Some(ch))
+        } else {
+            std.Result<Option<u8>, BaError0>.Ok(Option<u8>.None)
+        } }
+    fn peek(mut arg0: Self) -> std.Result<Option<u8>, BaError0> { if arg0.index < arg0.len {
+            std.Result<Option<u8>, BaError0>.Ok(Option<u8>.Some(arg0.data[arg0.index]))
+        } else {
+            std.Result<Option<u8>, BaError0>.Ok(Option<u8>.None)
+        } }
+    fn peek_position(arg0: Self) -> Position {
+        let index: u64 = if (arg0.index + 1) < arg0.len { arg0.index + 1 } else { arg0.len }
+        json_position(arg0.data, arg0.len, index)
+    }
+    fn position(arg0: Self) -> Position { json_position(arg0.data, arg0.len, arg0.index) }
+    fn set_failed(mut arg0: Self, mut arg1: bool) -> () {
+        arg0.len = arg0.index
+    }
+}
+impl BaTrait_read_Read for MissingStrRead {
+    fn byte_offset(arg0: Self) -> u64 { arg0.delegate.index }
+    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, BaError0> {
+        let result = json_slice_decode_hex(mut arg0.delegate)
+        match result {
+            .Ok(v) => std.Result<u16, BaError0>.Ok(v),
+            .Err(e) => std.Result<u16, BaError0>.Err(e),
+        }
+    }
+    fn discard(mut arg0: Self) -> () { arg0.delegate.index = arg0.delegate.index + 1 }
+    fn ignore_str(mut arg0: Self) -> std.Result<(), BaError0> { json_slice_ignore_str(mut arg0.delegate) }
+    fn next(mut arg0: Self) -> std.Result<Option<u8>, BaError0> { BaTrait_read_Read.next(mut arg0.delegate) }
+    fn peek(mut arg0: Self) -> std.Result<Option<u8>, BaError0> { BaTrait_read_Read.peek(mut arg0.delegate) }
+    fn peek_position(arg0: Self) -> Position {
+        let index: u64 = if (arg0.delegate.index + 1) < arg0.delegate.len { arg0.delegate.index + 1 } else { arg0.delegate.len }
+        json_position(arg0.delegate.data, arg0.delegate.len, index)
+    }
+    fn position(arg0: Self) -> Position { json_position(arg0.delegate.data, arg0.delegate.len, arg0.delegate.index) }
+    fn set_failed(mut arg0: Self, mut arg1: bool) -> () {
+        arg0.delegate.len = arg0.delegate.index
+    }
+}
+
+impl BaTrait_read_private_Sealed for MissingSliceRead {
+
+}
+impl BaTrait_read_private_Sealed for MissingStrRead {
+
+}
+"#);
+
+    use serde_json::de::{Read as JsonRead, SliceRead, StrRead};
+    fn slice_at(bytes: &'static [u8], index: usize) -> SliceRead<'static> {
+        let mut reader = SliceRead::new(bytes);
+        for _ in 0..index { let _ = reader.next().unwrap(); }
+        reader
+    }
+    fn str_at(bytes: &'static [u8], index: usize) -> StrRead<'static> {
+        let mut reader = StrRead::new(std::str::from_utf8(bytes).unwrap());
+        for _ in 0..index { let _ = reader.next().unwrap(); }
+        reader
+    }
+
+    println!("test \"missing json read cursor\" {{");
+    for (case, bytes, index) in [
+        (0usize, b"".as_slice(), 0usize),
+        (1, b"a\nbc".as_slice(), 0),
+        (2, b"a\nbc".as_slice(), 1),
+        (3, b"a\nbc".as_slice(), 2),
+        (4, b"a\nbc".as_slice(), 4),
+        (5, "水a".as_bytes(), 3),
+    ] {
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            let (position, peek_position, offset) = if kind == "MissingSliceRead" {
+                let mut oracle = slice_at(bytes, index);
+                (oracle.position(), oracle.peek_position(), oracle.byte_offset())
+            } else {
+                let mut oracle = str_at(bytes, index);
+                (oracle.position(), oracle.peek_position(), oracle.byte_offset())
+            };
+            let expr = if kind == "MissingSliceRead" { json_slice_expr(bytes, index) } else { json_str_expr(bytes, index) };
+            println!("    let pos_{kind}_{case} = {expr}");
+            println!("    let pp_{kind}_{case} = _mut_R_peek_position<{kind}>(pos_{kind}_{case})");
+            println!("    assert pp_{kind}_{case}.line == {} && pp_{kind}_{case}.column == {}", peek_position.line, peek_position.column);
+            println!("    let p_{kind}_{case} = _mut_R_position<{kind}>(pos_{kind}_{case})");
+            println!("    assert p_{kind}_{case}.line == {} && p_{kind}_{case}.column == {}", position.line, position.column);
+            println!("    assert _mut_R_byte_offset<{kind}>(pos_{kind}_{case}) == {offset}");
+        }
+    }
+    for (case, bytes, index) in [
+        (0usize, b"".as_slice(), 0usize),
+        (1, b"xy".as_slice(), 0),
+        (2, b"xy".as_slice(), 1),
+        (3, b"x\ny".as_slice(), 2),
+    ] {
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            let expr = if kind == "MissingSliceRead" { json_slice_expr(bytes, index) } else { json_str_expr(bytes, index) };
+            let index_expr = json_index_expr(kind, &format!("nr_{kind}_{case}"));
+            let (next_value, next_index, peek_value, peek_index) = if kind == "MissingSliceRead" {
+                let mut oracle = slice_at(bytes, index);
+                let next_value = oracle.next().unwrap();
+                let next_index = oracle.byte_offset();
+                let mut oracle = slice_at(bytes, index);
+                let peek_value = oracle.peek().unwrap();
+                let peek_index = oracle.byte_offset();
+                (next_value, next_index, peek_value, peek_index)
+            } else {
+                let mut oracle = str_at(bytes, index);
+                let next_value = oracle.next().unwrap();
+                let next_index = oracle.byte_offset();
+                let mut oracle = str_at(bytes, index);
+                let peek_value = oracle.peek().unwrap();
+                let peek_index = oracle.byte_offset();
+                (next_value, next_index, peek_value, peek_index)
+            };
+            println!("    let nr_{kind}_{case} = {expr}");
+            match next_value {
+                Some(value) => println!("    assert match (try _mut_R_next<{kind}>(mut nr_{kind}_{case})) {{ .Ok(v) => v == Option<u8>.Some({value}), .Err(_) => false }}"),
+                None => println!("    assert match (try _mut_R_next<{kind}>(mut nr_{kind}_{case})) {{ .Ok(v) => v == Option<u8>.None, .Err(_) => false }}"),
+            }
+            println!("    assert {index_expr} == {next_index}");
+            println!("    let pr_{kind}_{case} = {expr}");
+            match peek_value {
+                Some(value) => println!("    assert match (try _mut_R_peek<{kind}>(mut pr_{kind}_{case})) {{ .Ok(v) => v == Option<u8>.Some({value}), .Err(_) => false }}"),
+                None => println!("    assert match (try _mut_R_peek<{kind}>(mut pr_{kind}_{case})) {{ .Ok(v) => v == Option<u8>.None, .Err(_) => false }}"),
+            }
+            let index_expr = json_index_expr(kind, &format!("pr_{kind}_{case}"));
+            println!("    assert {index_expr} == {peek_index}");
+            let discard_index = index + 1;
+            println!("    let dr_{kind}_{case} = {expr}");
+            println!("    _mut_R_discard<{kind}>(mut dr_{kind}_{case})");
+            let index_expr = json_index_expr(kind, &format!("dr_{kind}_{case}"));
+            println!("    assert {index_expr} == {discard_index}");
+        }
+    }
+    println!("}}");
+
+
+    println!("test \"missing json hex escape\" {{");
+    for (case, bytes, index) in [
+        (0usize, b"".as_slice(), 0usize),
+        (1, b"0041".as_slice(), 0),
+        (2, b"fF09".as_slice(), 0),
+        (3, b"d800".as_slice(), 0),
+        (4, b"zzzz".as_slice(), 0),
+        (5, b"000z".as_slice(), 0),
+        (6, b"abc".as_slice(), 0),
+        (7, b"\n0041".as_slice(), 1),
+    ] {
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            let (result, end_index) = if kind == "MissingSliceRead" {
+                let mut oracle = slice_at(bytes, index);
+                let result = oracle.decode_hex_escape();
+                (result, oracle.byte_offset())
+            } else {
+                let mut oracle = str_at(bytes, index);
+                let result = oracle.decode_hex_escape();
+                (result, oracle.byte_offset())
+            };
+            let expr = if kind == "MissingSliceRead" { json_slice_expr(bytes, index) } else { json_str_expr(bytes, index) };
+            println!("    let hx_{kind}_{case} = {expr}");
+            match result {
+                Ok(value) => println!("    assert match (try _mut_R_decode_hex_escape<{kind}>(mut hx_{kind}_{case})) {{ .Ok(v) => v == {value}, .Err(_) => false }}"),
+                Err(error) => {
+                    let assertion = json_error_assert(&format!("_mut_R_decode_hex_escape<{kind}>(mut hx_{kind}_{case})"), json_variant_prefix(&error.to_string()), error.line(), error.column());
+                    println!("    assert {assertion}");
+                }
+            }
+            let index_expr = json_index_expr(kind, &format!("hx_{kind}_{case}"));
+            println!("    assert {index_expr} == {end_index}");
+        }
+    }
+    println!("}}");
+
+    println!("test \"missing json ignore strings\" {{");
+    for (case, bytes, index) in [
+        (0usize, b"abc\"".as_slice(), 0usize),
+        (1, b"a\\n\"".as_slice(), 0),
+        (2, b"a\\u0041\"".as_slice(), 0),
+        (3, b"".as_slice(), 0),
+        (4, b"abc".as_slice(), 0),
+        (5, &[1u8, 34][..], 0),
+        (6, b"\\x\"".as_slice(), 0),
+        (7, b"\\u00".as_slice(), 0),
+        (8, b"\nabc\"".as_slice(), 0),
+    ] {
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            let (result, end_index) = if kind == "MissingSliceRead" {
+                let mut oracle = slice_at(bytes, index);
+                let result = oracle.ignore_str();
+                (result, oracle.byte_offset())
+            } else {
+                let mut oracle = str_at(bytes, index);
+                let result = oracle.ignore_str();
+                (result, oracle.byte_offset())
+            };
+            let expr = if kind == "MissingSliceRead" { json_slice_expr(bytes, index) } else { json_str_expr(bytes, index) };
+            println!("    let ig_{kind}_{case} = {expr}");
+            match result {
+                Ok(()) => println!("    assert match (try _mut_R_ignore_str<{kind}>(mut ig_{kind}_{case})) {{ .Ok(_) => true, .Err(_) => false }}"),
+                Err(error) => {
+                    let assertion = json_error_assert(&format!("_mut_R_ignore_str<{kind}>(mut ig_{kind}_{case})"), json_variant_prefix(&error.to_string()), error.line(), error.column());
+                    println!("    assert {assertion}");
+                }
+            }
+            let index_expr = json_index_expr(kind, &format!("ig_{kind}_{case}"));
+            println!("    assert {index_expr} == {end_index}");
+        }
+    }
+    println!("}}");
+
+    println!("test \"missing json private read helpers\" {{");
+    for (case, bytes, index) in [
+        (0usize, b"".as_slice(), 0usize),
+        (1, b"a\nbc".as_slice(), 0),
+        (2, b"a\nbc".as_slice(), 2),
+        (3, b"xy".as_slice(), 2),
+    ] {
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            let expr = if kind == "MissingSliceRead" { json_slice_expr(bytes, index) } else { json_str_expr(bytes, index) };
+            let (next_result, next_index, peek_result, peek_index, position) = if kind == "MissingSliceRead" {
+                let mut oracle = slice_at(bytes, index);
+                let next_result = oracle.next().unwrap();
+                let next_index = oracle.byte_offset();
+                let mut oracle = slice_at(bytes, index);
+                let peek_result = oracle.peek().unwrap();
+                let peek_index = oracle.byte_offset();
+                let position = oracle.position();
+                (next_result, next_index, peek_result, peek_index, position)
+            } else {
+                let mut oracle = str_at(bytes, index);
+                let next_result = oracle.next().unwrap();
+                let next_index = oracle.byte_offset();
+                let mut oracle = str_at(bytes, index);
+                let peek_result = oracle.peek().unwrap();
+                let peek_index = oracle.byte_offset();
+                let position = oracle.position();
+                (next_result, next_index, peek_result, peek_index, position)
+            };
+            println!("    let ne_{kind}_{case} = {expr}");
+            match next_result {
+                Some(value) => println!("    assert match (try next_or_eof<{kind}>(mut ne_{kind}_{case})) {{ .Ok(v) => v == {value}, .Err(_) => false }}"),
+                None => {
+                    let assertion = json_error_assert(&format!("next_or_eof<{kind}>(mut ne_{kind}_{case})"), "eof_string", position.line, position.column);
+                    println!("    assert {assertion}");
+                }
+            }
+            let index_expr = json_index_expr(kind, &format!("ne_{kind}_{case}"));
+            println!("    assert {index_expr} == {next_index}");
+            println!("    let pe_{kind}_{case} = {expr}");
+            match peek_result {
+                Some(value) => println!("    assert match (try peek_or_eof<{kind}>(mut pe_{kind}_{case})) {{ .Ok(v) => v == {value}, .Err(_) => false }}"),
+                None => {
+                    let assertion = json_error_assert(&format!("peek_or_eof<{kind}>(mut pe_{kind}_{case})"), "eof_string", position.line, position.column);
+                    println!("    assert {assertion}");
+                }
+            }
+            let index_expr = json_index_expr(kind, &format!("pe_{kind}_{case}"));
+            println!("    assert {index_expr} == {peek_index}");
+            println!("    let er_{kind}_{case} = {expr}");
+            let assertion = json_error_assert(&format!("error<{kind}, u8>(er_{kind}_{case}, move ErrorCode.InvalidEscape)"), "invalid_escape", position.line, position.column);
+            println!("    assert {assertion}");
+        }
+    }
+    for (case, bytes) in [
+        (0usize, b"n".as_slice()),
+        (1, b"u0041".as_slice()),
+        (2, b"x".as_slice()),
+        (3, b"".as_slice()),
+        (4, b"u00".as_slice()),
+    ] {
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            let (valid, end_index, error_parts) = if bytes.is_empty() {
+                (false, 0usize, Some(("eof_string", 1usize, 0usize)))
+            } else {
+                match bytes[0] {
+                    34 | 92 | 47 | 98 | 102 | 110 | 114 | 116 => (true, 1, None),
+                    117 => {
+                        let mut oracle = slice_at(bytes, 1);
+                        match oracle.decode_hex_escape() {
+                            Ok(_) => (true, oracle.byte_offset(), None),
+                            Err(error) => (false, oracle.byte_offset(), Some((json_variant_prefix(&error.to_string()), error.line(), error.column()))),
+                        }
+                    }
+                    _ => {
+                        let mut oracle = slice_at(bytes, 1);
+                        let position = oracle.position();
+                        (false, 1, Some(("invalid_escape", position.line, position.column)))
+                    }
+                }
+            };
+            let expr = if kind == "MissingSliceRead" { json_slice_expr(bytes, 0) } else { json_str_expr(bytes, 0) };
+            println!("    let ie_{kind}_{case} = {expr}");
+            if valid {
+                println!("    assert match (try ignore_escape<{kind}>(mut ie_{kind}_{case})) {{ .Ok(_) => true, .Err(_) => false }}");
+            } else if let Some((variant, line, column)) = error_parts {
+                let assertion = json_error_assert(&format!("ignore_escape<{kind}>(mut ie_{kind}_{case})"), variant, line, column);
+                println!("    assert {assertion}");
+            }
+            let index_expr = json_index_expr(kind, &format!("ie_{kind}_{case}"));
+            println!("    assert {index_expr} == {end_index}");
+        }
+    }
+    println!("}}");
+
+
+    println!("test \"missing json deserializer read forwarding\" {{");
+    for (case, bytes, index) in [
+        (0usize, b"".as_slice(), 0usize),
+        (1, b"x\ny".as_slice(), 0),
+        (2, b"x\ny".as_slice(), 2),
+        (3, b"x\ny".as_slice(), 3),
+    ] {
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            let read_expr = if kind == "MissingSliceRead" { json_slice_expr(bytes, index) } else { json_str_expr(bytes, index) };
+            let des_expr = format!("Deserializer<{kind}> {{ read: {read_expr}, scratch: [], remaining_depth: 128 }}");
+            let (next_value, next_index, peek_value, peek_index, position, peek_position) = if kind == "MissingSliceRead" {
+                let mut oracle = slice_at(bytes, index);
+                let next_value = oracle.next().unwrap();
+                let next_index = oracle.byte_offset();
+                let mut oracle = slice_at(bytes, index);
+                let peek_value = oracle.peek().unwrap();
+                let peek_index = oracle.byte_offset();
+                let position = oracle.position();
+                let peek_position = oracle.peek_position();
+                (next_value, next_index, peek_value, peek_index, position, peek_position)
+            } else {
+                let mut oracle = str_at(bytes, index);
+                let next_value = oracle.next().unwrap();
+                let next_index = oracle.byte_offset();
+                let mut oracle = str_at(bytes, index);
+                let peek_value = oracle.peek().unwrap();
+                let peek_index = oracle.byte_offset();
+                let position = oracle.position();
+                let peek_position = oracle.peek_position();
+                (next_value, next_index, peek_value, peek_index, position, peek_position)
+            };
+            println!("    let dn_{kind}_{case} = {des_expr}");
+            match next_value {
+                Some(value) => println!("    assert match (try de__Deserializer_R__next_char<{kind}>(mut dn_{kind}_{case})) {{ .Ok(v) => v == Option<u8>.Some({value}), .Err(_) => false }}"),
+                None => println!("    assert match (try de__Deserializer_R__next_char<{kind}>(mut dn_{kind}_{case})) {{ .Ok(v) => v == Option<u8>.None, .Err(_) => false }}"),
+            }
+            let index_expr = json_index_expr(kind, &format!("dn_{kind}_{case}.read"));
+            println!("    assert {index_expr} == {next_index}");
+            println!("    let dp_{kind}_{case} = {des_expr}");
+            match peek_value {
+                Some(value) => println!("    assert match (try de__Deserializer_R__peek<{kind}>(mut dp_{kind}_{case})) {{ .Ok(v) => v == Option<u8>.Some({value}), .Err(_) => false }}"),
+                None => println!("    assert match (try de__Deserializer_R__peek<{kind}>(mut dp_{kind}_{case})) {{ .Ok(v) => v == Option<u8>.None, .Err(_) => false }}"),
+            }
+            let index_expr = json_index_expr(kind, &format!("dp_{kind}_{case}.read"));
+            println!("    assert {index_expr} == {peek_index}");
+            println!("    let de_{kind}_{case} = {des_expr}");
+            println!("    de__Deserializer_R__eat_char<{kind}>(mut de_{kind}_{case})");
+            let index_expr = json_index_expr(kind, &format!("de_{kind}_{case}.read"));
+            println!("    assert {index_expr} == {}", index + 1);
+            println!("    let derr_{kind}_{case} = de__Deserializer_R__error<{kind}>({des_expr}, move ErrorCode.InvalidEscape)");
+            println!("    assert json_plain_error_is(derr_{kind}_{case}, 1, {}, {})", position.line, position.column);
+            println!("    let dpe_{kind}_{case} = de__Deserializer_R__peek_error<{kind}>({des_expr}, move ErrorCode.EofWhileParsingString)");
+            println!("    assert json_plain_error_is(dpe_{kind}_{case}, 0, {}, {})", peek_position.line, peek_position.column);
+        }
+    }
+    println!("}}");
+
+    println!("test \"missing json set failed\" {{");
+    for (case, bytes, index) in [
+        (0usize, b"ab\ncdef".as_slice(), 2usize),
+        (1, b"abc".as_slice(), 0),
+        (2, b"abc".as_slice(), 3),
+    ] {
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            let (failed_expected, after_peek, end_index) = if kind == "MissingSliceRead" {
+                let mut oracle = slice_at(bytes, index);
+                let mut failed = false;
+                oracle.set_failed(&mut failed);
+                let after_peek = oracle.peek().unwrap();
+                (failed, after_peek, oracle.byte_offset())
+            } else {
+                let mut oracle = str_at(bytes, index);
+                let mut failed = false;
+                oracle.set_failed(&mut failed);
+                let after_peek = oracle.peek().unwrap();
+                (failed, after_peek, oracle.byte_offset())
+            };
+            let expr = if kind == "MissingSliceRead" { json_slice_expr(bytes, index) } else { json_str_expr(bytes, index) };
+            println!("    let sf_{kind}_{case} = {expr}");
+            println!("    let failed_{kind}_{case} = false");
+            println!("    _mut_R_set_failed<{kind}>(mut sf_{kind}_{case}, mut failed_{kind}_{case})");
+            println!("    assert failed_{kind}_{case} == {failed_expected}");
+            match after_peek {
+                Some(value) => println!("    assert match (try _mut_R_peek<{kind}>(mut sf_{kind}_{case})) {{ .Ok(v) => v == Option<u8>.Some({value}), .Err(_) => false }}"),
+                None => println!("    assert match (try _mut_R_peek<{kind}>(mut sf_{kind}_{case})) {{ .Ok(v) => v == Option<u8>.None, .Err(_) => false }}"),
+            }
+            let index_expr = json_index_expr(kind, &format!("sf_{kind}_{case}"));
+            println!("    assert {index_expr} == {end_index}");
+        }
+    }
+    println!("}}");
+
+}

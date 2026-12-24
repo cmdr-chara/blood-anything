@@ -60,8 +60,14 @@ impl<'tcx> Lower<'_, 'tcx> {
     // rustc evaluates numeric and boolean constants exactly. Integers inline
     // as decimal literals; floats round-trip through their bit pattern so
     // negative zero, infinities and NaN payloads survive the translation.
-    pub(super) fn associated_scalar(&self, id: DefId, expr: &Expr<'_>) -> Code {
+    pub(super) fn associated_scalar(&mut self, id: DefId, expr: &'tcx Expr<'tcx>) -> Code {
         let args = self.check.node_args(expr.hir_id);
+        if args.has_non_region_param() || args.has_escaping_bound_vars() {
+            return self.constant_operation(id, expr);
+        }
+        if args.len() != self.tcx.generics_of(id).count() {
+            return Err(format!("generic constant {}", self.tcx.def_path_str(id)));
+        }
         let ty = self.check.expr_ty(expr);
         let width = if wide_int(ty) {
             128
@@ -69,12 +75,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.scalar_width(ty)
                 .ok_or("unsupported associated scalar")?
         };
-        if args.has_non_region_param()
-            || args.has_escaping_bound_vars()
-            || args.len() != self.tcx.generics_of(id).count()
-        {
-            return Err(format!("generic constant {}", self.tcx.def_path_str(id)));
-        }
         let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
         let value = self
             .tcx

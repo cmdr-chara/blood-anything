@@ -59,6 +59,10 @@ pub fn float_copysign32(x: f32, y: f32) -> f32 {
 pub fn generic_mask<F: Bits<Int = u64>>(x: u64) -> u64 {
     x & F::SIG_MASK
 }
+
+pub fn concrete_generic_mask(x: u64) -> u64 {
+    generic_mask::<f64>(x)
+}
 """)
             port = root / "port"
             result = subprocess.run(
@@ -69,9 +73,9 @@ pub fn generic_mask<F: Bits<Int = u64>>(x: u64) -> u64 {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            exact = ["concrete_mask", "concrete_bias", "float_copysign", "float_copysign32"]
+            exact = ["concrete_mask", "concrete_bias", "float_copysign", "float_copysign32", "concrete_generic_mask"]
             for name in exact:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(report["verified_symbols"], exact)
             self.assertEqual(report["verified_samples"], 64 * len(exact))
-            self.assertIn("generic constant", items["generic_mask"]["todo"])
+            self.assertIsNone(items["generic_mask"]["todo"])

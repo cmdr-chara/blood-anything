@@ -1,9 +1,14 @@
 use crate::lower::{Lower, Operation};
 use crate::types::{
     Code, Types, associated_types, ident, projection_copy, projection_name, result_parts,
-    trait_name,
+    trait_name, wide_int,
 };
-use hir::{PatKind, def::DefKind, def_id::DefId};
+use hir::{
+    PatKind,
+    def::{DefKind, Res},
+    def_id::DefId,
+};
+use rustc_abi::Size;
 use rustc_middle::ty::{self, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_span::kw;
 use serde_json::{Value, json};
@@ -49,6 +54,7 @@ pub struct Function<'tcx> {
     // Traits whose associated types are passed as extra parameters.
     pub traits: Vec<(DefId, u32)>,
     pub projections: BTreeSet<String>,
+    pub projection_types: BTreeMap<String, String>,
     // Fn parameters become Blood function values.
     pub callables: HashMap<u32, String>,
     // Iterator parameters received as a slice of their items.
@@ -341,6 +347,166 @@ fn forwards_input_slice<'tcx>(
     forwarded_output_expr(tcx, check, &inputs, optional, body.value)
 }
 
+#[derive(Default)]
+struct TraitUses {
+    needed: HashSet<(DefId, u32)>,
+}
+
+impl TraitUses {
+    fn record<'tcx>(&mut self, tcx: TyCtxt<'tcx>, self_ty: ty::Ty<'tcx>, method_trait: DefId) {
+        match self_ty.peel_refs().kind() {
+            ty::Param(param) => {
+                self.needed.insert((method_trait, param.index));
+            }
+            ty::Alias(_, alias)
+                if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                    && let ty::Param(param) = alias.args.type_at(0).kind() =>
+            {
+                let owner = tcx.parent(assoc);
+                if tcx.def_kind(owner) == DefKind::Trait {
+                    self.needed.insert((owner, param.index));
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+struct TraitUseScan<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    check: &'a TypeckResults<'tcx>,
+    owner: DefId,
+    uses: TraitUses,
+}
+
+impl TraitUseScan<'_, '_> {
+    fn native_comparison(&self, tr: DefId, ty: ty::Ty<'_>) -> bool {
+        let ty::Param(param) = ty.peel_refs().kind() else {
+            return false;
+        };
+        let path = self.tcx.def_path_str(tr);
+        let wanted = match path.as_str() {
+            "core::cmp::PartialEq" | "std::cmp::PartialEq" => {
+                [rustc_span::sym::Eq, rustc_span::sym::Ord].as_slice()
+            }
+            "core::cmp::PartialOrd"
+            | "std::cmp::PartialOrd"
+            | "core::cmp::Ord"
+            | "std::cmp::Ord" => [rustc_span::sym::Ord].as_slice(),
+            _ => return false,
+        };
+        self.tcx
+            .param_env(self.owner)
+            .caller_bounds()
+            .any(|clause| {
+                let Some(bound) = clause.as_trait_clause() else {
+                    return false;
+                };
+                let tr = bound.skip_binder();
+                matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                    && wanted
+                        .iter()
+                        .any(|item| self.tcx.is_diagnostic_item(*item, tr.def_id()))
+            })
+    }
+}
+
+impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        match expr.kind {
+            hir::ExprKind::MethodCall(_, receiver, _, _) => {
+                if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                    && let Some(tr) = self.tcx.trait_of_assoc(method)
+                {
+                    let ty = self.check.expr_ty(receiver);
+                    let native_comparison = self.native_comparison(tr, ty);
+                    let clone = matches!(
+                        self.tcx.def_path_str(tr).as_str(),
+                        "core::clone::Clone" | "std::clone::Clone"
+                    );
+                    if !native_comparison && !clone {
+                        self.uses.record(self.tcx, ty, tr);
+                    }
+                }
+            }
+            hir::ExprKind::Binary(_, left, _) | hir::ExprKind::AssignOp(_, left, _) => {
+                if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                    && let Some(tr) = self.tcx.trait_of_assoc(method)
+                {
+                    let ty = self.check.expr_ty(left);
+                    let native_comparison = self.native_comparison(tr, ty);
+                    if !native_comparison {
+                        self.uses.record(self.tcx, ty, tr);
+                    }
+                }
+            }
+            hir::ExprKind::Call(fun, _) => {
+                if let ty::FnDef(method, args) = *self.check.expr_ty(fun).kind() {
+                    if let Some(tr) = self.tcx.trait_of_assoc(method)
+                        && let Some(self_ty) =
+                            args.skip_binder().iter().find_map(|arg| arg.as_type())
+                    {
+                        self.uses.record(self.tcx, self_ty, tr);
+                    }
+                    // A generic callee can require a trait solely so its caller
+                    // forwards the same bound. Record that forwarding need even
+                    // when the caller never uses the trait operation directly.
+                    for clause in self.tcx.param_env(method).caller_bounds() {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            continue;
+                        };
+                        let bound = bound.skip_binder();
+                        let ty::Param(callee_param) = bound.self_ty().kind() else {
+                            continue;
+                        };
+                        let Some(arg) = args
+                            .skip_binder()
+                            .get(callee_param.index as usize)
+                            .and_then(|arg| arg.as_type())
+                        else {
+                            continue;
+                        };
+                        if let ty::Param(caller_param) = arg.kind() {
+                            self.uses
+                                .needed
+                                .insert((bound.def_id(), caller_param.index));
+                        }
+                    }
+                }
+            }
+            hir::ExprKind::Path(ref path) => {
+                if let Res::Def(DefKind::AssocConst, id) = self.check.qpath_res(path, expr.hir_id)
+                    && let Some(tr) = self.tcx.trait_of_assoc(id)
+                    && let Some(self_ty) = self
+                        .check
+                        .node_args(expr.hir_id)
+                        .iter()
+                        .find_map(|arg| arg.as_type())
+                {
+                    self.uses.record(self.tcx, self_ty, tr);
+                }
+            }
+            _ => (),
+        }
+        hir::intravisit::walk_expr(self, expr);
+    }
+}
+
+fn trait_uses<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &'tcx TypeckResults<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+) -> HashSet<(DefId, u32)> {
+    let mut scan = TraitUseScan {
+        tcx,
+        check,
+        owner: body.id().hir_id.owner.def_id.to_def_id(),
+        uses: TraitUses::default(),
+    };
+    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+    scan.uses.needed
+}
+
 impl<'tcx> Function<'tcx> {
     fn signature(
         &mut self,
@@ -355,7 +521,9 @@ impl<'tcx> Function<'tcx> {
             return Err("unsafe or variadic function".into());
         }
         types.projections.borrow_mut().clear();
+        types.projection_types.borrow_mut().clear();
         let body = tcx.hir_body_owned_by(id.expect_local());
+        let needed_traits = trait_uses(tcx, tcx.typeck(body.id().hir_id.owner.def_id), body);
         let generics = tcx.generics_of(id);
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_trait_clause() else {
@@ -406,6 +574,14 @@ impl<'tcx> Function<'tcx> {
                 ty::GenericParamDefKind::Type { .. }
                     if self.text_queries.contains(&param.index) => {}
                 ty::GenericParamDefKind::Type { .. } => {
+                    if !param
+                        .name
+                        .as_str()
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                    {
+                        return Err("unsupported type parameter".into());
+                    }
                     // Blood requires separate bounds for ordering and equality.
                     let ordered = tcx.param_env(id).caller_bounds().any(|clause| {
                         let Some(bound) = clause.as_trait_clause() else {
@@ -421,7 +597,7 @@ impl<'tcx> Function<'tcx> {
                     } else {
                         "Copy"
                     };
-                    let mut traits = self.projected_traits(tcx, id, param, sig);
+                    let mut traits = self.projected_traits(types, id, param, sig, &needed_traits);
                     if param.name == kw::SelfUpper
                         && matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait)
                     {
@@ -443,7 +619,11 @@ impl<'tcx> Function<'tcx> {
                                 })
                                 .collect();
                             self.traits.push((owner, param.index));
-                            self.generics.extend(declarations);
+                            for declaration in declarations {
+                                if !self.generics.contains(&declaration) {
+                                    self.generics.push(declaration);
+                                }
+                            }
                             traits.push_str(&if names.is_empty() {
                                 format!(" + {}", trait_name(tcx, owner))
                             } else {
@@ -467,6 +647,9 @@ impl<'tcx> Function<'tcx> {
             }
         }
         types.projections.replace(self.projections.clone());
+        types
+            .projection_types
+            .replace(self.projection_types.clone());
         if sig.inputs().len() != body.params.len() {
             return Err("desugared signature".into());
         }
@@ -554,7 +737,14 @@ impl<'tcx> Function<'tcx> {
             };
             if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                 self.effects.mutable.insert(index);
-            } else if !ty.is_ref() && !types.is_copy(ty) {
+            } else if !ty.is_ref()
+                && (!types.is_copy(ty)
+                    || (ty.has_non_region_param()
+                        && matches!(
+                            param.pat.kind,
+                            PatKind::Binding(hir::BindingMode::MUT, _, _, None)
+                        )))
+            {
                 self.owned.insert(index);
             }
             self.params.push((name, mapped));
@@ -615,11 +805,13 @@ impl<'tcx> Function<'tcx> {
 
     fn projected_traits(
         &mut self,
-        tcx: TyCtxt<'tcx>,
+        types: &Types<'tcx>,
         id: DefId,
         param: &ty::GenericParamDef,
         sig: ty::FnSig<'tcx>,
+        needed_traits: &HashSet<(DefId, u32)>,
     ) -> String {
+        let tcx = types.tcx;
         let is_param = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Param(p) if p.index == param.index);
         let mut bounds = String::new();
         for clause in tcx.param_env(id).caller_bounds() {
@@ -627,6 +819,25 @@ impl<'tcx> Function<'tcx> {
                 continue;
             };
             let owner = tr.def_id();
+            // Blood already models sizedness and Copy in the type system. Debug
+            // and Clone witnesses carry no operation in this encoding either;
+            // keeping them as empty synthetic traits only forces meaningless
+            // impl boilerplate onto every test type.
+            if matches!(
+                tcx.def_path_str(owner).as_str(),
+                "core::marker::Sized"
+                    | "std::marker::Sized"
+                    | "core::marker::MetaSized"
+                    | "std::marker::MetaSized"
+                    | "core::marker::Copy"
+                    | "std::marker::Copy"
+                    | "core::clone::Clone"
+                    | "std::clone::Clone"
+                    | "core::fmt::Debug"
+                    | "std::fmt::Debug"
+            ) {
+                continue;
+            }
             let used = sig.inputs_and_output.iter().any(|ty| {
                 ty.walk().filter_map(|arg| arg.as_type()).any(|t| {
                     matches!(t.kind(), ty::Alias(_, alias)
@@ -634,43 +845,75 @@ impl<'tcx> Function<'tcx> {
                             && is_param(alias.args.type_at(0)))
                 })
             });
-            if !used
+            let needed = needed_traits.contains(&(owner, param.index));
+            if !(used || needed)
                 || !is_param(tr.self_ty())
                 || tr
                     .trait_ref
                     .args
                     .iter()
                     .skip(1)
-                    .any(|arg| arg.as_region().is_none())
+                    .any(|arg| match arg.as_type() {
+                        Some(ty) => !matches!(ty.kind(), ty::Param(p) if p.index == param.index),
+                        None => arg.as_region().is_none(),
+                    })
                 || tcx.is_lang_item(owner, crate::LangItem::Iterator)
                 || tcx.fn_trait_kind_from_def_id(owner).is_some()
                 || self.traits.contains(&(owner, param.index))
             {
                 continue;
             }
-            let names: Vec<_> = associated_types(tcx, owner)
-                .into_iter()
-                .map(|item| projection_name(tcx, param.name, item))
-                .collect();
-            let declarations: Vec<_> = associated_types(tcx, owner)
-                .into_iter()
-                .map(|item| {
-                    let name = projection_name(tcx, param.name, item);
+            let associated = associated_types(tcx, owner);
+            let mut concrete = HashMap::new();
+            for clause in tcx.param_env(id).caller_bounds() {
+                let Some(bound) = clause.as_projection_clause() else {
+                    continue;
+                };
+                let bound = bound.skip_binder();
+                if !is_param(bound.projection_term.self_ty()) || tcx.parent(bound.def_id()) != owner
+                {
+                    continue;
+                }
+                let Some(term) = bound.term.as_type() else {
+                    continue;
+                };
+                if term.has_non_region_param() || term.has_aliases() {
+                    continue;
+                }
+                if let Ok(term) = types.blood(term) {
+                    concrete.insert(bound.def_id(), term);
+                }
+            }
+            let mut arguments = Vec::new();
+            let mut declarations = Vec::new();
+            let mut symbolic_names = Vec::new();
+            for item in associated {
+                let name = projection_name(tcx, param.name, item);
+                if let Some(term) = concrete.get(&item) {
+                    arguments.push(term.clone());
+                    self.projection_types.insert(name, term.clone());
+                } else {
+                    arguments.push(name.clone());
+                    symbolic_names.push(name.clone());
                     if projection_copy(tcx, item) {
-                        format!("{name}: Copy")
+                        declarations.push(format!("{name}: Copy"));
                     } else {
-                        name
+                        declarations.push(name);
                     }
-                })
-                .collect();
+                }
+            }
             self.traits.push((owner, param.index));
-            self.generics.extend(declarations);
-            bounds.push_str(&format!(
-                " + {}<{}>",
-                trait_name(tcx, owner),
-                names.join(", ")
-            ));
-            self.projections.extend(names);
+            for declaration in declarations {
+                if !self.generics.contains(&declaration) {
+                    self.generics.push(declaration);
+                }
+            }
+            bounds.push_str(&if arguments.is_empty() {
+                format!(" + {}", trait_name(tcx, owner))
+            } else {
+                format!(" + {}<{}>", trait_name(tcx, owner), arguments.join(", "))
+            });
+            self.projections.extend(symbolic_names);
         }
         bounds
     }
@@ -727,6 +970,9 @@ impl<'tcx> Program<'tcx> {
         self.types
             .projections
             .replace(self.functions[&key].projections.clone());
+        self.types
+            .projection_types
+            .replace(self.functions[&key].projection_types.clone());
         let mut lower = Lower::new(self, key);
         let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
         let code = (if self.functions[&key].display_fmt {
@@ -785,6 +1031,280 @@ impl<'tcx> Program<'tcx> {
     }
 }
 
+fn scalar_width(tcx: TyCtxt<'_>, ty: ty::Ty<'_>) -> Option<u64> {
+    match ty.kind() {
+        ty::Bool | ty::Int(ty::IntTy::I8) | ty::Uint(ty::UintTy::U8) => Some(8),
+        ty::Int(ty::IntTy::I16) | ty::Uint(ty::UintTy::U16) => Some(16),
+        ty::Char
+        | ty::Int(ty::IntTy::I32)
+        | ty::Uint(ty::UintTy::U32)
+        | ty::Float(ty::FloatTy::F32) => Some(32),
+        ty::Int(ty::IntTy::I64) | ty::Uint(ty::UintTy::U64) | ty::Float(ty::FloatTy::F64) => {
+            Some(64)
+        }
+        ty::Int(ty::IntTy::Isize) | ty::Uint(ty::UintTy::Usize) => {
+            Some(tcx.data_layout.pointer_size().bits())
+        }
+        _ => None,
+    }
+}
+
+fn render_scalar(ty: ty::Ty<'_>, bits: u128, width: u64, suffix: &str) -> Result<String, String> {
+    let signed = ((bits << (128 - width)) as i128) >> (128 - width);
+    match ty.kind() {
+        ty::Bool => Ok(if bits == 0 { "false" } else { "true" }.into()),
+        ty::Int(_) => Ok(format!("({signed}{suffix})")),
+        ty::Uint(_) | ty::Char => Ok(format!("{bits}{suffix}")),
+        ty::Float(ty::FloatTy::F32) => Ok(format!("f32.from_bits({bits})")),
+        ty::Float(ty::FloatTy::F64) => Ok(format!("f64.from_bits({bits})")),
+        _ => Err(format!("constant type {ty}")),
+    }
+}
+
+fn replace_type_tokens(text: &str, replacements: &[(String, String)]) -> String {
+    let mut out = String::new();
+    let mut token = String::new();
+    let flush = |token: &mut String, out: &mut String| {
+        if token.is_empty() {
+            return;
+        }
+        if let Some((_, replacement)) = replacements.iter().find(|(name, _)| name == token) {
+            out.push_str(replacement);
+        } else {
+            out.push_str(token);
+        }
+        token.clear();
+    };
+    for c in text.chars() {
+        if c.is_ascii_alphanumeric() || c == '_' {
+            token.push(c);
+        } else {
+            flush(&mut token, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut token, &mut out);
+    out
+}
+
+fn concrete_operation_type(
+    text: &str,
+    tcx: TyCtxt<'_>,
+    associated: &[DefId],
+    arguments: &[String],
+    implementor: &str,
+) -> String {
+    let mut replacements: Vec<_> = associated
+        .iter()
+        .zip(arguments)
+        .map(|(&item, argument)| (projection_name(tcx, "Self", item), argument.clone()))
+        .collect();
+    replacements.push(("Self".into(), implementor.into()));
+    replace_type_tokens(text, &replacements)
+}
+
+fn operation_input_parts(declaration: &str) -> Option<Vec<(&'static str, String)>> {
+    let start = declaration.find('(')? + 1;
+    let mut depth = 1usize;
+    let mut end = 0usize;
+    for (index, c) in declaration.char_indices().skip(start) {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    end = index;
+                    break;
+                }
+            }
+            _ => (),
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    let inside = &declaration[start..end];
+    if inside.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    inside
+        .split(", ")
+        .map(|part| {
+            let (name, ty) = part.split_once(':')?;
+            let mode = if name.trim_start().starts_with("mut ") {
+                "mut "
+            } else if name.trim_start().starts_with("move ") {
+                "move "
+            } else {
+                ""
+            };
+            Some((mode, ty.trim().to_owned()))
+        })
+        .collect()
+}
+
+fn primitive_trait_implementor_valid(trait_path: &str, implementor: &str) -> bool {
+    let float = matches!(implementor, "f32" | "f64");
+    let unsigned = implementor.starts_with('u');
+    if unsigned && matches!(trait_path, "core::ops::Neg" | "std::ops::Neg") {
+        return false;
+    }
+    if float
+        && matches!(
+            trait_path,
+            "core::cmp::Eq"
+                | "std::cmp::Eq"
+                | "core::cmp::Ord"
+                | "std::cmp::Ord"
+                | "core::hash::Hash"
+                | "std::hash::Hash"
+                | "core::ops::Not"
+                | "std::ops::Not"
+                | "core::ops::Shl"
+                | "std::ops::Shl"
+                | "core::ops::Shr"
+                | "std::ops::Shr"
+                | "core::ops::BitAnd"
+                | "std::ops::BitAnd"
+                | "core::ops::BitOr"
+                | "std::ops::BitOr"
+                | "core::ops::BitXor"
+                | "std::ops::BitXor"
+                | "core::ops::ShlAssign"
+                | "std::ops::ShlAssign"
+                | "core::ops::ShrAssign"
+                | "std::ops::ShrAssign"
+                | "core::ops::BitAndAssign"
+                | "std::ops::BitAndAssign"
+                | "core::ops::BitOrAssign"
+                | "std::ops::BitOrAssign"
+                | "core::ops::BitXorAssign"
+                | "std::ops::BitXorAssign"
+        )
+    {
+        return false;
+    }
+    true
+}
+
+fn primitive_operation(method: &str, args: usize) -> Option<&'static str> {
+    match (method, args) {
+        ("eq", 2) => Some("=="),
+        ("ne", 2) => Some("!="),
+        ("lt", 2) => Some("<"),
+        ("le", 2) => Some("<="),
+        ("gt", 2) => Some(">"),
+        ("ge", 2) => Some(">="),
+        ("add", 2) => Some("+"),
+        ("sub", 2) => Some("-"),
+        ("mul", 2) => Some("*"),
+        ("div", 2) => Some("/"),
+        ("rem", 2) => Some("%"),
+        ("bitand", 2) => Some("&"),
+        ("bitor", 2) => Some("|"),
+        ("bitxor", 2) => Some("^"),
+        ("shl", 2) => Some("<<"),
+        ("shr", 2) => Some(">>"),
+        ("add_assign", 2) => Some("+="),
+        ("sub_assign", 2) => Some("-="),
+        ("mul_assign", 2) => Some("*="),
+        ("div_assign", 2) => Some("/="),
+        ("rem_assign", 2) => Some("%="),
+        ("bitand_assign", 2) => Some("&="),
+        ("bitor_assign", 2) => Some("|="),
+        ("bitxor_assign", 2) => Some("^="),
+        ("shl_assign", 2) => Some("<<="),
+        ("shr_assign", 2) => Some(">>="),
+        ("not", 1) => Some("~"),
+        ("neg", 1) => Some("-"),
+        _ => None,
+    }
+}
+
+fn primitive_operator_valid(operator: &str, implementor: &str) -> bool {
+    let float = matches!(implementor, "f32" | "f64");
+    !(float
+        && matches!(
+            operator,
+            "&" | "|" | "^" | "<<" | ">>" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "~"
+        ))
+}
+
+fn primitive_operation_body(operator: &str, arg_count: usize, input_types: &[String]) -> String {
+    if arg_count == 1 {
+        return format!("({operator}arg0)");
+    }
+    let rhs = if matches!(operator, "<<" | ">>" | "<<=" | ">>=")
+        && input_types.len() == 2
+        && input_types[0] != input_types[1]
+    {
+        format!("arg1.to_{}()", input_types[0])
+    } else {
+        "arg1".into()
+    };
+    if operator.ends_with('=') {
+        format!("arg0 {operator} {rhs}")
+    } else {
+        format!("(arg0 {operator} {rhs})")
+    }
+}
+
+fn constant_value<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+) -> Result<String, String> {
+    let ty = tcx.type_of(id).instantiate(tcx, args).skip_normalization();
+    let width = scalar_width(tcx, ty).ok_or("unsupported associated scalar")?;
+    let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
+    let value = tcx
+        .const_eval_resolve(
+            ty::TypingEnv::fully_monomorphized(),
+            constant,
+            rustc_span::DUMMY_SP,
+        )
+        .map_err(|_| format!("unevaluated constant {}", tcx.def_path_str(id)))?;
+    let bits = value
+        .try_to_bits(Size::from_bits(width))
+        .ok_or("aggregate associated constant")?;
+    let suffix = match ty.kind() {
+        ty::Bool => "",
+        ty::Int(ty::IntTy::I8) => "i8",
+        ty::Int(ty::IntTy::I16) => "i16",
+        ty::Int(ty::IntTy::I32) => "i32",
+        ty::Int(ty::IntTy::I64) => "i64",
+        ty::Int(ty::IntTy::Isize) => "i64",
+        ty::Uint(ty::UintTy::U8) => "u8",
+        ty::Uint(ty::UintTy::U16) => "u16",
+        ty::Uint(ty::UintTy::U32) => "u32",
+        ty::Uint(ty::UintTy::U64) => "u64",
+        ty::Uint(ty::UintTy::Usize) => "u64",
+        ty::Char => "u32",
+        _ => "",
+    };
+    render_scalar(ty, bits, width, suffix)
+}
+
+// A type can implement one operator for several operands. Prefer the operand
+// that matches the type itself and reject any other ambiguity.
+fn operator_impl<'tcx>(tcx: TyCtxt<'tcx>, tr: DefId, ty: ty::Ty<'tcx>) -> Option<DefId> {
+    let candidates: Vec<_> = tcx
+        .all_impls(tr)
+        .filter(|&imp| tcx.type_of(imp).instantiate_identity().skip_normalization() == ty)
+        .collect();
+    if let [only] = candidates[..] {
+        return Some(only);
+    }
+    candidates.into_iter().find(|&imp| {
+        tcx.impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization()
+            .args
+            .types()
+            .all(|arg| arg == ty)
+    })
+}
+
 fn unique_name(base: String, used: &mut HashSet<String>) -> String {
     let mut name = base.clone();
     let mut n = 1;
@@ -803,9 +1323,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         helpers: Default::default(),
         opaque_fields: Default::default(),
         projections: Default::default(),
+        projection_types: Default::default(),
         external_definitions: Default::default(),
         external_validating: Default::default(),
         implementations: HashMap::new(),
+        trait_implementations: HashMap::new(),
     };
     let ids: Vec<_> = tcx
         .hir_body_owners()
@@ -842,9 +1364,17 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     .skip_normalization();
                 if tr.def_id.is_local()
                     && tr.args.len() == 1
-                    && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
+                    && !tr.self_ty().has_non_region_param()
                 {
-                    types.implementations.entry(tr.def_id).or_default().push(id);
+                    types
+                        .trait_implementations
+                        .entry(tr.def_id)
+                        .or_default()
+                        .push(id);
+                    if matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
+                    {
+                        types.implementations.entry(tr.def_id).or_default().push(id);
+                    }
                 }
             }
             _ => (),
@@ -1078,85 +1608,162 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             "pub trait {name}{params} {{\n    {}\n}}",
             declarations.join("\n    ")
         ));
-        for &imp in program.types.implementations.get(&id).into_iter().flatten() {
-            let mut methods = Vec::new();
-            let mut supported = true;
-            for operation in operations.values() {
-                let Some(&target) = tcx.impl_item_implementor_ids(imp).get(&operation.method)
-                else {
-                    supported = false;
-                    break;
-                };
-                let key = Key::original(target);
-                let Some(function) = program.functions.get(&key) else {
-                    supported = false;
-                    break;
-                };
-                let error_matches = if operation.fallible {
-                    function.error.is_some()
-                        && function.effects.fails.len() == 1
-                        && function
-                            .error
-                            .as_ref()
-                            .is_some_and(|error| function.effects.fails.contains(error))
-                } else {
-                    function.error.is_none() && function.effects.fails.is_empty()
-                };
-                if function.todo.is_some()
-                    || !function.generics.is_empty()
-                    || !error_matches
-                    || !function.effects.needs.is_empty()
-                    || function.params.len() != operation.arg_count
-                {
-                    supported = false;
-                    break;
+        let local_impls: Vec<_> = program
+            .types
+            .trait_implementations
+            .get(&id)
+            .into_iter()
+            .flatten()
+            .copied()
+            .collect();
+        let primitive_trait = matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::cmp::Eq"
+                | "std::cmp::Eq"
+                | "core::cmp::PartialEq"
+                | "std::cmp::PartialEq"
+                | "core::cmp::Ord"
+                | "std::cmp::Ord"
+                | "core::cmp::PartialOrd"
+                | "std::cmp::PartialOrd"
+                | "core::hash::Hash"
+                | "std::hash::Hash"
+                | "core::default::Default"
+                | "std::default::Default"
+                | "core::fmt::Debug"
+                | "std::fmt::Debug"
+                | "core::ops::Neg"
+                | "std::ops::Neg"
+                | "core::ops::Not"
+                | "std::ops::Not"
+                | "core::ops::Add"
+                | "std::ops::Add"
+                | "core::ops::Sub"
+                | "std::ops::Sub"
+                | "core::ops::Mul"
+                | "std::ops::Mul"
+                | "core::ops::Div"
+                | "std::ops::Div"
+                | "core::ops::Rem"
+                | "std::ops::Rem"
+                | "core::ops::Shl"
+                | "std::ops::Shl"
+                | "core::ops::Shr"
+                | "std::ops::Shr"
+                | "core::ops::BitAnd"
+                | "std::ops::BitAnd"
+                | "core::ops::BitOr"
+                | "std::ops::BitOr"
+                | "core::ops::BitXor"
+                | "std::ops::BitXor"
+                | "core::ops::AddAssign"
+                | "std::ops::AddAssign"
+                | "core::ops::SubAssign"
+                | "std::ops::SubAssign"
+                | "core::ops::MulAssign"
+                | "std::ops::MulAssign"
+                | "core::ops::DivAssign"
+                | "std::ops::DivAssign"
+                | "core::ops::RemAssign"
+                | "std::ops::RemAssign"
+                | "core::ops::ShlAssign"
+                | "std::ops::ShlAssign"
+                | "core::ops::ShrAssign"
+                | "std::ops::ShrAssign"
+                | "core::ops::BitAndAssign"
+                | "std::ops::BitAndAssign"
+                | "core::ops::BitOrAssign"
+                | "std::ops::BitOrAssign"
+                | "core::ops::BitXorAssign"
+                | "std::ops::BitXorAssign"
+        );
+        if primitive_trait && local_impls.is_empty() && tcx.crate_name(id.krate).as_str() == "core"
+        {
+            let primitive_impls = [
+                "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
+            ];
+            'implementors: for implementor in primitive_impls {
+                if !primitive_trait_implementor_valid(tcx.def_path_str(id).as_str(), implementor) {
+                    continue;
                 }
-                let mut params = Vec::new();
-                let mut forward = Vec::new();
-                for (index, (param, ty)) in function.params.iter().enumerate() {
-                    let mode = if function.effects.mutable.contains(&index) {
-                        "mut "
-                    } else if function.owned.contains(&index) {
-                        "move "
-                    } else {
-                        ""
+                let mut methods = Vec::new();
+                let arguments = vec![implementor.to_owned(); associated.len()];
+                for operation in operations.values() {
+                    let Some(operator) = primitive_operation(
+                        tcx.item_name(operation.method).as_str(),
+                        operation.arg_count,
+                    ) else {
+                        continue 'implementors;
                     };
-                    params.push(format!("{mode}{param}: {ty}"));
-                    forward.push(format!("{mode}{param}"));
+                    if !primitive_operator_valid(operator, implementor)
+                        || (operation.arg_count == 1
+                            && operator == "-"
+                            && implementor.starts_with('u'))
+                    {
+                        continue 'implementors;
+                    }
+                    let Some(input_types) = operation_input_parts(&operation.declaration) else {
+                        continue 'implementors;
+                    };
+                    let concrete_inputs: Vec<String> = input_types
+                        .iter()
+                        .map(|(_, ty)| {
+                            concrete_operation_type(ty, tcx, &associated, &arguments, implementor)
+                        })
+                        .collect();
+                    let params: Vec<String> = input_types
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (operation_mode, _))| {
+                            format!("{operation_mode}arg{index}: {}", concrete_inputs[index])
+                        })
+                        .collect();
+                    let result = concrete_operation_type(
+                        &operation.result,
+                        tcx,
+                        &associated,
+                        &arguments,
+                        implementor,
+                    );
+                    let body =
+                        primitive_operation_body(operator, operation.arg_count, &concrete_inputs);
+                    methods.push(format!(
+                        "fn {}({}) -> {} {{ {} }}",
+                        operation.name,
+                        params.join(", "),
+                        result,
+                        body
+                    ));
                 }
-                let value = if function.output == "()" {
-                    "()"
-                } else {
-                    function.output.as_str()
-                };
-                let (result, body) = if operation.fallible {
-                    let error = function.error.as_ref().unwrap();
-                    (
-                        format!("std.Result<{value}, {error}>"),
-                        format!(
-                            "match (try {}({})) {{ .Ok(baOk) => .Ok(baOk), .Err(baErr) => .Err(baErr) }}",
-                            function.name,
-                            forward.join(", ")
-                        ),
-                    )
-                } else {
-                    (
-                        value.to_owned(),
-                        format!("{}({})", function.name, forward.join(", ")),
-                    )
-                };
-                methods.push(format!(
-                    "fn {}({}) -> {} {{ {} }}",
-                    operation.name,
-                    params.join(", "),
-                    result,
-                    body
-                ));
+                if methods.len() == operations.len() {
+                    let arguments = if associated.is_empty() {
+                        String::new()
+                    } else {
+                        format!("<{}>", vec![implementor; associated.len()].join(", "))
+                    };
+                    definitions.push(format!(
+                        "impl {name}{arguments} for {implementor} {{
+    {}
+}}",
+                        methods.join(
+                            "
+    "
+                        )
+                    ));
+                }
             }
-            if !supported {
+        }
+        for imp in local_impls {
+            let implementor_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            if wide_int(implementor_ty) {
                 continue;
             }
+            let implementor = match program.types.blood(implementor_ty) {
+                Ok(ty) => ty,
+                Err(_) => continue,
+            };
             let mut arguments = Vec::new();
+            let mut supported = true;
             for &item in &associated {
                 let implemented =
                     tcx.associated_items(imp)
@@ -1183,22 +1790,287 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             if !supported {
                 continue;
             }
-            let implementor = match program
-                .types
-                .blood(tcx.type_of(imp).instantiate_identity().skip_normalization())
-            {
-                Ok(ty) => ty,
-                Err(_) => continue,
-            };
+            let mut methods = Vec::new();
+            for operation in operations.values() {
+                if operation.constant {
+                    let mut dispatch_ty = implementor_ty;
+                    let mut dispatch_imp = imp;
+                    if let Some(assoc) = operation.projection {
+                        let implemented =
+                            tcx.associated_items(imp)
+                                .in_definition_order()
+                                .find(|candidate| {
+                                    candidate.is_type()
+                                        && candidate.trait_item_def_id() == Some(assoc)
+                                });
+                        let Some(implemented) = implemented else {
+                            supported = false;
+                            break;
+                        };
+                        dispatch_ty = tcx
+                            .type_of(implemented.def_id)
+                            .instantiate_identity()
+                            .skip_normalization();
+                        if dispatch_ty.has_non_region_param() {
+                            supported = false;
+                            break;
+                        }
+                        let Some(method_trait) = tcx.trait_of_assoc(operation.method) else {
+                            supported = false;
+                            break;
+                        };
+                        let Some(found) = operator_impl(tcx, method_trait, dispatch_ty) else {
+                            supported = false;
+                            break;
+                        };
+                        dispatch_imp = found;
+                    }
+                    let target = tcx
+                        .impl_item_implementor_ids(dispatch_imp)
+                        .get(&operation.method)
+                        .copied()
+                        .unwrap_or(operation.method);
+                    let args = tcx.mk_args(&[dispatch_ty.into()]);
+                    let Ok(value) = constant_value(tcx, target, args) else {
+                        supported = false;
+                        break;
+                    };
+                    let result = concrete_operation_type(
+                        &operation.result,
+                        tcx,
+                        &associated,
+                        &arguments,
+                        &implementor,
+                    );
+                    methods.push(format!(
+                        "fn {}() -> {} {{ {} }}",
+                        operation.name, result, value
+                    ));
+                    continue;
+                }
+                let mut dispatch_ty = implementor_ty;
+                let mut dispatch_imp = imp;
+                if let Some(assoc) = operation.projection {
+                    let implemented =
+                        tcx.associated_items(imp)
+                            .in_definition_order()
+                            .find(|candidate| {
+                                candidate.is_type() && candidate.trait_item_def_id() == Some(assoc)
+                            });
+                    let Some(implemented) = implemented else {
+                        supported = false;
+                        break;
+                    };
+                    dispatch_ty = tcx
+                        .type_of(implemented.def_id)
+                        .instantiate_identity()
+                        .skip_normalization();
+                    if dispatch_ty.has_non_region_param() {
+                        supported = false;
+                        break;
+                    }
+                    let Some(method_trait) = tcx.trait_of_assoc(operation.method) else {
+                        supported = false;
+                        break;
+                    };
+                    let Some(found) = operator_impl(tcx, method_trait, dispatch_ty) else {
+                        supported = false;
+                        break;
+                    };
+                    dispatch_imp = found;
+                }
+                if operation.projection.is_some()
+                    && dispatch_ty.is_primitive()
+                    && let Some(operator) = primitive_operation(
+                        tcx.item_name(operation.method).as_str(),
+                        operation.arg_count,
+                    )
+                    && let Some(input_types) = operation_input_parts(&operation.declaration)
+                {
+                    let concrete_inputs: Vec<String> = input_types
+                        .iter()
+                        .map(|(_, ty)| {
+                            concrete_operation_type(ty, tcx, &associated, &arguments, &implementor)
+                        })
+                        .collect();
+                    let params: Vec<String> = input_types
+                        .iter()
+                        .enumerate()
+                        .map(|(index, (operation_mode, _))| {
+                            format!("{operation_mode}arg{index}: {}", concrete_inputs[index])
+                        })
+                        .collect();
+                    let result = concrete_operation_type(
+                        &operation.result,
+                        tcx,
+                        &associated,
+                        &arguments,
+                        &implementor,
+                    );
+                    let body =
+                        primitive_operation_body(operator, operation.arg_count, &concrete_inputs);
+                    methods.push(format!(
+                        "fn {}({}) -> {} {{ {} }}",
+                        operation.name,
+                        params.join(", "),
+                        result,
+                        body
+                    ));
+                    continue;
+                }
+                let target = tcx
+                    .impl_item_implementor_ids(dispatch_imp)
+                    .get(&operation.method)
+                    .copied()
+                    .unwrap_or(operation.method);
+                let key = Key::original(target);
+                let Some(function) = program.functions.get(&key) else {
+                    supported = false;
+                    break;
+                };
+                let error_matches = if operation.fallible {
+                    function.error.is_some()
+                        && function.effects.fails.len() == 1
+                        && function
+                            .error
+                            .as_ref()
+                            .is_some_and(|error| function.effects.fails.contains(error))
+                } else {
+                    function.error.is_none() && function.effects.fails.is_empty()
+                };
+                let mut explicit = Vec::new();
+                let mut generic_defaults = true;
+                for generic in &function.generics {
+                    let name = generic.split(':').next().unwrap_or("").trim();
+                    let value = if name == "BaSelf" || name == implementor {
+                        implementor.clone()
+                    } else if let Some(index) = associated
+                        .iter()
+                        .position(|&item| projection_name(tcx, "Self", item) == name)
+                    {
+                        arguments[index].clone()
+                    } else {
+                        generic_defaults = false;
+                        break;
+                    };
+                    explicit.push(value);
+                }
+                let instantiation = if function.generics.is_empty() {
+                    String::new()
+                } else if generic_defaults {
+                    format!("<{}>", explicit.join(", "))
+                } else {
+                    supported = false;
+                    break;
+                };
+                let substitutions: Vec<(String, String)> = function
+                    .generics
+                    .iter()
+                    .zip(&explicit)
+                    .map(|(generic, value)| {
+                        (
+                            generic.split(':').next().unwrap_or("").trim().to_owned(),
+                            value.clone(),
+                        )
+                    })
+                    .collect();
+                if function.todo.is_some()
+                    || !error_matches
+                    || !function.effects.needs.is_empty()
+                    || function.params.len() != operation.arg_count
+                {
+                    supported = false;
+                    break;
+                }
+                let mut params = Vec::new();
+                let mut forward = Vec::new();
+                let operation_inputs = operation_input_parts(&operation.declaration);
+                for (index, (param, ty)) in function.params.iter().enumerate() {
+                    let operation_move = operation_inputs
+                        .as_ref()
+                        .and_then(|inputs| inputs.get(index))
+                        .is_some_and(|(mode, _)| *mode == "move ");
+                    let mode = if function.effects.mutable.contains(&index) {
+                        "mut "
+                    } else if operation_move || function.owned.contains(&index) {
+                        "move "
+                    } else {
+                        ""
+                    };
+                    let ty = replace_type_tokens(ty, &substitutions);
+                    if let Some((_, declared)) = operation_inputs
+                        .as_ref()
+                        .and_then(|inputs| inputs.get(index))
+                        && concrete_operation_type(
+                            declared,
+                            tcx,
+                            &associated,
+                            &arguments,
+                            &implementor,
+                        ) != ty
+                    {
+                        supported = false;
+                        break;
+                    }
+                    params.push(format!("{mode}{param}: {ty}"));
+                    let forward_mode = if function.effects.mutable.contains(&index) {
+                        "mut "
+                    } else if function.owned.contains(&index) {
+                        "move "
+                    } else {
+                        ""
+                    };
+                    forward.push(format!("{forward_mode}{param}"));
+                }
+                if !supported {
+                    break;
+                }
+                let output = replace_type_tokens(&function.output, &substitutions);
+                let value = if output == "()" {
+                    "()"
+                } else {
+                    output.as_str()
+                };
+                let (result, body) = if operation.fallible {
+                    let error = function.error.as_ref().unwrap();
+                    (
+                        format!("std.Result<{value}, {error}>"),
+                        format!(
+                            "match (try {}{}({})) {{ .Ok(baOk) => .Ok(baOk), .Err(baErr) => .Err(baErr) }}",
+                            function.name,
+                            instantiation,
+                            forward.join(", ")
+                        ),
+                    )
+                } else {
+                    (
+                        value.to_owned(),
+                        format!("{}{}({})", function.name, instantiation, forward.join(", ")),
+                    )
+                };
+                methods.push(format!(
+                    "fn {}({}) -> {} {{ {} }}",
+                    operation.name,
+                    params.join(", "),
+                    result,
+                    body
+                ));
+            }
+            if !supported {
+                continue;
+            }
             let arguments = if arguments.is_empty() {
                 String::new()
             } else {
                 format!("<{}>", arguments.join(", "))
             };
-            definitions.push(format!(
+            let definition = format!(
                 "impl {name}{arguments} for {implementor} {{\n    {}\n}}",
                 methods.join("\n    ")
-            ));
+            );
+            if !definitions.contains(&definition) {
+                definitions.push(definition);
+            }
         }
     }
     let mut emitted = BTreeSet::new();

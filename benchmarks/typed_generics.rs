@@ -12,6 +12,7 @@ mod hexparse;
 #[path = "hill_cipher.rs"]
 mod hill_extract;
 mod typed_external;
+mod typed_missing;
 mod size_hint;
 use size_hint::SizeHint;
 
@@ -51,9 +52,20 @@ fn canvas_projection_snapshots() {
 
     println!("@derive(Copy)\npub struct CanvasProbe {{ data: [u8; 16] }}");
     println!("impl BaTrait_image_GenericImageView<u8> for CanvasProbe {{");
+    println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
+    println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
+    println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn get_pixel(arg0: Self, arg1: u32, arg2: u32) -> u8 {{");
     println!("        let at: u64 = ((arg2 * 4) + arg1).to_u64()");
     println!("        arg0.data[at]");
+    println!("    }}\n}}");
+    println!("impl BaTrait_drawing_canvas_Canvas<u8> for CanvasProbe {{");
+    println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
+    println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
+    println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
+    println!("    fn draw_pixel(mut arg0: Self, x: u32, y: u32, move pixel: u8) -> () {{");
+    println!("        let at: u64 = ((y * 4) + x).to_u64()");
+    println!("        arg0.data[at] = pixel");
     println!("    }}\n}}");
     for (case, (x, y)) in [(0u32, 0u32), (3, 2), (1, 3)].into_iter().enumerate() {
         let data = core::array::from_fn(|i| (i * 7 + case) as u8);
@@ -62,12 +74,105 @@ fn canvas_projection_snapshots() {
         let blended = Canvas::get_pixel(&Blend(probe), x, y).0[0];
         println!("test \"canvas pixel projection {case}\" {{");
         println!("    let p = CanvasProbe {{ data: {data:?} }}");
+        let direct_dimensions = imageproc::image::GenericImageView::dimensions(&probe);
+        let blend_dimensions = Canvas::dimensions(&Blend(probe));
+        println!("    let dim{case} = I_dimensions<u8, CanvasProbe>(p)");
+        println!(
+            "    assert dim{case}.0 == {} && dim{case}.1 == {}",
+            direct_dimensions.0, direct_dimensions.1
+        );
+        println!("    let bd{case} = drawing__canvas__Blend_I__dimensions<u8, CanvasProbe>(Blend<CanvasProbe> {{ field0: p }})");
+        println!(
+            "    assert bd{case}.0 == {} && bd{case}.1 == {}",
+            blend_dimensions.0, blend_dimensions.1
+        );
         println!("    assert I_get_pixel<u8, CanvasProbe>(p, {x}, {y}) == {direct}");
         println!(
             "    assert drawing__canvas__Blend_I__get_pixel<u8, CanvasProbe>(Blend<CanvasProbe> {{ field0: p }}, {x}, {y}) == {blended}"
         );
         println!("}}");
     }
+}
+
+fn generic_operator_snapshots() {
+    use imageproc::image::{Luma, Rgb, Rgba};
+    use imageproc::integral_image::ArrayData;
+
+    println!("test \"imageproc generic operator impls\" {{");
+    for (a, b) in [(1u32, 2u32), (17, 5), (900, 76)] {
+        let la = Luma([a]);
+        let lb = Luma([b]);
+        let ra = Rgb([a, a + 1, a + 2]);
+        let rb = Rgb([b, b + 1, b + 2]);
+        let aa = Rgba([a, a + 1, a + 2, a + 3]);
+        let ab = Rgba([b, b + 1, b + 2, b + 3]);
+        let pa = imageproc::point::Point::new(a as i32, (a + 4) as i32);
+        let pb = imageproc::point::Point::new(b as i32, (b + 3) as i32);
+        let add = pa + pb;
+        let sub = pa - pb;
+        let mut assign = pa;
+        assign += pb;
+        let mut sub_assign = pa;
+        sub_assign -= pb;
+        println!("    assert image__Luma_T__add<u32, u32>([{}], [{}]) == [{}]", a, b, <Luma<u32> as ArrayData>::add(la.0, lb.0)[0]);
+        println!("    assert image__Luma_T__sub<u32, u32>([{}], [{}]) == [{}]", a + 1000, b, <Luma<u32> as ArrayData>::sub([a + 1000], lb.0)[0]);
+        println!(
+            "    assert image__Rgb_T__add<u32, u32>([{}, {}, {}], [{}, {}, {}]) == [{}, {}, {}]",
+            a, a + 1, a + 2, b, b + 1, b + 2, <Rgb<u32> as ArrayData>::add(ra.0, rb.0)[0], <Rgb<u32> as ArrayData>::add(ra.0, rb.0)[1], <Rgb<u32> as ArrayData>::add(ra.0, rb.0)[2]
+        );
+        println!(
+            "    assert image__Rgb_T__sub<u32, u32>([{}, {}, {}], [{}, {}, {}]) == [{}, {}, {}]",
+            a + 1000, a + 1001, a + 1002, b, b + 1, b + 2,
+            <Rgb<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002], rb.0)[0], <Rgb<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002], rb.0)[1], <Rgb<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002], rb.0)[2]
+        );
+        println!(
+            "    assert image__Rgba_T__add<u32, u32>([{}, {}, {}, {}], [{}, {}, {}, {}]) == [{}, {}, {}, {}]",
+            a, a + 1, a + 2, a + 3, b, b + 1, b + 2, b + 3,
+            <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[0], <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[1], <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[2], <Rgba<u32> as ArrayData>::add(aa.0, ab.0)[3]
+        );
+        println!(
+            "    assert image__Rgba_T__sub<u32, u32>([{}, {}, {}, {}], [{}, {}, {}, {}]) == [{}, {}, {}, {}]",
+            a + 1000, a + 1001, a + 1002, a + 1003, b, b + 1, b + 2, b + 3,
+            <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[0], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[1], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[2], <Rgba<u32> as ArrayData>::sub([a + 1000, a + 1001, a + 1002, a + 1003], ab.0)[3]
+        );
+        println!(
+            "    let po{a}_{b} = point__Point_T__add<i32, i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
+            pa.x, pa.y, pb.x, pb.y
+        );
+        println!("    assert po{a}_{b}.x == {} && po{a}_{b}.y == {}", add.x, add.y);
+        println!(
+            "    let ps{a}_{b} = point__Point_T__sub<i32, i32>(Point<i32> {{ x: {}, y: {} }}, Point<i32> {{ x: {}, y: {} }})",
+            pa.x, pa.y, pb.x, pb.y
+        );
+        println!("    assert ps{a}_{b}.x == {} && ps{a}_{b}.y == {}", sub.x, sub.y);
+        println!(
+            "    let pa{a}_{b} = Point<i32> {{ x: {}, y: {} }}\n    point__Point_T__add_assign<i32, i32>(mut pa{a}_{b}, Point<i32> {{ x: {}, y: {} }})",
+            pa.x, pa.y, pb.x, pb.y
+        );
+        println!("    assert pa{a}_{b}.x == {} && pa{a}_{b}.y == {}", assign.x, assign.y);
+        println!(
+            "    let pu{a}_{b} = Point<i32> {{ x: {}, y: {} }}\n    point__Point_T__sub_assign<i32, i32>(mut pu{a}_{b}, Point<i32> {{ x: {}, y: {} }})",
+            pa.x, pa.y, pb.x, pb.y
+        );
+        println!("    assert pu{a}_{b}.x == {} && pu{a}_{b}.y == {}", sub_assign.x, sub_assign.y);
+    }
+    println!("}}");
+    println!("test \"imageproc generic drawing impls\" {{");
+    for (case, x, y) in [(0usize, 1i32, 1i32), (1, 2, 2)] {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_cross_mut(&mut probe, imageproc::image::Luma([9]), x, y);
+        println!("    let dc{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!("    draw_cross_mut<u8, CanvasProbe>(mut dc{case}, 9u8, {x}, {y})");
+        println!("    assert dc{case}.data == {:?}", probe.data);
+    }
+    for (case, center, radius) in [(0usize, (2i32, 2i32), 1i32), (1, (1, 1), 2)] {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_hollow_circle_mut(&mut probe, center, radius, imageproc::image::Luma([7]));
+        println!("    let hc{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!("    draw_hollow_circle_mut<u8, CanvasProbe>(mut hc{case}, ({}, {}), {}, 7u8)", center.0, center.1, radius);
+        println!("    assert hc{case}.data == {:?}", probe.data);
+    }
+    println!("}}");
 }
 
 fn cons_tuple_projection_snapshots() {
@@ -305,6 +410,8 @@ mod marker {
 }
 
 fn either_or_both() {
+    println!("impl BaTrait_std_default_Default for i32 {{ fn default() -> i32 {{ 0 }} }}");
+    println!("impl BaTrait_std_default_Default for u32 {{ fn default() -> u32 {{ 0u32 }} }}");
     marker::compare();
     size_hints();
     itertools_key_refs();
@@ -343,6 +450,9 @@ fn either_or_both() {
         let (left, right) = item.or(-99, 99);
         println!("    let selected = {prefix}or(v, -99, 99)");
         println!("    assert selected.0 == {left} && selected.1 == {right}");
+        let (default_left, default_right) = item.or_default();
+        println!("    let defaulted = {prefix}or_default(v)");
+        println!("    assert defaulted.0 == {default_left} && defaulted.1 == {default_right}");
         let flipped = match item.flip() {
             Left(x) => format!(".Left(a) => a == {x}"),
             Right(y) => format!(".Right(b) => b == {y}"),
@@ -357,6 +467,19 @@ fn either_or_both() {
         let expected = item.into_inner();
         println!(
             "    assert FoldWhile_T__into_inner(FoldWhile<i32>.{name} {{ field0: {expected} }}) == {expected}"
+        );
+    }
+    println!("}}");
+
+    println!("test \"itertools generic predicate impls\" {{");
+    for (a, b) in [(3u32, 3u32), (3, 4), (9, 2)] {
+        println!(
+            "    assert adaptors__coalesce__DedupEq_dedup_pair<u32>(mut DedupEq {{  }}, {}u32, {}u32) == {}",
+            a, b, a == b
+        );
+        println!(
+            "    assert kmerge_impl__KMergeByLt_kmerge_pred<u32>(mut KMergeByLt {{  }}, {}u32, {}u32) == {}",
+            a, b, a < b
         );
     }
     println!("}}");
@@ -4848,6 +4971,7 @@ fn main() {
             typed_asserts::itertools();
             typed_traits::itertools_constructor_defaults();
             typed_external::itertools();
+            typed_missing::itertools();
         }
         Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
@@ -4855,6 +4979,7 @@ fn main() {
             typed_fmt::imageproc();
             typed_fmt::debug_imageproc();
             canvas_projection_snapshots();
+            generic_operator_snapshots();
             typed_floats::imageproc();
             typed_kernels::imageproc();
             println!("test \"BRIEF descriptor metadata\" {{");
@@ -4890,6 +5015,7 @@ fn main() {
             println!("}}");
             typed_searches::imageproc();
             typed_traits::imageproc_trait_defaults();
+            typed_missing::imageproc();
             typed_external::imageproc();
             for (x, y, w, h) in [(0, 0, 1, 1), (-4, 2, 5, 7), (3, -3, 8, 1)] {
                 let rect = imageproc::rect::Rect::at(x, y).of_size(w, h);
@@ -4937,6 +5063,7 @@ fn main() {
             typed_searches::image();
             typed_patterns::image();
             typed_external::image();
+            typed_missing::image();
         }
         Some("regex") => {
             typed_fmt::forward_regex();
@@ -4945,6 +5072,7 @@ fn main() {
         }
         Some("Rust") => {
             typed_external::rust();
+            typed_missing::rust();
             typed_floats::algorithms();
             typed_kernels::algorithms();
             typed_searches::algorithms();
@@ -5055,6 +5183,7 @@ fn main() {
             typed_fmt::debug_log();
             levels();
             log_kvs_forwarding();
+            typed_missing::log();
         }
         Some("json") => {
             typed_fmt::json();
@@ -5069,6 +5198,7 @@ fn main() {
             typed_texts::json();
             json_reader_snapshots();
             json_digit_first();
+            typed_missing::json();
             for shift in [0, 4] {
                 println!("test \"hex table shift {shift}\" {{");
                 println!(

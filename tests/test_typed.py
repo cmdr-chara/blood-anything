@@ -1029,8 +1029,9 @@ pub fn both(x: u32, y: u64) -> u64 {
         self.assertEqual(report["translated"] + report["blocked"], 5)
         self.assertEqual(report["verified_symbols"], ["both"])
         self.assertEqual(report["verified_samples"], 32)
-        self.assertEqual(items["mix"]["todo"], "overloaded binary operation")
-        self.assertIn("blocked by mix", items["layer"]["todo"])
+        self.assertIsNone(items["mix"]["todo"])
+        self.assertIsNone(items["layer"]["todo"])
+        self.assertIsNone(items["repeat"]["todo"])
         self.assertEqual(instances["layer__u32"]["calls"], ["mix__u32_2"])
         self.assertEqual(instances["layer__u64"]["calls"], ["mix__u64"])
         self.assertEqual(instances["repeat__u64"]["calls"], ["repeat__u64"])
@@ -2407,7 +2408,6 @@ pub fn high_word(x: u32) -> u16 { x.high() }
         self.assertEqual(report["verified_symbols"], ["high_word"])
         (out / "half_test.blood").write_text("""
 namespace baport
-impl BaTrait_Half<u16> for u32 { fn high(arg0: Self) -> u16 { u32_high(arg0) } }
 test "associated part" {
     let x: u32 = 2882400001
     assert abstract_part(x) == 43981 && abstract_part(x) == high_word(x)
@@ -3005,7 +3005,7 @@ pub fn custom(a: i32, b: i32) -> bool {
 """)
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertIn("unsupported ordering", items["custom"]["todo"])
-        self.assertIn("overloaded binary", items["partial"]["todo"])
+        self.assertIsNone(items["partial"]["todo"])
         self.assertCountEqual(report["verified_symbols"], ["first", "flags", "indices"])
         self.assertEqual(report["verified_samples"], 96)
 
@@ -3467,7 +3467,7 @@ fn inverted(n: i32) -> i32 { n.clamp(5, 2) }
 """)
         port = self.root / "port"
         report, _ = self.translate(source, port, "--verify", "--edges")
-        self.assertEqual(report["translated"], 4)
+        self.assertEqual(report["translated"], 5)
         self.assertCountEqual(report["verified_symbols"], ["scale", "shifted", "ordered"])
         self.assertEqual(report["verified_samples"], 96)
         (port / "clamp_test.blood").write_text("""namespace baport

@@ -79,11 +79,49 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo '}'
   echo '}'
 } > "$probe/src/external_image.rs"
-sed -n '101,169p' "$src/itertools/src/merge_join.rs" | sed 's/size_hint::add/crate::size_hint::add/g' > "$probe/src/external_itertools_merge.rs"
+{ sed -n '15p;101,211p' "$src/itertools/src/merge_join.rs"; } | sed 's/size_hint::add/crate::size_hint::add/g' > "$probe/src/external_itertools_merge.rs"
+{
+  echo 'pub mod imageproc_missing_original {'
+  echo 'use imageproc::drawing::Canvas;'
+  echo 'use imageproc::image::GenericImage;'
+  sed -n '77,85p' "$src/imageproc/src/drawing/line.rs" | sed 's/^fn /pub fn /'
+  sed -n '487,489p' "$src/imageproc/src/utils.rs" | sed 's/^fn /pub fn /'
+  sed -n '47,56p' "$src/imageproc/src/drawing/mod.rs" | sed 's/^fn /pub fn /'
+  echo '}'
+  echo 'pub mod distance_original {'
+  sed -n '257,284p' "$src/imageproc/src/distance_transform.rs" | sed 's/^struct LowerEnvelope/pub struct LowerEnvelope/; s/^    locations:/    pub locations:/; s/^    boundaries:/    pub boundaries:/; s/^    fn new/    pub fn new/; s/^trait Sink/pub trait Sink/; s/^trait Source/pub trait Source/'
+  sed -n '320,336p' "$src/imageproc/src/distance_transform.rs"
+  echo 'impl Sink for Vec<f64> {'
+  sed -n '558,563p' "$src/imageproc/src/distance_transform.rs"
+  echo '}'
+  sed -n '353,421p' "$src/imageproc/src/distance_transform.rs" | sed 's/^fn distance_transform_1d_mut/pub fn distance_transform_1d_mut/'
+  sed -n '424,438p' "$src/imageproc/src/distance_transform.rs" | sed 's/^fn intersection/pub fn intersection/'
+  echo '}'
+{
+  echo 'pub mod invert_original {'
+  echo 'use image::{Luma, LumaA, Primitive, Rgb, Rgba};'
+  sed -n '949,997p' "$src/image/src/color.rs"
+  echo '}'
+} > "$probe/src/missing_image.rs"
+} > "$probe/src/missing_imageproc.rs"
+{
+  echo 'pub mod sparse_original {'
+  sed -n '87,117p' "$src/Rust/src/data_structures/range_minimum_query.rs" | sed 's/^fn build_sparse_table/pub fn build_sparse_table/'
+  echo '}'
+  echo 'pub mod field_original {'
+  sed -n '1,225p' "$src/Rust/src/math/field.rs"
+  echo '}'
+  echo 'pub mod quick_kth_original {'
+  echo 'use std::cmp::{Ordering, PartialOrd};'
+  sed -n '1,47p' "$src/Rust/src/sorting/quick_sort.rs" | sed 's/^fn _quick_sort/pub fn _quick_sort/'
+  sed -n '7,35p' "$src/Rust/src/searching/kth_smallest.rs" | sed 's/^fn _kth_smallest/pub fn _kth_smallest/'
+  echo '}'
+} > "$probe/src/missing_rust.rs"
 cp benchmarks/typed_vectors.rs "$probe/src/"
 cp benchmarks/typed_errors.rs "$probe/src/"
 cp benchmarks/typed_values.rs "$probe/src/"
 cp benchmarks/typed_traits.rs "$probe/src/"
+cp benchmarks/typed_missing.rs "$probe/src/"
 cp benchmarks/typed_floats.rs benchmarks/typed_kernels.rs "$probe/src/"
 {
   echo 'pub mod pnm_header_original {'
@@ -107,6 +145,14 @@ cp benchmarks/typed_floats.rs benchmarks/typed_kernels.rs "$probe/src/"
 } > "$probe/src/encoder_default_trait.rs"
 for f in rem_pio2 rem_pio2_large rem_pio2f; do
   sed '/^#!\[allow(unused_unsafe)\]/d; s/^pub(crate) fn/pub fn/' "$src/libm/libm/src/math/$f.rs" > "$probe/src/$f.rs"
+done
+for f in ceil floor trunc; do
+  {
+    echo "pub mod ${f}_original {"
+    echo 'use libm::support::{FpResult, Float, Int, IntTy, MinInt, Status};'
+    sed '/^#\[cfg(test)\]/,$d; /^use /d; /^\/\/!/d' "$src/libm/libm/src/math/generic/$f.rs"
+    echo '}'
+  } > "$probe/src/libm_generic_$f.rs"
 done
 for kind in "" f; do
   for order in 0 1; do
@@ -516,6 +562,9 @@ cp benchmarks/typed_fmt.rs benchmarks/typed_libm.rs "$probe/src/"
     echo 'use super::*;'
     sed '/^use /d; /^#\[cfg_attr/d; s/^pub(crate) fn/pub fn/' "$src/libm/libm/src/math/$f.rs"
     echo '}'
+  done
+  for f in ceil floor trunc; do
+    cat "$probe/src/libm_generic_$f.rs"
   done
   echo 'pub mod cbrt_original {'
   echo 'use libm::support::{cold_path, Float, FpResult, Round};'

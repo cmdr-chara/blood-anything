@@ -320,6 +320,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // Blood reads an aggregate argument when the call starts, after every
+    // argument has run. Rust copies it before the next argument can change it.
+    fn overwritten_argument(&self, args: &[&'tcx Expr<'tcx>]) -> bool {
+        args.iter().enumerate().any(|(index, arg)| {
+            let ty = self.check.expr_ty_adjusted(arg);
+            if ty.is_ref() || ty.is_primitive() {
+                return false;
+            }
+            let Some(root) = self.place_root(arg) else {
+                return false;
+            };
+            args[index + 1..].iter().any(|later| {
+                let mut scan = WriteScan {
+                    lower: self,
+                    root,
+                    found: false,
+                };
+                intravisit::Visitor::visit_expr(&mut scan, later);
+                scan.found
+            })
+        })
+    }
+
     fn fixed_local(&self, expr: &Expr<'tcx>) -> bool {
         if let E::Path(ref path) = expr.kind
             && let Res::Local(id) = self.check.qpath_res(path, expr.hir_id)
@@ -3532,7 +3555,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(result)
     }
 
-    fn path(&self, e: &Expr<'_>, path: &hir::QPath<'_>) -> Code {
+    fn path(&mut self, e: &'tcx Expr<'tcx>, path: &hir::QPath<'_>) -> Code {
         match self.check.qpath_res(path, e.hir_id) {
             Res::Local(id) if self.local_closures.contains_key(&id) => {
                 Err("escaping closure".into())
@@ -3554,7 +3577,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     Ok(format!("{name} {{}}"))
                 }
             }
-            Res::Def(hir::def::DefKind::AssocConst, id) if self.check.expr_ty(e).is_primitive() => {
+            Res::Def(hir::def::DefKind::AssocConst, id)
+                if self.check.node_args(e.hir_id).has_non_region_param()
+                    || self.check.expr_ty(e).is_primitive() =>
+            {
                 self.associated_scalar(id, e)
             }
             Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, id) => {
@@ -3941,6 +3967,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Unary(UnOp::Deref, _) => Err("overloaded dereference".into()),
             E::Unary(op, x) => {
+                if let Some(id) = self.check.type_dependent_def_id(e.hir_id) {
+                    let receiver = self.check.expr_ty(x);
+                    if let Some(owner) = self.bound_trait(id, receiver) {
+                        return self.call_operation(e, owner, id, &[x], false);
+                    }
+                    if let Some(owner) = self.tcx.trait_of_assoc(id)
+                        && self.projected_receiver(receiver)
+                    {
+                        return self.call_operation(e, owner, id, &[x], false);
+                    }
+                    if !receiver.peel_refs().is_primitive() {
+                        return Err("overloaded unary operation".into());
+                    }
+                }
                 let op = if op == UnOp::Not && ty.is_integral() {
                     "~"
                 } else {
@@ -4005,6 +4045,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     && !both_textual
                     && !ordered
                 {
+                    if let Some(owner) = self.bound_trait(id, left) {
+                        return self.call_operation(e, owner, id, &[x, y], false);
+                    }
+                    if let Some(owner) = self.tcx.trait_of_assoc(id)
+                        && self.projected_receiver(left)
+                    {
+                        return self.call_operation(e, owner, id, &[x, y], false);
+                    }
                     let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
                     if !target.is_local() {
                         return Err("overloaded binary operation".into());
@@ -4085,12 +4133,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let operand = self.check.expr_ty(y);
                 let op = op.node.as_str();
                 let shift = matches!(op, "<<=" | ">>=");
-                if self.check.type_dependent_def_id(e.hir_id).is_some()
+                if let Some(id) = self.check.type_dependent_def_id(e.hir_id)
                     && !(self.key.args.is_some()
                         && matches!(x.kind, E::Path(_))
                         && place.is_numeric()
                         && (place == operand || shift && operand.is_integral()))
                 {
+                    if matches!(x.kind, E::Path(_)) {
+                        if let Some(owner) = self.bound_trait(id, place) {
+                            return self.call_operation(e, owner, id, &[x, y], false);
+                        }
+                        if let Some(owner) = self.tcx.trait_of_assoc(id)
+                            && self.projected_receiver(place)
+                        {
+                            return self.call_operation(e, owner, id, &[x, y], false);
+                        }
+                    }
                     return Err("overloaded compound assignment".into());
                 }
                 if wide_int(place) {
@@ -4812,6 +4870,33 @@ struct KeyUseScan<'a, 'tcx> {
     check: &'a Checked<'tcx>,
     key: hir::HirId,
     found: bool,
+}
+
+struct WriteScan<'a, 'b, 'tcx> {
+    lower: &'a Lower<'b, 'tcx>,
+    root: hir::HirId,
+    found: bool,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for WriteScan<'_, '_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        let target = match e.kind {
+            E::Assign(place, ..)
+            | E::AssignOp(_, place, _)
+            | E::AddrOf(_, hir::Mutability::Mut, place) => Some(place),
+            E::MethodCall(_, receiver, ..)
+                if matches!(
+                    self.lower.check.expr_ty_adjusted(receiver).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) =>
+            {
+                Some(receiver)
+            }
+            _ => None,
+        };
+        self.found |= target.is_some_and(|place| self.lower.place_root(place) == Some(self.root));
+        intravisit::walk_expr(self, e);
+    }
 }
 
 impl<'tcx> intravisit::Visitor<'tcx> for KeyUseScan<'_, 'tcx> {

@@ -4,6 +4,10 @@ use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
+fn generic_base(declaration: &str) -> &str {
+    declaration.split(':').next().unwrap_or("").trim()
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
     fn ordered_pair(
         &mut self,
@@ -455,6 +459,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("generic argument that moves".into());
             }
         }
+        if self.overwritten_argument(args) {
+            return Err("argument changed by a later argument".into());
+        }
         let streams = (!function.streams.is_empty() || !function.readers.is_empty())
             .then(|| self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder());
         let mut values = Vec::new();
@@ -514,12 +521,41 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(instantiation) = instantiation
         {
             let types: Vec<_> = instantiation.types().collect();
-            if types.len() == function.generics.len() {
-                let mapped = types
-                    .iter()
-                    .map(|&ty| self.ty(ty))
-                    .collect::<Result<Vec<_>, _>>()?;
-                generic_suffix = format!("<{}>", mapped.join(", "));
+            let generics = self.tcx.generics_of(key.id);
+            let rust_names: Vec<String> = (0..generics.count())
+                .filter_map(|index| {
+                    let param = generics.param_at(index, self.tcx);
+                    match param.kind {
+                        ty::GenericParamDefKind::Type { .. } => {
+                            Some(if param.name == rustc_span::kw::SelfUpper {
+                                "BaSelf".into()
+                            } else {
+                                ident(param.name)
+                            })
+                        }
+                        _ => None,
+                    }
+                })
+                .collect();
+            if types.len() == rust_names.len() {
+                let caller = &self.program.functions[&self.key].generics;
+                let base = generic_base;
+                let mut mapped = Vec::new();
+                let mut type_index = 0usize;
+                for declaration in &function.generics {
+                    let name = base(declaration);
+                    if type_index < rust_names.len() && name == rust_names[type_index] {
+                        mapped.push(self.ty(types[type_index])?);
+                        type_index += 1;
+                    } else if caller.iter().any(|generic| base(generic) == name) {
+                        mapped.push(name.to_owned());
+                    } else {
+                        return Err("unresolved trait argument".into());
+                    }
+                }
+                if type_index == types.len() {
+                    generic_suffix = format!("<{}>", mapped.join(", "));
+                }
             }
         }
         let suffix = if function.effects.fails.is_empty() {
@@ -1386,6 +1422,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id) == Some(enclosing)
         {
             return self.call_operation(e, enclosing, id, &args.iter().collect::<Vec<_>>(), false);
+        }
+        if self.key.args.is_none()
+            && let Some(owner) = tcx.trait_of_assoc(id)
+            && self.program.functions[&self.key]
+                .traits
+                .iter()
+                .any(|&(candidate, _)| candidate == owner)
+        {
+            return self.call_operation(e, owner, id, &args.iter().collect::<Vec<_>>(), false);
         }
         let (target, types) = self.resolved(id, generic_args.skip_binder());
         self.invoke_instantiated(

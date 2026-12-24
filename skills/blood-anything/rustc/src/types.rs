@@ -118,11 +118,13 @@ pub struct Types<'tcx> {
     pub helpers: RefCell<BTreeSet<&'static str>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
+    pub projection_types: RefCell<std::collections::BTreeMap<String, String>>,
     pub external_definitions: RefCell<HashMap<DefId, String>>,
     pub external_validating: RefCell<HashSet<DefId>>,
     pub tcx: TyCtxt<'tcx>,
     pub names: HashMap<DefId, String>,
     pub implementations: HashMap<DefId, Vec<DefId>>,
+    pub trait_implementations: HashMap<DefId, Vec<DefId>>,
 }
 
 impl<'tcx> Types<'tcx> {
@@ -358,8 +360,10 @@ impl<'tcx> Types<'tcx> {
             .map(|id| projection_name(self.tcx, "Self", id))
             .collect();
         let outer = self.projections.replace(own);
+        let outer_types = self.projection_types.replace(Default::default());
         let mapped = map(self);
         self.projections.replace(outer);
+        self.projection_types.replace(outer_types);
         mapped
     }
 
@@ -713,10 +717,15 @@ impl<'tcx> Types<'tcx> {
             ty::Alias(_, alias)
                 if let ty::AliasTyKind::Projection { def_id } = alias.kind
                     && let ty::Param(owner) = alias.args.type_at(0).kind()
-                    && let name = projection_name(tcx, owner.name, def_id)
-                    && self.projections.borrow().contains(&name) =>
+                    && let name = projection_name(tcx, owner.name, def_id) =>
             {
-                Ok(name)
+                if let Some(concrete) = self.projection_types.borrow().get(&name) {
+                    return Ok(concrete.clone());
+                }
+                if self.projections.borrow().contains(&name) {
+                    return Ok(name);
+                }
+                Err(format!("unsupported type {ty}"))
             }
             _ => Err(format!("unsupported type {ty}")),
         }

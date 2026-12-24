@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::{ident, result_parts, trait_name};
+use crate::types::{ident, projection_name, result_parts, trait_name};
 use rustc_middle::ty::TypeVisitableExt;
 
 // A Blood trait cannot declare associated types or generic operations. Pass the
@@ -11,8 +11,11 @@ pub struct Operation {
     pub method: DefId,
     pub name: String,
     pub declaration: String,
+    pub result: String,
     pub arg_count: usize,
     pub fallible: bool,
+    pub constant: bool,
+    pub projection: Option<DefId>,
 }
 
 fn self_type_token(ty: &str) -> bool {
@@ -55,6 +58,21 @@ fn replace_self_type(ty: &str, replacement: &str) -> String {
     out
 }
 
+fn snake_case(name: &str) -> String {
+    let mut out = String::new();
+    for (index, c) in name.chars().enumerate() {
+        if c.is_ascii_uppercase() {
+            if index != 0 {
+                out.push('_');
+            }
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 fn nested_self_inner<'a>(ty: Ty<'a>, this: Ty<'a>) -> bool {
     match ty.kind() {
         ty::Param(param) => param.name == rustc_span::kw::SelfUpper,
@@ -75,7 +93,7 @@ fn nested_self<'a>(ty: Ty<'a>, this: Ty<'a>) -> bool {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
-    fn bound_trait(&self, method: DefId, receiver: Ty<'tcx>) -> Option<DefId> {
+    pub(super) fn bound_trait(&self, method: DefId, receiver: Ty<'tcx>) -> Option<DefId> {
         let tr = self.tcx.trait_of_assoc(method)?;
         let ty::Param(param) = receiver.peel_refs().kind() else {
             return None;
@@ -86,12 +104,162 @@ impl<'tcx> Lower<'_, 'tcx> {
             .then_some(tr)
     }
 
+    pub(super) fn projected_receiver(&self, receiver: Ty<'tcx>) -> bool {
+        let ty::Alias(_, alias) = receiver.peel_refs().kind() else {
+            return false;
+        };
+        let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+            return false;
+        };
+        let ty::Param(param) = alias.args.type_at(0).kind() else {
+            return false;
+        };
+        let outer = self.tcx.parent(assoc);
+        self.tcx.def_kind(outer) == hir::def::DefKind::Trait
+            && self.program.functions[&self.key]
+                .traits
+                .contains(&(outer, param.index))
+    }
+
+    // Blood traits have no associated constants. Represent a constant used
+    // through a bounded type parameter as a zero-argument trait operation,
+    // passing the implementing type explicitly at the call site.
+    pub(super) fn constant_operation(&mut self, id: DefId, e: &'tcx Expr<'tcx>) -> Code {
+        let tcx = self.tcx;
+        let const_trait = tcx
+            .trait_of_assoc(id)
+            .ok_or_else(|| format!("generic constant {}", tcx.def_path_str(id)))?;
+        let args = self.check.node_args(e.hir_id);
+        let self_ty = args
+            .iter()
+            .find_map(|arg| arg.as_type())
+            .ok_or_else(|| format!("generic constant {}", tcx.def_path_str(id)))?;
+        let function = &self.program.functions[&self.key];
+        let type_param = |param: ty::ParamTy| {
+            if param.name == rustc_span::kw::SelfUpper {
+                "BaSelf".into()
+            } else {
+                ident(param.name)
+            }
+        };
+        let implementor_index = match self_ty.kind() {
+            ty::Param(param) => Some(param.index),
+            ty::Alias(_, alias)
+                if let ty::AliasTyKind::Projection { .. } = alias.kind
+                    && let ty::Param(param) = alias.args.type_at(0).kind() =>
+            {
+                Some(param.index)
+            }
+            _ => None,
+        };
+        let (owner, projection, implementor) = match self_ty.kind() {
+            ty::Param(param) => {
+                if !function.traits.contains(&(const_trait, param.index)) {
+                    return Err(format!("generic constant {}", tcx.def_path_str(id)));
+                }
+                (const_trait, None, type_param(*param))
+            }
+            ty::Alias(_, alias)
+                if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                    && let ty::Param(param) = alias.args.type_at(0).kind() =>
+            {
+                let owner = tcx.parent(assoc);
+                if tcx.def_kind(owner) != hir::def::DefKind::Trait
+                    || !function.traits.contains(&(owner, param.index))
+                {
+                    return Err(format!("generic constant {}", tcx.def_path_str(id)));
+                }
+                let projection = projection_name(tcx, param.name, assoc);
+                if !function.projections.contains(&projection) {
+                    return Err(format!("generic constant {}", tcx.def_path_str(id)));
+                }
+                (owner, Some(assoc), type_param(*param))
+            }
+            _ => return Err(format!("generic constant {}", tcx.def_path_str(id))),
+        };
+        let raw_ty = tcx.type_of(id).instantiate(tcx, args).skip_normalization();
+        let output = match raw_ty.kind() {
+            ty::Param(param)
+                if param.name == rustc_span::kw::SelfUpper
+                    || Some(param.index) == implementor_index =>
+            {
+                if let Some(assoc) = projection {
+                    projection_name(tcx, "Self", assoc)
+                } else {
+                    "Self".into()
+                }
+            }
+            ty::Alias(_, alias)
+                if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                    && tcx.parent(assoc) == owner =>
+            {
+                projection_name(tcx, "Self", assoc)
+            }
+            ty::Param(_) => return Err(format!("generic constant type {}", raw_ty)),
+            _ => self
+                .program
+                .types
+                .in_trait(owner, |types| types.signature_type(raw_ty))?,
+        };
+        let constant = tcx.item_name(id).to_string();
+        let name = if let Some(assoc) = projection {
+            format!("{}_{constant}", snake_case(tcx.item_name(assoc).as_str()))
+        } else {
+            constant
+        };
+        self.operations.push(Operation {
+            owner,
+            method: id,
+            name: name.clone(),
+            declaration: format!("fn {name}() -> {output}"),
+            result: output,
+            arg_count: 0,
+            fallible: false,
+            constant: true,
+            projection,
+        });
+        let owner = trait_name(tcx, owner);
+        Ok(format!("{owner}.{name}<{implementor}>()"))
+    }
+
     pub(super) fn trait_operation(&mut self, e: &'tcx Expr<'tcx>, capture: bool) -> Option<Code> {
         let E::MethodCall(_, receiver, args, _) = e.kind else {
             return None;
         };
         let method = self.check.type_dependent_def_id(e.hir_id)?;
-        let tr = self.bound_trait(method, self.check.expr_ty(receiver))?;
+        let receiver_ty = self.check.expr_ty(receiver);
+        let tr = self.bound_trait(method, receiver_ty).or_else(|| {
+            self.tcx
+                .trait_of_assoc(method)
+                .filter(|_| self.projected_receiver(receiver_ty))
+        })?;
+        if let ty::Param(param) = receiver_ty.peel_refs().kind() {
+            let path = self.tcx.def_path_str(tr);
+            let wanted: &[rustc_span::Symbol] = match path.as_str() {
+                "core::cmp::PartialEq" | "std::cmp::PartialEq" => {
+                    &[rustc_span::sym::Eq, rustc_span::sym::Ord]
+                }
+                "core::cmp::PartialOrd"
+                | "std::cmp::PartialOrd"
+                | "core::cmp::Ord"
+                | "std::cmp::Ord" => &[rustc_span::sym::Ord],
+                _ => &[],
+            };
+            let native = !wanted.is_empty()
+                && self.tcx.param_env(self.id).caller_bounds().any(|clause| {
+                    let Some(bound) = clause.as_trait_clause() else {
+                        return false;
+                    };
+                    let tr = bound.skip_binder();
+                    matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                        && wanted
+                            .iter()
+                            .any(|item| self.tcx.is_diagnostic_item(*item, tr.def_id()))
+                });
+            if native {
+                return None;
+            }
+        }
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
         Some(self.call_operation(e, tr, method, &all, capture))
     }
@@ -106,6 +274,41 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let tcx = self.tcx;
         let site = self.check.node_args(e.hir_id);
+        let mut owner = tr;
+        let mut projection = None;
+        let mut projection_parameter = None;
+        let mut projection_implementor = None;
+        let mut projection_type = None;
+        let mut projection_outer_type = None;
+        let method_has_receiver = tcx
+            .opt_associated_item(method)
+            .is_some_and(|item| item.is_method());
+        if method_has_receiver
+            && let Some(receiver) = args.first()
+            && let ty::Alias(_, alias) = self.check.expr_ty(receiver).peel_refs().kind()
+            && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+            && let ty::Param(param) = alias.args.type_at(0).kind()
+        {
+            let outer = tcx.parent(assoc);
+            let function = &self.program.functions[&self.key];
+            if tcx.def_kind(outer) == hir::def::DefKind::Trait
+                && function.traits.contains(&(outer, param.index))
+            {
+                let name = projection_name(tcx, param.name, assoc);
+                if function.projections.contains(&name) {
+                    projection_type = Some(self.check.expr_ty(receiver).peel_refs());
+                    projection_outer_type = Some(alias.args.type_at(0));
+                    owner = outer;
+                    projection = Some(assoc);
+                    projection_parameter = Some(projection_name(tcx, "Self", assoc));
+                    projection_implementor = Some(if param.name == rustc_span::kw::SelfUpper {
+                        "BaSelf".into()
+                    } else {
+                        ident(param.name)
+                    });
+                }
+            }
+        }
         let parents = tcx.generics_of(tr).count();
         if site
             .iter()
@@ -114,8 +317,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("generic trait operation".into());
         }
-        let identity = ty::GenericArgs::identity_for_item(tcx, tr);
-        let mixed = tcx.mk_args_from_iter(identity.iter().chain(site.iter().skip(parents)));
+        let identity = ty::GenericArgs::identity_for_item(tcx, method);
+        let expected = tcx.generics_of(method).count();
+        let mixed = if site.len() == expected {
+            site
+        } else {
+            tcx.mk_args_from_iter(
+                identity
+                    .iter()
+                    .enumerate()
+                    .map(|(index, arg)| site.get(index).copied().unwrap_or(arg)),
+            )
+        };
         let sig = tcx
             .fn_sig(method)
             .instantiate(tcx, mixed)
@@ -145,10 +358,55 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut params = Vec::new();
         let mut values = Vec::new();
         let mut input_self = false;
-        for (index, (&arg, &ty)) in args.iter().zip(sig.inputs()).enumerate() {
+        if self.overwritten_argument(args) {
+            return Err("argument changed by a later argument".into());
+        }
+        let compound_assign = tcx.item_name(method).as_str().ends_with("_assign");
+        let mut lowered: Vec<Option<String>> = vec![None; args.len()];
+        if compound_assign && args.len() == 2 {
+            lowered[1] = Some(self.direct_value(args[1])?);
+            lowered[0] = Some(self.direct_value(args[0])?);
+        } else {
+            for (index, arg) in args.iter().enumerate() {
+                lowered[index] = Some(self.direct_value(arg)?);
+            }
+        }
+        let implementor = site
+            .iter()
+            .find_map(|arg| arg.as_type())
+            .map(|ty| ty.peel_refs());
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let normalize = |ty: Ty<'tcx>| {
+            tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
+                .unwrap_or(ty)
+        };
+        let owner_projection = |ty: Ty<'tcx>| {
+            if let ty::Alias(_, alias) = ty.peel_refs().kind()
+                && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                && tcx.parent(assoc) == owner
+                && (implementor
+                    .is_some_and(|implementor| alias.args.type_at(0).peel_refs() == implementor)
+                    || matches!(alias.args.type_at(0).peel_refs().kind(), ty::Param(param) if param.name == rustc_span::kw::SelfUpper))
+            {
+                return Some(projection_name(tcx, "Self", assoc));
+            }
+            None
+        };
+        for (index, (&arg, &raw_ty)) in args.iter().zip(sig.inputs()).enumerate() {
+            let ty = normalize(raw_ty);
             let place = matches!(arg.kind, E::Path(_) | E::Field(..));
-            let value = self.direct_value(arg)?;
-            let mapped = if ty.peel_refs() == this {
+            let value = lowered[index].clone().unwrap();
+            let self_input = implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
+            let mapped = if let Some(projection) = owner_projection(ty) {
+                projection
+            } else if projection_outer_type.is_some_and(|outer| ty.peel_refs() == outer) {
+                input_self = true;
+                "Self".into()
+            } else if projection_type.is_some_and(|projection| ty.peel_refs() == projection) {
+                projection_parameter.clone().unwrap()
+            } else if projection_parameter.is_some() && ty.peel_refs() == this {
+                projection_parameter.clone().unwrap()
+            } else if ty.peel_refs() == this || self_input {
                 input_self = true;
                 "Self".into()
             } else if nested_self(ty, this) {
@@ -172,10 +430,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             values.push(format!("{mode}{value}"));
         }
         let output = |ty: Ty<'tcx>| {
-            if ty.peel_refs() == this {
+            let ty = normalize(ty);
+            let self_output = implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
+            if let Some(projection) = owner_projection(ty) {
+                Ok(projection)
+            } else if projection_outer_type.is_some_and(|outer| ty.peel_refs() == outer) {
+                Ok("Self".into())
+            } else if projection_type.is_some_and(|projection| ty.peel_refs() == projection) {
+                Ok(projection_parameter.clone().unwrap())
+            } else if projection_parameter.is_some() && ty.peel_refs() == this {
+                Ok(projection_parameter.clone().unwrap())
+            } else if ty.peel_refs() == this || self_output {
                 Ok("Self".into())
             } else if nested_self(ty, this) {
                 Err("nested Self trait operation".into())
+            } else if ty.has_non_region_param() {
+                Err("generic trait operation".into())
             } else {
                 self.program
                     .types
@@ -200,40 +470,86 @@ impl<'tcx> Lower<'_, 'tcx> {
             output(sig.output())?
         };
         let output_self = self_type_token(&result);
-        if !input_self && !output_self {
+        if projection.is_none() && !input_self && !output_self {
             return Err("uninferable static trait operation".into());
         }
-        let suffix: String = site
+        // One type can implement an operator for several operands.
+        let receiver = site.iter().find_map(|arg| arg.as_type());
+        let operands = site
             .iter()
-            .skip(parents)
+            .take(parents)
+            .skip(1)
+            .filter(|arg| projection.is_some() && arg.as_type() != receiver);
+        let suffix: String = operands
+            .chain(site.iter().skip(parents))
             .filter(|arg| arg.as_region().is_none())
             .map(|arg| format!("_{arg}").replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
             .collect();
-        let name = format!("{}{suffix}", tcx.item_name(method));
-        let owner = trait_name(tcx, tr);
+        let method_name = tcx.item_name(method);
+        let name = if let Some(assoc) = projection {
+            format!(
+                "{}_{method_name}{suffix}",
+                snake_case(tcx.item_name(assoc).as_str())
+            )
+        } else {
+            format!("{method_name}{suffix}")
+        };
+        let owner_name = trait_name(tcx, owner);
         self.operations.push(Operation {
-            owner: tr,
+            owner,
             method,
             declaration: format!("fn {name}({}) -> {result}", params.join(", ")),
+            result: result.clone(),
             name: name.clone(),
             arg_count: args.len(),
             fallible: wrapper.is_some(),
+            constant: false,
+            projection,
         });
-        let mut call = format!("{owner}.{name}({})", values.join(", "));
-        if !input_self && output_self {
-            let implementor = self.program.functions[&self.key]
-                .traits
-                .iter()
-                .find(|(owner, _)| *owner == tr)
-                .and_then(|(_, index)| {
-                    let param = tcx.generics_of(self.id).param_at(*index as usize, tcx);
+        let static_implementor = if !input_self && output_self {
+            let output_ty = self.check.expr_ty(e).peel_refs();
+            match output_ty.kind() {
+                ty::Param(param)
+                    if self.program.functions[&self.key]
+                        .traits
+                        .contains(&(owner, param.index)) =>
+                {
                     Some(if param.name == rustc_span::kw::SelfUpper {
                         "BaSelf".into()
                     } else {
                         ident(param.name)
                     })
-                })
-                .ok_or("uninferable static trait operation")?;
+                }
+                ty::Param(_) => return Err("uninferable static trait operation".into()),
+                _ if !output_ty.has_non_region_param() => {
+                    Some(self.program.types.signature_type(output_ty)?)
+                }
+                _ => return Err("uninferable static trait operation".into()),
+            }
+        } else {
+            None
+        };
+        let compound_rhs = if compound_assign && args.len() == 2 {
+            let rhs = self.unique_local(format!("baCompound{}", e.hir_id.local_id.as_u32()));
+            values[1] = if values[1].starts_with("move ") {
+                format!("move {rhs}")
+            } else {
+                rhs.clone()
+            };
+            Some((rhs, lowered[1].clone().unwrap()))
+        } else {
+            None
+        };
+        let mut call =
+            if let Some(implementor) = projection_implementor.or(static_implementor.clone()) {
+                format!("{owner_name}.{name}<{implementor}>({})", values.join(", "))
+            } else {
+                format!("{owner_name}.{name}({})", values.join(", "))
+            };
+        if let Some((rhs, value)) = compound_rhs {
+            call = format!("{{ let {rhs} = {value}; {call} }}");
+        }
+        if let Some(implementor) = static_implementor {
             let local = self.unique_local(format!("baTrait{}", e.hir_id.local_id.as_u32()));
             let annotated = replace_self_type(&result, &implementor);
             call = format!("{{ let {local}: {annotated} = {call}; {local} }}");
