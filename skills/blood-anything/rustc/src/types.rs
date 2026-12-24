@@ -621,9 +621,10 @@ impl<'tcx> Types<'tcx> {
     pub fn error_needs_value(&self, ty: Ty<'tcx>) -> bool {
         ty.has_non_region_param()
             || ty.has_aliases()
-            || ty.walk().filter_map(|arg| arg.as_type()).any(|t| {
-                matches!(*t.kind(), ty::Ref(..)) && !shared_str(t)
-            })
+            || ty
+                .walk()
+                .filter_map(|arg| arg.as_type())
+                .any(|t| matches!(*t.kind(), ty::Ref(..)) && !shared_str(t))
     }
 
     pub fn borrowed(&self, ty: Ty<'tcx>) -> bool {

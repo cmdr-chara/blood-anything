@@ -1109,7 +1109,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.program.types.error_needs_value(error)
     }
 
-
     // Does this expression produce a std.Result value rather than riding a
     // fail channel? Type parameters and borrows force the value world; at
     // concrete instantiations the callee's mode decides.
@@ -3299,35 +3298,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         // in range it is the conversion, out of range it takes the failure
         // path. The TryFromIntError payload is unobservable, so the first
         // conversion of the chain must not read it.
-        let int_conversion_input = (|this: &mut Self| -> Result<Option<&'tcx Expr<'tcx>>, String> {
-            let Some((payload, _)) = result_parts(tcx, this.check.expr_ty(base)) else {
-                return Ok(None);
-            };
-            if !payload.is_integral() || crate::types::wide_int(payload) {
-                return Ok(None);
-            }
-            match base.kind {
-                E::MethodCall(conv, value, [], _)
-                    if conv.ident.name.as_str() == "try_into"
-                        && this
-                            .check
-                            .type_dependent_def_id(base.hir_id)
-                            .and_then(|callee| tcx.trait_of_assoc(callee))
-                            .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryInto, tr)) =>
-                {
-                    Ok(Some(value))
+        let int_conversion_input =
+            (|this: &mut Self| -> Result<Option<&'tcx Expr<'tcx>>, String> {
+                let Some((payload, _)) = result_parts(tcx, this.check.expr_ty(base)) else {
+                    return Ok(None);
+                };
+                if !payload.is_integral() || crate::types::wide_int(payload) {
+                    return Ok(None);
                 }
-                E::Call(fun, [value])
-                    if matches!(*this.check.expr_ty(fun).kind(), ty::FnDef(callee, _)
+                match base.kind {
+                    E::MethodCall(conv, value, [], _)
+                        if conv.ident.name.as_str() == "try_into"
+                            && this
+                                .check
+                                .type_dependent_def_id(base.hir_id)
+                                .and_then(|callee| tcx.trait_of_assoc(callee))
+                                .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryInto, tr)) =>
+                    {
+                        Ok(Some(value))
+                    }
+                    E::Call(fun, [value])
+                        if matches!(*this.check.expr_ty(fun).kind(), ty::FnDef(callee, _)
                         if tcx
                             .trait_of_assoc(callee)
                             .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryFrom, tr))) =>
-                {
-                    Ok(Some(value))
+                    {
+                        Ok(Some(value))
+                    }
+                    _ => Ok(None),
                 }
-                _ => Ok(None),
-            }
-        })(self)?;
+            })(self)?;
         if let Some(value) = int_conversion_input {
             let Some((payload, _)) = result_parts(tcx, self.check.expr_ty(base)) else {
                 return Err("map_err try conversion".into());
@@ -3383,7 +3383,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut last = operand.clone();
             for (depth, (conversion, converted_ty)) in conversions.iter().enumerate() {
                 let mut conversion_lines = Vec::new();
-                let code = self.map_err_conversion(conversion, *converted_ty, &operand, &mut conversion_lines)?;
+                let code = self.map_err_conversion(
+                    conversion,
+                    *converted_ty,
+                    &operand,
+                    &mut conversion_lines,
+                )?;
                 last = format!("baMeConv{suffix}x{depth}");
                 arm_lines.extend(conversion_lines);
                 arm_lines.push(format!("let {last} = {code}"));
@@ -3409,7 +3414,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut inline: Option<String> = None;
         for (depth, (conversion, converted_ty)) in conversions.iter().enumerate() {
             let mut conversion_lines = Vec::new();
-            let code = self.map_err_conversion(conversion, *converted_ty, &operand, &mut conversion_lines)?;
+            let code = self.map_err_conversion(
+                conversion,
+                *converted_ty,
+                &operand,
+                &mut conversion_lines,
+            )?;
             if conversions.len() == 1 && conversion_lines.is_empty() {
                 inline = Some(code);
                 break;

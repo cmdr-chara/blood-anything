@@ -699,15 +699,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::AliasTyKind::Projection { def_id } => Some((def_id, alias.args)),
                 _ => None,
             };
-            let projection_eq = |a: Ty<'tcx>, b: Ty<'tcx>| {
-                match (a.kind(), b.kind()) {
-                    (ty::Alias(_, x), ty::Alias(_, y)) => {
-                        alias_projection(x).is_some_and(|x| {
-                            alias_projection(y).is_some_and(|y| x == y)
-                        })
-                    }
-                    _ => false,
+            let projection_eq = |a: Ty<'tcx>, b: Ty<'tcx>| match (a.kind(), b.kind()) {
+                (ty::Alias(_, x), ty::Alias(_, y)) => {
+                    alias_projection(x).is_some_and(|x| alias_projection(y).is_some_and(|y| x == y))
                 }
+                _ => false,
             };
             let same = result_parts(tcx, own.output()).is_some_and(|(_, e)| {
                 let e = tcx.erase_and_anonymize_regions(e);
@@ -722,11 +718,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 error_value = true;
                 ty
             } else {
-            let name = self.program.functions[&self.key].error.clone();
-            let name = name.filter(|_| same).ok_or("trait operation error type")?;
-            let ty = format!("std.Result<{}, {name}>", output(value)?);
-            wrapper = Some(name);
-            ty
+                let name = self.program.functions[&self.key].error.clone();
+                let name = name.filter(|_| same).ok_or("trait operation error type")?;
+                let ty = format!("std.Result<{}, {name}>", output(value)?);
+                wrapper = Some(name);
+                ty
             }
         } else {
             if self.program.types.borrowed(sig.output()) {

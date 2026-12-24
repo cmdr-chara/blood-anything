@@ -1182,12 +1182,12 @@ impl<'tcx> Function<'tcx> {
                 value_result = Some(format!("std.Result<{vb}, {eb}>"));
                 self.error_value = true;
             } else {
-            let ty = types.blood(error)?;
-            let wrapper = format!("BaError{}", errors.len());
-            let wrapper = errors.entry(ty).or_insert(wrapper).clone();
-            self.error = Some(wrapper.clone());
-            self.effects.fails.insert(wrapper);
-            output = value;
+                let ty = types.blood(error)?;
+                let wrapper = format!("BaError{}", errors.len());
+                let wrapper = errors.entry(ty).or_insert(wrapper).clone();
+                self.error = Some(wrapper.clone());
+                self.effects.fails.insert(wrapper);
+                output = value;
             }
         }
         self.snapshot_text = self.error.is_none()
@@ -1285,10 +1285,7 @@ impl<'tcx> Function<'tcx> {
                     .iter()
                     .skip(1)
                     .any(|arg| match arg.as_type() {
-                        Some(ty) => {
-                            ty.has_non_region_param()
-                                && !matches!(ty.kind(), ty::Param(_))
-                        }
+                        Some(ty) => ty.has_non_region_param() && !matches!(ty.kind(), ty::Param(_)),
                         None => arg.as_region().is_none(),
                     })
                 || tcx.fn_trait_kind_from_def_id(owner).is_some()

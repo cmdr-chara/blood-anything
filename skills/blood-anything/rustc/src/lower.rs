@@ -5692,7 +5692,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         ),
                     ]));
                 }
-                if result_parts(self.tcx, ret).map(|pair| self.tcx.erase_and_anonymize_regions(pair.1))
+                if result_parts(self.tcx, ret)
+                    .map(|pair| self.tcx.erase_and_anonymize_regions(pair.1))
                     != Some(self.tcx.erase_and_anonymize_regions(error))
                 {
                     // `?` applies From::from to the error before propagating.
@@ -5753,14 +5754,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             .tcx
                             .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
                         {
-                            let value_world =
-                                self.expr_is_value_result(head)
-                                    || self.program.functions[&self.key].error_value;
+                            let value_world = self.expr_is_value_result(head)
+                                || self.program.functions[&self.key].error_value;
                             match inner.kind {
                                 PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
                                     if value_world {
-                                        self.bindings
-                                            .insert(key, self.local_name(key));
+                                        self.bindings.insert(key, self.local_name(key));
                                     } else {
                                         self.bindings
                                             .insert(key, format!("{}.value", self.local_name(key)));
