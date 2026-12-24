@@ -150,6 +150,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             ) => {
                 format!("{x}.{name}({y})")
             }
+            ("unchecked_add" | "unchecked_sub" | "unchecked_mul", [_]) => {
+                // Overflow is outside the Rust contract of these unsafe
+                // methods. Checked arithmetic is a valid refinement: every
+                // defined input is exact, while overflowing input traps.
+                let operator = match name {
+                    "unchecked_add" => "+",
+                    "unchecked_sub" => "-",
+                    _ => "*",
+                };
+                format!("({x} {operator} {y})")
+            }
             ("checked_add" | "checked_sub" | "checked_mul", [_]) => {
                 format!("(try {x}.{name}({y})).ok()")
             }

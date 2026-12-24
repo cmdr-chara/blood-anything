@@ -937,13 +937,12 @@ pub fn other(x: u32) -> u32 {
 }
 """)
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
-        self.assertCountEqual(report["verified_symbols"], ["bits", "wide", "read"])
-        self.assertEqual(report["verified_samples"], 96)
-        self.assertEqual(items["invalid"]["todo"], "call to std::intrinsics::transmute")
-        self.assertIn(
-            items["other"]["todo"],
-            ["call to std::ptr::read_volatile", "call to core::ptr::read_volatile"],
+        self.assertCountEqual(
+            report["verified_symbols"], ["bits", "wide", "read", "invalid", "other"]
         )
+        self.assertEqual(report["verified_samples"], 160)
+        self.assertIsNone(items["invalid"]["todo"])
+        self.assertIsNone(items["other"]["todo"])
 
     def test_owned_generic_vector_and_shared_variant(self):
         source = self.root / "buffer.rs"
@@ -4221,7 +4220,7 @@ pub fn local(n: u32) -> u32 {
 }
 pub fn side_effect(n: u32) -> u32 {
     let mut i = 0;
-    (unsafe { *A.get_unchecked({ i += 1; i }) }) + n
+    (unsafe { *A.get_unchecked({ i += 1; i }) }) ^ n
 }
 pub fn mixed(n: u32) -> u32 {
     unsafe { let x = std::ptr::read(&n); *A.get_unchecked((x % 4) as usize) }
@@ -4229,8 +4228,10 @@ pub fn mixed(n: u32) -> u32 {
 """)
         port = self.root / "port"
         report, items = self.translate(source, port, "--verify", "--edges")
-        self.assertCountEqual(report["verified_symbols"], ["safe", "scalar", "projected"])
-        for name in ["generic", "mutable", "local", "side_effect", "mixed"]:
+        self.assertCountEqual(
+            report["verified_symbols"], ["safe", "scalar", "projected", "local", "side_effect"]
+        )
+        for name in ["generic", "mutable", "mixed"]:
             self.assertTrue(items[name]["todo"])
         self.assertIsNone(items["at"]["todo"])
         # Only Blood runs the invalid index. Rust requires an in-bounds read.

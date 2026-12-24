@@ -427,7 +427,17 @@ cp benchmarks/typed_texts.rs "$probe/src/"
 } > "$probe/src/text_helpers.rs"
 
 # Private bodies guarded by assertion macros.
-cp benchmarks/typed_fmt.rs "$probe/src/"
+cp benchmarks/typed_fmt.rs benchmarks/typed_libm.rs "$probe/src/"
+{
+  echo 'use libm::{exp, expf};'
+  sed -n '/^fn combine_words(/,/^}/p' "$src/libm/libm/src/math/mod.rs"
+  for f in expo2 k_expo2 k_expo2f; do
+    echo "pub mod $f {"
+    echo 'use super::*;'
+    sed '/^use /d; /^#\[cfg_attr/d; s/^pub(crate) fn/pub fn/' "$src/libm/libm/src/math/$f.rs"
+    echo '}'
+  done
+} > "$probe/src/libm_private.rs"
 # Verbatim Display/fmt originals: conversion enums in full (self-contained),
 # error enums plus their Display impls, the serde expecting shims.
 alg="$src/Rust/src"

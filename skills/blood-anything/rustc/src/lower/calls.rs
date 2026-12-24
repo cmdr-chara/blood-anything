@@ -43,7 +43,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
-    pub(super) fn float_bit_transmute(
+    pub(super) fn bit_transmute(
         &self,
         e: &'tcx Expr<'tcx>,
     ) -> Option<(&'tcx Expr<'tcx>, Ty<'tcx>, Ty<'tcx>)> {
@@ -58,14 +58,92 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let source = self.check.expr_ty(arg);
         let dest = self.check.expr_ty(e);
-        let bit_pair = matches!(
+        let float_pair = matches!(
             (source.kind(), dest.kind()),
             (ty::Uint(ty::UintTy::U32), ty::Float(ty::FloatTy::F32))
                 | (ty::Float(ty::FloatTy::F32), ty::Uint(ty::UintTy::U32))
                 | (ty::Uint(ty::UintTy::U64), ty::Float(ty::FloatTy::F64))
                 | (ty::Float(ty::FloatTy::F64), ty::Uint(ty::UintTy::U64))
         );
-        bit_pair.then_some((arg, source, dest))
+        // rustc already proved equal sizes. Integral transmutes are therefore
+        // same-width integer rewrites, exactly like scalar casts.
+        let integer_pair = source.is_integral() && dest.is_integral();
+        (float_pair || integer_pair).then_some((arg, source, dest))
+    }
+
+    pub(super) fn direct_volatile_read(&self, e: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        let E::Call(fun, [arg]) = e.kind else {
+            return None;
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        if !matches!(
+            self.tcx.def_path_str(id).as_str(),
+            "core::ptr::read_volatile" | "std::ptr::read_volatile"
+        ) {
+            return None;
+        }
+        let E::AddrOf(_, _, place) = arg.kind else {
+            return None;
+        };
+        let mut place = place;
+        while let E::Use(inner, _) | E::DropTemps(inner) = place.kind {
+            place = inner;
+        }
+        // A borrowed operation is a fresh temporary that nothing else can write.
+        let private = match place.kind {
+            E::Path(ref path) => {
+                matches!(self.check.qpath_res(path, place.hir_id), Res::Local(_))
+            }
+            E::Binary(..) | E::Cast(..) | E::Lit(_) | E::Call(..) | E::MethodCall(..) => true,
+            E::Unary(op, _) => op != UnOp::Deref,
+            _ => false,
+        };
+        let ty = self.check.expr_ty(place);
+        if !private || !(ty.is_numeric() || ty.is_bool() || ty.is_char()) {
+            return None;
+        }
+        Some(place)
+    }
+
+    pub(super) fn inherent_slice_method(&self, id: DefId, names: &[&str]) -> bool {
+        !id.is_local()
+            && self.tcx.crate_name(id.krate).as_str() == "core"
+            && self.tcx.trait_of_assoc(id).is_none()
+            && names.contains(&self.tcx.item_name(id).as_str())
+            && self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                self.tcx
+                    .type_of(imp)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .is_slice()
+            })
+    }
+
+    pub(super) fn unchecked_slice_method(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+        mutable: bool,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let E::MethodCall(_, table, [index], _) = expr.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(expr.hir_id)?;
+        let name = if mutable {
+            "get_unchecked_mut"
+        } else {
+            "get_unchecked"
+        };
+        if !self.inherent_slice_method(id, &[name]) || !self.builtin_index(table, index) {
+            return None;
+        }
+        let adjusted = self.check.expr_ty_adjusted(table);
+        let mutable_receiver = matches!(adjusted.kind(), ty::Ref(_, _, hir::Mutability::Mut));
+        if mutable != mutable_receiver {
+            return None;
+        }
+        Some((table, index))
     }
 
     pub(super) fn checked_slice_read(
@@ -75,6 +153,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Unary(UnOp::Deref, unwrap) = e.kind else {
             return None;
         };
+        if let Some((table, index)) = self
+            .unchecked_slice_method(unwrap, false)
+            .or_else(|| self.unchecked_slice_method(unwrap, true))
+        {
+            let element = self.check.expr_ty(e);
+            return (self.plain_copy_data(element) && !self.program.types.borrowed(element))
+                .then_some((table, index));
+        }
         let E::MethodCall(_, option, [], _) = unwrap.kind else {
             return None;
         };
@@ -798,7 +884,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok("{ assert false }".into());
         }
-        if let Some((arg, source, dest)) = self.float_bit_transmute(e) {
+        if let Some(place) = self.direct_volatile_read(e) {
+            return self.expr(place);
+        }
+        if let Some((arg, source, dest)) = self.bit_transmute(e) {
+            if source.is_integral() && dest.is_integral() {
+                return self.scalar_conversion(arg, dest);
+            }
             let value = self.expr(arg)?;
             return Ok(if source.is_floating_point() {
                 format!("({value}).to_bits()")

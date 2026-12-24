@@ -106,6 +106,15 @@ pub fn volatile_read(x: f64) -> f64 {
     unsafe { core::ptr::read_volatile(&x) }
 }
 
+pub fn volatile_expression(x: f64) -> f64 {
+    unsafe { core::ptr::read_volatile(&(x + 1.0)) }
+}
+
+pub fn volatile_index(x: f64) -> f64 {
+    let xs = [x, 1.0];
+    unsafe { core::ptr::read_volatile(&xs[(x as usize) % 2]) }
+}
+
 pub fn raw_dereference(x: u64) -> u64 {
     unsafe { *(&x as *const u64) }
 }
@@ -119,14 +128,19 @@ pub fn raw_dereference(x: u64) -> u64 {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["unsafe_arithmetic", "sqrt32", "sqrt64"]:
+            exact = ["unsafe_arithmetic", "sqrt32", "sqrt64", "volatile_read", "volatile_expression"]
+            for name in exact:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(
-                report["verified_symbols"], ["unsafe_arithmetic", "sqrt32", "sqrt64"]
+                report["verified_symbols"], exact
             )
-            self.assertEqual(report["verified_samples"], 192)
+            self.assertEqual(report["verified_samples"], 320)
             self.assertEqual(items["wrong_instruction"]["todo"], "unsupported inline assembly")
             self.assertEqual(items["impure_sqrt"]["todo"], "unsupported inline assembly")
             self.assertEqual(items["computed_place"]["todo"], "unsupported inline assembly")
-            self.assertIn(items["volatile_read"]["todo"], ["call to core::ptr::read_volatile", "call to std::ptr::read_volatile"])
+            for name in ["volatile_index"]:
+                self.assertIn(
+                    items[name]["todo"],
+                    ["call to core::ptr::read_volatile", "call to std::ptr::read_volatile"],
+                )
             self.assertIsNotNone(items["raw_dereference"]["todo"])

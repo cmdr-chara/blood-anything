@@ -934,6 +934,79 @@ mod forest {
         }
         println!("}}");
     }
+
+    fn emit_state(prefix: &str, f: &DisjointSetForest) {
+        println!("    assert {prefix}.count == {}", f.count);
+        println!("    assert {prefix}.parent.len() == {}", f.parent.len());
+        println!("    assert {prefix}.tree_size.len() == {}", f.tree_size.len());
+        for (i, (p, size)) in f.parent.iter().zip(&f.tree_size).enumerate() {
+            println!("    assert {prefix}.parent[{i}] == {p} && {prefix}.tree_size[{i}] == {size}");
+        }
+    }
+
+    pub fn operations() {
+        println!("test \"Union find root compression\" {{");
+        for (case, count, parent, tree_size, at) in [
+            (0, 4, vec![1usize, 3, 2, 3], vec![1usize, 2, 1, 3], 0usize),
+            (
+                1,
+                8,
+                vec![1usize, 3, 1, 3, 4, 4, 5, 4],
+                vec![1usize, 3, 1, 4, 4, 2, 1, 1],
+                0,
+            ),
+            (
+                2,
+                8,
+                vec![1usize, 3, 1, 3, 4, 4, 5, 4],
+                vec![1usize, 3, 1, 4, 4, 2, 1, 1],
+                6,
+            ),
+        ] {
+            let mut f = DisjointSetForest { count, parent, tree_size };
+            println!(
+                "    let f{case} = DisjointSetForest {{ count: {count}, parent: {:?}, tree_size: {:?} }}",
+                f.parent, f.tree_size
+            );
+            let root = f.root(at);
+            println!(
+                "    assert union_find__DisjointSetForest_root(mut f{case}, {at}) == {root}"
+            );
+            emit_state(&format!("f{case}"), &f);
+        }
+        println!("}}");
+
+        println!("test \"Union find operation sequences\" {{");
+        for case in 0usize..5 {
+            let count = 6 + (case % 3);
+            let mut f = DisjointSetForest::new(count);
+            println!("    let s{case} = union_find__DisjointSetForest_new({count})");
+            for step in 0usize..15 {
+                let i = (step * 2 + case) % count;
+                let j = (step * 3 + case * 2 + 1) % count;
+                match step % 3 {
+                    0 => {
+                        f.union(i, j);
+                        println!("    union_find__DisjointSetForest_union(mut s{case}, {i}, {j})");
+                    }
+                    1 => {
+                        let expected = f.root(i);
+                        println!(
+                            "    assert union_find__DisjointSetForest_root(mut s{case}, {i}) == {expected}"
+                        );
+                    }
+                    _ => {
+                        let expected = f.find(i, j);
+                        println!(
+                            "    assert union_find__DisjointSetForest_find(mut s{case}, {i}, {j}) == {expected}"
+                        );
+                    }
+                }
+            }
+            emit_state(&format!("s{case}"), &f);
+        }
+        println!("}}");
+    }
 }
 
 #[allow(dead_code)]
@@ -2144,6 +2217,40 @@ fn floats() {
         println!("    assert f64_narrow(f64.from_bits({bits})).to_bits() == {narrow}");
     }
     println!("}}");
+    println!("test \"expm1 edge bits\" {{");
+    for bits in [
+        0u64,
+        0x8000_0000_0000_0000,
+        1,
+        0x000f_ffff_ffff_ffff,
+        0x0010_0000_0000_0000,
+        0x3c90_0000_0000_0000,
+        0x3ff0_0000_0000_0000,
+        0xbff0_0000_0000_0000,
+        0x4050_0000_0000_0000,
+        0xc050_0000_0000_0000,
+        0x7fef_ffff_ffff_ffff,
+        0xffef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0x7ff8_0000_0000_0001,
+        0x7ff0_0000_0000_0001,
+    ] {
+        let x = f64::from_bits(bits);
+        for (name, result) in [
+            ("expm1", libm::expm1(x)),
+            (
+                "libm_helper__Libm_f64__expm1",
+                libm::Libm::<f64>::expm1(x),
+            ),
+        ] {
+            println!(
+                "    assert {name}(f64.from_bits({bits})).to_bits() == {}",
+                result.to_bits()
+            );
+        }
+    }
+    println!("}}");
     sqrt_chain();
 }
 
@@ -3057,6 +3164,8 @@ mod typed_fmt;
 mod typed_errors;
 mod typed_floats;
 mod typed_kernels;
+mod libm_private;
+mod typed_libm;
 mod typed_patterns;
 mod typed_searches;
 mod typed_texts;
@@ -4553,6 +4662,7 @@ fn main() {
             lookup_tables();
             points();
             forest::constructors();
+            forest::operations();
             imageproc_borrow_snapshots();
         }
         Some("image") => {
@@ -4673,6 +4783,7 @@ fn main() {
             hex_float_parser();
             integers();
             typed_kernels::libm();
+            typed_libm::libm();
             typed_asserts::libm();
             typed_kernels::wide();
             typed_traits::libm_trait_defaults();
