@@ -514,7 +514,7 @@ impl MutableData {
             "pub fn ImageData_flat_u8(this: ImageData) -> Option<Flat<Vec<u8>>>",
             blood,
         )
-        self.assertIn("samples: (pixels_ba11).clone()", blood)
+        self.assertIn("samples: ((pixels_ba11)[..]).to_vec()", blood)
 
     def test_composite_snapshots_copy_received_references(self):
         source = self.root / "received_references.rs"
@@ -534,3 +534,131 @@ pub fn run_twice(x: i32) -> i32 { let w = make(x); let p = twice(&w); mix(p.0) ^
         report, items = self.translate(source, self.root / "port", "--verify", "--edges", "--count", "20")
         self.assertEqual([name for name, item in items.items() if item["todo"]], [])
         self.assertEqual(report["verified_samples"], 80)
+
+    def test_generic_snapshot_consumers(self):
+        source = self.root / "generic_snapshot_consumers.rs"
+        source.write_text(r'''
+use core::cell::Cell;
+pub struct Flat<B> { pub b: B, pub n: u32 }
+pub struct Mix<'a, B> { pub b: B, pub extra: &'a [i32] }
+fn make<'a>(xs: &'a [i32]) -> Flat<&'a [i32]> { Flat { b: xs, n: 1 } }
+fn makev<'a>(v: &'a Vec<i32>) -> Flat<&'a [i32]> { Flat { b: v, n: 1 } }
+fn maker<'a>(xs: &'a &'a [i32]) -> Flat<&'a &'a [i32]> { Flat { b: xs, n: 1 } }
+fn mix_use<'a>(xs: &'a [i32], ys: &'a [i32]) -> Mix<'a, &'a [i32]> { Mix { b: xs, extra: ys } }
+fn ident<'a>(f: Flat<&'a [i32]>) -> Flat<&'a [i32]> { f }
+fn rewrap(f: Flat<&[i32]>) -> Flat<&[i32]> { Flat { b: f.b, n: 2 } }
+fn use_f(f: Flat<&[i32]>) -> usize { f.b.len() }
+fn use_static(f: Flat<&'static [i32]>) -> usize { f.b.len() }
+fn use_r(f: &Flat<&[i32]>) -> usize { f.b.len() }
+fn slice_use(f: Flat<&[i32]>) -> i32 { f.b[1] }
+fn local_use(xs: &[i32]) -> usize { let f: Flat<&[i32]> = Flat { b: xs, n: 1 }; f.b.len() }
+fn use_mut(f: Flat<&mut [i32]>) -> usize { f.b.len() }
+fn use_cell(f: Flat<&Cell<u32>>) -> u32 { f.b.get() }
+fn use_nested(f: Flat<(&[i32], u32)>) -> usize { f.b.0.len() }
+pub fn run_f(n: i32) -> i32 { use_f(make(&[n, 2, 3])) as i32 ^ (n * 0) }
+pub fn run_r(n: i32) -> i32 { use_r(&make(&[n, 4, 5])) as i32 ^ (n * 0) }
+pub fn run_slice(n: i32) -> i32 { slice_use(make(&[n, 6, 7])) ^ (n * 0) }
+pub fn run_local(n: i32) -> i32 { local_use(&[n, 8, 9]) as i32 ^ (n * 0) }
+pub fn run_identity(n: i32) -> i32 { ident(make(&[n, 10, 11])).b[1] ^ (n * 0) }
+pub fn run_vector(n: i32) -> i32 { let v = vec![n, 12, 13]; makev(&v).b[1] ^ (n * 0) }
+pub fn run_mixed(n: i32) -> i32 { mix_use(&[n, 14], &[15, 16]).extra[1] ^ (n * 0) }
+pub fn run_static(n: i32) -> i32 { use_static(Flat { b: &[1, 2], n: 1 }) as i32 ^ (n * 0) }
+pub fn run_reborrow(n: i32) -> i32 { let xs = [n, 17, 18]; let sl: &[i32] = &xs; maker(&sl).b[1] ^ (n * 0) }
+pub fn run_rewrap(n: i32) -> i32 { rewrap(make(&[n, 19, 20])).b[1] ^ (n * 0) }
+''')
+        report, items = self.translate(
+            source,
+            self.root / "port",
+            "--verify",
+            "--edges",
+            "--count",
+            "4",
+        )
+        self.assertEqual(report["verified_samples"], 40)
+        self.assertCountEqual(
+            report["verified_symbols"],
+            [
+                "run_f",
+                "run_r",
+                "run_slice",
+                "run_local",
+                "run_identity",
+                "run_vector",
+                "run_mixed",
+                "run_static",
+                "run_reborrow",
+                "run_rewrap",
+            ],
+        )
+        for name in [
+            "make",
+            "makev",
+            "maker",
+            "mix_use",
+            "ident",
+            "rewrap",
+            "use_f",
+            "use_static",
+            "use_r",
+            "slice_use",
+            "local_use",
+        ]:
+            self.assertIsNone(items[name]["todo"])
+        self.assertEqual(items["use_mut"]["todo"], "borrowed generic argument &mut [i32]")
+        self.assertEqual(
+            items["use_cell"]["todo"],
+            "borrowed generic argument &std::cell::Cell<u32>",
+        )
+        self.assertEqual(
+            items["use_nested"]["todo"],
+            "borrowed generic argument (&[i32], u32)",
+        )
+        blood = (self.root / "port/port.blood").read_text()
+        blood += (self.root / "port/module.blood").read_text()
+        self.assertIn("priv fn use_f(move f: Flat<Vec<i32>>) -> u64", blood)
+        self.assertIn("priv fn use_r(f: Flat<Vec<i32>>) -> u64", blood)
+        self.assertIn("b: ((xs)[..]).to_vec()", blood)
+        self.assertIn("b: ((v)[..]).to_vec()", blood)
+        self.assertIn("b: ((xs)[..]).to_vec()", blood)
+        self.assertIn("extra: (ys).clone()", blood)
+        self.assertIn("b: ((f.b)[..]).to_vec()", blood)
+
+    def test_plain_struct_reference_snapshots(self):
+        source = self.root / "plain_struct_reference_snapshots.rs"
+        source.write_text(r'''
+use core::cell::Cell;
+pub struct W { pub x: Vec<i32> }
+pub struct Q<'a> { pub w: &'a W }
+pub struct QM<'a> { pub w: &'a mut W }
+pub struct QC<'a> { pub w: &'a Cell<u32> }
+#[derive(Copy, Clone)]
+pub struct CopyQ<'a> { pub w: &'a W }
+fn makeq<'a>(w: &'a W) -> Q<'a> { Q { w } }
+fn idq<'a>(q: Q<'a>) -> Q<'a> { q }
+fn useq(q: Q<'_>) -> i32 { q.w.x[0] }
+fn useqr(q: &Q<'_>) -> i32 { q.w.x[0] }
+fn localq(w: &W) -> i32 { let q: Q<'_> = Q { w }; q.w.x[0] }
+fn mutq<'a>(w: &'a mut W) -> QM<'a> { QM { w } }
+fn cellq<'a>(w: &'a Cell<u32>) -> QC<'a> { QC { w } }
+fn copyq<'a>(w: &'a W) -> CopyQ<'a> { CopyQ { w } }
+pub fn run_q(n: i32) -> i32 { let w = W { x: vec![n, 2] }; useq(idq(makeq(&w))) ^ useqr(&makeq(&w)) ^ localq(&w) }
+''')
+        report, items = self.translate(
+            source,
+            self.root / "port",
+            "--verify",
+            "--edges",
+            "--count",
+            "4",
+        )
+        self.assertEqual(report["verified_samples"], 4)
+        self.assertEqual(report["verified_symbols"], ["run_q"])
+        for name in ["makeq", "idq", "useq", "useqr", "localq"]:
+            self.assertIsNone(items[name]["todo"])
+        self.assertEqual(items["mutq"]["todo"], "unsupported item QM")
+        self.assertEqual(items["cellq"]["todo"], "unsupported item QC")
+        self.assertEqual(items["copyq"]["todo"], "unsupported item CopyQ")
+        blood = (self.root / "port/port.blood").read_text()
+        blood += (self.root / "port/module.blood").read_text()
+        self.assertIn("pub struct Q { w: W }", blood)
+        self.assertIn("w: (w).clone()", blood)

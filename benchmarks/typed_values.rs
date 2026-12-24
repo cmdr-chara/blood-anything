@@ -5,7 +5,159 @@ use serde_core::ser::{
 };
 use serde_json::{Map, Number, Value, value::Serializer as Encoder};
 
+mod type_original {
+    use core::fmt::{self, Display};
+    use serde_json::Value;
+    include!("json_type_original.rs");
+}
+
 const MAP: &str = "map__Map_alloc__string__String__value__Value__";
+
+fn type_display_snapshots() {
+    let cases = [
+        (Value::Null, "Value.Null"),
+        (Value::Bool(true), "Value.Bool { field0: true }"),
+        (
+            Value::from(-7),
+            "Value.Number { field0: number__Number_from_9(-7) }",
+        ),
+        (Value::from("é"), "Value.String { field0: \"é\" }"),
+        (Value::Array(vec![]), "Value.Array { field0: [] }"),
+        (
+            Value::Object(Map::new()),
+            "Value.Object { field0: Map<str, Value> { map: [] } }",
+        ),
+    ];
+    println!("test \"JSON index type display snapshots\" {{");
+    for (value, input) in cases {
+        let expected = format!("{}", type_original::Type(&value));
+        println!(
+            "    assert value__index__Type__a__fmt(Type {{ field0: {input} }}) == {expected:?}"
+        );
+    }
+    println!("}}");
+}
+
+fn unexpected_snapshots() {
+    fn invalid_kind(error: &str) -> &'static str {
+        if error.starts_with("invalid type: null") {
+            "unit"
+        } else if error.starts_with("invalid type: boolean") {
+            "bool"
+        } else if error.starts_with("invalid type: integer `-") {
+            "signed"
+        } else if error.starts_with("invalid type: integer `") {
+            "unsigned"
+        } else if error.starts_with("invalid type: floating point") {
+            "float"
+        } else if error.starts_with("invalid type: string") {
+            "str"
+        } else if error.starts_with("invalid type: sequence") {
+            "seq"
+        } else if error.starts_with("invalid type: map") {
+            "map"
+        } else {
+            panic!("unclassified invalid-type error: {error}")
+        }
+    }
+
+    fn quoted_payload(error: &str) -> &str {
+        error.split('`').nth(1).unwrap_or_else(|| panic!("missing payload in {error}"))
+    }
+
+    fn string_payload(error: &str) -> &str {
+        error
+            .split_once("string \"")
+            .and_then(|(_, rest)| rest.rsplit_once('\"'))
+            .map(|(text, _)| text)
+            .unwrap_or_else(|| panic!("missing string payload in {error}"))
+    }
+
+    println!("test \"JSON unexpected reference snapshots\" {{");
+    let numbers = [
+        (
+            Number::from(7u64),
+            "number__Number_from_5(7)",
+            "unsigned",
+            7.0,
+        ),
+        (
+            Number::from(-7i64),
+            "number__Number_from_10(-7)",
+            "signed",
+            -7.0,
+        ),
+        (
+            Number::from_f64(1.5f64).unwrap(),
+            "Number { n: N.Float { field0: 1.5f64 } }",
+            "float",
+            1.5,
+        ),
+    ];
+    for (index, (number, input, expected_kind, expected_value)) in numbers.iter().enumerate() {
+        let error = serde_json::from_value::<bool>(Value::Number(number.clone()))
+            .unwrap_err()
+            .to_string();
+        assert_eq!(invalid_kind(&error), *expected_kind);
+        assert_eq!(quoted_payload(&error).parse::<f64>().unwrap(), *expected_value);
+        println!("    let un{index} = number__Number_unexpected({input})");
+        match *expected_kind {
+            "unsigned" => println!("    assert match un{index} {{ .Unsigned {{ field0: x }} => x == 7, _ => false }}"),
+            "signed" => println!("    assert match un{index} {{ .Signed {{ field0: x }} => x == (-7), _ => false }}"),
+            "float" => println!("    assert match un{index} {{ .Float {{ field0: x }} => x == {expected_value}f64, _ => false }}"),
+            _ => unreachable!(),
+        }
+    }
+
+    let values = [
+        (Value::Null, "Value.Null", "unit", ""),
+        (Value::Bool(true), "Value.Bool { field0: true }", "bool", ""),
+        (
+            Value::Number(Number::from(-7i64)),
+            "Value.Number { field0: number__Number_from_10(-7) }",
+            "signed",
+            "",
+        ),
+        (
+            Value::from("é"),
+            "Value.String { field0: \"é\" }",
+            "str",
+            "é",
+        ),
+        (Value::Array(vec![]), "Value.Array { field0: [] }", "seq", ""),
+        (
+            Value::Object(Map::new()),
+            "Value.Object { field0: Map<str, Value> { map: [] } }",
+            "map",
+            "",
+        ),
+    ];
+    for (index, (value, input, expected_kind, expected_text)) in values.iter().enumerate() {
+        let error = if value.is_boolean() {
+            serde_json::from_value::<u8>(value.clone()).unwrap_err().to_string()
+        } else {
+            serde_json::from_value::<bool>(value.clone()).unwrap_err().to_string()
+        };
+        assert_eq!(invalid_kind(&error), *expected_kind);
+        if *expected_kind == "str" {
+            assert_eq!(string_payload(&error), *expected_text);
+        }
+        if *expected_kind == "signed" {
+            assert_eq!(quoted_payload(&error), "-7");
+        }
+        println!("    let uv{index} = value__Value_unexpected({input})");
+        match *expected_kind {
+            "unit" => println!("    assert match uv{index} {{ .Unit => true, _ => false }}"),
+            "bool" => println!("    assert match uv{index} {{ .Bool {{ field0: x }} => x, _ => false }}"),
+            "signed" => println!("    assert match uv{index} {{ .Signed {{ field0: x }} => x == (-7), _ => false }}"),
+            "str" => println!("    assert match uv{index} {{ .Str {{ field0: x }} => x == {expected_text:?}, _ => false }}"),
+            "seq" => println!("    assert match uv{index} {{ .Seq => true, _ => false }}"),
+            "map" => println!("    assert match uv{index} {{ .Map => true, _ => false }}"),
+            _ => unreachable!(),
+        }
+    }
+    println!("}}");
+}
 
 fn accessors(i: usize, value: Value, input: &str) {
     println!("test \"JSON accessors {i}\" {{");
@@ -441,6 +593,8 @@ fn variants() {
 }
 
 pub fn compare() {
+    type_display_snapshots();
+    unexpected_snapshots();
     let cases = [
         (Value::Null, "Value.Null"),
         (Value::Bool(true), "Value.Bool { field0: true }"),

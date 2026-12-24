@@ -1025,6 +1025,68 @@ impl<'tcx> Lower<'_, 'tcx> {
         // so an assertion that can never fall through is the exact behavior:
         // reaching it crashes both sides. The trailing value is dead code
         // that only satisfies Blood typing.
+        // mem::swap on two exclusive places: exact because Rust's &mut
+        // no-alias guarantee means temporaries cannot observe either write.
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::mem::swap" | "std::mem::swap"
+        ) && let [left, right] = args
+        {
+            let mut lines = Vec::new();
+            let Some(lplace) = self.exclusive_place(left, &mut lines)? else {
+                return Err("swap of a non-place".into());
+            };
+            let Some(rplace) = self.exclusive_place(right, &mut lines)? else {
+                return Err("swap of a non-place".into());
+            };
+            if lplace == rplace {
+                return Err("swap of the same place".into());
+            }
+            let suffix = e.hir_id.local_id.as_u32();
+            let tmp = self.unique_local(format!("baSwap{suffix}"));
+            lines.push(format!("let {tmp} = {lplace}"));
+            lines.push(format!("{lplace} = {rplace}"));
+            lines.push(format!("{rplace} = {tmp}"));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
+        // size_of is a compile-time constant for concrete types.
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::mem::size_of" | "std::mem::size_of"
+        ) && args.is_empty()
+        {
+            let target = generic_args
+                .skip_binder()
+                .get(0)
+                .and_then(|a| a.as_type())
+                .ok_or("size_of without type")?;
+            if target.has_non_region_param() {
+                return Err("size_of of a generic type".into());
+            }
+            let bytes: u64 = match target.kind() {
+                ty::Bool => 1,
+                ty::Char => 4,
+                ty::Int(kind) => match kind {
+                    ty::IntTy::I8 => 1,
+                    ty::IntTy::I16 => 2,
+                    ty::IntTy::I32 => 4,
+                    ty::IntTy::I64 | ty::IntTy::Isize => 8,
+                    ty::IntTy::I128 => 16,
+                },
+                ty::Uint(kind) => match kind {
+                    ty::UintTy::U8 => 1,
+                    ty::UintTy::U16 => 2,
+                    ty::UintTy::U32 => 4,
+                    ty::UintTy::U64 | ty::UintTy::Usize => 8,
+                    ty::UintTy::U128 => 16,
+                },
+                ty::Float(ty::FloatTy::F32) => 4,
+                ty::Float(ty::FloatTy::F64) => 8,
+                _ => return Err("size_of of a non-scalar type".into()),
+            };
+            return Ok(format!("{bytes}u64"));
+        }
         if matches!(
             tcx.def_path_str(id).as_str(),
             "core::panicking::panic" | "std::rt::panic"
@@ -1391,6 +1453,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(value) = self.derived_default(self.check.expr_ty(e))
         {
             return Ok(value);
+        }
+        // <String as From<&str>>::from is exactly a text copy: the impl in
+        // alloc clones the bytes. Both std and alloc spellings appear.
+        // The call resolves to the trait method, so the implementing type
+        // is the first generic argument. For String the only impl in scope
+        // is alloc's, which copies the bytes exactly.
+        if let [source] = args
+            && tcx.item_name(id).as_str() == "from"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::From, tr))
+            && let Some(self_ty) = generic_args.skip_binder().get(0).and_then(|a| a.as_type())
+            && self_ty
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+            && self.check.expr_ty(source).peel_refs().is_str()
+        {
+            return Ok(format!("({}).clone()", self.expr(source)?));
         }
         if !id.is_local()
             && tcx.item_name(id).as_str() == "new"
@@ -2311,6 +2391,52 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ),
             ]));
         }
+        // Result::unwrap/expect are exact through the existing Option
+        // machinery: `(try r).ok()` keeps the success payload and drops the
+        // error, which unwrap only ever uses for the unobservable panic
+        // message. The expect message is an argument evaluated before the
+        // call, so it is materialized first; a literal has no effects and
+        // the evaluation is omitted for those, matching the exactness of
+        // the Option expect path below. Only fallible calls can capture;
+        // a stored Result stays TODO.
+        if matches!(name, "unwrap" | "expect")
+            && args.len() == usize::from(name == "expect")
+            && result_parts(tcx, ty).is_some()
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "core"
+        {
+            let value = (|| -> Result<String, String> {
+                // Evaluation order is exact: the receiver first, then the
+                // expect message, then the match. A literal message has no
+                // effects and needs no evaluation.
+                let captured = self.capture_result(receiver)?;
+                let Some((payload, _)) = result_parts(tcx, ty) else {
+                    return Err("not a Result".into());
+                };
+                let expect_message = name == "expect" && !matches!(args[0].kind, E::Lit(_));
+                if !expect_message {
+                    return self.unwrap_option(payload, &format!("({captured}).ok()"));
+                }
+                let suffix = e.hir_id.local_id.as_u32();
+                let held = self.unique_local(format!("baExpectHeld{suffix}"));
+                let msg = self.unique_local(format!("baExpectMsg{suffix}"));
+                let message = self.expr(&args[0])?;
+                let inner = self.unwrap_option(payload, &format!("({held}).ok()"))?;
+                let inner = inner
+                    .strip_prefix('(')
+                    .and_then(|x| x.strip_suffix(')'))
+                    .unwrap_or(&inner)
+                    .to_string();
+                Ok(block(&[
+                    format!("let {held} = {captured}"),
+                    format!("let {msg} = {message}"),
+                    inner,
+                ]))
+            })();
+            if let Ok(code) = value {
+                return Ok(code);
+            }
+        }
         if name == "ok"
             && result_parts(tcx, ty).is_some()
             && let E::Call(fun, [key]) = receiver.kind
@@ -2764,6 +2890,113 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!(
                 "while {place}.len() > {keep} {{ let {gone}: bool = (try {place}.pop()).is_ok() }}"
             ));
+            return Ok(block(&lines));
+        }
+        // Vec::pop is exactly `(try v.pop()).ok()`: both fail empty and
+        // yield the last element otherwise, and the error carries no
+        // observable payload. The receiver must be an exclusive place so
+        // the mutation lands on the original vector.
+        if vector
+            && name == "pop"
+            && args.is_empty()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("pop of a non-place".into());
+            };
+            let target = self.check.expr_ty(e);
+            if self.program.types.borrowed(target) {
+                return Err("pop of a borrowed element".into());
+            }
+            lines.push(format!("(try {place}.pop()).ok()"));
+            if lines.len() == 1 {
+                return Ok(lines.pop().unwrap());
+            }
+            return Ok(block(&lines));
+        }
+        // slice::sort on primitive elements: equal elements are
+        // indistinguishable, so stability is unobservable and any correct
+        // sort is exact.
+        if name == "sort"
+            && args.is_empty()
+            && !id.is_local()
+            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc")
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.item_name(id).as_str() == "sort"
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                tcx.type_of(imp)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .is_slice()
+            })
+            && let Some(elem) = match self.check.expr_ty(receiver).peel_refs().kind() {
+                ty::Slice(elem) => Some(*elem),
+                ty::Array(elem, _) => Some(*elem),
+                ty::Adt(def, params)
+                    if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) =>
+                {
+                    Some(params.type_at(0))
+                }
+                _ => None,
+            }
+        {
+            let scalar = elem.is_numeric() && !wide_int(elem)
+                || elem.is_bool()
+                || elem.is_char()
+                || elem.is_str();
+            if !scalar {
+                return Err("sort of a non-scalar element".into());
+            }
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("sort of a non-place".into());
+            };
+            lines.push(format!("{place}.sort()"));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
+        // copy_from_slice: exact length check then elementwise copy. Both
+        // sides panic on a length mismatch before writing anything.
+        if name == "copy_from_slice"
+            && let [source] = args
+            && self.inherent_slice_method(id, &["copy_from_slice"])
+        {
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("copy_from_slice of a non-place".into());
+            };
+            let suffix = e.hir_id.local_id.as_u32();
+            let src = self.unique_local(format!("baCopySrc{suffix}"));
+            let at = self.unique_local(format!("baCopyAt{suffix}"));
+            let source_ty = self.check.expr_ty(source).peel_refs();
+            let elem = match source_ty.kind() {
+                ty::Slice(elem) => *elem,
+                ty::Array(elem, _) => *elem,
+                _ => return Err("copy_from_slice source".into()),
+            };
+            if !elem.is_numeric() && !elem.is_bool() && !elem.is_char() || wide_int(elem) {
+                return Err("copy_from_slice element".into());
+            }
+            let mut source_expr = source;
+            while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) =
+                source_expr.kind
+            {
+                source_expr = inner;
+            }
+            if let E::Index(base, index, _) = source_expr.kind
+                && self.range_full(index)
+            {
+                source_expr = base;
+            }
+            lines.push(format!("let {src} = {}", self.expr(source_expr)?));
+            lines.push(format!("assert {src}.len() == {place}.len()"));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {src}.len() {{ {place}[{at}] = {src}[{at}].clone(); {at} = {at} + 1 }}"
+            ));
+            lines.push("()".into());
             return Ok(block(&lines));
         }
         if name == "sort_by_key"

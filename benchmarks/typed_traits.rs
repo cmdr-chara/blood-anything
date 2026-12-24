@@ -34,8 +34,9 @@ impl GenericImageView for TestView {
         (self.w, self.h)
     }
 
-    fn get_pixel(&self, _x: u32, _y: u32) -> Self::Pixel {
-        unimplemented!()
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        let first = x.wrapping_mul(31).wrapping_add(y.wrapping_mul(17)) as u8;
+        Rgba([first, x as u8, y as u8, 255])
     }
 }
 
@@ -646,8 +647,12 @@ pub fn libm_trait_defaults() {
 pub fn image_trait_defaults() {
     println!("@derive(Copy)\npub struct TestView {{ w: u32, h: u32 }}");
     println!("fn test_view_dimensions(this: TestView) -> (u32, u32) {{ (this.w, this.h) }}");
+    println!("fn test_view_pixel(this: TestView, x: u32, y: u32) -> Rgba<u8> {{");
+    println!("    Rgba<u8> {{ field0: [(x * 31u32 + y * 17u32).to_u8(), x.to_u8(), y.to_u8(), 255u8] }}");
+    println!("}}");
     println!("impl BaTrait_images_generic_image_GenericImageView<Rgba<u8>> for TestView {{");
-    println!("    fn dimensions(this: Self) -> (u32, u32) {{ test_view_dimensions(this) }}\n}}");
+    println!("    fn dimensions(this: Self) -> (u32, u32) {{ test_view_dimensions(this) }}");
+    println!("    fn get_pixel(this: Self, x: u32, y: u32) -> Rgba<u8> {{ test_view_pixel(this, x, y) }}\n}}");
     println!("test \"generic image view default methods\" {{");
     for (case, (w, h)) in [(7, 5), (0, 4), (3, 0)].into_iter().enumerate() {
         let view = TestView { w, h };
@@ -669,6 +674,24 @@ pub fn image_trait_defaults() {
             );
         }
     }
+    for (case, (w, h)) in [(2u32, 2u32), (0, 4), (3, 0)].into_iter().enumerate() {
+        let view = TestView { w, h };
+        let mut iterator = view.pixels();
+        println!("    let pv{case} = TestView {{ w: {w}, h: {h} }}");
+        println!("    let pi{case} = pixels<Rgba<u8>, TestView>(pv{case})");
+        for _step in 0..=usize::try_from(w * h + 1).unwrap() {
+            let expected = iterator.next();
+            let call = format!(
+                "images__generic_image__Pixels_____I__next<Rgba<u8>, TestView>(mut pi{case})"
+            );
+            if let Some((x, y, pixel)) = expected {
+                println!("    assert match {call} {{ .Some(p) => p.0 == {x} && p.1 == {y} && p.2.field0 == {:?}, .None => false }}", pixel.0);
+            } else {
+                println!("    assert {call}.is_none()");
+            }
+        }
+    }
+
     println!("}}");
 
     println!("@derive(Copy)\npub struct TestMap {{  }}");

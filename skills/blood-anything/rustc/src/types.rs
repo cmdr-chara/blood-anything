@@ -21,6 +21,16 @@ pub fn shared_slice(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if matches!(inner.kind(), ty::Slice(element) if !element.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))))
 }
 
+// References are erased in Blood. Recognize a shared slice through any
+// immutable reborrow chain so constructor snapshots can restore owned storage.
+pub fn shared_slice_through_refs(ty: Ty<'_>) -> bool {
+    let mut ty = ty;
+    while let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
+        ty = *inner;
+    }
+    matches!(ty.kind(), ty::Slice(element) if !element.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref())))
+}
+
 pub fn array_len<'tcx>(tcx: TyCtxt<'tcx>, size: ty::Const<'tcx>) -> Option<u64> {
     if size.has_non_region_param() {
         return None;
@@ -553,6 +563,34 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
+    // Immutable borrowed data can be copied at an input boundary regardless
+    // of whether it is static: unlike an output snapshot, the copy does not
+    // need a caller lifetime to outlive.
+    pub fn snapshot_borrowed_data(&self, ty: Ty<'tcx>) -> bool {
+        let mut borrowed = false;
+        for part in ty.walk().filter_map(|arg| arg.as_type()) {
+            let ty::Ref(_, inner, hir::Mutability::Not) = part.kind() else {
+                if matches!(part.kind(), ty::Ref(..)) {
+                    return false;
+                }
+                continue;
+            };
+            borrowed = true;
+            if inner.is_str() {
+                continue;
+            }
+            let cloneable = if let ty::Slice(element) = inner.kind() {
+                self.cloneable_data(*element)
+            } else {
+                self.cloneable_data(*inner)
+            };
+            if !cloneable {
+                return false;
+            }
+        }
+        borrowed
+    }
+
     // Composite immutable data can be returned as a deep snapshot when every
     // shared referent is plain cloneable data. Mutable references and interior
     // mutability remain escaping borrows.
@@ -569,18 +607,7 @@ impl<'tcx> Types<'tcx> {
         if !input_lifetime || !self.shared_borrowed_output(ty) {
             return false;
         }
-        ty.walk().filter_map(|arg| arg.as_type()).all(|part| {
-            let ty::Ref(_, inner, hir::Mutability::Not) = part.kind() else {
-                return true;
-            };
-            if inner.is_str() {
-                return true;
-            }
-            if let ty::Slice(element) = inner.kind() {
-                return self.cloneable_data(*element);
-            }
-            self.cloneable_data(*inner)
-        })
+        self.snapshot_borrowed_data(ty)
     }
 
     // Returned borrowed data is snapshot-safe only when no mutable reference
@@ -698,6 +725,13 @@ impl<'tcx> Types<'tcx> {
                     let mut params = Vec::new();
                     for arg in args.types() {
                         if arg.walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())) {
+                            if matches!(arg.kind(), ty::Ref(..))
+                                && self.snapshot_borrowed_data(arg)
+                                && (self.owns_params(id) || self.tree_wrapper(id))
+                            {
+                                params.push(self.snapshot_type(arg)?);
+                                continue;
+                            }
                             return Err(format!("borrowed generic argument {arg}"));
                         }
                         let owned_vec = arg
@@ -930,16 +964,15 @@ impl<'tcx> Types<'tcx> {
         } else {
             format!("{name}<{}>", params.join(", "))
         };
-        let text_snapshot_struct = def.is_struct()
-            && def.all_fields().any(|field| {
-                shared_str(
-                    tcx.type_of(field.did)
-                        .instantiate_identity()
-                        .skip_normalization(),
-                )
-            });
+        let text_snapshot = def.all_fields().any(|field| {
+            shared_str(
+                tcx.type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization(),
+            )
+        });
         let derive = if self.is_copy(tcx.type_of(id).instantiate_identity().skip_normalization())
-            && !text_snapshot_struct
+            && !text_snapshot
         {
             "@derive(Copy)\n"
         } else {
@@ -953,13 +986,26 @@ impl<'tcx> Types<'tcx> {
                     .type_of(field.did)
                     .instantiate_identity()
                     .skip_normalization();
+                // A Rust type can derive Copy through a shared reference even
+                // when the referent cannot. If that referent becomes an owned
+                // non-Copy snapshot here, the Copy contract is not
+                // representable in Blood.
+                if !derive.is_empty()
+                    && let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+                    && !shared_slice(ty)
+                    && self.snapshot_ref(ty)
+                    && !self.is_copy(*inner)
+                {
+                    return Err(format!("copy snapshot field {}.{}", name, field.name));
+                }
                 // A named field can own a snapshot of immutable text. Blood
                 // cannot derive Copy on a struct containing an owned string.
                 if ty
                     .walk()
                     .any(|arg| arg.as_type().is_some_and(|t| t.is_ref()))
                     && !(shared_slice(ty)
-                        || (derive.is_empty() && def.is_struct() && shared_str(ty)))
+                        || (derive.is_empty() && def.is_struct() && shared_str(ty))
+                        || (matches!(ty.kind(), ty::Ref(..)) && self.snapshot_ref(ty)))
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }

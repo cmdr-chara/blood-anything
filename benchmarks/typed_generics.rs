@@ -3,6 +3,12 @@
 mod find_byte {
     include!("find_byte.rs");
 }
+mod maybe_static_original {
+    include!("log_sources.rs");
+}
+mod pnm_snapshot_original {
+    include!("pnm_snapshot_sources.rs");
+}
 
 use imageproc::{corners::Corner, point::Point};
 use itertools::EitherOrBoth::{self, Both, Left, Right};
@@ -4028,6 +4034,111 @@ fn pnm_optional_snapshots() {
     println!("}}");
 }
 
+fn pnm_reference_snapshots() {
+    use image::ExtendedColorType;
+    use image::codecs::pnm::{BitmapHeader, PnmHeader, SampleEncoding};
+    use pnm_snapshot_original::{
+        CheckedDimensions, CheckedHeader, CheckedHeaderColor, CheckedImageBuffer, FlatSamples,
+        TupleEncoding, TupltypeWriter, UncheckedHeader,
+    };
+
+    println!("test \"PNM tuple type display snapshot\" {{");
+    for (value, input) in [
+        (
+            Some(ArbitraryTuplType::BlackAndWhite),
+            "Option<ArbitraryTuplType>.Some(ArbitraryTuplType.BlackAndWhite)",
+        ),
+        (
+            Some(ArbitraryTuplType::GrayscaleAlpha),
+            "Option<ArbitraryTuplType>.Some(ArbitraryTuplType.GrayscaleAlpha)",
+        ),
+        (
+            Some(ArbitraryTuplType::Custom("custom space".to_owned())),
+            "Option<ArbitraryTuplType>.Some(ArbitraryTuplType.Custom { field0: \"custom space\" })",
+        ),
+        (None, "Option<ArbitraryTuplType>.None"),
+    ] {
+        let expected = format!("{}", TupltypeWriter(&value));
+        println!(
+            "    assert codecs__pnm__header__PnmHeader__write__TupltypeWriter_____fmt(TupltypeWriter {{ field0: {input} }}) == {expected:?}"
+        );
+    }
+    println!("}}");
+
+    println!("test \"PNM checked header reference snapshot\" {{");
+    let bitmap = BitmapHeader {
+        encoding: SampleEncoding::Binary,
+        height: 3,
+        width: 5,
+    };
+    let header = PnmHeader::from(bitmap);
+    let samples = [7u8, 8, 9];
+    let flat = FlatSamples::U8(&samples);
+    let unchecked = UncheckedHeader { header: &header };
+    let dimensions = CheckedDimensions {
+        unchecked,
+        width: 5,
+        height: 3,
+    };
+    let color = CheckedHeaderColor {
+        dimensions,
+        color: ExtendedColorType::L1,
+    };
+    let checked = CheckedHeader {
+        color,
+        encoding: TupleEncoding::Bytes { samples: flat },
+        _image: CheckedImageBuffer {
+            _image: flat,
+            _width: 5,
+            _height: 3,
+            _color: ExtendedColorType::L1,
+        },
+    };
+    let expected = checked.header();
+    println!("    let header = PnmHeader {{ decoded: HeaderRecord.Bitmap {{ field0: BitmapHeader {{ encoding: .Binary, height: 3, width: 5 }} }}, encoded: Option<Vec<u8>>.None }}");
+    println!("    let unchecked = UncheckedHeader {{ header: move header }}");
+    println!("    let dimensions = CheckedDimensions {{ unchecked: move unchecked, width: 5, height: 3 }}");
+    println!("    let color = CheckedHeaderColor {{ dimensions: move dimensions, color: .L1 }}");
+    println!("    let imagebuf = CheckedImageBuffer {{ _image: FlatSamples.U8 {{ field0: [7u8, 8u8, 9u8] }}, _width: 5, _height: 3, _color: .L1 }}");
+    println!("    let checked = CheckedHeader {{ color: move color, encoding: TupleEncoding.Bytes {{ samples: FlatSamples.U8 {{ field0: [7u8, 8u8, 9u8] }} }}, _image: move imagebuf }}");
+    println!("    let got = codecs__pnm__encoder__CheckedHeader__a__header(checked)");
+    println!(
+        "    assert match got.decoded {{ .Bitmap {{ field0: h }} => h.width == {} && h.height == {} && match h.encoding {{ .Binary => true, _ => false }}, _ => false }}",
+        expected.width(),
+        expected.height()
+    );
+    println!("}}");
+}
+
+fn maybe_static_str_snapshots() {
+    use maybe_static_original::MaybeStaticStr;
+    let owned = String::from("borrowed text");
+    let cases = [
+        (
+            MaybeStaticStr::Static("static text"),
+            "MaybeStaticStr.Static { field0: \"static text\" }",
+        ),
+        (
+            MaybeStaticStr::Borrowed(&owned),
+            "MaybeStaticStr.Borrowed { field0: \"borrowed text\" }",
+        ),
+    ];
+    println!("test \"MaybeStaticStr reference snapshots\" {{");
+    for (left, left_input) in &cases {
+        println!(
+            "    assert MaybeStaticStr__a__get({left_input}) == {:?}",
+            left.get()
+        );
+        for (right, right_input) in &cases {
+            println!(
+                "    assert MaybeStaticStr_____eq({left_input}, {right_input}) == {}",
+                left == right
+            );
+        }
+    }
+    println!("}}");
+}
+
 fn view_flat_snapshots() {
     use image::{FlatSamples, Rgb};
     let data = [1u8, 2, 3, 4, 5, 6];
@@ -5050,6 +5161,7 @@ fn main() {
             pixel_borrows();
             image_private_borrow_snapshots();
             pnm_optional_snapshots();
+            pnm_reference_snapshots();
             view_flat_snapshots();
             dynamic_flat_snapshots();
             dynamic_flat_variant_snapshots();
@@ -5184,6 +5296,7 @@ fn main() {
             levels();
             log_kvs_forwarding();
             typed_missing::log();
+            maybe_static_str_snapshots();
         }
         Some("json") => {
             typed_fmt::json();

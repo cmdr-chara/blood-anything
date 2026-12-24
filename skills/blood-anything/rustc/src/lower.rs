@@ -12,7 +12,7 @@ use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
     def::Res, def_id::DefId,
 };
-use rustc_ast::{AsmMacro, InlineAsmOptions, InlineAsmTemplatePiece, LitKind};
+use rustc_ast::{AsmMacro, InlineAsmOptions, InlineAsmTemplatePiece, LitIntType, LitKind};
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::util::IntTypeExt;
@@ -296,6 +296,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         self.program.types.blood(ty)
     }
 
+    fn constructor_param_slice(&self, ty: Ty<'tcx>, field: &hir::ExprField<'_>) -> bool {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return false;
+        };
+        let Some(field_def) = def.all_fields().find(|item| item.name == field.ident.name) else {
+            return false;
+        };
+        let field_ty = self
+            .tcx
+            .type_of(field_def.did)
+            .instantiate_identity()
+            .skip_normalization();
+        let ty::Param(param) = field_ty.kind() else {
+            return false;
+        };
+        crate::types::shared_slice_through_refs(args.type_at(param.index as usize))
+    }
+
     fn constructor_ty(&self, ty: Ty<'tcx>) -> Code {
         let function = &self.program.functions[&self.key];
         if function.snapshot_borrows && self.program.types.shared_borrowed_output(ty) {
@@ -417,13 +435,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Unary(UnOp::Deref, place) if self.check.expr_ty(place).is_ref() => {
                 self.exclusive_place(place, lines)
             }
-            E::Field(base, field) if self.check.expr_ty(base).peel_refs().is_adt() => {
+            E::Field(base, field)
+                if {
+                    let base_ty = self.check.expr_ty(base).peel_refs();
+                    base_ty.is_adt() || matches!(base_ty.kind(), ty::Tuple(..))
+                } =>
+            {
+                let tuple = matches!(self.check.expr_ty(base).peel_refs().kind(), ty::Tuple(..));
                 let Some(base) = self.exclusive_place(base, lines)? else {
                     return Ok(None);
                 };
                 let name = field.as_str();
                 Ok(Some(if name.starts_with(|c: char| c.is_ascii_digit()) {
-                    format!("{base}.field{name}")
+                    if tuple {
+                        format!("{base}.{name}")
+                    } else {
+                        format!("{base}.field{name}")
+                    }
                 } else {
                     format!("{base}.{}", ident(field))
                 }))
@@ -548,6 +576,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     })
                     .collect::<Option<Vec<_>>>()?;
                 Some(format!("{} {{ {} }}", self.ty(ty).ok()?, fields.join(", ")))
+            }
+            // A tuple Default is exact: std implements it for tuples whose
+            // members all implement Default, field by field, recursively.
+            ty::Tuple(fields) if !fields.is_empty() && fields.len() <= 12 => {
+                let parts = fields
+                    .iter()
+                    .map(|field| self.derived_default(field))
+                    .collect::<Option<Vec<_>>>()?;
+                Some(format!("({})", parts.join(", ")))
             }
             _ if ty.is_numeric() && !wide_int(ty) || ty.is_bool() || ty.is_char() => {
                 scalar_default(ty).map(str::to_string)
@@ -4534,6 +4571,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 for field in fields {
                     let value = if wide_int(self.check.expr_ty(field.expr)) {
                         self.direct_value(field.expr)?
+                    } else if self.constructor_param_slice(ty, field)
+                        && crate::types::shared_slice_through_refs(
+                            self.check.expr_ty_adjusted(field.expr),
+                        )
+                    {
+                        format!("(({})[..]).to_vec()", self.expr(field.expr)?)
                     } else {
                         self.value(field.expr)?
                     };
@@ -4748,9 +4791,52 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         };
                         pattern = format!("{pattern} {joint} ({guard})");
                     }
+                    // A bare integer literal arm in an integral match keeps
+                    // its type suffix: inside comparisons and other opaque
+                    // contexts Blood cannot infer the literal through the
+                    // match, and the suffix never changes the value.
+                    let match_ty = self.check.expr_ty(e);
+                    let integral_suffix = match match_ty.kind() {
+                        ty::Int(kind) => Some(match kind {
+                            ty::IntTy::I8 => "i8",
+                            ty::IntTy::I16 => "i16",
+                            ty::IntTy::I32 => "i32",
+                            ty::IntTy::I64 | ty::IntTy::Isize => "i64",
+                            ty::IntTy::I128 => "i128",
+                        }),
+                        ty::Uint(kind) => Some(match kind {
+                            ty::UintTy::U8 => "u8",
+                            ty::UintTy::U16 => "u16",
+                            ty::UintTy::U32 => "u32",
+                            ty::UintTy::U64 | ty::UintTy::Usize => "u64",
+                            ty::UintTy::U128 => "u128",
+                        }),
+                        _ => None,
+                    };
+                    let literal_suffix = if let Some(suffix) = integral_suffix
+                        && !wide_int(match_ty)
+                        && let E::Lit(lit) = arm.body.kind
+                        && let LitKind::Int(_, LitIntType::Unsuffixed) = lit.node
+                    {
+                        Some(suffix)
+                    } else {
+                        None
+                    };
                     let body = match slice_plan {
-                        Some((_, prologue)) => self.direct_with_prologue(prologue, arm.body)?,
-                        None => self.direct_value(arm.body)?,
+                        Some((_, prologue)) => {
+                            let mut value = self.direct_value(arm.body)?;
+                            if let Some(suffix) = literal_suffix {
+                                value = format!("{value}{suffix}");
+                            }
+                            Self::prepend_prologue(prologue, value)
+                        }
+                        None => {
+                            let mut value = self.direct_value(arm.body)?;
+                            if let Some(suffix) = literal_suffix {
+                                value = format!("{value}{suffix}");
+                            }
+                            value
+                        }
                     };
                     cases.push(format!("{pattern} => {body}"));
                 }

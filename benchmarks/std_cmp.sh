@@ -1,0 +1,69 @@
+#!/bin/sh
+# Regenerate and verify the std/core method comparison probes in benchmarks/std_cmp/.
+#
+# Each probe pairs a VERBATIM extraction from the pinned sources with a
+# hand-written numeric wrapper (build inputs from a seed, call the original,
+# checksum the result). `ba.py translate --verify --edges` compiles the very
+# same probe with rustc as the oracle and compares Blood output bitwise, so a
+# probe listed as verified is a runtime Rust/Blood comparison of the original
+# body. Wrappers are scaffolding, never part of the compared body.
+#
+# usage: benchmarks/std_cmp.sh [clones-dir] [work-dir]
+#   clones-dir: pinned checkouts (default /home/ubuntu/clones)
+#   work-dir:   verification outputs (default /tmp/std-cmp)
+#
+# Verbatim extraction map (file -> pinned source):
+#   chacha_probe.rs     Rust/src/ciphers/chacha.rs        macro quarter_round + pub fn chacha20
+#   salsa_probe.rs      Rust/src/ciphers/salsa.rs         macro quarter_round + pub fn salsa20
+#   shiftrows_probe.rs  Rust/src/ciphers/aes.rs           type aliases, enum AesMode, fn shift_rows
+#   factors_probe.rs    Rust/src/math/factors.rs          pub fn factors
+#   permute_probe.rs    Rust/src/backtracking/permutations.rs  pub fn permute + fn generate
+#   kosaraju_probe.rs   Rust/src/graph/kosaraju.rs        everything before #[cfg(test)]
+#   tarjan_probe.rs     Rust/src/graph/tarjans_ssc.rs     everything before #[cfg(test)]
+#   scc_probe.rs        Rust/src/graph/strongly_connected_components.rs  idem
+#   dsu_probe.rs        Rust/src/graph/disjoint_set_union.rs             idem
+#   lca_probe.rs        Rust/src/graph/disjoint_set_union.rs + lowest_common_ancestor.rs
+#                       (verbatim, minus `use super::DisjointSetUnion;`)
+#   vigenere_probe.rs   Rust/src/ciphers/vigenere.rs      pub fn vigenere
+#   serde_probe.rs      json/src/value/ser.rs             fn serialize_tuple_variant /
+#                       serialize_struct_variant verbatim bodies in a minimal faithful
+#                       scaffold: the real serde_json types (Map<String, Value>, Value)
+#                       cannot compile outside the crate, so Vec<String> fields stand in;
+#                       the compared logic (String::from(variant), constructor, len) is exact.
+#   bresenham_probe.rs  imageproc/src/drawing/line.rs     struct BresenhamLineIter + impl new
+#
+# Scaffolding deviations from the crate context, all outside the compared bodies:
+#   - salsa probe renames nothing: each cipher probe is a separate file so the
+#     macro name quarter_round stays verbatim in both.
+#   - lca wrapper builds LowestCommonAncestorOffline field-by-field because the
+#     constructor uses vec![vec![]; n] (Clone repeat), and sorts answers with an
+#     insertion sort instead of sort_unstable_by_key (closures): the constructor
+#     and sorting are not among the compared bodies.
+#   - serde probe: see above.
+set -eu
+clones=${1:-/home/ubuntu/clones}
+work=${2:-/tmp/std-cmp}
+repo=$(cd "$(dirname "$0")/.." && pwd)
+mkdir -p "$work"
+export PATH="/home/ubuntu/blood-tools:$PATH"
+export LD_LIBRARY_PATH=/home/ubuntu/jemalloc53lib
+export BLOOD_CC=/home/ubuntu/clang-lld
+status=0
+for probe in "$repo"/benchmarks/std_cmp/*_probe.rs; do
+  name=$(basename "$probe" .rs)
+  out="$work/$name-out"
+  rm -rf "$out"
+  if python3 "$repo/skills/blood-anything/scripts/ba.py" translate "$probe" "$out" --rustc --verify --edges --count 40 >/dev/null 2>&1; then
+    python3 - "$out" "$name" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1] + '/translation.json'))
+verified = d.get('verified_symbols') or []
+todos = {f['name']: f.get('todo') for f in d.get('functions', []) if f.get('todo')}
+print(f"{sys.argv[2]}: verified={verified}" + (f" TODOS={todos}" if todos else ""))
+EOF
+  else
+    echo "$name: VERIFY FAILED"
+    status=1
+  fi
+done
+exit $status

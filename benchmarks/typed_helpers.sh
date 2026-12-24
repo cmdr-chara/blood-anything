@@ -758,6 +758,26 @@ rx="$src/regex"
   echo '    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { self.0.expecting(f) }'
   echo '}'
 } > "$probe/src/fmt_sources.rs"
+{
+  sed -n '786,809p' "$src/log/src/lib.rs" | sed 's/^enum/pub enum/; s/^    fn get/    pub fn get/'
+} > "$probe/src/log_sources.rs"
+{
+  sed -n '144,157p' "$src/json/src/value/index.rs" | sed "s/^struct Type/pub struct Type/; s/(&'a Value)/(pub \&'a Value)/"
+} > "$probe/src/json_type_original.rs"
+{
+  echo 'use image::codecs::pnm::PnmHeader;'
+  echo 'use image::ExtendedColorType;'
+  sed -n '26,30p' "$src/image/src/codecs/pnm/encoder.rs"
+  sed -n '40,80p' "$src/image/src/codecs/pnm/encoder.rs" | sed 's/^struct/pub struct/; s/^enum/pub enum/; s/^    \([A-Za-z_][A-Za-z0-9_]*\):/    pub \1:/'
+  echo 'use std::fmt;'
+  echo 'use crate::ArbitraryTuplType;'
+  sed -n '308,316p' "$src/image/src/codecs/pnm/header.rs" | sed 's/^                //; s/^struct/pub struct/; s/(&'"'"'a Option/(pub \&'"'"'a Option/'
+  echo "impl<'a> CheckedHeader<'a> {"
+  echo '    pub fn header(&self) -> &PnmHeader {'
+  sed -n '573p' "$src/image/src/codecs/pnm/encoder.rs"
+  echo '    }'
+  echo '}'
+} > "$probe/src/pnm_snapshot_sources.rs"
 cp benchmarks/typed_asserts.rs "$probe/src/"
 {
   sed -n '/^const AES_WORD_SIZE:/p; /^fn bytes_to_word(/,/^}/p' "$src/Rust/src/ciphers/aes.rs" | sed 's/^fn/pub fn/'
