@@ -94,18 +94,49 @@ sed -n '/^pub enum ArbitraryTuplType {/,/^}/p; /^impl ArbitraryTuplType {/,/^}/p
 sed -n '/^pub fn binary_count_trailing_zeros_bitwise(/,/^}/p' "$src"/Rust/src/bit_manipulation/binary_count_trailing_zeros.rs >> "$probe/src/main.rs"
 sed -n '/^fn initialize_z_array_from_previous_match(/,/^}/p' "$src"/Rust/src/string/z_algorithm.rs >> "$probe/src/main.rs"
 sed -n '/^const MOD:/p; /^const RADIX:/p; /^fn compute_hash(/,/^}/p; /^fn update_hash(/,/^}/p' "$src"/Rust/src/string/rabin_karp.rs >> "$probe/src/main.rs"
-sed -n '165,197p' "$src/itertools/src/duplicates_impl.rs" >> "$probe/src/main.rs"
+sed -n '129,148p;165,197p' "$src/itertools/src/duplicates_impl.rs" >> "$probe/src/main.rs"
+{
+  echo 'use std::marker::PhantomData;'
+  sed -n '15p;101,149p;171,211p' "$src/itertools/src/merge_join.rs"
+  echo 'enum Either<L, R> { Left(L), Right(R) }'
+} >> "$probe/src/main.rs"
+sed -n '5,9p;22,52p' "$src/itertools/src/groupbylazy.rs" >> "$probe/src/main.rs"
+{
+  echo 'mod cons_extract {'
+  sed -n '10,14p' "$src/itertools/src/adaptors/map.rs"
+  sed -n '3,21p' "$src/itertools/src/cons_tuples_impl.rs"
+  echo '}'
+  echo 'use cons_extract::{ConsTuplesFn, MapSpecialCaseFn};'
+} >> "$probe/src/main.rs"
+{
+  echo 'use image::math::Rect;'
+  echo 'use std::ops::Deref;'
+  sed -n '30,46p;54,80p' "$src/image/src/images/sub_image.rs"
+  echo '}'
+  sed -n '174,183p' "$src/image/src/images/sub_image.rs"
+  echo '#[derive(Copy, Clone)]'
+  echo 'struct ViewPayload(u32);'
+  echo 'impl Deref for ViewPayload { type Target = ViewPayload; fn deref(&self) -> &Self { self } }'
+} >> "$probe/src/main.rs"
 alg="$src/Rust/src"
 {
   echo '#[derive(Copy, Clone, PartialEq, Eq, Debug)]'
   sed -n '/^pub enum Players {/,/^}/p; /^fn win_check(/,/^}/p' "$alg/graph/depth_first_search_tic_tac_toe.rs"
 } >> "$probe/src/main.rs"
-sed -n '/^const B:/p; /^const W:/p; /^macro_rules! iterate {/,/^}/p; /^type State =/p; /^fn state_new(/,/^}/p; /^fn state_copy(/,/^}/p; /^fn state_dump(/,/^}/p; /^fn pi(/,/^}/p; /^fn chi(/,/^}/p' "$alg/hashing/sha3.rs" >> "$probe/src/main.rs"
+sed -n '/^const B:/p; /^const W:/p; /^macro_rules! iterate {/,/^}/p; /^type State =/p; /^fn state_new(/,/^}/p; /^fn state_copy(/,/^}/p; /^fn state_dump(/,/^}/p; /^fn pi(/,/^}/p; /^fn chi(/,/^}/p; /^fn pad101(/,/^}/p' "$alg/hashing/sha3.rs" >> "$probe/src/main.rs"
+{
+  sed -n '6,14p;162,194p' "$alg/general/huffman_encoding.rs"
+  echo '}'
+} >> "$probe/src/main.rs"
 sed -n '/^type Word =/p; /^const BB:/p; /^const U64BYTES:/p; /^type Block =/p; /^const fn blank_block(/,/^}/p' "$alg/hashing/blake2b.rs" >> "$probe/src/main.rs"
 sed -n '/^fn histogram_lut(/,/^}/p' "$src/imageproc/src/contrast.rs" >> "$probe/src/main.rs"
 sed -n '/^const fn build_hex_table(/,/^}/p' "$src/json/src/read.rs" >> "$probe/src/main.rs"
 sed -n '/^fn starts_with_digit(/,/^}/p' "$src/json/src/error.rs" >> "$probe/src/main.rs"
 sed -n '/^fn mod_inverse(/,/^}/p' "$alg/math/field.rs" >> "$probe/src/main.rs"
+{
+  sed -n '/^pub struct Item {/,/^}/p; /^pub struct KnapsackSolution {/,/^}/p; /^pub fn knapsack(/,/^}/p; /^fn generate_knapsack_matrix(/,/^}/p' "$alg/dynamic_programming/knapsack.rs"
+  sed -n '/^pub struct YinResult {/,/^}/p; /^impl YinResult {/,/^}/p; /^fn parabolic_interpolation(/,/^}/p' "$alg/signal_analysis/yin.rs"
+} >> "$probe/src/main.rs"
 sed -n '/^fn _recursive_fibonacci(/,/^}/p; /^fn _logarithmic_fibonacci(/,/^}/p' "$alg/dynamic_programming/fibonacci.rs" >> "$probe/src/main.rs"
 sed -n '/^pub fn compute_suffix(/,/^}/p; /^pub fn compute_prefix_match(/,/^}/p' "$alg/string/shortest_palindrome.rs" >> "$probe/src/typed_vectors.rs"
 sed -n '/^const fn eq_s(/,/^}/p; /^pub const fn moore_voting_2pass_c/,/^}/p' "$alg/searching/moore_voting.rs" >> "$probe/src/main.rs"

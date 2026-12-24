@@ -84,6 +84,9 @@ fn patterns() {
         let offsets = the_algorithms_rust::string::knuth_morris_pratt(s, pattern);
         println!("    let offsets = knuth_morris_pratt({s:?}, {pattern:?})");
         vector("offsets", &offsets);
+        let rolling = the_algorithms_rust::string::rabin_karp(s, pattern);
+        println!("    let rolling = rabin_karp({s:?}, {pattern:?})");
+        vector("rolling", &rolling);
         println!("}}");
     }
 }
@@ -495,8 +498,14 @@ pub fn compare() {
     let prefix = "compression__lz77__LZ77Compressor_";
     let custom = LZ77Compressor::new(21, 4);
     let default = LZ77Compressor::default();
-    println!("    assert {prefix}new(21, 4).search_buffer_size == {}", custom.search_buffer_size);
-    println!("    assert {prefix}default().search_buffer_size == {}", default.search_buffer_size);
+    println!(
+        "    assert {prefix}new(21, 4).search_buffer_size == {}",
+        custom.search_buffer_size
+    );
+    println!(
+        "    assert {prefix}default().search_buffer_size == {}",
+        default.search_buffer_size
+    );
     println!("}}");
     subslices();
     compression();

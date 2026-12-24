@@ -95,8 +95,216 @@ pub fn formatted(x: u32) -> u32 { let mut n = x; if x == 7 { panic!("{}", bump(&
         self.assertCountEqual(
             report["verified_symbols"], ["unit_tail", "value_tail", "slices", "element"]
         )
-        for name in ["lookup", "formatted"]:
-            self.assertTrue(functions[name]["todo"])
+        self.assertFalse(functions["lookup"].get("todo"))
+        self.assertTrue(functions["formatted"]["todo"])
+        (out := self.root / "port" / "lookup_test.blood").write_text("""
+namespace baport
+test "Map lookup" {
+    let m: Vec<(u64, u32)> = [(0, 9), (1, 42), (2, 7)]
+    assert lookup(m) == 42
+}
+""")
+        subprocess.run(["blood", "test"], cwd=self.root / "port", check=True)
+
+    def test_mutable_slice_accessors_write_original_places(self):
+        source = self.root / "mutable_slices.rs"
+        source.write_text("""
+pub fn direct_accessors(x: u32) -> u32 {
+    let first = (x % 100) + 1;
+    let mut xs = vec![first, 3, 5];
+    *xs.first_mut().unwrap() += 2;
+    let at = (x % 3) as usize;
+    *xs.get_mut(at).unwrap() += 7;
+    if *xs.get_mut(1).unwrap() == 3 {
+        *xs.last_mut().unwrap() ^= 9;
+    }
+    xs[0] + (10 * xs[1]) + (100 * xs[2])
+}
+
+pub fn alias_index_is_snapshot(x: u32) -> u32 {
+    let mut xs = vec![10u32, 20, 30];
+    let mut at = (x % 3) as usize;
+    let slot = xs.get_mut(at).unwrap();
+    at = if at == 2 { 0 } else { 2 };
+    *slot += (x % 5) + 1;
+    xs[0] + (10 * xs[1]) + (100 * xs[2])
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(
+            report["verified_symbols"], ["direct_accessors", "alias_index_is_snapshot"]
+        )
+        self.assertIsNone(functions["direct_accessors"]["todo"])
+        self.assertIsNone(functions["alias_index_is_snapshot"]["todo"])
+
+    def test_computed_mutable_slice_index_stays_todo(self):
+        source = self.root / "computed_mutable_slice.rs"
+        source.write_text("""
+pub fn computed_index(x: u32) -> u32 {
+    let mut xs = vec![10u32, 20, 30];
+    *xs.get_mut((x % 3) as usize).unwrap() += 1;
+    xs[0] + xs[1] + xs[2]
+}
+""")
+        _, functions = self.translate(source, self.root / "port")
+        self.assertEqual(functions["computed_index"]["todo"], "mutable slice access shape")
+
+    def test_mutable_vector_iterator_accumulators(self):
+        source = self.root / "mutable_accumulators.rs"
+        source.write_text("""
+pub fn vector_accumulator(x: u32) -> u32 {
+    let x = x % 7;
+    let seed = vec![0, 0, 0, 0];
+    let out = (1..=3).fold(seed, |mut acc, at| {
+        acc[at] = acc[at - 1] + x + (at as u32);
+        acc
+    });
+    out[3]
+}
+
+pub fn nested_vector_accumulator(x: u32) -> u32 {
+    let x = x % 7;
+    let seed = vec![vec![x], vec![x]];
+    let matrix = (0..=1).fold(seed, |mut matrix, row| {
+        matrix[row][0] += row as u32;
+        matrix
+    });
+    matrix[0][0] + (10 * matrix[1][0])
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(
+            report["verified_symbols"], ["vector_accumulator", "nested_vector_accumulator"]
+        )
+        self.assertIsNone(functions["vector_accumulator"]["todo"])
+        self.assertIsNone(functions["nested_vector_accumulator"]["todo"])
+
+    def test_static_ord_associated_functions(self):
+        source = self.root / "static_ord.rs"
+        source.write_text("""
+pub fn static_unsigned_max(x: u32, y: u32) -> u32 {
+    usize::max((x % 100) as usize, (y % 100) as usize) as u32
+}
+
+pub fn static_signed_min(x: i32, y: i32) -> i32 {
+    i64::min((x as i64) - 50, (y as i64) + 25) as i32
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(
+            report["verified_symbols"], ["static_unsigned_max", "static_signed_min"]
+        )
+        self.assertIsNone(functions["static_unsigned_max"]["todo"])
+        self.assertIsNone(functions["static_signed_min"]["todo"])
+
+    def test_option_as_mut_writes_original_field(self):
+        source = self.root / "option_as_mut.rs"
+        source.write_text("""
+pub struct Limits { max_alloc: Option<u64> }
+
+fn reserve_slot(slot: &mut Limits, amount: u64) -> bool {
+    if let Some(max_alloc) = slot.max_alloc.as_mut() {
+        if *max_alloc < amount {
+            return false;
+        }
+        *max_alloc -= amount;
+    }
+    true
+}
+
+fn free_slot(slot: &mut Limits, amount: u64) {
+    if let Some(max_alloc) = slot.max_alloc.as_mut() {
+        *max_alloc = max_alloc.saturating_add(amount);
+    }
+}
+
+fn decrement_then_fail(slot: &mut Limits, amount: u64) -> bool {
+    if let Some(max_alloc) = slot.max_alloc.as_mut() {
+        *max_alloc = max_alloc.saturating_sub(amount);
+        return false;
+    }
+    true
+}
+
+pub fn reserve_then_read(x: u32, amount: u32) -> u64 {
+    let mut slot = Limits {
+        max_alloc: if x % 5 == 0 { None } else { Some((x % 100) as u64 + 1) },
+    };
+    let ok = reserve_slot(&mut slot, (amount % 120) as u64);
+    let left = slot.max_alloc.unwrap_or(999);
+    left + if ok { 1000 } else { 0 }
+}
+
+pub fn free_then_read(x: u32, amount: u32) -> u64 {
+    let mut slot = Limits {
+        max_alloc: if x % 4 == 0 { None } else { Some((x % 100) as u64) },
+    };
+    free_slot(&mut slot, (amount % 200) as u64);
+    slot.max_alloc.unwrap_or(999)
+}
+
+pub fn early_return_after_write(x: u32, amount: u32) -> u64 {
+    let mut slot = Limits {
+        max_alloc: if x % 4 == 0 { None } else { Some((x % 100) as u64 + 1) },
+    };
+    let ok = decrement_then_fail(&mut slot, (amount % 200) as u64);
+    slot.max_alloc.unwrap_or(999) + if ok { 1000 } else { 0 }
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(
+            report["verified_symbols"],
+            ["reserve_then_read", "free_then_read", "early_return_after_write"],
+        )
+        self.assertIsNone(functions["reserve_then_read"]["todo"])
+        self.assertIsNone(functions["free_then_read"]["todo"])
+        self.assertIsNone(functions["early_return_after_write"]["todo"])
+
+    def test_option_as_mut_rejects_alias_escape(self):
+        source = self.root / "option_as_mut_escape.rs"
+        source.write_text("""
+pub struct Limits { max_alloc: Option<u64> }
+
+pub fn reborrowed(slot: &mut Limits) -> bool {
+    if let Some(max_alloc) = slot.max_alloc.as_mut() {
+        let alias = max_alloc;
+        *alias == 0
+    } else {
+        false
+    }
+}
+
+pub fn original_read(slot: &mut Limits) -> u64 {
+    if let Some(max_alloc) = slot.max_alloc.as_mut() {
+        *max_alloc + slot.max_alloc.unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+pub fn closure_capture(slot: &mut Limits) -> bool {
+    if let Some(max_alloc) = slot.max_alloc.as_mut() {
+        [1].iter().any(|_| *max_alloc == 0)
+    } else {
+        false
+    }
+}
+""")
+        report, functions = self.translate(source, self.root / "port")
+        self.assertEqual(report["translated"], 0)
+        self.assertEqual(report["blocked"], 3)
+        self.assertEqual(
+            {name: functions[name]["todo"] for name in functions},
+            {
+                "reborrowed": "unsafe Option::as_mut alias use",
+                "original_read": "unsafe Option::as_mut alias use",
+                "closure_capture": "unsafe Option::as_mut alias use",
+            },
+        )
 
     def test_text_ranges_and_option_try(self):
         source = self.root / "lyrics.rs"
@@ -469,7 +677,7 @@ fn lookup(t: &BTreeMap<usize, i32>) -> i32 { t[&1] }
         report, functions = self.translate(source, out, "--verify", "--edges")
         self.assertCountEqual(report["verified_symbols"], ["empty", "edits"])
         self.assertEqual(report["verified_samples"], 64)
-        self.assertTrue(functions["get"]["todo"])
+        self.assertFalse(functions["get"].get("todo"))
         self.assertEqual(functions["lookup"]["todo"], "overloaded index")
         (out / "map_test.blood").write_text("""
 namespace baport
@@ -482,8 +690,11 @@ test "Map clear" {
     assert t.map[1].0 == "aa" && t.map[3].0 == "é"
     assert take(mut t, "a").unwrap_or(0) == 1
     assert take(mut t, "a").is_none()
+    let present = Table { map: move [("a", 9)] }
+    assert get(present)
     clear(mut t)
     assert t.map.len() == 0
+    assert get(t) == false
 }
 """)
         subprocess.run(["blood", "test"], cwd=out, check=True)
@@ -1598,6 +1809,22 @@ pub fn ref_alias(x: i32) -> i32 {
         report, _ = self.translate(source, self.root / "port", "--verify")
         self.assertCountEqual(report["verified_symbols"], ["hygiene", "ref_alias"])
 
+    def test_uppercase_macro_bindings_are_blood_locals(self):
+        source = self.root / "uppercase_macro.rs"
+        source.write_text("""
+macro_rules! tuple_binding {
+    ($A:ident) => {
+        pub fn uppercase_macro_binding(x: u32) -> u32 {
+            let ($A, z) = ((x % 100, x.wrapping_add(1)), 3);
+            $A.0.wrapping_add(z)
+        }
+    };
+}
+tuple_binding!(K);
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["uppercase_macro_binding"])
+
     def test_aliased_cell_arguments_are_blocked(self):
         source = self.root / "alias.rs"
         source.write_text("""
@@ -2132,6 +2359,29 @@ test "failed mutation remains visible" {
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("mismatched types", result.stderr)
         self.assertFalse(port.exists())
+
+    def test_generic_index_output_projection(self):
+        source = self.root / "matrix_projection.rs"
+        source.write_text("""
+use std::ops::Index;
+struct Matrix<T> { data: Vec<T> }
+impl<T: Copy> Matrix<T> {
+    fn new(data: Vec<T>) -> Self { Self { data } }
+}
+impl<T: Copy> Index<usize> for Matrix<T> {
+    type Output = T;
+    fn index(&self, index: usize) -> &Self::Output { &self.data[index] }
+}
+pub fn at(x: u32) -> u32 {
+    let m = Matrix::new(vec![x, 5, 9]);
+    *m.index(2)
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["at"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertIsNone(functions["Matrix_T__index"]["todo"])
 
     def test_concrete_trait_projections(self):
         source = self.root / "projections.rs"

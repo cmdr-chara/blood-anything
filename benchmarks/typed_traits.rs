@@ -112,6 +112,47 @@ pub fn json() {
         ),
         (Number::from_f64(1.5).unwrap(), "N.Float { field0: 1.5f64 }"),
     ];
+    let extra_methods = [
+        (
+            "deserialize_unit_struct",
+            (|n, v| n.deserialize_unit_struct("unit", v)) as fn(Number, Trace) -> Result<(u8, u64)>,
+            (|n, v| n.deserialize_unit_struct("unit", v))
+                as fn(&Number, Trace) -> Result<(u8, u64)>,
+        ),
+        (
+            "deserialize_newtype_struct",
+            (|n, v| n.deserialize_newtype_struct("newtype", v))
+                as fn(Number, Trace) -> Result<(u8, u64)>,
+            (|n, v| n.deserialize_newtype_struct("newtype", v))
+                as fn(&Number, Trace) -> Result<(u8, u64)>,
+        ),
+        (
+            "deserialize_tuple",
+            (|n, v| n.deserialize_tuple(2, v)) as fn(Number, Trace) -> Result<(u8, u64)>,
+            (|n, v| n.deserialize_tuple(2, v)) as fn(&Number, Trace) -> Result<(u8, u64)>,
+        ),
+        (
+            "deserialize_tuple_struct",
+            (|n, v| n.deserialize_tuple_struct("pair", 2, v))
+                as fn(Number, Trace) -> Result<(u8, u64)>,
+            (|n, v| n.deserialize_tuple_struct("pair", 2, v))
+                as fn(&Number, Trace) -> Result<(u8, u64)>,
+        ),
+        (
+            "deserialize_struct",
+            (|n, v| n.deserialize_struct("object", &["field"], v))
+                as fn(Number, Trace) -> Result<(u8, u64)>,
+            (|n, v| n.deserialize_struct("object", &["field"], v))
+                as fn(&Number, Trace) -> Result<(u8, u64)>,
+        ),
+        (
+            "deserialize_enum",
+            (|n, v| n.deserialize_enum("enum", &["variant"], v))
+                as fn(Number, Trace) -> Result<(u8, u64)>,
+            (|n, v| n.deserialize_enum("enum", &["variant"], v))
+                as fn(&Number, Trace) -> Result<(u8, u64)>,
+        ),
+    ];
     for (method, owned, borrowed) in deserialize!(
         deserialize_any,
         deserialize_i8,
@@ -125,12 +166,36 @@ pub fn json() {
         deserialize_u64,
         deserialize_u128,
         deserialize_f32,
-        deserialize_f64
-    ) {
+        deserialize_f64,
+        deserialize_bool,
+        deserialize_char,
+        deserialize_str,
+        deserialize_string,
+        deserialize_bytes,
+        deserialize_byte_buf,
+        deserialize_option,
+        deserialize_unit,
+        deserialize_seq,
+        deserialize_map,
+        deserialize_identifier,
+        deserialize_ignored_any
+    )
+    .into_iter()
+    .chain(extra_methods)
+    {
         println!("test \"JSON number {method}\" {{");
         for (number, input) in &numbers {
             for reject in [false, true] {
-                let args = format!("Number {{ n: {input} }}, Trace {{ reject: {reject} }}");
+                let extras = match method {
+                    "deserialize_unit_struct" => "\"unit\", ",
+                    "deserialize_newtype_struct" => "\"newtype\", ",
+                    "deserialize_tuple" => "2, ",
+                    "deserialize_tuple_struct" => "\"pair\", 2, ",
+                    "deserialize_struct" => "\"object\", [\"field\"], ",
+                    "deserialize_enum" => "\"enum\", [\"variant\"], ",
+                    _ => "",
+                };
+                let args = format!("Number {{ n: {input} }}, {extras}Trace {{ reject: {reject} }}");
                 let trace = Trace { reject };
                 check(
                     &format!("number__Number_{method}({args})"),

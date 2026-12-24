@@ -12,6 +12,220 @@ mod hexparse;
 mod size_hint;
 use size_hint::SizeHint;
 
+#[derive(Clone, Copy)]
+struct CanvasProbe {
+    data: [u8; 16],
+}
+
+impl imageproc::image::GenericImageView for CanvasProbe {
+    type Pixel = imageproc::image::Luma<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        (4, 4)
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        imageproc::image::Luma([self.data[(y * 4 + x) as usize]])
+    }
+}
+
+impl imageproc::image::GenericImage for CanvasProbe {
+    fn get_pixel_mut(&mut self, _x: u32, _y: u32) -> &mut Self::Pixel {
+        unimplemented!()
+    }
+
+    fn put_pixel(&mut self, x: u32, y: u32, pixel: Self::Pixel) {
+        self.data[(y * 4 + x) as usize] = pixel.0[0];
+    }
+
+    fn blend_pixel(&mut self, _x: u32, _y: u32, _pixel: Self::Pixel) {
+        unimplemented!()
+    }
+}
+
+fn canvas_projection_snapshots() {
+    use imageproc::drawing::{Blend, Canvas};
+
+    println!("@derive(Copy)\npub struct CanvasProbe {{ data: [u8; 16] }}");
+    println!("impl BaTrait_image_GenericImageView<u8> for CanvasProbe {{");
+    println!("    fn get_pixel(arg0: Self, arg1: u32, arg2: u32) -> u8 {{");
+    println!("        let at: u64 = ((arg2 * 4) + arg1).to_u64()");
+    println!("        arg0.data[at]");
+    println!("    }}\n}}");
+    for (case, (x, y)) in [(0u32, 0u32), (3, 2), (1, 3)].into_iter().enumerate() {
+        let data = core::array::from_fn(|i| (i * 7 + case) as u8);
+        let probe = CanvasProbe { data };
+        let direct = Canvas::get_pixel(&probe, x, y).0[0];
+        let blended = Canvas::get_pixel(&Blend(probe), x, y).0[0];
+        println!("test \"canvas pixel projection {case}\" {{");
+        println!("    let p = CanvasProbe {{ data: {data:?} }}");
+        println!("    assert I_get_pixel<u8, CanvasProbe>(p, {x}, {y}) == {direct}");
+        println!(
+            "    assert drawing__canvas__Blend_I__get_pixel<u8, CanvasProbe>(Blend<CanvasProbe> {{ field0: p }}, {x}, {y}) == {blended}"
+        );
+        println!("}}");
+    }
+}
+
+fn cons_tuple_projection_snapshots() {
+    let this = &mut ConsTuplesFn;
+    {
+        let input: ((u32, u32), u32) = ((1, 2), 3);
+        let expected = <ConsTuplesFn as MapSpecialCaseFn<((u32, u32), u32)>>::call(this, input);
+        println!("test \"cons tuple projection 3\" {{");
+        println!("    let input: ((u32, u32), u32) = ((1, 2), 3)");
+        println!("    let out = cons_tuples_impl__ConsTuplesFn_call<u32, u32, u32>(mut ConsTuplesFn {{ }}, input)");
+        println!("    assert out.0 == {}", expected.0);
+        println!("    assert out.1 == {}", expected.1);
+        println!("    assert out.2 == {}", expected.2);
+        println!("}}");
+    }
+    {
+        let input: ((u32, u32, u32), u32) = ((1, 2, 3), 4);
+        let expected = <ConsTuplesFn as MapSpecialCaseFn<((u32, u32, u32), u32)>>::call(this, input);
+        println!("test \"cons tuple projection 4\" {{");
+        println!("    let input: ((u32, u32, u32), u32) = ((1, 2, 3), 4)");
+        println!("    let out = cons_tuples_impl__ConsTuplesFn_call_2<u32, u32, u32, u32>(mut ConsTuplesFn {{ }}, input)");
+        println!("    assert out.0 == {}", expected.0);
+        println!("    assert out.1 == {}", expected.1);
+        println!("    assert out.2 == {}", expected.2);
+        println!("    assert out.3 == {}", expected.3);
+        println!("}}");
+    }
+    {
+        let input: ((u32, u32, u32, u32), u32) = ((1, 2, 3, 4), 5);
+        let expected = <ConsTuplesFn as MapSpecialCaseFn<((u32, u32, u32, u32), u32)>>::call(this, input);
+        println!("test \"cons tuple projection 5\" {{");
+        println!("    let input: ((u32, u32, u32, u32), u32) = ((1, 2, 3, 4), 5)");
+        println!("    let out = cons_tuples_impl__ConsTuplesFn_call_3<u32, u32, u32, u32, u32>(mut ConsTuplesFn {{ }}, input)");
+        println!("    assert out.0 == {}", expected.0);
+        println!("    assert out.1 == {}", expected.1);
+        println!("    assert out.2 == {}", expected.2);
+        println!("    assert out.3 == {}", expected.3);
+        println!("    assert out.4 == {}", expected.4);
+        println!("}}");
+    }
+    {
+        let input: ((u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5), 6);
+        let expected = <ConsTuplesFn as MapSpecialCaseFn<((u32, u32, u32, u32, u32), u32)>>::call(this, input);
+        println!("test \"cons tuple projection 6\" {{");
+        println!("    let input: ((u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5), 6)");
+        println!("    let out = cons_tuples_impl__ConsTuplesFn_call_4<u32, u32, u32, u32, u32, u32>(mut ConsTuplesFn {{ }}, input)");
+        println!("    assert out.0 == {}", expected.0);
+        println!("    assert out.1 == {}", expected.1);
+        println!("    assert out.2 == {}", expected.2);
+        println!("    assert out.3 == {}", expected.3);
+        println!("    assert out.4 == {}", expected.4);
+        println!("    assert out.5 == {}", expected.5);
+        println!("}}");
+    }
+    {
+        let input: ((u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6), 7);
+        let expected = <ConsTuplesFn as MapSpecialCaseFn<((u32, u32, u32, u32, u32, u32), u32)>>::call(this, input);
+        println!("test \"cons tuple projection 7\" {{");
+        println!("    let input: ((u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6), 7)");
+        println!("    let out = cons_tuples_impl__ConsTuplesFn_call_5<u32, u32, u32, u32, u32, u32, u32>(mut ConsTuplesFn {{ }}, input)");
+        println!("    assert out.0 == {}", expected.0);
+        println!("    assert out.1 == {}", expected.1);
+        println!("    assert out.2 == {}", expected.2);
+        println!("    assert out.3 == {}", expected.3);
+        println!("    assert out.4 == {}", expected.4);
+        println!("    assert out.5 == {}", expected.5);
+        println!("    assert out.6 == {}", expected.6);
+        println!("}}");
+    }
+    {
+        let input: ((u32, u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6, 7), 8);
+        let expected = <ConsTuplesFn as MapSpecialCaseFn<((u32, u32, u32, u32, u32, u32, u32), u32)>>::call(this, input);
+        println!("test \"cons tuple projection 8\" {{");
+        println!("    let input: ((u32, u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6, 7), 8)");
+        println!("    let out = cons_tuples_impl__ConsTuplesFn_call_6<u32, u32, u32, u32, u32, u32, u32, u32>(mut ConsTuplesFn {{ }}, input)");
+        println!("    assert out.0 == {}", expected.0);
+        println!("    assert out.1 == {}", expected.1);
+        println!("    assert out.2 == {}", expected.2);
+        println!("    assert out.3 == {}", expected.3);
+        println!("    assert out.4 == {}", expected.4);
+        println!("    assert out.5 == {}", expected.5);
+        println!("    assert out.6 == {}", expected.6);
+        println!("    assert out.7 == {}", expected.7);
+        println!("}}");
+    }
+    {
+        let input: ((u32, u32, u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6, 7, 8), 9);
+        let expected = <ConsTuplesFn as MapSpecialCaseFn<((u32, u32, u32, u32, u32, u32, u32, u32), u32)>>::call(this, input);
+        println!("test \"cons tuple projection 9\" {{");
+        println!("    let input: ((u32, u32, u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6, 7, 8), 9)");
+        println!("    let out = cons_tuples_impl__ConsTuplesFn_call_7<u32, u32, u32, u32, u32, u32, u32, u32, u32>(mut ConsTuplesFn {{ }}, input)");
+        println!("    assert out.0 == {}", expected.0);
+        println!("    assert out.1 == {}", expected.1);
+        println!("    assert out.2 == {}", expected.2);
+        println!("    assert out.3 == {}", expected.3);
+        println!("    assert out.4 == {}", expected.4);
+        println!("    assert out.5 == {}", expected.5);
+        println!("    assert out.6 == {}", expected.6);
+        println!("    assert out.7 == {}", expected.7);
+        println!("    assert out.8 == {}", expected.8);
+        println!("}}");
+    }
+    {
+        let input: ((u32, u32, u32, u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6, 7, 8, 9), 10);
+        let expected = <ConsTuplesFn as MapSpecialCaseFn<((u32, u32, u32, u32, u32, u32, u32, u32, u32), u32)>>::call(this, input);
+        println!("test \"cons tuple projection 10\" {{");
+        println!("    let input: ((u32, u32, u32, u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6, 7, 8, 9), 10)");
+        println!("    let out = cons_tuples_impl__ConsTuplesFn_call_8<u32, u32, u32, u32, u32, u32, u32, u32, u32, u32>(mut ConsTuplesFn {{ }}, input)");
+        println!("    assert out.0 == {}", expected.0);
+        println!("    assert out.1 == {}", expected.1);
+        println!("    assert out.2 == {}", expected.2);
+        println!("    assert out.3 == {}", expected.3);
+        println!("    assert out.4 == {}", expected.4);
+        println!("    assert out.5 == {}", expected.5);
+        println!("    assert out.6 == {}", expected.6);
+        println!("    assert out.7 == {}", expected.7);
+        println!("    assert out.8 == {}", expected.8);
+        println!("    assert out.9 == {}", expected.9);
+        println!("}}");
+    }
+    {
+        let input: ((u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 11);
+        let expected = <ConsTuplesFn as MapSpecialCaseFn<((u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), u32)>>::call(this, input);
+        println!("test \"cons tuple projection 11\" {{");
+        println!("    let input: ((u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6, 7, 8, 9, 10), 11)");
+        println!("    let out = cons_tuples_impl__ConsTuplesFn_call_9<u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32>(mut ConsTuplesFn {{ }}, input)");
+        println!("    assert out.0 == {}", expected.0);
+        println!("    assert out.1 == {}", expected.1);
+        println!("    assert out.2 == {}", expected.2);
+        println!("    assert out.3 == {}", expected.3);
+        println!("    assert out.4 == {}", expected.4);
+        println!("    assert out.5 == {}", expected.5);
+        println!("    assert out.6 == {}", expected.6);
+        println!("    assert out.7 == {}", expected.7);
+        println!("    assert out.8 == {}", expected.8);
+        println!("    assert out.9 == {}", expected.9);
+        println!("    assert out.10 == {}", expected.10);
+        println!("}}");
+    }
+    {
+        let input: ((u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), 12);
+        let expected = <ConsTuplesFn as MapSpecialCaseFn<((u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), u32)>>::call(this, input);
+        println!("test \"cons tuple projection 12\" {{");
+        println!("    let input: ((u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32), u32) = ((1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11), 12)");
+        println!("    let out = cons_tuples_impl__ConsTuplesFn_call_10<u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32, u32>(mut ConsTuplesFn {{ }}, input)");
+        println!("    assert out.0 == {}", expected.0);
+        println!("    assert out.1 == {}", expected.1);
+        println!("    assert out.2 == {}", expected.2);
+        println!("    assert out.3 == {}", expected.3);
+        println!("    assert out.4 == {}", expected.4);
+        println!("    assert out.5 == {}", expected.5);
+        println!("    assert out.6 == {}", expected.6);
+        println!("    assert out.7 == {}", expected.7);
+        println!("    assert out.8 == {}", expected.8);
+        println!("    assert out.9 == {}", expected.9);
+        println!("    assert out.10 == {}", expected.10);
+        println!("    assert out.11 == {}", expected.11);
+        println!("}}");
+    }
+}
+
 fn check_index(call: &str, expected: Option<usize>) {
     match expected {
         Some(n) => println!("    assert match {call} {{ .Some(v) => v == {n}, .None => false }}"),
@@ -91,6 +305,7 @@ fn either_or_both() {
     marker::compare();
     size_hints();
     itertools_key_refs();
+    itertools_projection_snapshots();
     let cases: [EitherOrBoth<i32, u32>; 3] = [Left(-7), Right(42), Both(1, 2)];
     let prefix = "either_or_both__EitherOrBoth_A__B__";
     for (i, item) in cases.into_iter().enumerate() {
@@ -1251,6 +1466,105 @@ mod sudoku {
             }
             println!("}}");
         }
+    }
+}
+
+fn mutable_owned_accumulator_results() {
+    println!("test \"naive Levenshtein mutable matrix\" {{");
+    for (left, right) in [
+        ("", ""),
+        ("", "abc"),
+        ("kitten", "sitting"),
+        ("café", "cafe"),
+        ("東京", "京都"),
+        ("e\u{301}", "é"),
+    ] {
+        let expected = the_algorithms_rust::string::naive_levenshtein_distance(left, right);
+        println!("    assert naive_levenshtein_distance(\"{left}\", \"{right}\") == {expected}");
+    }
+    println!("}}");
+
+    println!("test \"rod cutting mutable accumulator\" {{");
+    for prices in [
+        vec![],
+        vec![1usize],
+        vec![1, 5, 8, 9, 10],
+        vec![3, 5, 8, 9, 10, 17, 17, 20],
+        vec![2, 7, 3, 9, 4],
+    ] {
+        let expected = the_algorithms_rust::dynamic_programming::rod_cut(&prices);
+        println!("    assert rod_cut({prices:?}) == {expected}");
+    }
+    println!("}}");
+
+    for (case, (capacity, weights, values)) in [
+        (5usize, vec![2usize, 3, 4], vec![3usize, 4, 5]),
+        (7, vec![1, 3, 4, 5], vec![1, 4, 5, 7]),
+        (4, vec![4, 2, 3], vec![5, 3, 4]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let matrix = generate_knapsack_matrix(capacity, &weights, &values);
+        println!("test \"knapsack matrix mutable accumulator {case}\" {{");
+        println!("    let matrix = generate_knapsack_matrix({capacity}, {weights:?}, {values:?})");
+        println!("    assert matrix.len() == {}", matrix.len());
+        for (row, expected) in matrix.iter().enumerate() {
+            println!("    assert matrix[{row}].len() == {}", expected.len());
+            for (column, value) in expected.iter().enumerate() {
+                println!("    assert matrix[{row}][{column}] == {value}");
+            }
+        }
+        println!("}}");
+    }
+
+    for (case, (capacity, items)) in [
+        (5usize, vec![(2usize, 3usize), (3, 4), (4, 5)]),
+        (7, vec![(1, 1), (3, 4), (4, 5), (5, 7)]),
+        (4, vec![(4, 5), (2, 3), (3, 4)]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rust_items: Vec<Item> = items
+            .iter()
+            .map(|&(weight, value)| Item { weight, value })
+            .collect();
+        let solution = knapsack(capacity, rust_items);
+        println!("test \"knapsack mutable matrix {case}\" {{");
+        let blood_items = items
+            .iter()
+            .map(|(weight, value)| format!("Item {{ weight: {weight}, value: {value} }}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("    let result = knapsack({capacity}, move [{blood_items}])");
+        println!("    assert result.optimal_profit == {}", solution.optimal_profit);
+        println!("    assert result.total_weight == {}", solution.total_weight);
+        println!("    assert result.item_indices == {:?}", solution.item_indices);
+        println!("}}");
+    }
+
+    for (case, (lag, cmndf, rate)) in [
+        (1usize, vec![1.0f64, 0.25, 0.5], 1000.0f64),
+        (2, vec![1.0, 0.8, 0.2, 0.4], 44100.0),
+        (0, vec![0.5, 0.7], 8000.0),
+        (1, vec![1.0, 1.0, 1.0], 16000.0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let interpolation = parabolic_interpolation(lag, &cmndf).to_bits();
+        let result = YinResult {
+            sample_rate: rate,
+            best_lag: lag,
+            cmndf: cmndf.clone(),
+        };
+        let frequency = result.get_frequency_with_interpolation().to_bits();
+        println!("test \"yin interpolation mutable ordering {case}\" {{");
+        println!("    assert (parabolic_interpolation({lag}, {cmndf:?})).to_bits() == {interpolation}");
+        println!("    let result = YinResult {{ sample_rate: {rate:?}, best_lag: {lag}, cmndf: {cmndf:?} }}");
+        println!("    assert (signal_analysis__yin__YinResult_get_frequency_with_interpolation(result)).to_bits() == {frequency}");
+        println!("}}");
     }
 }
 
@@ -2874,6 +3188,133 @@ fn itertools_key_refs() {
     println!("}}");
 }
 
+fn itertools_projection_snapshots() {
+    type Ordered = MergeFuncLR<fn(&i32, &i32) -> Ordering, Ordering>;
+    type BoolFn = fn(&i32, &i32) -> bool;
+    println!("test \"itertools projection snapshots\" {{");
+    for (case, (left, right)) in [(-4i32, 9i32), (0, -1), (i32::MAX, i32::MIN)]
+        .into_iter()
+        .enumerate()
+    {
+        let ordered_left = <Ordered as OrderingOrBool<i32, i32>>::left(left);
+        let ordered_right = <Ordered as OrderingOrBool<i32, i32>>::right(right);
+        assert!(matches!(ordered_left, EitherOrBoth::Left(x) if x == left));
+        assert!(matches!(ordered_right, EitherOrBoth::Right(y) if y == right));
+        println!(
+            "    assert match merge_join__MergeFuncLR_F__std__cmp__Ordering__left<i32, i32, i32>({left}) {{ .Left {{ field0: v }} => v == {left}, _ => false }}"
+        );
+        println!(
+            "    assert match merge_join__MergeFuncLR_F__std__cmp__Ordering__right<i32, i32, i32>({right}) {{ .Right {{ field0: v }} => v == {right}, _ => false }}"
+        );
+        for (name, expected) in [
+            ("F_left", <BoolFn as OrderingOrBool<i32, i32>>::left(left)),
+            (
+                "merge_join__MergeLte_left",
+                <MergeLte as OrderingOrBool<i32, i32>>::left(left),
+            ),
+        ] {
+            let generic = if name.starts_with('F') {
+                "<i32, i32>"
+            } else {
+                "<i32>"
+            };
+            println!("    assert {name}{generic}({left}) == {expected}");
+        }
+        for (name, expected) in [
+            (
+                "F_right",
+                <BoolFn as OrderingOrBool<i32, i32>>::right(right),
+            ),
+            (
+                "merge_join__MergeLte_right",
+                <MergeLte as OrderingOrBool<i32, i32>>::right(right),
+            ),
+        ] {
+            let generic = if name.starts_with('F') {
+                "<i32, i32>"
+            } else {
+                "<i32>"
+            };
+            println!("    assert {name}{generic}({right}) == {expected}");
+        }
+        let mut by = ById;
+        let made = by.make(left);
+        println!("    let by{case} = ById {{ }}");
+        println!(
+            "    assert duplicates_impl__private__ById_make<i32>(mut by{case}, {left}).field0 == {}",
+            made.0
+        );
+    }
+    println!("}}");
+    for (case, size) in [1usize, 2, 4].into_iter().enumerate() {
+        let mut index = ChunkIndex::new(size);
+        println!("test \"chunk index projection {case}\" {{");
+        println!("    let c = groupbylazy__ChunkIndex_new({size})");
+        for step in 0..5u32 {
+            let expected = <ChunkIndex as KeyFunction<u32>>::call_mut(&mut index, step);
+            println!(
+                "    assert groupbylazy__ChunkIndex_call_mut<u32>(mut c, {step}) == {expected}"
+            );
+            println!(
+                "    assert c.index == {} && c.key == {}",
+                index.index, index.key
+            );
+        }
+        println!("}}");
+    }
+}
+
+fn matrix_projection_snapshots() {
+    for (case, (data, rows, cols, at)) in [
+        (vec![1i32, 2, 3, 4, 5, 6], 2usize, 3usize, [1usize, 2usize]),
+        (vec![-7i32, 0, 9], 3, 1, [2, 0]),
+        (vec![i32::MIN, 8, i32::MAX, -4], 2, 2, [0, 1]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let matrix = the_algorithms_rust::math::Matrix::new(data.clone(), rows, cols);
+        let expected = matrix[at];
+        println!("test \"matrix index projection {case}\" {{");
+        println!("    let data: Vec<i32> = {data:?}");
+        println!("    let m = math__matrix_ops__Matrix_T__new<i32>(move data, {rows}, {cols})");
+        println!(
+            "    assert math__matrix_ops__Matrix_T__index<i32>(m, [{}u64, {}u64]) == {expected}",
+            at[0], at[1]
+        );
+        println!("}}");
+    }
+}
+
+fn subimage_projection_snapshots() {
+    println!("@derive(Copy)\npub struct ViewPayload {{ field0: u32 }}");
+    for (case, (payload, x, y, width, height)) in
+        [(11u32, 2u32, 3u32, 5u32, 7u32), (u32::MAX, 0, 1, 1, 1)]
+            .into_iter()
+            .enumerate()
+    {
+        let rect = Rect {
+            x,
+            y,
+            width,
+            height,
+        };
+        let sub = SubImage::new(ViewPayload(payload), rect);
+        let inner = std::ops::Deref::deref(&sub);
+        println!("test \"subimage deref projection {case}\" {{");
+        println!("    let payload = ViewPayload {{ field0: {payload} }}");
+        println!(
+            "    let s = images__sub_image__SubImage_I__new<ViewPayload>(payload, Rect {{ x: {x}, y: {y}, width: {width}, height: {height} }})"
+        );
+        println!("    let inner = images__sub_image__SubImage_I__deref<ViewPayload>(s)");
+        println!(
+            "    assert inner.image.field0 == {payload} && inner.xoffset == {} && inner.yoffset == {} && inner.xstride == {} && inner.ystride == {}",
+            inner.xoffset, inner.yoffset, inner.xstride, inner.ystride
+        );
+        println!("}}");
+    }
+}
+
 fn imageproc_borrow_snapshots() {
     println!("test \"imageproc kernel slice snapshot\" {{");
     for (case, (data, width, height)) in [
@@ -3492,6 +3933,44 @@ fn array_results() {
     println!("}}");
 }
 
+fn mutable_slice_snapshots() {
+    for (case, (x, m)) in [(3isize, 10isize), (8, 70), (64, 137)].into_iter().enumerate() {
+        let expected = pad101(x, m);
+        println!("test \"pad101 mutable ends {case}\" {{");
+        println!("    let expected: Vec<bool> = {expected:?}");
+        println!("    let actual = pad101({x}, {m})");
+        println!("    assert actual.len() == {}", expected.len());
+        println!(
+            "    for i in 0u64..{} {{ assert actual[i] == expected[i] }}\n}}",
+            expected.len()
+        );
+    }
+
+    let cases: [Vec<(u64, u32)>; 4] = [
+        vec![(3, 2)],
+        vec![(1, 63), (7, 3)],
+        vec![(u64::MAX, 64)],
+        vec![(5, 20), (9, 57), (11, 40)],
+    ];
+    for (case, values) in cases.into_iter().enumerate() {
+        let mut encoding = HuffmanEncoding::new();
+        println!("test \"Huffman mutable last {case}\" {{");
+        println!("    let enc = general__huffman_encoding__HuffmanEncoding_new()");
+        for (value, bits) in values {
+            encoding.add_data(HuffmanValue { value, bits });
+            println!(
+                "    general__huffman_encoding__HuffmanEncoding_add_data(mut enc, HuffmanValue {{ value: {value}, bits: {bits} }})"
+            );
+        }
+        println!("    assert enc.num_bits == {}", encoding.num_bits);
+        println!("    assert enc.data.len() == {}", encoding.data.len());
+        for (index, expected) in encoding.data.iter().enumerate() {
+            println!("    assert enc.data[{index}] == {expected}");
+        }
+        println!("}}");
+    }
+}
+
 fn buffer_sizes<T: Clone + Default>(prefix: &str, new: T) {
     // Both pinned buffers contain a single byte array. Compare its length
     // without inspecting any uninitialized Rust storage.
@@ -3850,6 +4329,7 @@ fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
         Some("itertools") => {
+            cons_tuple_projection_snapshots();
             either_or_both();
             typed_kernels::itertools();
             typed_asserts::itertools();
@@ -3857,6 +4337,7 @@ fn main() {
         Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
         Some("imageproc") => {
+            canvas_projection_snapshots();
             typed_floats::imageproc();
             typed_kernels::imageproc();
             println!("test \"BRIEF descriptor metadata\" {{");
@@ -3920,6 +4401,7 @@ fn main() {
             image_private_borrow_snapshots();
             pnm_optional_snapshots();
             view_flat_snapshots();
+            subimage_projection_snapshots();
             typed_errors::image_errors::compare();
             typed_traits::image();
             typed_floats::image();
@@ -3944,6 +4426,8 @@ fn main() {
             checked_algorithms();
             segments();
             array_results();
+            mutable_slice_snapshots();
+            mutable_owned_accumulator_results();
             algorithms();
             bit_manipulation();
             matrix_and_strings();
@@ -4020,6 +4504,7 @@ fn main() {
             }
             println!("}}");
             kth_factor_slice_get();
+            matrix_projection_snapshots();
         }
         Some("libm") => {
             hex_float_parser();

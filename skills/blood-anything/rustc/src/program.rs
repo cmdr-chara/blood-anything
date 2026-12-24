@@ -42,6 +42,8 @@ pub struct Function<'tcx> {
     pub owned: BTreeSet<usize>,
     pub generics: Vec<String>,
     pub ordered: BTreeSet<u32>,
+    // Borrowed key parameters of a String map are represented as text.
+    pub text_queries: BTreeSet<u32>,
     // Traits whose associated types are passed as extra parameters.
     pub traits: Vec<(DefId, u32)>,
     pub projections: BTreeSet<String>,
@@ -73,7 +75,7 @@ pub fn normalized_signature<'tcx>(
         None => tcx.fn_sig(id).instantiate_identity(),
     };
     let sig = raw.skip_normalization();
-    let sig = if sig.has_aliases() && !sig.has_non_region_param() {
+    let sig = if sig.has_aliases() {
         tcx.try_normalize_erasing_regions(ty::TypingEnv::post_analysis(tcx, id), raw)
             .map_err(|_| "unresolved associated type")?
     } else {
@@ -214,6 +216,23 @@ impl<'tcx> Function<'tcx> {
         types.projections.borrow_mut().clear();
         let body = tcx.hir_body_owned_by(id.expect_local());
         let generics = tcx.generics_of(id);
+        for clause in tcx.param_env(id).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else {
+                continue;
+            };
+            let tr = bound.skip_binder();
+            let string_key = tr
+                .self_ty()
+                .ty_adt_def()
+                .is_some_and(|d| tcx.is_lang_item(d.did(), crate::LangItem::String));
+            if string_key && tcx.is_diagnostic_item(rustc_span::sym::Borrow, tr.def_id()) {
+                for ty in tr.trait_ref.args.types() {
+                    if let ty::Param(param) = ty.kind() {
+                        self.text_queries.insert(param.index);
+                    }
+                }
+            }
+        }
         // A type that also appears inside Self or another argument still needs
         // its own name, so only whole parameters can be replaced.
         let whole = |index: u32| {
@@ -243,6 +262,8 @@ impl<'tcx> Function<'tcx> {
                 {
                     self.streams.insert(param.index, item);
                 }
+                ty::GenericParamDefKind::Type { .. }
+                    if self.text_queries.contains(&param.index) => {}
                 ty::GenericParamDefKind::Type { .. } => {
                     // Blood requires separate bounds for ordering and equality.
                     let ordered = tcx.param_env(id).caller_bounds().any(|clause| {
@@ -309,6 +330,7 @@ impl<'tcx> Function<'tcx> {
                 _ => return Err("destructuring parameter".into()),
             };
             let mapped = match ty.peel_refs().kind() {
+                ty::Param(p) if self.text_queries.contains(&p.index) => "str".into(),
                 ty::Param(p) if let Some(callable) = self.callables.get(&p.index) => {
                     callable.clone()
                 }

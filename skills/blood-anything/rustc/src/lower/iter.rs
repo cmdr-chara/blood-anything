@@ -28,8 +28,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // A mutable by-value binding can be reassigned without writing
                 // back to the source, even under a shared reference pattern.
                 let ty = self.check.pat_ty(pat);
-                if !ty.is_primitive() {
-                    return Err("non-scalar mutable iterator binding".into());
+                if ty.is_ref() || self.program.types.borrowed(ty) {
+                    return Err("mutable iterator reference binding".into());
                 }
                 let local = self.local_name(key);
                 locals.push(format!("let {local}: {} = {base}", self.ty(ty)?));

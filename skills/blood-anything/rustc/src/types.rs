@@ -169,20 +169,38 @@ impl<'tcx> Types<'tcx> {
     // included: Blood clone copies their plain fields, and Rust shared
     // references cannot observe later writes through them.
     pub fn cloneable_data(&self, ty: Ty<'tcx>) -> bool {
-        self.cloneable_data_at(ty, 0)
+        self.cloneable_data_at(ty, 0, &mut Vec::new())
     }
 
-    fn cloneable_data_at(&self, ty: Ty<'tcx>, depth: u32) -> bool {
-        if depth > 16 {
+    fn cloneable_data_at(&self, ty: Ty<'tcx>, depth: u32, visiting: &mut Vec<Ty<'tcx>>) -> bool {
+        if depth > 64 {
             return false;
         }
+        // Recursive immutable values are finite in Rust even though their type
+        // recursion is not. Cut a repeated type here: every variant or field on
+        // the cycle is still inspected at its first occurrence, so interior
+        // mutability anywhere in the recursive shape is rejected.
+        if visiting.contains(&ty) {
+            return true;
+        }
+        visiting.push(ty);
+        let result = self.cloneable_data_inner(ty, depth, visiting);
+        visiting.pop();
+        result
+    }
+
+    fn cloneable_data_inner(&self, ty: Ty<'tcx>, depth: u32, visiting: &mut Vec<Ty<'tcx>>) -> bool {
         match ty.kind() {
             ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => true,
             ty::Tuple(fields) => fields
                 .iter()
-                .all(|field| self.cloneable_data_at(field, depth + 1)),
-            ty::Array(inner, _) | ty::Slice(inner) => self.cloneable_data_at(*inner, depth + 1),
-            ty::Ref(_, inner, hir::Mutability::Not) => self.cloneable_data_at(*inner, depth + 1),
+                .all(|field| self.cloneable_data_at(field, depth + 1, visiting)),
+            ty::Array(inner, _) | ty::Slice(inner) => {
+                self.cloneable_data_at(*inner, depth + 1, visiting)
+            }
+            ty::Ref(_, inner, hir::Mutability::Not) => {
+                self.cloneable_data_at(*inner, depth + 1, visiting)
+            }
             ty::Ref(..) => false,
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
@@ -191,7 +209,7 @@ impl<'tcx> Types<'tcx> {
                     return true;
                 }
                 if tcx.is_lang_item(id, crate::LangItem::Option) {
-                    return self.cloneable_data_at(args.type_at(0), depth + 1);
+                    return self.cloneable_data_at(args.type_at(0), depth + 1, visiting);
                 }
                 if tcx.is_lang_item(id, crate::LangItem::String)
                     || self.integer_range(ty)
@@ -201,11 +219,11 @@ impl<'tcx> Types<'tcx> {
                     return true;
                 }
                 if tcx.is_diagnostic_item(sym::Vec, id) {
-                    return self.cloneable_data_at(args.type_at(0), depth + 1);
+                    return self.cloneable_data_at(args.type_at(0), depth + 1, visiting);
                 }
                 if self.tree_map(ty) {
-                    return self.cloneable_data_at(args.type_at(0), depth + 1)
-                        && self.cloneable_data_at(args.type_at(1), depth + 1);
+                    return self.cloneable_data_at(args.type_at(0), depth + 1, visiting)
+                        && self.cloneable_data_at(args.type_at(1), depth + 1, visiting);
                 }
                 id.is_local()
                     && !def.is_union()
@@ -215,7 +233,7 @@ impl<'tcx> Types<'tcx> {
                             .type_of(field.did)
                             .instantiate(tcx, args)
                             .skip_normalization();
-                        self.cloneable_data_at(field_ty, depth + 1)
+                        self.cloneable_data_at(field_ty, depth + 1, visiting)
                     })
             }
             // Blood generic declarations constrain type parameters to Copy
@@ -245,8 +263,23 @@ impl<'tcx> Types<'tcx> {
 
     // An Option carrying one immutable snapshot has no value in its None case,
     // so the payload type does not affect the early return shape.
-    pub fn snapshot_output(&self, ty: Ty<'tcx>) -> bool {
+    fn snapshot_value(&self, ty: Ty<'tcx>, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
         if self.snapshot_ref(ty) {
+            return true;
+        }
+        let ty::Tuple(fields) = ty.kind() else {
+            return false;
+        };
+        fields
+            .iter()
+            .all(|field| self.snapshot_value(field, depth + 1))
+    }
+
+    pub fn snapshot_output(&self, ty: Ty<'tcx>) -> bool {
+        if self.snapshot_value(ty, 0) {
             return true;
         }
         let ty::Adt(def, args) = ty.kind() else {
@@ -254,7 +287,7 @@ impl<'tcx> Types<'tcx> {
         };
         self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && args.len() == 1
-            && self.snapshot_ref(args.type_at(0))
+            && self.snapshot_value(args.type_at(0), 0)
     }
 
     // Static string literals can outlive any caller. Other references,

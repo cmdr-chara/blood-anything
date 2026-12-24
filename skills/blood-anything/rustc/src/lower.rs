@@ -18,7 +18,7 @@ use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::util::IntTypeExt;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 pub use traits::Operation;
 
 // Typeck results describe the generic HIR. Rebind type-bearing queries
@@ -82,6 +82,7 @@ pub struct Lower<'a, 'tcx> {
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    writebacks: Vec<ActiveWriteback>,
     in_closure: bool,
     loop_depth: usize,
     loop_labels: HashMap<hir::HirId, usize>,
@@ -222,6 +223,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             lazy_iterators: HashMap::new(),
+            writebacks: Vec::new(),
             calls: Vec::new(),
             operations: Vec::new(),
             request: None,
@@ -234,6 +236,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn ty(&self, ty: Ty<'tcx>) -> Code {
+        if let ty::Param(param) = ty.kind()
+            && self.program.functions[&self.key]
+                .text_queries
+                .contains(&param.index)
+        {
+            return Ok("str".into());
+        }
         self.program.types.blood(ty)
     }
 
@@ -262,6 +271,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return mode.1.is_not();
         }
         false
+    }
+
+    // An index expression whose value cannot change between the place
+    // evaluation and the write. Anything computed is rejected in expression
+    // positions that have no way to emit the temporary exactly once.
+    fn repeatable_index(&self, expr: &Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Lit(_) => true,
+            E::Path(_) => self.fixed_local(expr),
+            E::DropTemps(inner) | E::Use(inner, _) => self.repeatable_index(inner),
+            _ => false,
+        }
     }
 
     // A place that names the same storage each time it is evaluated. Rust
@@ -338,6 +359,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 lines.push(format!("assert {at} < {base}.len()"));
                 Ok(Some(format!("{base}[{at}]")))
             }
+            E::MethodCall(..) => self.mutable_slice_place_at(expr, Some(lines)),
             _ => Ok(None),
         }
     }
@@ -469,11 +491,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn local_name(&self, key: hir::HirId) -> String {
-        self.unique_local(format!(
-            "{}_ba{}",
-            self.tcx.hir_name(key),
-            key.local_id.as_u32()
-        ))
+        let mut name = self.tcx.hir_name(key).to_string();
+        if let Some(first) = name.chars().next()
+            && first.is_uppercase()
+        {
+            // Macro type parameters can become uppercase value bindings in
+            // expansion. Blood reserves that shape for types, not locals.
+            let rest = &name[first.len_utf8()..];
+            name = first.to_lowercase().collect::<String>() + rest;
+        }
+        self.unique_local(format!("{name}_ba{}", key.local_id.as_u32()))
     }
 
     fn unique_local(&self, mut name: String) -> String {
@@ -509,6 +536,185 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::DropTemps(x) | E::Use(x, _) => self.const_bool(x),
             _ => None,
         }
+    }
+
+    fn assignment_writebacks(&self, place: &'tcx Expr<'tcx>) -> Vec<String> {
+        self.writebacks
+            .iter()
+            .filter(|writeback| {
+                let mut scan = KeyUseScan {
+                    check: &self.check,
+                    key: writeback.key,
+                    found: false,
+                };
+                <KeyUseScan as intravisit::Visitor>::visit_expr(&mut scan, place);
+                scan.found
+            })
+            .map(|writeback| writeback.store.clone())
+            .collect()
+    }
+
+    // `Option::as_mut` produces a temporary mutable reference that Blood has
+    // no value for. For a primitive payload the exact local form is a copy
+    // plus a writeback: the original enum is reconstructed before every
+    // return and when the arm ends. Reads of the original inside the arm are
+    // rejected, so the copy cannot become observably stale.
+    fn option_as_mut_writeback(
+        &mut self,
+        cond: &'tcx Expr<'tcx>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+    ) -> Result<Option<String>, String> {
+        let E::Let(local) = cond.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, receiver, [], _) = local.init.kind else {
+            return Ok(None);
+        };
+        let Some(method) = self.check.type_dependent_def_id(local.init.hir_id) else {
+            return Ok(None);
+        };
+        if self.tcx.item_name(method).as_str() != "as_mut" {
+            return Ok(None);
+        }
+        if method.is_local() || self.tcx.trait_of_assoc(method).is_some() {
+            return Err("unsupported Option::as_mut".into());
+        }
+        let Some(method_impl) = self.tcx.impl_of_assoc(method) else {
+            return Err("unsupported Option::as_mut".into());
+        };
+        let impl_ty = self
+            .tcx
+            .type_of(method_impl)
+            .instantiate_identity()
+            .skip_normalization();
+        if !matches!(impl_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
+        {
+            return Err("unsupported Option::as_mut".into());
+        }
+
+        let PatKind::TupleStruct(ref path, [inner], dots) = local.pat.kind else {
+            return Err("Option::as_mut pattern".into());
+        };
+        if dots.as_opt_usize().is_some() {
+            return Err("Option::as_mut pattern".into());
+        }
+        let ctor = self
+            .check
+            .qpath_res(path, local.pat.hir_id)
+            .opt_def_id()
+            .ok_or("Option::as_mut pattern constructor")?;
+        if !self
+            .tcx
+            .is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+        {
+            return Err("Option::as_mut non-Some pattern".into());
+        }
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = inner.kind else {
+            return Err("Option::as_mut binding".into());
+        };
+
+        let ty::Adt(out_def, out_args) = self.check.expr_ty(local.init).kind() else {
+            return Err("Option::as_mut output".into());
+        };
+        if !self
+            .tcx
+            .is_lang_item(out_def.did(), crate::LangItem::Option)
+        {
+            return Err("Option::as_mut output".into());
+        }
+        let ty::Ref(_, payload, hir::Mutability::Mut) = out_args.type_at(0).kind() else {
+            return Err("Option::as_mut payload".into());
+        };
+        let payload = *payload;
+        if !payload.is_primitive() || wide_int(payload) {
+            return Err("non-scalar Option::as_mut payload".into());
+        }
+        let receiver_option = self.check.expr_ty(receiver).peel_refs();
+        let ty::Adt(receiver_def, receiver_args) = receiver_option.kind() else {
+            return Err("Option::as_mut receiver".into());
+        };
+        if !self
+            .tcx
+            .is_lang_item(receiver_def.did(), crate::LangItem::Option)
+            || receiver_args.type_at(0) != payload
+        {
+            return Err("Option::as_mut receiver type".into());
+        }
+        let mut setup = Vec::new();
+        let Some(place) = self.exclusive_place(receiver, &mut setup)? else {
+            return Err("Option::as_mut receiver place".into());
+        };
+        if !setup.is_empty() {
+            return Err("computed Option::as_mut receiver".into());
+        }
+        let Some(root) = self.place_root(receiver) else {
+            return Err("Option::as_mut receiver root".into());
+        };
+
+        let mut scan = OptionAsMutScan {
+            check: &self.check,
+            key,
+            root,
+            allowed: HashSet::new(),
+            methods: Vec::new(),
+            violation: false,
+        };
+        intravisit::walk_expr(&mut scan, yes);
+        if scan.violation
+            || !scan
+                .methods
+                .iter()
+                .all(|id| self.integer_impl(*id).is_some())
+        {
+            return Err("unsafe Option::as_mut alias use".into());
+        }
+
+        let serial = local.init.hir_id.local_id.as_u32();
+        let source = self.unique_local(format!("baAsMSrc{serial}"));
+        let copy = self.unique_local(format!("baAsMCopy{serial}"));
+        let enum_ty = self.ty(receiver_option)?;
+        let payload_ty = self.ty(payload)?;
+        let store = format!("{place} = {enum_ty}.Some({copy})");
+        let saved = self.bindings.insert(key, copy.clone());
+        self.writebacks.push(ActiveWriteback {
+            key,
+            store: store.clone(),
+        });
+        let value_ty = self.check.expr_ty(yes);
+        let lowered = if value_ty.is_unit() {
+            self.expr(yes)
+        } else {
+            self.direct_value(yes)
+        };
+        self.writebacks.pop();
+        match saved {
+            Some(previous) => {
+                self.bindings.insert(key, previous);
+            }
+            None => {
+                self.bindings.remove(&key);
+            }
+        }
+        let yes_code = lowered?;
+        let mut lines = vec![format!("let {copy}: {payload_ty} = {source}")];
+        if value_ty.is_unit() {
+            lines.extend([yes_code, store]);
+        } else if value_ty.is_never() {
+            // Every exit already stored the copy.
+            lines.push(yes_code);
+        } else {
+            let value = self.unique_local(format!("baAsMValue{serial}"));
+            lines.extend([format!("let {value} = {yes_code}"), store, value]);
+        }
+        let arm = block(&lines);
+        let none = no
+            .map(|e| self.direct_value(e))
+            .transpose()?
+            .unwrap_or_else(|| "()".into());
+        Ok(Some(format!(
+            "match {place} {{ .Some({source}) => {arm}, .None => {none} }}"
+        )))
     }
 
     // assert_eq! and assert_ne! expand to a match on a tuple of two shared
@@ -1293,6 +1499,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             PatKind::Tuple(fields, ..) if fields.is_empty() => Ok("_".into()),
             _ => Err("pattern".into()),
         }
+    }
+
+    /// Rust runs the right side of an assignment before the operands of the
+    /// place. Blood runs them in source order, which only matters when the
+    /// right side can change what the place reads.
+    fn assigns_value_first(&self, place: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> bool {
+        let mut left = EffectScan::new(&self.check);
+        intravisit::Visitor::visit_expr(&mut left, place);
+        let mut right = EffectScan::new(&self.check);
+        intravisit::Visitor::visit_expr(&mut right, value);
+        left.computed
+            && right.effects
+            && (left.effects || right.closure || !left.locals.is_disjoint(&right.locals))
     }
 
     /// Whether nothing that could change a value runs in expr before it reads key.
@@ -2208,7 +2427,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Assign(x, y, _) if wide_int(self.check.expr_ty(x)) => {
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
-            E::Assign(x, y, _) => Ok(format!("{} = {}", self.expr(x)?, self.value(y)?)),
+            E::Assign(x, y, _) => {
+                let place = self.expr(x)?;
+                let value = self.value(y)?;
+                let writebacks = self.assignment_writebacks(x);
+                let mut lines = if self.assigns_value_first(x, y) {
+                    let first =
+                        self.unique_local(format!("baAssigned{}", e.hir_id.local_id.as_u32()));
+                    vec![
+                        format!("let {first} = {value}"),
+                        format!("{place} = {first}"),
+                    ]
+                } else {
+                    vec![format!("{place} = {value}")]
+                };
+                if lines.len() == 1 && writebacks.is_empty() {
+                    return Ok(lines.remove(0));
+                }
+                lines.extend(writebacks);
+                Ok(block(&lines))
+            }
             E::AssignOp(op, x, y) => {
                 // A generic operator on a plain numeric local becomes a
                 // primitive operation after specialization. Keep computed
@@ -2264,10 +2502,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     format!("{lhs} {op} {rhs}")
                 };
-                Ok(block(&[
-                    format!("let {rhs}: {source} = {value}"),
-                    assignment,
-                ]))
+                let mut lines = vec![format!("let {rhs}: {source} = {value}"), assignment];
+                lines.extend(self.assignment_writebacks(x));
+                Ok(block(&lines))
             }
             E::If(cond, yes, no) if let Some(value) = literal_condition(cond) => {
                 match (value, no) {
@@ -2353,6 +2590,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
                 ))
             }
+            E::If(cond, yes, no)
+                if let Some(code) = self.option_as_mut_writeback(cond, yes, no)? =>
+            {
+                Ok(code)
+            }
             E::If(cond, yes, no) => {
                 let mut code = format!("if {} {}", self.expr(cond)?, self.expr(yes)?);
                 if let Some(no) = no {
@@ -2404,14 +2646,35 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Break(dest, None) if self.loop_jump(&dest) => Ok("break".into()),
             E::Continue(dest) if self.loop_jump(&dest) => Ok("continue".into()),
             E::Ret(_) if self.in_closure => Err("early return from iterator closure".into()),
-            E::Ret(None) => Ok("return".into()),
+            E::Ret(None) => {
+                if self.writebacks.is_empty() {
+                    return Ok("return".into());
+                }
+                let mut lines = self
+                    .writebacks
+                    .iter()
+                    .map(|writeback| writeback.store.clone())
+                    .collect::<Vec<_>>();
+                lines.push("return".into());
+                Ok(block(&lines))
+            }
             E::Ret(Some(x)) => {
                 let value = self.return_value(x)?;
-                if value.starts_with("fail ") {
-                    Ok(value)
+                let exit = if value.starts_with("fail ") {
+                    value
                 } else {
-                    Ok(format!("return {value}"))
+                    format!("return {value}")
+                };
+                if self.writebacks.is_empty() {
+                    return Ok(exit);
                 }
+                let mut lines = self
+                    .writebacks
+                    .iter()
+                    .map(|writeback| writeback.store.clone())
+                    .collect::<Vec<_>>();
+                lines.push(exit);
+                Ok(block(&lines))
             }
             E::Field(x, field) => {
                 let name = if matches!(self.check.expr_ty(x).peel_refs().kind(), ty::Tuple(_)) {
@@ -2431,6 +2694,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     ident(field)
                 };
                 Ok(format!("{}.{name}", self.expr(x)?))
+            }
+            E::Index(x, index, _) if self.range_full(index) && ty.peel_refs().is_str() => {
+                Ok(format!("({}).clone()", self.expr(x)?))
             }
             E::Index(x, index, _) if self.partial_range(index) => {
                 if let Some(range) = self.inline_range(index) {
@@ -2789,6 +3055,11 @@ struct Writeback {
     variant: String,
 }
 
+struct ActiveWriteback {
+    key: hir::HirId,
+    store: String,
+}
+
 struct WritebackScan<'a, 'tcx> {
     check: &'a Checked<'tcx>,
     key: hir::HirId,
@@ -2796,6 +3067,81 @@ struct WritebackScan<'a, 'tcx> {
     uses: usize,
     derefs: usize,
     violation: bool,
+}
+
+struct OptionAsMutScan<'a, 'tcx> {
+    check: &'a Checked<'tcx>,
+    key: hir::HirId,
+    root: hir::HirId,
+    allowed: HashSet<hir::HirId>,
+    methods: Vec<DefId>,
+    violation: bool,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for OptionAsMutScan<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        match e.kind {
+            E::Break(..) | E::Continue(..) => self.violation = true,
+            E::Match(_, _, MatchSource::TryDesugar(_)) => self.violation = true,
+            E::AddrOf(_, _, target) => {
+                let mut nested = KeyUseScan {
+                    check: self.check,
+                    key: self.key,
+                    found: false,
+                };
+                intravisit::walk_expr(&mut nested, target);
+                if nested.found {
+                    self.violation = true;
+                }
+            }
+            E::Unary(UnOp::Deref, inner) => {
+                if let E::Path(ref path) = inner.kind
+                    && matches!(
+                        self.check.qpath_res(path, inner.hir_id),
+                        Res::Local(id) if id == self.key
+                    )
+                {
+                    self.allowed.insert(inner.hir_id);
+                }
+            }
+            E::MethodCall(_, receiver, ..) => {
+                let mut nested = KeyUseScan {
+                    check: self.check,
+                    key: self.key,
+                    found: false,
+                };
+                <KeyUseScan as intravisit::Visitor>::visit_expr(&mut nested, receiver);
+                if nested.found {
+                    if let E::Path(ref path) = receiver.kind
+                        && matches!(
+                            self.check.qpath_res(path, receiver.hir_id),
+                            Res::Local(id) if id == self.key
+                        )
+                    {
+                        self.allowed.insert(receiver.hir_id);
+                    }
+                    if let Some(id) = self.check.type_dependent_def_id(e.hir_id) {
+                        self.methods.push(id);
+                    } else {
+                        self.violation = true;
+                    }
+                }
+            }
+            // Closure captures can be lowered through capture places rather
+            // than direct references to the alias, so any closure is kept
+            // conservative here.
+            E::Closure(_) => self.violation = true,
+            E::Path(ref path) => match self.check.qpath_res(path, e.hir_id) {
+                Res::Local(id) if id == self.key && !self.allowed.contains(&e.hir_id) => {
+                    self.violation = true;
+                }
+                Res::Local(id) if id == self.root => self.violation = true,
+                _ => (),
+            },
+            _ => (),
+        }
+        intravisit::walk_expr(self, e);
+    }
 }
 
 struct KeyUseScan<'a, 'tcx> {
@@ -2813,6 +3159,47 @@ impl<'tcx> intravisit::Visitor<'tcx> for KeyUseScan<'_, 'tcx> {
             )
         {
             self.found = true;
+        }
+        intravisit::walk_expr(self, e);
+    }
+}
+
+struct EffectScan<'a, 'tcx> {
+    check: &'a Checked<'tcx>,
+    locals: HashSet<hir::HirId>,
+    computed: bool,
+    effects: bool,
+    closure: bool,
+}
+
+impl<'a, 'tcx> EffectScan<'a, 'tcx> {
+    fn new(check: &'a Checked<'tcx>) -> Self {
+        Self {
+            check,
+            locals: HashSet::new(),
+            computed: false,
+            effects: false,
+            closure: false,
+        }
+    }
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for EffectScan<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        match e.kind {
+            E::Path(ref path) => {
+                if let Res::Local(id) = self.check.qpath_res(path, e.hir_id) {
+                    self.locals.insert(id);
+                    self.closure |= self.check.expr_ty(e).peel_refs().is_closure();
+                }
+            }
+            E::Index(..) => self.computed = true,
+            E::Call(..) | E::MethodCall(..) => {
+                self.computed = true;
+                self.effects = true;
+            }
+            E::Assign(..) | E::AssignOp(..) => self.effects = true,
+            _ => (),
         }
         intravisit::walk_expr(self, e);
     }

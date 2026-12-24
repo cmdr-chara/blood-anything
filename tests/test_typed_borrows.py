@@ -345,3 +345,56 @@ pub fn probe(x: u32) -> u32 {
         self.assertEqual(report["verified_symbols"], ["probe"])
         self.assertEqual(report["verified_samples"], 32)
         self.assertIsNone(items["Dynamic_as_image"]["todo"])
+
+    def test_recursive_immutable_snapshots_and_interior_mutation_cutoff(self):
+        source = self.root / "recursive_snapshot.rs"
+        source.write_text(r'''
+use std::cell::Cell;
+pub enum Value { Array(Vec<Value>), Number(u64), Empty }
+impl Value {
+    pub fn as_array(&self) -> Option<&Vec<Value>> {
+        match self { Value::Array(array) => Some(array), _ => None }
+    }
+}
+pub fn probe(x: u64) -> u64 {
+    let value = Value::Array(vec![Value::Number(x), Value::Empty]);
+    value.as_array().map(|array| array.len() as u64).unwrap_or(0)
+}
+pub enum Bad { Row(Vec<Bad>), Mutable(Cell<u64>) }
+impl Bad {
+    pub fn as_row(&self) -> Option<&Vec<Bad>> {
+        match self { Bad::Row(row) => Some(row), _ => None }
+    }
+}
+''')
+        report, items = self.translate(
+            source, self.root / "verify-port", "--verify", "--count", "32"
+        )
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertIsNone(items["Value_as_array"]["todo"])
+        self.assertEqual(items["Bad_as_row"]["todo"], "escaping borrow")
+
+    def test_tree_map_text_key_snapshots_and_removal(self):
+        source = self.root / "tree_map_text_keys.rs"
+        source.write_text(r'''
+use std::collections::BTreeMap;
+pub fn probe(x: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert("z".to_string(), x + 10);
+    map.insert("a".to_string(), x);
+    let found = *map.get("a").unwrap_or(&0);
+    let pair = match map.get_key_value("z") { Some(pair) => pair.0.len() as u32 + *pair.1, None => 0 };
+    let missing = map.contains_key("missing") as u32;
+    let removed = map.remove("a").unwrap_or(0);
+    let absent = map.remove("missing").is_none() as u32;
+    found + pair * 10 + missing * 100 + removed * 1000 + absent * 10000 + map.len() as u32
+}
+''')
+        report, items = self.translate(
+            source, self.root / "verify-port", "--verify", "--count", "32"
+        )
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertIsNone(items["probe"]["todo"])

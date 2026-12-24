@@ -278,7 +278,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             let forwarded = matches!(arg.kind(), ty::Param(p)
                 if self.program.functions[&self.key].ordered.contains(&p.index));
-            if !forwarded && !arg.is_integral() && !arg.is_char() && !arg.is_bool() {
+            if !forwarded
+                && !arg.is_integral()
+                && !arg.is_char()
+                && !arg.is_bool()
+                && !arg.is_str()
+                && !arg
+                    .ty_adt_def()
+                    .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
+            {
                 return Err(format!("unsupported ordering for {arg}"));
             }
         }
@@ -794,6 +802,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.integer(e, integer, id, receiver, operands);
         }
         if let [left, right] = args
+            && matches!(tcx.item_name(id).as_str(), "min" | "max" | "cmp")
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Ord, tr))
+            && generic_args.skip_binder().type_at(0).is_integral()
+        {
+            return self.ordered_pair(e, tcx.item_name(id).as_str(), left, right);
+        }
+
+        if let [left, right] = args
             && !id.is_local()
             && tcx.crate_name(id.krate).as_str() == "core"
             && self.check.expr_ty(e).is_integral()
@@ -804,9 +822,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.ordered_pair(e, tcx.item_name(id).as_str(), left, right);
         }
+
+        if let [left, right] = args
+            && !id.is_local()
+            && matches!(tcx.item_name(id).as_str(), "min" | "max" | "cmp")
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true }) && {
+                    let tr = tcx
+                        .impl_trait_ref(imp)
+                        .instantiate_identity()
+                        .skip_normalization();
+                    tcx.is_diagnostic_item(sym::Ord, tr.def_id)
+                        && tr.self_ty().is_integral()
+                        && tcx.crate_name(imp.krate).as_str() == "core"
+                }
+            })
+        {
+            return self.ordered_pair(e, tcx.item_name(id).as_str(), left, right);
+        }
         if let [arg] = args
             && self.is_option_unwrap(id)
         {
+            if let Some(place) = self.mutable_slice_place(e)? {
+                return Ok(place);
+            }
             if let Some(element) = self.checked_get(arg)? {
                 return Ok(element);
             }
@@ -960,6 +999,113 @@ impl<'tcx> Lower<'_, 'tcx> {
             &args.iter().collect::<Vec<_>>(),
             None,
         )
+    }
+
+    // A temporary mutable slice reference cannot be a Blood value, but the
+    // checked `unwrap()` forms above are just indexed places. Returning the
+    // place itself makes reads copy at use time and assignments write the
+    // original element rather than a detached snapshot.
+    pub(super) fn mutable_slice_place(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        self.mutable_slice_place_at(e, None)
+    }
+
+    pub(super) fn mutable_slice_place_at(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        setup: Option<&mut Vec<String>>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, option, [], _) = e.kind else {
+            return Ok(None);
+        };
+        let Some(unwrap) = self.check.type_dependent_def_id(e.hir_id) else {
+            return Ok(None);
+        };
+        if !self.is_option_unwrap(unwrap)
+            || !matches!(
+                self.check.expr_ty(e).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+        {
+            return Ok(None);
+        }
+        let E::MethodCall(_, receiver, args, _) = option.kind else {
+            return Err("mutable reference unwrap".into());
+        };
+        let Some(id) = self.check.type_dependent_def_id(option.hir_id) else {
+            return Err("mutable slice method".into());
+        };
+        let name = self.tcx.item_name(id);
+        let name = name.as_str();
+        let core_slice = !id.is_local()
+            && self.tcx.crate_name(id.krate).as_str() == "core"
+            && self.tcx.trait_of_assoc(id).is_none()
+            && self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                self.tcx
+                    .type_of(imp)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .is_slice()
+            });
+        if !core_slice || !matches!(name, "get_mut" | "first_mut" | "last_mut") {
+            return Err("mutable reference unwrap".into());
+        }
+        let ty::Adt(option_def, option_args) = self.check.expr_ty(option).kind() else {
+            return Err("mutable slice option".into());
+        };
+        if !self.tcx.is_lang_item(option_def.did(), LangItem::Option)
+            || !matches!(
+                option_args.type_at(0).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+            || !matches!(
+                self.check.expr_ty_adjusted(receiver).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+        {
+            return Err("mutable slice receiver".into());
+        }
+        let mut receiver_lines = Vec::new();
+        let Some(base) = self.exclusive_place(receiver, &mut receiver_lines)? else {
+            return Err("mutable slice receiver".into());
+        };
+        if let Some(lines) = setup {
+            lines.extend(receiver_lines);
+            let n = option.hir_id.local_id.as_u32();
+            return match (name, args) {
+                ("first_mut", []) => {
+                    lines.push(format!("assert {base}.len() > 0"));
+                    Ok(Some(format!("{base}[0]")))
+                }
+                ("last_mut", []) => {
+                    lines.push(format!("assert {base}.len() > 0"));
+                    Ok(Some(format!("{base}[{base}.len() - 1]")))
+                }
+                ("get_mut", [index]) if self.check.expr_ty(index).is_usize() => {
+                    let at = self.unique_local(format!("baMutAt{n}"));
+                    lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+                    lines.push(format!("assert {at} < {base}.len()"));
+                    Ok(Some(format!("{base}[{at}]")))
+                }
+                _ => Err("mutable slice access shape".into()),
+            };
+        }
+        if !receiver_lines.is_empty() {
+            return Err("computed mutable slice receiver".into());
+        }
+        let place = match (name, args) {
+            ("first_mut", []) => format!("{base}[0]"),
+            ("last_mut", []) => format!("{base}[{base}.len() - 1]"),
+            ("get_mut", [index])
+                if self.check.expr_ty(index).is_usize() && self.repeatable_index(index) =>
+            {
+                format!("{base}[{}]", self.expr(index)?)
+            }
+            _ => return Err("mutable slice access shape".into()),
+        };
+        Ok(Some(place))
     }
 
     // slice.get(i).unwrap() and slice[i] trap on the same indices. Map lookups
@@ -1725,6 +1871,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.option_method(e, receiver, name, callback, Some(default));
         }
         if option && self.is_option_unwrap(id) {
+            if let Some(place) = self.mutable_slice_place(e)? {
+                return Ok(place);
+            }
             if let Some(element) = self.checked_get(receiver)? {
                 return Ok(element);
             }
@@ -2126,7 +2275,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
         if self.program.types.tree_map(ty)
-            && matches!(name, "insert" | "remove" | "contains_key")
+            && matches!(
+                name,
+                "insert" | "remove" | "contains_key" | "get" | "get_key_value"
+            )
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
         {
@@ -2381,7 +2533,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let query = self.check.expr_ty_adjusted(&args[0]).peel_refs();
         let (key_ty, value_ty) = (self.ty(key)?, self.ty(value)?);
-        if self.ty(query)? != key_ty {
+        let query_ty = self.ty(query)?;
+        // String only implements Borrow<str> and Borrow<String>. Both erase to
+        // text, so a generic borrowed-key query has the same representation.
+        let text_query = key
+            .ty_adt_def()
+            .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
+            && matches!(query.kind(), ty::Param(_));
+        if query_ty != key_ty && !text_query {
             return Err("map key type".into());
         }
         let recv = self.expr(receiver)?;
@@ -2399,6 +2558,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let found = format!("{at} < {recv}.len() && {recv}[{at}].0 == {k}");
         if name == "contains_key" {
             lines.push(found);
+            return Ok(block(&lines));
+        }
+        if name == "get" {
+            lines.push(format!(
+                "if {found} {{ Option<{value_ty}>.Some(({recv}[{at}].1).clone()) }} else {{ Option<{value_ty}>.None }}"
+            ));
+            return Ok(block(&lines));
+        }
+        if name == "get_key_value" {
+            lines.push(format!(
+                "if {found} {{ Option<({key_ty}, {value_ty})>.Some((({recv}[{at}].0).clone(), ({recv}[{at}].1).clone())) }} else {{ Option<({key_ty}, {value_ty})>.None }}"
+            ));
             return Ok(block(&lines));
         }
         lines.push(format!("let {old} = Option<{value_ty}>.None"));

@@ -180,6 +180,8 @@ pub mod image_errors {
             Ok(v) => format!(".Ok(v) => {}", ok(v)),
             Err(ImageError::Limits(e)) if matches!(e.kind(), LimitErrorKind::DimensionError) =>
                 ".Err(e) => match e.value { .Limits { field0: err } => match err.kind { .DimensionError => true, _ => false }, _ => false }".into(),
+            Err(ImageError::Limits(e)) if matches!(e.kind(), LimitErrorKind::InsufficientMemory) =>
+                ".Err(e) => match e.value { .Limits { field0: err } => match err.kind { .InsufficientMemory => true, _ => false }, _ => false }".into(),
             _ => panic!("unexpected image error"),
         };
         println!("    assert match (try {call}) {{ {arm}, _ => false }}");
@@ -231,6 +233,89 @@ pub mod image_errors {
                 test_radius_size(a, b);
                 println!("    test_radius_size({a}, {b})");
             }
+        }
+        println!("}}");
+    }
+
+    fn allocation_limits() {
+        fn option(value: Option<u64>) -> String {
+            value.map_or(".None".into(), |n| format!(".Some({n})"))
+        }
+        fn assert_option(name: &str, value: Option<u64>) -> String {
+            value.map_or(format!("    assert {name}.is_none()"), |n| {
+                format!("    assert match {name} {{ .Some(v) => v == {n}, .None => false }}")
+            })
+        }
+        println!("test \"Image allocation reserve writeback\" {{");
+        for (initial, amount) in [
+            (None, 10u64),
+            (Some(0), 0),
+            (Some(10), 10),
+            (Some(10), 11),
+            (Some(50), 20),
+        ] {
+            let mut rust_limits = Limits::no_limits();
+            rust_limits.max_alloc = initial;
+            let expected = rust_limits.reserve(amount);
+            let remaining = rust_limits.max_alloc;
+            println!(
+                "    let limits = Limits {{ max_image_width: .None, max_image_height: .None, max_alloc: {} }}",
+                option(initial)
+            );
+            result(
+                &format!("io__limits__Limits_reserve(mut limits, {amount})"),
+                expected,
+                |_| "true".into(),
+            );
+            println!("{}", assert_option("limits.max_alloc", remaining));
+        }
+        println!("}}");
+
+        println!("test \"Image allocation free writeback\" {{");
+        for (initial, amount) in [
+            (None, 10u64),
+            (Some(0), 0),
+            (Some(10), 15),
+            (Some(u64::MAX - 2), 10),
+        ] {
+            let mut rust_limits = Limits::no_limits();
+            rust_limits.max_alloc = initial;
+            rust_limits.free(amount);
+            let remaining = rust_limits.max_alloc;
+            println!(
+                "    let limits = Limits {{ max_image_width: .None, max_image_height: .None, max_alloc: {} }}",
+                option(initial)
+            );
+            println!("    io__limits__Limits_free(mut limits, {amount})");
+            println!("{}", assert_option("limits.max_alloc", remaining));
+        }
+        println!("}}");
+
+        println!("test \"Image allocation reserve buffer\" {{");
+        for (width, height, color, initial) in [
+            (2u32, 3u32, ColorType::L8, Some(6u64)),
+            (2, 3, ColorType::Rgb8, Some(18)),
+            (2, 3, ColorType::Rgb8, Some(17)),
+            (4, 3, ColorType::L8, Some(100)),
+        ] {
+            let mut rust_limits = Limits::no_limits();
+            rust_limits.max_image_width = Some(3);
+            rust_limits.max_image_height = Some(3);
+            rust_limits.max_alloc = initial;
+            let expected = rust_limits.reserve_buffer(width, height, color);
+            let remaining = rust_limits.max_alloc;
+            println!(
+                "    let limits = Limits {{ max_image_width: .Some(3), max_image_height: .Some(3), max_alloc: {} }}",
+                option(initial)
+            );
+            result(
+                &format!(
+                    "io__limits__Limits_reserve_buffer(mut limits, {width}, {height}, .{color:?})"
+                ),
+                expected,
+                |_| "true".into(),
+            );
+            println!("{}", assert_option("limits.max_alloc", remaining));
         }
         println!("}}");
     }
@@ -300,6 +385,7 @@ pub mod image_errors {
 
     pub fn compare() {
         dimensions();
+        allocation_limits();
         metadata();
         println!("test \"Image format errors\" {{");
         for format in [ImageFormat::Png, ImageFormat::Tiff, ImageFormat::Jpeg] {

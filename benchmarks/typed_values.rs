@@ -208,6 +208,185 @@ fn objects() {
     println!("}}");
 }
 
+fn recursive_snapshots() {
+    use serde_core::de::IntoDeserializer;
+    use serde_json::value::Index;
+
+    let object = serde_json::json!({ "a": [true, 2u64], "z": { "x": "é" } });
+    let array = serde_json::json!([null, { "a": 3u64 }, [true]]);
+    println!("test \"JSON recursive object snapshots\" {{");
+    println!(
+        "    let inner_pairs: Vec<(str, Value)> = [(\"x\", Value.String {{ field0: \"é\" }})]"
+    );
+    println!("    let inner_map = Map<str, Value> {{ map: move inner_pairs }}");
+    println!(
+        "    let bool_items: Vec<Value> = [Value.Bool {{ field0: true }}, Value.Number {{ field0: number__Number_from_5(2) }}]"
+    );
+    println!(
+        "    let object_pairs: Vec<(str, Value)> = [(\"a\", Value.Array {{ field0: move bool_items }}), (\"z\", Value.Object {{ field0: inner_map }})]"
+    );
+    println!("    let object_map = Map<str, Value> {{ map: move object_pairs }}");
+    println!("    let obj = Value.Object {{ field0: (object_map).clone() }}");
+    println!(
+        "    assert value__Value_is_object(obj) == {}",
+        object.is_object()
+    );
+    println!(
+        "    assert value__Value_is_array(obj) == {}",
+        object.is_array()
+    );
+    let object_map = object.as_object().unwrap();
+    println!(
+        "    assert __de_map__Map_alloc__string__String__value__Value__into_deserializer(object_map).map.len() == {}",
+        object_map.into_deserializer().len()
+    );
+    let first = object_map.iter().next().unwrap();
+    let first_array = first.1.as_array().unwrap();
+    println!(
+        "    assert match value__Value_as_object(obj) {{ .Some(m) => m.map.len() == {} && m.map[0].0 == {:?} && match (m.map[0].1).clone() {{ .Array {{ field0: a }} => a.len() == {} && match (a[0]).clone() {{ .Bool {{ field0: b }} => b == {}, _ => false }} && match (a[1]).clone() {{ .Number {{ field0: n }} => number__Number_as_u64(n).unwrap_or(0) == {}, _ => false }}, _ => false }}, _ => false }}",
+        object_map.len(),
+        first.0,
+        first_array.len(),
+        first_array[0].as_bool().unwrap(),
+        first_array[1].as_u64().unwrap()
+    );
+    println!(
+        "    assert value__Value_as_array(obj).is_none() == {}",
+        object.as_array().is_none()
+    );
+    println!(
+        "    assert usize_index_into(0, obj).is_none() == {}",
+        0usize.index_into(&object).is_none()
+    );
+    println!(
+        "    assert match map__Map_alloc__string__String__value__Value__get(object_map, \"a\") {{ .Some(x) => match x {{ .Array {{ field0: a }} => a.len() == {}, _ => false }}, _ => false }}",
+        object_map.get("a").unwrap().as_array().unwrap().len()
+    );
+    println!(
+        "    assert map__Map_alloc__string__String__value__Value__get(object_map, \"missing\").is_none() == {}",
+        object_map.get("missing").is_none()
+    );
+    println!(
+        "    assert map__Map_alloc__string__String__value__Value__contains_key(object_map, \"a\") == {}",
+        object_map.contains_key("a")
+    );
+    println!(
+        "    assert map__Map_alloc__string__String__value__Value__contains_key(object_map, \"missing\") == {}",
+        object_map.contains_key("missing")
+    );
+    let (found_key, found_value) = object_map.get_key_value("z").unwrap();
+    println!(
+        "    assert match map__Map_alloc__string__String__value__Value__get_key_value(object_map, \"z\") {{ .Some(pair) => pair.0 == {:?} && match (pair.1).clone() {{ .Object {{ field0: o }} => o.map.len() == {}, _ => false }}, _ => false }}",
+        found_key,
+        found_value.as_object().unwrap().len()
+    );
+    println!(
+        "    assert map__Map_alloc__string__String__value__Value__get_key_value(object_map, \"missing\").is_none() == {}",
+        object_map.get_key_value("missing").is_none()
+    );
+    println!(
+        "    assert match str_index_into(\"a\", obj) {{ .Some(x) => match x {{ .Array {{ field0: a }} => a.len() == {}, _ => false }}, _ => false }}",
+        "a".index_into(&object).unwrap().as_array().unwrap().len()
+    );
+    println!(
+        "    assert str_index_into(\"missing\", obj).is_none() == {}",
+        "missing".index_into(&object).is_none()
+    );
+    let owned_key = String::from("a");
+    println!(
+        "    assert match alloc__string__String_index_into(\"a\", obj) {{ .Some(x) => match x {{ .Array {{ field0: a }} => a.len() == {}, _ => false }}, _ => false }}",
+        owned_key
+            .index_into(&object)
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .len()
+    );
+    println!(
+        "    assert alloc__string__String_index_into(\"missing\", obj).is_none() == {}",
+        String::from("missing").index_into(&object).is_none()
+    );
+    let mut removed = object.as_object().unwrap().clone();
+    let removed_value = removed.remove("a").unwrap();
+    println!(
+        "    assert match map__Map_alloc__string__String__value__Value__remove(mut object_map, \"a\") {{ .Some(x) => match x {{ .Array {{ field0: a }} => a.len() == {}, _ => false }}, _ => false }}",
+        removed_value.as_array().unwrap().len()
+    );
+    println!(
+        "    assert map__Map_alloc__string__String__value__Value__contains_key(object_map, \"a\") == {}",
+        removed.contains_key("a")
+    );
+    println!("    assert object_map.map.len() == {}", removed.len());
+    let before_missing = removed.len();
+    assert!(removed.remove("missing").is_none());
+    println!(
+        "    assert map__Map_alloc__string__String__value__Value__remove(mut object_map, \"missing\").is_none()"
+    );
+    println!("    assert object_map.map.len() == {}", removed.len());
+    debug_assert_eq!(removed.len(), before_missing);
+    let owned = object.clone().into_deserializer();
+    println!("    let roundtrip = value__Value_into_deserializer(move obj)");
+    println!(
+        "    assert value__Value_is_object(roundtrip) == {}",
+        owned.is_object()
+    );
+    println!(
+        "    assert value__Value_is_object(__de_value__Value_into_deserializer(roundtrip)) == {}",
+        (&object).into_deserializer().is_object()
+    );
+    println!("}}");
+
+    println!("test \"JSON recursive array snapshots\" {{");
+    println!(
+        "    let small_pairs: Vec<(str, Value)> = [(\"a\", Value.Number {{ field0: number__Number_from_5(3) }})]"
+    );
+    println!("    let small_map = Map<str, Value> {{ map: move small_pairs }}");
+    println!("    let nested_items: Vec<Value> = [Value.Bool {{ field0: true }}]");
+    println!(
+        "    let array_items: Vec<Value> = [Value.Null, Value.Object {{ field0: small_map }}, Value.Array {{ field0: move nested_items }}]"
+    );
+    println!("    let arr = Value.Array {{ field0: move array_items }}");
+    println!(
+        "    assert value__Value_is_array(arr) == {}",
+        array.is_array()
+    );
+    println!(
+        "    assert value__Value_is_object(arr) == {}",
+        array.is_object()
+    );
+    println!(
+        "    assert value__Value_as_object(arr).is_none() == {}",
+        array.as_object().is_none()
+    );
+    let rust_array = array.as_array().unwrap();
+    println!(
+        "    assert match value__Value_as_array(arr) {{ .Some(a) => a.len() == {} && match (a[0]).clone() {{ .Null => true, _ => false }} && match (a[1]).clone() {{ .Object {{ field0: o }} => o.map.len() == {} && match (o.map[0].1).clone() {{ .Number {{ field0: n }} => number__Number_as_u64(n).unwrap_or(0) == {}, _ => false }}, _ => false }} && match (a[2]).clone() {{ .Array {{ field0: nested }} => nested.len() == {} && match (nested[0]).clone() {{ .Bool {{ field0: b }} => b == {}, _ => false }}, _ => false }}, _ => false }}",
+        rust_array.len(),
+        rust_array[1].as_object().unwrap().len(),
+        rust_array[1]["a"].as_u64().unwrap(),
+        rust_array[2].as_array().unwrap().len(),
+        rust_array[2][0].as_bool().unwrap()
+    );
+    for index in [0usize, 1, 2, 3] {
+        match index.index_into(&array) {
+            Some(Value::Null) => println!(
+                "    assert match usize_index_into({index}, arr) {{ .Some(x) => match x {{ .Null => true, _ => false }}, _ => false }}"
+            ),
+            Some(Value::Object(found)) => println!(
+                "    assert match usize_index_into({index}, arr) {{ .Some(x) => match x {{ .Object {{ field0: o }} => o.map.len() == {}, _ => false }}, _ => false }}",
+                found.len()
+            ),
+            Some(Value::Array(found)) => println!(
+                "    assert match usize_index_into({index}, arr) {{ .Some(x) => match x {{ .Array {{ field0: a }} => a.len() == {}, _ => false }}, _ => false }}",
+                found.len()
+            ),
+            Some(_) => unreachable!(),
+            None => println!("    assert usize_index_into({index}, arr).is_none()"),
+        }
+    }
+    println!("}}");
+}
+
 fn insertion() {
     let mut map = Map::new();
     println!("test \"JSON map insertion\" {{");
@@ -324,6 +503,7 @@ pub fn compare() {
     println!("}}");
     sequences();
     objects();
+    recursive_snapshots();
     insertion();
     variants();
 }
