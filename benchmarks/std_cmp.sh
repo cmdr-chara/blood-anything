@@ -58,6 +58,25 @@
 #                                                       is not part of the compared body)
 #   minmax_probe.rs     itertools/src/minmax.rs           enum MinMaxResult + impl into_option verbatim
 #   intersperse_probe.rs  itertools/src/intersperse.rs    trait + struct + impl generate verbatim
+#   text_probe.rs       hand-shaped: slice/Vec/array reverse, contains on scalars,
+#                       str::find byte index, str::split_at + is_char_boundary
+#   text2_probe.rs      Rust crate verbatim: avl_tree.rs height/balance_factor/
+#                       update_height/child, binary_search_tree.rs minimum/maximum,
+#                       treap.rs priority/child, longest_common_subsequence.rs trio.
+#                       Scaffold: type parameters instantiated at u64, same field layout
+#   text3_probe.rs      image verbatim: hdr/decoder.rs split_at_first, bmp/decoder.rs
+#                       get_palette (scaffold: palette-holder struct, same field shape);
+#                       imageproc verbatim: seam_carving.rs VerticalSeam/VerticalSeams
+#                       get_seam/to_vec. Zero-delta walk keeps x in bounds: inputs that
+#                       step outside panic identically in both languages and are compared
+#                       per-seed instead (see panic_split_probe.rs)
+#   asref_probe.rs      hand-shaped: Option::as_ref chains on non-Copy payloads
+#   panic_split_probe.rs hand-shaped: str::split_at out-of-boundary cut — compared
+#                       per-seed against the rustc oracle: exit 101 on the same inputs,
+#                       values bitwise elsewhere (seeds 0-7, run log in the delivery)
+#   text_negative.rs    negative probes: handwritten-PartialEq elements, non-scalar and
+#                       wide elements for reverse/contains, char-pattern find, slice
+#                       split_at — every one must stay TODO
 #   hash_probe.rs       Rust crate verbatim bodies unlocked by HashMap/HashSet support:
 #                       src/string/boyer_moore_search.rs build_bad_char_table/calc_match_shift/
 #                       calc_mismatch_shift/boyer_moore_search; src/string/isomorphism.rs

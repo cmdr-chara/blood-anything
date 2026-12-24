@@ -17,6 +17,14 @@ PROBES = ROOT / "benchmarks/std_cmp"
 
 # probe file -> (verified wrapper symbols, compared original bodies)
 CASES = {
+    "text_probe.rs": (
+        ["reverse_vec", "reverse_array", "reverse_slice_of", "contains_probe", "find_probe", "split_at_probe", "split_at_effect_probe", "split_at_literal_probe"],
+        "texts and slices",
+    ),
+    "text3_probe.rs": (
+        ["split_first_probe", "palette_probe", "seam_probe"],
+        "seam and split chains",
+    ),
     "chacha_probe.rs": (["chacha20_check"], "chacha20"),
     "salsa_probe.rs": (["salsa20_check"], "salsa20"),
     "shiftrows_probe.rs": (["shift_rows_check"], "shift_rows"),
@@ -235,6 +243,28 @@ test "veb insert out of range" {
         self.assertTrue(todos["index_noncloneable"])
         self.assertTrue(todos["map_equality_custom"])
         self.assertIn("handwritten Clone", todos["cloned_custom"])
+
+    def test_text_negative_probes_stay_todo(self):
+        # Forms that must remain TODO: native Blood equality ignores
+        # user impls, so handwritten PartialEq elements cannot use contains; non-scalar and
+        # wide elements are outside the reverse/contains copy gates; char
+        # patterns and slice split_at are different machinery.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        output = Path(tmp.name) / "neg"
+        result = subprocess.run(
+            [*CLI, PROBES / "text_negative.rs", output],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0)
+        report = json.loads((output / "translation.json").read_text())
+        todos = {f["name"]: f["todo"] or "" for f in report["functions"]}
+        self.assertTrue(todos["contains_handwritten"])
+        self.assertTrue(todos["reverse_struct"])
+        self.assertTrue(todos["reverse_wide"])
+        self.assertTrue(todos["find_char"])
+        self.assertTrue(todos["split_at_slice"])
 
     def test_missing_map_index_traps(self):
         tmp = tempfile.TemporaryDirectory()

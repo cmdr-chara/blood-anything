@@ -3562,6 +3562,170 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push("()".into());
             return Ok(block(&lines));
         }
+        // slice::reverse: in-place reversal. Blood only reverses Vec
+        // natively, so arrays and slices go through an ordered copy written
+        // back element by element, exactly like the subslice sort. Scalar
+        // elements copy bitwise; the receiver is a place, so no aliasing is
+        // possible while reversing.
+        if name == "reverse" && args.is_empty() && self.inherent_slice_method(id, &["reverse"]) {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            let elem = match receiver_ty.kind() {
+                ty::Slice(elem) => Some(*elem),
+                ty::Array(elem, _) => Some(*elem),
+                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                    Some(params.type_at(0))
+                }
+                _ => None,
+            };
+            let Some(elem) = elem else {
+                return Err("reverse of a non-slice".into());
+            };
+            let scalar = elem.is_numeric() && !wide_int(elem)
+                || elem.is_bool()
+                || elem.is_char()
+                || elem.peel_refs().is_str();
+            if !scalar {
+                return Err("reverse of a non-scalar element".into());
+            }
+            let mut lines = Vec::new();
+            let suffix = e.hir_id.local_id.as_u32();
+            let tmp = self.unique_local(format!("baRevTmp{suffix}"));
+            let at = self.unique_local(format!("baRevAt{suffix}"));
+            if let ty::Adt(def, _) = receiver_ty.kind()
+                && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+            {
+                // Vec reverses natively in Blood — same in-place order.
+                let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                    return Err("reverse of a non-place".into());
+                };
+                lines.push(format!("{place}.reverse()"));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            if let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? {
+                lines.push(format!(
+                    "let {tmp}: Vec<{}> = {base}[{start}..{end}].to_vec()",
+                    self.ty(elem)?
+                ));
+                lines.push(format!("{tmp}.reverse()"));
+                lines.push(format!("let {at}: u64 = 0"));
+                lines.push(format!(
+                    "while {at} < {tmp}.len() {{ {base}[{start} + {at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
+                ));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("reverse of a non-place".into());
+            };
+            if matches!(receiver_ty.kind(), ty::Slice(_)) {
+                // A bare slice cannot be copied wholesale back onto itself;
+                // reverse through the ordered temporary like a subslice.
+                lines.push(format!(
+                    "let {tmp}: Vec<{}> = {place}.to_vec()",
+                    self.ty(elem)?
+                ));
+                lines.push(format!("{tmp}.reverse()"));
+                lines.push(format!("let {at}: u64 = 0"));
+                lines.push(format!(
+                    "while {at} < {tmp}.len() {{ {place}[{at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
+                ));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            lines.push(format!(
+                "let {tmp}: Vec<{}> = {place}.to_vec()",
+                self.ty(elem)?
+            ));
+            lines.push(format!("{tmp}.reverse()"));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {tmp}.len() {{ {place}[{at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
+            ));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
+        // slice::contains on scalar elements: native equality in Blood
+        // matches the Rust PartialEq, signed zero and NaN included. Only Vec answers
+        // contains natively, so arrays and slices copy first — the copy is
+        // unobservable because the elements are plain data.
+        if name == "contains"
+            && let [value] = args
+            && self.inherent_slice_method(id, &["contains"])
+        {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            let elem = match receiver_ty.kind() {
+                ty::Slice(elem) => Some(*elem),
+                ty::Array(elem, _) => Some(*elem),
+                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                    Some(params.type_at(0))
+                }
+                _ => None,
+            };
+            let Some(elem) = elem else {
+                return Err("contains of a non-slice".into());
+            };
+            let scalar = elem.is_numeric() && !wide_int(elem)
+                || elem.is_bool()
+                || elem.is_char()
+                || elem.peel_refs().is_str();
+            if !scalar {
+                return Err("contains of a non-scalar element".into());
+            }
+            let recv = self.expr(receiver)?;
+            let needle = self.expr(value)?;
+            if let ty::Adt(def, _) = receiver_ty.kind()
+                && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+            {
+                // Vec answers contains natively in Blood.
+                return Ok(format!("{recv}.contains({needle})"));
+            }
+            return Ok(format!("{recv}.to_vec().contains({needle})"));
+        }
+        // str::find with a text pattern: Blood's find answers the same byte
+        // index and reports a miss through NotFound, so the Option is the
+        // failure channel converted, exactly like hash lookups.
+        if name == "find"
+            && let [pattern] = args
+            && tcx.trait_of_assoc(id).is_none()
+            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "std" | "alloc")
+            && ty.is_str()
+            && self.check.expr_ty(pattern).peel_refs().is_str()
+        {
+            let recv = self.expr(receiver)?;
+            let pattern = self.expr(pattern)?;
+            return Ok(format!("(try {recv}.find({pattern})).ok()"));
+        }
+        // str::is_char_boundary: same definition in both languages — the
+        // byte index is zero or the length, or starts a UTF-8 sequence.
+        if name == "is_char_boundary"
+            && let [index] = args
+            && tcx.trait_of_assoc(id).is_none()
+            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "std" | "alloc")
+            && ty.is_str()
+        {
+            let recv = self.expr(receiver)?;
+            let index = self.expr(index)?;
+            return Ok(format!("{recv}.is_char_boundary({index})"));
+        }
+        // str::split_at: byte-index split with the same panic as Rust —
+        // Blood slicing rejects both out-of-range and non-boundary cuts.
+        if name == "split_at"
+            && let [mid] = args
+            && tcx.trait_of_assoc(id).is_none()
+            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "std" | "alloc")
+            && ty.is_str()
+        {
+            let suffix = e.hir_id.local_id.as_u32();
+            let text = self.unique_local(format!("baSplitText{suffix}"));
+            let at = self.unique_local(format!("baSplitAt{suffix}"));
+            // Blood cannot store str views in a tuple, so copy each half.
+            return Ok(block(&[
+                format!("let {text}: str = ({}).clone()", self.expr(receiver)?),
+                format!("let {at}: u64 = {}", self.expr(mid)?),
+                format!("({text}[0..{at}].clone(), {text}[{at}..].clone())"),
+            ]));
+        }
         // copy_from_slice: exact length check then elementwise copy. Both
         // sides panic on a length mismatch before writing anything.
         if name == "copy_from_slice"
