@@ -1512,7 +1512,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{end} > {start}")
             };
             self.bind_pattern(field.pat, &binder, &mut steps)?;
-            steps.push(self.expr(some.body)?);
+            let body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
+            steps.push(body);
             setup.push(format!("while {condition} {}", block(&steps)));
             return Ok(block(&setup));
         }
@@ -1568,7 +1569,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let (source, _) = self.pipeline(source, false, &mut setup, &mut steps, &mut item)?;
         self.bind_pattern(field.pat, &item, &mut steps)?;
-        let mut body = self.expr(some.body)?;
+        let mut body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
         if !steps.is_empty() {
             steps.push(body);
             body = block(&steps);

@@ -275,9 +275,25 @@ impl<'tcx> Function<'tcx> {
             return Err("desugared signature".into());
         }
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
+            let rebindable_shared = matches!(
+                param.pat.kind,
+                PatKind::Binding(hir::BindingMode::MUT, _, _, None)
+            ) && (crate::types::shared_str(ty)
+                || crate::types::shared_slice(ty));
             let name = match param.pat.kind {
-                PatKind::Binding(hir::BindingMode::MUT, _, _, _) if ty.is_ref() => {
+                PatKind::Binding(hir::BindingMode::MUT, _, _, _)
+                    if ty.is_ref() && !rebindable_shared =>
+                {
                     return Err("reassignable reference".into());
+                }
+                PatKind::Binding(_, _, name, None) if rebindable_shared => {
+                    let mut hidden = format!("{}_input", ident(name));
+                    while body.params.iter().any(|param| {
+                        matches!(param.pat.kind, PatKind::Binding(_, _, other, None) if ident(other) == hidden)
+                    }) {
+                        hidden.push('_');
+                    }
+                    hidden
                 }
                 PatKind::Binding(_, _, name, None) => ident(name),
                 PatKind::Wild => format!("unused{index}"),
@@ -456,7 +472,7 @@ impl<'tcx> Program<'tcx> {
             .replace(self.functions[&key].projections.clone());
         let mut lower = Lower::new(self, key);
         let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
-        let code = lower.expr(body.value);
+        let code = lower.expr(body.value).map(|code| lower.wrap_prologue(code));
         (code, lower)
     }
 

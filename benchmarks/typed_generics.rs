@@ -6,7 +6,9 @@ mod find_byte {
 
 use imageproc::{corners::Corner, point::Point};
 use itertools::EitherOrBoth::{self, Both, Left, Right};
+use libm::support::Round;
 
+mod hexparse;
 mod size_hint;
 use size_hint::SizeHint;
 
@@ -1846,6 +1848,7 @@ fn wide_arithmetic<T: libm::support::Int + Copy>(
     inputs: &[u128],
     from_bits: fn(u128) -> T,
     bits: fn(T) -> u128,
+    unsigned_bits: fn(T::Unsigned) -> u128,
 ) {
     for (i, &x) in inputs.iter().enumerate() {
         let a = from_bits(x);
@@ -1873,6 +1876,168 @@ fn wide_arithmetic<T: libm::support::Int + Copy>(
                 check_words("result.0", bits(value));
                 println!("    assert result.1 == {flag}");
             }
+            check_words(
+                &format!("{name}_abs_diff{args}"),
+                unsigned_bits(a.abs_diff(b)),
+            );
+            for (op, value) in [
+                ("checked_add", a.checked_add(b)),
+                ("checked_sub", a.checked_sub(b)),
+            ] {
+                println!("    let checked = {name}_{op}{args}");
+                match value {
+                    Some(value) => {
+                        println!("    assert checked.is_some() == true");
+                        check_words("checked.unwrap_or((0u64, 0u64))", bits(value));
+                    }
+                    None => println!("    assert checked.is_none()"),
+                }
+            }
+        }
+        println!("}}");
+    }
+}
+
+fn literal256(name: &str, lo: u128, hi: u128) -> String {
+    format!("{name} {{ lo: {}, hi: {} }}", words(lo), words(hi))
+}
+
+fn check256(call: &str, lo: u128, hi: u128) {
+    println!("    let wide = {call}");
+    for (field, value) in [("lo", lo), ("hi", hi)] {
+        println!(
+            "    assert wide.{field}.0 == {}u64 && wide.{field}.1 == {}u64",
+            value as u64,
+            value >> 64
+        );
+    }
+}
+
+fn wide256() {
+    use libm::support::{DInt, HInt, i256, u256};
+    let limbs = [
+        (0u128, 0u128),
+        (1, 0),
+        (u64::MAX as u128, 0),
+        (1 << 64, 0),
+        (u128::MAX, 0),
+        (
+            0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+            0xdead_beef_cafe_babe_0123_4567_89ab_cdef,
+        ),
+        (u128::MAX, u128::MAX),
+    ];
+    for (case, &(lo, hi)) in limbs.iter().enumerate() {
+        let x = u256 { lo, hi };
+        let input = literal256("u256", lo, hi);
+        println!("test \"u256 field operations {case}\" {{");
+        println!("    let x = {input}");
+        check_words(&format!("math__support__big__u256_lo(x)"), DInt::lo(x));
+        check_words(&format!("math__support__big__u256_hi(x)"), DInt::hi(x));
+        let inverse = !x;
+        check256("math__support__big__u256_not(x)", inverse.lo, inverse.hi);
+        let signed = x.signed();
+        check256("math__support__big__u256_signed(x)", signed.lo, signed.hi);
+        for shift in [0, 1, 31, 63, 64, 65, 127, 128, 129, 191, 255] {
+            let shifted = x >> shift;
+            check256(
+                &format!("math__support__big__u256_shr(x, {shift}u32)"),
+                shifted.lo,
+                shifted.hi,
+            );
+        }
+        println!("}}");
+        for (other_case, &(other_lo, other_hi)) in limbs.iter().enumerate() {
+            let y = u256 {
+                lo: other_lo,
+                hi: other_hi,
+            };
+            let other = literal256("u256", other_lo, other_hi);
+            println!("test \"u256 arithmetic {case}/{other_case}\" {{");
+            println!("    let x = {input}");
+            println!("    let y = {other}");
+            let sum = x + y;
+            check256("math__support__big__u256_add(x, y)", sum.lo, sum.hi);
+            let either = x | y;
+            check256("math__support__big__u256_bitor(x, y)", either.lo, either.hi);
+            println!("}}");
+        }
+    }
+    let signed_limbs = [
+        0u128,
+        1,
+        (1 << 64) + 17,
+        1 << 127,
+        0x8123_4567_89ab_cdef_fedc_ba98_7654_3210,
+        u128::MAX,
+    ];
+    for (case, &bits) in signed_limbs.iter().enumerate() {
+        let signed = bits as i128;
+        let input = words(bits);
+        println!("test \"i128 widening {case}\" {{");
+        let zero = signed.zero_widen();
+        check256(&format!("i128_zero_widen({input})"), zero.lo, zero.hi);
+        let wide = signed.widen();
+        check256(&format!("i128_widen({input})"), wide.lo, wide.hi);
+        for &other in &signed_limbs {
+            let rhs = other as i128;
+            let product = signed.zero_widen_mul(rhs);
+            check256(
+                &format!("i128_zero_widen_mul({input}, {})", words(other)),
+                product.lo,
+                product.hi,
+            );
+        }
+        println!("}}");
+        let unsigned_input = words(bits);
+        println!("test \"u128 widening {case}\" {{");
+        let zero = bits.zero_widen();
+        check256(
+            &format!("u128_zero_widen({unsigned_input})"),
+            zero.lo,
+            zero.hi,
+        );
+        let wide = bits.widen();
+        check256(&format!("u128_widen({unsigned_input})"), wide.lo, wide.hi);
+        for &other in &signed_limbs {
+            let product = bits.zero_widen_mul(other);
+            check256(
+                &format!("u128_zero_widen_mul({unsigned_input}, {})", words(other)),
+                product.lo,
+                product.hi,
+            );
+            let product = bits.widen_mul(other);
+            check256(
+                &format!("u128_widen_mul({unsigned_input}, {})", words(other)),
+                product.lo,
+                product.hi,
+            );
+        }
+        println!("}}");
+    }
+    for (case, &(lo, hi)) in limbs.iter().enumerate() {
+        let x = i256 { lo, hi };
+        let input = literal256("i256", lo, hi);
+        println!("test \"i256 field operations {case}\" {{");
+        println!("    let x = {input}");
+        check_words(
+            &format!("math__support__big__i256_lo(x)"),
+            DInt::lo(x) as u128,
+        );
+        check_words(
+            &format!("math__support__big__i256_hi(x)"),
+            DInt::hi(x) as u128,
+        );
+        let inverse = !x;
+        check256("math__support__big__i256_not(x)", inverse.lo, inverse.hi);
+        for &(other_lo, other_hi) in &limbs {
+            let y = i256 {
+                lo: other_lo,
+                hi: other_hi,
+            };
+            println!("    let y = {}", literal256("i256", other_lo, other_hi));
+            let either = x | y;
+            check256("math__support__big__i256_bitor(x, y)", either.lo, either.hi);
         }
         println!("}}");
     }
@@ -1890,14 +2055,17 @@ fn wide_shifts() {
         0x8123_4567_89ab_cdef_fedc_ba98_7654_3210,
         u128::MAX,
     ];
-    wide_arithmetic("i128", &inputs, |x| x as i128, |x| x as u128);
-    wide_arithmetic("u128", &inputs, |x| x, |x| x);
+    wide_arithmetic("i128", &inputs, |x| x as i128, |x| x as u128, |x| x);
+    wide_arithmetic("u128", &inputs, |x| x, |x| x, |x| x);
     for (i, bits) in inputs.into_iter().enumerate() {
         println!("test \"Wide shifts {i}\" {{");
         let signed = bits as i128;
         let input = words(bits);
         println!("    assert u128_hi({input}) == {}", bits.hi());
         println!("    assert i128_hi({input}) == {}", signed.hi());
+        if signed != i128::MIN {
+            check_words(&format!("i128_abs({input})"), signed.abs() as u128);
+        }
         println!(
             "    assert u128_leading_zeros({input}) == {}",
             Int::leading_zeros(bits)
@@ -2018,10 +2186,105 @@ fn wide_integers() {
     }
     narrow_destinations!(u128);
     narrow_destinations!(i128);
+    println!("test \"Exact float casts\" {{");
+    for (name, inputs) in [
+        ("i8", &[-128i64, 127][..]),
+        ("i16", &[-32768, 32767][..]),
+        ("i32", &[-16_777_216, 16_777_216][..]),
+        ("i64", &[-9_007_199_254_740_992, 9_007_199_254_740_992][..]),
+    ] {
+        for &input in inputs {
+            let f32_value = (input as f32).to_bits();
+            let f64_value = (input as f64).to_bits();
+            println!("    assert {name}_cast_13({input}).to_bits() == {f32_value}");
+            println!("    assert {name}_cast_14({input}).to_bits() == {f64_value}");
+        }
+    }
+    for input in [
+        0i128,
+        1,
+        -1,
+        1i128 << 53,
+        -(1i128 << 53),
+        1i128 << 100,
+        -(1i128 << 100),
+        i128::MIN,
+    ] {
+        let arg = words(input as u128);
+        println!(
+            "    assert i128_cast_13({arg}).to_bits() == {}",
+            (input as f32).to_bits()
+        );
+        println!(
+            "    assert i128_cast_14({arg}).to_bits() == {}",
+            (input as f64).to_bits()
+        );
+    }
+    println!("}}");
+    println!("test \"Lossy wide float casts\" {{");
+    for input in [
+        i128::MAX,
+        i128::MIN + 1,
+        (1i128 << 100) + 1,
+        (1i128 << 100) - 1,
+        -((1i128 << 100) + 1),
+        0x8123456789abcdefedcba98765432110u128 as i128,
+    ] {
+        let arg = words(input as u128);
+        println!(
+            "    assert i128_cast_lossy_13({arg}).to_bits() == {}",
+            CastInto::<f32>::cast_lossy(input).to_bits()
+        );
+        println!(
+            "    assert i128_cast_lossy_14({arg}).to_bits() == {}",
+            CastInto::<f64>::cast_lossy(input).to_bits()
+        );
+    }
+    println!("}}");
+}
+
+fn wide_rounding_shifts() {
+    for (case, x) in [
+        0u128,
+        1,
+        2,
+        3,
+        1 << 63,
+        1 << 64,
+        u128::MAX,
+        0x8123456789abcdefedcba98765432110u128,
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        println!("test \"Wide odd rounding shifts {case}\" {{");
+        for k in [0u32, 1, 2, 63, 64, 65, 127, 128, 129] {
+            let arg = words(x);
+            check_words(
+                &format!("shr_odd_rounding({arg}, {k}u32)"),
+                shr_odd_rounding(x, k),
+            );
+        }
+        for (round, name) in [
+            (Round::Nearest, "Nearest"),
+            (Round::Negative, "Negative"),
+            (Round::Positive, "Positive"),
+            (Round::Zero, "Zero"),
+        ] {
+            let arg = words(x);
+            check_words(
+                &format!("shr2_round({arg}, Round.{name})"),
+                shr2_round(x, round),
+            );
+        }
+        println!("}}");
+    }
 }
 
 fn checked_casts() {
+    wide_rounding_shifts();
     wide_integers();
+    wide256();
     wide_shifts();
     use libm::support::CastInto;
     // The suffixes follow CastInto's destination order in the pinned crate.
@@ -2099,6 +2362,124 @@ fn tuple_math() {
     cases!(f64, frexp, remainder);
 }
 
+fn hex_float_parser() {
+    println!("test \"Hex float parser\" {{");
+    let any_cases = [
+        ("0x1p0", 32, 23),
+        ("-0x1.8p+1", 32, 23),
+        ("0x1.fffffep127", 32, 23),
+        ("0x1p-149", 32, 23),
+        ("inf", 32, 23),
+        ("nan", 64, 52),
+        ("0x123456789abcdefp-20", 64, 52),
+        ("bad", 32, 23),
+        ("0x", 32, 23),
+        ("0x1p", 32, 23),
+        ("0x1..0p0", 32, 23),
+    ];
+    for (text, bits, sig_bits) in any_cases {
+        let call = format!("parse_hex_exact({text:?}, {bits}, {sig_bits})");
+        match hexparse::parse_hex_exact(text, bits, sig_bits) {
+            Ok(expected) => {
+                let lo = expected as u64;
+                let hi = (expected >> 64) as u64;
+                println!(
+                    "    assert match (try {call}) {{ .Ok(v) => v.0 == {lo}u64 && v.1 == {hi}u64, .Err(e) => false }}"
+                );
+            }
+            Err(error) => {
+                let message = hexparse::error_text(&error);
+                println!(
+                    "    assert match (try {call}) {{ .Err(e) => e.value.field0 == {message:?}, .Ok(v) => false }}"
+                );
+            }
+        }
+
+        let call = format!("parse_any({text:?}, {bits}, {sig_bits}, Round.Nearest)");
+        match hexparse::parse_any(text, bits, sig_bits, hexparse::Round::Nearest) {
+            Ok((expected, status)) => {
+                let lo = expected as u64;
+                let hi = (expected >> 64) as u64;
+                let flags = hexparse::status_bits(status);
+                println!(
+                    "    assert match (try {call}) {{ .Ok(v) => v.0.0 == {lo}u64 && v.0.1 == {hi}u64 && v.1.field0 == {flags}u8, .Err(e) => false }}"
+                );
+            }
+            Err(error) => {
+                let message = hexparse::error_text(&error);
+                println!(
+                    "    assert match (try {call}) {{ .Err(e) => e.value.field0 == {message:?}, .Ok(v) => false }}"
+                );
+            }
+        }
+    }
+
+    for (round, name) in [
+        (hexparse::Round::Nearest, "Nearest"),
+        (hexparse::Round::Negative, "Negative"),
+        (hexparse::Round::Positive, "Positive"),
+        (hexparse::Round::Zero, "Zero"),
+    ] {
+        let text = "0x1.23456789abcdefp-20";
+        let call = format!("parse_any({text:?}, 64, 52, Round.{name})");
+        match hexparse::parse_any(text, 64, 52, round) {
+            Ok((expected, status)) => {
+                let lo = expected as u64;
+                let hi = (expected >> 64) as u64;
+                let flags = hexparse::status_bits(status);
+                println!(
+                    "    assert match (try {call}) {{ .Ok(v) => v.0.0 == {lo}u64 && v.0.1 == {hi}u64 && v.1.field0 == {flags}u8, .Err(e) => false }}"
+                );
+            }
+            Err(error) => {
+                let message = hexparse::error_text(&error);
+                println!(
+                    "    assert match (try {call}) {{ .Err(e) => e.value.field0 == {message:?}, .Ok(v) => false }}"
+                );
+            }
+        }
+    }
+
+    for text in ["1p0", "1.8p+1", "abcdefp-20", "1p"] {
+        let call = format!("parse_hex({text:?})");
+        match hexparse::parse_hex(text.as_bytes()) {
+            Ok(parsed) => {
+                let lo = parsed.sig as u64;
+                let hi = (parsed.sig >> 64) as u64;
+                let exp = parsed.exp;
+                println!(
+                    "    assert match (try {call}) {{ .Ok(v) => v.sig.0 == {lo}u64 && v.sig.1 == {hi}u64 && v.exp == {exp}, .Err(e) => false }}"
+                );
+            }
+            Err(error) => {
+                let message = hexparse::error_text(&error);
+                println!(
+                    "    assert match (try {call}) {{ .Err(e) => e.value.field0 == {message:?}, .Ok(v) => false }}"
+                );
+            }
+        }
+
+        let call = format!("parse_finite({text:?}, 64, 52, Round.Nearest)");
+        match hexparse::parse_finite(text.as_bytes(), 64, 52, hexparse::Round::Nearest) {
+            Ok((expected, status)) => {
+                let lo = expected as u64;
+                let hi = (expected >> 64) as u64;
+                let flags = hexparse::status_bits(status);
+                println!(
+                    "    assert match (try {call}) {{ .Ok(v) => v.0.0 == {lo}u64 && v.0.1 == {hi}u64 && v.1.field0 == {flags}u8, .Err(e) => false }}"
+                );
+            }
+            Err(error) => {
+                let message = hexparse::error_text(&error);
+                println!(
+                    "    assert match (try {call}) {{ .Err(e) => e.value.field0 == {message:?}, .Ok(v) => false }}"
+                );
+            }
+        }
+    }
+    println!("}}");
+}
+
 fn integers() {
     digits("dec_digit", dec_digit);
     digits("hex_digit", hex_digit);
@@ -2153,6 +2534,38 @@ fn json_numbers() {
         }
         let bits = number.as_f64().unwrap().to_bits();
         println!("    assert number__Number_as_f64(v).unwrap_or(-1.0f64).to_bits() == {bits}");
+        if let Some(expected) = number.as_i128() {
+            check_words(
+                "number__Number_as_i128(v).unwrap_or((0u64, 0u64))",
+                expected as u128,
+            );
+        } else {
+            println!("    assert number__Number_as_i128(v).is_none()");
+        }
+        if let Some(expected) = number.as_u128() {
+            check_words(
+                "number__Number_as_u128(v).unwrap_or((0u64, 0u64))",
+                expected,
+            );
+        } else {
+            println!("    assert number__Number_as_u128(v).is_none()");
+        }
+        println!("}}");
+    }
+    for (i, n) in [-1i64, i64::MIN].into_iter().enumerate() {
+        let number = Number::from(n);
+        println!("test \"JSON signed wide {i}\" {{");
+        let input = if n == i64::MIN {
+            "(-9223372036854775807 - 1)".to_owned()
+        } else {
+            n.to_string()
+        };
+        println!("    let v = number__Number_from_10({input})");
+        check_words(
+            "number__Number_as_i128(v).unwrap_or((0u64, 0u64))",
+            number.as_i128().unwrap() as u128,
+        );
+        println!("    assert number__Number_as_u128(v).is_none()");
         println!("}}");
     }
     for (i, f) in [
@@ -2183,6 +2596,8 @@ fn json_numbers() {
             );
             assert_eq!(number.as_u64(), None);
             println!("    assert number__Number_as_u64(parsed).is_none()");
+            println!("    assert number__Number_as_i128(parsed).is_none()");
+            println!("    assert number__Number_as_u128(parsed).is_none()");
             let bits = number.as_f64().unwrap().to_bits();
             println!(
                 "    assert number__Number_as_f64(parsed).unwrap_or(-1.0f64).to_bits() == {bits}"
@@ -3409,6 +3824,28 @@ fn segments() {
     println!("}}");
 }
 
+fn byte_arrays(cases: &[&[&[u8]]]) -> Vec<String> {
+    cases
+        .iter()
+        .map(|case| {
+            let parts = case
+                .iter()
+                .map(|bytes| {
+                    format!(
+                        "[{}]",
+                        bytes
+                            .iter()
+                            .map(|byte| format!("{byte}u8"))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    )
+                })
+                .collect::<Vec<_>>();
+            format!("[{}]", parts.join(", "))
+        })
+        .collect()
+}
+
 fn main() {
     println!("namespace baport\n");
     match std::env::args().nth(1).as_deref() {
@@ -3422,6 +3859,37 @@ fn main() {
         Some("imageproc") => {
             typed_floats::imageproc();
             typed_kernels::imageproc();
+            println!("test \"BRIEF descriptor metadata\" {{");
+            for (case, bits, x, y, score) in [
+                (0, vec![0u128], 3u32, 4u32, 0.5f32),
+                (1, vec![1, u128::MAX], u32::MAX, 0, -2.25),
+            ] {
+                let descriptor = imageproc::binary_descriptors::brief::BriefDescriptor {
+                    bits: bits.clone(),
+                    corner: imageproc::corners::Corner::new(x, y, score),
+                };
+                let blood_bits = bits
+                    .iter()
+                    .map(|bits| words(*bits))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!(
+                    "    let d{case} = BriefDescriptor {{ bits: [{blood_bits}], corner: Corner {{ x: {x}, y: {y}, score: {score:?} }} }}"
+                );
+                println!(
+                    "    assert binary_descriptors__brief__BriefDescriptor_get_size(d{case}) == {}",
+                    imageproc::binary_descriptors::BinaryDescriptor::get_size(&descriptor)
+                );
+                println!(
+                    "    let d{case}position = BriefDescriptor {{ bits: [{blood_bits}], corner: Corner {{ x: {x}, y: {y}, score: {score:?} }} }}"
+                );
+                let position = imageproc::binary_descriptors::BinaryDescriptor::position(&descriptor);
+                println!(
+                    "    let p{case} = binary_descriptors__brief__BriefDescriptor_position(d{case}position)"
+                );
+                println!("    assert p{case}.x == {} && p{case}.y == {}", position.x, position.y);
+            }
+            println!("}}");
             typed_searches::imageproc();
             for (x, y, w, h) in [(0, 0, 1, 1), (-4, 2, 5, 7), (3, -3, 8, 1)] {
                 let rect = imageproc::rect::Rect::at(x, y).of_size(w, h);
@@ -3486,9 +3954,75 @@ fn main() {
             schedules();
             text_byte_views();
             rust_borrow_snapshots();
+            println!("test \"rounded double to wide int\" {{");
+            for x in [
+                0.0f64,
+                -0.0,
+                0.49,
+                0.5,
+                -0.5,
+                1.5,
+                -1.5,
+                2.5,
+                -2.5,
+                1e20,
+                -1e20,
+                1e30,
+                -1e30,
+                f64::MAX,
+                f64::MIN_POSITIVE,
+                f64::NAN,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+            ] {
+                let input = format!("f64.from_bits({})", x.to_bits());
+                check_words(
+                    &format!("double_to_int({input})"),
+                    typed_floats::original::double_to_int(x) as u128,
+                );
+            }
+            println!("}}");
+            println!("test \"Moore voting const slices\" {{");
+            let majority: &[u8] = &[9];
+            let other: &[u8] = &[1];
+            let third: &[u8] = &[8];
+            let tied: &[u8] = &[2];
+            let cases: Vec<Vec<&[u8]>> = vec![
+                vec![majority, other, majority],
+                vec![majority, other, third, other, majority],
+                vec![majority, other, tied, other],
+                vec![],
+            ];
+            let rendered = byte_arrays(
+                &cases
+                    .iter()
+                    .map(|case| case.as_slice())
+                    .collect::<Vec<_>>(),
+            );
+            for (index, case) in cases.iter().enumerate() {
+                let input = case.as_slice();
+                let call = format!("moore_voting_2pass_c({})", rendered[index]);
+                match moore_voting_2pass_c(input) {
+                    Some(expected) => {
+                        let content = expected
+                            .iter()
+                            .enumerate()
+                            .map(|(i, byte)| format!("v[{i}] == {byte}u8"))
+                            .collect::<Vec<_>>()
+                            .join(" && ");
+                        println!(
+                            "    assert match {call} {{ .Some(v) => v.len() == {}u64 && {content}, .None => false }}",
+                            expected.len()
+                        );
+                    }
+                    None => println!("    assert match {call} {{ .Some(_) => false, .None => true }}"),
+                }
+            }
+            println!("}}");
             kth_factor_slice_get();
         }
         Some("libm") => {
+            hex_float_parser();
             integers();
             typed_kernels::libm();
             typed_asserts::libm();

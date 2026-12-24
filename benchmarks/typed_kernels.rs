@@ -1,8 +1,7 @@
 // Compare libm kernels, enum pairs and matrix products through the original code.
 use crate::typed_floats::original::{
-    HogOptions, HogSpec, N, Projection as Matrix, TransformationClass, center_data,
-    checked_binomial, dp_fits_u64, extract_remaining_primes, find_full_matches, floor, index,
-    start_positions,
+    center_data, checked_binomial, dp_fits_u64, extract_remaining_primes, find_full_matches, floor,
+    index, start_positions, HogOptions, HogSpec, Projection as Matrix, TransformationClass, N,
 };
 use image::flat::NormalForm;
 use libm::support::{HInt, Int};
@@ -19,6 +18,50 @@ mod j0 {
 #[allow(dead_code, clippy::all)]
 mod j0f {
     include!("libm_j0f.rs");
+}
+
+macro_rules! i {
+    ($array:expr, $index:expr) => {
+        *$array.get($index).unwrap()
+    };
+    ($array:expr, $index:expr, = , $rhs:expr) => {
+        *$array.get_mut($index).unwrap() = $rhs;
+    };
+    ($array:expr, $index:expr, -= , $rhs:expr) => {
+        *$array.get_mut($index).unwrap() -= $rhs;
+    };
+    ($array:expr, $index:expr, += , $rhs:expr) => {
+        *$array.get_mut($index).unwrap() += $rhs;
+    };
+    ($array:expr, $index:expr, &= , $rhs:expr) => {
+        *$array.get_mut($index).unwrap() &= $rhs;
+    };
+    ($array:expr, $index:expr, == , $rhs:expr) => {
+        *$array.get_mut($index).unwrap() == $rhs
+    };
+}
+
+macro_rules! div {
+    ($a:expr, $b:expr) => {
+        $a / $b
+    };
+}
+
+#[allow(dead_code, clippy::all)]
+mod oracle_trig {
+    pub use libm::{floor, scalbn};
+    pub mod rem_pio2_large {
+        include!("rem_pio2_large.rs");
+    }
+    pub use self::rem_pio2_large::rem_pio2_large;
+    pub mod rem_pio2 {
+        include!("rem_pio2.rs");
+    }
+    pub use self::rem_pio2::rem_pio2;
+    pub mod rem_pio2f {
+        include!("rem_pio2f.rs");
+    }
+    pub use self::rem_pio2f::rem_pio2f;
 }
 
 fn bits64(x: f64) -> String {
@@ -104,6 +147,81 @@ pub fn libm() {
             println!(
                 "    assert {}",
                 same!(format!("{call}({input})"), libm::lgammaf(narrow))
+            );
+        }
+    }
+    println!("}}\ntest \"libm pi reduction internals\" {{");
+    for x in [
+        0.5f64, -0.5, 1.0, -1.0, 2.0, -2.0, 10.0, -10.0, 100.0, 1e6, -1e6, 1e20, -1e20, 1e300,
+        -1e300,
+    ] {
+        let input = bits64(x);
+        let (n, y0, y1) = oracle_trig::rem_pio2(x);
+        println!(
+            "    assert match rem_pio2({input}) {{ (n, y0, y1) => n == {n} && {} && {} }}",
+            same!("y0", y0),
+            same!("y1", y1)
+        );
+        let narrow = x as f32;
+        let input = bits32(narrow);
+        let (n, y) = oracle_trig::rem_pio2f(narrow);
+        println!(
+            "    assert match rem_pio2f({input}) {{ (n, y) => n == {n} && {} }}",
+            same!("y", y)
+        );
+    }
+    for (x, e0, prec) in [
+        ([1.0f64, 2.0, 3.0], 5, 0usize),
+        ([4.0f64, -2.0, 0.5], 11, 1),
+        ([0.25f64, 8.0, -1.5], -3, 3),
+    ] {
+        let mut y = [0.0f64; 3];
+        let n = oracle_trig::rem_pio2_large(&x, &mut y, e0, prec);
+        let input = x
+            .iter()
+            .map(|value| bits64(*value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("    let x = [{input}]");
+        println!("    let y: [f64; 3] = [0.0f64, 0.0f64, 0.0f64]");
+        println!(
+            "    assert rem_pio2_large(x, mut y, {e0}, {prec}u64) == {n} && {}",
+            [
+                same!("y[0]", y[0]),
+                same!("y[1]", y[1]),
+                same!("y[2]", y[2]),
+            ]
+            .join(" && ")
+        );
+    }
+    println!("}}\ntest \"libm cosine argument reduction\" {{");
+    for x in [
+        0.0f64,
+        -0.0,
+        0.5,
+        -0.5,
+        1.0,
+        -1.0,
+        2.0,
+        -2.0,
+        10.0,
+        -10.0,
+        100.0,
+        1e6,
+        -1e6,
+        1e20,
+        -1e20,
+        1e300,
+        -1e300,
+        f64::MIN_POSITIVE,
+        f64::MAX,
+        f64::from_bits(1),
+    ] {
+        let input = bits64(x);
+        for call in ["cos", "libm_helper__Libm_f64__cos"] {
+            println!(
+                "    assert {}",
+                same!(format!("{call}({input})"), libm::cos(x))
             );
         }
     }

@@ -10,6 +10,9 @@ cp benchmarks/typed_errors.rs "$probe/src/"
 cp benchmarks/typed_values.rs "$probe/src/"
 cp benchmarks/typed_traits.rs "$probe/src/"
 cp benchmarks/typed_floats.rs benchmarks/typed_kernels.rs "$probe/src/"
+for f in rem_pio2 rem_pio2_large rem_pio2f; do
+  sed '/^#!\[allow(unused_unsafe)\]/d; s/^pub(crate) fn/pub fn/' "$src/libm/libm/src/math/$f.rs" > "$probe/src/$f.rs"
+done
 for kind in "" f; do
   for order in 0 1; do
     echo "pub mod order$order {"
@@ -31,7 +34,7 @@ done
   echo 'use std::ops::Range;'
   sed -n '/^fn start_positions(/,/^}/p' "$src"/imageproc/src/haar.rs
   sed -n '/^fn index(/,/^}/p' "$src"/Rust/src/big_integer/fast_factorial.rs
-  sed -n '/^fn floor(/,/^}/p' "$src"/Rust/src/math/trial_division.rs
+  sed -n '/^fn floor(/,/^}/p; /^fn double_to_int(/,/^}/p' "$src"/Rust/src/math/trial_division.rs
   sed -n '/^fn bc_cubic_spline(/,/^}/p; /^pub(crate) fn catmullrom_kernel(/,/^}/p' "$src"/image/src/imageops/sample.rs
   sed -n '/^const fn gcd(/,/^}/p' "$src"/image/src/animation.rs | sed 's/^const fn/pub const fn/'
   sed -n '/^fn center_data(/,/^}/p' "$src"/Rust/src/machine_learning/principal_component_analysis.rs
@@ -105,6 +108,7 @@ sed -n '/^fn starts_with_digit(/,/^}/p' "$src/json/src/error.rs" >> "$probe/src/
 sed -n '/^fn mod_inverse(/,/^}/p' "$alg/math/field.rs" >> "$probe/src/main.rs"
 sed -n '/^fn _recursive_fibonacci(/,/^}/p; /^fn _logarithmic_fibonacci(/,/^}/p' "$alg/dynamic_programming/fibonacci.rs" >> "$probe/src/main.rs"
 sed -n '/^pub fn compute_suffix(/,/^}/p; /^pub fn compute_prefix_match(/,/^}/p' "$alg/string/shortest_palindrome.rs" >> "$probe/src/typed_vectors.rs"
+sed -n '/^const fn eq_s(/,/^}/p; /^pub const fn moore_voting_2pass_c/,/^}/p' "$alg/searching/moore_voting.rs" >> "$probe/src/main.rs"
 img="$src/image/src"
 # Extract private helpers into the modules that exercise them. Only the fields
 # read or written by the pinned codec methods are needed in their receivers.
@@ -232,7 +236,29 @@ json="$src/json/src"
 } >> "$probe/src/main.rs"
 sed -n '/^const fn dec_digit(/,/^}/p; /^const fn hex_digit(/,/^}/p' "$src"/libm/libm/src/math/support/hex_float.rs >> "$probe/src/main.rs"
 math="$src/libm/libm/src/math"
-sed -n '/^const fn u128_ilog2(/,/^}/p' "$math/support/hex_float.rs" >> "$probe/src/main.rs"
+sed -n '/^const fn u128_ilog2(/,/^}/p; /^const fn shr_odd_rounding(/,/^}/p; /^const fn shr2_round(/,/^}/p' "$math/support/hex_float.rs" >> "$probe/src/main.rs"
+{
+  echo '#[derive(Clone, Copy, Debug, PartialEq)]'
+  sed -n '/^pub enum Round {/,/^}/p' "$math/support/env.rs"
+  echo '#[derive(Clone, Copy, Debug, PartialEq, Eq)]'
+  echo 'pub struct Status(pub u8);'
+  sed -n '/^impl Status {/,/^}/p' "$math/support/env.rs"
+  echo '#[derive(Copy, Clone, Debug)]'
+  echo 'pub struct HexFloatParseError(pub &'\''static str);'
+  sed -n '/^pub const fn parse_hex_exact(/,/^}/p; /^pub const fn parse_any(/,/^}/p; /^const fn parse_finite(/,/^}/p; /^const fn shr_odd_rounding(/,/^}/p; /^const fn shr2_round(/,/^}/p; /^struct Parsed {/,/^}/p; /^const fn parse_hex(/,/^}/p; /^const fn dec_digit(/,/^}/p; /^const fn hex_digit(/,/^}/p; /^const fn u128_ilog2(/,/^}/p' "$math/support/hex_float.rs"
+  cat <<'EOF'
+
+pub fn status_bits(status: Status) -> u8 {
+    (if status.overflow() { 8 } else { 0 })
+        + (if status.underflow() { 16 } else { 0 })
+        + (if status.inexact() { 32 } else { 0 })
+}
+
+pub fn error_text(error: &HexFloatParseError) -> &'static str {
+    error.0
+}
+EOF
+} | sed 's/^const fn/pub const fn/; s/^struct Parsed/pub struct Parsed/; s/^    sig:/    pub sig:/; s/^    exp:/    pub exp:/' > "$probe/src/hexparse.rs"
 {
   echo 'use libm::support::{Float, FpResult, Int, IntTy, MinInt, Status};'
   for op in ceil floor trunc; do

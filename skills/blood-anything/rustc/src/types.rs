@@ -315,6 +315,9 @@ impl<'tcx> Types<'tcx> {
 
     pub fn blood(&self, ty: Ty<'tcx>) -> Code {
         let tcx = self.tcx;
+        if wide_int(ty) {
+            return Ok("(u64, u64)".into());
+        }
         match *ty.kind() {
             ty::Bool => Ok("bool".into()),
             ty::Char => Ok("u32".into()),
@@ -424,6 +427,24 @@ impl<'tcx> Types<'tcx> {
             }
             _ => Err(format!("unsupported type {ty}")),
         }
+    }
+
+    // A local struct snapshotting Rust `&'static str` as owned Blood text
+    // cannot be moved out of a match binding. Cloning it preserves ownership
+    // and the exact message bytes.
+    pub fn text_snapshot(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, _) = ty.peel_refs().kind() else {
+            return false;
+        };
+        def.is_struct()
+            && def.all_fields().any(|field| {
+                shared_str(
+                    self.tcx
+                        .type_of(field.did)
+                        .instantiate_identity()
+                        .skip_normalization(),
+                )
+            })
     }
 
     pub fn shared_text(&self, ty: Ty<'tcx>) -> bool {
@@ -598,7 +619,6 @@ impl<'tcx> Types<'tcx> {
             format!("{name}<{}>", params.join(", "))
         };
         let text_snapshot_struct = def.is_struct()
-            && def.variants().iter().all(|variant| variant.ctor.is_none())
             && def.all_fields().any(|field| {
                 shared_str(
                     tcx.type_of(field.did)
@@ -627,10 +647,7 @@ impl<'tcx> Types<'tcx> {
                     .walk()
                     .any(|arg| arg.as_type().is_some_and(|t| t.is_ref()))
                     && !(shared_slice(ty)
-                        || (derive.is_empty()
-                            && def.is_struct()
-                            && variant.ctor.is_none()
-                            && shared_str(ty)))
+                        || (derive.is_empty() && def.is_struct() && shared_str(ty)))
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }

@@ -89,7 +89,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         if get_id.is_local()
             || !matches!(
                 self.tcx.def_path_str(get_id).as_str(),
-                "core::slice::<impl [T]>::get" | "std::slice::<impl [T]>::get"
+                "core::slice::<impl [T]>::get"
+                    | "core::slice::<impl [T]>::get_mut"
+                    | "std::slice::<impl [T]>::get"
+                    | "std::slice::<impl [T]>::get_mut"
             )
         {
             return None;
@@ -742,6 +745,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let parent = tcx.parent(id);
             if let [arg] = args {
                 if tcx.is_lang_item(parent, LangItem::ResultOk) {
+                    if wide_int(self.check.expr_ty(arg)) {
+                        return self.wide_value(arg);
+                    }
                     return self.expr(arg);
                 }
                 if tcx.is_lang_item(parent, LangItem::ResultErr) {
@@ -749,7 +755,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .error
                         .as_ref()
                         .ok_or("Err outside Result function")?;
-                    return Ok(format!("fail {wrapper} {{ value: {} }}", self.expr(arg)?));
+                    let mut value = self.expr(arg)?;
+                    if self.program.types.text_snapshot(self.check.expr_ty(arg)) {
+                        value = format!("({value}).clone()");
+                    }
+                    return Ok(format!("fail {wrapper} {{ value: {value} }}"));
                 }
                 if tcx.is_lang_item(parent, LangItem::OptionSome) {
                     let option = self.ty(self.check.expr_ty(e))?;

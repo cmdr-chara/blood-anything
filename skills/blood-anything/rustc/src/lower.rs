@@ -17,6 +17,7 @@ use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::util::IntTypeExt;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
+use std::cell::RefCell;
 use std::collections::HashMap;
 pub use traits::Operation;
 
@@ -74,12 +75,16 @@ pub struct Lower<'a, 'tcx> {
     pub calls: Vec<Call<'tcx>>,
     pub operations: Vec<Operation>,
     pub request: Option<Key<'tcx>>,
+    prologues: Vec<String>,
+    pattern_guards: RefCell<Vec<String>>,
     bindings: HashMap<hir::HirId, String>,
     origins: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     in_closure: bool,
+    loop_depth: usize,
+    loop_labels: HashMap<hir::HirId, usize>,
 }
 
 // Only discard operands that Rust itself short-circuits, including
@@ -131,6 +136,18 @@ fn literal(lit: &hir::Lit) -> Code {
     }
 }
 
+fn wide_pattern_literal(lit: &hir::Lit, negated: bool) -> Code {
+    let LitKind::Int(value, _) = lit.node else {
+        return Err("128-bit pattern".into());
+    };
+    let bits = if negated {
+        0u128.wrapping_sub(value.get())
+    } else {
+        value.get()
+    };
+    Ok(format!("({}u64, {}u64)", bits as u64, (bits >> 64) as u64))
+}
+
 pub(super) fn scalar_default(ty: Ty<'_>) -> Option<&'static str> {
     match ty.kind() {
         ty::Bool => Some("false"),
@@ -147,6 +164,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let tcx = program.types.tcx;
         let mut origins = HashMap::new();
         let mut bindings = HashMap::new();
+        let mut prologues = Vec::new();
         let sig = normalized_signature(tcx, key).expect("only lower validated signatures");
         for (i, param) in tcx
             .hir_body_owned_by(id.expect_local())
@@ -154,9 +172,36 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .iter()
             .enumerate()
         {
-            if let PatKind::Binding(_, binding, _, _) = param.pat.kind {
-                bindings.insert(binding, program.functions[&key].params[i].0.clone());
-                if sig.inputs()[i].is_ref() {
+            if let PatKind::Binding(mode, binding, _, _) = param.pat.kind {
+                let ty = sig.inputs()[i];
+                let rebindable_shared = mode == hir::BindingMode::MUT
+                    && (crate::types::shared_str(ty) || crate::types::shared_slice(ty));
+                if rebindable_shared {
+                    let mut local =
+                        format!("{}_ba{}", tcx.hir_name(binding), binding.local_id.as_u32());
+                    while program.functions[&key]
+                        .params
+                        .iter()
+                        .any(|(param, _)| *param == local)
+                    {
+                        local.push('_');
+                    }
+                    let source = program.functions[&key].params[i].0.clone();
+                    let mapped = if crate::types::shared_str(ty) {
+                        "view str".into()
+                    } else {
+                        program
+                            .types
+                            .signature_type(ty)
+                            .expect("validated shared reference parameter")
+                    };
+                    let init = source;
+                    prologues.push(format!("let {local}: {mapped} = {init}"));
+                    bindings.insert(binding, local);
+                } else {
+                    bindings.insert(binding, program.functions[&key].params[i].0.clone());
+                }
+                if ty.is_ref() {
                     origins.insert(binding, i);
                 }
             }
@@ -180,7 +225,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             calls: Vec::new(),
             operations: Vec::new(),
             request: None,
+            prologues,
+            pattern_guards: RefCell::new(Vec::new()),
             in_closure: false,
+            loop_depth: 0,
+            loop_labels: HashMap::new(),
         }
     }
 
@@ -410,6 +459,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     // Expanded macros can have distinct bindings with identical spelling.
     // Use the resolved binding id for both declarations and their uses.
+    pub fn wrap_prologue(&self, code: String) -> String {
+        if self.prologues.is_empty() {
+            return code;
+        }
+        let mut lines = self.prologues.clone();
+        lines.push(code);
+        block(&lines)
+    }
+
     fn local_name(&self, key: hir::HirId) -> String {
         self.unique_local(format!(
             "{}_ba{}",
@@ -566,9 +624,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         Ok(Some(format!(
             "{{ assert ({} {} {}) }}",
-            self.expr(left)?,
+            self.direct_value(left)?,
             operator,
-            self.expr(right)?
+            self.direct_value(right)?
         )))
     }
 
@@ -691,6 +749,70 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn take_pattern_guards(&self) -> Vec<String> {
+        std::mem::take(&mut *self.pattern_guards.borrow_mut())
+    }
+
+    // Rust struct/enum constant patterns use structural equality. Blood
+    // guards can reproduce that exactly for Copy aggregates made only of
+    // scalar fields by comparing each leaf field.
+    fn structural_equality(
+        &self,
+        left: &str,
+        ty: Ty<'tcx>,
+        right: &str,
+    ) -> Result<Vec<String>, String> {
+        if wide_int(ty) {
+            return Ok(vec![
+                format!("({left}).0 == ({right}).0"),
+                format!("({left}).1 == ({right}).1"),
+            ]);
+        }
+        if ty.is_numeric() || ty.is_bool() || ty.is_char() {
+            return Ok(vec![format!("{left} == {right}")]);
+        }
+        if let ty::Tuple(fields) = ty.kind() {
+            let mut tests = Vec::new();
+            for (index, field) in fields.iter().enumerate() {
+                tests.extend(self.structural_equality(
+                    &format!("({left}).{index}"),
+                    field,
+                    &format!("({right}).{index}"),
+                )?);
+            }
+            return Ok(tests);
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return Err("constant pattern type".into());
+        };
+        if !def.did().is_local() || !def.is_struct() || def.has_dtor(self.tcx) {
+            return Err("constant pattern type".into());
+        }
+        let mut tests = Vec::new();
+        for field in def.all_fields() {
+            let field_ty = self
+                .tcx
+                .type_of(field.did)
+                .instantiate(self.tcx, args)
+                .skip_normalization();
+            let name = if field
+                .name
+                .as_str()
+                .starts_with(|c: char| c.is_ascii_digit())
+            {
+                format!("field{}", field.name.as_str())
+            } else {
+                ident(field.name)
+            };
+            tests.extend(self.structural_equality(
+                &format!("({left}).{name}"),
+                field_ty,
+                &format!("({right}).{name}"),
+            )?);
+        }
+        Ok(tests)
+    }
+
     fn irrefutable_tuple_pattern(&self, pat: &'tcx Pat<'tcx>) -> bool {
         match pat.kind {
             PatKind::Tuple(fields, rest) => {
@@ -770,6 +892,121 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn float_literal(&self, pat: &Pat<'_>) -> bool {
         matches!(pat.kind, PatKind::Expr(_)) && self.check.pat_ty(pat).is_floating_point()
+    }
+
+    fn slice_pattern_inner<'p>(&self, mut pat: &'p Pat<'tcx>) -> &'p Pat<'tcx> {
+        while let PatKind::Ref(inner, ..) = pat.kind {
+            pat = inner;
+        }
+        pat
+    }
+
+    fn is_slice_pattern(&self, pat: &'tcx Pat<'tcx>) -> bool {
+        let inner = self.slice_pattern_inner(pat);
+        matches!(inner.kind, PatKind::Slice(..))
+            && matches!(self.check.pat_ty(inner).peel_refs().kind(), ty::Slice(_))
+    }
+
+    // Blood deliberately has no slice patterns. Compile the safe scalar
+    // subset to a whole-value binding, a length/index guard, and arm-local
+    // bindings. This preserves Rust's single scrutinee evaluation and the
+    // fall-through behavior of a failed match.
+    fn slice_pattern_plan(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+    ) -> Result<Option<(String, Vec<String>)>, String> {
+        let inner = self.slice_pattern_inner(pat);
+        let PatKind::Slice(parts, rest, suffix) = inner.kind else {
+            return Ok(None);
+        };
+        if !suffix.is_empty() {
+            return Err("slice suffix pattern".into());
+        }
+        let ty::Slice(element) = self.check.pat_ty(inner).peel_refs().kind() else {
+            return Ok(None);
+        };
+        if wide_int(*element) || !(element.is_numeric() || element.is_bool() || element.is_char()) {
+            return Err("non-scalar slice pattern".into());
+        }
+        let binder = self.unique_local(format!("baSlice{}", pat.hir_id.local_id.as_u32()));
+        let fixed = parts.len();
+        let mut tests = Vec::new();
+        if rest.is_some() {
+            tests.push(format!("{binder}.len() >= {fixed}"));
+        } else {
+            tests.push(format!("{binder}.len() == {fixed}"));
+        }
+        let mut prologue = Vec::new();
+        for (index, part) in parts.iter().enumerate() {
+            let access = format!("{binder}[{index}]");
+            if matches!(part.kind, PatKind::Binding(..))
+                && self.check.pat_ty(part).ref_mutability() == Some(hir::Mutability::Mut)
+            {
+                return Err("mutable slice pattern".into());
+            }
+            match part.kind {
+                PatKind::Wild => (),
+                PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None) => {
+                    let local = self.local_name(key);
+                    prologue.push(format!("let {local}: {} = {access}", self.ty(*element)?));
+                    self.bindings.insert(key, local);
+                }
+                PatKind::Expr(value) => {
+                    let PatExprKind::Lit { ref lit, negated } = value.kind else {
+                        return Err("slice pattern element".into());
+                    };
+                    let sign = if negated { "-" } else { "" };
+                    tests.push(format!("{access} == {sign}{}", literal(lit)?));
+                }
+                PatKind::Or(alternatives) => {
+                    let mut choices = Vec::new();
+                    for choice in alternatives {
+                        let PatKind::Expr(value) = choice.kind else {
+                            return Err("slice pattern alternative".into());
+                        };
+                        let PatExprKind::Lit { ref lit, negated } = value.kind else {
+                            return Err("slice pattern alternative".into());
+                        };
+                        let sign = if negated { "-" } else { "" };
+                        choices.push(format!("{access} == {sign}{}", literal(lit)?));
+                    }
+                    tests.push(format!("({})", choices.join(" || ")));
+                }
+                _ => return Err("slice pattern element".into()),
+            }
+        }
+        if let Some(rest) = rest {
+            if matches!(rest.kind, PatKind::Binding(..))
+                && self.check.pat_ty(rest).ref_mutability() != Some(hir::Mutability::Not)
+            {
+                return Err("mutable slice pattern".into());
+            }
+            match rest.kind {
+                PatKind::Wild => (),
+                PatKind::Binding(_, key, _, sub)
+                    if sub.is_none_or(|sub| matches!(sub.kind, PatKind::Wild)) =>
+                {
+                    let local = self.local_name(key);
+                    let mapped = self.program.types.signature_type(self.check.pat_ty(rest))?;
+                    prologue.push(format!("let {local}: {mapped} = {binder}[{fixed}..]"));
+                    self.bindings.insert(key, local);
+                }
+                _ => return Err("slice rest pattern".into()),
+            }
+        }
+        let pattern = format!("{binder} if {}", tests.join(" && "));
+        Ok(Some((pattern, prologue)))
+    }
+
+    fn prepend_prologue(prologue: Vec<String>, code: String) -> String {
+        let mut lines = prologue;
+        lines.push(code);
+        block(&lines)
+    }
+
+    fn direct_with_prologue(&mut self, prologue: Vec<String>, body: &'tcx Expr<'tcx>) -> Code {
+        let value = self.direct_value(body)?;
+        Ok(Self::prepend_prologue(prologue, value))
     }
 
     fn arm_pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
@@ -920,6 +1157,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("({})", fields.join(", ")))
             }
             PatKind::Or(alternatives) => {
+                let guards = self.pattern_guards.borrow().len();
                 let mut arrays = false;
                 pat.walk(|part| {
                     arrays |= matches!(part.kind, PatKind::Slice(..));
@@ -932,6 +1170,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     .iter()
                     .map(|part| self.pattern(part))
                     .collect::<Result<Vec<_>, _>>()?;
+                if self.pattern_guards.borrow().len() != guards {
+                    return Err("constant alternative pattern".into());
+                }
                 Ok(patterns.join(" | "))
             }
             PatKind::TupleStruct(ref path, parts, dots) => {
@@ -961,24 +1202,41 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!(".{} {{ {} }}", ident(variant), fields.join(", ")))
             }
             PatKind::Expr(p) => match p.kind {
-                PatExprKind::Lit { ref lit, negated } => Ok(format!(
-                    "{}{}",
-                    if negated { "-" } else { "" },
-                    literal(lit)?
-                )),
+                PatExprKind::Lit { ref lit, negated } => {
+                    if wide_int(self.check.pat_ty(pat)) {
+                        wide_pattern_literal(lit, negated)
+                    } else {
+                        Ok(format!(
+                            "{}{}",
+                            if negated { "-" } else { "" },
+                            literal(lit)?
+                        ))
+                    }
+                }
                 PatExprKind::Path(ref path) => {
                     let id = self
                         .check
                         .qpath_res(path, p.hir_id)
                         .opt_def_id()
                         .ok_or("pattern path")?;
-                    if !matches!(self.tcx.def_kind(id), hir::def::DefKind::Ctor(..)) {
+                    if matches!(self.tcx.def_kind(id), hir::def::DefKind::Ctor(..)) {
+                        return Ok(format!(
+                            ".{}",
+                            ident(self.tcx.item_name(self.tcx.parent(id)))
+                        ));
+                    }
+                    if !matches!(
+                        self.tcx.def_kind(id),
+                        hir::def::DefKind::Const | hir::def::DefKind::AssocConst
+                    ) {
                         return Err("constant pattern".into());
                     }
-                    Ok(format!(
-                        ".{}",
-                        ident(self.tcx.item_name(self.tcx.parent(id)))
-                    ))
+                    let value = self.constant(self.resolve(id, p.hir_id))?;
+                    let name =
+                        self.unique_local(format!("baConst{}", pat.hir_id.local_id.as_u32()));
+                    let tests = self.structural_equality(&name, self.check.pat_ty(pat), &value)?;
+                    self.pattern_guards.borrow_mut().extend(tests);
+                    Ok(name)
                 }
             },
             PatKind::Struct(ref path, fields, rest) => {
@@ -1231,6 +1489,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                     if ty.is_ref()
                         && matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
+                        && !crate::types::shared_str(ty)
+                        && !crate::types::shared_slice(ty)
                     {
                         return Err("reassignable reference".into());
                     }
@@ -1260,7 +1520,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     if let Some(init) = local.init
                         && let PatKind::Binding(mode, key, _, None) = local.pat.kind
                         && (mode == hir::BindingMode::REF
-                            || (mode == hir::BindingMode::NONE && ty.is_ref()))
+                            || (matches!(mode, hir::BindingMode::NONE | hir::BindingMode::MUT)
+                                && ty.is_ref()))
                         && local.els.is_none()
                     {
                         // A shared slice is already a Blood view, so keep its
@@ -1344,6 +1605,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         PatKind::Or(_) => return Err("local alternative pattern".into()),
                         _ => self.pattern(local.pat)?,
                     };
+                    if !self.take_pattern_guards().is_empty() {
+                        return Err("local constant pattern".into());
+                    }
                     let mut line = if let Some(else_block) = local.els {
                         format!("let {pat} = {value} else {}", self.statements(else_block)?)
                     } else {
@@ -1399,7 +1663,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn return_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
         let result = self.direct_value(expr)?;
-        if self.program.functions[&self.key].snapshot_text && !self.check.expr_ty(expr).is_never() {
+        let option_none = if let E::Path(ref path) = expr.kind {
+            matches!(
+                self.check.qpath_res(path, expr.hir_id),
+                Res::Def(hir::def::DefKind::Ctor(..), id)
+                    if self.tcx.is_lang_item(self.tcx.parent(id), crate::LangItem::OptionNone)
+            )
+        } else {
+            false
+        };
+        if self.program.functions[&self.key].snapshot_text
+            && !self.check.expr_ty(expr).is_never()
+            && !option_none
+        {
             return Ok(format!("({result}).clone()"));
         }
         Ok(result)
@@ -1567,12 +1843,48 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ]))
     }
 
+    fn loop_jump(&self, dest: &hir::Destination) -> bool {
+        if dest.label.is_none() {
+            return true;
+        }
+        let Ok(target) = dest.target_id else {
+            return false;
+        };
+        self.loop_labels.get(&target) == Some(&self.loop_depth)
+    }
+
+    fn labeled<T>(
+        &mut self,
+        id: hir::HirId,
+        labeled: bool,
+        f: impl FnOnce(&mut Self) -> Result<T, String>,
+    ) -> Result<T, String> {
+        self.loop_depth += 1;
+        if labeled {
+            self.loop_labels.insert(id, self.loop_depth);
+        }
+        let result = f(self);
+        if labeled {
+            self.loop_labels.remove(&id);
+        }
+        self.loop_depth -= 1;
+        result
+    }
+
+    fn loop_block(&mut self, id: hir::HirId, labeled: bool, b: &'tcx hir::Block<'tcx>) -> Code {
+        self.labeled(id, labeled, |this| this.statements(b))
+    }
+
+    fn loop_body(&mut self, id: hir::HirId, labeled: bool, body: &'tcx Expr<'tcx>) -> Code {
+        self.labeled(id, labeled, |this| this.expr(body))
+    }
+
     fn partial_range(&self, index: &'tcx Expr<'tcx>) -> bool {
         let ty::Adt(def, _) = self.check.expr_ty(index).kind() else {
             return false;
         };
-        use crate::LangItem::{Range, RangeFrom, RangeTo};
-        [Range, RangeFrom, RangeTo]
+        use crate::LangItem::{Range, RangeFrom, RangeTo, RangeToInclusive};
+        [Range, RangeFrom, RangeTo, RangeToInclusive]
             .iter()
             .any(|&item| self.tcx.is_lang_item(def.did(), item))
     }
@@ -1663,7 +1975,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 (self.slice_bound(field.expr)?, String::new())
             }
             [field] if field.ident.name.as_str() == "end" => {
-                (String::new(), self.slice_bound(field.expr)?)
+                let end = self.slice_bound(field.expr)?;
+                let end = if self.tcx.is_lang_item(
+                    self.check.expr_ty(index).ty_adt_def().unwrap().did(),
+                    crate::LangItem::RangeToInclusive,
+                ) {
+                    format!("({end}) + 1u64")
+                } else {
+                    end
+                };
+                (String::new(), end)
             }
             [first, last] if first.ident.name.as_str() == "start" => {
                 (self.slice_bound(first.expr)?, self.slice_bound(last.expr)?)
@@ -1690,7 +2011,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             self.ty(self.check.expr_ty_adjusted(e))?;
         }
         if wide_int(ty)
-            && !matches!(e.kind, E::Block(..) | E::If(..) | E::Match(..))
+            && !matches!(
+                e.kind,
+                E::Block(..)
+                    | E::If(..)
+                    | E::Match(..)
+                    | E::Cast(..)
+                    | E::Unary(UnOp::Deref, ..)
+                    | E::DropTemps(..)
+                    | E::AddrOf(..)
+                    | E::Use(..)
+            )
             && e.hir_id
                 != self
                     .tcx
@@ -1748,6 +2079,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Lit(ref lit) => literal(lit),
             E::Path(ref path) => self.path(e, path),
+            E::DropTemps(x) | E::AddrOf(_, _, x) | E::Use(x, _)
+                if wide_int(self.check.expr_ty(x)) =>
+            {
+                self.wide_value(x)
+            }
             E::DropTemps(x) | E::AddrOf(_, _, x) | E::Use(x, _) => self.expr(x),
             E::Unary(UnOp::Deref, x) if self.check.expr_ty(x).is_ref() => self.expr(x),
             E::Unary(UnOp::Deref, x) if self.check.expr_ty(x).is_box() => {
@@ -1860,16 +2196,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Assign(x, y, _)
                 if self.contains_partial_slice(y)
                     && self.place_root(x).is_some()
-                    && self.place_root(x) == self.place_root(y) =>
+                    && self.place_root(x) == self.place_root(y)
+                    && !(matches!(x.kind, E::Path(_))
+                        && ((crate::types::shared_slice(self.check.expr_ty(x))
+                            && crate::types::shared_slice(self.check.expr_ty(y)))
+                            || (crate::types::shared_str(self.check.expr_ty(x))
+                                && crate::types::shared_str(self.check.expr_ty(y))))) =>
             {
                 Err("borrowed place alias".into())
             }
-            E::Assign(x, y, _)
-                if wide_int(self.check.expr_ty(x))
-                    && let E::Path(path) = &x.kind
-                    && matches!(self.check.qpath_res(path, x.hir_id), Res::Local(_)) =>
-            {
-                Ok(format!("{} = {}", self.path(x, path)?, self.wide_value(y)?))
+            E::Assign(x, y, _) if wide_int(self.check.expr_ty(x)) => {
+                Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => Ok(format!("{} = {}", self.expr(x)?, self.value(y)?)),
             E::AssignOp(op, x, y) => {
@@ -1887,6 +2224,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         && (place == operand || shift && operand.is_integral()))
                 {
                     return Err("overloaded compound assignment".into());
+                }
+                if wide_int(place) {
+                    let lhs = self.wide_place(x)?;
+                    let value = if shift {
+                        let current = self.wide_value(x)?;
+                        let count = self.shift_count(place, y)?;
+                        self.wide_shift_ordered(x, current, count, &op[..2], true)?
+                    } else if matches!(op, "&=" | "|=" | "^=") {
+                        self.wide_bitwise_assign(x, y, &op[..1])?
+                    } else {
+                        return Err("compound 128-bit assignment".into());
+                    };
+                    return Ok(format!("{lhs} = {value}"));
                 }
                 let lhs = self.expr(x)?;
                 // Rust evaluates the RHS of a builtin compound assignment
@@ -1958,6 +2308,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::If(cond, yes, no)
                 if let E::Let(local) = cond.kind
+                    && self.is_slice_pattern(local.pat) =>
+            {
+                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                    return Err("conditional Result binding".into());
+                }
+                let subject = self.value(local.init)?;
+                let Some((pattern, prologue)) = self.slice_pattern_plan(local.pat)? else {
+                    return Err("slice pattern".into());
+                };
+                let yes = self.direct_with_prologue(prologue, yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
+                ))
+            }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
                     && matches!(local.pat.kind, PatKind::Or(_) | PatKind::Tuple(..)) =>
             {
                 if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
@@ -1969,7 +2339,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return Err("irrefutable tuple condition".into());
                 }
                 let subject = self.value(local.init)?;
-                let pattern = self.pattern(local.pat)?;
+                let mut pattern = self.pattern(local.pat)?;
+                let guards = self.take_pattern_guards();
+                if !guards.is_empty() {
+                    pattern = format!("{pattern} if ({})", guards.join(" && "));
+                }
                 let yes = self.expr(yes)?;
                 let no = no
                     .map(|e| self.expr(e))
@@ -1993,21 +2367,42 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
                     return Err("conditional Result binding".into());
                 }
-                Ok(format!(
-                    "{} is {}",
-                    self.value(local.init)?,
-                    self.pattern(local.pat)?
-                ))
+                let pattern = self.pattern(local.pat)?;
+                if !self.take_pattern_guards().is_empty() {
+                    return Err("conditional constant pattern".into());
+                }
+                Ok(format!("{} is {}", self.value(local.init)?, pattern))
             }
-            E::Loop(b, None, LoopSource::While, _) => {
+            E::Loop(b, label, LoopSource::While, _) => {
                 let E::If(cond, body, _) = b.expr.ok_or("while condition")?.kind else {
                     return Err("while".into());
                 };
-                Ok(format!("while {} {}", self.expr(cond)?, self.expr(body)?))
+                if let E::Let(local) = cond.kind
+                    && self.is_slice_pattern(local.pat)
+                {
+                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                        return Err("conditional Result binding".into());
+                    }
+                    let subject = self.value(local.init)?;
+                    let Some((pattern, prologue)) = self.slice_pattern_plan(local.pat)? else {
+                        return Err("slice pattern".into());
+                    };
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    let body = Self::prepend_prologue(prologue, body);
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
+                let condition = self.expr(cond)?;
+                let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                Ok(format!("while {condition} {body}"))
             }
-            E::Loop(b, None, LoopSource::Loop, _) => Ok(format!("loop {}", self.statements(b)?)),
-            E::Break(dest, None) if dest.label.is_none() => Ok("break".into()),
-            E::Continue(dest) if dest.label.is_none() => Ok("continue".into()),
+            E::Loop(b, label, LoopSource::Loop, _) => {
+                let body = self.loop_block(e.hir_id, label.is_some(), b)?;
+                Ok(format!("loop {body}"))
+            }
+            E::Break(dest, None) if self.loop_jump(&dest) => Ok("break".into()),
+            E::Continue(dest) if self.loop_jump(&dest) => Ok("continue".into()),
             E::Ret(_) if self.in_closure => Err("early return from iterator closure".into()),
             E::Ret(None) => Ok("return".into()),
             E::Ret(Some(x)) => {
@@ -2165,13 +2560,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 let mut entries = Vec::new();
                 for field in fields {
-                    entries.push(format!(
-                        "{}: {}",
-                        ident(field.ident),
+                    let value = if wide_int(self.check.expr_ty(field.expr)) {
+                        self.direct_value(field.expr)?
+                    } else {
                         self.value(field.expr)?
-                    ));
+                    };
+                    entries.push(format!("{}: {}", ident(field.ident), value));
                 }
                 Ok(format!("{name} {{ {} }}", entries.join(", ")))
+            }
+            E::Call(fun, [message])
+                if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                    && self.tcx.is_lang_item(id, crate::LangItem::Panic)
+                    && matches!(message.kind, E::Lit(lit) if matches!(lit.node, LitKind::Str(text, _) if text.as_str() == "internal error: entered unreachable code")) =>
+            {
+                Ok("assert false".into())
             }
             E::Call(fun, args) => self.with_callee(fun, |lower| lower.call(e, fun, args)),
             E::MethodCall(_, receiver, args, _) => self.method(e, receiver, args),
@@ -2233,6 +2636,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 };
                 let mut cases = Vec::new();
                 for arm in arms {
+                    let mut destructured_error = None;
                     if result && let PatKind::TupleStruct(ref path, [inner], _) = arm.pat.kind {
                         let ctor = self
                             .check
@@ -2249,6 +2653,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                         .insert(key, format!("{}.value", self.local_name(key)));
                                 }
                                 PatKind::Wild => (),
+                                PatKind::TupleStruct(_, [field], _)
+                                    if self
+                                        .check
+                                        .pat_ty(inner)
+                                        .ty_adt_def()
+                                        .is_some_and(|def| def.is_struct()) =>
+                                {
+                                    let outer = self.unique_local(format!(
+                                        "baErr{}",
+                                        arm.pat.hir_id.local_id.as_u32()
+                                    ));
+                                    match field.kind {
+                                        PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
+                                            self.bindings
+                                                .insert(key, format!("{outer}.value.field0"));
+                                        }
+                                        PatKind::Wild => (),
+                                        _ => return Err("destructured error".into()),
+                                    }
+                                    destructured_error = Some(format!(".Err({outer})"));
+                                }
                                 _ => return Err("destructured error".into()),
                             }
                         }
@@ -2308,20 +2733,41 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         cases.push(format!("{pattern} => {body}"));
                         continue;
                     }
-                    let mut pattern = self.arm_pattern(arm.pat)?;
+                    let slice_plan = self.slice_pattern_plan(arm.pat)?;
+                    let mut pattern = match destructured_error {
+                        Some(pattern) => pattern,
+                        None => match slice_plan.as_ref() {
+                            Some((pattern, _)) => pattern.clone(),
+                            None => self.arm_pattern(arm.pat)?,
+                        },
+                    };
+                    let implicit_guards = self.take_pattern_guards();
+                    // Generated names mark patterns that already have a guard.
+                    let mut has_guard = pattern.starts_with("ba") && pattern.contains(" if ");
+                    if !implicit_guards.is_empty() {
+                        let joint = if has_guard { "&&" } else { "if" };
+                        pattern = format!("{pattern} {joint} ({})", implicit_guards.join(" && "));
+                        has_guard = true;
+                    }
                     if let Some(guard) = arm.guard {
-                        if result || matches!(guard.kind, E::Let(_)) {
+                        if matches!(guard.kind, E::Let(_)) {
                             return Err("match guard".into());
                         }
-                        // Generated names mark patterns that already have a guard.
-                        let joint = if pattern.starts_with("ba") && pattern.contains(" if ") {
-                            "&&"
-                        } else {
-                            "if"
+                        let joint = if has_guard { "&&" } else { "if" };
+                        let guard = self.expr(guard)?;
+                        let guard = match &slice_plan {
+                            Some((_, prologue)) if !prologue.is_empty() => {
+                                Self::prepend_prologue(prologue.clone(), guard)
+                            }
+                            _ => guard,
                         };
-                        pattern = format!("{pattern} {joint} ({})", self.expr(guard)?);
+                        pattern = format!("{pattern} {joint} ({guard})");
                     }
-                    cases.push(format!("{pattern} => {}", self.direct_value(arm.body)?));
+                    let body = match slice_plan {
+                        Some((_, prologue)) => self.direct_with_prologue(prologue, arm.body)?,
+                        None => self.direct_value(arm.body)?,
+                    };
+                    cases.push(format!("{pattern} => {body}"));
                 }
                 Ok(format!("match {subject} {{ {} }}", cases.join(", ")))
             }

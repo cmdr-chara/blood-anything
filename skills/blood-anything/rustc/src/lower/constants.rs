@@ -89,9 +89,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.render_scalar(ty, bits, width, &self.ty(ty)?)
     }
 
-    // A one-field Copy struct can be built without running user code.
-    // An uninitialized Rust local only needs a placeholder until the first
-    // assignment, which rustc guarantees precedes every read.
+    // A Copy struct made only of scalar or two-word integer fields can be
+    // built without running user code. An uninitialized Rust local only needs
+    // a placeholder until the first assignment, which rustc guarantees
+    // precedes every read.
     pub(super) fn scalar_struct(&self, ty: Ty<'tcx>, constant: Option<DefId>) -> Code {
         let unsupported = || match constant {
             Some(_) => format!("constant type {ty}"),
@@ -103,28 +104,89 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !def.is_struct()
             || !def.did().is_local()
             || !args.is_empty()
-            || def.non_enum_variant().fields.len() != 1
             || !self.program.types.is_copy(ty)
         {
             return Err(unsupported());
         }
-        let field = &def.non_enum_variant().fields[rustc_abi::FieldIdx::ZERO];
-        let inner = field.ty(self.tcx, args).skip_normalization();
-        let width = self.scalar_width(inner).ok_or_else(unsupported)?;
-        let bits = if let Some(id) = constant {
+        let fields = &def.non_enum_variant().fields;
+        if fields.is_empty()
+            || !fields.iter().all(|field| {
+                let inner = field.ty(self.tcx, args).skip_normalization();
+                self.scalar_width(inner).is_some() || wide_int(inner)
+            })
+        {
+            return Err(unsupported());
+        }
+        let mut values = Vec::with_capacity(fields.len());
+        if let Some(id) = constant {
             let value = self.tcx.const_eval_poly(id).map_err(|_| unsupported())?;
-            value
-                .try_to_bits(Size::from_bits(width))
-                .ok_or_else(unsupported)?
+            if fields.len() == 1 {
+                let field = &fields[rustc_abi::FieldIdx::ZERO];
+                let inner = field.ty(self.tcx, args).skip_normalization();
+                if !wide_int(inner) {
+                    let width = self.scalar_width(inner).ok_or_else(unsupported)?;
+                    let bits = value
+                        .try_to_bits(Size::from_bits(width))
+                        .ok_or_else(unsupported)?;
+                    let value = self.render_scalar(inner, bits, width, &self.ty(inner)?)?;
+                    return Ok(format!(
+                        "{} {{ {}: {value} }}",
+                        self.ty(ty)?,
+                        ident(field.name)
+                    ));
+                }
+            }
+            let ConstValue::Indirect { alloc_id, offset } = value else {
+                return Err(unsupported());
+            };
+            let GlobalAlloc::Memory(allocation) = self.tcx.global_alloc(alloc_id) else {
+                return Err(unsupported());
+            };
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            let layout = self
+                .tcx
+                .layout_of(env.as_query_input(ty))
+                .map_err(|_| unsupported())?;
+            let allocation = allocation.inner();
+            let base = offset.bytes_usize();
+            for (index, field) in fields.iter().enumerate() {
+                let inner = field.ty(self.tcx, args).skip_normalization();
+                let start = base + layout.fields.offset(index).bytes_usize();
+                let value = if wide_int(inner) {
+                    self.render_wide_memory(allocation, start)
+                        .ok_or_else(unsupported)?
+                } else {
+                    let width = self.scalar_width(inner).ok_or_else(unsupported)?;
+                    let end = start + (width / 8) as usize;
+                    let bytes =
+                        allocation.inspect_with_uninit_and_ptr_outside_interpreter(start..end);
+                    self.render_scalar(inner, self.decode(bytes), width, &self.ty(inner)?)?
+                };
+                values.push(format!("{}: {value}", ident(field.name)));
+            }
         } else {
-            0
-        };
-        let value = self.render_scalar(inner, bits, width, &self.ty(inner)?)?;
-        Ok(format!(
-            "{} {{ {}: {value} }}",
-            self.ty(ty)?,
-            ident(field.name)
-        ))
+            for field in fields.iter() {
+                let inner = field.ty(self.tcx, args).skip_normalization();
+                let value = if wide_int(inner) {
+                    "(0u64, 0u64)".to_owned()
+                } else {
+                    let width = self.scalar_width(inner).ok_or_else(unsupported)?;
+                    self.render_scalar(inner, 0, width, &self.ty(inner)?)?
+                };
+                values.push(format!("{}: {value}", ident(field.name)));
+            }
+        }
+        Ok(format!("{} {{ {} }}", self.ty(ty)?, values.join(", ")))
+    }
+
+    fn render_wide_memory(
+        &self,
+        allocation: &rustc_middle::mir::interpret::Allocation,
+        start: usize,
+    ) -> Option<String> {
+        let bytes = allocation.inspect_with_uninit_and_ptr_outside_interpreter(start..start + 16);
+        let bits = self.decode(bytes);
+        Some(format!("({}u64, {}u64)", bits as u64, bits >> 64))
     }
 
     pub(super) fn constant(&self, id: DefId) -> Code {

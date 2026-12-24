@@ -2365,9 +2365,9 @@ pub fn float(a: u128) -> f64 { a as f64 }
         report, items = self.translate(source, port, "--verify", "--edges")
         self.assertEqual(report["verified_symbols"], ["order"])
         self.assertEqual(report["verified_samples"], 32)
-        self.assertEqual(report["blocked"], 2)
+        self.assertEqual(report["blocked"], 1)
         self.assertIn("128-bit", items["unsupported"]["todo"])
-        self.assertIn("128-bit", items["float"]["todo"])
+        self.assertIsNone(items["float"]["todo"])
         (port / "wide_test.blood").write_text("""namespace baport
 test "word order and signs" {
     let ones = 18446744073709551615u64
@@ -2383,6 +2383,10 @@ test "word order and signs" {
     assert too_high((0u64, 9223372036854775808u64))
     assert !too_high((ones, 9223372036854775807u64))
     assert narrow((255u64, 0u64)) == 255
+    assert float((0u64, 0u64)).to_bits() == 0u64
+    assert float((1u64, 0u64)).to_bits() == 4607182418800017408u64
+    assert float((0u64, 1u64)).to_bits() == 4895412794951729152u64
+    assert float((ones, ones)).to_bits() == 5183643171103440896u64
 }
 test "low overflow" { let ignored = narrow((256u64, 0u64)) }
 test "high overflow" { let ignored = narrow((0u64, 1u64)) }
