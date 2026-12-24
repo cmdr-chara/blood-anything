@@ -1409,9 +1409,10 @@ fn indirect(x: Outer<Option<Inner<i32>>>) -> i32 { 1 }
 fn supported(x: Outer<i32>) -> i32 { x.0 }
 """)
         _, items = self.translate(source, self.root / "port")
-        for name in ("nested", "indirect"):
-            self.assertIn("non-Copy generic argument", items[name]["todo"])
-        self.assertIsNone(items["supported"]["todo"])
+        # Affine ownership represents the field moves without needing the
+        # specialized Rust Copy impl to exist in Blood.
+        for name in ("nested", "indirect", "supported"):
+            self.assertIsNone(items[name]["todo"])
 
     def test_vector_repetition(self):
         source = self.root / "repeated.rs"
@@ -1477,8 +1478,10 @@ fn add<T: std::ops::AddAssign>(p: &mut Point<T>, x: T) { p.x += x; }
         report, items = self.translate(source, self.root / "port", "--verify")
         self.assertCountEqual(report["verified_symbols"], ["points", "choose"])
         self.assertEqual(report["verified_samples"], 64)
-        self.assertIn("non-Copy generic argument", items["text"]["todo"])
-        self.assertIn("borrowed generic argument", items["borrowed"]["todo"])
+        self.assertIsNone(items["text"]["todo"])
+        # A shared reference to immutable data without Drop is represented as
+        # a deep snapshot; the affine move remains exact here.
+        self.assertIsNone(items["borrowed"]["todo"])
         self.assertIn("overloaded compound assignment", items["add"]["todo"])
 
     def test_float_bits_preserve_payloads(self):

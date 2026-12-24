@@ -4,6 +4,38 @@ use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
+fn param_substitution<'tcx>(pattern: Ty<'tcx>, actual: Ty<'tcx>, index: u32) -> Option<Ty<'tcx>> {
+    if let ty::Param(param) = pattern.kind() {
+        return (param.index == index).then_some(actual);
+    }
+    match (pattern.kind(), actual.kind()) {
+        (ty::Ref(_, pattern_inner, _), ty::Ref(_, actual_inner, _)) => {
+            param_substitution(*pattern_inner, *actual_inner, index)
+        }
+        (ty::Array(pattern_inner, _), ty::Array(actual_inner, _))
+        | (ty::Slice(pattern_inner), ty::Slice(actual_inner)) => {
+            param_substitution(*pattern_inner, *actual_inner, index)
+        }
+        (ty::Tuple(pattern_fields), ty::Tuple(actual_fields))
+            if pattern_fields.len() == actual_fields.len() =>
+        {
+            pattern_fields
+                .iter()
+                .zip(actual_fields.iter())
+                .find_map(|(pattern, actual)| param_substitution(pattern, actual, index))
+        }
+        (ty::Adt(pattern_def, pattern_args), ty::Adt(actual_def, actual_args))
+            if pattern_def == actual_def =>
+        {
+            pattern_args
+                .types()
+                .zip(actual_args.types())
+                .find_map(|(pattern, actual)| param_substitution(pattern, actual, index))
+        }
+        _ => None,
+    }
+}
+
 fn generic_base(declaration: &str) -> &str {
     declaration.split(':').next().unwrap_or("").trim()
 }
@@ -432,31 +464,67 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("aliased mutable argument".into());
             }
         }
+        // Copy-restricted callees constrain every type argument, including
+        // parameters that do not occur in the inputs (for example a container
+        // type used only inside the body). Validate the inferred instantiation
+        // as well as the visible argument expressions.
+        if key.args.is_none()
+            && function
+                .generics
+                .iter()
+                .any(|generic| generic.contains(": Copy"))
+            && let Some(args) = instantiation
+        {
+            for actual in args.types() {
+                let copy = if self.program.functions[&self.key].legacy_copy {
+                    actual.has_non_region_param() || self.program.types.is_copy(actual)
+                } else {
+                    self.program.types.is_copy(actual)
+                };
+                if !copy {
+                    return Err("generic argument that moves".into());
+                }
+            }
+        }
         // Generated type parameters are Copy unless the driver could prove a
         // move is enough, so a concrete type that moves cannot be passed.
         let declared = self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder();
         for (input, &arg) in declared.iter().zip(args) {
-            let ty::Param(param) = input.peel_refs().kind() else {
-                continue;
-            };
-            let name = if param.name == rustc_span::kw::SelfUpper {
-                "BaSelf".to_owned()
-            } else {
-                ident(param.name)
-            };
-            let actual = self.check.expr_ty_adjusted(arg).peel_refs();
-            if key.args.is_none()
-                && !matches!(actual.kind(), ty::Param(_))
-                && function
-                    .generics
-                    .iter()
-                    .any(|generic| generic.starts_with(&format!("{name}: Copy")))
-                && !self.tcx.type_is_copy_modulo_regions(
-                    ty::TypingEnv::post_analysis(self.tcx, self.id),
-                    actual,
-                )
+            let input = input.peel_refs();
+            let whole_actual = self.check.expr_ty_adjusted(arg).peel_refs();
+            let mut seen = Vec::new();
+            for param in input
+                .walk()
+                .filter_map(|part| part.as_type())
+                .filter_map(|ty| match ty.kind() {
+                    ty::Param(param) => Some(param),
+                    _ => None,
+                })
             {
-                return Err("generic argument that moves".into());
+                if seen.contains(&param.index) {
+                    continue;
+                }
+                seen.push(param.index);
+                let name = if param.name == rustc_span::kw::SelfUpper {
+                    "BaSelf".to_owned()
+                } else {
+                    ident(param.name)
+                };
+                let actual =
+                    param_substitution(input, whole_actual, param.index).unwrap_or(whole_actual);
+                if key.args.is_none()
+                    && function
+                        .generics
+                        .iter()
+                        .any(|generic| generic.starts_with(&format!("{name}: Copy")))
+                    && !(if self.program.functions[&self.key].legacy_copy {
+                        actual.has_non_region_param() || self.program.types.is_copy(actual)
+                    } else {
+                        self.program.types.is_copy(actual)
+                    })
+                {
+                    return Err("generic argument that moves".into());
+                }
             }
         }
         if self.overwritten_argument(args) {
@@ -1088,6 +1156,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             if lplace == rplace {
                 return Err("swap of the same place".into());
+            }
+            let swapped = self.check.expr_ty_adjusted(left).peel_refs();
+            if !self.program.types.is_copy(swapped) {
+                // Blood requires Storable to swap values that move.
+                if swapped.has_non_region_param() {
+                    return Err("swap of a generic value that moves".into());
+                }
+                lines.push(format!("std.mem.swap(mut {lplace}, mut {rplace})"));
+                return Ok(block(&lines));
             }
             let suffix = e.hir_id.local_id.as_u32();
             let tmp = self.unique_local(format!("baSwap{suffix}"));
@@ -3677,6 +3754,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             && matches!(self.check.expr_ty(item).kind(), ty::Param(_))
         {
             // A generic value read through a view needs an owned Copy for push.
+            if !self.program.types.is_copy(self.check.expr_ty(item)) {
+                return Ok(format!("{recv}.push({})", self.expr(item)?));
+            }
             return Ok(format!("{recv}.push(({}).clone())", self.expr(item)?));
         }
         let values = args

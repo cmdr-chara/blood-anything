@@ -160,6 +160,10 @@ fn tcx_is_cell(tcx: TyCtxt<'_>, id: rustc_span::def_id::DefId) -> bool {
         || tcx.is_lang_item(id, crate::LangItem::UnsafeCell)
 }
 
+fn tcx_type_is_copy<'tcx>(tcx: TyCtxt<'tcx>, env: ty::TypingEnv<'tcx>, value: Ty<'tcx>) -> bool {
+    tcx.type_is_copy_modulo_regions(env, value)
+}
+
 pub struct Types<'tcx> {
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub ordering_used: std::cell::Cell<bool>,
@@ -167,6 +171,7 @@ pub struct Types<'tcx> {
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
     pub projection_types: RefCell<std::collections::BTreeMap<String, String>>,
+    pub typing_env: RefCell<Option<ty::TypingEnv<'tcx>>>,
     pub external_definitions: RefCell<HashMap<DefId, String>>,
     pub external_validating: RefCell<HashSet<DefId>>,
     pub tcx: TyCtxt<'tcx>,
@@ -200,21 +205,39 @@ impl<'tcx> Types<'tcx> {
                 ty::ParamEnv::new(tcx, rustc_infer::traits::util::elaborate(tcx, bounds));
         }
         // A specialized Rust Copy impl (e.g. only Inner<i32>) cannot
-        // supply Copy for the generic Blood declaration Inner<T>.
-        tcx.type_is_copy_modulo_regions(env, value)
-            && value.walk().filter_map(|arg| arg.as_type()).all(|ty| {
-                if let ty::Adt(def, args) = ty.kind()
-                    && def.did().is_local()
-                    && args.types().next().is_some()
-                {
-                    let declared = tcx
-                        .type_of(def.did())
-                        .instantiate_identity()
-                        .skip_normalization();
-                    return declared == ty || self.is_copy(declared);
+        // supply Copy for the generic Blood declaration Inner<T>. Inside a
+        // function body, use the real param environment instead of assuming
+        // every parameter Copy: affine Rust parameters are affine in Blood.
+        let copy = if let Some(current) = *self.typing_env.borrow()
+            && value.has_non_region_param()
+        {
+            tcx.type_is_copy_modulo_regions(current, value)
+        } else {
+            tcx.type_is_copy_modulo_regions(env, value)
+        };
+        copy && value.walk().filter_map(|arg| arg.as_type()).all(|ty| {
+            if let ty::Adt(def, args) = ty.kind()
+                && def.did().is_local()
+                && args.types().next().is_some()
+            {
+                let declared = tcx
+                    .type_of(def.did())
+                    .instantiate_identity()
+                    .skip_normalization();
+                // A specialized Rust impl can make Inner<i32> Copy while the
+                // generic Blood declaration Inner<T> remains linear. Blood can
+                // only use the conditional structural implementation, so judge
+                // the declared generic shape with type parameters assumed Copy.
+                if declared == ty {
+                    return true;
                 }
-                true
-            })
+                let saved = self.typing_env.replace(None);
+                let copy = self.is_copy(declared);
+                self.typing_env.replace(saved);
+                return copy;
+            }
+            true
+        })
     }
 
     // Blood 0.0.19 accepts Vec.with_capacity<Node<T>> during checking but
@@ -343,7 +366,11 @@ impl<'tcx> Types<'tcx> {
             // Blood generic declarations constrain type parameters to Copy
             // unless the container owns them, so a parameter is cloneable in
             // exactly the same generic subset is_copy admits.
-            ty::Param(_) => self.is_copy(ty),
+            ty::Param(_) => self
+                .typing_env
+                .borrow()
+                .map(|env| tcx_type_is_copy(self.tcx, env, ty))
+                .unwrap_or_else(|| self.is_copy(ty)),
             _ => false,
         }
     }
@@ -820,12 +847,13 @@ impl<'tcx> Types<'tcx> {
                             }
                             return Err(format!("borrowed generic argument {arg}"));
                         }
-                        let owned_vec = arg
-                            .ty_adt_def()
-                            .is_some_and(|item| tcx.is_diagnostic_item(sym::Vec, item.did()))
-                            && self.owns_params(id);
-                        if !owned_vec && !self.is_copy(arg) && !self.tree_wrapper(id) {
-                            return Err(format!("non-Copy generic argument {arg}"));
+                        let regionful = arg.walk().any(|part| {
+                            part.as_region()
+                                .is_some_and(|region| region != tcx.lifetimes.re_static)
+                        });
+                        let unsized_borrow = matches!(arg.kind(), ty::Slice(_) | ty::Str);
+                        if regionful || unsized_borrow {
+                            return Err(format!("borrowed generic argument {arg}"));
                         }
                         params.push(self.blood(arg)?);
                     }
@@ -1033,13 +1061,7 @@ impl<'tcx> Types<'tcx> {
         for param in &tcx.generics_of(id).own_params {
             match param.kind {
                 ty::GenericParamDefKind::Lifetime => (),
-                ty::GenericParamDefKind::Type { .. } => {
-                    params.push(if self.owns_params(id) || self.tree_wrapper(id) {
-                        ident(param.name)
-                    } else {
-                        format!("{}: Copy", ident(param.name))
-                    })
-                }
+                ty::GenericParamDefKind::Type { .. } => params.push(ident(param.name)),
                 ty::GenericParamDefKind::Const { .. } => {
                     return Err(format!("const generic {name}"));
                 }

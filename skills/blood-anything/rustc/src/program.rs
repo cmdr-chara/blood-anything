@@ -75,6 +75,10 @@ pub struct Function<'tcx> {
     // infallible, so the written text is a pure function of the input.
     pub display_fmt: bool,
     pub fmt_param: Option<usize>,
+    // Relaxed affine parameters first; on a lowering failure the legacy
+    // Copy-restricted signature is a strictly smaller correct subset.
+    pub copy_relaxed: bool,
+    pub legacy_copy: bool,
 }
 
 // Both the signature and the body need the same concrete Rust types, including
@@ -547,6 +551,11 @@ impl<'tcx> Function<'tcx> {
     ) -> Result<(), String> {
         let tcx = types.tcx;
         let id = key.id;
+        types.typing_env.replace(if self.legacy_copy {
+            None
+        } else {
+            Some(ty::TypingEnv::post_analysis(tcx, id))
+        });
         let sig = normalized_signature(tcx, key)?;
         if sig.safety().is_unsafe() || sig.c_variadic() {
             return Err("unsafe or variadic function".into());
@@ -618,6 +627,9 @@ impl<'tcx> Function<'tcx> {
                         return Err("unsupported type parameter".into());
                     }
                     // Blood requires separate bounds for ordering and equality.
+                    // Copy is not implicit there: keep it only when the Rust
+                    // generic may itself rely on Copy. Without that bound the
+                    // affine parameter still borrows, mutates, or moves once.
                     let ordered = tcx.param_env(id).caller_bounds().any(|clause| {
                         let Some(bound) = clause.as_trait_clause() else {
                             return false;
@@ -626,12 +638,27 @@ impl<'tcx> Function<'tcx> {
                         matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
                             && tcx.is_diagnostic_item(rustc_span::sym::Ord, tr.def_id())
                     });
-                    let bounds = if ordered {
-                        self.ordered.insert(param.index);
-                        "Copy + Ord + Eq"
+                    let copy_bound = tcx.param_env(id).caller_bounds().any(|clause| {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            return false;
+                        };
+                        let tr = bound.skip_binder();
+                        matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                            && Some(tr.def_id()) == tcx.lang_items().copy_trait()
+                    });
+                    let mut bounds = String::new();
+                    if copy_bound || self.legacy_copy {
+                        bounds.push_str("Copy");
                     } else {
-                        "Copy"
-                    };
+                        self.copy_relaxed = true;
+                    }
+                    if ordered {
+                        self.ordered.insert(param.index);
+                        if !bounds.is_empty() {
+                            bounds.push_str(" + ");
+                        }
+                        bounds.push_str("Ord + Eq");
+                    }
                     let mut traits = self.projected_traits(types, id, param, sig, &needed_traits);
                     if param.name == kw::SelfUpper
                         && matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait)
@@ -672,7 +699,14 @@ impl<'tcx> Function<'tcx> {
                     } else {
                         ident(param.name)
                     };
-                    self.generics.push(format!("{name}: {bounds}{traits}"))
+                    if bounds.is_empty() && traits.is_empty() {
+                        self.generics.push(name)
+                    } else if bounds.is_empty() {
+                        self.generics
+                            .push(format!("{name}:{}", traits.replacen(" + ", " ", 1)))
+                    } else {
+                        self.generics.push(format!("{name}: {bounds}{traits}"))
+                    }
                 }
                 ty::GenericParamDefKind::Lifetime => (),
                 // A specialized instance has every const argument resolved;
@@ -772,15 +806,21 @@ impl<'tcx> Function<'tcx> {
             };
             if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                 self.effects.mutable.insert(index);
-            } else if !ty.is_ref()
-                && (!types.is_copy(ty)
-                    || (ty.has_non_region_param()
-                        && matches!(
-                            param.pat.kind,
-                            PatKind::Binding(hir::BindingMode::MUT, _, _, None)
-                        )))
-            {
-                self.owned.insert(index);
+            } else if !ty.is_ref() {
+                let callable_input = matches!(ty.kind(), ty::Param(param) if self.callables.contains_key(&param.index));
+                let copy = callable_input
+                    || if self.legacy_copy {
+                        types.is_copy(ty)
+                    } else {
+                        tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, id), ty)
+                    };
+                // Rust passes a non-reference input by value. Blood's move
+                // mode is exact for affine parameters and is still a copy for
+                // every Copy instantiation, so parameter-dependent inputs use
+                // it even when the generic bound proves Copy.
+                if !callable_input && (!copy || ty.has_non_region_param()) {
+                    self.owned.insert(index);
+                }
             }
             self.params.push((name, mapped));
         }
@@ -1011,6 +1051,14 @@ impl<'tcx> Program<'tcx> {
         self.types
             .projection_types
             .replace(self.functions[&key].projection_types.clone());
+        let previous_env = self
+            .types
+            .typing_env
+            .replace(if self.functions[&key].legacy_copy {
+                None
+            } else {
+                Some(ty::TypingEnv::post_analysis(self.types.tcx, key.id))
+            });
         let mut lower = Lower::new(self, key);
         let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
         let code = (if self.functions[&key].display_fmt {
@@ -1019,6 +1067,7 @@ impl<'tcx> Program<'tcx> {
             lower.expr(body.value)
         })
         .map(|code| lower.wrap_prologue(code));
+        self.types.typing_env.replace(previous_env);
         (code, lower)
     }
 
@@ -1354,6 +1403,22 @@ fn operator_impl<'tcx>(tcx: TyCtxt<'tcx>, tr: DefId, ty: ty::Ty<'tcx>) -> Option
 }
 
 fn unique_name(base: String, used: &mut HashSet<String>) -> String {
+    // Blood identifiers are limited to 128 bytes. Keep a readable prefix and
+    // a stable FNV-1a fingerprint of the complete Rust-derived name.
+    let base = if base.len() <= 120 {
+        base
+    } else {
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in base.bytes() {
+            hash ^= u64::from(byte);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        let mut end = 100.min(base.len());
+        while !base.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}_ba{hash:016x}", &base[..end])
+    };
     let mut name = base.clone();
     let mut n = 1;
     while !used.insert(name.clone()) {
@@ -1372,6 +1437,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         opaque_fields: Default::default(),
         projections: Default::default(),
         projection_types: Default::default(),
+        typing_env: std::cell::RefCell::new(None),
         external_definitions: Default::default(),
         external_validating: Default::default(),
         implementations: HashMap::new(),
@@ -1514,6 +1580,15 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             ..Function::default()
         };
         f.todo = f.signature(&program.types, key, &mut errors).err();
+        if f.todo.is_some() && f.copy_relaxed {
+            let name = f.name.clone();
+            f = Function {
+                name,
+                legacy_copy: true,
+                ..Function::default()
+            };
+            f.todo = f.signature(&program.types, key, &mut errors).err();
+        }
         program.functions.insert(key, f);
     }
     // A concrete body may request further instances. Insert signatures
@@ -1528,7 +1603,29 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             cursor += 1;
             continue;
         }
-        let (body, lower) = program.body(id);
+        let mut lowered = program.body(id);
+        let trait_risk = lowered.0.is_ok() && !lowered.1.operations.is_empty();
+        if (lowered.0.is_err() || trait_risk)
+            && program.functions[&id].copy_relaxed
+            && lowered.1.request.is_none()
+        {
+            drop(lowered.1);
+            let name = program.functions[&id].name.clone();
+            let mut retry = Function {
+                name,
+                legacy_copy: true,
+                ..Function::default()
+            };
+            retry.todo = retry.signature(&program.types, id, &mut errors).err();
+            let signature_todo = retry.todo.is_some();
+            program.functions.insert(id, retry);
+            if signature_todo {
+                cursor += 1;
+                continue;
+            }
+            lowered = program.body(id);
+        }
+        let (body, lower) = lowered;
         if let Some(key) = lower.request {
             let args = key.args.expect("original functions are registered first");
             let suffix = args
@@ -1562,7 +1659,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         f.calls = calls;
         cursor += 1;
     }
-    for (ty, name) in errors {
+    for (ty, name) in &errors {
         definitions.push(format!("pub struct {name} {{ value: {ty} }}"));
     }
     program.propagate(&ids);
@@ -1571,7 +1668,24 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     let mut bodies = HashMap::new();
     for &id in &ids {
         if program.functions[&id].todo.is_none() {
-            match program.body(id).0 {
+            let mut lowered = program.body(id).0;
+            if lowered.is_err() && program.functions[&id].copy_relaxed {
+                let name = program.functions[&id].name.clone();
+                let mut retry = Function {
+                    name,
+                    legacy_copy: true,
+                    ..Function::default()
+                };
+                retry.todo = retry.signature(&program.types, id, &mut errors).err();
+                let signature_todo = retry.todo.clone();
+                program.functions.insert(id, retry);
+                if let Some(reason) = signature_todo {
+                    lowered = Err(reason);
+                } else {
+                    lowered = program.body(id).0;
+                }
+            }
+            match lowered {
                 Ok(body) => {
                     bodies.insert(id, body);
                 }

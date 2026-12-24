@@ -4764,6 +4764,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     {
                         format!("(({})[..]).to_vec()", self.expr(field.expr)?)
                     } else {
+                        let adjusted = self.check.expr_ty_adjusted(field.expr);
+                        if matches!(adjusted.kind(), ty::Ref(_, _, hir::Mutability::Not))
+                            && !self.program.types.snapshot_ref(adjusted)
+                        {
+                            return Err("borrowed snapshot field".into());
+                        }
                         self.value(field.expr)?
                     };
                     entries.push(format!("{}: {}", ident(field.ident), value));

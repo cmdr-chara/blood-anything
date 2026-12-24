@@ -123,7 +123,7 @@ pub fn unused(n: i32) -> i32 {
             # type validation before the lazy-use check. Either way these
             # cases must remain TODO.
             self.assertTrue(
-                "std::iter::Map" in todo or "non-Copy generic argument" in todo,
+                "std::iter::Map" in todo or "non-Copy generic argument" in todo or "borrowed generic argument" in todo,
                 todo,
             )
 
