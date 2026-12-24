@@ -11,6 +11,7 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo 'use image::{Luma, LumaA, Rgb, Rgba};'
   sed -n '45,96p' "$src/imageproc/src/definitions.rs"
   echo '}'
+  sed -n '449,487p' "$src/imageproc/src/corners.rs" | sed 's/^fn /pub fn /'
 } > "$probe/src/external_imageproc.rs"
 {
   echo 'use num_bigint::BigUint;'
@@ -81,6 +82,33 @@ cp benchmarks/typed_external.rs "$probe/src/"
 } > "$probe/src/external_image.rs"
 { sed -n '15p;101,211p' "$src/itertools/src/merge_join.rs"; } | sed 's/size_hint::add/crate::size_hint::add/g' > "$probe/src/external_itertools_merge.rs"
 {
+  echo 'pub mod multi_product_original {'
+  sed -n '72,94p' "$src/itertools/src/adaptors/multi_product.rs" | sed 's/^struct MultiProductIter/pub struct MultiProductIter/; s/^    fn new/    pub fn new/; s/^    iter:/    pub iter:/; s/^    iter_orig:/    pub iter_orig:/'
+  echo '}'
+  echo 'pub mod intersperse_original {'
+  sed -n '4,15p' "$src/itertools/src/intersperse.rs" | sed 's/^trait IntersperseElement/pub trait IntersperseElement/; s/^struct IntersperseElementSimple/pub struct IntersperseElementSimple/; s/pub struct IntersperseElementSimple<Item>(Item)/pub struct IntersperseElementSimple<Item>(pub Item)/'
+  echo '}'
+  echo 'pub mod tuplebuffer_original {'
+  echo 'use itertools::traits::HomogeneousTuple;'
+  echo 'use std::iter::Fuse;'
+  sed -n '19,39p' "$src/itertools/src/tuple_impl.rs" | sed 's/^pub struct TupleBuffer/pub struct TupleBuffer/; s/^    cur:/    pub cur:/; s/^    buf:/    pub buf:/; s/^    fn new/    pub fn new/'
+  sed -n '/^pub struct Tuples<I, T>/,/^}/p' "$src/itertools/src/tuple_impl.rs" | sed 's/^    iter:/    pub iter:/; s/^    buf:/    pub buf:/'
+  sed -n '/^impl<I, T> Tuples<I, T>/,/^}/p' "$src/itertools/src/tuple_impl.rs"
+  echo '}'
+} > "$probe/src/missing_itertools.rs"
+{
+  echo 'pub mod thumbnail_original {'
+  echo 'use image::Primitive;'
+  echo 'use num::Zero;'
+  echo 'pub trait Enlargeable { type Larger: Copy + Zero; }'
+  echo 'impl Enlargeable for u8 { type Larger = u32; }'
+  echo 'impl Enlargeable for u16 { type Larger = u32; }'
+  echo 'const MAX_CHANNEL: usize = 4;'
+  sed -n '565,570p' "$src/image/src/imageops/sample.rs" | sed 's/S::Larger/<S as Enlargeable>::Larger/g; s/^struct ThumbnailSum/pub struct ThumbnailSum/; s/(\[<S as Enlargeable>::Larger;/(pub [<S as Enlargeable>::Larger;/; s/^    fn zeroed/    pub fn zeroed/'
+  echo '}'
+  echo '}'
+} > "$probe/src/missing_image_thumbnail.rs"
+{
   echo 'pub mod imageproc_missing_original {'
   echo 'use imageproc::drawing::Canvas;'
   echo 'use imageproc::image::GenericImage;'
@@ -96,6 +124,9 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo '}'
   sed -n '353,421p' "$src/imageproc/src/distance_transform.rs" | sed 's/^fn distance_transform_1d_mut/pub fn distance_transform_1d_mut/'
   sed -n '424,438p' "$src/imageproc/src/distance_transform.rs" | sed 's/^fn intersection/pub fn intersection/'
+  echo '}'
+  echo 'pub mod point_distance_original {'
+  cat "$src/imageproc/src/point.rs" | sed 's/pub(crate)/pub/g'
   echo '}'
 {
   echo 'pub mod invert_original {'
@@ -115,6 +146,9 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo 'use std::cmp::{Ordering, PartialOrd};'
   sed -n '1,47p' "$src/Rust/src/sorting/quick_sort.rs" | sed 's/^fn _quick_sort/pub fn _quick_sort/'
   sed -n '7,35p' "$src/Rust/src/searching/kth_smallest.rs" | sed 's/^fn _kth_smallest/pub fn _kth_smallest/'
+  echo '}'
+  echo 'pub mod z_original {'
+  sed -n '15,140p' "$src/Rust/src/string/z_algorithm.rs" | sed 's/^fn/pub fn/'
   echo '}'
 } > "$probe/src/missing_rust.rs"
 cp benchmarks/typed_vectors.rs "$probe/src/"
@@ -306,7 +340,7 @@ json="$src/json/src"
   sed -n '/^pub struct Error {/,/^}/p; /^struct ErrorImpl {/,/^}/p; /^pub(crate) enum ErrorCode {/,/^}/p' "$json/error.rs"
   echo 'impl Error {'
   sed -nE '/^    pub fn is_(io|syntax|data|eof)\(/,/^    }/p' "$json/error.rs"
-  sed -n '/^    pub fn line(/,/^    }/p; /^    pub fn column(/,/^    }/p; /^    pub fn classify(/,/^    }/p; /^    pub(crate) fn syntax(/,/^    }/p' "$json/error.rs"
+  sed -n '/^    pub fn line(/,/^    }/p; /^    pub fn column(/,/^    }/p; /^    pub fn classify(/,/^    }/p; /^    pub(crate) fn syntax(/,/^    }/p; /^    pub(crate) fn fix_position/,/^    }/p' "$json/error.rs"
   echo '}'
   sed -n '/^fn key_must_be_a_string(/,/^}/p; /^fn float_key_must_be_finite(/,/^}/p' "$json/ser.rs"
   echo 'mod value { use super::*;'

@@ -34,6 +34,7 @@ mod hexparse;
 mod hill_extract;
 mod typed_external;
 mod typed_missing;
+mod missing_image_thumbnail;
 mod size_hint;
 use size_hint::SizeHint;
 
@@ -643,6 +644,7 @@ fn either_or_both() {
     println!("impl BaTrait_std_default_Default for u32 {{ fn default() -> u32 {{ 0u32 }} }}");
     marker::compare();
     size_hints();
+    itertools_repeatn_owned_take();
     itertools_key_refs();
     itertools_projection_snapshots();
     let cases: [EitherOrBoth<i32, u32>; 3] = [Left(-7), Right(42), Both(1, 2)];
@@ -688,6 +690,81 @@ fn either_or_both() {
             Both(x, y) => format!(".Both {{ field0: a, field1: b }} => a == {x} && b == {y}"),
         };
         println!("    assert match {prefix}flip(v) {{ {flipped}, _ => false }}");
+        let mapped_left = item.map_left(|x| i64::from(x) * 3 - 2);
+        let left_check = match mapped_left {
+            Left(x) => format!(".Left(a) => a == {x}"),
+            Right(y) => format!(".Right(b) => b == {y}"),
+            Both(x, y) => format!(".Both {{ field0: a, field1: b }} => a == {x} && b == {y}"),
+        };
+        println!("    assert match either_or_both__EitherOrBoth_A__B__map_left<i32, u32, i64>(v, {{ (move x: i32) -> i64 => x.to_i64() * 3 - 2 }}) {{ {left_check}, _ => false }}");
+        let mapped_right = item.map_right(|y| i64::from(y) + 7);
+        let right_check = match mapped_right {
+            Left(x) => format!(".Left(a) => a == {x}"),
+            Right(y) => format!(".Right(b) => b == {y}"),
+            Both(x, y) => format!(".Both {{ field0: a, field1: b }} => a == {x} && b == {y}"),
+        };
+        println!("    assert match either_or_both__EitherOrBoth_A__B__map_right<i32, u32, i64>(v, {{ (move y: u32) -> i64 => y.to_i64() + 7 }}) {{ {right_check}, _ => false }}");
+        let mapped_any = item.map_any(|x| i64::from(x) - 10, |y| u64::from(y) + 20);
+        let any_check = match mapped_any {
+            Left(x) => format!(".Left(a) => a == {x}"),
+            Right(y) => format!(".Right(b) => b == {y}"),
+            Both(x, y) => format!(".Both {{ field0: a, field1: b }} => a == {x} && b == {y}"),
+        };
+        println!("    assert match either_or_both__EitherOrBoth_A__B__map_any<i32, u32, i64, u64>(v, {{ (move x: i32) -> i64 => x.to_i64() - 10 }}, {{ (move y: u32) -> u64 => y.to_u64() + 20 }}) {{ {any_check}, _ => false }}");
+        let chained_left = item.left_and_then(|x| if x < 0 { Left(i64::from(x) * 2) } else { Both(i64::from(x) + 1, 9) });
+        let chain_left_check = match chained_left {
+            Left(x) => format!(".Left(a) => a == {x}"),
+            Right(y) => format!(".Right(b) => b == {y}"),
+            Both(x, y) => format!(".Both {{ field0: a, field1: b }} => a == {x} && b == {y}"),
+        };
+        println!("    assert match either_or_both__EitherOrBoth_A__B__left_and_then<i32, u32, i64>(v, {{ (move x: i32) -> EitherOrBoth<i64, u32> => if x < 0 {{ EitherOrBoth<i64, u32>.Left {{ field0: x.to_i64() * 2 }} }} else {{ EitherOrBoth<i64, u32>.Both {{ field0: x.to_i64() + 1, field1: 9u32 }} }} }}) {{ {chain_left_check}, _ => false }}");
+        let chained_right = item.right_and_then(|y| if y % 2 == 0 { Right(u64::from(y) / 2) } else { Both(-4, u64::from(y) + 1) });
+        let chain_right_check = match chained_right {
+            Left(x) => format!(".Left(a) => a == {x}"),
+            Right(y) => format!(".Right(b) => b == {y}"),
+            Both(x, y) => format!(".Both {{ field0: a, field1: b }} => a == {x} && b == {y}"),
+        };
+        println!("    assert match either_or_both__EitherOrBoth_A__B__right_and_then<i32, u32, u64>(v, {{ (move y: u32) -> EitherOrBoth<i32, u64> => if y % 2 == 0 {{ EitherOrBoth<i32, u64>.Right {{ field0: y.to_u64() / 2 }} }} else {{ EitherOrBoth<i32, u64>.Both {{ field0: -4, field1: y.to_u64() + 1 }} }} }}) {{ {chain_right_check}, _ => false }}");
+        let (or_left, or_right) = item.or_else(|| -17, || 19u32);
+        println!("    let generated = either_or_both__EitherOrBoth_A__B__or_else<i32, u32>(v, {{ () -> i32 => -17 }}, {{ () -> u32 => 19u32 }})");
+        println!("    assert generated.0 == {or_left} && generated.1 == {or_right}");
+        let ((lazy_left, lazy_right), lazy_l, lazy_r) = match item {
+            Left(..) => {
+                let pair = item.or_else(|| panic!("unexpected left fallback"), || 19u32);
+                (
+                    pair,
+                    "{ () -> i32 => { assert false } }",
+                    "{ () -> u32 => 19u32 }",
+                )
+            }
+            Right(..) => {
+                let pair = item.or_else(|| -17, || panic!("unexpected right fallback"));
+                (
+                    pair,
+                    "{ () -> i32 => -17 }",
+                    "{ () -> u32 => { assert false } }",
+                )
+            }
+            Both(..) => {
+                let pair = item.or_else(
+                    || panic!("unexpected left fallback"),
+                    || panic!("unexpected right fallback"),
+                );
+                (
+                    pair,
+                    "{ () -> i32 => { assert false } }",
+                    "{ () -> u32 => { assert false } }",
+                )
+            }
+        };
+        println!("    let lazy = either_or_both__EitherOrBoth_A__B__or_else<i32, u32>(v, {lazy_l}, {lazy_r})");
+        println!("    assert lazy.0 == {lazy_left} && lazy.1 == {lazy_right}");
+        let reduced = match item {
+            Left(x) => i64::from(x),
+            Right(y) => i64::from(y),
+            Both(x, y) => i64::from(x) + i64::from(y) * 2,
+        };
+        println!("    assert either_or_both__EitherOrBoth_T__reduce<i64>(either_or_both__EitherOrBoth_A__B__map_any<i32, u32, i64, i64>(v, {{ (move x: i32) -> i64 => x.to_i64() }}, {{ (move y: u32) -> i64 => y.to_i64() }}), {{ (move a: i64, move b: i64) -> i64 => a + b * 2 }}) == {reduced}");
         println!("}}");
     }
     use itertools::FoldWhile::{Continue, Done};
@@ -3778,6 +3855,28 @@ fn levels() {
             println!(
                 "    assert match (try {name}_from_str({input:?})) {{ {pattern} => true, _ => false }}"
             );
+        }
+    }
+    println!("}}");
+}
+
+fn itertools_repeatn_owned_take() {
+    println!("test \"itertools RepeatN owned take\" {{");
+    for (case, n) in [(0usize, 0usize), (1, 3)] {
+        let element = 7u8;
+        let mut it = itertools::repeat_n(element, n);
+        println!(
+            "    let it{case}: RepeatN<u8> = repeat_n<u8>({element}u8, {n})"
+        );
+        for _ in 0..=n {
+            match it.next() {
+                Some(value) => println!(
+                    "    assert match repeatn__RepeatN_A__next<u8>(mut it{case}) {{ .Some(v) => v == {value}u8, .None => false }}"
+                ),
+                None => println!(
+                    "    assert match repeatn__RepeatN_A__next<u8>(mut it{case}) {{ .None => true, .Some(_) => false }}"
+                ),
+            }
         }
     }
     println!("}}");

@@ -1,0 +1,216 @@
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class TraitWitnesses(unittest.TestCase):
+    def translate(self, root: Path, source: str, verify: bool = True):
+        path = root / "fixture.rs"
+        port = root / "port"
+        path.write_text(source)
+        result = subprocess.run(
+            [*CLI, path, port, *(["--verify", "--edges", "--count", "100"] if verify else [])],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        check = subprocess.run(
+            ["blood", "check"], cwd=port, capture_output=True, text=True
+        )
+        self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+        return port, json.loads((port / "translation.json").read_text())
+
+    def test_forwarded_supertraits_associated_types_and_projection_fields(self):
+        source = r"""
+pub trait Primitive: Copy + PartialEq {
+    fn maximum() -> Self;
+}
+pub trait NumCast: Primitive {}
+impl Primitive for u32 {
+    fn maximum() -> Self { u32::MAX }
+}
+impl NumCast for u32 {}
+
+fn inner<T: Primitive>(x: T) -> T {
+    if T::maximum() == x { x } else { T::maximum() }
+}
+fn middle<T: Primitive>(x: T) -> T { inner(x) }
+pub fn outer<T: NumCast>(x: T) -> T { inner(x) }
+pub fn deep<T: NumCast>(x: T) -> T { middle(x) }
+pub fn auto<T: Send + Sync + Unpin + Primitive>(x: T) -> T { inner(x) }
+pub fn neg<T: core::ops::Neg<Output = T> + Copy>(x: T) -> T { -x }
+pub fn unequal<T: Eq>(left: &[T], right: &[T]) -> bool { left[0] != right[0] }
+pub trait UnusedLocal: Ord {}
+pub fn unused_bounds<T: Ord + UnusedLocal>(x: T) -> T { x }
+pub fn ordered_use<T: Ord>(left: T, right: T) -> bool { left < right }
+pub struct Bag<T> { value: T }
+impl<T: Ord + UnusedLocal> Bag<T> {
+    pub fn into_inner(self) -> T { self.value }
+}
+pub fn use_outer() -> u32 { outer(17u32) }
+
+pub trait Pixel: Copy {
+    type Subpixel: Copy;
+    fn first(&self) -> Self::Subpixel;
+}
+#[derive(Clone, Copy)]
+pub struct One<T: Copy> { pub v: T }
+impl Pixel for One<u32> {
+    type Subpixel = u32;
+    fn first(&self) -> u32 { self.v }
+}
+fn inner_pixel<P: Pixel>(x: P::Subpixel) -> P::Subpixel { x }
+pub fn outer_pixel<P: Pixel>(x: P::Subpixel) -> P::Subpixel { inner_pixel::<P>(x) }
+pub fn use_pixel() -> u32 { outer_pixel::<One<u32>>(23) }
+
+pub trait Fl: Copy {
+    type Int: Copy;
+    fn to_int(self) -> Self::Int;
+}
+impl Fl for f32 {
+    type Int = u32;
+    fn to_int(self) -> u32 { self.to_bits() }
+}
+pub struct Norm<F: Fl> { pub m: F::Int, pub e: i32 }
+pub fn make_norm<F: Fl>(x: F) -> Norm<F> { Norm { m: x.to_int(), e: 3 } }
+pub fn use_norm() -> u32 { make_norm(1.5f32).m }
+
+pub trait Unbounded {
+    type Item;
+}
+pub struct UC;
+impl Unbounded for UC { type Item = u32; }
+pub fn duplicate_projection<T: Unbounded>(x: T::Item) -> (T::Item, T::Item)
+where
+    T::Item: Copy,
+{
+    (x, x)
+}
+pub fn use_duplicate() -> (u32, u32) { duplicate_projection::<UC>(5) }
+
+pub trait Read {}
+pub trait HeaderReader {
+    fn magic(&mut self) -> u8 { 9 }
+}
+impl<R: Read> HeaderReader for R {}
+pub struct R32(pub u8);
+impl Read for R32 {}
+pub fn uses_blanket<R: Read>(mut reader: R) -> u8 { reader.magic() }
+
+pub struct Wrap<T>(pub T);
+pub trait Get {
+    fn get(&self) -> u8;
+}
+impl<T: Primitive> Get for Wrap<T> {
+    fn get(&self) -> u8 { 0 }
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            port, report = self.translate(root, source)
+            functions = {item["name"]: item for item in report["functions"]}
+            for name in [
+                "outer",
+                "deep",
+                "auto",
+                "neg",
+                "unequal",
+                "outer_pixel",
+                "make_norm",
+                "duplicate_projection",
+            ]:
+                self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(functions["uses_blanket"]["todo"], "unresolved trait argument")
+            self.assertCountEqual(
+                report["verified_symbols"], ["use_outer", "use_pixel", "use_norm"]
+            )
+            (port / "direct_witnesses.blood").write_text(
+                'namespace baport\n\n'
+                'test "direct generic witnesses" {\n'
+                "    assert outer<u32>(17u32) == 4294967295u32\n"
+                "    assert outer<u32>(4294967295u32) == 4294967295u32\n"
+                "    assert outer_pixel<u32, One<u32>>(23u32) == 23u32\n"
+                "    let n = make_norm<u32, f32>(1.5)\n"
+                "    assert n.m == 1069547520u32 && n.e == 3\n"
+                "    let d = duplicate_projection<u32, UC>(4u32)\n"
+                "    assert d.0 == 4u32 && d.1 == 4u32\n"
+                "}\n"
+            )
+            generated = (port / "port.blood").read_text() + (port / "module.blood").read_text()
+            def signature(name):
+                line = next(line for line in generated.splitlines() if line.startswith(f"pub fn {name}<"))
+                return line
+            for name in ["outer", "deep"]:
+                self.assertIn("BaTrait_Primitive", signature(name))
+                self.assertNotIn("NumCast", signature(name))
+            self.assertNotIn("marker", signature("auto"))
+            self.assertIn("BaTrait_std_ops_Neg", signature("neg"))
+            self.assertIn("BaTrait_std_cmp_PartialEq", signature("unequal"))
+            self.assertNotIn("Ord", signature("unused_bounds"))
+            self.assertNotIn("UnusedLocal", signature("unused_bounds"))
+            self.assertIn("T: Ord + Eq", signature("ordered_use"))
+            self.assertNotIn("Ord", signature("Bag_T__into_inner"))
+            self.assertNotIn("UnusedLocal", signature("Bag_T__into_inner"))
+            get_signature = next(
+                line for line in generated.splitlines()
+                if line.startswith("pub fn") and "__get<" in line
+            )
+            self.assertNotIn("BaTrait_Primitive", get_signature)
+            blood = subprocess.run(
+                ["blood", "test", "direct generic witnesses"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(blood.returncode, 0, blood.stdout + blood.stderr)
+
+    def test_affine_projection_fields_do_not_require_copy(self):
+        source = r"""
+pub trait Collect: Sized {
+    type Item;
+    type Buffer;
+}
+pub trait Homogeneous: Collect {}
+impl<T: Collect> Homogeneous for T {}
+
+pub struct Pair;
+impl Collect for Pair {
+    type Item = u32;
+    type Buffer = Vec<Option<u32>>;
+}
+
+use std::iter::Fuse;
+pub struct Hybrid<I: Iterator, T: Homogeneous> {
+    pub iter: Fuse<I>,
+    pub buf: T::Buffer,
+}
+pub fn into_buffer<I: Iterator, T: Homogeneous>(this: Hybrid<I, T>) -> T::Buffer {
+    this.buf
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            port, report = self.translate(root, source, verify=False)
+            functions = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(functions["into_buffer"]["todo"])
+            generated = (port / "port.blood").read_text()
+            self.assertNotIn("T_Buffer: Copy", generated)

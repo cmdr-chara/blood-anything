@@ -42,6 +42,14 @@ pub struct Call<'tcx> {
     pub origins: Vec<Option<usize>>,
 }
 
+#[derive(Clone, Default)]
+pub struct Callable {
+    pub text: String,
+    // Bare non-Copy inputs are consumed by the callback. Shared reference
+    // inputs and Copy inputs keep Blood's default read convention.
+    pub moves: Vec<bool>,
+}
+
 #[derive(Default)]
 pub struct Function<'tcx> {
     pub name: String,
@@ -56,7 +64,7 @@ pub struct Function<'tcx> {
     pub projections: BTreeSet<String>,
     pub projection_types: BTreeMap<String, String>,
     // Fn parameters become Blood function values.
-    pub callables: HashMap<u32, String>,
+    pub callables: HashMap<u32, Callable>,
     // Iterator parameters received as a slice of their items.
     pub streams: HashMap<u32, ty::Ty<'tcx>>,
     // std::io::Read parameters received as the bytes a bridge has read.
@@ -107,17 +115,22 @@ fn callable<'tcx>(
     types: &Types<'tcx>,
     id: DefId,
     param: &ty::GenericParamDef,
-) -> Result<Option<String>, String> {
+) -> Result<Option<Callable>, String> {
     let tcx = types.tcx;
     let is_param = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Param(p) if p.index == param.index);
     let mut inputs = None;
     let mut output = None;
+    let mut kinds = Vec::new();
     for clause in tcx.param_env(id).caller_bounds() {
         if let Some(bound) = clause.as_trait_clause()
             && let bound = bound.skip_binder()
             && is_param(bound.self_ty())
-            && tcx.fn_trait_kind_from_def_id(bound.def_id()) == Some(ty::ClosureKind::Fn)
+            && matches!(
+                tcx.fn_trait_kind_from_def_id(bound.def_id()),
+                Some(ty::ClosureKind::Fn | ty::ClosureKind::FnMut | ty::ClosureKind::FnOnce)
+            )
         {
+            kinds.push(tcx.fn_trait_kind_from_def_id(bound.def_id()).unwrap());
             inputs = Some(bound.trait_ref.args.type_at(1));
         }
         if let Some(bound) = clause.as_projection_clause()
@@ -131,24 +144,55 @@ fn callable<'tcx>(
     let (Some(inputs), Some(output)) = (inputs, output) else {
         return Ok(None);
     };
-    let ty::Tuple(inputs) = inputs.kind() else {
+    if kinds.contains(&ty::ClosureKind::FnMut) && !kinds.contains(&ty::ClosureKind::Fn) {
+        return Ok(None);
+    }
+    let ty::Tuple(raw_inputs) = inputs.kind() else {
         return Ok(None);
     };
-    if inputs
+    let inputs: Vec<_> = raw_inputs
         .iter()
-        .any(|ty| !ty.is_primitive() || crate::types::wide_int(ty))
-        || !types.is_copy(output)
-        || output.has_non_region_param()
-        || types.borrowed(output)
-    {
-        return Err("unsupported function parameter".into());
+        .map(|ty| crate::types::erase_bound_regions(tcx, ty))
+        .collect();
+    let output = crate::types::erase_bound_regions(tcx, output);
+    let input_ok = |ty: ty::Ty<'tcx>| {
+        let inner = ty.peel_refs();
+        !crate::types::wide_int(inner)
+            && !ty.has_escaping_bound_vars()
+            && !inner.has_escaping_bound_vars()
+            && !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            && (!ty.is_ref() || types.cloneable_data(inner))
+    };
+    // A Result crosses calls on Blood's fail channel, which a function value
+    // cannot declare.
+    let fallible = output
+        .walk()
+        .filter_map(|arg| arg.as_type())
+        .any(|ty| result_parts(tcx, ty).is_some());
+    if inputs.iter().any(|ty| !input_ok(*ty)) || types.borrowed(output) || fallible {
+        if kinds.contains(&ty::ClosureKind::Fn) {
+            return Err("unsupported function parameter".into());
+        }
+        return Ok(None);
     }
+    let moves: Vec<bool> = inputs
+        .iter()
+        .map(|ty| !ty.is_ref() && !types.is_copy(ty.peel_refs()))
+        .collect();
     let inputs = inputs
         .iter()
-        .map(|ty| types.blood(ty))
+        .zip(&moves)
+        .map(|(ty, consume)| {
+            types
+                .blood(*ty)
+                .map(|ty| if *consume { format!("move {ty}") } else { ty })
+        })
         .collect::<Result<Vec<_>, _>>()?
         .join(", ");
-    Ok(Some(format!("({inputs}) -> {}", types.blood(output)?)))
+    Ok(Some(Callable {
+        text: format!("({inputs}) -> {}", types.blood(output)?),
+        moves,
+    }))
 }
 
 // An iterator parameter with a known item type is only consumed by the callee,
@@ -351,67 +395,128 @@ fn forwards_input_slice<'tcx>(
     forwarded_output_expr(tcx, check, &inputs, optional, body.value)
 }
 
-#[derive(Default)]
-struct TraitUses {
-    needed: HashSet<(DefId, u32)>,
+struct TraitUseScan<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    check: &'a TypeckResults<'tcx>,
+    owner: DefId,
+    uses: HashSet<(DefId, u32)>,
+    edges: Vec<(u32, DefId, u32)>,
 }
 
-impl TraitUses {
-    fn record<'tcx>(&mut self, tcx: TyCtxt<'tcx>, self_ty: ty::Ty<'tcx>, method_trait: DefId) {
+impl<'tcx> TraitUseScan<'_, 'tcx> {
+    fn record(&mut self, self_ty: ty::Ty<'_>, method_trait: DefId) {
         match self_ty.peel_refs().kind() {
             ty::Param(param) => {
-                self.needed.insert((method_trait, param.index));
+                self.uses.insert((method_trait, param.index));
             }
             ty::Alias(_, alias)
                 if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
                     && let ty::Param(param) = alias.args.type_at(0).kind() =>
             {
-                let owner = tcx.parent(assoc);
-                if tcx.def_kind(owner) == DefKind::Trait {
-                    self.needed.insert((owner, param.index));
+                let owner = self.tcx.parent(assoc);
+                if self.tcx.def_kind(owner) == DefKind::Trait {
+                    self.uses.insert((owner, param.index));
                 }
             }
             _ => (),
         }
     }
-}
 
-struct TraitUseScan<'a, 'tcx> {
-    tcx: TyCtxt<'tcx>,
-    check: &'a TypeckResults<'tcx>,
-    owner: DefId,
-    uses: TraitUses,
-}
-
-impl TraitUseScan<'_, '_> {
-    fn native_comparison(&self, tr: DefId, ty: ty::Ty<'_>) -> bool {
+    fn native_comparison(&self, tr: DefId, ty: ty::Ty<'_>) -> Option<DefId> {
         let ty::Param(param) = ty.peel_refs().kind() else {
-            return false;
+            return None;
         };
         let path = self.tcx.def_path_str(tr);
         let wanted = match path.as_str() {
-            "core::cmp::PartialEq" | "std::cmp::PartialEq" => {
-                [rustc_span::sym::Eq, rustc_span::sym::Ord].as_slice()
-            }
+            "core::cmp::PartialEq" | "std::cmp::PartialEq" => [rustc_span::sym::Ord].as_slice(),
             "core::cmp::PartialOrd"
             | "std::cmp::PartialOrd"
             | "core::cmp::Ord"
             | "std::cmp::Ord" => [rustc_span::sym::Ord].as_slice(),
-            _ => return false,
+            _ => return None,
         };
         self.tcx
             .param_env(self.owner)
             .caller_bounds()
-            .any(|clause| {
-                let Some(bound) = clause.as_trait_clause() else {
-                    return false;
-                };
-                let tr = bound.skip_binder();
-                matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+            .find_map(|clause| {
+                let bound = clause.as_trait_clause()?;
+                let bound_tr = bound.skip_binder();
+                (matches!(bound_tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
                     && wanted
                         .iter()
-                        .any(|item| self.tcx.is_diagnostic_item(*item, tr.def_id()))
+                        .any(|item| self.tcx.is_diagnostic_item(*item, bound_tr.def_id())))
+                .then(|| bound_tr.def_id())
             })
+    }
+
+    fn forward_edges(
+        &mut self,
+        method: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        trait_contract: bool,
+    ) {
+        let mut resolved_instance = false;
+        let (target, args) = if self.tcx.trait_of_assoc(method).is_some() {
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.owner);
+            match ty::Instance::try_resolve(self.tcx, env, method, args) {
+                Ok(Some(instance)) => {
+                    resolved_instance = true;
+                    (instance.def_id(), instance.args)
+                }
+                _ => (method, args),
+            }
+        } else {
+            (method, args)
+        };
+        // An unresolved trait method is dynamically supplied by the caller:
+        // its default body is not the callee at this edge, so requirements of
+        // that body must not become requirements of the caller. Propagate only
+        // through inherent or impl bodies, or an instance rustc could resolve.
+        let propagates_body = resolved_instance
+            || self.tcx.trait_of_assoc(target).is_none()
+            || self.tcx.impl_of_assoc(target).is_some();
+        let generics = self.tcx.generics_of(target);
+        let type_params: Vec<u32> = (0..generics.count())
+            .filter_map(|index| {
+                let param = generics.param_at(index, self.tcx);
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. }).then_some(param.index)
+            })
+            .collect();
+        let mut exact = HashMap::new();
+        for (type_index, ty) in args.types().enumerate() {
+            if let (ty::Param(caller_param), Some(&callee_param)) =
+                (ty.kind(), type_params.get(type_index))
+            {
+                exact.insert(callee_param, caller_param.index);
+                if propagates_body {
+                    self.edges.push((caller_param.index, target, callee_param));
+                }
+            }
+        }
+        // Fully-qualified trait functions have no statically selected body in
+        // a generic caller. Preserve the callee contract visible at that edge;
+        // method-call syntax, by contrast, only needs the operation witness and
+        // fixed-point requirements of a resolvable body.
+        let contract_edge = trait_contract
+            && self.tcx.trait_of_assoc(target).is_some()
+            && self.tcx.impl_of_assoc(target).is_none();
+        if contract_edge {
+            for clause in self.tcx.param_env(target).caller_bounds() {
+                let Some(bound) = clause.as_trait_clause() else {
+                    continue;
+                };
+                let tr = bound.skip_binder();
+                let ty::Param(callee_param) = tr.self_ty().kind() else {
+                    continue;
+                };
+                let Some(&caller_param) = exact.get(&callee_param.index) else {
+                    continue;
+                };
+                if representable_needed_trait(self.tcx, tr.trait_ref, callee_param.index) {
+                    self.uses.insert((tr.def_id(), caller_param));
+                }
+            }
+        }
     }
 }
 
@@ -428,9 +533,23 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         self.tcx.def_path_str(tr).as_str(),
                         "core::clone::Clone" | "std::clone::Clone"
                     );
-                    if !native_comparison && !clone {
-                        self.uses.record(self.tcx, ty, tr);
+                    if let Some(ord) = native_comparison {
+                        if let ty::Param(param) = ty.peel_refs().kind() {
+                            self.uses.insert((ord, param.index));
+                        }
+                    } else if !clone {
+                        self.record(ty, tr);
                     }
+                }
+                if let Some(method) = self.check.type_dependent_def_id(expr.hir_id) {
+                    self.forward_edges(method, self.check.node_args(expr.hir_id), false);
+                }
+            }
+            hir::ExprKind::Unary(_, operand) => {
+                if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                    && let Some(tr) = self.tcx.trait_of_assoc(method)
+                {
+                    self.record(self.check.expr_ty(operand), tr);
                 }
             }
             hir::ExprKind::Binary(_, left, _) | hir::ExprKind::AssignOp(_, left, _) => {
@@ -438,9 +557,12 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     && let Some(tr) = self.tcx.trait_of_assoc(method)
                 {
                     let ty = self.check.expr_ty(left);
-                    let native_comparison = self.native_comparison(tr, ty);
-                    if !native_comparison {
-                        self.uses.record(self.tcx, ty, tr);
+                    if let Some(ord) = self.native_comparison(tr, ty) {
+                        if let ty::Param(param) = ty.peel_refs().kind() {
+                            self.uses.insert((ord, param.index));
+                        }
+                    } else {
+                        self.record(ty, tr);
                     }
                 }
             }
@@ -450,32 +572,9 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         && let Some(self_ty) =
                             args.skip_binder().iter().find_map(|arg| arg.as_type())
                     {
-                        self.uses.record(self.tcx, self_ty, tr);
+                        self.record(self_ty, tr);
                     }
-                    // A generic callee can require a trait solely so its caller
-                    // forwards the same bound. Record that forwarding need even
-                    // when the caller never uses the trait operation directly.
-                    for clause in self.tcx.param_env(method).caller_bounds() {
-                        let Some(bound) = clause.as_trait_clause() else {
-                            continue;
-                        };
-                        let bound = bound.skip_binder();
-                        let ty::Param(callee_param) = bound.self_ty().kind() else {
-                            continue;
-                        };
-                        let Some(arg) = args
-                            .skip_binder()
-                            .get(callee_param.index as usize)
-                            .and_then(|arg| arg.as_type())
-                        else {
-                            continue;
-                        };
-                        if let ty::Param(caller_param) = arg.kind() {
-                            self.uses
-                                .needed
-                                .insert((bound.def_id(), caller_param.index));
-                        }
-                    }
+                    self.forward_edges(method, args.skip_binder(), true);
                 }
             }
             hir::ExprKind::Path(ref path) => {
@@ -487,12 +586,108 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         .iter()
                         .find_map(|arg| arg.as_type())
                 {
-                    self.uses.record(self.tcx, self_ty, tr);
+                    self.record(self_ty, tr);
                 }
             }
             _ => (),
         }
         hir::intravisit::walk_expr(self, expr);
+    }
+}
+
+fn marker_or_auto_trait(tcx: TyCtxt<'_>, owner: DefId) -> bool {
+    let path = tcx.def_path_str(owner);
+    path.starts_with("core::marker::")
+        || path.starts_with("std::marker::")
+        || tcx.trait_is_auto(owner)
+}
+
+fn representable_needed_trait(tcx: TyCtxt<'_>, tr: ty::TraitRef<'_>, param_index: u32) -> bool {
+    let owner = tr.def_id;
+    !marker_or_auto_trait(tcx, owner)
+        && !matches!(
+            tcx.def_path_str(owner).as_str(),
+            "core::clone::Clone" | "std::clone::Clone" | "core::fmt::Debug" | "std::fmt::Debug"
+        )
+        && matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param_index)
+        && !tr.args.iter().skip(1).any(|arg| match arg.as_type() {
+            Some(ty) => {
+                ty.has_non_region_param()
+                    && !matches!(ty.kind(), ty::Param(p) if p.index == param_index)
+            }
+            None => arg.as_region().is_none(),
+        })
+        && !tcx.is_lang_item(owner, crate::LangItem::Iterator)
+        && tcx.fn_trait_kind_from_def_id(owner).is_none()
+}
+
+fn representable_caller_trait(tcx: TyCtxt<'_>, tr: ty::TraitRef<'_>) -> bool {
+    let ty::Param(param) = tr.self_ty().kind() else {
+        return false;
+    };
+    representable_needed_trait(tcx, tr, param.index)
+}
+
+fn needed_trait_uses<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ids: &[DefId],
+) -> HashMap<DefId, HashSet<(DefId, u32)>> {
+    let mut scans = HashMap::new();
+    let mut edges: HashMap<DefId, Vec<(u32, DefId, u32)>> = HashMap::new();
+    for &id in ids {
+        if !id.is_local() {
+            continue;
+        }
+        let body = tcx.hir_body_owned_by(id.expect_local());
+        let check = tcx.typeck(body.id().hir_id.owner.def_id);
+        let mut scan = TraitUseScan {
+            tcx,
+            check,
+            owner: id,
+            uses: HashSet::new(),
+            edges: Vec::new(),
+        };
+        hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+        let sig = tcx
+            .liberate_late_bound_regions(id, tcx.fn_sig(id).instantiate_identity().skip_norm_wip());
+        for ty in sig.inputs_and_output.iter() {
+            for part in ty.walk().filter_map(|arg| arg.as_type()) {
+                if let ty::Alias(_, alias) = part.kind()
+                    && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                    && let ty::Param(param) = alias.args.type_at(0).kind()
+                {
+                    scan.uses.insert((tcx.parent(def_id), param.index));
+                }
+            }
+        }
+        scans.insert(id, scan.uses);
+        edges.insert(id, scan.edges);
+    }
+    let mut needed: HashMap<DefId, HashSet<(DefId, u32)>> = scans;
+    loop {
+        let mut changed = false;
+        for (&caller, caller_edges) in &edges {
+            let mut additions = Vec::new();
+            for &(caller_param, callee, callee_param) in caller_edges {
+                let requirements: Vec<_> = needed
+                    .get(&callee)
+                    .into_iter()
+                    .flatten()
+                    .copied()
+                    .filter(|(_, param)| *param == callee_param)
+                    .collect();
+                for (tr, _) in requirements {
+                    additions.push((tr, caller_param));
+                }
+            }
+            let entry = needed.entry(caller).or_default();
+            for addition in additions {
+                changed |= entry.insert(addition);
+            }
+        }
+        if !changed {
+            return needed;
+        }
     }
 }
 
@@ -527,27 +722,13 @@ fn none_output<'tcx>(
     }
 }
 
-fn trait_uses<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    check: &'tcx TypeckResults<'tcx>,
-    body: &'tcx hir::Body<'tcx>,
-) -> HashSet<(DefId, u32)> {
-    let mut scan = TraitUseScan {
-        tcx,
-        check,
-        owner: body.id().hir_id.owner.def_id.to_def_id(),
-        uses: TraitUses::default(),
-    };
-    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
-    scan.uses.needed
-}
-
 impl<'tcx> Function<'tcx> {
     fn signature(
         &mut self,
         types: &Types<'tcx>,
         key: Key<'tcx>,
         errors: &mut BTreeMap<String, String>,
+        needed_traits: &HashSet<(DefId, u32)>,
     ) -> Result<(), String> {
         let tcx = types.tcx;
         let id = key.id;
@@ -560,14 +741,13 @@ impl<'tcx> Function<'tcx> {
         if sig.safety().is_unsafe() || sig.c_variadic() {
             return Err("unsafe or variadic function".into());
         }
+        let body = tcx.hir_body_owned_by(id.expect_local());
         types.projections.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
-        let body = tcx.hir_body_owned_by(id.expect_local());
         let check = tcx.typeck(body.id().hir_id.owner.def_id);
         if cow_output(tcx, sig.output()) && !none_output(tcx, check, body.value) {
             return Err("observable Cow variant".into());
         }
-        let needed_traits = trait_uses(tcx, check, body);
         let generics = tcx.generics_of(id);
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_trait_clause() else {
@@ -626,18 +806,18 @@ impl<'tcx> Function<'tcx> {
                     {
                         return Err("unsupported type parameter".into());
                     }
-                    // Blood requires separate bounds for ordering and equality.
-                    // Copy is not implicit there: keep it only when the Rust
-                    // generic may itself rely on Copy. Without that bound the
-                    // affine parameter still borrows, mutates, or moves once.
-                    let ordered = tcx.param_env(id).caller_bounds().any(|clause| {
-                        let Some(bound) = clause.as_trait_clause() else {
-                            return false;
-                        };
+                    // Blood requires separate bounds for ordering and equality,
+                    // but only when the body or a propagated callee actually
+                    // compares the parameter. Merely declaring Ord is not a use.
+                    let ordered_trait = tcx.param_env(id).caller_bounds().find_map(|clause| {
+                        let bound = clause.as_trait_clause()?;
                         let tr = bound.skip_binder();
-                        matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
-                            && tcx.is_diagnostic_item(rustc_span::sym::Ord, tr.def_id())
+                        (matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                            && tcx.is_diagnostic_item(rustc_span::sym::Ord, tr.def_id()))
+                        .then(|| tr.def_id())
                     });
+                    let ordered = ordered_trait
+                        .is_some_and(|owner| needed_traits.contains(&(owner, param.index)));
                     let copy_bound = tcx.param_env(id).caller_bounds().any(|clause| {
                         let Some(bound) = clause.as_trait_clause() else {
                             return false;
@@ -659,7 +839,7 @@ impl<'tcx> Function<'tcx> {
                         }
                         bounds.push_str("Ord + Eq");
                     }
-                    let mut traits = self.projected_traits(types, id, param, sig, &needed_traits);
+                    let mut traits = self.projected_traits(types, id, param, sig, needed_traits);
                     if param.name == kw::SelfUpper
                         && matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait)
                     {
@@ -785,7 +965,7 @@ impl<'tcx> Function<'tcx> {
             let mapped = match ty.peel_refs().kind() {
                 ty::Param(p) if self.text_queries.contains(&p.index) => "str".into(),
                 ty::Param(p) if let Some(callable) = self.callables.get(&p.index) => {
-                    callable.clone()
+                    callable.text.clone()
                 }
                 ty::Param(p) if self.readers.contains(&p.index) => {
                     if ty.is_ref() {
@@ -898,19 +1078,16 @@ impl<'tcx> Function<'tcx> {
             // and Clone witnesses carry no operation in this encoding either;
             // keeping them as empty synthetic traits only forces meaningless
             // impl boilerplate onto every test type.
-            if matches!(
-                tcx.def_path_str(owner).as_str(),
-                "core::marker::Sized"
-                    | "std::marker::Sized"
-                    | "core::marker::MetaSized"
-                    | "std::marker::MetaSized"
-                    | "core::marker::Copy"
-                    | "std::marker::Copy"
-                    | "core::clone::Clone"
-                    | "std::clone::Clone"
-                    | "core::fmt::Debug"
-                    | "std::fmt::Debug"
-            ) {
+            if marker_or_auto_trait(tcx, owner)
+                || tcx.is_diagnostic_item(rustc_span::sym::Ord, owner)
+                || matches!(
+                    tcx.def_path_str(owner).as_str(),
+                    "core::clone::Clone"
+                        | "std::clone::Clone"
+                        | "core::fmt::Debug"
+                        | "std::fmt::Debug"
+                )
+            {
                 continue;
             }
             let used = sig.inputs_and_output.iter().any(|ty| {
@@ -973,7 +1150,20 @@ impl<'tcx> Function<'tcx> {
                 } else {
                     arguments.push(name.clone());
                     symbolic_names.push(name.clone());
-                    if projection_copy(tcx, item) {
+                    let caller_copy = tcx.param_env(id).caller_bounds().any(|clause| {
+                        let Some(bound) = clause.as_trait_clause() else {
+                            return false;
+                        };
+                        let bound = bound.skip_binder();
+                        crate::types::copy_bound(tcx, bound.def_id())
+                            && matches!(
+                                bound.self_ty().kind(),
+                                ty::Alias(_, alias)
+                                    if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == item)
+                                        && matches!(alias.args.type_at(0).kind(), ty::Param(p) if p.index == param.index)
+                            )
+                    });
+                    if projection_copy(tcx, item) || caller_copy {
                         declarations.push(format!("{name}: Copy"));
                     } else {
                         declarations.push(name);
@@ -1569,6 +1759,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         definitions.push(types.declaration(id).unwrap());
     }
     let mut errors = BTreeMap::new();
+    let needed_trait_map = needed_trait_uses(tcx, &ids);
+    let empty_traits = HashSet::new();
+    let required_traits = |id: DefId| needed_trait_map.get(&id).unwrap_or(&empty_traits);
     let mut ids: Vec<_> = ids.into_iter().map(Key::original).collect();
     let mut program = Program {
         types,
@@ -1579,7 +1772,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             name: program.types.names[&key.id].clone(),
             ..Function::default()
         };
-        f.todo = f.signature(&program.types, key, &mut errors).err();
+        f.todo = f
+            .signature(&program.types, key, &mut errors, required_traits(key.id))
+            .err();
         if f.todo.is_some() && f.copy_relaxed {
             let name = f.name.clone();
             f = Function {
@@ -1587,7 +1782,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 legacy_copy: true,
                 ..Function::default()
             };
-            f.todo = f.signature(&program.types, key, &mut errors).err();
+            f.todo = f
+                .signature(&program.types, key, &mut errors, required_traits(key.id))
+                .err();
         }
         program.functions.insert(key, f);
     }
@@ -1616,7 +1813,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 legacy_copy: true,
                 ..Function::default()
             };
-            retry.todo = retry.signature(&program.types, id, &mut errors).err();
+            retry.todo = retry
+                .signature(&program.types, id, &mut errors, required_traits(id.id))
+                .err();
             let signature_todo = retry.todo.is_some();
             program.functions.insert(id, retry);
             if signature_todo {
@@ -1642,7 +1841,8 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             };
             let depth = depths[cursor] + 1;
             f.todo = if tcx.recursion_limit().value_within_limit(depth) {
-                f.signature(&program.types, key, &mut errors).err()
+                f.signature(&program.types, key, &mut errors, required_traits(key.id))
+                    .err()
             } else {
                 Some("specialization recursion limit".into())
             };
@@ -1676,7 +1876,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     legacy_copy: true,
                     ..Function::default()
                 };
-                retry.todo = retry.signature(&program.types, id, &mut errors).err();
+                retry.todo = retry
+                    .signature(&program.types, id, &mut errors, required_traits(id.id))
+                    .err();
                 let signature_todo = retry.todo.clone();
                 program.functions.insert(id, retry);
                 if let Some(reason) = signature_todo {
@@ -1755,6 +1957,26 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 .entry(trait_name(tcx, op.owner))
                 .or_insert_with(|| (op.owner, BTreeMap::new()));
             operations.insert(op.name.clone(), op.clone());
+        }
+    }
+    // Trait witnesses are part of the visible generic surface even when a
+    // body does not need them as arguments. Declaring the empty trait keeps
+    // downstream manual implementations meaningful without constraining any
+    // generated signature.
+    for (&key, f) in &program.functions {
+        if key.args.is_some() || f.todo.is_some() {
+            continue;
+        }
+        for clause in tcx.param_env(key.id).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else {
+                continue;
+            };
+            let tr = bound.skip_binder().trait_ref;
+            if representable_caller_trait(tcx, tr) {
+                traits
+                    .entry(trait_name(tcx, tr.def_id))
+                    .or_insert_with(|| (tr.def_id, BTreeMap::new()));
+            }
         }
     }
     for (name, (id, operations)) in traits {

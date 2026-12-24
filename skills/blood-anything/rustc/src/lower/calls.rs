@@ -445,6 +445,165 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
+    fn closure_literal(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
+        let E::Closure(closure) = expr.kind else {
+            return Err("function value is not a closure".into());
+        };
+        let body = self.tcx.hir_body(closure.body);
+        #[derive(Default)]
+        struct TryScan(bool);
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for TryScan {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if matches!(expr.kind, E::Match(_, _, hir::MatchSource::TryDesugar(_))) {
+                    self.0 = true;
+                }
+                hir::intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut tries = TryScan::default();
+        hir::intravisit::Visitor::visit_expr(&mut tries, body.value);
+        if tries.0 {
+            return Err("try operator in function closure".into());
+        }
+        for capture in self.tcx.closure_captures(closure.def_id) {
+            if !matches!(
+                capture.info.capture_kind,
+                ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)
+            ) || !self.program.types.cloneable_data(capture.place.base_ty)
+            {
+                return Err("unsupported closure capture".into());
+            }
+        }
+        let ty::Closure(_, parts) = self.check.expr_ty(expr).kind() else {
+            return Err("function value type".into());
+        };
+        let sig = parts.as_closure().sig();
+        let output = sig.output().skip_binder();
+        let outer = self.bindings.clone();
+        let mut parameters = Vec::new();
+        let mut prologue = Vec::new();
+        for (param_index, param) in body.params.iter().enumerate() {
+            let ty = self.check.pat_ty(param.pat);
+            let PatKind::Binding(mode, key, _, None) = param.pat.kind else {
+                self.bindings = outer;
+                return Err("destructuring closure parameter".into());
+            };
+            let name = self.local_name(key);
+            let mapped = self.ty(ty)?;
+            let consume = expected_moves
+                .and_then(|moves| moves.get(param_index).copied())
+                .unwrap_or(!ty.is_ref() && !self.program.types.is_copy(ty));
+            let (parameter, local) = if mode == hir::BindingMode::MUT {
+                let parameter = format!("{name}_input");
+                prologue.push(format!("let {name}: {mapped} = {parameter}"));
+                (parameter, name)
+            } else {
+                (name.clone(), name)
+            };
+            self.bindings.insert(key, local);
+            let consume = if consume { "move " } else { "" };
+            parameters.push(format!("{consume}{parameter}: {mapped}"));
+        }
+        let previous = self.in_closure;
+        let writebacks = self.writebacks.len();
+        self.in_closure = true;
+        let result = self.expr(body.value);
+        self.in_closure = previous;
+        self.bindings = outer;
+        if self.writebacks.len() != writebacks {
+            return Err("closure writeback".into());
+        }
+        let mut result = result?;
+        if !prologue.is_empty() {
+            prologue.push(result);
+            result = block(&prologue);
+        }
+        Ok(format!(
+            "{{ ({}) -> {} => {} }}",
+            parameters.join(", "),
+            self.ty(output)?,
+            result
+        ))
+    }
+
+    fn function_value(&mut self, arg: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
+        let mut value = arg;
+        while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
+            value = inner;
+        }
+        if matches!(value.kind, E::Closure(_)) {
+            return self.closure_literal(value, expected_moves);
+        }
+        if let E::Path(ref path) = value.kind
+            && let Res::Local(key) = self.check.qpath_res(path, value.hir_id)
+            && let Some(&closure) = self.local_closures.get(&key)
+        {
+            return self.closure_literal(closure, expected_moves);
+        }
+        if let ty::FnDef(id, generic_args) = *self.check.expr_ty(value).kind() {
+            let key = Key::original(id);
+            let function = self
+                .program
+                .functions
+                .get(&key)
+                .ok_or("unsupported function callback")?;
+            if !id.is_local()
+                || function.todo.is_some()
+                || generic_args
+                    .skip_binder()
+                    .iter()
+                    .any(|arg| arg.as_region().is_none())
+                || !function.effects.mutable.is_empty()
+                || !function.effects.needs.is_empty()
+                || !function.effects.fails.is_empty()
+            {
+                return Err("unsupported function callback".into());
+            }
+            let sig = self.tcx.fn_sig(id).instantiate_identity().skip_binder();
+            let inputs = sig.inputs();
+            let mismatch = expected_moves.is_some_and(|moves| {
+                moves
+                    .iter()
+                    .enumerate()
+                    .take(inputs.len())
+                    .any(|(index, consume)| {
+                        *consume && self.program.types.is_copy(inputs[index].peel_refs())
+                    })
+            });
+            if !mismatch {
+                return Ok(function.name.clone());
+            }
+            let mut parameters = Vec::new();
+            let mut forwarded = Vec::new();
+            for (index, ty) in inputs.iter().enumerate() {
+                let name = format!("baCallback{index}");
+                let consume = expected_moves
+                    .and_then(|moves| moves.get(index).copied())
+                    .unwrap_or(false);
+                parameters.push(format!(
+                    "{}{name}: {}",
+                    if consume { "move " } else { "" },
+                    self.ty(*ty)?
+                ));
+                forwarded.push(if consume && self.program.types.is_copy(ty.peel_refs()) {
+                    name
+                } else if function.owned.contains(&index) {
+                    format!("move {name}")
+                } else {
+                    name
+                });
+            }
+            return Ok(format!(
+                "{{ ({}) -> {} => {}({}) }}",
+                parameters.join(", "),
+                self.ty(sig.output())?,
+                function.name,
+                forwarded.join(", ")
+            ));
+        }
+        Err("unsupported function callback".into())
+    }
+
     pub(super) fn invoke(
         &mut self,
         key: Key<'tcx>,
@@ -577,6 +736,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 values.push(self.stream_argument(arg, key.id, index, item)?);
                 continue;
             }
+            let callable_param = match declared.get(index).map(|ty| ty.peel_refs().kind()) {
+                Some(ty::Param(param)) if function.callables.contains_key(&param.index) => {
+                    Some(param.index)
+                }
+                _ => None,
+            };
+            let callable = callable_param.is_some();
             let mut value = if index == 0
                 && let Some(overridden) = receiver_override
             {
@@ -585,6 +751,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let Some(binding) = payload
             {
                 binding.to_owned()
+            } else if callable {
+                let moves = callable_param.and_then(|param| {
+                    function
+                        .callables
+                        .get(&param)
+                        .map(|callable| callable.moves.clone())
+                });
+                self.function_value(arg, moves.as_deref())?
             } else {
                 self.direct_value(arg)?
             };
@@ -604,6 +778,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && matches!(arg.kind, E::Path(_) | E::Field(..))
             {
                 value = format!("move {value}");
+            } else if function.owned.contains(&index) && matches!(arg.kind, E::Index(..)) {
+                // Rust only reads a value out of an index when it is Copy.
+                value = format!("({value}).clone()");
             }
             values.push(value);
         }
@@ -618,13 +795,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             && !function.generics.is_empty()
             && let Some(instantiation) = instantiation
         {
-            let types: Vec<_> = instantiation.types().collect();
+            let all_types: Vec<_> = instantiation.types().collect();
             let generics = self.tcx.generics_of(key.id);
             let rust_names: Vec<String> = (0..generics.count())
                 .filter_map(|index| {
                     let param = generics.param_at(index, self.tcx);
                     match param.kind {
-                        ty::GenericParamDefKind::Type { .. } => {
+                        ty::GenericParamDefKind::Type { .. }
+                            if !function.callables.contains_key(&param.index) =>
+                        {
                             Some(if param.name == rustc_span::kw::SelfUpper {
                                 "BaSelf".into()
                             } else {
@@ -635,6 +814,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 })
                 .collect();
+            let mut types = Vec::new();
+            let mut type_index = 0usize;
+            for index in 0..generics.count() {
+                let param = generics.param_at(index, self.tcx);
+                if !matches!(param.kind, ty::GenericParamDefKind::Type { .. }) {
+                    continue;
+                }
+                if !function.callables.contains_key(&param.index) && type_index < all_types.len() {
+                    types.push(all_types[type_index]);
+                }
+                type_index += 1;
+            }
             if types.len() == rust_names.len() {
                 let caller = &self.program.functions[&self.key].generics;
                 let base = generic_base;
@@ -925,9 +1116,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .callables
                 .contains_key(&param.index)
         {
+            let moves = self.program.functions[&self.key].callables[&param.index]
+                .moves
+                .clone();
             let args = args
                 .iter()
-                .map(|arg| self.expr(arg))
+                .enumerate()
+                .map(|(index, arg)| {
+                    self.expr(arg).map(|arg| {
+                        if moves.get(index) == Some(&true) {
+                            format!("move {arg}")
+                        } else {
+                            arg
+                        }
+                    })
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(format!("{}({})", self.expr(fun)?, args.join(", ")));
         }
@@ -3113,12 +3316,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             while let E::Field(base, _) = place.kind {
                 place = base;
             }
-            if !matches!(place.kind, E::Path(_)) || !self.plain_copy_data(ty) {
+            let owned = !self.program.types.is_copy(ty)
+                && !ty.has_non_region_param()
+                && self.program.types.cloneable_data(ty);
+            if !matches!(place.kind, E::Path(_)) || !(owned || self.plain_copy_data(ty)) {
                 return Err("Option::take on a computed place or owned payload".into());
             }
             let taken = self.unique_local(format!("baTaken{}", e.hir_id.local_id.as_u32()));
             let place = self.expr(receiver)?;
             let ty = self.ty(ty)?;
+            if owned {
+                return Ok(format!("std.mem.replace(mut {place}, {ty}.None)"));
+            }
             return Ok(block(&[
                 format!("let {taken}: {ty} = {place}"),
                 format!("{place} = {ty}.None"),
@@ -3298,6 +3507,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && !self.plain_copy_data(element)
             {
                 return Err("to_vec element".into());
+            }
+            if self.handwritten_clone(element) {
+                return Err("clone of a type with a handwritten Clone impl".into());
             }
             let source = match receiver.kind {
                 E::Index(base, index, _) if self.range_full(index) => {
@@ -4083,15 +4295,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !self.program.types.cloneable_data(pointee) {
                     return Err("copied/cloned of a non-cloneable pointee".into());
                 }
-                if name == "cloned"
-                    && !self.program.types.is_copy(pointee)
-                    && let Some(clone) = tcx
-                        .lang_items()
-                        .clone_trait()
-                        .and_then(|tr| tcx.associated_item_def_ids(tr).first().copied())
-                    && self.handwritten_clone_in_tree(pointee, clone, 0, &mut Vec::new())
-                {
-                    return Err("cloned of a type with a handwritten Clone impl".into());
+                if name == "cloned" && self.handwritten_clone(pointee) {
+                    return Err("clone of a type with a handwritten Clone impl".into());
                 }
                 return self.expr(receiver);
             }
@@ -4668,6 +4873,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         true
     }
 
+    pub(super) fn handwritten_clone(&self, ty: Ty<'tcx>) -> bool {
+        self.tcx
+            .lang_items()
+            .clone_fn()
+            .is_some_and(|method| self.handwritten_clone_in_tree(ty, method, 0, &mut Vec::new()))
+    }
+
     // True when any type in the tree has a handwritten local Clone impl.
     // Derived impls recurse into their fields, so only leaf handwritten
     // impls distinguish a deep structural copy from user code. Non-local
@@ -4686,7 +4898,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         visiting.push(value);
         let result = (|lower: &Self, visiting: &mut Vec<Ty<'tcx>>| {
             let tcx = lower.tcx;
-            let mut scan = |ty: Ty<'tcx>, visiting: &mut Vec<Ty<'tcx>>| {
+            let scan = |ty: Ty<'tcx>, visiting: &mut Vec<Ty<'tcx>>| {
                 lower.handwritten_clone_in_tree(ty, clone_method, depth + 1, visiting)
             };
             match value.kind() {

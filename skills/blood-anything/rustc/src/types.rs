@@ -1,3 +1,27 @@
+// Portions derived from rs2blood (https://github.com/Diridibindy/rs2blood),
+// revision db76361: higher-ranked region erasure for closure values.
+//
+// MIT License
+//
+// Copyright (c) 2026 Diridibindy
+//
+// Permission is hereby granted, free of charge, to any person obtaining a copy
+// of this software and associated documentation files (the "Software"), to deal
+// in the Software without restriction, including without limitation the rights
+// to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+// copies of the Software, and to permit persons to whom the Software is
+// furnished to do so, subject to the following conditions:
+//
+// The above copyright notice and this permission notice shall be included in all
+// copies or substantial portions of the Software.
+//
+// THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+// IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+// FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+// AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+// LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+// OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+// SOFTWARE.
 use hir::def_id::DefId;
 use rustc_middle::ty::{self, Interner, Ty, TyCtxt, TypeVisitableExt, Upcast, consts::ConstExt};
 use rustc_span::sym;
@@ -90,7 +114,7 @@ pub fn projection_name(tcx: TyCtxt<'_>, owner: impl ToString, id: DefId) -> Stri
     format!("{}_{}", owner.to_string(), tcx.item_name(id))
 }
 
-fn copy_bound(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+pub fn copy_bound(tcx: TyCtxt<'_>, tr: DefId) -> bool {
     tcx.is_lang_item(tr, crate::LangItem::Copy)
         || tcx
             .supertrait_def_ids(tr)
@@ -164,6 +188,28 @@ fn tcx_type_is_copy<'tcx>(tcx: TyCtxt<'tcx>, env: ty::TypingEnv<'tcx>, value: Ty
     tcx.type_is_copy_modulo_regions(env, value)
 }
 
+// Higher-ranked references in a closure bound are calling-convention
+// lifetimes. Blood passes the immutable values themselves, so those regions
+// are erased before measuring or naming the value type.
+pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx> {
+    if !value.has_escaping_bound_vars() {
+        return tcx.erase_and_anonymize_regions(value);
+    }
+    struct Replace<'tcx>(TyCtxt<'tcx>);
+    impl<'tcx> ty::BoundVarReplacerDelegate<'tcx> for Replace<'tcx> {
+        fn replace_region(&mut self, _: ty::BoundRegion<'tcx>) -> ty::Region<'tcx> {
+            self.0.lifetimes.re_erased
+        }
+        fn replace_ty(&mut self, _: ty::BoundTy<'tcx>) -> Ty<'tcx> {
+            self.0.types.unit
+        }
+        fn replace_const(&mut self, _: ty::BoundConst<'tcx>) -> ty::Const<'tcx> {
+            unreachable!()
+        }
+    }
+    tcx.erase_and_anonymize_regions(tcx.replace_escaping_bound_vars_uncached(value, Replace(tcx)))
+}
+
 pub struct Types<'tcx> {
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub ordering_used: std::cell::Cell<bool>,
@@ -181,21 +227,32 @@ pub struct Types<'tcx> {
 }
 
 impl<'tcx> Types<'tcx> {
-    // Blood declarations require Copy for each type parameter. Ask rustc
-    // whether the aggregate also implements Copy under those assumptions.
+    // Outside a function body there is no real typing environment. Ask rustc
+    // whether the aggregate is Copy under the legacy parameter assumptions;
+    // inside a body the affine environment below takes precedence.
     pub fn is_copy(&self, value: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
-        // Associated types become unconstrained parameters.
-        if value.has_aliases() && value.has_non_region_param() {
-            return false;
-        }
+        // Associated types become unconstrained parameters. Unlike a type
+        // parameter they do not start with a Copy bound: only a projection
+        // whose Rust associated-type declaration requires Copy can be passed
+        // as a Copy Blood parameter.
         let mut env = ty::TypingEnv::fully_monomorphized();
         if let Some(copy) = tcx.lang_items().copy_trait() {
             let params = value
                 .walk()
                 .filter_map(|arg| arg.as_type())
                 .filter(|t| matches!(t.kind(), ty::Param(_)));
-            let bounds = params.flat_map(|param| {
+            let projections = value
+                .walk()
+                .filter_map(|arg| arg.as_type())
+                .filter(|t| {
+                    matches!(
+                        t.kind(),
+                        ty::Alias(_, alias)
+                            if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if projection_copy(tcx, def_id))
+                    )
+                });
+            let bounds = params.chain(projections).flat_map(|param| {
                 [Some(copy), tcx.lang_items().sized_trait()]
                     .into_iter()
                     .flatten()
@@ -881,6 +938,20 @@ impl<'tcx> Types<'tcx> {
                         }
                         params.push(self.blood(arg)?);
                     }
+                    for projection in self.adt_projection_fields(def.did()) {
+                        let mut projected = ty::EarlyBinder::bind(tcx, projection)
+                            .instantiate(tcx, args)
+                            .skip_normalization();
+                        if !projected.has_non_region_param() {
+                            projected = tcx
+                                .try_normalize_erasing_regions(
+                                    ty::TypingEnv::fully_monomorphized(),
+                                    ty::Unnormalized::new_wip(projected),
+                                )
+                                .unwrap_or(projected);
+                        }
+                        params.push(self.blood(projected)?);
+                    }
                     return Ok(format!("{name}<{}>", params.join(", ")));
                 }
                 Ok(name)
@@ -1020,8 +1091,78 @@ impl<'tcx> Types<'tcx> {
                     .skip_normalization();
                 !ty.has_non_region_param()
                     || matches!(ty.kind(), ty::Param(_))
+                    || matches!(
+                        ty.kind(),
+                        ty::Alias(_, alias)
+                            if matches!(alias.kind, ty::AliasTyKind::Projection { .. })
+                                && matches!(alias.args.type_at(0).kind(), ty::Param(_))
+                    )
                     || ty.is_phantom_data()
             })
+    }
+
+    // Blood has no associated types inside aggregate declarations. A field
+    // projection of an owned type parameter becomes an extra type parameter
+    // of the aggregate; every use recomputes and passes the same projection.
+    fn adt_projection_fields(&self, id: DefId) -> Vec<Ty<'tcx>> {
+        let tcx = self.tcx;
+        let def = tcx.adt_def(id);
+        let mut result: Vec<Ty<'tcx>> = Vec::new();
+        for field in def.all_fields() {
+            let ty = tcx
+                .type_of(field.did)
+                .instantiate_identity()
+                .skip_normalization();
+            for part in ty.walk().filter_map(|arg| arg.as_type()) {
+                let ty::Alias(_, alias) = part.kind() else {
+                    continue;
+                };
+                let ty::AliasTyKind::Projection { .. } = alias.kind else {
+                    continue;
+                };
+                let ty::Param(param) = alias.args.type_at(0).kind() else {
+                    continue;
+                };
+                if !tcx.generics_of(id).own_params.iter().any(|generic| {
+                    matches!(generic.kind, ty::GenericParamDefKind::Type { .. })
+                        && generic.index == param.index
+                }) {
+                    continue;
+                }
+                if !result.iter().any(|existing| *existing == part) {
+                    result.push(part);
+                }
+            }
+        }
+        result
+    }
+
+    fn projection_scope<'a>(&'a self, types: Vec<Ty<'tcx>>) -> impl Drop + use<'a, 'tcx> {
+        struct Guard<'a, 'tcx> {
+            types: &'a Types<'tcx>,
+            projections: BTreeSet<String>,
+        }
+        impl Drop for Guard<'_, '_> {
+            fn drop(&mut self) {
+                self.types.projections.replace(self.projections.clone());
+            }
+        }
+        let projections = self.projections.borrow().clone();
+        {
+            let mut current = self.projections.borrow_mut();
+            for ty in types {
+                if let ty::Alias(_, alias) = ty.kind()
+                    && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                    && let ty::Param(param) = alias.args.type_at(0).kind()
+                {
+                    current.insert(projection_name(self.tcx, param.name, def_id));
+                }
+            }
+        }
+        Guard {
+            types: self,
+            projections,
+        }
     }
 
     fn global_allocator(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
@@ -1132,6 +1273,8 @@ impl<'tcx> Types<'tcx> {
         if def.has_dtor(tcx) {
             return Err(format!("custom Drop for {name}"));
         }
+        let projection_fields = self.adt_projection_fields(id);
+        let _projection_scope = self.projection_scope(projection_fields.clone());
         let mut params = Vec::new();
         for param in &tcx.generics_of(id).own_params {
             match param.kind {
@@ -1141,6 +1284,19 @@ impl<'tcx> Types<'tcx> {
                     return Err(format!("const generic {name}"));
                 }
             }
+        }
+        for projection in &projection_fields {
+            let ty::Alias(_, alias) = projection.kind() else {
+                continue;
+            };
+            let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+                continue;
+            };
+            let ty::Param(param) = alias.args.type_at(0).kind() else {
+                continue;
+            };
+            let name = projection_name(tcx, param.name, def_id);
+            params.push(name);
         }
         let name = if params.is_empty() {
             name

@@ -50,6 +50,33 @@ pub fn imageproc() {
     check!(image::Rgb<u16>, "Rgb u16", "Rgb_u16");
     check!(image::Rgba<u8>, "Rgba u8", "Rgba_u8");
     check!(image::Rgba<u16>, "Rgba u16", "Rgba_u16");
+
+    let circles: [[i16; 16]; 4] = [
+        [5; 16],
+        [-2, 7, -2, 7, -2, 7, -2, 7, -2, 7, -2, 7, -2, 7, -2, 7],
+        [9, 9, -1, -1, 9, 9, 9, -1, -1, -1, -1, -1, -1, -1, 9, 9],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+    ];
+    for (index, circle) in circles.into_iter().enumerate() {
+        for (length, threshold) in [(1u8, 4i16), (3, 4), (5, 8), (17, 0)] {
+            let input = format!("{circle:?}");
+            println!("test \"corner span {index} {length} {threshold}\" {{");
+            println!("    let circle: [i16; 16] = {input}");
+            println!(
+                "    assert search_span(circle, {length}, {{ (x: i16) -> bool => x > {threshold} }}) == {}",
+                search_span(&circle, length, |x| *x > threshold)
+            );
+            println!(
+                "    assert has_bright_span(circle, {length}, {threshold}) == {}",
+                has_bright_span(&circle, length, threshold)
+            );
+            println!(
+                "    assert has_dark_span(circle, {length}, {threshold}) == {}",
+                has_dark_span(&circle, length, threshold)
+            );
+            println!("}}");
+        }
+    }
 }
 
 pub fn rust() {

@@ -45,6 +45,10 @@ CASES = {
         ["pressure_probe", "weight_probe", "metric_probe"],
         "unit conversion casing",
     ),
+    "take_probe.rs": (
+        ["list_take_probe", "field_take_probe"],
+        "Option::take on owned payloads",
+    ),
     "chacha_probe.rs": (["chacha20_check"], "chacha20"),
     "salsa_probe.rs": (["salsa20_check"], "salsa20"),
     "shiftrows_probe.rs": (["shift_rows_check"], "shift_rows"),

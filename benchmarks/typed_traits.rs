@@ -346,7 +346,7 @@ pub fn itertools_constructor_defaults() {
                 println!("    assert {name}{case}.predicate.add == {add} && !{name}{case}.done");
             }
         }
-        println!("    let tw{case} = tuple_windows_2<TestIter, i32, [Option<i32>; 1], (i32, i32)>(it{case})");
+        println!("    let tw{case} = tuple_windows_2<TestIter, (i32, i32)>(it{case})");
         println!(
             "    assert tw{case}.iter.values[0] == {} && tw{case}.iter.at == 0 && tw{case}.last.is_none()",
             values[0]
@@ -357,7 +357,7 @@ pub fn itertools_constructor_defaults() {
             values[0]
         );
         println!(
-            "    let gm{case} = into_grouping_map_with_hasher<TestIter, i32, i32, u8, TestHasher>(it{case}, h{case})"
+            "    let gm{case} = into_grouping_map_with_hasher<TestIter, i32, i32, TestHasher>(it{case}, h{case})"
         );
         println!(
             "    assert gm{case}.iter.values[0] == {} && gm{case}.iter.at == 0 && gm{case}.hash_builder.seed == {seed}",
@@ -1393,6 +1393,9 @@ pub fn image_direct_generic_blend() {
         println!("    let la{case} = LumaA<u8> {{ field0: [{}] }}", bi.join(", "));
         println!("    color__LumaA_T__blend_2<u8>(mut la{case}, LumaA<u8> {{ field0: [{}] }})", fi.join(", "));
         println!("    assert la{case}.field0[0] == {}u8 && la{case}.field0[1] == {}u8", bg.0[0], bg.0[1]);
+        println!("    let lg{case} = LumaA<u8> {{ field0: [{}] }}", bi.join(", "));
+        println!("    color__LumaA_T__blend<u8>(mut lg{case}, LumaA<u8> {{ field0: [{}] }})", fi.join(", "));
+        println!("    assert lg{case}.field0[0] == {}u8 && lg{case}.field0[1] == {}u8", bg.0[0], bg.0[1]);
     }
     for (case, bgv, fgv) in [
         (3, [100u8, 255, 0, 128], [200, 100, 255, 128]),
@@ -1407,6 +1410,9 @@ pub fn image_direct_generic_blend() {
         println!("    let ra{case} = Rgba<u8> {{ field0: [{}] }}", bi.join(", "));
         println!("    color__Rgba_T__blend_2<u8>(mut ra{case}, Rgba<u8> {{ field0: [{}] }})", fi.join(", "));
         println!("    assert ra{case}.field0[0] == {}u8 && ra{case}.field0[1] == {}u8 && ra{case}.field0[2] == {}u8 && ra{case}.field0[3] == {}u8", bg.0[0], bg.0[1], bg.0[2], bg.0[3]);
+        println!("    let rg{case} = Rgba<u8> {{ field0: [{}] }}", bi.join(", "));
+        println!("    color__Rgba_T__blend<u8>(mut rg{case}, Rgba<u8> {{ field0: [{}] }})", fi.join(", "));
+        println!("    assert rg{case}.field0[0] == {}u8 && rg{case}.field0[1] == {}u8 && rg{case}.field0[2] == {}u8 && rg{case}.field0[3] == {}u8", bg.0[0], bg.0[1], bg.0[2], bg.0[3]);
     }
     for (case, bgv, fgv) in [(6, [1000u16, 32768], [60000u16, 32768])] {
         let mut bg = image::LumaA(bgv);
@@ -1417,6 +1423,9 @@ pub fn image_direct_generic_blend() {
         println!("    let lb{case} = LumaA<u16> {{ field0: [{}] }}", bi.join(", "));
         println!("    color__LumaA_T__blend_2<u16>(mut lb{case}, LumaA<u16> {{ field0: [{}] }})", fi.join(", "));
         println!("    assert lb{case}.field0[0] == {}u16 && lb{case}.field0[1] == {}u16", bg.0[0], bg.0[1]);
+        println!("    let lh{case} = LumaA<u16> {{ field0: [{}] }}", bi.join(", "));
+        println!("    color__LumaA_T__blend<u16>(mut lh{case}, LumaA<u16> {{ field0: [{}] }})", fi.join(", "));
+        println!("    assert lh{case}.field0[0] == {}u16 && lh{case}.field0[1] == {}u16", bg.0[0], bg.0[1]);
     }
     println!("}}");
     println!("test \"direct generic image accumulator store\" {{");

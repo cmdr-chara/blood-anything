@@ -911,6 +911,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 match (op.as_str(), args) {
                     ("copied", []) => return Ok((source, indexable)),
                     ("cloned", []) => {
+                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                        if recv_item(self.tcx, env, self.check.expr_ty(x))
+                            .is_some_and(|ty| self.handwritten_clone(ty))
+                        {
+                            return Err("clone of a type with a handwritten Clone impl".into());
+                        }
                         self.seal_positions(&source, steps);
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let item_ty = recv_item(self.tcx, env, self.check.expr_ty(recv))

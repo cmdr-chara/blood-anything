@@ -2666,13 +2666,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         .type_of(field.did)
                         .instantiate(self.tcx, args)
                         .skip_normalization();
-                    !field_ty.has_non_region_param() && self.plain_copy_data_at(field_ty, depth + 1)
+                    self.plain_copy_data_at(field_ty, depth + 1)
                 })
             }
             ty::Adt(def, _) => {
                 Some(def.did()) == self.tcx.lang_items().ordering_enum()
                     || self.program.types.integer_range(ty)
             }
+            ty::Param(_) | ty::Alias(..) => self.program.types.is_copy(ty),
             _ => ty.is_primitive() || ty.is_str(),
         }
     }

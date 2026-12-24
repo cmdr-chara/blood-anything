@@ -493,13 +493,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 self.program.types.signature_type(ty)?
             };
+            let projection_operand = owner_projection(ty).is_some()
+                || projection_type.is_some_and(|projection| ty.peel_refs() == projection)
+                || (projection_parameter.is_some() && ty.peel_refs() == this);
+            // Associated-type operands need one owned ABI: the trait
+            // declaration cannot depend on the concrete type a caller happened
+            // to choose, even for an ordinary instance method.
+            let owned_projection_abi = projection_operand;
             let mode = match ty.kind() {
                 ty::Ref(_, _, hir::Mutability::Mut) if place => "mut ",
                 ty::Ref(_, _, hir::Mutability::Mut) => {
                     return Err("trait operation receiver".into());
                 }
                 ty::Ref(..) => "",
-                _ if !self.program.types.is_copy(ty) => "move ",
+                // Associated-type parameters of a Blood trait are affine in
+                // the trait declaration even when one caller can prove the
+                // projection Copy. Keep the witness ABI owned and independent
+                // of which caller happened to emit the operation.
+                _ if owned_projection_abi || !self.program.types.is_copy(ty) => "move ",
                 _ => "",
             };
             params.push(format!("{mode}arg{index}: {mapped}"));
