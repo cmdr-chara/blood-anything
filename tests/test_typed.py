@@ -308,6 +308,73 @@ pub fn bails(x: u32) -> u32 {
         report, functions = self.translate(source, self.root / "port")
         self.assertTrue(functions["bails"].get("todo"))
 
+    def test_blanket_into_resolves_to_from(self):
+        source = self.root / "into.rs"
+        source.write_text("""
+struct Luma([u8; 1]);
+impl From<[u8; 1]> for Luma {
+    fn from(x: [u8; 1]) -> Self { Luma(x) }
+}
+pub fn lookup(idx: u32) -> u8 {
+    let c: Option<Luma> = match idx % 3 {
+        0 => Some([0u8].into()),
+        1 => Some([255u8].into()),
+        _ => None,
+    };
+    match c {
+        Some(l) => l.0[0],
+        None => 7,
+    }
+}
+pub fn plain(x: u8) -> u8 {
+    let l: Luma = [x].into();
+    l.0[0]
+}
+pub fn reflexive(x: u32) -> u32 {
+    let y: u32 = x.into();
+    y
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(sorted(report["verified_symbols"]), ["lookup", "plain", "reflexive"])
+
+    def test_struct_variant_patterns(self):
+        source = self.root / "structpat.rs"
+        source.write_text("""
+enum Rows { TopDown { rows: u32 }, BottomUp { rows: u32 }, Other }
+pub fn orpat(x: u32) -> u32 {
+    let r = if x % 2 == 0 { Rows::TopDown { rows: x } } else { Rows::BottomUp { rows: x.wrapping_add(1) } };
+    match r {
+        Rows::TopDown { rows } | Rows::BottomUp { rows } => rows,
+        Rows::Other => 0,
+    }
+}
+enum State { Reading { progress: u32 }, Done, Writing { n: u32 } }
+pub fn letelse(x: u32) -> u32 {
+    let s = if x > 5 { State::Reading { progress: x } } else { State::Done };
+    let State::Reading { progress } = s else {
+        return 0;
+    };
+    progress.wrapping_add(1)
+}
+enum Both2 { Both { rows: u32, col: u32 } }
+pub fn multi(x: u32) -> u32 {
+    let r = Both2::Both { rows: x, col: x % 7 };
+    match r {
+        Both2::Both { rows, col } => rows.wrapping_add(col),
+    }
+}
+pub fn renamed(x: u32) -> u32 {
+    let r = Rows::TopDown { rows: x };
+    match r {
+        Rows::TopDown { rows: inside } => inside,
+        _ => 0,
+    }
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(sorted(report["verified_symbols"]), ["letelse", "multi", "orpat", "renamed"])
+
     def test_derived_equality_with_signed_discriminants(self):
         source = self.root / "equality.rs"
         source.write_text("""

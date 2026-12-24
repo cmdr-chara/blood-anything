@@ -1588,6 +1588,50 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => false,
         };
         if !supported {
+            // A conversion through core's blanket `impl<T, U> Into<U> for T
+            // where U: From<T>` is exactly `U::from(self)`: coherence
+            // forbids a manual `Into` impl wherever `From` holds, so
+            // successful `From` resolution proves the blanket body is the
+            // only possible meaning. The reflexive impl is the identity.
+            if name == "into"
+                && args.is_empty()
+                && tcx
+                    .trait_of_assoc(id)
+                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::Into, tr))
+            {
+                let dest = self.check.expr_ty(e);
+                let source_ty = self.check.expr_ty_adjusted(receiver);
+                let exclusive = |ty: Ty<'tcx>| {
+                    ty.walk().any(|arg| {
+                        arg.as_type().is_some_and(|ty| {
+                            matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                        })
+                    })
+                };
+                if exclusive(dest) || exclusive(source_ty) {
+                    return Err("conversion of a mutable reference".into());
+                }
+                if dest == source_ty {
+                    return self.expr(receiver);
+                }
+                let convert = (|| {
+                    let tr = tcx.get_diagnostic_item(sym::From)?;
+                    let from = tcx
+                        .associated_items(tr)
+                        .in_definition_order()
+                        .find(|item| item.name().as_str() == "from")?;
+                    let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                    let args = tcx.mk_args(&[dest.into(), source_ty.into()]);
+                    let instance =
+                        ty::Instance::try_resolve(tcx, env, from.def_id, args).ok()??;
+                    Some((instance.def_id(), instance.args))
+                })();
+                if let Some((ftarget, ftypes)) = convert
+                    && ftarget.is_local()
+                {
+                    return self.invoke(self.call_key(ftarget, ftypes)?, &[receiver], None);
+                }
+            }
             return Err(format!("method {}", tcx.def_path_str(id)));
         }
         let recv = self.expr(receiver)?;

@@ -2168,6 +2168,7 @@ fn json_numbers() {
 mod typed_errors;
 mod typed_floats;
 mod typed_kernels;
+mod typed_patterns;
 mod typed_traits;
 mod typed_values;
 mod typed_vectors;
@@ -3245,6 +3246,7 @@ fn main() {
             typed_traits::image();
             typed_floats::image();
             typed_kernels::image();
+            typed_patterns::image();
         }
         Some("regex") => {
             byte_search();
@@ -3253,6 +3255,7 @@ fn main() {
         Some("Rust") => {
             typed_floats::algorithms();
             typed_kernels::algorithms();
+            typed_patterns::algorithms();
             winning_lines();
             ordered_searches();
             comparison_results();
@@ -3283,6 +3286,7 @@ fn main() {
             typed_traits::json();
             typed_floats::json();
             typed_kernels::json();
+            typed_patterns::json();
             json_reader_snapshots();
             for shift in [0, 4] {
                 println!("test \"hex table shift {shift}\" {{");

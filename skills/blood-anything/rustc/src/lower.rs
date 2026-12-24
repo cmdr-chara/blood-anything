@@ -486,6 +486,36 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             let sign = if negated { "-" } else { "" };
             return Ok(format!("{name} if {name} == {sign}{}", literal(lit)?));
         }
+        if let PatKind::Slice(parts, None, []) = pat.kind
+            && matches!(self.check.pat_ty(pat).kind(), ty::Array(..))
+            && parts.iter().all(|part| {
+                matches!(
+                    part.kind,
+                    PatKind::Expr(p) if matches!(p.kind, PatExprKind::Lit { .. })
+                )
+            })
+            && !parts.is_empty()
+        {
+            // Blood has no array literal patterns. A guard comparing each
+            // element in order is exact: match arms fall through when the
+            // guard is false, and literal equality needs no binding.
+            let name = self.unique_local(format!("baArray{}", pat.hir_id.local_id.as_u32()));
+            let mut tests = Vec::new();
+            for (index, part) in parts.iter().enumerate() {
+                let PatKind::Expr(p) = part.kind else {
+                    unreachable!()
+                };
+                let PatExprKind::Lit { ref lit, negated } = p.kind else {
+                    unreachable!()
+                };
+                tests.push(format!(
+                    "{name}[{index}] == {}{}",
+                    if negated { "-" } else { "" },
+                    literal(lit)?
+                ));
+            }
+            return Ok(format!("{name} if {}", tests.join(" && ")));
+        }
         let PatKind::Range(lo, hi, end) = pat.kind else {
             return self.pattern(pat);
         };
@@ -595,6 +625,55 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     ))
                 }
             },
+            PatKind::Struct(ref path, fields, rest) => {
+                let id = self
+                    .check
+                    .qpath_res(path, pat.hir_id)
+                    .opt_def_id()
+                    .ok_or("pattern constructor")?;
+                let kind = self.tcx.def_kind(id);
+                let ctor = if kind == hir::def::DefKind::Variant {
+                    format!(".{}", ident(self.tcx.item_name(id)))
+                } else {
+                    let parent = self.tcx.parent(id);
+                    if self.tcx.def_kind(parent) == hir::def::DefKind::Variant {
+                        format!(".{}", ident(self.tcx.item_name(parent)))
+                    } else if matches!(
+                        kind,
+                        hir::def::DefKind::Struct | hir::def::DefKind::Ctor(..)
+                    ) {
+                        let owner = if kind == hir::def::DefKind::Struct {
+                            id
+                        } else {
+                            parent
+                        };
+                        // Irrefutable plain struct destructuring is exact
+                        // either way: the fields named here are the ones read.
+                        self.program.types.name(owner)?
+                    } else {
+                        return Err("struct pattern outside a variant".into());
+                    }
+                };
+                let mut parts = Vec::new();
+                for field in fields {
+                    if field
+                        .ident
+                        .as_str()
+                        .starts_with(|c: char| c.is_ascii_digit())
+                    {
+                        return Err("tuple fields in a struct pattern".into());
+                    }
+                    parts.push(format!(
+                        "{}: {}",
+                        ident(field.ident),
+                        self.pattern(field.pat)?
+                    ));
+                }
+                if rest.is_some() {
+                    parts.push("..".into());
+                }
+                Ok(format!("{ctor} {{ {} }}", parts.join(", ")))
+            }
             // The unit type has exactly one value, so matching it against a
             // wildcard is exact rather than a lossy approximation.
             PatKind::Tuple(fields, ..) if fields.is_empty() => Ok("_".into()),
@@ -1683,7 +1762,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             return Err("match guard".into());
                         }
                         let joint = if self.float_literal(arm.pat)
-                            || matches!(arm.pat.kind, PatKind::Range(..))
+                            || matches!(arm.pat.kind, PatKind::Range(..) | PatKind::Slice(..))
                         {
                             "&&"
                         } else {

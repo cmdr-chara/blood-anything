@@ -274,3 +274,37 @@ sed -n '/^const fn decode_hex_val_slow(/,/^}/p' "$src"/json/src/read.rs >> "$pro
 # Include the original modules inside the probe to inspect private fields.
 sed '/^\/\/!/d' "$alg/graph/disjoint_set_union.rs" > "$probe/src/disjoint_set_union.rs"
 sed '/^\/\/!/d' "$src/imageproc/src/union_find.rs" > "$probe/src/union_find.rs"
+
+# Exact originals behind private enums, headers and decoder states.
+cp benchmarks/typed_patterns.rs "$probe/src/"
+{
+  image="$src/image/src"
+  bmp="$image/codecs/bmp/decoder.rs"
+  sed -n '/^pub enum RowsDecoded {/,/^}/p; /^impl RowsDecoded {/,/^}/p' "$bmp"
+  for name in RleProgress DecoderState; do
+    echo '#[derive(Clone, Copy)]'
+    sed -n "/^enum $name {/,/^}/p" "$bmp" | sed 's/^enum/pub enum/; /#\[default\]/d'
+  done
+  echo '#[derive(Clone, Copy)] pub enum MetadataProgress { Complete }'
+  echo 'pub struct BmpDecoder { pub state: DecoderState, pub height: i32, pub top_down: bool }'
+  echo 'impl BmpDecoder {'
+  sed -n '/^    pub fn rows_decoded(/,/^    }/p' "$bmp"
+  echo '}'
+  sed -n '/^pub(crate) enum HeaderRecord {/,/^}/p' "$image/codecs/pnm/header.rs"
+  echo '#[derive(Clone, Copy)]'
+  sed -n "/^pub enum FlatSamples</,/^}/p; /^enum FlatSamples</,/^}/p; /^enum TupleEncoding</,/^}/p" "$image/codecs/pnm/encoder.rs" | sed 's/^enum/pub enum/'
+  echo "impl<'a> FlatSamples<'a> {"
+  sed -n '/^    fn encoding_for(/,/^    }/p' "$image/codecs/pnm/encoder.rs" | sed 's/^    fn/    pub(crate) fn/'
+  echo '}'
+  sed -n '/^fn unsupported_color(/,/^}/p' "$image/codecs/png.rs" | sed 's/^fn/pub fn/'
+  echo 'pub struct ImageLayout { pub color: ColorType, pub width: u32, pub height: u32 }'
+  echo 'impl ImageLayout {'
+  sed -n '/^    pub(crate) fn total_bytes_overflows_u64(/,/^    }/p' "$image/io.rs"
+  echo '}'
+  bfs="$src/Rust/src/graph/breadth_first_search.rs"
+  sed -n '/^pub struct Node(/p; /^pub struct Edge(/p; /^pub struct Graph {/,/^}/p; /^impl From<u32> for Node {/,/^}/p' "$bfs" |
+    sed 's/Node(u32)/Node(pub u32)/; s/Edge(u32, u32)/Edge(pub u32, pub u32)/; s/^    nodes:/    pub nodes:/; s/^    edges:/    pub edges:/'
+  echo 'impl Node {'
+  sed -n '/^    pub fn neighbors(/,/^    }/p' "$bfs"
+  echo '}'
+} > "$probe/src/pattern_helpers.rs"
