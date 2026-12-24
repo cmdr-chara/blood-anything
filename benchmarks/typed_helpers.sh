@@ -5,6 +5,81 @@ src=$1
 probe=$2
 mkdir -p "$probe/src"
 cp benchmarks/typed_generics.rs "$probe/src/main.rs"
+cp benchmarks/typed_external.rs "$probe/src/"
+{
+  echo 'pub mod black_white_original {'
+  echo 'use image::{Luma, LumaA, Rgb, Rgba};'
+  sed -n '45,96p' "$src/imageproc/src/definitions.rs"
+  echo '}'
+} > "$probe/src/external_imageproc.rs"
+{
+  echo 'use num_bigint::BigUint;'
+  echo 'use std::num::Wrapping as W;'
+  echo 'use std::num::ParseIntError;'
+  sed -n '9,20p;35,39p' "$src/Rust/src/conversions/ipv4_conversion.rs"
+  echo 'pub fn divide_u64(n: u64) -> (std::num::Wrapping<u32>, std::num::Wrapping<u32>) {'
+  sed -n '49p' "$src/Rust/src/ciphers/tea.rs"
+  echo '}'
+  sed -n '26,28p' "$src/Rust/src/math/bell_numbers.rs"
+  echo 'impl MemTable {'
+  sed -n '31,33p;49,51p' "$src/Rust/src/math/bell_numbers.rs"
+  echo '}'
+} > "$probe/src/external_rust.rs"
+{
+  echo 'pub mod resize_original {'
+  echo 'use image::imageops::FilterType;'
+  echo 'use pic_scale_safe::ResamplingFunction;'
+  sed -n '95,103p' "$src/image/src/imageops/resize.rs" | sed 's/^fn/pub fn/'
+  echo '}'
+  echo 'pub mod avif_original {'
+  sed -n '31,48p' "$src/image/src/codecs/avif/encoder.rs" | sed 's/    fn to_ravif/    pub fn to_ravif/'
+  echo '}'
+  echo 'pub mod gif_original {'
+  sed -n '444,460p' "$src/image/src/codecs/gif.rs" | sed 's/    pub(crate) fn to_gif_enum/    pub fn to_gif_enum/'
+  echo '}'
+  echo 'pub mod jpeg_original {'
+  sed -n '12,24p;32,99p' "$src/image/src/codecs/jpeg/encoder.rs" | sed 's/    fn to_encoder_repr/    pub fn to_encoder_repr/'
+  echo '}'
+  echo 'pub mod moxcms_original {'
+  cicp="$src/image/src/metadata/cicp.rs"
+  echo '#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]'
+  awk '/^pub enum CicpColorPrimaries \{/{emit=1} emit{print} emit&&/^}/{exit}' "$cicp"
+  echo 'impl CicpColorPrimaries {'
+  sed -n '447,464p' "$src/image/src/metadata/moxcms.rs" | sed 's/    fn to_moxcms/    pub fn to_moxcms/'
+  echo '}'
+  echo '#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]'
+  awk '/^pub enum CicpTransferCharacteristics \{/{emit=1} emit{print} emit&&/^}/{exit}' "$cicp"
+  echo 'impl CicpTransferCharacteristics {'
+  sed -n '468,490p' "$src/image/src/metadata/moxcms.rs" | sed 's/    fn to_moxcms/    pub fn to_moxcms/'
+  echo '}'
+  echo '#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]'
+  awk '/^pub enum CicpMatrixCoefficients \{/{emit=1} emit{print} emit&&/^}/{exit}' "$cicp"
+  echo 'impl CicpMatrixCoefficients {'
+  sed -n '494,516p' "$src/image/src/metadata/moxcms.rs" | sed 's/    fn to_moxcms/    pub fn to_moxcms/'
+  echo '}'
+  echo 'pub struct ColorProfile { pub rgb: moxcms::ColorProfile }'
+  sed -n '230,236p' "$src/image/src/traits.rs"
+  echo 'impl ColorProfile {'
+  sed -n '388,395p' "$src/image/src/metadata/moxcms.rs" | sed 's/    fn map_layout/    pub fn map_layout/'
+  echo '}'
+  echo '}'
+  echo 'pub mod reader_original {'
+  echo 'use image::{ImageFormat, Limits};'
+  echo 'use std::ffi::OsString;'
+  sed -n '19,28p' "$src/image/src/io/image_reader_type.rs"
+  sed -n '30,34p' "$src/image/src/io/image_reader_type.rs" | sed 's/^enum Format/pub enum Format/'
+  echo 'pub struct ImageReaderOptions<R> {'
+  echo '    pub inner: R,'
+  echo '    pub format: Option<Format>,'
+  echo '    pub limits: Limits,'
+  echo '    pub spec_compliance: SpecCompliance,'
+  echo '}'
+  echo 'impl<R> ImageReaderOptions<R> {'
+  sed -n '138,169p' "$src/image/src/io/image_reader_type.rs"
+  echo '}'
+  echo '}'
+} > "$probe/src/external_image.rs"
+sed -n '101,169p' "$src/itertools/src/merge_join.rs" | sed 's/size_hint::add/crate::size_hint::add/g' > "$probe/src/external_itertools_merge.rs"
 cp benchmarks/typed_vectors.rs "$probe/src/"
 cp benchmarks/typed_errors.rs "$probe/src/"
 cp benchmarks/typed_values.rs "$probe/src/"
@@ -453,6 +528,7 @@ cp benchmarks/typed_fmt.rs benchmarks/typed_libm.rs "$probe/src/"
 alg="$src/Rust/src"
 img="$src/image/src"
 json="$src/json/src"
+rx="$src/regex"
 {
   echo '#![allow(dead_code)]'
   echo 'pub mod pressure {'; sed 's|^//!|//|' "$alg/conversions/pressure.rs"; echo '}'
@@ -532,6 +608,24 @@ json="$src/json/src"
   echo '#[derive(Clone, Copy, Debug)]'
   sed -n '/^pub struct Point<T> {/,/^}/p' "$src/imageproc/src/point.rs"
   echo '}'
+  {
+    echo 'pub mod fmt_forward_types {'
+    echo 'use std::fmt;'
+    echo '#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]'
+    sed -n '/^pub enum Level {/,/^}/p' "$src/log/src/lib.rs"
+    echo '#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]'
+    sed -n '/^pub enum LevelFilter {/,/^}/p' "$src/log/src/lib.rs"
+    sed -n '/^static LOG_LEVEL_NAMES/p' "$src/log/src/lib.rs"
+    echo 'impl Level { pub fn as_str(&self) -> &'"'"'static str { LOG_LEVEL_NAMES[*self as usize] } }'
+    echo 'impl LevelFilter { pub fn as_str(&self) -> &'"'"'static str { LOG_LEVEL_NAMES[*self as usize] } }'
+    sed -n '/^impl fmt::Display for Level {/,/^}/p' "$src/log/src/lib.rs"
+    sed -n '/^impl fmt::Display for LevelFilter {/,/^}/p' "$src/log/src/lib.rs"
+    echo 'pub enum RegexError { Syntax(String), CompiledTooBig(usize) }'
+    sed -n '/^impl core::fmt::Display for Error {/,/^}/p' "$rx/src/error.rs" | sed 's/impl core::fmt::Display for Error/impl core::fmt::Display for RegexError/; s/Error::Syntax/RegexError::Syntax/g; s/Error::CompiledTooBig/RegexError::CompiledTooBig/g'
+    sed -n '/^enum DecoderError {/,/^}/p' "$img/codecs/ico/decoder.rs" | grep -v '^    ///' | sed 's/^enum DecoderError/pub enum IcoDecoderError/; s/format: IcoEntryImageFormat/format: super::image_types::IcoEntryImageFormat/'
+    sed -n '/^impl fmt::Display for DecoderError {/,/^}/p' "$img/codecs/ico/decoder.rs" | sed 's/impl fmt::Display for DecoderError/impl fmt::Display for IcoDecoderError/; s/DecoderError::/IcoDecoderError::/g'
+    echo '}'
+  }
   echo 'pub mod itertools_debug {'
   echo 'use std::fmt;'
   sed -n '/^macro_rules! debug_fmt_fields/,/^}/p' "$src/itertools/src/impl_macros.rs"

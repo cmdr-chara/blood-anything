@@ -243,3 +243,110 @@ pub fn f_fwd(n: i32) -> u32 { hash(&format!("{:>8}", F(n % 100))) }
                 report["verified_symbols"], ["d_wide", "s_wide", "d_nowidth", "char_width"]
             )
             self.assertIsNotNone(todos["f_fwd"], "forwarding implementations stay TODO")
+
+    def test_forward_pad_and_debug_shapes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "fwd.rs"
+            port = Path(temporary) / "port"
+            source.write_text(r"""
+use std::fmt;
+pub struct Code(pub i32);
+impl fmt::Display for Code {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+pub enum Level { Info, Warn }
+impl Level {
+    fn as_str(&self) -> &'static str {
+        match self { Level::Info => "INFO", Level::Warn => "WARN" }
+    }
+}
+impl fmt::Display for Level {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.pad(self.as_str())
+    }
+}
+#[derive(Debug)]
+pub struct Opt { pub x: Option<u32>, pub t: (u8, bool) }
+#[derive(Debug)]
+pub enum Kind { Unit, Tup(u32, bool), Str { x: u8, y: u8 } }
+#[derive(Debug)]
+pub struct Big { pub a: u32, pub b: u32, pub c: u32, pub d: u32, pub e: u32, pub f: u32 }
+fn hash(s: &str) -> u32 {
+    let mut h = 7u32;
+    for b in s.bytes() { h = h.wrapping_mul(31).wrapping_add(b as u32); }
+    h
+}
+pub fn fwd_int(n: i32) -> u32 { hash(&format!("{}", Code(n % 1000))) }
+pub fn pad_plain(n: i32) -> u32 { hash(&format!("{}", if n % 2 == 0 { Level::Info } else { Level::Warn })) }
+pub fn pad_spec(n: i32) -> u32 { hash(&format!("{:>6}", Level::Info)) + (n as u32 & 1) }
+pub fn opt_dbg(n: i32) -> u32 {
+    let v = if n % 2 == 0 { Opt { x: Some((n % 90) as u32), t: (3u8, true) } } else { Opt { x: None, t: (255u8, false) } };
+    hash(&format!("{:?}", v))
+}
+pub fn enum_dbg(n: i32) -> u32 {
+    let v = match n % 3 { 0 => Kind::Tup((n % 50) as u32, true), 1 => Kind::Str { x: 1, y: 2 }, _ => Kind::Unit };
+    hash(&format!("{:?}", v))
+}
+pub fn big_dbg(n: i32) -> u32 {
+    hash(&format!("{:?}", Big { a: 1, b: 2, c: 3, d: 4, e: 5, f: (n % 99) as u32 }))
+}
+pub struct Shown<T>(T);
+impl fmt::Display for Shown<i32> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.0, f) }
+}
+impl fmt::Display for Shown<bool> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.0, f) }
+}
+pub fn dbg_plain(n: i32) -> u32 { hash(&format!("{}{}", Shown(n), Shown(n > 2))) }
+pub fn pad_sign(n: i32) -> u32 { hash(&format!("{:+}", Level::Warn)) ^ (n as u32) }
+pub struct Pair { a: i32, b: i32 }
+impl fmt::Debug for Pair {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        let v = [self.a, self.b];
+        write!(f, "{} {}", v[0], v[1])
+    }
+}
+pub fn manual_array(n: i32) -> u32 { hash(&format!("{:?}", Pair { a: n, b: 4 })) }
+// Debug quotes text and an inner integer prints the outer sign.
+pub struct Quoted(String);
+impl fmt::Display for Quoted {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.0, f) }
+}
+pub struct QuotedChar(char);
+impl fmt::Display for QuotedChar {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result { fmt::Debug::fmt(&self.0, f) }
+}
+pub fn dbg_text(n: i32) -> u32 { hash(&format!("{}", Quoted(if n > 0 { "x".to_string() } else { "y".to_string() }))) }
+pub fn dbg_char(n: i32) -> u32 { hash(&format!("{}", QuotedChar(if n > 0 { 'x' } else { 'y' }))) }
+pub fn fwd_sign(n: i32) -> u32 { hash(&format!("{:+}", Code(n))) }
+// Spec uses through a forwarding implementation stay TODO: the width
+// would reach the inner integer, which this lowering does not thread.
+pub fn fwd_spec(n: i32) -> u32 { hash(&format!("{:>8}", Code(n % 100))) }
+""")
+            result = subprocess.run(
+                [*CLI, source, port, "--verify", "--edges"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            todos = {item["name"]: item["todo"] for item in report["functions"]}
+            self.assertEqual(
+                report["verified_symbols"],
+                [
+                    "fwd_int",
+                    "pad_plain",
+                    "pad_spec",
+                    "opt_dbg",
+                    "enum_dbg",
+                    "big_dbg",
+                    "dbg_plain",
+                    "pad_sign",
+                    "manual_array",
+                ],
+            )
+            for name in ("dbg_text", "dbg_char", "fwd_sign"):
+                self.assertIsNotNone(todos[name], name)
+            self.assertIsNotNone(todos["fwd_spec"], "forwarded spec uses stay TODO")

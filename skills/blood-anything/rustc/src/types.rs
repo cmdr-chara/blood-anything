@@ -118,6 +118,8 @@ pub struct Types<'tcx> {
     pub helpers: RefCell<BTreeSet<&'static str>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
+    pub external_definitions: RefCell<HashMap<DefId, String>>,
+    pub external_validating: RefCell<HashSet<DefId>>,
     pub tcx: TyCtxt<'tcx>,
     pub names: HashMap<DefId, String>,
     pub implementations: HashMap<DefId, Vec<DefId>>,
@@ -250,7 +252,25 @@ impl<'tcx> Types<'tcx> {
                     return self.cloneable_data_at(args.type_at(0), depth + 1, visiting)
                         && self.cloneable_data_at(args.type_at(1), depth + 1, visiting);
                 }
-                id.is_local()
+                let structural = id.is_local() || self.external_type(id).is_ok();
+                let interior = tcx.is_diagnostic_item(sym::Cell, id)
+                    || matches!(
+                        tcx.def_path_str(id).as_str(),
+                        "core::cell::UnsafeCell"
+                            | "std::cell::UnsafeCell"
+                            | "core::cell::RefCell"
+                            | "std::cell::RefCell"
+                            | "core::cell::SyncUnsafeCell"
+                            | "std::cell::SyncUnsafeCell"
+                    )
+                    || tcx
+                        .def_path_str(id)
+                        .starts_with("core::sync::atomic::Atomic")
+                    || tcx
+                        .def_path_str(id)
+                        .starts_with("std::sync::atomic::Atomic");
+                structural
+                    && !interior
                     && !def.is_union()
                     && !def.has_dtor(tcx)
                     && def.all_fields().all(|field| {
@@ -351,6 +371,111 @@ impl<'tcx> Types<'tcx> {
             .get(&id)
             .cloned()
             .ok_or_else(|| format!("unsupported item {}", self.tcx.def_path_str(id)))
+    }
+
+    fn external_name(&self, id: DefId) -> String {
+        let path = self.tcx.def_path_str(id);
+        let mut name = String::from("Ext_");
+        for c in path.chars() {
+            if c.is_ascii_alphanumeric() {
+                name.push(c);
+            } else {
+                name.push('_');
+            }
+        }
+        name
+    }
+
+    // External type metadata is sufficient for immutable structural data.
+    // Validate the declaration before accepting the type in a signature so an
+    // opaque or recursive external type remains a TODO instead of breaking the
+    // generated package.
+    pub fn external_type(&self, id: DefId) -> Code {
+        let tcx = self.tcx;
+        let builtin = tcx.is_lang_item(id, crate::LangItem::Option)
+            || tcx.is_lang_item(id, crate::LangItem::String)
+            || tcx.is_diagnostic_item(sym::Vec, id)
+            || tcx.is_diagnostic_item(sym::Cell, id)
+            || tcx.is_diagnostic_item(sym::BTreeMap, id)
+            || tcx.adt_def(id).is_phantom_data()
+            || tcx.adt_def(id).is_box();
+        if builtin {
+            return Err(format!("builtin type {}", tcx.def_path_str(id)));
+        }
+        let name = self.external_name(id);
+        if self.external_definitions.borrow().contains_key(&id) {
+            return Ok(name);
+        }
+        if self.names.values().any(|existing| *existing == name)
+            || self
+                .external_definitions
+                .borrow()
+                .keys()
+                .any(|&other| self.external_name(other) == name)
+        {
+            return Err(format!(
+                "external type name collision {name} for {}",
+                tcx.def_path_str(id)
+            ));
+        }
+        if !self.external_validating.borrow_mut().insert(id) {
+            return Err(format!(
+                "recursive external type {}",
+                self.tcx.def_path_str(id)
+            ));
+        }
+        let declaration = self.declaration(id);
+        self.external_validating.borrow_mut().remove(&id);
+        match declaration {
+            Ok(declaration) => {
+                self.external_definitions
+                    .borrow_mut()
+                    .insert(id, declaration);
+                Ok(name)
+            }
+            Err(error) => Err(format!(
+                "external type {}: {error}",
+                self.tcx.def_path_str(id)
+            )),
+        }
+    }
+
+    pub fn external_declarations(&self, used: &str) -> Vec<String> {
+        fn names(text: &str) -> Vec<String> {
+            let mut found = Vec::new();
+            let mut rest = text;
+            while let Some(at) = rest.find("Ext_") {
+                let tail = &rest[at..];
+                let len = tail
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+                    .count();
+                found.push(tail[..len].to_owned());
+                rest = &tail[len..];
+            }
+            found
+        }
+        let declarations = self.external_definitions.borrow();
+        let mut by_name = HashMap::new();
+        for declaration in declarations.values() {
+            if let Some(name) = names(declaration).first() {
+                by_name.insert(name.clone(), declaration.clone());
+            }
+        }
+        let mut pending = names(used);
+        let mut seen = HashSet::new();
+        let mut selected = Vec::new();
+        while let Some(name) = pending.pop() {
+            if !seen.insert(name.clone()) {
+                continue;
+            }
+            if let Some(declaration) = by_name.get(&name) {
+                pending.extend(names(declaration).into_iter().skip(1));
+                selected.push(declaration.clone());
+            }
+        }
+        selected.sort();
+        selected
     }
 
     // Wide values and tuple results (including overflow flags) use pairs.
@@ -560,11 +685,12 @@ impl<'tcx> Types<'tcx> {
                         self.blood(args.type_at(1))?
                     ));
                 }
+                let name = if id.is_local() {
+                    self.name(id)?
+                } else {
+                    self.external_type(id)?
+                };
                 if args.types().next().is_some() {
-                    if !id.is_local() {
-                        return Err(format!("generic type {ty}"));
-                    }
-                    let name = self.name(id)?;
                     let mut params = Vec::new();
                     for arg in args.types() {
                         if arg.walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())) {
@@ -581,7 +707,7 @@ impl<'tcx> Types<'tcx> {
                     }
                     return Ok(format!("{name}<{}>", params.join(", ")));
                 }
-                self.name(id)
+                Ok(name)
             }
             ty::Dynamic(..) => self.name(dynamic(ty).ok_or("auto trait object")?),
             ty::Alias(_, alias)
@@ -743,7 +869,11 @@ impl<'tcx> Types<'tcx> {
 
     pub fn declaration(&self, id: DefId) -> Code {
         let tcx = self.tcx;
-        let name = self.name(id)?;
+        let name = if id.is_local() {
+            self.name(id)?
+        } else {
+            self.external_name(id)
+        };
         if let Some(impls) = self.implementations.get(&id) {
             let variants = impls
                 .iter()
@@ -759,6 +889,12 @@ impl<'tcx> Types<'tcx> {
             return Ok(format!("pub enum {name} {{ {} }}", variants.join(", ")));
         }
         let def = tcx.adt_def(id);
+        if def.is_union() {
+            return Err(format!("union {name}"));
+        }
+        if def.is_enum() && def.variants().is_empty() {
+            return Err(format!("empty enum {name}"));
+        }
         // Rust inserts destructor calls outside the source-level call graph.
         // Prune the type and its dependents until those calls can be lowered.
         if def.has_dtor(tcx) {

@@ -112,6 +112,7 @@ pub struct Lower<'a, 'tcx> {
     loop_depth: usize,
     loop_labels: HashMap<hir::HirId, usize>,
     fmt_target: Option<(hir::HirId, String)>,
+    fmt_lets: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     terminated_blocks: HashSet<hir::HirId>,
 }
 
@@ -279,6 +280,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             loop_depth: 0,
             loop_labels: HashMap::new(),
             fmt_target: None,
+            fmt_lets: Default::default(),
             terminated_blocks: HashSet::new(),
         }
     }
@@ -934,6 +936,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let Some(tail) = b.expr {
             self.fmt_tail(tail, &mut lines)?;
         }
+        self.fmt_lets.clear();
         lines.push(buf);
         Ok(block(&lines))
     }
@@ -1447,6 +1450,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 lines.push(format!("{buf}.push({text})"));
                 Ok(())
             }
+            ty::Adt(def, _)
+                if debug && self.tcx.is_lang_item(def.did(), crate::LangItem::Option) =>
+            {
+                // Option prints through its structure: Some(x) or None.
+                self.fmt_debug_push_typed(buf, ty, value, lines)
+            }
+            ty::Tuple(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Adt(..) if debug => {
                 // A local type with a translated Debug implementation.
                 let text = self.fmt_debug_text(arg)?;
@@ -1490,18 +1500,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if !numeric && !text_kind && !display_adt {
             return Err("fmt spec type".into());
         }
+        let mut pad_impl = false;
         if display_adt {
             // Width, fill and alignment ride on the Formatter object; an
             // implementation writing through write!/write_str never pads.
-            // Without a width the spec is a no-op either way, so the plain
-            // Display text is exact in both cases. Anything else — padding,
-            // forwarding, unknown uses — stays TODO.
-            if spec.width.is_none() || self.fmt_spec_ignored(arg)? {
+            // pad ignores the sign, so without a width its text is plain; a
+            // forward to an integer would print the sign and stays TODO. Anything else — padding,
+            // forwarding, unknown uses — stays TODO, except a whole-body
+            // pad implementation, where the spec pads exactly that text.
+            if spec.width.is_none() && !spec.sign_plus
+                || self.fmt_spec_ignored(arg)?
+                || spec.width.is_none() && self.fmt_pure_pad(arg)?
+            {
                 let text = self.fmt_display_text(arg, value)?;
                 lines.push(format!("{buf}.push({text})"));
                 return Ok(());
             }
-            return Err("fmt spec adt".into());
+            if spec.zero_pad || spec.sign_plus {
+                return Err("fmt spec adt".into());
+            }
+            if !self.fmt_pure_pad(arg)? {
+                return Err("fmt spec adt".into());
+            }
+            pad_impl = true;
         }
         if spec.sign_plus && !numeric {
             return Err("fmt sign type".into());
@@ -1575,10 +1596,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 "std.text.push_char(mut {part}, std.text.Char({value}))"
             ));
         } else if display_adt {
-            // The spec lives on the Formatter; unless the implementation
-            // only writes through the write helpers it is not applied to
-            // the text at all, so nothing may be padded here.
-            return Err("fmt spec adt".into());
+            if !pad_impl {
+                return Err("fmt spec adt".into());
+            }
+            // A whole-body pad implementation pads its own text: the spec
+            // applies to exactly these bytes.
+            let text = self.fmt_display_text(arg, value)?;
+            lines.push(format!("{part}.push({text})"));
         } else {
             lines.push(format!("{part}.push({value})"));
         }
@@ -1656,7 +1680,53 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         arg: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
-        let ty = self.check.expr_ty_adjusted(arg).peel_refs();
+        // The field() chain coerces values to &dyn Debug; the unadjusted
+        // type is the concrete one, whose implementation the dynamic
+        // dispatch selects anyway.
+        let ty = self.check.expr_ty(arg).peel_refs();
+        // Option and tuple values destructure into runtime bindings, so the
+        // recursion below is type-driven; the other cases lower the operand
+        // expression once and recurse the same way.
+        if let ty::Adt(def, args) = ty.kind()
+            && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+        {
+            let text = self.expr(arg)?;
+            let inner_ty = args.type_at(0);
+            let bind = self.unique_local(format!("baFmtOpt{}", arg.hir_id.local_id.as_u32()));
+            let mut inner: Vec<String> = Vec::new();
+            self.fmt_debug_push_typed(buf, inner_ty, bind.clone(), &mut inner)?;
+            let body = inner.join("; ");
+            lines.push(format!(
+                "{{ match {text} {{ .Some({bind}) => {{ {buf}.push(\"Some(\"); {body}; {buf}.push(\")\") }}, .None => {{ {buf}.push(\"None\") }} }} }}"
+            ));
+            return Ok(());
+        }
+        if let ty::Tuple(elements) = ty.kind() {
+            if elements.is_empty() {
+                lines.push(format!("{buf}.push(\"()\")"));
+                return Ok(());
+            }
+            let text = self.expr(arg)?;
+            let names: Vec<String> = (0..elements.len())
+                .map(|index| {
+                    self.unique_local(format!("baFmtTup{index}_{}", arg.hir_id.local_id.as_u32()))
+                })
+                .collect();
+            lines.push(format!("let ({}) = {text}", names.join(", ")));
+            lines.push(format!("{buf}.push(\"(\")"));
+            for (index, (element, name)) in elements.iter().zip(names.iter()).enumerate() {
+                if index > 0 {
+                    lines.push(format!("{buf}.push(\", \")"));
+                }
+                self.fmt_debug_push_typed(buf, element, name.clone(), lines)?;
+            }
+            if elements.len() == 1 {
+                // A one-tuple prints with a trailing comma.
+                lines.push(format!("{buf}.push(\",\")"));
+            }
+            lines.push(format!("{buf}.push(\")\")"));
+            return Ok(());
+        }
         if ty.is_bool() {
             let text = self.expr(arg)?;
             lines.push(format!(
@@ -1689,6 +1759,117 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             _ => Err("fmt debug value".into()),
         }
+    }
+
+    // Type-driven Debug emission over an already-bound value: integers,
+    // bool, char, local implementations and nested Option and tuple shapes.
+    fn fmt_debug_push_typed(
+        &mut self,
+        buf: &str,
+        ty: ty::Ty<'tcx>,
+        value: String,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        if ty.is_bool() {
+            lines.push(format!(
+                "if {value} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }}"
+            ));
+            return Ok(());
+        }
+        if matches!(ty.kind(), ty::Char) {
+            return Err("fmt debug value".into());
+        }
+        match ty.kind() {
+            ty::Uint(..) | ty::Int(..)
+                if !matches!(
+                    ty.kind(),
+                    ty::Uint(rustc_middle::ty::UintTy::U128)
+                        | ty::Int(rustc_middle::ty::IntTy::I128)
+                ) =>
+            {
+                let conv = self.fmt_int_conv(ty, value)?;
+                let push = if matches!(ty.kind(), ty::Int(..)) {
+                    "push_i64"
+                } else {
+                    "push_u64"
+                };
+                lines.push(format!("std.text.{push}(mut {buf}, {conv})"));
+                return Ok(());
+            }
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
+                let inner_ty = args.type_at(0);
+                let bind = self.unique_local(format!("baFmtOptN{}", lines.len()));
+                let mut inner: Vec<String> = Vec::new();
+                self.fmt_debug_push_typed(buf, inner_ty, bind.clone(), &mut inner)?;
+                let body = inner.join("; ");
+                lines.push(format!(
+                    "{{ match {value} {{ .Some({bind}) => {{ {buf}.push(\"Some(\"); {body}; {buf}.push(\")\") }}, .None => {{ {buf}.push(\"None\") }} }} }}"
+                ));
+                return Ok(());
+            }
+            ty::Tuple(elements) if !elements.is_empty() => {
+                let names: Vec<String> = (0..elements.len())
+                    .map(|index| self.unique_local(format!("baFmtTupN{index}_{}", lines.len())))
+                    .collect();
+                lines.push(format!("let ({}) = {value}", names.join(", ")));
+                lines.push(format!("{buf}.push(\"(\")"));
+                for (index, (element, name)) in elements.iter().zip(names.iter()).enumerate() {
+                    if index > 0 {
+                        lines.push(format!("{buf}.push(\", \")"));
+                    }
+                    self.fmt_debug_push_typed(buf, element, name.clone(), lines)?;
+                }
+                if elements.len() == 1 {
+                    lines.push(format!("{buf}.push(\",\")"));
+                }
+                lines.push(format!("{buf}.push(\")\")"));
+                return Ok(());
+            }
+            ty::Adt(..) => {
+                let text = self.fmt_debug_invoke(ty, value)?;
+                lines.push(format!("{buf}.push({text})"));
+                return Ok(());
+            }
+            _ => Err("fmt debug value".into()),
+        }
+    }
+
+    // Invoke the local Debug implementation for a type over an already-bound
+    // value string.
+    fn fmt_debug_invoke(&mut self, ty: ty::Ty<'tcx>, value: String) -> Result<String, String> {
+        let tcx = self.tcx;
+        let tr = tcx.get_diagnostic_item(sym::Debug).ok_or("no Debug")?;
+        let fmt = tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "fmt")
+            .ok_or("no fmt")?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let targs = tcx.mk_args(&[ty.into()]);
+        let instance = ty::Instance::try_resolve(tcx, env, fmt.def_id, targs)
+            .ok()
+            .flatten()
+            .ok_or("fmt debug resolve")?;
+        if !instance.def_id().is_local() {
+            return Err("fmt debug nonlocal".into());
+        }
+        let key = self.call_key(instance.def_id(), instance.args)?;
+        let Some(function) = self.program.functions.get(&key) else {
+            if key.args.is_some() && self.program.functions.contains_key(&Key::original(key.id)) {
+                self.request = Some(key);
+            }
+            return Err(format!("call to {}", tcx.def_path_str(key.id)));
+        };
+        if !function.effects.mutable.is_empty() {
+            return Err("fmt debug effect".into());
+        }
+        self.calls.push(crate::program::Call {
+            target: key,
+            handles_error: false,
+            origins: vec![],
+        });
+        let name = &function.name;
+        Ok(format!("{name}({value})"))
     }
 
     // Invoke the local Debug implementation of a value, like Display: the
@@ -2002,6 +2183,84 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         scan.visit_expr(body.value);
         Ok(scan.uses.iter().all(|u| matches!(u, Use::Write)) && !scan.uses.is_empty())
+    }
+
+    // Is the resolved Display implementation exactly one `f.pad(..)` call?
+    // Then the whole output is the padded piece and a width at the use site
+    // applies to the implementation text as a whole, byte-exact through the
+    // same padding primitives as text.
+    fn fmt_pure_pad(&mut self, arg: &'tcx Expr<'tcx>) -> Result<bool, String> {
+        let tcx = self.tcx;
+        let tr = tcx.get_diagnostic_item(sym::Display).ok_or("no Display")?;
+        let fmt = tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "fmt")
+            .ok_or("no fmt")?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let recv = self.check.expr_ty_adjusted(arg).peel_refs();
+        let targs = tcx.mk_args(&[recv.into()]);
+        let instance = ty::Instance::try_resolve(tcx, env, fmt.def_id, targs)
+            .ok()
+            .flatten()
+            .ok_or("fmt display resolve")?;
+        if !instance.def_id().is_local() {
+            return Err("fmt display nonlocal".into());
+        }
+        let local = instance.def_id().expect_local();
+        let body = tcx.hir_body_owned_by(local);
+        if body.params.len() != 2 {
+            return Ok(false);
+        }
+        let PatKind::Binding(_, target, _, _) = body.params[1].pat.kind else {
+            return Ok(false);
+        };
+        let E::Block(block, None) = body.value.kind else {
+            return Ok(false);
+        };
+        if !block.stmts.is_empty() {
+            return Ok(false);
+        }
+        let Some(mut tail) = block.expr else {
+            return Ok(false);
+        };
+        loop {
+            match tail.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => tail = inner,
+                _ => break,
+            }
+        }
+        let E::MethodCall(_, receiver, [_piece], _) = tail.kind else {
+            return Ok(false);
+        };
+        // The receiver nodes belong to the implementation body, so they
+        // resolve through its own typeck results, not the use site's.
+        let icheck = tcx.typeck(local);
+        let is_pad = icheck
+            .type_dependent_def(tail.hir_id)
+            .is_some_and(|(_, id)| tcx.item_name(id).as_str() == "pad");
+        if !is_pad {
+            return Ok(false);
+        }
+        let mut target_use = false;
+        let mut cursor = receiver;
+        loop {
+            match cursor.kind {
+                E::Path(ref path) => {
+                    target_use = matches!(
+                        icheck.qpath_res(path, cursor.hir_id),
+                        Res::Local(id) if id == target
+                    );
+                    break;
+                }
+                E::DropTemps(inner)
+                | E::Use(inner, _)
+                | E::Unary(UnOp::Deref, inner)
+                | E::AddrOf(_, _, inner) => cursor = inner,
+                _ => break,
+            }
+        }
+        Ok(target_use)
     }
 
     fn fmt_display_text(&mut self, arg: &'tcx Expr<'tcx>, value: String) -> Result<String, String> {
@@ -2902,6 +3161,47 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             match stmt.kind {
                 StmtKind::Let(local) => {
                     let ty = self.check.pat_ty(local.pat);
+                    // The long-record derive binds the field names and
+                    // values arrays before the finish call. The elements are
+                    // literals and borrow-of-place chains without effects,
+                    // so substituting the arrays at their single use is
+                    // exact; a borrow binding is not representable.
+                    if self.fmt_target.is_some()
+                        && self
+                            .tcx
+                            .impl_of_assoc(self.id)
+                            .is_some_and(|imp| self.tcx.is_automatically_derived(imp))
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, id, _, None) =
+                            local.pat.kind
+                    {
+                        let mut inner = init;
+                        while let E::AddrOf(_, _, next) = inner.kind {
+                            inner = next;
+                        }
+                        if let E::Array(elements) = inner.kind
+                            && elements.iter().all(|element| {
+                                // Only literals and borrow-of-place chains:
+                                // nothing with effects, so the substitution
+                                // cannot reorder observable evaluation.
+                                let mut cursor = element;
+                                loop {
+                                    match cursor.kind {
+                                        E::Lit(..) => break true,
+                                        E::AddrOf(_, _, next)
+                                        | E::DropTemps(next)
+                                        | E::Use(next, _) => cursor = next,
+                                        E::Field(next, _) => cursor = next,
+                                        E::Path(..) => break true,
+                                        _ => break false,
+                                    }
+                                }
+                            })
+                        {
+                            self.fmt_lets.insert(id, init);
+                            continue;
+                        }
+                    }
                     // assert_eq!/assert_ne! construct a panic-only AssertKind
                     // payload. The panic call is lowered to a trap without its
                     // diagnostic payload, so this binding is dead in Blood.
@@ -3280,7 +3580,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let ty = self.check.expr_ty(e);
         if let ty::Adt(def, args) = ty.kind()
-            && def.did().is_local()
+            && (def.did().is_local() || self.program.types.external_type(def.did()).is_ok())
             && args.types().next().is_some()
             && self.program.types.is_copy(ty)
         {

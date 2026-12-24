@@ -803,6 +803,8 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         helpers: Default::default(),
         opaque_fields: Default::default(),
         projections: Default::default(),
+        external_definitions: Default::default(),
+        external_validating: Default::default(),
         implementations: HashMap::new(),
     };
     let ids: Vec<_> = tcx
@@ -1212,5 +1214,18 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     {
         definitions.insert(0, program.types.declaration(ordering).unwrap());
     }
+    let used_external = format!(
+        "{}
+{}",
+        definitions.join("\n"),
+        items
+            .iter()
+            .chain(&derived)
+            .filter(|item| item["todo"].is_null())
+            .filter_map(|item| item["code"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
+    definitions.extend(program.types.external_declarations(&used_external));
     json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics})
 }

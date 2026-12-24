@@ -11,6 +11,7 @@ use libm::support::Round;
 mod hexparse;
 #[path = "hill_cipher.rs"]
 mod hill_extract;
+mod typed_external;
 mod size_hint;
 use size_hint::SizeHint;
 
@@ -4846,6 +4847,7 @@ fn main() {
             typed_kernels::itertools();
             typed_asserts::itertools();
             typed_traits::itertools_constructor_defaults();
+            typed_external::itertools();
         }
         Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
@@ -4888,6 +4890,7 @@ fn main() {
             println!("}}");
             typed_searches::imageproc();
             typed_traits::imageproc_trait_defaults();
+            typed_external::imageproc();
             for (x, y, w, h) in [(0, 0, 1, 1), (-4, 2, 5, 7), (3, -3, 8, 1)] {
                 let rect = imageproc::rect::Rect::at(x, y).of_size(w, h);
                 println!("test \"rectangle {x} {y}\" {{");
@@ -4913,6 +4916,7 @@ fn main() {
             imageproc_borrow_snapshots();
         }
         Some("image") => {
+            typed_fmt::forward_image_ico();
             typed_fmt::debug_image_errors();
             typed_fmt::image();
             typed_fmt::debug_image();
@@ -4932,12 +4936,15 @@ fn main() {
             typed_kernels::image();
             typed_searches::image();
             typed_patterns::image();
+            typed_external::image();
         }
         Some("regex") => {
+            typed_fmt::forward_regex();
             byte_search();
             regex_matches();
         }
         Some("Rust") => {
+            typed_external::rust();
             typed_floats::algorithms();
             typed_kernels::algorithms();
             typed_searches::algorithms();
@@ -5044,6 +5051,7 @@ fn main() {
             typed_traits::libm_trait_defaults();
         }
         Some("log") => {
+            typed_fmt::forward_pad_log();
             typed_fmt::debug_log();
             levels();
             log_kvs_forwarding();

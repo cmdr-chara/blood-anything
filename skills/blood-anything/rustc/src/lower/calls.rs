@@ -825,8 +825,132 @@ impl<'tcx> Lower<'_, 'tcx> {
                     self.fmt_emit(&buf, &tokens, ctors, values, &mut lines)?;
                     return Ok(block(&lines));
                 }
+                // Long records lower to one call carrying the field names
+                // and values as arrays: debug_struct_fields_finish(f,
+                // "Name", &["a", ..], &[&self.a, ..]).
+                n if (n == "debug_struct_fields_finish" || n == "debug_tuple_fields_finish")
+                    && let [type_name, names, values] = rest =>
+                {
+                    let type_name = match type_name.kind {
+                        E::Lit(lit) if let LitKind::Str(sym, ..) = lit.node => {
+                            sym.as_str().to_string()
+                        }
+                        _ => return Err("fmt debug type name".into()),
+                    };
+                    let resolve_array = |mut x: &'tcx Expr<'tcx>| -> &'tcx Expr<'tcx> {
+                        loop {
+                            match x.kind {
+                                E::AddrOf(_, _, next) => x = next,
+                                E::Path(ref path) => {
+                                    if let Res::Local(id) = self.check.qpath_res(path, x.hir_id)
+                                        && let Some(init) = self.fmt_lets.get(&id)
+                                    {
+                                        x = init;
+                                        continue;
+                                    }
+                                    return x;
+                                }
+                                _ => return x,
+                            }
+                        }
+                    };
+                    let inner_names = resolve_array(names);
+                    let inner_values = resolve_array(values);
+                    let (E::Array(name_exprs), E::Array(value_exprs)) =
+                        (inner_names.kind, inner_values.kind)
+                    else {
+                        return Err("fmt debug fields shape".into());
+                    };
+                    if name_exprs.len() != value_exprs.len() {
+                        return Err("fmt debug fields len".into());
+                    }
+                    let tuple = n == "debug_tuple_fields_finish";
+                    let mut fields: Vec<(Option<String>, &'tcx Expr<'tcx>)> = Vec::new();
+                    for (name_expr, value_expr) in name_exprs.iter().zip(value_exprs.iter()) {
+                        let field_name = match name_expr.kind {
+                            E::Lit(lit) if let LitKind::Str(sym, ..) = lit.node => {
+                                sym.as_str().to_string()
+                            }
+                            _ => return Err("fmt debug field name".into()),
+                        };
+                        fields.push((if tuple { None } else { Some(field_name) }, value_expr));
+                    }
+                    let mut lines = Vec::new();
+                    self.fmt_debug_record(&buf, &type_name, tuple, &fields, &mut lines)?;
+                    return Ok(block(&lines));
+                }
                 _ => (),
             }
+        }
+        // UFCS forwards `fmt::Display::fmt(&x, f)` arrive as plain calls:
+        // the inner text lands in the same append-only buffer.
+        if self.fmt_buffer().is_some()
+            && tcx.item_name(id).as_str() == "fmt"
+            && let [receiver, formatter] = args
+            && self.fmt_param_use(formatter)
+            && tcx.trait_of_assoc(id).is_some_and(|tr| {
+                tcx.is_diagnostic_item(sym::Display, tr) || tcx.is_diagnostic_item(sym::Debug, tr)
+            })
+        {
+            let buf = self.fmt_buffer().unwrap();
+            let recv_ty = self.check.expr_ty_adjusted(receiver).peel_refs();
+            let numeric = matches!(recv_ty.kind(), ty::Uint(..) | ty::Int(..))
+                && !matches!(
+                    recv_ty.kind(),
+                    ty::Uint(rustc_middle::ty::UintTy::U128)
+                        | ty::Int(rustc_middle::ty::IntTy::I128)
+                );
+            let is_text = recv_ty.is_str()
+                || matches!(recv_ty.kind(), ty::Adt(def, _) if tcx.is_lang_item(def.did(), crate::LangItem::String))
+                || matches!(recv_ty.kind(), ty::Bool | ty::Char);
+            // Primitives and text write their plain text: exact whenever
+            // the hole carries no spec, because a forward is not a write
+            // use and any spec use of the outer type stays TODO.
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let targs = tcx.mk_args(&[recv_ty.into()]);
+            let instance = ty::Instance::try_resolve(tcx, env, id, targs)
+                .ok()
+                .flatten()
+                .ok_or("fmt forward resolve")?;
+            let target = instance.def_id();
+            let types = instance.args;
+            if target.is_local() && !numeric && !is_text {
+                let write = self.invoke(self.call_key(target, types)?, &[receiver], None)?;
+                return Ok(format!("{{ {buf}.push({write}) }}"));
+            }
+            // Debug quotes and escapes text, unlike Display.
+            if is_text
+                && !recv_ty.is_bool()
+                && tcx
+                    .trait_of_assoc(id)
+                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr))
+            {
+                return Err("fmt debug text forward".into());
+            }
+            let value = self.expr(receiver)?;
+            if numeric {
+                let conv = self.fmt_int_conv(recv_ty, value)?;
+                let push = if matches!(recv_ty.kind(), ty::Int(..)) {
+                    "push_i64"
+                } else {
+                    "push_u64"
+                };
+                return Ok(format!("{{ std.text.{push}(mut {buf}, {conv}) }}"));
+            }
+            if matches!(recv_ty.kind(), ty::Bool) {
+                return Ok(format!(
+                    "{{ if {value} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }} }}"
+                ));
+            }
+            if matches!(recv_ty.kind(), ty::Char) {
+                return Ok(format!(
+                    "{{ std.text.push_char(mut {buf}, std.text.Char({value})) }}"
+                ));
+            }
+            if is_text {
+                return Ok(format!("{{ {buf}.push({value}) }}"));
+            }
+            return Err("fmt forward".into());
         }
         // The derive emits the debug record helpers as plain calls with the
         // formatter as the first argument.
@@ -1244,6 +1368,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return self.expr(arg);
             }
             if tcx.is_diagnostic_item(sym::Cell, def.did())
+                && matches!(self.check.expr_ty(e).kind(), ty::Adt(_, cell_args) if cell_args.type_at(0).is_primitive())
                 && let [x] = args
             {
                 return self.expr(x);
@@ -1871,6 +1996,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "{{ std.text.push_char(mut {buf}, std.text.Char({c})) }}"
                 ));
             }
+            if name == "pad"
+                && let [piece] = args
+            {
+                // pad applies the formatter spec to the piece; with no spec
+                // it is the plain text. Spec uses of the outer type stay
+                // TODO because the scan does not classify pad as a write.
+                let piece = self.expr(piece)?;
+                return Ok(format!("{{ {buf}.push({piece}) }}"));
+            }
             return Err("fmt formatter method".into());
         }
         if let Some(buf) = self.fmt_buffer()
@@ -1887,6 +2021,42 @@ impl<'tcx> Lower<'_, 'tcx> {
             if target.is_local() {
                 let write = self.invoke(self.call_key(target, types)?, &[receiver], None)?;
                 return Ok(format!("{{ {buf}.push({write}) }}"));
+            }
+            // Forwarding into an integer, bool, char or text receiver writes
+            // the plain text of the value. Exact whenever the hole carries
+            // no spec; a spec use of the outer type stays TODO because the
+            // scan does not classify a forward as a write.
+            let recv_ty = self.check.expr_ty_adjusted(receiver).peel_refs();
+            let numeric = matches!(recv_ty.kind(), ty::Uint(..) | ty::Int(..))
+                && !matches!(
+                    recv_ty.kind(),
+                    ty::Uint(rustc_middle::ty::UintTy::U128)
+                        | ty::Int(rustc_middle::ty::IntTy::I128)
+                );
+            let value = self.expr(receiver)?;
+            if numeric {
+                let conv = self.fmt_int_conv(recv_ty, value)?;
+                let push = if matches!(recv_ty.kind(), ty::Int(..)) {
+                    "push_i64"
+                } else {
+                    "push_u64"
+                };
+                return Ok(format!("{{ std.text.{push}(mut {buf}, {conv}) }}"));
+            }
+            if matches!(recv_ty.kind(), ty::Bool) {
+                return Ok(format!(
+                    "{{ if {value} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }} }}"
+                ));
+            }
+            if matches!(recv_ty.kind(), ty::Char) {
+                return Ok(format!(
+                    "{{ std.text.push_char(mut {buf}, std.text.Char({value})) }}"
+                ));
+            }
+            if recv_ty.is_str()
+                || matches!(recv_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+            {
+                return Ok(format!("{{ {buf}.push({value}) }}"));
             }
             return Err("fmt forward".into());
         }
@@ -2150,7 +2320,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("{}.{name}()", self.capture_result(receiver)?));
         }
         let is = |sym| adt.is_some_and(|id| tcx.is_diagnostic_item(sym, id));
-        if is(sym::Cell) {
+        let primitive_cell = matches!(ty.kind(), ty::Adt(def, cell_args)
+            if tcx.is_diagnostic_item(sym::Cell, def.did()) && cell_args.type_at(0).is_primitive());
+        if primitive_cell {
             match (name, args) {
                 ("get", []) => return self.expr(receiver),
                 ("set", [value]) => {

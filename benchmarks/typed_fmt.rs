@@ -399,3 +399,104 @@ pub fn debug_image_errors() {
     writeln!(out, "}}").unwrap();
     print!("{out}");
 }
+pub fn forward_pad_log() {
+    let mut out = String::new();
+    use fmt_forward_types::{Level, LevelFilter};
+    writeln!(out, "test \"fmt forward pad log byte exact\" {{").unwrap();
+    for (name, text) in [
+        ("Error", format!("{}", Level::Error)),
+        ("Warn", format!("{}", Level::Warn)),
+        ("Info", format!("{}", Level::Info)),
+        ("Debug", format!("{}", Level::Debug)),
+        ("Trace", format!("{}", Level::Trace)),
+    ] {
+        writeln!(out, "    assert Level_fmt(Level.{name}) == \"{}\"", esc(&text)).unwrap();
+    }
+    for (name, text) in [
+        ("Off", format!("{}", LevelFilter::Off)),
+        ("Error", format!("{}", LevelFilter::Error)),
+        ("Info", format!("{}", LevelFilter::Info)),
+        ("Trace", format!("{}", LevelFilter::Trace)),
+    ] {
+        writeln!(out, "    assert LevelFilter_fmt(LevelFilter.{name}) == \"{}\"", esc(&text)).unwrap();
+    }
+    writeln!(out, "}}").unwrap();
+    print!("{out}");
+}
+
+pub fn forward_regex() {
+    let mut out = String::new();
+    use fmt_forward_types::RegexError;
+    writeln!(out, "test \"fmt forward regex byte exact\" {{").unwrap();
+    for (construct, text) in [
+        (
+            "CompiledTooBig { field0: 18446744073709551615u64 }".to_string(),
+            format!("{}", RegexError::CompiledTooBig(usize::MAX)),
+        ),
+        (
+            "CompiledTooBig { field0: 0u64 }".to_string(),
+            format!("{}", RegexError::CompiledTooBig(0)),
+        ),
+        (
+            "Syntax { field0: \"unclosed group near 3\".clone() }".to_string(),
+            format!("{}", RegexError::Syntax("unclosed group near 3".to_string())),
+        ),
+        (
+            "Syntax { field0: \"\".clone() }".to_string(),
+            format!("{}", RegexError::Syntax(String::new())),
+        ),
+    ] {
+        writeln!(out, "    assert error__Error_fmt(Error.{}) == \"{}\"", construct, esc(&text)).unwrap();
+    }
+    writeln!(out, "}}").unwrap();
+    print!("{out}");
+}
+
+pub fn forward_image_ico() {
+    let mut out = String::new();
+    use fmt_forward_types::IcoDecoderError;
+    use image_types::IcoEntryImageFormat;
+    writeln!(out, "test \"fmt forward image ico byte exact\" {{").unwrap();
+    let mut cases: Vec<(String, String)> = vec![
+        ("NoEntries".to_string(), format!("{}", IcoDecoderError::NoEntries)),
+        (
+            "IcoEntryTooManyPlanesOrHotspot".to_string(),
+            format!("{}", IcoDecoderError::IcoEntryTooManyPlanesOrHotspot),
+        ),
+        (
+            "IcoEntryTooManyBitsPerPixelOrHotspot".to_string(),
+            format!("{}", IcoDecoderError::IcoEntryTooManyBitsPerPixelOrHotspot),
+        ),
+        ("PngShorterThanHeader".to_string(), format!("{}", IcoDecoderError::PngShorterThanHeader)),
+        ("PngNotRgba".to_string(), format!("{}", IcoDecoderError::PngNotRgba)),
+        ("InvalidDataSize".to_string(), format!("{}", IcoDecoderError::InvalidDataSize)),
+    ];
+    for (format, entry, image) in [
+        (IcoEntryImageFormat::Png, (0u16, 0u16), (0u32, 0u32)),
+        (IcoEntryImageFormat::Bmp, (65535u16, 1u16), (4294967295u32, 7u32)),
+    ] {
+        let fname = match format {
+            IcoEntryImageFormat::Png => "Png",
+            _ => "Bmp",
+        };
+        let err = IcoDecoderError::ImageEntryDimensionMismatch { format, entry, image };
+        cases.push((
+            format!(
+                "ImageEntryDimensionMismatch {{ format: IcoEntryImageFormat.{}, entry: ({}u16, {}u16), image: ({}u32, {}u32) }}",
+                fname, entry.0, entry.1, image.0, image.1
+            ),
+            format!("{}", err),
+        ));
+    }
+    for (construct, text) in cases {
+        writeln!(
+            out,
+            "    assert codecs__ico__decoder__DecoderError_fmt(DecoderError_3.{}) == \"{}\"",
+            construct,
+            esc(&text)
+        )
+        .unwrap();
+    }
+    writeln!(out, "}}").unwrap();
+    print!("{out}");
+}
