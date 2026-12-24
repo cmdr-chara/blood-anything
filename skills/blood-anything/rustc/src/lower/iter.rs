@@ -362,7 +362,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.tcx.is_lang_item(id, crate::LangItem::RangeFull)
     }
 
-    fn slice_source(&mut self, x: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+    pub(super) fn slice_source(&mut self, x: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
         let mut base = x;
         while let E::AddrOf(_, _, inner) = base.kind {
             base = inner;
@@ -1462,6 +1462,45 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
+        // for chunk in base.as_chunks::<N>().0 iterates the floor(len/N)
+        // leading arrays. The chunk is copied elementwise in order before
+        // the body, exactly the read a shared reference would observe; the
+        // remainder elements are never visited, matching as_chunks.
+        if let E::Field(as_chunks, index) = source.kind
+            && index.as_str() == "0"
+            && let E::MethodCall(_, base, [], _) = as_chunks.kind
+            && let Some(id) = self.check.type_dependent_def_id(as_chunks.hir_id)
+            && self.tcx.item_name(id).as_str() == "as_chunks"
+            && self.tcx.crate_name(id.krate).as_str() == "core"
+            && let ty::Slice(item) = self.check.expr_ty(source).peel_refs().kind()
+            && let ty::Array(elem, len) = item.kind()
+            && (elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char())
+            && let Some(count) = crate::types::array_len(self.tcx, *len)
+            && count <= 64
+        {
+            let suffix = head.hir_id.local_id.as_u32();
+            let src = self.unique_local(format!("baChunksSrc{suffix}"));
+            let total = self.unique_local(format!("baChunksLen{suffix}"));
+            let at = self.unique_local(format!("baChunksAt{suffix}"));
+            let array_ty = self.ty(*item)?;
+            let elements: Vec<String> = (0..count)
+                .map(|i| format!("{src}[{at} * {count} + {i}].clone()"))
+                .collect();
+            setup.push(format!("let {src} = {}", self.expr(base)?));
+            setup.push(format!("let {total}: u64 = {src}.len() / {count}"));
+            setup.push(format!("let {at}: u64 = 0"));
+            steps.push(format!(
+                "let {binder}: {array_ty} = [{}]",
+                elements.join(", ")
+            ));
+            // Advance before the body so continue cannot skip the update.
+            steps.push(format!("{at} = {at} + 1"));
+            self.bind_pattern(field.pat, &binder, &mut steps)?;
+            let body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
+            steps.push(body);
+            setup.push(format!("while {at} < {total} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         if let E::MethodCall(_, range, args, _) = source.kind
             && let Some(id) = self.check.type_dependent_def_id(source.hir_id)
             && self
@@ -1535,6 +1574,39 @@ impl<'tcx> Lower<'_, 'tcx> {
             // Step first, so continue cannot repeat an element.
             let body = [format!("{index} -= 1"), self.expr(some.body)?];
             setup.push(format!("while {index} > 0 {}", block(&body)));
+            return Ok(block(&setup));
+        }
+        // for (i, word) in place.iter_mut().enumerate() writes through each
+        // element with its index. The index is the blood loop variable, so
+        // continue cannot repeat or skip an element, and len is read once
+        // before the loop, exactly the borrow Rust holds for the iteration.
+        if let E::MethodCall(enumerate, inner, [], _) = source.kind
+            && enumerate.ident.name.as_str() == "enumerate"
+            && let E::MethodCall(iter, place, [], _) = inner.kind
+            && iter.ident.name.as_str() == "iter_mut"
+            && [source, inner].iter().all(|x| {
+                self.check
+                    .type_dependent_def_id(x.hir_id)
+                    .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
+            })
+            && let ty = self.check.expr_ty(place).peel_refs()
+            && (ty.is_array()
+                || ty.is_slice()
+                || ty
+                    .ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+            && let PatKind::Tuple([index_pat, value], dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+            && let PatKind::Binding(hir::BindingMode::NONE, index_key, _, None) = index_pat.kind
+            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = value.kind
+            && let Some(place) = self.exclusive_place(place, &mut setup)?
+        {
+            let len = self.unique_local(format!("baEnumLen{}", source.hir_id.local_id.as_u32()));
+            setup.push(format!("let {len}: u64 = {place}.len()"));
+            self.bindings.insert(index_key, binder.clone());
+            self.bindings.insert(key, format!("{place}[{binder}]"));
+            steps.push(self.expr(some.body)?);
+            setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
             return Ok(block(&setup));
         }
         if let E::MethodCall(zip, left, [right], _) = source.kind

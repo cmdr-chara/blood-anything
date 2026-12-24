@@ -133,6 +133,35 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("let {y}: {rhs_ty} = {}", self.expr(rhs)?));
         }
         let result = match (name, args) {
+            ("to_be_bytes" | "to_le_bytes" | "to_ne_bytes", []) => {
+                // The byte order of to_ne_bytes is the target's. Blood
+                // compiles to little-endian machines, matching the Rust
+                // targets this translation is verified against.
+                let bits = format!("baByteBits{suffix}");
+                let conversion = if integer.is_signed() {
+                    format!("{x}.to_{unsigned}()")
+                } else {
+                    x.clone()
+                };
+                lines.push(format!("let {bits}: {unsigned} = {conversion}"));
+                let count = (width / 8) as usize;
+                let big_endian = name == "to_be_bytes";
+                let bytes: Vec<String> = (0..count)
+                    .map(|i| {
+                        let shift = if big_endian {
+                            width as usize - 8 - 8 * i
+                        } else {
+                            8 * i
+                        };
+                        if width == 8 {
+                            bits.clone()
+                        } else {
+                            format!("(({bits} >> {shift}) & 255{unsigned}).to_u8()")
+                        }
+                    })
+                    .collect();
+                format!("[{}]", bytes.join(", "))
+            }
             ("swap_bytes", []) if integer.is_signed() => {
                 format!("{x}.to_{unsigned}().swap_bytes().to_{ty}()")
             }

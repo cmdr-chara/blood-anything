@@ -1,0 +1,263 @@
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class StdBytes(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def translate(self, source, output, *flags):
+        subprocess.run([*CLI, source, output, *flags], check=True)
+        report = json.loads((output / "translation.json").read_text())
+        return report, {item["name"]: item for item in report["functions"]}
+
+    def test_byte_shapes_verify(self):
+        source = self.root / "bytes.rs"
+        source.write_text("""
+pub fn to_be(seed: u64) -> u64 {
+    let x = (seed as u32).wrapping_mul(2654435761);
+    let b = x.to_be_bytes();
+    let y = x.to_le_bytes();
+    let mut h = 0u64;
+    let mut i = 0usize;
+    while i < 4 {
+        h = h.wrapping_mul(31).wrapping_add(b[i] as u64).wrapping_add(y[i] as u64);
+        i += 1;
+    }
+    h
+}
+pub fn from_be(seed: u64) -> u64 {
+    let x = (seed as u32).wrapping_mul(2246822519);
+    let bytes = x.to_be_bytes();
+    let back = u32::from_be_bytes(bytes);
+    let le = u32::from_le_bytes(x.to_le_bytes());
+    (back.wrapping_add(le)) as u64
+}
+pub fn signed_bytes(seed: u64) -> u64 {
+    let x = (seed as i32).wrapping_mul(-204522331);
+    let b = x.to_be_bytes();
+    let back = i32::from_be_bytes(b);
+    (back.wrapping_sub(x)) as u64
+}
+pub fn extend_check(seed: u64) -> u64 {
+    let n = (seed % 5) as u32;
+    let mut v = vec![1u32, 2];
+    let extra = [n, 7, 8, 9];
+    v.extend_from_slice(&extra);
+    v.extend_from_slice(&v.clone()[..2].to_vec());
+    v.iter().fold(0u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))
+}
+pub fn try_into_check(seed: u64) -> u64 {
+    let chunk = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let i = (seed % 2) as usize;
+    let arr: [u8; 4] = chunk[4 * i..4 * i + 4].try_into().unwrap();
+    arr.iter().fold(0u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))
+}
+pub fn untyped_literal_fill(seed: u64) -> u64 {
+    let mut v = vec![0u32; 6];
+    let x = if seed % 2 == 0 { 9 } else { 4 };
+    v[1..4].fill(x);
+    v.iter().fold(0u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))
+}
+pub fn chunks_loop(seed: u64) -> u64 {
+    let n = ((seed % 3) as usize) * 64 + 64;
+    let mut data = vec![0u8; 200];
+    let mut i = 0usize;
+    while i < 200 {
+        data[i] = (i % 256) as u8;
+        i += 1;
+    }
+    let mut h = 0u64;
+    for chunk in data[..n].as_chunks::<64>().0 {
+        h = h.wrapping_mul(31).wrapping_add(chunk[0] as u64).wrapping_add(chunk[63] as u64);
+    }
+    h
+}
+pub fn enum_iter_mut(seed: u64) -> u64 {
+    let mut m = [0u32; 16];
+    for (i, word) in m.iter_mut().enumerate() {
+        *word = (i as u32).wrapping_mul(seed as u32);
+    }
+    m.iter().fold(0u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))
+}
+""")
+        output = self.root / "bytes-out"
+        subprocess.run(
+            [*CLI, source, output, "--verify", "--edges", "--count", "40"],
+            check=True,
+        )
+        report = json.loads((output / "translation.json").read_text())
+        self.assertEqual(
+            sorted(report["verified_symbols"]),
+            sorted([
+                "to_be", "from_be", "signed_bytes", "extend_check",
+                "try_into_check", "untyped_literal_fill", "chunks_loop", "enum_iter_mut",
+            ]),
+        )
+
+    def test_extend_non_scalar_stays_todo(self):
+        source = self.root / "neg.rs"
+        source.write_text("""
+pub fn extend_strings(seed: u64) -> u64 {
+    let mut v: Vec<String> = vec!["a".to_string()];
+    let extra = ["b".to_string()];
+    v.extend_from_slice(&extra);
+    v.len() as u64
+}
+""")
+        _, functions = self.translate(source, self.root / "neg-out")
+        self.assertEqual(
+            functions["extend_strings"]["todo"], "extend_from_slice element"
+        )
+
+    def test_try_into_non_array_stays_todo(self):
+        source = self.root / "neg2.rs"
+        source.write_text("""
+pub fn try_vec(seed: u64) -> u64 {
+    let chunk = [1u8, 2, 3, 4];
+    let v: Vec<u8> = chunk[..].try_into().unwrap();
+    v.len() as u64 + seed
+}
+""")
+        _, functions = self.translate(source, self.root / "neg2-out")
+        todo = functions["try_vec"]["todo"]
+        self.assertTrue(
+            "try_into" in todo or "unwrap" in todo or "Result" in todo,
+            todo,
+        )
+
+    def test_result_map_stays_todo(self):
+        source = self.root / "neg3.rs"
+        source.write_text("""
+fn fallible(x: u32) -> Result<u32, String> {
+    if x > 100 { return Err("big".to_string()); }
+    Ok(x)
+}
+pub fn map_stored(seed: u64) -> u64 {
+    let r = fallible((seed % 200) as u32).map(|v| v + 1);
+    match r {
+        Ok(v) => v as u64,
+        Err(_) => 0,
+    }
+}
+pub fn and_then_stays(seed: u64) -> u64 {
+    let r = fallible((seed % 200) as u32).and_then(|v| Ok(v + 1));
+    match r {
+        Ok(v) => v as u64,
+        Err(_) => 0,
+    }
+}
+""")
+        _, functions = self.translate(source, self.root / "neg3-out")
+        for name in ("map_stored", "and_then_stays"):
+            todo = functions[name]["todo"]
+            self.assertIsNotNone(todo, name)
+
+    def test_try_into_length_panics_like_rust(self):
+        # In Rust, try_into on a slice whose length is not N panics inside
+        # the conversion, after the slice expression is evaluated. The blood
+        # lowering asserts the same length equality before any element copy.
+        source = self.root / "panic.rs"
+        source.write_text("""
+pub fn try_short(seed: u64) -> u64 {
+    let chunk = [1u8, 2, 3, 4, 5];
+    let end = (seed % 3) as usize + 2;
+    let arr: [u8; 4] = chunk[..end].try_into().unwrap();
+    arr[0] as u64
+}
+""")
+        output = self.root / "panic-out"
+        subprocess.run([*CLI, source, output], check=True)
+        report = json.loads((output / "translation.json").read_text())
+        functions = {item["name"]: item for item in report["functions"]}
+        self.assertIsNone(functions["try_short"]["todo"])
+        port = (output / "port.blood").read_text()
+        self.assertIn("assert", port)
+        self.assertIn(".len() == 4", port)
+
+    def test_review_edges_verify(self):
+        source = self.root / "edges.rs"
+        source.write_text("""
+pub struct H { pub n: i32 }
+impl Clone for H { fn clone(&self) -> H { H { n: self.n.wrapping_add(1) } } }
+fn fallible(x: i32) -> Result<i32, i32> { if x > 0 { Ok(x) } else { Err(x) } }
+fn read(v: &Vec<H>, k: i32) -> i32 { v[0].n.wrapping_add(k) }
+pub fn full_range(seed: u64) -> u64 {
+    let v = seed.to_be_bytes().to_vec();
+    u64::from_be_bytes(v[..].try_into().unwrap())
+}
+pub fn reused_source(seed: u64) -> u64 {
+    let b = seed.to_le_bytes().to_vec();
+    let mut a = vec![1u8];
+    a.extend_from_slice(&b);
+    a.extend_from_slice(&b[..]);
+    (a.len() * 100 + b.len()) as u64 + a[9] as u64
+}
+pub fn passing_never_clones(seed: u64) -> u64 {
+    let v = vec![H { n: seed as i32 }];
+    read(&v, read(&v, 1)) as u64
+}
+pub fn callback_order(seed: u64) -> u64 {
+    let mut k = seed as i32;
+    let r = fallible({ k = k.wrapping_add(1); k }).unwrap_or_else(|e| e.wrapping_add(k));
+    r as u64
+}
+""")
+        report, _ = self.translate(
+            source, self.root / "edges-out", "--verify", "--edges", "--count", "40"
+        )
+        self.assertEqual(
+            sorted(report["verified_symbols"]),
+            ["callback_order", "full_range", "passing_never_clones", "reused_source"],
+        )
+
+    def test_unsupported_clones_and_results_stay_todo(self):
+        source = self.root / "todo.rs"
+        source.write_text("""
+#[derive(Clone)]
+pub struct Part { pub x: u32 }
+pub struct H { pub n: i32 }
+impl Clone for H { fn clone(&self) -> H { H { n: self.n + 1 } } }
+#[derive(Clone)]
+pub struct Wrap { pub h: H }
+fn fallible(x: i32) -> Result<i32, i32> { if x > 0 { Ok(x) } else { Err(x) } }
+pub fn clone_local(p: &Part) -> u64 { let q = p.clone(); q.x as u64 }
+pub fn handwritten_in_vec(n: i32) -> i32 { let v = vec![H { n }]; v.clone()[0].n }
+pub fn handwritten_nested(n: i32) -> i32 { let v = vec![vec![Wrap { h: H { n } }]]; v.clone()[0][0].h.n }
+pub fn mapped(n: i32) -> Result<i32, i32> { fallible(n).map(|x| x / 2) }
+pub fn mapped_error(n: i32) -> Result<i32, i32> { let x = fallible(n).map_err(|x| x / 2)?; Ok(x) }
+""")
+        _, functions = self.translate(source, self.root / "todo-out")
+        self.assertEqual(functions["clone_local"]["todo"], "clone of a local aggregate")
+        for name in ("handwritten_in_vec", "handwritten_nested"):
+            self.assertEqual(
+                functions[name]["todo"], "clone of a type with a handwritten Clone impl"
+            )
+        for name in ("mapped", "mapped_error"):
+            self.assertIsNotNone(functions[name]["todo"], name)
+
+
+if __name__ == "__main__":
+    unittest.main()

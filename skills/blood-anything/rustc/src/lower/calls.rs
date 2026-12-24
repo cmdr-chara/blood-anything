@@ -506,6 +506,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && matches!(arg.kind, E::Path(_) | E::Field(..))
             {
                 value = format!("move {value}");
+            } else if !function.owned.contains(&index) && {
+                let mut inner = arg;
+                while let E::AddrOf(_, _, next) | E::Use(next, _) | E::DropTemps(next) = inner.kind
+                {
+                    inner = next;
+                }
+                matches!(inner.kind, E::Path(_) | E::Field(..))
+            } {
+                // Blood passes read-only aggregates by value, so the call
+                // moves a binding that Rust only borrows. Cloning the deep
+                // immutable snapshot preserves every later read exactly;
+                // interior mutability is excluded by cloneable_data.
+                let peeled = self.check.expr_ty_adjusted(arg).peel_refs();
+                if matches!(peeled.kind(), ty::Adt(..) | ty::Tuple(..))
+                    && !peeled.is_ref()
+                    && !self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        peeled,
+                    )
+                    && self.program.types.cloneable_data(peeled)
+                {
+                    value = format!("({value}).clone()");
+                }
             }
             values.push(value);
         }
@@ -1304,6 +1327,57 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.text_conversion(id, arg, self.check.expr_ty(e))
         {
             return Ok(format!("({}).clone()", self.expr(arg)?));
+        }
+        // u32::from_be_bytes and friends combine the array bytes in order.
+        // The ne spelling follows the little-endian target, as with
+        // to_ne_bytes. A short or long array cannot exist in Rust's type
+        // system, so no length check is needed: the type is exactly [u8; N].
+        if let [arg] = args
+            && !id.is_local()
+            && matches!(
+                tcx.item_name(id).as_str(),
+                "from_be_bytes" | "from_le_bytes" | "from_ne_bytes"
+            )
+            && let Some(imp) = tcx.impl_of_assoc(id)
+            && matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: false })
+            && let integer = tcx.type_of(imp).instantiate_identity().skip_normalization()
+            && integer.is_integral()
+            && !wide_int(integer)
+        {
+            let width = integer.int_size_and_signed(tcx).0.bits() as usize;
+            let count = width / 8;
+            let unsigned = format!("u{width}");
+            let ty = self.ty(integer)?;
+            let suffix = e.hir_id.local_id.as_u32();
+            let held = self.unique_local(format!("baFromBytes{suffix}"));
+            let array_ty = format!("[u8; {count}]");
+            let big_endian = tcx.item_name(id).as_str() == "from_be_bytes";
+            let mut parts = Vec::new();
+            for i in 0..count {
+                let shift = if big_endian { width - 8 - 8 * i } else { 8 * i };
+                let element = if width == 8 {
+                    format!("{held}[{i}]")
+                } else {
+                    format!("{held}[{i}].to_{unsigned}()")
+                };
+                if width == 8 {
+                    parts.push(element);
+                } else {
+                    parts.push(format!("({element} << {shift})"));
+                }
+            }
+            let combined = parts.join(" | ");
+            let value = if integer.is_signed() {
+                format!("({combined}).to_{ty}()")
+            } else if width == 8 {
+                combined
+            } else {
+                format!("({combined})")
+            };
+            return Ok(block(&[
+                format!("let {held}: {array_ty} = {}", self.expr(arg)?),
+                value,
+            ]));
         }
         if let [receiver, operands @ ..] = args
             && let Some(integer) = self.integer_impl(id)
@@ -2355,6 +2429,58 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
+        // Clone::clone on representable data. A handwritten local impl is
+        // user code with its own effects, so it is invoked as a function.
+        // A derived impl clones field by field; when no type in the tree
+        // has a handwritten Clone, that recursion is exactly Blood's deep
+        // structural clone.
+        if name == "clone"
+            && args.is_empty()
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Clone))
+            && self.check.expr_ty(receiver).peel_refs() == ty
+        {
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let instance = ty::Instance::try_resolve(tcx, env, id, tcx.mk_args(&[ty.into()]))
+                .ok()
+                .flatten();
+            if let Some(instance) = instance
+                && instance.def_id().is_local()
+                && tcx
+                    .impl_of_assoc(instance.def_id())
+                    .is_some_and(|imp| !tcx.is_automatically_derived(imp))
+            {
+                return self.invoke_instantiated(
+                    self.call_key(instance.def_id(), instance.args)?,
+                    &[receiver],
+                    None,
+                    Some(instance.args),
+                );
+            }
+            // Local aggregate clones are only structural when the value
+            // cannot be a match payload moved more than once: Blood rejects
+            // moving a non-Copy payload binding twice, and the read params
+            // erase Rust's shared borrows. Containers copy their elements
+            // in place, so their structural clone stays exact.
+            let local_aggregate = matches!(ty.kind(), ty::Adt(def, _)
+                if def.did().is_local()
+                    && !self.tcx.is_lang_item(def.did(), LangItem::Option)
+                    && !tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()));
+            if local_aggregate {
+                // Blood rejects moving a non-Copy match payload twice, and
+                // read-only aggregate params erase Rust's shared borrows, so
+                // a structural clone of a local aggregate can produce invalid
+                // Blood in bodies the typecheck cannot predict here.
+                return Err("clone of a local aggregate".into());
+            }
+            if self.program.types.cloneable_data(ty)
+                && !self.handwritten_clone_in_tree(ty, id, 0, &mut Vec::new())
+            {
+                return Ok(format!("({}).clone()", self.expr(receiver)?));
+            }
+            return Err("clone of a type with a handwritten Clone impl".into());
+        }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
         if target.is_local() {
             return self.invoke_instantiated(
@@ -2464,6 +2590,67 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!(
                     "if {value} < {lo} {{ {lo} }} else if {value} > {hi} {{ {hi} }} else {{ {value} }}"
                 ),
+            ]));
+        }
+        // Result::unwrap_or_else with an inline closure. The receiver is
+        // captured first, so its effects happen once before the match. map,
+        // map_err, and_then and or_else produce a Result value, which has no
+        // Blood expression, and stay TODO.
+        if name == "unwrap_or_else"
+            && let [callback] = args
+            && let Some((payload, error)) = result_parts(tcx, ty)
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "core"
+        {
+            let representable = |ty: Ty<'tcx>| {
+                self.program.types.cloneable_data(ty) || ty.is_primitive() || ty.is_str()
+            };
+            if !representable(payload) || !representable(error) {
+                return Err("non-cloneable or borrowed Result callback".into());
+            }
+            let captured = self.capture_result(receiver)?;
+            let suffix = e.hir_id.local_id.as_u32();
+            let subject = self.unique_local(format!("baResult{suffix}"));
+            let value = self.unique_local(format!("baValue{suffix}"));
+            let failed = self.unique_local(format!("baError{suffix}"));
+            let mut lines = vec![format!("let {subject} = {captured}")];
+            let body = self.closure(callback, &[&format!("{failed}.value")], &mut lines)?;
+            lines.push(format!(
+                "match {subject} {{ .Ok({value}) => {value}, .Err({failed}) => {body} }}"
+            ));
+            return Ok(block(&lines));
+        }
+        // <[u8; N] as TryFrom<&[u8]>> copies the elements; try_into errors
+        // unless the slice length is exactly N. Unwrap on that conversion
+        // is a length assert followed by an in-order elementwise copy. The
+        // slice is materialized first, so its own bounds panics precede the
+        // length check exactly as in Rust.
+        if name == "unwrap"
+            && args.is_empty()
+            && let E::MethodCall(conv, conv_receiver, [], _) = receiver.kind
+            && conv.ident.name.as_str() == "try_into"
+            && let Some((payload, _)) = result_parts(tcx, ty)
+            && let ty::Array(elem, len) = payload.kind()
+            && (elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char())
+            && let Some(count) = crate::types::array_len(tcx, *len)
+            && count <= 64
+        {
+            let source_ty = self.check.expr_ty(conv_receiver).peel_refs();
+            if !matches!(source_ty.kind(), ty::Slice(_) | ty::Array(..)) {
+                return Err("try_into array source".into());
+            }
+            let source = match self.slice_source(conv_receiver)? {
+                Some(source) => source,
+                None => self.expr(conv_receiver)?,
+            };
+            let suffix = e.hir_id.local_id.as_u32();
+            let held = self.unique_local(format!("baTrySlice{suffix}"));
+            let elements: Vec<String> =
+                (0..count).map(|i| format!("{held}[{i}].clone()")).collect();
+            return Ok(block(&[
+                format!("let {held} = {source}"),
+                format!("assert {held}.len() == {count}"),
+                format!("[{}]", elements.join(", ")),
             ]));
         }
         // Result::unwrap/expect are exact through the existing Option
@@ -3111,6 +3298,52 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push("()".into());
             return Ok(block(&lines));
         }
+        // extend_from_slice appends a clone of each source element in
+        // order. Scalar clones are bitwise; the receiver place is resolved
+        // before the source argument, matching Rust's evaluation order.
+        // Borrow checking already forbids the source aliasing the vector.
+        if name == "extend_from_slice"
+            && let [source] = args
+            && !id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+        {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            let elem = match receiver_ty.kind() {
+                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                    params.type_at(0)
+                }
+                _ => return Err("extend_from_slice receiver".into()),
+            };
+            if (!elem.is_numeric() && !elem.is_bool() && !elem.is_char()) || wide_int(elem) {
+                return Err("extend_from_slice element".into());
+            }
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("extend_from_slice of a non-place".into());
+            };
+            let mut source_expr = source;
+            while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) =
+                source_expr.kind
+            {
+                source_expr = inner;
+            }
+            if let E::Index(base, index, _) = source_expr.kind
+                && self.range_full(index)
+            {
+                source_expr = base;
+            }
+            let suffix = e.hir_id.local_id.as_u32();
+            let src = self.unique_local(format!("baExtendSrc{suffix}"));
+            let at = self.unique_local(format!("baExtendAt{suffix}"));
+            lines.push(format!("let {src} = {}", self.expr(source_expr)?));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {src}.len() {{ {place}.push({src}[{at}].clone()); {at} = {at} + 1 }}"
+            ));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
         // slice::fill with a scalar: Clone of a scalar copies bitwise, and
         // the value is evaluated once before any write, as in Rust.
         if name == "fill"
@@ -3676,6 +3909,65 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("std.text.push(mut {recv}, {value})"));
         }
         Ok(block(&lines))
+    }
+}
+
+impl<'tcx> Lower<'_, 'tcx> {
+    // True when any type in the tree has a handwritten local Clone impl.
+    // Derived impls recurse into their fields, so only leaf handwritten
+    // impls distinguish a deep structural copy from user code. Non-local
+    // types use their library impls, which for the representable container
+    // shapes are structural copies of cloneable contents.
+    fn handwritten_clone_in_tree(
+        &self,
+        value: Ty<'tcx>,
+        clone_method: DefId,
+        depth: u32,
+        visiting: &mut Vec<Ty<'tcx>>,
+    ) -> bool {
+        if depth > 64 || visiting.contains(&value) {
+            return false;
+        }
+        visiting.push(value);
+        let result = (|lower: &Self, visiting: &mut Vec<Ty<'tcx>>| {
+            let tcx = lower.tcx;
+            let mut scan = |ty: Ty<'tcx>, visiting: &mut Vec<Ty<'tcx>>| {
+                lower.handwritten_clone_in_tree(ty, clone_method, depth + 1, visiting)
+            };
+            match value.kind() {
+                ty::Tuple(fields) => fields.iter().any(|f| scan(f, visiting)),
+                ty::Array(inner, _) | ty::Slice(inner) => scan(*inner, visiting),
+                ty::Ref(_, inner, _) => scan(*inner, visiting),
+                ty::Adt(def, args) => {
+                    if def.did().is_local() {
+                        let env = ty::TypingEnv::post_analysis(tcx, lower.id);
+                        let targs = tcx.mk_args(&[value.into()]);
+                        if let Ok(Some(instance)) =
+                            ty::Instance::try_resolve(tcx, env, clone_method, targs)
+                            && instance.def_id().is_local()
+                            && tcx
+                                .impl_of_assoc(instance.def_id())
+                                .is_some_and(|imp| !tcx.is_automatically_derived(imp))
+                        {
+                            return true;
+                        }
+                    }
+                    // A container such as Vec<T> reaches T only through raw
+                    // pointers, so its arguments are scanned as well.
+                    args.types().any(|arg| scan(arg, visiting))
+                        || def.all_fields().any(|field| {
+                            let field_ty = tcx
+                                .type_of(field.did)
+                                .instantiate(tcx, args)
+                                .skip_normalization();
+                            scan(field_ty, visiting)
+                        })
+                }
+                _ => false,
+            }
+        })(self, visiting);
+        visiting.pop();
+        result
     }
 }
 

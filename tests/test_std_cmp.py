@@ -56,6 +56,45 @@ CASES = {
     "sha1schedule_probe.rs": (["schedule_check"], "sha1 schedule (w[..16].copy_from_slice)"),
     "grundy_probe.rs": (["grundy_check"], "calculate_grundy_number (sort_unstable)"),
     "dutch_probe.rs": (["dutch_check"], "dutch_national_flag_sort (slice::swap)"),
+    "sha2_probe.rs": (["sha_check"], "sha256/sha224 full chain (pad, compress, hash, digests)"),
+    "md5_probe.rs": (["md5_check"], "md5 full chain (pad, compress, iter_mut enumerate)"),
+    "clone_probe.rs": (
+        ["clone_handwritten", "clone_vec"],
+        "Clone::clone handwritten invoked, Vec clone (local aggregates TODO)",
+    ),
+    "unwrap_or_else_probe.rs": (
+        ["unwrap_or_else_check"],
+        "Result::unwrap_or_else with inline closure on the error",
+    ),
+    "sha512_probe.rs": (["sha512c_check"], "sha512_compress (K64 verbatim)"),
+    "sha1_probe.rs": (["pad_check", "parse_check"], "sha1 pad/parse_block"),
+    "aes_probe.rs": (
+        ["rot_word_check", "sub_word_check", "word_bytes_check"],
+        "aes rot_word/sub_word/word_to_bytes (SBOX verbatim)",
+    ),
+    "bmp_header_probe.rs": (
+        ["bitfields_check", "icc_check"],
+        "ParsedBitfields::parse and ParsedIccProfile::parse",
+    ),
+    "tga_probe.rs": (["expand_check"], "expand_rgb15_to_rgb24"),
+    "gif_blend_probe.rs": (["blend_check"], "blend_and_dispose_pixel (scaffold Rgba/DisposalMethod)"),
+    "bits_probe.rs": (["bitarray_check"], "Bits64::to_bitarray"),
+    "minmax_probe.rs": (["into_option_check"], "MinMaxResult::into_option"),
+    "intersperse_probe.rs": (["generate_check"], "IntersperseElementSimple::generate"),
+    "imagebuffer_probe.rs": (
+        ["imagebuffer_clone_check"],
+        "ImageBuffer clone handwritten (scaffold Pixel/CicpRgb)",
+    ),
+    "edge_probe.rs": (
+        [
+            "pass_check",
+            "extend_edge_check",
+            "iter_mut_edge_check",
+            "iter_mut_return_check",
+            "unwrap_mutate_check",
+        ],
+        "edge checks: clone-on-pass order/handwritten, extend zero/self, iter_mut break/continue/return, unwrap_or_else outer mutation",
+    ),
 }
 
 

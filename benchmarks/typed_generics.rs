@@ -5109,6 +5109,23 @@ fn comparison_results() {
     }
 }
 
+fn digests() {
+    use the_algorithms_rust::hashing::{md5, sha224, sha256};
+    println!("test \"complete digests\" {{");
+    // Lengths around the padding and block boundaries.
+    for (case, len) in [0usize, 1, 3, 55, 56, 57, 63, 64, 65, 119, 120, 128, 200]
+        .into_iter()
+        .enumerate()
+    {
+        let message: Vec<u8> = (0..len).map(|i| (i * 37 + len) as u8).collect();
+        println!("    let message{case}: Vec<u8> = {message:?}");
+        println!("    assert md5(message{case}) == {:?}", md5(&message));
+        println!("    assert sha224(message{case}) == {:?}", sha224(&message));
+        println!("    assert sha256(message{case}) == {:?}", sha256(&message));
+    }
+    println!("}}\n");
+}
+
 fn checked_algorithms() {
     use the_algorithms_rust::ciphers::theoretical_rot13;
     use the_algorithms_rust::math::{
@@ -5344,6 +5361,7 @@ fn main() {
             regex_matches();
         }
         Some("Rust") => {
+            digests();
             typed_external::rust();
             typed_missing::rust();
             typed_traits::rust_generic_counting_sort();

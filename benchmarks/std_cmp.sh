@@ -36,6 +36,40 @@
 #   sha1schedule_probe.rs  Rust/src/hashing/sha1.rs         fn schedule verbatim
 #   grundy_probe.rs     Rust/src/math/sprague_grundy_theorem.rs  calculate_grundy_number verbatim
 #   dutch_probe.rs      Rust/src/sorting/dutch_national_flag_sort.rs  verbatim incl. Colors
+#   sha2_probe.rs       Rust/src/hashing/sha2.rs          SHA-256/224 section verbatim (consts,
+#                                                       pad, compress, hash, sha256, sha224)
+#   md5_probe.rs        Rust/src/hashing/md5.rs           consts + md5 verbatim (fmt parts dropped)
+#   clone_probe.rs      hand-shaped: derived Clone struct, handwritten Clone impl, Vec clone
+#   unwrap_or_else_probe.rs  hand-shaped: fallible fn + unwrap_or_else inline closure
+#   sha512_probe.rs     Rust/src/hashing/sha2.rs          const K64 + fn sha512_compress verbatim
+#   sha1_probe.rs       Rust/src/hashing/sha1.rs          consts + fn pad + fn parse_block verbatim
+#   aes_probe.rs        Rust/src/ciphers/aes.rs           type aliases, SBOX/INV_SBOX, enum AesMode,
+#                                                       fn sub_word/sub_bytes/bytes_to_word/
+#                                                       word_to_bytes/rot_word verbatim
+#   bmp_header_probe.rs image/src/codecs/bmp/decoder.rs  ParsedBitfields and ParsedIccProfile verbatim
+#   tga_probe.rs        image/src/codecs/tga/decoder.rs   fn expand_rgb15_to_rgb24 verbatim
+#   gif_blend_probe.rs  image/src/codecs/gif.rs           fn blend_and_dispose_pixel verbatim;
+#                                                       scaffold Rgba tuple struct and DisposalMethod
+#                       enum mirror the crate definitions field-by-field/variant-by-variant
+#   bits_probe.rs       imageproc/src/image_hash/bits.rs  struct Bits64 + impl verbatim
+#                                                       (pub(super) widened to pub: private visibility
+#                                                       is not part of the compared body)
+#   minmax_probe.rs     itertools/src/minmax.rs           enum MinMaxResult + impl into_option verbatim
+#   intersperse_probe.rs  itertools/src/intersperse.rs    trait + struct + impl generate verbatim
+#   imagebuffer_probe.rs  image/src/images/buffer.rs      impl Clone verbatim over scaffold
+#                       Pixel/CicpRgb/ImageBuffer with identical field names and shapes
+#   edge_probe.rs       hand-shaped edge checks: clone-on-pass ordering and handwritten
+#                       Clone non-invocation, extend_from_slice zero-length and cloned-source,
+#                       iter_mut().enumerate() on Vec with break/continue/return,
+#                       unwrap_or_else closure mutating an outer variable
+#   multiprod_probe.rs  itertools multi_product MultiProductIter::new verbatim: TRANSLATES
+#                       but is not runtime-compared, because instantiating it needs iterator
+#                       values, which stay out of scope by design
+#
+# Not compared, with reasons:
+#   - MultiProductIter::new: see multiprod_probe.rs above.
+#   - Rows::clone (image): clones a ChunksExact iterator field; iterators as values
+#     are out of scope, so no probe can exercise the body.
 #
 # Scaffolding deviations from the crate context, all outside the compared bodies:
 #   - salsa probe renames nothing: each cipher probe is a separate file so the
@@ -56,6 +90,26 @@ export BLOOD_CC=/home/ubuntu/clang-lld
 status=0
 for probe in "$repo"/benchmarks/std_cmp/*_probe.rs; do
   name=$(basename "$probe" .rs)
+  # multiprod documents a body that translates but cannot be runtime-compared
+  # (instantiating it needs iterator values, out of scope by design).
+  if [ "$name" = multiprod_probe ]; then
+    out="$work/$name-out"
+    rm -rf "$out"
+    if python3 "$repo/skills/blood-anything/scripts/ba.py" translate "$probe" "$out" --rustc >/dev/null 2>&1       && python3 - "$out" <<'EOF'
+import json, sys
+d = json.load(open(sys.argv[1] + '/translation.json'))
+new = [f for f in d.get('functions', []) if f['name'] == 'MultiProductIter_I__new']
+assert new and not new[0].get('todo'), 'MultiProductIter::new must stay translated'
+print('multiprod_probe: translates (not runtime-compared, see header)')
+EOF
+    then
+      continue
+    else
+      echo "multiprod_probe: TRANSLATION CHECK FAILED"
+      status=1
+      continue
+    fi
+  fi
   out="$work/$name-out"
   rm -rf "$out"
   if python3 "$repo/skills/blood-anything/scripts/ba.py" translate "$probe" "$out" --rustc --verify --edges --count 40 >/dev/null 2>&1; then
