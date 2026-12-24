@@ -2615,6 +2615,180 @@ fn pixel_borrows() {
     }
 }
 
+fn kth_factor_slice_get() {
+    println!("test \"kth factor checked slice access\" {{");
+    for (n, k) in [(1, 1), (4, 4), (7, 2), (12, 3), (950, 5), (12, 7)] {
+        println!(
+            "    assert kth_factor({n}, {k}) == {}",
+            the_algorithms_rust::number_theory::kth_factor(n, k)
+        );
+    }
+    println!("}}");
+}
+
+fn json_digit_first() {
+    println!("test \"json first digit byte\" {{");
+    for input in ["", "0", "9abc", "x9", "é9"] {
+        println!(
+            "    assert starts_with_digit({input:?}) == {}",
+            starts_with_digit(input)
+        );
+    }
+    println!("}}");
+}
+
+fn pnm_optional_snapshots() {
+    use image::codecs::pnm::{
+        ArbitraryHeader, ArbitraryTuplType, BitmapHeader, GraymapHeader, PixmapHeader, PnmDecoder,
+        PnmHeader, SampleEncoding,
+    };
+    println!("test \"PNM optional bitmap snapshot\" {{");
+    let bitmap = BitmapHeader {
+        encoding: SampleEncoding::Binary,
+        height: 3,
+        width: 5,
+    };
+    let header = PnmHeader::from(bitmap);
+    println!("    let bitmap = BitmapHeader {{ encoding: .Binary, height: 3, width: 5 }}");
+    println!("    let header = codecs__pnm__header__PnmHeader_from(bitmap)");
+    println!(
+        "    assert match codecs__pnm__header__PnmHeader_as_bitmap(header) {{ .Some(h) => h.width == {} && h.height == {}, _ => false }}",
+        header.as_bitmap().unwrap().width,
+        header.as_bitmap().unwrap().height
+    );
+    println!("    assert codecs__pnm__header__PnmHeader_as_graymap(header).is_none()");
+    println!("    assert codecs__pnm__header__PnmHeader_as_pixmap(header).is_none()");
+    println!("    assert codecs__pnm__header__PnmHeader_as_arbitrary(header).is_none()");
+    println!("}}");
+
+    println!("test \"PNM optional graymap snapshot\" {{");
+    let graymap = GraymapHeader {
+        encoding: SampleEncoding::Ascii,
+        height: 4,
+        width: 6,
+        maxwhite: 255,
+    };
+    let header = PnmHeader::from(graymap);
+    println!(
+        "    let graymap = GraymapHeader {{ encoding: .Ascii, height: 4, width: 6, maxwhite: 255 }}"
+    );
+    println!("    let header = codecs__pnm__header__PnmHeader_from_2(graymap)");
+    println!(
+        "    assert match codecs__pnm__header__PnmHeader_as_graymap(header) {{ .Some(h) => h.width == {} && h.height == {} && h.maxwhite == {}, _ => false }}",
+        header.as_graymap().unwrap().width,
+        header.as_graymap().unwrap().height,
+        header.as_graymap().unwrap().maxwhite
+    );
+    println!("    assert codecs__pnm__header__PnmHeader_as_bitmap(header).is_none()");
+    println!("}}");
+
+    println!("test \"PNM optional pixmap snapshot\" {{");
+    let pixmap = PixmapHeader {
+        encoding: SampleEncoding::Binary,
+        height: 2,
+        width: 7,
+        maxval: 1023,
+    };
+    let header = PnmHeader::from(pixmap);
+    println!(
+        "    let pixmap = PixmapHeader {{ encoding: .Binary, height: 2, width: 7, maxval: 1023 }}"
+    );
+    println!("    let header = codecs__pnm__header__PnmHeader_from_3(pixmap)");
+    println!(
+        "    assert match codecs__pnm__header__PnmHeader_as_pixmap(header) {{ .Some(h) => h.width == {} && h.height == {} && h.maxval == {}, _ => false }}",
+        header.as_pixmap().unwrap().width,
+        header.as_pixmap().unwrap().height,
+        header.as_pixmap().unwrap().maxval
+    );
+    println!("    assert codecs__pnm__header__PnmHeader_as_graymap(header).is_none()");
+    println!("}}");
+
+    println!("test \"PNM optional arbitrary snapshot\" {{");
+    let arbitrary = ArbitraryHeader {
+        height: 8,
+        width: 9,
+        depth: 1,
+        maxval: 4095,
+        tupltype: Some(ArbitraryTuplType::Grayscale),
+    };
+    let header = PnmHeader::from(arbitrary);
+    println!(
+        "    let arbitrary = ArbitraryHeader {{ height: 8, width: 9, depth: 1, maxval: 4095, tupltype: Option<ArbitraryTuplType>.Some(ArbitraryTuplType.Grayscale) }}"
+    );
+    println!("    let header = codecs__pnm__header__PnmHeader_from_4(move arbitrary)");
+    println!(
+        "    assert match codecs__pnm__header__PnmHeader_as_arbitrary(header) {{ .Some(h) => h.width == {} && h.height == {} && h.depth == {} && h.maxval == {} && h.tupltype.is_some(), _ => false }}",
+        header.as_arbitrary().unwrap().width,
+        header.as_arbitrary().unwrap().height,
+        header.as_arbitrary().unwrap().depth,
+        header.as_arbitrary().unwrap().maxval
+    );
+    println!("    assert codecs__pnm__header__PnmHeader_as_pixmap(header).is_none()");
+    println!("}}");
+
+    println!("test \"PNM decoder header snapshot\" {{");
+    let encoded = b"P5\n4 3\n255\n";
+    let decoder = PnmDecoder::new(&encoded[..]).unwrap();
+    let expected = decoder.header();
+    println!("    let bytes: Vec<u8> = {:?}", encoded.to_vec());
+    println!(
+        "    let graymap = GraymapHeader {{ encoding: .Binary, height: 3, width: 4, maxwhite: 255 }}"
+    );
+    println!("    let header = codecs__pnm__header__PnmHeader_from_2(graymap)");
+    println!(
+        "    let decoder = PnmDecoder<[u8]> {{ reader: bytes, header: header, tuple: .GrayU8 }}"
+    );
+    println!("    let got = codecs__pnm__decoder__PnmDecoder_R__header(decoder)");
+    println!(
+        "    assert match got.decoded {{ .Graymap {{ field0: h }} => h.width == {} && h.height == {} && h.maxwhite == {}, _ => false }}",
+        expected.width(),
+        expected.height(),
+        expected.maximal_sample()
+    );
+    println!("}}");
+}
+
+fn view_flat_snapshots() {
+    use image::{FlatSamples, Rgb};
+    let data = [1u8, 2, 3, 4, 5, 6];
+    let layout = image::flat::SampleLayout::row_major_packed(3, 2, 1);
+    let mut flat = FlatSamples {
+        samples: data,
+        layout,
+        color_hint: None,
+    };
+    println!("test \"View flat descriptor snapshots\" {{");
+    println!(
+        "    let layout = SampleLayout {{ channels: 3, channel_stride: 1, width: 2, width_stride: 3, height: 1, height_stride: {} }}",
+        layout.height_stride
+    );
+    println!(
+        "    let flat = FlatSamples_2<[u8; 6]> {{ samples: {data:?}, layout: layout, color_hint: .None }}"
+    );
+    for name in ["View", "ViewMut"] {
+        let descriptor = if name == "View" {
+            let view = flat.as_view::<Rgb<u8>>().unwrap();
+            (view.flat().layout, view.flat().samples.as_ref().to_vec())
+        } else {
+            let view = flat.as_view_mut::<Rgb<u8>>().unwrap();
+            (view.flat().layout, view.flat().samples.as_ref().to_vec())
+        };
+        println!(
+            "    let v{name} = {name}<[u8; 6], Rgb<u8>> {{ inner: flat.clone(), phantom: () }}"
+        );
+        println!("    let got{name} = images__flat__{name}_Buffer__P__flat(v{name})");
+        let l = descriptor.0;
+        println!(
+            "    assert got{name}.layout.width == {} && got{name}.layout.height == {} && got{name}.layout.channels == {}",
+            l.width, l.height, l.channels
+        );
+        for (i, value) in descriptor.1.iter().enumerate() {
+            println!("    assert got{name}.samples[{i}] == {value}");
+        }
+    }
+    println!("}}");
+}
+
 fn regex_matches() {
     let string_re = regex::Regex::new("α+").unwrap();
     let bytes_re = regex::bytes::Regex::new("α+").unwrap();
@@ -3242,6 +3416,8 @@ fn main() {
             colors();
             pixel_borrows();
             image_private_borrow_snapshots();
+            pnm_optional_snapshots();
+            view_flat_snapshots();
             typed_errors::image_errors::compare();
             typed_traits::image();
             typed_floats::image();
@@ -3272,6 +3448,7 @@ fn main() {
             schedules();
             text_byte_views();
             rust_borrow_snapshots();
+            kth_factor_slice_get();
         }
         Some("libm") => {
             integers();
@@ -3288,6 +3465,7 @@ fn main() {
             typed_kernels::json();
             typed_patterns::json();
             json_reader_snapshots();
+            json_digit_first();
             for shift in [0, 4] {
                 println!("test \"hex table shift {shift}\" {{");
                 println!(

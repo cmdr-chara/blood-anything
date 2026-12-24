@@ -879,13 +879,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             ("find", [f]) => {
                 let found = self.check.expr_ty(e);
-                if !self.plain_copy_data(found) || self.program.types.borrowed(found) {
+                let snapshot = self.program.types.snapshot_output(found);
+                if !snapshot && (!self.plain_copy_data(found) || self.program.types.borrowed(found))
+                {
                     return Err("find item".into());
                 }
                 let test = self.closure(f, &[&item], &mut captures)?;
+                let value = if snapshot {
+                    format!("({item}).clone()")
+                } else {
+                    item.clone()
+                };
                 (
                     ".None".into(),
-                    format!("if {test} {{\n    {acc} = .Some({item})\n    break\n}}"),
+                    format!("if {test} {{\n    {acc} = .Some({value})\n    break\n}}"),
                 )
             }
             ("nth", [count]) => {

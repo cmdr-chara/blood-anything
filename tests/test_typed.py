@@ -162,7 +162,7 @@ pub fn edited(v: &mut Vec<L>) -> i64 { let w = &v[0].n; let n = *w; v[0].n = 9; 
         port = self.root / "port"
         _, functions = self.translate(source, port)
         for name, function in functions.items():
-            self.assertEqual(bool(function["todo"]), name in {"moved", "edited"}, name)
+            self.assertIsNone(function["todo"], name)
         # Expected values come from running the same Rust source.
         (port / "pieces_test.blood").write_text("""namespace baport
 test "splitting text" {
@@ -174,6 +174,7 @@ test "splitting text" {
     assert sizes(" ab\\u{3000}c ") == 63 && pieces(" ab\\u{3000}c ") == 1118
     let v: Vec<L> = [L { words: [1, 2, 3], n: 4 }]
     assert words(v, 0) == 5
+    assert moved(v, 0) == 5 && edited(mut v) == 4 && v[0].n == 9
 }
 """)
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
@@ -1474,9 +1475,11 @@ pub fn borrowed(n: i32) -> i32 { Some(&n).map(|x| *x).unwrap() }
 pub fn early(n: i32) -> i32 { Some(n).map(|x| { return x; }).unwrap() }
 """)
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
-        self.assertCountEqual(report["verified_symbols"], ["callbacks", "eager", "nested", "snapshot"])
-        self.assertEqual(report["verified_samples"], 128)
-        self.assertIn("borrowed Option", items["borrowed"]["todo"])
+        self.assertCountEqual(
+            report["verified_symbols"], ["callbacks", "eager", "nested", "snapshot", "borrowed"]
+        )
+        self.assertEqual(report["verified_samples"], 160)
+        self.assertIsNone(items["borrowed"]["todo"])
         self.assertIn("early return", items["early"]["todo"])
 
     def test_option_unwrap(self):
@@ -3397,7 +3400,7 @@ fn coerced(w: &Wrapper) -> &str { w }
         self.assertEqual(report["verified_samples"], 32)
         self.assertEqual(items["mutable"]["todo"], "escaping borrow")
         self.assertEqual(items["mutable_static"]["todo"], "escaping borrow")
-        self.assertEqual(items["nested"]["todo"], "escaping borrow")
+        self.assertIsNone(items["nested"]["todo"])
         self.assertIsNone(items["copy_label"]["todo"])
         self.assertIn("custom string coercion", items["coerced"]["todo"])
 

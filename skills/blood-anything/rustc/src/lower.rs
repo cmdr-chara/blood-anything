@@ -1029,9 +1029,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         };
                         if !matches!(place.kind, E::Path(_)) {
                             let shared = matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not));
-                            if !shared || !self.stable_place(place, &mut lines)? {
+                            let mut checks = Vec::new();
+                            if !shared || !self.stable_place(place, &mut checks)? {
+                                // The data cannot change while it is borrowed,
+                                // so a copy reads the same values.
+                                if shared && self.program.types.snapshot_ref(ty) {
+                                    lines.push(format!(
+                                        "let {}: {} = ({value}).clone()",
+                                        self.local_name(key),
+                                        self.ty(ty)?
+                                    ));
+                                    continue;
+                                }
                                 return Err("borrowed place alias".into());
                             }
+                            lines.extend(checks);
                         }
                         let actual = self.check.expr_ty(init);
                         if let Some(tr) = dynamic(self.check.expr_ty_adjusted(init))
@@ -1172,7 +1184,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // aggregates before storing them or taking ownership of a match payload.
     fn value(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         let code = self.expr(e)?;
-        if crate::types::shared_str(self.check.expr_ty_adjusted(e)) {
+        if self
+            .program
+            .types
+            .snapshot_ref(self.check.expr_ty_adjusted(e))
+        {
             return Ok(format!("({code}).clone()"));
         }
         let ty = self.check.expr_ty(e);

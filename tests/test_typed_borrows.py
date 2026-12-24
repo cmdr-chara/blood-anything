@@ -248,3 +248,69 @@ pub fn label_len(n: i32) -> i32 {
         blood = (plain / "port.blood").read_text()
         self.assertIn("pub struct CopyLabel { text: str }", blood)
         self.assertIn("text: (text).clone()", blood)
+
+    def test_option_snapshots_and_slice_accessors(self):
+        source = self.root / "option_snapshots.rs"
+        source.write_text(r'''
+use std::ops::Range;
+pub struct Word {
+    pub start: u32,
+    pub end: u32,
+    pub kind: Option<u32>,
+    pub bytes: Range<usize>,
+}
+pub struct Lexer { words: Vec<Word> }
+impl Lexer {
+    pub fn new() -> Lexer {
+        Lexer { words: vec![
+            Word { start: 0, end: 10, kind: Some(1), bytes: 0..4 },
+            Word { start: 10, end: 20, kind: None, bytes: 4..8 },
+        ] }
+    }
+    pub fn word_at(&self, ms: u32) -> Option<&Word> {
+        self.words.iter().find(|w| ms >= w.start && ms < w.end)
+    }
+    pub fn first_word(&self) -> Option<&Word> { self.words.first() }
+    pub fn last_word(&self) -> Option<&Word> { self.words.last() }
+    pub fn get_word(&self, index: usize) -> Option<&Word> { self.words.get(index) }
+}
+pub fn probe(ms: u32) -> u32 {
+    let lexer = Lexer::new();
+    let a = lexer.word_at(ms).map(|w| w.start + w.end).unwrap_or(0);
+    let b = lexer.first_word().map(|w| w.kind.unwrap_or(9)).unwrap_or(0);
+    let c = lexer.last_word().map(|w| w.bytes.start as u32).unwrap_or(0);
+    let d = lexer.get_word((ms % 3) as usize).map(|w| w.end).unwrap_or(0);
+    a + b + c + d
+}
+''')
+        report, items = self.translate(
+            source, self.root / "verify-port", "--verify", "--count", "32"
+        )
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 32)
+        for name in [
+            "Lexer_word_at",
+            "Lexer_first_word",
+            "Lexer_last_word",
+            "Lexer_get_word",
+        ]:
+            self.assertIsNone(items[name]["todo"])
+
+    def test_option_snapshots_reject_interior_mutation_and_pointer_identity(self):
+        source = self.root / "snapshot_rejections.rs"
+        source.write_text(r'''
+use std::cell::Cell;
+pub struct CellWord { value: Cell<u32> }
+pub struct Store { words: Vec<CellWord> }
+impl Store {
+    pub fn word_at(&self, index: usize) -> Option<&CellWord> { self.words.get(index) }
+}
+pub struct Word { start: u32 }
+pub fn same_word(a: &Word, b: &Word) -> bool { std::ptr::eq(a, b) }
+pub fn mutable<'a>(x: &'a mut u32) -> Option<&'a mut u32> { Some(x) }
+''')
+        _, items = self.translate(source, self.root / "port")
+        self.assertEqual(items["Store_word_at"]["todo"], "escaping borrow")
+        self.assertEqual(items["mutable"]["todo"], "escaping borrow")
+        self.assertIsNotNone(items["same_word"]["todo"])

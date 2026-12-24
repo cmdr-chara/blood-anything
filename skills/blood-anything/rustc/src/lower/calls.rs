@@ -709,7 +709,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if tcx.is_lang_item(parent, LangItem::OptionSome) {
                     let option = self.ty(self.check.expr_ty(e))?;
-                    return Ok(format!("{option}.Some({})", self.expr(arg)?));
+                    return Ok(format!("{option}.Some({})", self.value(arg)?));
                 }
             }
             let name = self.ty(self.check.expr_ty(e))?;
@@ -932,6 +932,67 @@ impl<'tcx> Lower<'_, 'tcx> {
         None
     }
 
+    // Shared slice elements returned by get, first or last are immutable in
+    // Rust. When their payload is cloneable data, return an independent Blood
+    // snapshot while preserving the None bounds behavior exactly.
+    fn slice_access(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+        name: &str,
+        id: DefId,
+    ) -> Result<Option<String>, String> {
+        if !matches!(name, "get" | "first" | "last")
+            || id.is_local()
+            || self.tcx.crate_name(id.krate).as_str() != "core"
+            || self.tcx.trait_of_assoc(id).is_some()
+            || !self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                self.tcx
+                    .type_of(imp)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .is_slice()
+            })
+        {
+            return Ok(None);
+        }
+        let output = self.check.expr_ty(e);
+        if !self.program.types.snapshot_output(output) {
+            return Err("non-immutable slice access".into());
+        }
+        let n = e.hir_id.local_id.as_u32();
+        let source_name = self.unique_local(format!("baAccess{n}"));
+        let source_ty = self.ty(self.check.expr_ty_adjusted(receiver))?;
+        let option = self.ty(output)?;
+        let mut lines = vec![format!(
+            "let {source_name}: {source_ty} = {}",
+            self.expr(receiver)?
+        )];
+        let some = |index: String| format!("{option}.Some((({source_name}[{index}])).clone())");
+        let result = match (name, args) {
+            ("get", [index]) if self.check.expr_ty(index) == self.tcx.types.usize => {
+                let index_name = self.unique_local(format!("baAccessIndex{n}"));
+                lines.push(format!("let {index_name}: u64 = {}", self.expr(index)?));
+                format!(
+                    "if {index_name} < {source_name}.len() {{ {} }} else {{ {option}.None }}",
+                    some(index_name.clone())
+                )
+            }
+            ("first", []) => format!(
+                "if {source_name}.len() > 0 {{ {} }} else {{ {option}.None }}",
+                some("0".into())
+            ),
+            ("last", []) => format!(
+                "if {source_name}.len() > 0 {{ {} }} else {{ {option}.None }}",
+                some(format!("{source_name}.len() - 1"))
+            ),
+            _ => return Err("slice access shape".into()),
+        };
+        lines.push(result);
+        Ok(Some(block(&lines)))
+    }
+
     // A search for a fixed char or string. Closures and char sets differ.
     fn text_pattern(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
         if let E::Lit(lit) = e.kind
@@ -1026,12 +1087,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(block(&lines));
         }
-        if !self.plain_copy_data(ty)
-            || !self.plain_copy_data(output)
-            || self.program.types.borrowed(ty)
-            || self.program.types.borrowed(output)
+        if !self.program.types.cloneable_data(ty)
+            || !self.program.types.cloneable_data(output)
+            || (self.program.types.borrowed(ty) && !self.program.types.snapshot_output(ty))
+            || (self.program.types.borrowed(output) && !self.program.types.snapshot_output(output))
         {
-            return Err("non-scalar or borrowed Option callback".into());
+            return Err("non-cloneable or borrowed Option callback".into());
         }
         let n = e.hir_id.local_id.as_u32();
         let subject = self.unique_local(format!("baOption{n}"));
@@ -1118,6 +1179,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let Some(code) = self.trait_operation(e, false) {
             return code;
+        }
+        if let Some(code) = self.slice_access(e, receiver, args, name, id)? {
+            return Ok(code);
         }
         if tcx.trait_of_assoc(id).is_some_and(|tr| {
             tcx.is_lang_item(tr, LangItem::Iterator)
@@ -1370,7 +1434,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [value] = args
         {
             let output = self.check.expr_ty(e);
-            if !self.plain_copy_data(output) || self.program.types.borrowed(output) {
+            if !self.program.types.snapshot_output(output)
+                && (!self.plain_copy_data(output) || self.program.types.borrowed(output))
+            {
                 return Err("then_some payload".into());
             }
             // Rust evaluates the payload even when the condition is false.
@@ -1379,7 +1445,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let ty = self.ty(output)?;
             return Ok(block(&[
                 format!("let {test}: bool = {}", self.expr(receiver)?),
-                format!("let {some}: {ty} = {ty}.Some({})", self.expr(value)?),
+                format!("let {some}: {ty} = {ty}.Some({})", self.value(value)?),
                 format!("if {test} {{ {some} }} else {{ {ty}.None }}"),
             ]));
         }

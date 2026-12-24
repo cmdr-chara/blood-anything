@@ -99,6 +99,7 @@ sed -n '/^const B:/p; /^const W:/p; /^macro_rules! iterate {/,/^}/p; /^type Stat
 sed -n '/^type Word =/p; /^const BB:/p; /^const U64BYTES:/p; /^type Block =/p; /^const fn blank_block(/,/^}/p' "$alg/hashing/blake2b.rs" >> "$probe/src/main.rs"
 sed -n '/^fn histogram_lut(/,/^}/p' "$src/imageproc/src/contrast.rs" >> "$probe/src/main.rs"
 sed -n '/^const fn build_hex_table(/,/^}/p' "$src/json/src/read.rs" >> "$probe/src/main.rs"
+sed -n '/^fn starts_with_digit(/,/^}/p' "$src/json/src/error.rs" >> "$probe/src/main.rs"
 sed -n '/^fn mod_inverse(/,/^}/p' "$alg/math/field.rs" >> "$probe/src/main.rs"
 sed -n '/^fn _recursive_fibonacci(/,/^}/p; /^fn _logarithmic_fibonacci(/,/^}/p' "$alg/dynamic_programming/fibonacci.rs" >> "$probe/src/main.rs"
 sed -n '/^pub fn compute_suffix(/,/^}/p; /^pub fn compute_prefix_match(/,/^}/p' "$alg/string/shortest_palindrome.rs" >> "$probe/src/typed_vectors.rs"
@@ -307,6 +308,11 @@ cp benchmarks/typed_patterns.rs "$probe/src/"
   echo 'impl ImageLayout {'
   sed -n '/^    pub(crate) fn total_bytes_overflows_u64(/,/^    }/p' "$image/io.rs"
   echo '}'
+  aes="$src/Rust/src/ciphers/aes.rs"
+  echo 'type Byte = u8;'
+  sed -n '/^const SBOX:/,/^];/p; /^const INV_SBOX:/,/^];/p' "$aes"
+  echo '#[derive(Clone, Copy, Debug)]'
+  sed -n '/^enum AesMode {/,/^}/p; /^fn sub_bytes(/,/^}/p' "$aes" | sed 's/^enum/pub enum/; s/^fn/pub fn/'
   bfs="$src/Rust/src/graph/breadth_first_search.rs"
   sed -n '/^pub struct Node(/p; /^pub struct Edge(/p; /^pub struct Graph {/,/^}/p; /^impl From<u32> for Node {/,/^}/p' "$bfs" |
     sed 's/Node(u32)/Node(pub u32)/; s/Edge(u32, u32)/Edge(pub u32, pub u32)/; s/^    nodes:/    pub nodes:/; s/^    edges:/    pub edges:/'

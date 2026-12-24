@@ -16,6 +16,7 @@ fn accessors(i: usize, value: Value, input: &str) {
         ("u64", value.is_u64()),
         ("f64", value.is_f64()),
         ("boolean", value.is_boolean()),
+        ("string", value.is_string()),
         ("null", value.is_null()),
     ] {
         println!("    assert value__Value_is_{name}(v) == {expected}");
@@ -41,6 +42,47 @@ fn accessors(i: usize, value: Value, input: &str) {
         "    assert value__Value_as_null(v).is_some() == {}",
         value.as_null().is_some()
     );
+    match value.as_str() {
+        Some(expected) => println!(
+            "    assert match value__Value_as_str(v) {{ .Some(x) => x == {expected:?}, _ => false }}"
+        ),
+        None => println!("    assert value__Value_as_str(v).is_none()"),
+    }
+    match value.as_number() {
+        Some(expected) => {
+            let mut tests = vec![
+                format!(
+                    "number__Number_as_i64(x).is_some() == {}",
+                    expected.as_i64().is_some()
+                ),
+                format!(
+                    "number__Number_as_u64(x).is_some() == {}",
+                    expected.as_u64().is_some()
+                ),
+                format!(
+                    "number__Number_as_f64(x).is_some() == {}",
+                    expected.as_f64().is_some()
+                ),
+            ];
+            if let Some(i) = expected.as_i64() {
+                tests.push(format!("number__Number_as_i64(x).unwrap_or(0) == {i}i64"));
+            }
+            if let Some(u) = expected.as_u64() {
+                tests.push(format!("number__Number_as_u64(x).unwrap_or(0) == {u}"));
+            }
+            if let Some(f) = expected.as_f64() {
+                tests.push(format!(
+                    "number__Number_as_f64(x).unwrap_or(0.0f64).to_bits() == {}u64",
+                    f.to_bits()
+                ));
+            }
+            println!(
+                "    assert match value__Value_as_number(v) {{ .Some(x) => {}, _ => false }}",
+                tests.join(" && ")
+            );
+        }
+        None => println!("    assert value__Value_as_number(v).is_none()"),
+    }
     println!("}}");
 }
 

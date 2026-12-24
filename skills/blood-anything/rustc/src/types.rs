@@ -163,20 +163,95 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
-    // A shared slice is already a Blood view. Other immutable Copy data can
-    // leave its original scope as a value snapshot without changing what safe
-    // Rust code can observe.
+    // Immutable data can leave its original scope as a deep value snapshot
+    // when it has no interior mutability, mutable references or destructor
+    // ownership that Blood would model differently. Non-Copy aggregates are
+    // included: Blood clone copies their plain fields, and Rust shared
+    // references cannot observe later writes through them.
+    pub fn cloneable_data(&self, ty: Ty<'tcx>) -> bool {
+        self.cloneable_data_at(ty, 0)
+    }
+
+    fn cloneable_data_at(&self, ty: Ty<'tcx>, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match ty.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => true,
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.cloneable_data_at(field, depth + 1)),
+            ty::Array(inner, _) | ty::Slice(inner) => self.cloneable_data_at(*inner, depth + 1),
+            ty::Ref(_, inner, hir::Mutability::Not) => self.cloneable_data_at(*inner, depth + 1),
+            ty::Ref(..) => false,
+            ty::Adt(def, args) => {
+                let tcx = self.tcx;
+                let id = def.did();
+                if tcx.is_lang_item(id, crate::LangItem::Option) {
+                    return self.cloneable_data_at(args.type_at(0), depth + 1);
+                }
+                if tcx.is_lang_item(id, crate::LangItem::String)
+                    || self.integer_range(ty)
+                    || self.shared_text(ty)
+                    || Some(id) == tcx.lang_items().ordering_enum()
+                {
+                    return true;
+                }
+                if tcx.is_diagnostic_item(sym::Vec, id) {
+                    return self.cloneable_data_at(args.type_at(0), depth + 1);
+                }
+                if self.tree_map(ty) {
+                    return self.cloneable_data_at(args.type_at(0), depth + 1)
+                        && self.cloneable_data_at(args.type_at(1), depth + 1);
+                }
+                id.is_local()
+                    && !def.is_union()
+                    && !def.has_dtor(tcx)
+                    && def.all_fields().all(|field| {
+                        let field_ty = tcx
+                            .type_of(field.did)
+                            .instantiate(tcx, args)
+                            .skip_normalization();
+                        self.cloneable_data_at(field_ty, depth + 1)
+                    })
+            }
+            // Blood generic declarations constrain type parameters to Copy
+            // unless the container owns them, so a parameter is cloneable in
+            // exactly the same generic subset is_copy admits.
+            ty::Param(_) => self.is_copy(ty),
+            _ => false,
+        }
+    }
+
+    // A shared slice is already a Blood view. Other immutable cloneable data
+    // can leave its original scope as a value snapshot without changing what
+    // safe Rust code can observe. Elements containing interior mutability are
+    // rejected by cloneable_data.
     pub fn snapshot_ref(&self, ty: Ty<'tcx>) -> bool {
         let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() else {
             return false;
         };
-        if inner.is_str() || matches!(inner.kind(), ty::Slice(_)) {
-            return shared_str(ty) || shared_slice(ty);
+        if inner.is_str() {
+            return shared_str(ty);
         }
-        !inner
-            .walk()
-            .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
-            && self.is_copy(*inner)
+        if let ty::Slice(element) = inner.kind() {
+            return shared_slice(ty) && self.cloneable_data(*element);
+        }
+        self.cloneable_data(*inner)
+    }
+
+    // An Option carrying one immutable snapshot has no value in its None case,
+    // so the payload type does not affect the early return shape.
+    pub fn snapshot_output(&self, ty: Ty<'tcx>) -> bool {
+        if self.snapshot_ref(ty) {
+            return true;
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            && args.len() == 1
+            && self.snapshot_ref(args.type_at(0))
     }
 
     // Static string literals can outlive any caller. Other references,

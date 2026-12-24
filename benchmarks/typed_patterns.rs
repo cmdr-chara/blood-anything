@@ -516,6 +516,15 @@ pub fn algorithms() {
             println!("    assert near{node}[{i}].field0 == {}", value.0);
         }
     }
+    println!("}}\ntest \"AES byte substitution\" {{");
+    for mode in [AesMode::Encryption, AesMode::Decryption] {
+        let bytes: Vec<u8> = (0..=255).collect();
+        let mut result = bytes.clone();
+        sub_bytes(&mut result, mode);
+        println!(
+            "    let bytes{mode:?}: Vec<u8> = {bytes:?}\n    sub_bytes(mut bytes{mode:?}, .{mode:?})\n    let expected{mode:?}: Vec<u8> = {result:?}\n    assert bytes{mode:?} == expected{mode:?}"
+        );
+    }
     println!("}}\ntest \"sorting and missing numbers\" {{");
     let cases: [&[i32]; 7] = [
         &[],
