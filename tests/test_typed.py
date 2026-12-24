@@ -1666,6 +1666,70 @@ fn strings() -> String { ["a", "b"].into_iter().collect() }
         self.assertEqual(report["verified_samples"], 128)
         self.assertEqual(items["strings"]["todo"], "non-char string iterator")
 
+    def test_mutable_places_and_derived_defaults(self):
+        source = self.root / "places.rs"
+        source.write_text("""
+#[derive(Default, Clone, Copy)] pub struct B { pub w: f32, pub c: [u32; 3], pub n: u32, pub o: Option<i64> }
+#[derive(Clone, Copy)] pub struct H(pub i64);
+impl Default for H { fn default() -> Self { H(7) } }
+#[derive(Default, Clone, Copy)] pub struct K { pub h: H, pub t: i64 }
+#[derive(Default, Clone, Copy)] pub struct T1(pub i64, pub bool);
+pub fn fresh() -> B { B::default() }
+pub fn custom() -> K { K::default() }
+pub fn tup() -> T1 { T1::default() }
+pub fn many() -> [B; 4] { [B::default(); 4] }
+pub fn bump(b: &mut [B; 4], i: usize, rgb: [u32; 3]) -> u32 {
+    let mut j = i;
+    let s = &mut b[j % 5];
+    j += 1;
+    s.n += 1;
+    for (sum, v) in s.c.iter_mut().zip(rgb) { *sum += v; }
+    s.w = 2.5;
+    s.n + j as u32
+}
+pub fn pair(v: &mut Vec<i64>, w: &[i64]) { for (a, &b) in v[..].iter_mut().zip(w) { *a = *a * 2 + b; } }
+pub fn part(v: &mut [i64], w: &[i64]) -> i64 { let mut n = 0; for (a, b) in v.iter_mut().zip(w.iter()) { if *b < 0 { continue; } *a += *b; n += *a; } n }
+pub fn whole(mut n: i64) -> i64 { let r = &mut n; *r += 1; *r *= 3; n }
+pub fn nested(v: &mut Vec<Vec<i64>>, i: usize) -> i64 { let row = &mut v[i]; row.push(9); let c = &mut row[0]; *c += 1; *c }
+pub fn again(v: &mut [i64], i: usize, j: usize) { let mut r = &mut v[i]; *r = 1; r = &mut v[j]; *r = 2; }
+pub fn give(v: &mut [B; 4], i: usize) -> u32 { let s = &mut v[i]; helper(s); s.n }
+fn helper(b: &mut B) { b.n += 5; }
+pub fn top(c: &[u32; 3]) -> u32 { *c.iter().max().unwrap() * 100 + *c.iter().min().unwrap() }
+pub fn both(a: &[i64], b: &[i64]) -> i64 {
+    if let (Some(x), Some(y)) = (a.iter().min(), b.iter().max()) { x * 10 + y } else { -1 }
+}
+""")
+        port = self.root / "port"
+        _, items = self.translate(source, port)
+        todo = {name: item["todo"] for name, item in items.items() if item["todo"]}
+        self.assertEqual(set(todo), {"custom", "pair", "again"})
+        self.assertIn("default", todo["custom"])
+        self.assertEqual(todo["pair"], "zip source")
+        self.assertEqual(todo["again"], "local mutable reference alias")
+        (port / "places_test.blood").write_text("""namespace baport
+test "mutable places" {
+    let f: B = fresh()
+    assert f.n == 0 && f.w == 0.0f32 && f.c[2] == 0
+    let b: [B; 4] = many()
+    assert bump(mut b, 6, [3, 4, 5]) == 8
+    assert b[1].n == 1 && b[1].w == 2.5f32 && b[1].c[0] == 3 && b[1].c[2] == 5 && b[0].n == 0
+    assert bump(mut b, 6, [3, 4, 5]) == 9 && b[1].c[1] == 8
+    assert give(mut b, 1) == 7 && b[1].n == 7
+    let v: Vec<i64> = [1, 2, 3]
+    let w: Vec<i64> = [10, -1]
+    assert part(mut v, w) == 11 && v[0] == 11 && v[1] == 2 && v[2] == 3
+    assert whole(4) == 15
+    let vv: Vec<Vec<i64>> = [[1], [2]]
+    assert nested(mut vv, 1) == 3 && vv[1].len() == 2 && vv[1][0] == 3 && vv[1][1] == 9 && vv[0].len() == 1
+    let c: [u32; 3] = [4, 9, 2]
+    assert top(c) == 902
+    let none: Vec<i64> = []
+    assert both(v, w) == 30 && both(none, w) == -1
+}
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_partial_slices_and_nth(self):
         source = self.root / "slices.rs"
         source.write_text("""

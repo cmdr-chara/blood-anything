@@ -245,6 +245,105 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // The place behind a mutable borrow, with every index evaluated once and
+    // checked where Rust takes the borrow.
+    fn exclusive_place(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
+        match expr.kind {
+            E::Path(_) => {
+                let reference = self.check.expr_ty(expr).is_ref();
+                if self.place_root(expr).is_none() || reference && !self.fixed_local(expr) {
+                    return Ok(None);
+                }
+                self.expr(expr).map(Some)
+            }
+            E::AddrOf(hir::BorrowKind::Ref, _, place) => self.exclusive_place(place, lines),
+            E::Unary(UnOp::Deref, place) if self.check.expr_ty(place).is_ref() => {
+                self.exclusive_place(place, lines)
+            }
+            E::Field(base, field) if self.check.expr_ty(base).peel_refs().is_adt() => {
+                let Some(base) = self.exclusive_place(base, lines)? else {
+                    return Ok(None);
+                };
+                let name = field.as_str();
+                Ok(Some(if name.starts_with(|c: char| c.is_ascii_digit()) {
+                    format!("{base}.field{name}")
+                } else {
+                    format!("{base}.{}", ident(field))
+                }))
+            }
+            E::Index(base, index, _)
+                if self.builtin_index(base, index)
+                    && self.check.expr_ty(index).peel_refs().is_integral() =>
+            {
+                let Some(base) = self.exclusive_place(base, lines)? else {
+                    return Ok(None);
+                };
+                let at = self.unique_local(format!("baAt{}", index.hir_id.local_id.as_u32()));
+                lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+                lines.push(format!("assert {at} < {base}.len()"));
+                Ok(Some(format!("{base}[{at}]")))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    // A derived Default builds each field from its own Default.
+    fn derived_default(&self, ty: Ty<'tcx>) -> Option<String> {
+        match ty.kind() {
+            ty::Array(inner, len) => {
+                let count = len.try_to_target_usize(self.tcx)?;
+                if count == 0 || count > 64 {
+                    return None;
+                }
+                let value = self.derived_default(*inner)?;
+                Some(format!("[{}]", vec![value; count as usize].join(", ")))
+            }
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
+                self.ty(args.type_at(0)).ok()?;
+                Some(format!("{}.None", self.ty(ty).ok()?))
+            }
+            ty::Adt(def, _) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                Some("[]".into())
+            }
+            ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String) => {
+                Some("\"\"".into())
+            }
+            ty::Adt(def, args) if def.is_struct() && def.did().is_local() => {
+                let tcx = self.tcx;
+                let method = tcx.get_diagnostic_item(rustc_span::sym::default_fn)?;
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                let instance =
+                    ty::Instance::try_resolve(tcx, env, method, tcx.mk_args(&[ty.into()]))
+                        .ok()??;
+                if !tcx.is_automatically_derived(tcx.impl_of_assoc(instance.def_id())?) {
+                    return None;
+                }
+                let fields = def
+                    .all_fields()
+                    .map(|field| {
+                        let value =
+                            self.derived_default(field.ty(tcx, args).skip_normalization())?;
+                        let name = field.name.as_str();
+                        Some(if name.starts_with(|c: char| c.is_ascii_digit()) {
+                            format!("field{name}: {value}")
+                        } else {
+                            format!("{}: {value}", ident(field.name))
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                Some(format!("{} {{ {} }}", self.ty(ty).ok()?, fields.join(", ")))
+            }
+            _ if ty.is_numeric() && !wide_int(ty) || ty.is_bool() || ty.is_char() => {
+                scalar_default(ty).map(str::to_string)
+            }
+            _ => None,
+        }
+    }
+
     fn origin(&self, expr: &Expr<'_>) -> Option<usize> {
         self.origins.get(&self.place_root(expr)?).copied()
     }
@@ -755,6 +854,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         continue;
                     }
                     if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                        // The borrow is exclusive while the name is in use, so
+                        // the name can stand for the place itself.
+                        if let Some(init) = local.init
+                            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                                local.pat.kind
+                            && self.check.expr_ty(init) == ty
+                            && let Some(place) = self.exclusive_place(init, &mut lines)?
+                        {
+                            if let Some(root) = self.place_root(init) {
+                                self.aliases.insert(key, root);
+                            }
+                            self.bindings.insert(key, place);
+                            continue;
+                        }
                         return Err("local mutable reference alias".into());
                     }
                     if ty.is_ref()
@@ -1433,7 +1546,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::If(cond, yes, no)
                 if let E::Let(local) = cond.kind
-                    && matches!(local.pat.kind, PatKind::Or(_)) =>
+                    && matches!(local.pat.kind, PatKind::Or(_) | PatKind::Tuple(..)) =>
             {
                 if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
                     return Err("conditional Result binding".into());

@@ -862,6 +862,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok("[]".into());
         }
+        if args.is_empty()
+            && tcx.is_diagnostic_item(sym::default_fn, id)
+            && let Some(value) = self.derived_default(self.check.expr_ty(e))
+        {
+            return Ok(value);
+        }
         if !id.is_local()
             && tcx.item_name(id).as_str() == "new"
             && let ty::Adt(def, _) = self.check.expr_ty(e).kind()
@@ -945,6 +951,11 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn unwrap_option(&self, value: Ty<'tcx>, receiver: &str) -> Code {
+        // A shared borrow of a scalar cannot observe writes, so copy the value.
+        let value = match value.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) if scalar_default(*inner).is_some() => *inner,
+            _ => value,
+        };
         if self.program.types.borrowed(value) || !self.program.types.is_copy(value) {
             return Err("non-Copy or borrowed Option payload".into());
         }

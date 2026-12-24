@@ -371,6 +371,54 @@ pub fn image() {
             "    assert match unsupported_color(.{color:?}) {{ .Unsupported {{ field0: e }} => match e.format {{ .Exact {{ field0: f }} => match f {{ .Png => true, _ => false }}, _ => false }} && match e.kind {{ .Color {{ field0: c }} => match c {{ .{kind:?} => true, _ => false }}, _ => false }}, _ => false }}"
         );
     }
+    println!("}}\ntest \"image palette and TGA header\" {{");
+    for value in [0, 1, 126, 127, 128, 255] {
+        let mut color = image::Luma([value]);
+        BiLevel.map_color(&mut color);
+        println!(
+            "    let color{value}: Luma<u8> = Luma<u8> {{ field0: [{value}] }}\n    imageops__colorops__BiLevel_map_color(BiLevel {{ }}, mut color{value})\n    assert color{value}.field0[0] == {}",
+            color.0[0]
+        );
+    }
+    let mut case = 0;
+    for color in [
+        ExtendedColorType::Rgba8,
+        ExtendedColorType::Rgb8,
+        ExtendedColorType::La8,
+        ExtendedColorType::L8,
+        ExtendedColorType::L16,
+    ] {
+        for rle in [false, true] {
+            for (width, height) in [(0, 5), (5, 0), (1, 2), (u16::MAX, 300)] {
+                let call = format!(
+                    "codecs__tga__header__Header_from_pixel_info(.{color:?}, {width}, {height}, {rle})"
+                );
+                let Ok(h) = tga::Header::from_pixel_info(color, width, height, rle) else {
+                    println!("    assert (try {call}).is_err()");
+                    continue;
+                };
+                println!("    let tga{case}: Header = {call}?");
+                macro_rules! fields {
+                    ($($field:ident),*) => {$(println!("    assert tga{case}.{} == {}", stringify!($field), h.$field);)*};
+                }
+                fields!(
+                    id_length,
+                    map_type,
+                    image_type,
+                    map_origin,
+                    map_length,
+                    map_entry_size,
+                    x_origin,
+                    y_origin,
+                    image_width,
+                    image_height,
+                    pixel_depth,
+                    image_desc
+                );
+                case += 1;
+            }
+        }
+    }
     println!("}}\ntest \"image color spaces\" {{");
     use image::metadata::{CicpColorPrimaries as P, CicpTransferCharacteristics as T};
     let mut case = 0;
@@ -450,6 +498,54 @@ pub fn algorithms() {
         );
         for (i, value) in found.iter().enumerate() {
             println!("    assert near{node}[{i}].field0 == {}", value.0);
+        }
+    }
+    println!("}}\ntest \"sorting and missing numbers\" {{");
+    let cases: [&[i32]; 7] = [
+        &[],
+        &[4],
+        &[3, 3, 3],
+        &[9, 0, 7, 2, 7, 1],
+        &[-4, 5, -4, 0],
+        &[5, 4, 2, 1],
+        &[-1, 1, 2],
+    ];
+    for (case, values) in cases.iter().enumerate() {
+        let mut sorted = values.to_vec();
+        the_algorithms_rust::sorting::pigeonhole_sort(&mut sorted);
+        println!(
+            "    let holes{case}: Vec<i32> = {values:?}\n    pigeonhole_sort(mut holes{case})\n    assert holes{case}.len() == {}",
+            sorted.len()
+        );
+        for (i, value) in sorted.iter().enumerate() {
+            println!("    assert holes{case}[{i}] == {value}");
+        }
+        if values.iter().all(|&value| value >= 0) {
+            let values: Vec<usize> = values.iter().map(|&value| value as usize).collect();
+            let sorted = the_algorithms_rust::sorting::bucket_sort(&values);
+            println!(
+                "    let bucket{case}: Vec<u64> = {values:?}\n    let sorted{case}: Vec<u64> = bucket_sort(bucket{case})\n    assert sorted{case}.len() == {}",
+                sorted.len()
+            );
+            for (i, value) in sorted.iter().enumerate() {
+                println!("    assert sorted{case}[{i}] == {value}");
+            }
+        }
+    }
+    let cases: [&[i32]; 7] = [
+        &[],
+        &[4],
+        &[1, 3],
+        &[5, 4, 2, 1],
+        &[-1, 1, 2],
+        &[0, -3, -1],
+        &[7, 8],
+    ];
+    for (case, values) in cases.iter().enumerate() {
+        println!("    let nums{case}: Vec<i32> = {values:?}");
+        match the_algorithms_rust::bit_manipulation::find_missing_number(values) {
+            Ok(value) => println!("    assert find_missing_number(nums{case})? == {value}"),
+            Err(_) => println!("    assert (try find_missing_number(nums{case})).is_err()"),
         }
     }
     println!("}}");

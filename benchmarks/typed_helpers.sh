@@ -297,6 +297,12 @@ cp benchmarks/typed_patterns.rs "$probe/src/"
   sed -n '/^    fn encoding_for(/,/^    }/p' "$image/codecs/pnm/encoder.rs" | sed 's/^    fn/    pub(crate) fn/'
   echo '}'
   sed -n '/^fn unsupported_color(/,/^}/p' "$image/codecs/png.rs" | sed 's/^fn/pub fn/'
+  echo 'pub mod tga {'
+  echo 'use super::*; use image::ImageResult;'
+  sed -n '/ALPHA_BIT_MASK: u8 =/p; /SCREEN_ORIGIN_BIT_MASK: u8 =/p; /^pub(crate) enum ImageType {/,/^}/p; /^#\[derive(Debug, Default)\]/,/^}/p' "$image/codecs/tga/header.rs"
+  echo 'impl Header {'
+  sed -n '/^    pub(crate) fn from_pixel_info(/,/^    }/p' "$image/codecs/tga/header.rs"
+  echo '} }'
   echo 'pub struct ImageLayout { pub color: ColorType, pub width: u32, pub height: u32 }'
   echo 'impl ImageLayout {'
   sed -n '/^    pub(crate) fn total_bytes_overflows_u64(/,/^    }/p' "$image/io.rs"

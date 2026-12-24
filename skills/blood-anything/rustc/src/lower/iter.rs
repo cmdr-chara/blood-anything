@@ -781,8 +781,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             ("min" | "max", [])
                 if let ty::Adt(_, types) = self.check.expr_ty(e).kind()
-                    && types.type_at(0).is_integral()
-                    && !wide_int(types.type_at(0)) =>
+                    && let element = types.type_at(0).peel_refs()
+                    && element.is_integral()
+                    && !wide_int(element) =>
             {
                 let best = self.unique_local(format!("baBest{n}"));
                 let op = if name == "min" { "<" } else { ">" };
@@ -976,6 +977,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.bind_pattern(field.pat, &binder, &mut steps)?;
             steps.push(self.expr(some.body)?);
             setup.push(format!("while {condition} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
+        if let E::MethodCall(zip, left, [right], _) = source.kind
+            && zip.ident.name.as_str() == "zip"
+            && let E::MethodCall(iter, place, [], _) = left.kind
+            && iter.ident.name.as_str() == "iter_mut"
+            && [source, left].iter().all(|x| {
+                self.check
+                    .type_dependent_def_id(x.hir_id)
+                    .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
+            })
+            && let ty = self.check.expr_ty(place).peel_refs()
+            && (ty.is_array() || ty.is_slice())
+            && let PatKind::Tuple([target, value], dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = target.kind
+            && let Some(left) = self.exclusive_place(place, &mut setup)?
+        {
+            // Write through the left element. A tuple would hold a copy.
+            let (right, indexable) =
+                self.pipeline(right, true, &mut setup, &mut steps, &mut item)?;
+            if !indexable || !steps.is_empty() {
+                return Err("zip iterable".into());
+            }
+            self.bindings.insert(key, format!("{left}[{binder}]"));
+            self.bind_pattern(value, &format!("{right}[{binder}]"), &mut steps)?;
+            steps.push(self.expr(some.body)?);
+            let len = self.unique_local(format!("baZipLen{}", source.hir_id.local_id.as_u32()));
+            setup.push(format!("let {len} = if {left}.len() < {right}.len() {{ {left}.len() }} else {{ {right}.len() }}"));
+            setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
             return Ok(block(&setup));
         }
         let (source, _) = self.pipeline(source, false, &mut setup, &mut steps, &mut item)?;
