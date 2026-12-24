@@ -93,8 +93,22 @@ def translate(args, verify):
                 "invalid verification size",
             )
             bridge.generate(source, pkg, interface=exports, batch=args.batch or args.bench)
-            (pkg / "module.blood").write_text(header + "\n\n".join(definitions) + "\n")
-            (pkg / "port.blood").write_text(header + "\n\n".join(public) + "\n")
+            module_text = header + "\n\n".join(definitions) + "\n"
+            public_text = header + "\n\n".join(public) + "\n"
+            (pkg / "module.blood").write_text(module_text)
+            (pkg / "port.blood").write_text(public_text)
+            # Extern service symbols bind the system libm, the same library
+            # Rust std calls: they join the manifest so the link resolves.
+            externs = sorted(set(re.findall(r'fn \w+\([^)]*\) -> f64 = "([^"]+)"', module_text + public_text)))
+            if externs:
+                manifest_path = pkg / "package.blood"
+                manifest = manifest_path.read_text()
+                match = re.search(r"symbols: (\[[^\]]*\])", manifest)
+                if match:
+                    existing = json.loads(match.group(1))
+                    merged = sorted(set(existing) | set(externs))
+                    manifest = manifest[:match.start()] + "symbols: " + json.dumps(merged) + manifest[match.end():]
+                    manifest_path.write_text(manifest)
             # Compile the same crate root used for HIR analysis. Nesting it in
             # the harness changes crate:: paths and macro visibility.
             compiler = ("rustup", "run", TOOLCHAIN, "rustc")
@@ -114,8 +128,15 @@ def translate(args, verify):
             )
         else:
             pkg.mkdir()
-            (pkg / "package.blood").write_text('Package {\n    name: "baport"\n    version: "0.1.0"\n}\n')
-            (pkg / "port.blood").write_text(header + "\n\n".join(definitions) + "\n")
+            port_text = header + "\n\n".join(definitions) + "\n"
+            externs = sorted(set(re.findall(r'fn \w+\([^)]*\) -> f64 = "([^"]+)"', port_text)))
+            if externs:
+                manifest = ('Package {\n    name: "baport"\n    version: "0.1.0"\n'
+                            + "    ffi: Ffi { symbols: " + json.dumps(externs) + " }\n}\n")
+            else:
+                manifest = 'Package {\n    name: "baport"\n    version: "0.1.0"\n}\n'
+            (pkg / "package.blood").write_text(manifest)
+            (pkg / "port.blood").write_text(port_text)
         result["derived"] = [
             {key: value for key, value in item.items() if key != "code"} for item in derived
         ]

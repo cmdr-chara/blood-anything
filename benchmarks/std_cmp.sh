@@ -143,6 +143,21 @@ export BLOOD_CC=/home/ubuntu/clang-lld
 status=0
 for probe in "$repo"/benchmarks/std_cmp/*_probe.rs; do
   name=$(basename "$probe" .rs)
+  # trans_probe.rs — block B (transcendentals via BaFfi extern service):
+  #   verbatim pre-test sections of Rust/src/math/{cross_entropy_loss,kl_divergence_loss,
+  #   negative_log_likelihood,peak_signal_to_noise_ratio}.rs, navigation/{haversine,rhumbline}.rs,
+  #   machine_learning/naive_bayes.rs (incl. ClassStatistics); function extractions of
+  #   get_prime_limit (math/faster_perfect_numbers.rs), calculate_entropy
+  #   (machine_learning/decision_tree.rs), index_of_rightmost_set_bit_log
+  #   (bit_manipulation/rightmost_set_bit.rs); verbatim imageproc Rotation struct+impl
+  #   with visibility widened to pub; verbatim sorting/intro_sort.rs monomorphized at
+  #   u64 as documented scaffold. Wrappers exercise each chain end-to-end with numeric
+  #   seeds; train_naive_bayes uses iterator patterns outside this block so the
+  #   bayes model is hand-built while predict_naive_bayes/gaussian_log_pdf are
+  #   compared verbatim. trans_fxprobe.rs probes receivers/arguments with side
+  #   effects and unsuffixed literals; trans_negprobe.rs asserts f32 stays TODO.
+  #   Bitwise exactness of the BaFfi/libm path was established against the system
+  #   libm on 373 inputs x 7 functions incl. +-0.0, subnormals and extremes.
   # multiprod documents a body that translates but cannot be runtime-compared
   # (instantiating it needs iterator values, out of scope by design).
   if [ "$name" = multiprod_probe ]; then

@@ -4246,6 +4246,45 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ]))
             })());
         }
+        // Rust std calls the platform libm for these, so binding the same
+        // symbols keeps every bit identical on the same system.
+        let c_symbol = match (name, args.len()) {
+            (
+                "sin" | "cos" | "exp" | "log2" | "log10" | "tan" | "asin" | "acos" | "atan"
+                | "sinh" | "cosh" | "tanh" | "exp2",
+                0,
+            ) => Some(name),
+            ("ln", 0) => Some("log"),
+            ("atan2", 1) => Some("atan2"),
+            _ => None,
+        };
+        if let Some(symbol) = c_symbol
+            && matches!(ty.kind(), ty::Float(ty::FloatTy::F64))
+        {
+            return Some((|| {
+                let recv = self.expr(receiver)?;
+                self.effects.needs.insert("BaFfi".into());
+                Ok(match args {
+                    [other] => format!("BaFfi.{symbol}({recv}, {})", self.expr(other)?),
+                    _ => format!("BaFfi.{symbol}({recv})"),
+                })
+            })());
+        }
+        if name == "sin_cos" && args.is_empty() && matches!(ty.kind(), ty::Float(ty::FloatTy::F64))
+        {
+            return Some((|| {
+                // The receiver appears twice, so it is evaluated once into a
+                // typed local first — exactly Rust's single evaluation.
+                let n = e.hir_id.local_id.as_u32();
+                let base = self.unique_local(format!("baSinCos{n}"));
+                let recv = self.expr(receiver)?;
+                self.effects.needs.insert("BaFfi".into());
+                Ok(block(&[
+                    format!("let {base}: f64 = {recv}"),
+                    format!("(BaFfi.sin({base}), BaFfi.cos({base}))"),
+                ]))
+            })());
+        }
         let blood = match (name, args.len()) {
             ("min" | "max", 1) | ("round" | "ceil" | "trunc", 0) => name,
             ("powf", 1) => "pow",

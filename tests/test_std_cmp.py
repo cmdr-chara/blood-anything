@@ -25,6 +25,14 @@ CASES = {
         ["split_first_probe", "palette_probe", "seam_probe"],
         "seam and split chains",
     ),
+    "trans_probe.rs": (
+        ['haversine', 'rhumb_dist', 'rhumb_bearing', 'entropy_probe', 'cross_probe', 'kld_probe', 'nll_probe', 'psnr_probe', 'nav_probe', 'bayes_probe', 'prime_limit_probe', 'rightmost_probe', 'rotation_probe', 'intro_probe'],
+        "transcendental chains",
+    ),
+    "trans_fxprobe.rs": (
+        ["sincos_effect_probe", "literal_probe", "atan2_effect_probe"],
+        "transcendental effects and literals",
+    ),
     "chacha_probe.rs": (["chacha20_check"], "chacha20"),
     "salsa_probe.rs": (["salsa20_check"], "salsa20"),
     "shiftrows_probe.rs": (["shift_rows_check"], "shift_rows"),
@@ -243,6 +251,22 @@ test "veb insert out of range" {
         self.assertTrue(todos["index_noncloneable"])
         self.assertTrue(todos["map_equality_custom"])
         self.assertIn("handwritten Clone", todos["cloned_custom"])
+
+    def test_trans_negative_probes_stay_todo(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        output = Path(tmp.name) / "neg"
+        result = subprocess.run(
+            [*CLI, PROBES / "trans_negprobe.rs", output],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-400:])
+        report = json.loads((output / "translation.json").read_text())
+        untranslated = [
+            f["name"] for f in report["functions"] if not f.get("todo")
+        ]
+        self.assertEqual(untranslated, [], "f32 transcendentals must stay TODO")
 
     def test_text_negative_probes_stay_todo(self):
         # Forms that must remain TODO: native Blood equality ignores

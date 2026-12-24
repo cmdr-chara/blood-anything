@@ -1716,7 +1716,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             .collect();
         let mut item = json!({"name":name, "rust":path, "location":loc, "todo":f.todo,
             "calls":calls, "needs":f.effects.needs, "fails":f.effects.fails, "mut_params":f.effects.mutable,
-            "verifiable":f.todo.is_none() && f.verifiable && f.effects.needs.is_empty() && f.effects.fails.is_empty()});
+            "verifiable":f.todo.is_none() && f.verifiable && f.effects.needs.iter().all(|n| n == "BaFfi") && f.effects.fails.is_empty()});
         if let Some(args) = id.args {
             item["types"] = json!(args.types().map(|t| t.to_string()).collect::<Vec<_>>());
             item["consts"] = json!(args.consts().map(|c| c.to_string()).collect::<Vec<_>>());
@@ -2289,6 +2289,13 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             .collect::<Vec<_>>()
             .join("\n")
     );
+    if used_external.contains("BaFfi.") {
+        // typed.py lists these symbols in the package manifest.
+        definitions.insert(
+            0,
+            "extern service BaFfi {\n    fn sin(x: f64) -> f64 = \"sin\"\n    fn cos(x: f64) -> f64 = \"cos\"\n    fn tan(x: f64) -> f64 = \"tan\"\n    fn asin(x: f64) -> f64 = \"asin\"\n    fn acos(x: f64) -> f64 = \"acos\"\n    fn atan(x: f64) -> f64 = \"atan\"\n    fn sinh(x: f64) -> f64 = \"sinh\"\n    fn cosh(x: f64) -> f64 = \"cosh\"\n    fn tanh(x: f64) -> f64 = \"tanh\"\n    fn exp(x: f64) -> f64 = \"exp\"\n    fn exp2(x: f64) -> f64 = \"exp2\"\n    fn log(x: f64) -> f64 = \"log\"\n    fn log2(x: f64) -> f64 = \"log2\"\n    fn log10(x: f64) -> f64 = \"log10\"\n    fn atan2(y: f64, x: f64) -> f64 = \"atan2\"\n}".to_owned(),
+        );
+    }
     definitions.extend(program.types.external_declarations(&used_external));
     json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics})
 }
