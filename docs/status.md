@@ -19,7 +19,7 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 39.87% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 4,026 bodies (60.13%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 40.31% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,997 bodies (59.69%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
@@ -27,17 +27,17 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | --- | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 597 | 740 | 44.65% |
 | imageproc | 504 | 154 | 350 | 30.56% |
-| itertools | 914 | 105 | 809 | 11.49% |
+| itertools | 914 | 128 | 786 | 14.00% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
 | regex | 311 | 24 | 287 | 7.72% |
 | log | 81 | 33 | 48 | 40.74% |
-| json | 1,009 | 291 | 718 | 28.84% |
+| json | 1,009 | 297 | 712 | 29.44% |
 | image | 1,441 | 415 | 1,026 | 28.80% |
 | libm | 1,033 | 1,017 | 16 | 98.45% |
-| **Total** | **6,696** | **2,670** | **4,026** | **39.87%** |
+| **Total** | **6,696** | **2,699** | **3,997** | **40.31%** |
 
-The report lists 702 local specializations under `instances`. The driver emitted 219 of them and recorded a TODO for 483. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The report lists 703 local specializations under `instances`. The driver emitted 219 of them and recorded a TODO for 484. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -74,6 +74,8 @@ The [float probes](../benchmarks/typed_floats.rs) run 694 assertions on 56 funct
 `f32::powf` can differ from Rust in the last bit: 5 of 1,041 separate samples did. Rust does not guarantee a bit-exact result for it.
 
 The [trait probes](../benchmarks/typed_traits.rs) run the same visitor in Rust and Blood on 65 `serde_json` functions. They compare 630 results: the callback selected, the exact value received and errors returned by the visitor. Three more checks copy a color space between `image` buffers whose pixel type implements the generated trait.
+
+The [move probes](../benchmarks/affine_oracle.rs) cover 23 `itertools` constructors and six `serde_json` reader and writer methods. They run the pinned Rust code, then check the matching Blood bodies against fixed expected values in 32 assertions. Closures are replaced by an empty value in Blood, so these probes check how the constructors move their inputs, not iteration.
 
 The derived equality tests compare 54 results from the private tic-tac-toe win check on 18 boards for both players and the blank marker. The driver uses rustc structural equality for fieldless enums and preserves custom equality as a TODO.
 
