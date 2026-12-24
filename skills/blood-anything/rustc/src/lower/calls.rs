@@ -960,14 +960,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Ok(format!("fail {wrapper} {{ value: {value} }}"));
                 }
                 if tcx.is_lang_item(parent, LangItem::OptionSome) {
-                    let option = self.ty(self.check.expr_ty(e))?;
+                    let option = self.constructor_ty(self.check.expr_ty(e))?;
                     return Ok(format!("{option}.Some({})", self.value(arg)?));
                 }
             }
-            let name = self.ty(self.check.expr_ty(e))?;
+            let name = self.constructor_ty(self.check.expr_ty(e))?;
             let mut fields = Vec::new();
             for (i, arg) in args.iter().enumerate() {
-                fields.push(format!("field{i}: {}", self.expr(arg)?));
+                let value = if self.program.functions[&self.key].snapshot_borrows {
+                    self.value(arg)?
+                } else {
+                    self.expr(arg)?
+                };
+                fields.push(format!("field{i}: {value}"));
             }
             let variant = if tcx.def_kind(parent) == DefKind::Variant {
                 format!(".{}", ident(tcx.item_name(parent)))
@@ -1840,6 +1845,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let ty = self.check.expr_ty(receiver).peel_refs();
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
+        if name == "as_ref"
+            && args.is_empty()
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::AsRef, tr))
+        {
+            let slice_element = |mut ty: ty::Ty<'tcx>| {
+                loop {
+                    match ty.kind() {
+                        ty::Ref(_, inner, _) => ty = *inner,
+                        ty::Slice(element) => return Some(*element),
+                        ty::Array(element, _) => return Some(*element),
+                        ty::Adt(def, args) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                            return Some(args.type_at(0));
+                        }
+                        _ => return None,
+                    }
+                }
+            };
+            let output_element = match self.check.expr_ty(e).peel_refs().kind() {
+                ty::Slice(element) => Some(*element),
+                _ => None,
+            };
+            if output_element.is_some()
+                && slice_element(ty).is_some_and(|element| Some(element) == output_element)
+            {
+                return self.expr(receiver);
+            }
+        }
         if args.is_empty() && self.primitive_conversion(id, receiver, self.check.expr_ty(e)) {
             return self.scalar_conversion(receiver, self.check.expr_ty(e));
         }
@@ -2145,6 +2179,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.crate_name(id.krate).as_str() == "core"
         {
             return self.option_method(e, receiver, name, callback, Some(default));
+        }
+        let literal_expect = name == "expect"
+            && args.len() == 1
+            && !id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                tcx.type_of(imp)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::Option))
+            })
+            && matches!(args[0].kind, E::Lit(_));
+        if option && literal_expect {
+            let recv = self.expr(receiver)?;
+            return self.unwrap_option(self.check.expr_ty(e), &recv);
         }
         if option && self.is_option_unwrap(id) {
             if let Some(place) = self.mutable_slice_place(e)? {

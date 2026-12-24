@@ -9,6 +9,8 @@ use itertools::EitherOrBoth::{self, Both, Left, Right};
 use libm::support::Round;
 
 mod hexparse;
+#[path = "hill_cipher.rs"]
+mod hill_extract;
 mod size_hint;
 use size_hint::SizeHint;
 
@@ -3943,6 +3945,222 @@ fn view_flat_snapshots() {
     println!("}}");
 }
 
+fn dynamic_flat_snapshots() {
+    use image::{DynamicImage, ImageBuffer, Luma, LumaA, Rgb, Rgba};
+
+    fn print_u8(case: usize, width: u32, height: u32, data: Vec<u8>, positive: bool) {
+        let image = if positive {
+            DynamicImage::ImageRgba8(ImageBuffer::<Rgba<u8>, _>::from_vec(width, height, data.clone()).unwrap())
+        } else {
+            DynamicImage::ImageLuma16(ImageBuffer::<Luma<u16>, _>::from_vec(width, height, vec![0u16; (width * height) as usize]).unwrap())
+        };
+        let expected = image.as_flat_samples_u8();
+        println!("test \"dynamic flat u8 {case}\" {{");
+        println!("    let color = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+        if positive {
+            println!("    let data: Vec<u8> = {data:?}");
+            println!("    let buf = ImageBuffer<Rgba<u8>, Vec<u8>> {{ width: {width}, height: {height}, _phantom: (), color: color, data: data }}");
+            println!("    let img = DynamicImage.ImageRgba8 {{ field0: buf }}");
+        } else {
+            let zeros = vec![0u16; (width * height) as usize];
+            println!("    let data: Vec<u16> = {zeros:?}");
+            println!("    let buf = ImageBuffer<Luma<u16>, Vec<u16>> {{ width: {width}, height: {height}, _phantom: (), color: color, data: data }}");
+            println!("    let img = DynamicImage.ImageLuma16 {{ field0: buf }}");
+        }
+        println!("    let out = images__dynimage__DynamicImage_as_flat_samples_u8(img)");
+        match expected {
+            Some(flat) => {
+                println!("    assert match out {{ .Some(f) => f.layout.width == {} && f.layout.height == {} && f.layout.channels == {} && f.samples.len() == {}u64, .None => false }}", flat.layout.width, flat.layout.height, flat.layout.channels, flat.samples.len());
+                for (i, value) in flat.samples.iter().enumerate() {
+                    println!("    assert match out {{ .Some(f) => f.samples[{i}] == {value}, .None => false }}");
+                }
+            }
+            None => println!("    assert out.is_none()"),
+        }
+        println!("}}");
+    }
+
+    fn print_u16(case: usize, width: u32, height: u32, data: Vec<u16>, positive: bool) {
+        let image = if positive {
+            DynamicImage::ImageRgb16(ImageBuffer::<Rgb<u16>, _>::from_vec(width, height, data.clone()).unwrap())
+        } else {
+            DynamicImage::ImageLumaA8(ImageBuffer::<LumaA<u8>, _>::from_vec(width, height, vec![0u8; (width * height * 2) as usize]).unwrap())
+        };
+        let expected = image.as_flat_samples_u16();
+        println!("test \"dynamic flat u16 {case}\" {{");
+        println!("    let color = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+        if positive {
+            println!("    let data: Vec<u16> = {data:?}");
+            println!("    let buf = ImageBuffer<Rgb<u16>, Vec<u16>> {{ width: {width}, height: {height}, _phantom: (), color: color, data: data }}");
+            println!("    let img = DynamicImage.ImageRgb16 {{ field0: buf }}");
+        } else {
+            let zeros = vec![0u8; (width * height * 2) as usize];
+            println!("    let data: Vec<u8> = {zeros:?}");
+            println!("    let buf = ImageBuffer<LumaA<u8>, Vec<u8>> {{ width: {width}, height: {height}, _phantom: (), color: color, data: data }}");
+            println!("    let img = DynamicImage.ImageLumaA8 {{ field0: buf }}");
+        }
+        println!("    let out = images__dynimage__DynamicImage_as_flat_samples_u16(img)");
+        match expected {
+            Some(flat) => {
+                println!("    assert match out {{ .Some(f) => f.layout.width == {} && f.layout.height == {} && f.layout.channels == {} && f.samples.len() == {}u64, .None => false }}", flat.layout.width, flat.layout.height, flat.layout.channels, flat.samples.len());
+                for (i, value) in flat.samples.iter().enumerate() {
+                    println!("    assert match out {{ .Some(f) => f.samples[{i}] == {value}, .None => false }}");
+                }
+            }
+            None => println!("    assert out.is_none()"),
+        }
+        println!("}}");
+    }
+
+    fn print_f32(case: usize, width: u32, height: u32, data: Vec<f32>, positive: bool) {
+        let image = if positive {
+            DynamicImage::ImageRgba32F(ImageBuffer::<Rgba<f32>, _>::from_vec(width, height, data.clone()).unwrap())
+        } else {
+            DynamicImage::ImageLuma8(ImageBuffer::<Luma<u8>, _>::from_vec(width, height, vec![0u8; (width * height) as usize]).unwrap())
+        };
+        let expected = image.as_flat_samples_f32();
+        println!("test \"dynamic flat f32 {case}\" {{");
+        println!("    let color = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+        if positive {
+            println!("    let data: Vec<f32> = {data:?}");
+            println!("    let buf = ImageBuffer<Rgba<f32>, Vec<f32>> {{ width: {width}, height: {height}, _phantom: (), color: color, data: data }}");
+            println!("    let img = DynamicImage.ImageRgba32F {{ field0: buf }}");
+        } else {
+            let zeros = vec![0u8; (width * height) as usize];
+            println!("    let data: Vec<u8> = {zeros:?}");
+            println!("    let buf = ImageBuffer<Luma<u8>, Vec<u8>> {{ width: {width}, height: {height}, _phantom: (), color: color, data: data }}");
+            println!("    let img = DynamicImage.ImageLuma8 {{ field0: buf }}");
+        }
+        println!("    let out = images__dynimage__DynamicImage_as_flat_samples_f32(img)");
+        match expected {
+            Some(flat) => {
+                println!("    assert match out {{ .Some(f) => f.layout.width == {} && f.layout.height == {} && f.layout.channels == {} && f.samples.len() == {}u64, .None => false }}", flat.layout.width, flat.layout.height, flat.layout.channels, flat.samples.len());
+                for (i, value) in flat.samples.iter().enumerate() {
+                    println!("    assert match out {{ .Some(f) => f.samples[{i}] == {value:?}, .None => false }}");
+                }
+            }
+            None => println!("    assert out.is_none()"),
+        }
+        println!("}}");
+    }
+
+    print_u8(0, 2, 1, vec![10u8, 20, 30, 40, 50, 60, 70, 80], true);
+    print_u8(1, 1, 1, vec![], false);
+    print_u16(0, 1, 2, vec![300u16, 301, 302, 400, 401, 402], true);
+    print_u16(1, 1, 1, vec![], false);
+    print_f32(0, 1, 1, vec![0.5f32, -1.25, 3.75, 8.0], true);
+    print_f32(1, 1, 1, vec![], false);
+}
+
+macro_rules! dynamic_flat_case {
+    ($case:expr, $variant:ident, $pixel:ty, $pixel_text:expr, $element_text:expr, $data:expr, $method:ident, $blood:expr) => {{
+        let data = $data;
+        let width = 2u32;
+        let height = 1u32;
+        let image = DynamicImage::$variant(ImageBuffer::<$pixel, _>::from_vec(width, height, data.clone()).unwrap());
+        let expected = image.$method();
+        println!("test \"dynamic flat {} {}\" {}", $blood, $case, "{");
+        println!("    let color = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+        println!("    let data: Vec<{}> = {:?}", $element_text, data);
+        println!("    let buf = ImageBuffer<{}, Vec<{}>> {{ width: 2, height: 1, _phantom: (), color: color, data: data }}", $pixel_text, $element_text);
+        println!("    let img = DynamicImage.{} {{ field0: buf }}", stringify!($variant));
+        println!("    let out = images__dynimage__DynamicImage_as_flat_samples_{}(img)", $blood);
+        let flat = expected.unwrap();
+        println!("    assert match out {{ .Some(f) => f.layout.width == {} && f.layout.height == {} && f.layout.channels == {} && f.samples.len() == {}u64, .None => false }}", flat.layout.width, flat.layout.height, flat.layout.channels, flat.samples.len());
+        for (i, value) in flat.samples.iter().enumerate() {
+            println!("    assert match out {{ .Some(f) => f.samples[{i}] == {value:?}, .None => false }}");
+        }
+        println!("}}");
+    }};
+}
+
+fn dynamic_flat_variant_snapshots() {
+    use image::{DynamicImage, ImageBuffer};
+
+    dynamic_flat_case!("luma8", ImageLuma8, image::Luma<u8>, "Luma<u8>", "u8", vec![9u8, 17], as_flat_samples_u8, "u8");
+    dynamic_flat_case!("luma_a8", ImageLumaA8, image::LumaA<u8>, "LumaA<u8>", "u8", vec![9u8, 255, 17, 128], as_flat_samples_u8, "u8");
+    dynamic_flat_case!("rgb8", ImageRgb8, image::Rgb<u8>, "Rgb<u8>", "u8", vec![1u8, 2, 3, 4, 5, 6], as_flat_samples_u8, "u8");
+    dynamic_flat_case!("luma16", ImageLuma16, image::Luma<u16>, "Luma<u16>", "u16", vec![513u16, 1027], as_flat_samples_u16, "u16");
+    dynamic_flat_case!("luma_a16", ImageLumaA16, image::LumaA<u16>, "LumaA<u16>", "u16", vec![513u16, 65535, 1027, 32768], as_flat_samples_u16, "u16");
+    dynamic_flat_case!("rgba16", ImageRgba16, image::Rgba<u16>, "Rgba<u16>", "u16", vec![1u16, 2, 3, 4, 5, 6, 7, 8], as_flat_samples_u16, "u16");
+    dynamic_flat_case!("luma32f", ImageLuma32F, image::Luma<f32>, "Luma<f32>", "f32", vec![0.25f32, -2.5], as_flat_samples_f32, "f32");
+    dynamic_flat_case!("luma_a32f", ImageLumaA32F, image::LumaA<f32>, "LumaA<f32>", "f32", vec![0.25f32, 1.0, -2.5, 0.5], as_flat_samples_f32, "f32");
+    dynamic_flat_case!("rgb32f", ImageRgb32F, image::Rgb<f32>, "Rgb<f32>", "f32", vec![0.5f32, 1.5, -2.0, 3.0, -4.5, 5.25], as_flat_samples_f32, "f32");
+}
+
+fn sample_layout_snapshots() {
+    println!("test \"sample layout packed constructors\" {{");
+    for (case, (channels, width, height)) in [
+        (1u8, 1u32, 1u32),
+        (3, 2, 4),
+        (4, 7, 3),
+        (u8::MAX, 0, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for row in [true, false] {
+            let layout = if row {
+                image::flat::SampleLayout::row_major_packed(channels, width, height)
+            } else {
+                image::flat::SampleLayout::column_major_packed(channels, width, height)
+            };
+            let call = if row {
+                format!("images__flat__SampleLayout_row_major_packed({channels}u8, {width}, {height})")
+            } else {
+                format!("images__flat__SampleLayout_column_major_packed({channels}u8, {width}, {height})")
+            };
+            println!(
+                "    let l{case}{} = {call}",
+                if row { "r" } else { "c" }
+            );
+            println!(
+                "    assert l{case}{}.channels == {} && l{case}{}.width == {} && l{case}{}.height == {} && l{case}{}.width_stride == {}u64 && l{case}{}.height_stride == {}u64",
+                if row { "r" } else { "c" }, layout.channels,
+                if row { "r" } else { "c" }, layout.width,
+                if row { "r" } else { "c" }, layout.height,
+                if row { "r" } else { "c" }, layout.width_stride,
+                if row { "r" } else { "c" }, layout.height_stride
+            );
+        }
+    }
+    println!("}}");
+}
+
+fn cipher_expect_snapshots() {
+    println!("test \"hill decrypt key snapshots\" {{");
+    for (case, key) in [
+        vec![vec![1i32, 2], vec![3, 5]],
+        vec![vec![1i32, 2, 3], vec![0, 1, 4], vec![0, 0, 1]],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cipher = hill_extract::HillCipher::new(key.clone()).unwrap();
+        let expected = cipher.make_decrypt_key();
+        let n = key.len();
+        println!("    let key{case}: Vec<Vec<i32>> = {key:?}");
+        println!("    let h{case} = HillCipher {{ encrypt_key: key{case}, break_key: {n} }}");
+        println!("    let d{case} = ciphers__hill_cipher__HillCipher_make_decrypt_key(h{case})");
+        println!("    assert d{case}.len() == {}u64", expected.len());
+        for (row, values) in expected.iter().enumerate() {
+            println!("    assert d{case}[{row}].len() == {}u64", values.len());
+            for (col, value) in values.iter().enumerate() {
+                println!("    assert d{case}[{row}][{col}] == {value}");
+            }
+        }
+    }
+    println!("}}");
+    println!("test \"rsa keypair snapshots\" {{");
+    for (case, (p, q)) in [(61u64, 53u64), (71, 67)].into_iter().enumerate() {
+        let (public, private) = the_algorithms_rust::ciphers::generate_keypair(p, q);
+        println!("    let pair{case} = generate_keypair({p}, {q})");
+        println!("    assert pair{case}.0.n == {} && pair{case}.0.e == {}", public.n, public.e);
+        println!("    assert pair{case}.1.n == {} && pair{case}.1.d == {}", private.n, private.d);
+    }
+    println!("}}");
+}
+
 fn regex_matches() {
     let string_re = regex::Regex::new("α+").unwrap();
     let bytes_re = regex::bytes::Regex::new("α+").unwrap();
@@ -4672,6 +4890,9 @@ fn main() {
             image_private_borrow_snapshots();
             pnm_optional_snapshots();
             view_flat_snapshots();
+            dynamic_flat_snapshots();
+            dynamic_flat_variant_snapshots();
+            sample_layout_snapshots();
             subimage_projection_snapshots();
             typed_errors::image_errors::compare();
             typed_traits::image();
@@ -4778,6 +4999,7 @@ fn main() {
             println!("}}");
             kth_factor_slice_get();
             matrix_projection_snapshots();
+            cipher_expect_snapshots();
         }
         Some("libm") => {
             hex_float_parser();

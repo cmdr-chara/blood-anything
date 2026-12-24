@@ -440,3 +440,97 @@ test "forwarded slices" {
 ''')
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_composite_immutable_snapshots_leave_match_bindings(self):
+        source = self.root / "composite_snapshots.rs"
+        source.write_text(r'''
+pub enum ImageData {
+    U8(Vec<u8>),
+    U16(Vec<u16>),
+}
+
+pub struct Flat<B> {
+    pub samples: B,
+    pub stride: u32,
+}
+
+impl ImageData {
+    fn new_u8() -> ImageData { ImageData::U8(vec![3, 5, 8, 13]) }
+    fn new_u16() -> ImageData { ImageData::U16(vec![300]) }
+    pub fn flat_u8(&self) -> Option<Flat<&[u8]>> {
+        match *self {
+            ImageData::U8(ref pixels) => Some(Flat { samples: pixels.as_ref(), stride: 2 }),
+            _ => None,
+        }
+    }
+}
+
+pub fn flat_sum(n: i32) -> i32 {
+    let image = ImageData::new_u8();
+    match image.flat_u8() {
+        Some(flat) => (flat.samples[0] + flat.samples[1] + flat.samples[2] + flat.samples[3]) as i32 + n * 0,
+        None => -1,
+    }
+}
+
+pub fn wrong_variant_is_none(n: i32) -> i32 {
+    let image = ImageData::new_u16();
+    (image.flat_u8().is_none() as i32) + n * 0
+}
+
+pub fn literal_expect(n: i32) -> i32 { Some(7i32).expect("missing") + n * 0 }
+
+pub fn dynamic_expect(message: &str) -> i32 { Some(7i32).expect(message) }
+
+pub fn cell_direct(x: &core::cell::Cell<u32>) -> &core::cell::Cell<u32> { x }
+
+pub enum MutableData {
+    Bytes(Vec<u8>),
+}
+impl MutableData {
+    pub fn mut_slice(&mut self) -> &mut [u8] { match self { MutableData::Bytes(xs) => xs.as_mut_slice() } }
+}
+''')
+        report, items = self.translate(
+            source,
+            self.root / "port",
+            "--verify",
+            "--edges",
+            "--count",
+            "4",
+        )
+        self.assertEqual(report["verified_samples"], 12)
+        self.assertCountEqual(
+            report["verified_symbols"], ["flat_sum", "wrong_variant_is_none", "literal_expect"]
+        )
+        flat = items["ImageData_flat_u8"]
+        self.assertIsNone(flat["todo"])
+        self.assertEqual(items["cell_direct"]["todo"], "escaping borrow")
+        self.assertEqual(items["MutableData_mut_slice"]["todo"], "escaping borrow")
+        self.assertIsNotNone(items["dynamic_expect"]["todo"])
+        blood = (self.root / "port/port.blood").read_text()
+        blood += (self.root / "port/module.blood").read_text()
+        self.assertIn(
+            "pub fn ImageData_flat_u8(this: ImageData) -> Option<Flat<Vec<u8>>>",
+            blood,
+        )
+        self.assertIn("samples: (pixels_ba11).clone()", blood)
+
+    def test_composite_snapshots_copy_received_references(self):
+        source = self.root / "received_references.rs"
+        source.write_text(r"""
+pub struct W { a: Vec<i32>, t: (i32, i32) }
+fn mixed(a: &W) -> (&W, i32) { (a, 1) }
+fn optional(a: &W) -> Option<(&W, i32)> { Some((a, 2)) }
+fn chosen<'a>(a: &'a W, b: &'a W, f: bool) -> (&'a W, &'a W) { let c = if f { a } else { b }; (c, b) }
+fn twice(a: &W) -> (&W, &W) { (a, a) }
+fn make(x: i32) -> W { W { a: vec![x, 2], t: (x, 1) } }
+fn mix(w: &W) -> i32 { w.a[0] ^ w.t.1 }
+pub fn run_mixed(x: i32) -> i32 { let w = make(x); mix(mixed(&w).0) }
+pub fn run_optional(x: i32) -> i32 { let w = make(x); match optional(&w) { Some((q, n)) => mix(q) ^ n, None => 0 } }
+pub fn run_chosen(x: i32) -> i32 { let w = make(x); let v = make(9); let p = chosen(&w, &v, x > 0); mix(p.0) ^ mix(p.1) }
+pub fn run_twice(x: i32) -> i32 { let w = make(x); let p = twice(&w); mix(p.0) ^ p.1.t.0 }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges", "--count", "20")
+        self.assertEqual([name for name, item in items.items() if item["todo"]], [])
+        self.assertEqual(report["verified_samples"], 80)

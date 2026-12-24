@@ -270,6 +270,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         self.program.types.blood(ty)
     }
 
+    fn constructor_ty(&self, ty: Ty<'tcx>) -> Code {
+        let function = &self.program.functions[&self.key];
+        if function.snapshot_borrows && self.program.types.shared_borrowed_output(ty) {
+            return self.program.types.snapshot_type(ty);
+        }
+        self.ty(ty)
+    }
+
     fn place_root(&self, expr: &Expr<'_>) -> Option<hir::HirId> {
         match expr.kind {
             E::Path(ref path) => match self.check.qpath_res(path, expr.hir_id) {
@@ -2494,7 +2502,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return Ok("()".into());
                 }
                 let parent = self.tcx.parent(id);
-                let name = self.ty(self.check.expr_ty(e))?;
+                let name = self.constructor_ty(self.check.expr_ty(e))?;
                 if self.tcx.def_kind(parent) == hir::def::DefKind::Variant {
                     Ok(format!("{name}.{}", ident(self.tcx.item_name(parent))))
                 } else {
@@ -3377,7 +3385,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             value
                         };
                         // A literal owns its items, and str items are read views.
-                        Ok(if crate::types::shared_str(self.check.expr_ty(x)) {
+                        // So does a snapshot returned to the caller.
+                        Ok(if crate::types::shared_str(self.check.expr_ty(x))
+                            || self.program.functions[&self.key].snapshot_text
+                                && self
+                                    .program
+                                    .types
+                                    .snapshot_ref(self.check.expr_ty_adjusted(x))
+                        {
                             format!("({value}).clone()")
                         } else {
                             value
@@ -3404,7 +3419,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 ))
             }
             E::Struct(path, fields, hir::StructTailExpr::None) => {
-                let mut name = self.ty(ty)?;
+                let mut name = self.constructor_ty(ty)?;
                 if let Res::Def(hir::def::DefKind::Variant, id) =
                     self.check.qpath_res(path, e.hir_id)
                 {

@@ -58,6 +58,7 @@ pub struct Function<'tcx> {
     pub operations: Vec<Operation>,
     pub output: String,
     pub snapshot_text: bool,
+    pub snapshot_borrows: bool,
     pub error: Option<String>,
     pub effects: Effects,
     pub calls: Vec<Call<'tcx>>,
@@ -576,10 +577,27 @@ impl<'tcx> Function<'tcx> {
         }
         self.snapshot_text = self.error.is_none()
             && (types.snapshot_output(output) || forwards_input_slice(tcx, types, body, output));
+        let snapshot_borrow_type = if !self.snapshot_text
+            && self.error.is_none()
+            && !output.has_aliases()
+            && types.snapshot_borrowed_output(output)
+        {
+            types.snapshot_type(output).ok()
+        } else {
+            None
+        };
+        self.snapshot_borrows = snapshot_borrow_type.is_some();
+        if self.snapshot_borrows {
+            self.snapshot_text = true;
+        }
         if !self.snapshot_text && types.borrowed(output) {
             return Err("escaping borrow".into());
         }
-        self.output = types.signature_type(output)?;
+        self.output = if let Some(snapshot) = snapshot_borrow_type {
+            snapshot
+        } else {
+            types.signature_type(output)?
+        };
         let numeric = |t: ty::Ty<'_>| {
             t.is_numeric()
                 && !crate::types::wide_int(t)

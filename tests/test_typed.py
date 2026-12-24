@@ -1775,7 +1775,7 @@ test "none" { let ignored = increment(4294967295) }
     def test_partial_port_verifies_only_supported_exports(self):
         source = self.root / "partial.rs"
         source.write_text("""
-pub fn broken(x: i32) -> i32 { x.checked_add(1).expect("overflow") }
+pub fn broken(x: i32) -> i32 { Some(vec![x]).unwrap().len() as i32 }
 fn helper(mut x: i32) -> i32 { x += 1; x }
 pub fn good(x: i32) -> i32 { crate::helper(x) }
 """)

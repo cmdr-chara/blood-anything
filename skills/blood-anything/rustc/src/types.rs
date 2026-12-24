@@ -106,6 +106,12 @@ pub fn dynamic(ty: Ty<'_>) -> Option<DefId> {
     None
 }
 
+fn tcx_is_cell(tcx: TyCtxt<'_>, id: rustc_span::def_id::DefId) -> bool {
+    tcx.is_diagnostic_item(sym::Cell, id)
+        || tcx.is_diagnostic_item(sym::RefCell, id)
+        || tcx.is_lang_item(id, crate::LangItem::UnsafeCell)
+}
+
 pub struct Types<'tcx> {
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub ordering_used: std::cell::Cell<bool>,
@@ -363,6 +369,114 @@ impl<'tcx> Types<'tcx> {
             return Ok(format!("({})", fields.join(", ")));
         }
         self.blood(ty)
+    }
+
+    // Owned representation of immutable borrowed data. Shared slices become
+    // Vec values so a snapshot can leave a match arm or other local scope.
+    pub fn snapshot_type(&self, ty: Ty<'tcx>) -> Code {
+        let tcx = self.tcx;
+        match *ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => {
+                if inner.is_str() {
+                    return Ok("str".into());
+                }
+                if let ty::Slice(element) = inner.kind() {
+                    return Ok(format!("Vec<{}>", self.snapshot_type(*element)?));
+                }
+                self.snapshot_type(inner)
+            }
+            ty::Ref(..) => Err(format!("mutable reference in snapshot {ty}")),
+            ty::Slice(inner) => Ok(format!("Vec<{}>", self.snapshot_type(inner)?)),
+            ty::Array(inner, size) => {
+                let n = array_len(tcx, size).ok_or("unevaluated array length")?;
+                Ok(format!("[{}; {n}]", self.snapshot_type(inner)?))
+            }
+            ty::Tuple(fields) if fields.len() != 1 => {
+                let fields = fields
+                    .iter()
+                    .map(|t| self.snapshot_type(t))
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(format!("({})", fields.join(", ")))
+            }
+            ty::Adt(def, args)
+                if tcx.is_diagnostic_item(sym::Vec, def.did())
+                    || tcx.is_lang_item(def.did(), crate::LangItem::Option) =>
+            {
+                Ok(format!(
+                    "{}<{}>",
+                    tcx.item_name(def.did()),
+                    self.snapshot_type(args.type_at(0))?
+                ))
+            }
+            ty::Adt(def, args) if args.types().next().is_some() => {
+                let id = def.did();
+                if !id.is_local() {
+                    return Err(format!("generic type {ty}"));
+                }
+                let name = self.name(id)?;
+                let mut params = Vec::new();
+                for arg in args.types() {
+                    params.push(self.snapshot_type(arg)?);
+                }
+                Ok(format!("{name}<{}>", params.join(", ")))
+            }
+            _ => self.blood(ty),
+        }
+    }
+
+    // Composite immutable data can be returned as a deep snapshot when every
+    // shared referent is plain cloneable data. Mutable references and interior
+    // mutability remain escaping borrows.
+    pub fn snapshot_borrowed_output(&self, ty: Ty<'tcx>) -> bool {
+        // Require a caller lifetime: without it the translator cannot prove
+        // the composite borrow is rooted in input data rather than a promoted
+        // temporary, so static-only composite outputs conservatively stay TODO.
+        let input_lifetime = ty.walk().any(|arg| {
+            arg.as_region().is_some_and(|region| region != self.tcx.lifetimes.re_static)
+                || arg.as_type().is_some_and(|part| {
+                    matches!(part.kind(), ty::Ref(region, ..) if *region != self.tcx.lifetimes.re_static)
+                })
+        });
+        if !input_lifetime || !self.shared_borrowed_output(ty) {
+            return false;
+        }
+        ty.walk().filter_map(|arg| arg.as_type()).all(|part| {
+            let ty::Ref(_, inner, hir::Mutability::Not) = part.kind() else {
+                return true;
+            };
+            if inner.is_str() {
+                return true;
+            }
+            if let ty::Slice(element) = inner.kind() {
+                return self.cloneable_data(*element);
+            }
+            self.cloneable_data(*inner)
+        })
+    }
+
+    // Returned borrowed data is snapshot-safe only when no mutable reference
+    // or interior mutability can be observed through it.
+    pub fn shared_borrowed_output(&self, ty: Ty<'tcx>) -> bool {
+        let mut borrowed = false;
+        for arg in ty.walk() {
+            if let Some(region) = arg.as_region()
+                && region != self.tcx.lifetimes.re_static
+            {
+                borrowed = true;
+            }
+            let Some(ty) = arg.as_type() else {
+                continue;
+            };
+            match ty.kind() {
+                ty::Ref(_, _, hir::Mutability::Mut) => return false,
+                ty::Ref(_, _, hir::Mutability::Not) => borrowed = true,
+                ty::Adt(def, _) if tcx_is_cell(self.tcx, def.did()) => {
+                    return false;
+                }
+                _ => (),
+            }
+        }
+        borrowed
     }
 
     pub fn blood(&self, ty: Ty<'tcx>) -> Code {
