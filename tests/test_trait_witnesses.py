@@ -298,8 +298,8 @@ pub trait IntoIt: Iterator {
                 line for line in generated.splitlines()
                 if line.startswith("pub fn pair_next<")
             )
-            self.assertIn("I: Copy + BaTrait_std_iter_Iterator<I_Item>", pair_signature)
-            self.assertIn("J: Copy + BaTrait_std_iter_Iterator<I_Item>", pair_signature)
+            self.assertIn("I: BaTrait_std_iter_Iterator<I_Item>", pair_signature)
+            self.assertIn("J: BaTrait_std_iter_Iterator<I_Item>", pair_signature)
             go_signature = next(
                 line for line in generated.splitlines() if line.startswith("pub fn go<")
             )

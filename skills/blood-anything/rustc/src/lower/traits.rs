@@ -163,7 +163,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 true
             }
-            ty::Param(_param) => {
+            ty::Param(param) => {
                 let mut found = None;
                 for clause in tcx.param_env(self.id).caller_bounds() {
                     let Some(bound) = clause.as_projection_clause() else {
@@ -189,6 +189,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 let Some((from, to)) = found else {
                     return false;
+                };
+                // Rename whichever of the two equal names the caller prints.
+                let from = if function.projection_substitutions.contains_key(&param.index) {
+                    from
+                } else {
+                    ident(param.name)
                 };
                 if !replacements.iter().any(|(old, _)| *old == from) {
                     replacements.push((from, to));

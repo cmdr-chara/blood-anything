@@ -241,7 +241,7 @@ pub fn itertools_constructor_defaults() {
     println!("impl BaTrait_Itertools for TestIter {{  }}");
     println!("impl BaTrait_tuple_impl_HomogeneousTuple for (i32, i32) {{  }}");
     println!(
-        "impl BaTrait_tuple_impl_TupleCollect<i32, [Option<i32>; 1]> for (i32, i32) {{  }}"
+        "impl BaTrait_tuple_impl_TupleCollect<i32, [Option<i32>; 1]> for (i32, i32) {{ fn buffer_default() -> [Option<i32>; 1] {{ [Option<i32>.None] }} }}"
     );
     println!("impl BaTrait_std_hash_BuildHasher<u8> for TestHasher {{  }}");
     println!("test \"itertools constructor default methods\" {{");
@@ -448,6 +448,7 @@ pub fn libm_trait_defaults() {
         println!("    fn EXP_SAT() -> u32 {{ {expsat}u32 }}");
         println!("    fn EXP_MAX() -> i32 {{ {expmax} }}");
         println!("    fn EXP_MIN() -> i32 {{ {expmin} }}");
+        println!("    fn EXP_MIN_SUBNORM() -> i32 {{ {} }}", expmin - sigbits as i32);
         println!("    fn EXP_MASK() -> {int} {{ {expmask}{int} }}");
         println!("    fn NEG_ONE() -> Self {{ {float}_from_bits({negonebits}{int}) }}");
         println!("    fn NEG_ZERO() -> Self {{ {float}_from_bits({negzerobits}{int}) }}");
@@ -507,6 +508,7 @@ pub fn libm_trait_defaults() {
         }
         println!("    fn int_ONE() -> {int} {{ 1{int} }}");
         println!("    fn int_ZERO() -> {int} {{ 0{int} }}");
+        println!("    fn int_sub(move x: {int}, move y: {int}) -> {int} {{ x - y }}");
         println!("    fn int_add_assign(mut x: {int}, move y: {int}) -> () {{ x += y }}");
         println!("    fn int_bitand(move x: {int}, move y: {int}) -> {int} {{ (x & y) }}");
         println!("    fn int_bitand_assign(mut x: {int}, move y: {int}) -> () {{ x &= y }}");
@@ -718,7 +720,7 @@ pub fn libm_trait_defaults() {
     ] {
         let expected = <f32 as Float>::from_parts(negative, exponent, significand).to_bits();
         println!(
-            "    assert from_parts<u32, i32, f32, f32>({negative}, {exponent}u32, {significand}u32).to_bits() == {expected}"
+            "    assert from_parts<u32, i32, f32>({negative}, {exponent}u32, {significand}u32).to_bits() == {expected}"
         );
     }
     for (negative, exponent, significand) in [
@@ -730,7 +732,7 @@ pub fn libm_trait_defaults() {
     ] {
         let expected = <f64 as Float>::from_parts(negative, exponent, significand).to_bits();
         println!(
-            "    assert from_parts<u64, i64, f64, f64>({negative}, {exponent}u32, {significand}u64).to_bits() == {expected}"
+            "    assert from_parts<u64, i64, f64>({negative}, {exponent}u32, {significand}u64).to_bits() == {expected}"
         );
     }
     for (x, y) in [
@@ -745,7 +747,7 @@ pub fn libm_trait_defaults() {
         let (x, y) = (f32::from_bits(x), f32::from_bits(y));
         let expected = libm::fmodf(x, y).to_bits();
         println!(
-            "    assert fmod<u32, i32, f32, f32>(f32.from_bits({}), f32.from_bits({})).to_bits() == {expected}",
+            "    assert fmod<u32, i32, f32>(f32.from_bits({}), f32.from_bits({})).to_bits() == {expected}",
             x.to_bits(),
             y.to_bits()
         );
@@ -762,7 +764,7 @@ pub fn libm_trait_defaults() {
         let (x, y) = (f64::from_bits(x), f64::from_bits(y));
         let expected = libm::fmod(x, y).to_bits();
         println!(
-            "    assert fmod<u64, i64, f64, f64>(f64.from_bits({}), f64.from_bits({})).to_bits() == {expected}",
+            "    assert fmod<u64, i64, f64>(f64.from_bits({}), f64.from_bits({})).to_bits() == {expected}",
             x.to_bits(),
             y.to_bits()
         );
@@ -786,10 +788,10 @@ pub fn libm_trait_defaults() {
         let x = f32::from_bits(bits);
         let rint = libm::rintf(x).to_bits();
         let even = libm::roundevenf(x).to_bits();
-        println!("    let rr32_{bits} = rint_round<u32, i32, f32, f32>(f32.from_bits({bits}), Round.Nearest)");
+        println!("    let rr32_{bits} = rint_round<u32, i32, f32>(f32.from_bits({bits}), Round.Nearest)");
         println!("    assert rr32_{bits}.val.to_bits() == {rint} && rr32_{bits}.status.field0 == 0u8");
         println!(
-            "    assert roundeven_impl<u32, i32, f32, f32>(f32.from_bits({bits})).to_bits() == {even}"
+            "    assert roundeven_impl<u32, i32, f32>(f32.from_bits({bits})).to_bits() == {even}"
         );
     }
     for bits in [
@@ -809,10 +811,10 @@ pub fn libm_trait_defaults() {
         let x = f64::from_bits(bits);
         let rint = libm::rint(x).to_bits();
         let even = libm::roundeven(x).to_bits();
-        println!("    let rr64_{bits} = rint_round<u64, i64, f64, f64>(f64.from_bits({bits}), Round.Nearest)");
+        println!("    let rr64_{bits} = rint_round<u64, i64, f64>(f64.from_bits({bits}), Round.Nearest)");
         println!("    assert rr64_{bits}.val.to_bits() == {rint} && rr64_{bits}.status.field0 == 0u8");
         println!(
-            "    assert roundeven_impl<u64, i64, f64, f64>(f64.from_bits({bits})).to_bits() == {even}"
+            "    assert roundeven_impl<u64, i64, f64>(f64.from_bits({bits})).to_bits() == {even}"
         );
     }
     println!("}}");
@@ -838,7 +840,7 @@ pub fn libm_trait_defaults() {
     ] {
         let expected = goldschmidt_original::goldschmidt::<f32, u32>(r, s, count, final_set);
         println!(
-            "    let gs{case} = goldschmidt<f32, u64, u32, i32, u32, u32>({r}u32, {s}u32, {count}u32, {final_set})"
+            "    let gs{case} = goldschmidt<f32, u64, i32, u32, u32>({r}u32, {s}u32, {count}u32, {final_set})"
         );
         println!("    assert gs{case}.0 == {}u32 && gs{case}.1 == {}u32", expected.0, expected.1);
     }

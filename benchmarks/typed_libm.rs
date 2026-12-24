@@ -477,15 +477,15 @@ pub fn libm() {
     println!("test \"generic integer halves\" {{");
     for (lo, hi) in [(0u8, 0u8), (1, 2), (0xab, 0xcd)] {
         let expected = <u16 as libm::support::DInt>::from_lo_hi(lo, hi);
-        println!("    assert from_lo_hi<u8, u16, u16>({lo}u8, {hi}u8) == {expected}u16");
+        println!("    assert from_lo_hi<u8, u16>({lo}u8, {hi}u8) == {expected}u16");
     }
     for (lo, hi) in [(0u16, 0u16), (1, 2), (0xabcd, 0xef01)] {
         let expected = <u32 as libm::support::DInt>::from_lo_hi(lo, hi);
-        println!("    assert from_lo_hi<u16, u32, u32>({lo}u16, {hi}u16) == {expected}u32");
+        println!("    assert from_lo_hi<u16, u32>({lo}u16, {hi}u16) == {expected}u32");
     }
     for (lo, hi) in [(0u32, 0u32), (1, 2), (0x89ab_cdef, 0x0123_4567)] {
         let expected = <u64 as libm::support::DInt>::from_lo_hi(lo, hi);
-        println!("    assert from_lo_hi<u32, u64, u64>({lo}u32, {hi}u32) == {expected}u64");
+        println!("    assert from_lo_hi<u32, u64>({lo}u32, {hi}u32) == {expected}u64");
     }
     for (a, b) in [(0u8, 0u8), (0xff, 0xff), (0x35, 0x91)] {
         let expected = <u8 as libm::support::HInt>::widen_mul(a, b).hi();
@@ -615,7 +615,7 @@ pub fn libm() {
         (0x1234_5678, 0x9abc_def0),
     ] {
         let result = <u64 as libm::support::DInt>::from_lo_hi(lo, hi);
-        println!("    assert from_lo_hi<u32, u64, u64>({lo}u32, {hi}u32) == {result}u64");
+        println!("    assert from_lo_hi<u32, u64>({lo}u32, {hi}u32) == {result}u64");
     }
     println!("}}");
 

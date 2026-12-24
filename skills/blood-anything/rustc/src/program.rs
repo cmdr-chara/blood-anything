@@ -1045,6 +1045,15 @@ impl<'tcx> Function<'tcx> {
                 ident(target.name)
             };
             let to = projection_name(tcx, implementation.name, bound.def_id());
+            // A witness that already names the equal parameter declares no
+            // separate projection to print.
+            if !self
+                .generics
+                .iter()
+                .any(|g| g.split(':').next() == Some(to.as_str()))
+            {
+                continue;
+            }
             self.projection_substitutions
                 .insert(target.index, (from, to));
         }
@@ -2089,16 +2098,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         let storable = lower.storable.clone();
         let (effects, calls, operations) = (lower.effects, lower.calls, lower.operations);
         let f = program.functions.get_mut(&id).unwrap();
-        for index in storable {
-            if index >= tcx.generics_of(id.id).count() as u32 {
-                continue;
-            }
-            let param = tcx.generics_of(id.id).param_at(index as usize, tcx);
-            let name = if param.name == rustc_span::kw::SelfUpper {
-                "BaSelf".to_string()
-            } else {
-                crate::types::ident(param.name)
-            };
+        for name in storable {
             for declaration in &mut f.generics {
                 if declaration == &name {
                     *declaration = format!("{name}: std.Storable");

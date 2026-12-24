@@ -129,7 +129,7 @@ pub struct Lower<'a, 'tcx> {
     pub calls: Vec<Call<'tcx>>,
     pub operations: Vec<Operation>,
     pub request: Option<Key<'tcx>>,
-    pub storable: std::collections::BTreeSet<u32>,
+    pub storable: std::collections::BTreeSet<String>,
     prologues: Vec<String>,
     pattern_guards: RefCell<Vec<String>>,
     bindings: HashMap<hir::HirId, String>,
@@ -3954,24 +3954,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         }
                         continue;
                     }
-                    if crate::types::mutable_view(self.tcx, ty)
-                        && let Some(init) = local.init
-                        && let PatKind::Binding(
-                            hir::BindingMode::NONE | hir::BindingMode::MUT,
-                            key,
-                            _,
-                            None,
-                        ) = local.pat.kind
-                        && local.els.is_none()
-                    {
-                        let local_ty = self.program.types.mutable_view_type(ty)?;
-                        let value = self.expr(init)?;
-                        lines.push(format!(
-                            "let {}: {local_ty} = {value}",
-                            self.local_name(key)
-                        ));
-                        continue;
-                    }
                     if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                         // The borrow is exclusive while the name is in use, so
                         // the name can stand for the place itself.
@@ -3986,6 +3968,37 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 self.aliases.insert(key, root);
                             }
                             self.bindings.insert(key, place);
+                            continue;
+                        }
+                        if crate::types::mutable_view(self.tcx, ty)
+                            && let Some(init) = local.init
+                            && let PatKind::Binding(
+                                hir::BindingMode::NONE | hir::BindingMode::MUT,
+                                key,
+                                _,
+                                None,
+                            ) = local.pat.kind
+                            && local.els.is_none()
+                        {
+                            // Blood copies a range of array storage into an immutable view.
+                            let mut source = init;
+                            while let E::AddrOf(_, _, inner)
+                            | E::DropTemps(inner)
+                            | E::Use(inner, _) = source.kind
+                            {
+                                source = inner;
+                            }
+                            if let E::Index(base, ..) = source.kind
+                                && self.check.expr_ty(base).peel_refs().is_array()
+                            {
+                                return Err("mutable array view".into());
+                            }
+                            let local_ty = self.program.types.mutable_view_type(ty)?;
+                            let value = self.expr(init)?;
+                            lines.push(format!(
+                                "let {}: {local_ty} = {value}",
+                                self.local_name(key)
+                            ));
                             continue;
                         }
                         return Err("local mutable reference alias".into());

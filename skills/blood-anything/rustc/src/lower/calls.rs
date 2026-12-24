@@ -943,7 +943,28 @@ impl<'tcx> Lower<'_, 'tcx> {
                                     alias.kind
                                     && let ty::Param(owner) = alias.args.type_at(0).kind() =>
                             {
-                                crate::types::projection_name(self.tcx, owner.name, assoc)
+                                // Of two equal projections, name the one the
+                                // caller declares. Blood sees two declared ones
+                                // as different types.
+                                let equal =
+                                    crate::types::projection_name(self.tcx, owner.name, assoc);
+                                match implementor.kind() {
+                                    ty::Param(own) => {
+                                        let own =
+                                            crate::types::projection_name(self.tcx, own.name, item);
+                                        let declared =
+                                            |name: &str| caller.iter().any(|g| base(g) == name);
+                                        match (declared(&own), declared(&equal)) {
+                                            (true, true) if own != equal => {
+                                                return Err("equal associated types".into());
+                                            }
+                                            (true, _) => own,
+                                            (false, true) => equal,
+                                            _ => return Err("unresolved trait argument".into()),
+                                        }
+                                    }
+                                    _ => equal,
+                                }
                             }
                             _ => self.ty(normalized)?,
                         };
@@ -1671,9 +1692,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             for ty in [self.check.expr_ty(dest), self.check.expr_ty(value)] {
                 for arg in ty.walk() {
                     if let Some(ty) = arg.as_type()
-                        && let ty::Param(param) = ty.kind()
+                        && matches!(ty.kind(), ty::Param(_) | ty::Alias(..))
                     {
-                        self.storable.insert(param.index);
+                        self.storable.insert(self.ty(ty)?);
                     }
                 }
             }
