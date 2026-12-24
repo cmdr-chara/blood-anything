@@ -1730,6 +1730,54 @@ test "mutable places" {
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_iterator_parameters_and_array_patterns(self):
+        source = self.root / "stream.rs"
+        source.write_text("""
+pub fn total(xs: impl Iterator<Item = u32>) -> u32 { let mut n = 0; for (i, x) in xs.enumerate() { n += x * (i as u32 + 1); } n }
+pub fn first(xs: impl Iterator<Item = u32>) -> u32 { for x in xs { return x; } 0 }
+pub fn size<'a>(xs: impl ExactSizeIterator<Item = &'a [u8; 4]>) -> usize { let n = xs.len(); let mut t = 0; for p in xs { t += p[1] as usize; } n * 1000 + t }
+pub fn chunks(v: &[u8], step: usize) -> usize { let (p, _) = v.as_chunks::<4>(); size(p.iter().step_by(step)) }
+pub fn mapped(v: &[u32]) -> u32 { total(v.iter().map(|x| x * 2)) }
+pub fn early(v: &[u32]) -> u32 { first(v.iter().map(|x| 10 / x)) }
+pub fn plain(v: &[u32]) -> u32 { first(v.iter().copied()) + total(v.iter().copied()) }
+pub fn twice(mut xs: impl Iterator<Item = u32>) -> u32 { let a = xs.next().unwrap(); a + xs.sum::<u32>() }
+pub fn some(mut xs: impl Iterator<Item = u32>) -> bool { xs.any(|x| x > 2) }
+pub fn up(a: usize, b: usize) -> usize { a.div_ceil(b) }
+pub fn arr(x: Option<[u16; 2]>) -> u16 { let Some([a, b]) = x else { return 9; }; a * 10 + b }
+pub fn arrm(x: Option<[u16; 2]>) -> u16 { match x { Some([a, _]) if a > 3 => a, Some([_, b]) => b + 100, None => 0 } }
+pub fn alt(x: [u8; 2]) -> u8 { match x { [1, b] => b, [_, c] => c + 1 } }
+pub fn widen(v: [u8; 3]) -> u32 { let [a, b, c] = v.map(u32::from); a * 65536 + b * 256 + c }
+pub fn then(b: i64, n: &mut i64) -> Option<i64> { (b > 2).then(|| { *n += 1; 10 / (b - 2) }) }
+""")
+        port = self.root / "port"
+        _, items = self.translate(source, port)
+        self.assertEqual({name: item["todo"] for name, item in items.items() if item["todo"]}, {
+            "early": "lazy iterator argument",
+            "twice": "borrowed iterator parameter",
+            "some": "borrowed iterator parameter",
+            "alt": "pattern",
+        })
+        (port / "stream_test.blood").write_text("""namespace baport
+test "iterator parameters" {
+    let v: Vec<u32> = [5, 2, 3]
+    let none: Vec<u32> = []
+    assert mapped(v) == 36 && mapped(none) == 0 && plain(v) == 23 && plain(none) == 0
+    let b: Vec<u8> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+    assert chunks(b, 1) == 3018 && chunks(b, 2) == 2012 && chunks(b, 9) == 1002
+    let few: Vec<u8> = [1, 2, 3]
+    assert chunks(few, 1) == 0
+    assert up(7, 2) == 4 && up(8, 2) == 4 && up(0, 3) == 0 && up(18446744073709551615, 2) == 9223372036854775808
+    assert arr(Option<[u16; 2]>.Some([4, 5])) == 45 && arr(Option<[u16; 2]>.None) == 9
+    assert arrm(Option<[u16; 2]>.Some([4, 5])) == 4 && arrm(Option<[u16; 2]>.Some([3, 5])) == 105 && arrm(Option<[u16; 2]>.None) == 0
+    assert widen([1, 2, 255]) == 66303
+    let n: i64 = 0
+    assert then(2, mut n).unwrap_or(-1) == -1 && n == 0
+    assert then(4, mut n).unwrap_or(-1) == 5 && n == 1
+}
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_partial_slices_and_nth(self):
         source = self.root / "slices.rs"
         source.write_text("""

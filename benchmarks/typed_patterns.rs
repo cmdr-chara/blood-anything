@@ -371,6 +371,22 @@ pub fn image() {
             "    assert match unsupported_color(.{color:?}) {{ .Unsupported {{ field0: e }} => match e.format {{ .Exact {{ field0: f }} => match f {{ .Png => true, _ => false }}, _ => false }} && match e.kind {{ .Color {{ field0: c }} => match c {{ .{kind:?} => true, _ => false }}, _ => false }}, _ => false }}"
         );
     }
+    for color in [
+        ExtendedColorType::L1,
+        ExtendedColorType::La2,
+        ExtendedColorType::Rgb4,
+        ExtendedColorType::Rgb5x1,
+        ExtendedColorType::Rgb8,
+        ExtendedColorType::Rgba32F,
+        ExtendedColorType::Cmyk16,
+    ] {
+        for (width, height) in [(0, 9), (1, 1), (7, 3), (8, 2), (9, 1), (u32::MAX, u32::MAX)] {
+            println!(
+                "    assert color__ExtendedColorType_buffer_size(.{color:?}, {width}, {height}) == {}",
+                color.buffer_size(width, height)
+            );
+        }
+    }
     println!("}}\ntest \"image palette and TGA header\" {{");
     for value in [0, 1, 126, 127, 128, 255] {
         let mut color = image::Luma([value]);

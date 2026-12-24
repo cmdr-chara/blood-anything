@@ -307,8 +307,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("aliased mutable argument".into());
             }
         }
+        let streams = (!function.streams.is_empty())
+            .then(|| self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder());
         let mut values = Vec::new();
         for (index, &arg) in args.iter().enumerate() {
+            if let Some(inputs) = streams
+                && let ty::Param(param) = inputs[index].kind()
+                && let Some(&item) = function.streams.get(&param.index)
+            {
+                values.push(self.stream_argument(arg, key.id, index, item)?);
+                continue;
+            }
             let mut value = if index == 0
                 && let Some(binding) = payload
             {
@@ -1312,6 +1321,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.option_method(e, receiver, name, arg, None);
         }
         let core = tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
+        if name == "len"
+            && args.is_empty()
+            && matches!(receiver.kind, E::Path(_))
+            && self.stream_item(self.check.expr_ty(receiver)).is_some()
+        {
+            return Ok(format!("{}.len()", self.expr(receiver)?));
+        }
         if option && core && name == "take" && args.is_empty() {
             let ty = self.check.expr_ty(receiver).peel_refs();
             let mut place = receiver;
@@ -1329,6 +1345,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{place} = {ty}.None"),
                 taken,
             ]));
+        }
+        if core
+            && name == "then"
+            && self.check.expr_ty(receiver).is_bool()
+            && let [callback] = args
+        {
+            let output = self.check.expr_ty(e);
+            if !self.plain_copy_data(output) || self.program.types.borrowed(output) {
+                return Err("then payload".into());
+            }
+            let test = self.unique_local(format!("baTest{}", e.hir_id.local_id.as_u32()));
+            let ty = self.ty(output)?;
+            let mut lines = vec![format!("let {test}: bool = {}", self.expr(receiver)?)];
+            let value = self.closure(callback, &[], &mut lines)?;
+            lines.push(format!(
+                "if {test} {{ {ty}.Some({value}) }} else {{ {ty}.None }}"
+            ));
+            return Ok(block(&lines));
         }
         if core
             && name == "then_some"

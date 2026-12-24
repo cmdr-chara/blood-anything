@@ -1,6 +1,8 @@
 use super::*;
 use rustc_span::sym;
 
+use hir::intravisit::Visitor;
+
 impl<'tcx> Lower<'_, 'tcx> {
     pub(crate) fn bind_pattern(
         &mut self,
@@ -77,6 +79,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             && id.is_local()
         {
             return self.callback(id, args.skip_binder(), names);
+        }
+        // Lossless numeric conversions, as in map(u32::from).
+        if let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind()
+            && let [name] = names
+            && self.tcx.item_name(id).as_str() == "from"
+            && self
+                .tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::From, tr))
+        {
+            let args = args.skip_binder();
+            let (dest, source) = (args.type_at(0), args.type_at(1));
+            if [dest, source]
+                .iter()
+                .all(|ty| ty.is_numeric() && !wide_int(*ty))
+            {
+                let (dest, source) = (self.ty(dest)?, self.ty(source)?);
+                return Ok(if dest == source {
+                    name.to_string()
+                } else {
+                    let n = expr.hir_id.local_id.as_u32();
+                    let cast = self.unique_local(format!("baCast{n}"));
+                    block(&[
+                        format!("let {cast}: {source} = {name}"),
+                        format!("{cast}.to_{dest}()"),
+                    ])
+                });
+            }
         }
         let E::Closure(closure) = expr.kind else {
             return Err("iterator callback is not a closure".into());
@@ -600,6 +630,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok((source, false));
             }
         }
+        if self.stream_item(self.check.expr_ty(x)).is_some() {
+            // A borrowed adapter could leave items for a later use.
+            if !matches!(x.kind, E::Path(_)) || !self.check.expr_adjustments(x).is_empty() {
+                return Err("borrowed iterator parameter".into());
+            }
+            return Ok((self.expr(x)?, true));
+        }
         let ty = self.check.expr_ty(x).peel_refs();
         if let Some((start, end, inclusive)) = self.range_bounds(x, setup)? {
             let op = if inclusive { "..=" } else { ".." };
@@ -626,6 +663,52 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok((format!("{mode}{source}"), mode.is_empty()));
         }
         Err(format!("iterator source {ty}"))
+    }
+
+    pub(super) fn stream_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Param(param) = ty.kind() else {
+            return None;
+        };
+        self.program.functions[&self.key]
+            .streams
+            .get(&param.index)
+            .copied()
+    }
+
+    // Collect the items of an iterator argument before the call.
+    pub(super) fn stream_argument(
+        &mut self,
+        arg: &'tcx Expr<'tcx>,
+        callee: DefId,
+        index: usize,
+        item: Ty<'tcx>,
+    ) -> Code {
+        if self.stream_item(self.check.expr_ty(arg)) == Some(item) {
+            return self.expr(arg);
+        }
+        let mut callbacks = StreamScan {
+            callbacks: false,
+            exits: false,
+        };
+        callbacks.visit_expr(arg);
+        // A callback may panic or have effects, so every item must be used.
+        if callbacks.callbacks && !drains(self.tcx, callee, index) {
+            return Err("lazy iterator argument".into());
+        }
+        let n = arg.hir_id.local_id.as_u32();
+        let binder = self.unique_local(format!("baItem{n}"));
+        let items = self.unique_local(format!("baItems{n}"));
+        let mut value = binder.clone();
+        let (mut setup, mut steps) = (Vec::new(), Vec::new());
+        let (source, _) = self.pipeline(arg, false, &mut setup, &mut steps, &mut value)?;
+        if source.starts_with("mut ") {
+            return Err("mutable iterator argument".into());
+        }
+        steps.push(format!("{items}.push(({value}).clone())"));
+        setup.push(format!("let {items}: Vec<{}> = []", self.ty(item)?));
+        setup.push(format!("for {binder} in {source} {}", block(&steps)));
+        setup.push(items);
+        Ok(block(&setup))
     }
 
     fn stride(&mut self, count: &'tcx Expr<'tcx>, setup: &mut Vec<String>) -> Code {
@@ -1036,4 +1119,82 @@ fn recv_item<'tcx>(
         ty::Unnormalized::new_wip(Ty::new_projection(tcx, ty::IsRigid::No, item, [iterator])),
     )
     .ok()
+}
+
+struct StreamScan {
+    callbacks: bool,
+    exits: bool,
+}
+
+impl<'tcx> hir::intravisit::Visitor<'tcx> for StreamScan {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        match e.kind {
+            E::Closure(_) => self.callbacks = true,
+            E::Call(fun, _) if !matches!(e.kind, E::Struct(..)) => {
+                self.callbacks |= !matches!(fun.kind, E::Path(hir::QPath::Resolved(..)));
+            }
+            E::Ret(_) | E::Break(..) => self.exits = true,
+            // The loop's own break runs once the iterator is empty.
+            E::Match(head, arms, MatchSource::ForLoopDesugar) => {
+                self.visit_expr(head);
+                for arm in arms {
+                    if let E::Loop(body, ..) = arm.body.kind
+                        && let [stmt] = body.stmts
+                        && let StmtKind::Expr(next) = stmt.kind
+                        && let E::Match(_, [_, some], MatchSource::ForLoopDesugar) = next.kind
+                    {
+                        self.visit_expr(some.body);
+                    } else {
+                        self.exits = true;
+                    }
+                }
+                return;
+            }
+            _ => (),
+        }
+        hir::intravisit::walk_expr(self, e);
+    }
+}
+
+// True when a top-level loop reads every item of the parameter.
+fn drains(tcx: TyCtxt<'_>, id: DefId, index: usize) -> bool {
+    let Some(local) = id.as_local() else {
+        return false;
+    };
+    let body = tcx.hir_body_owned_by(local);
+    let PatKind::Binding(_, key, _, None) = body.params[index].pat.kind else {
+        return false;
+    };
+    let E::Block(block, _) = body.value.kind else {
+        return false;
+    };
+    let mut scan = StreamScan {
+        callbacks: false,
+        exits: false,
+    };
+    scan.visit_expr(body.value);
+    !scan.exits
+        && block.stmts.iter().any(|stmt| {
+            let (StmtKind::Expr(e) | StmtKind::Semi(e)) = stmt.kind else {
+                return false;
+            };
+            let e = match e.kind {
+                E::DropTemps(e) => e,
+                _ => e,
+            };
+            let E::Match(head, _, MatchSource::ForLoopDesugar) = e.kind else {
+                return false;
+            };
+            let E::Call(_, [source]) = head.kind else {
+                return false;
+            };
+            let mut source = source;
+            while let E::MethodCall(path, inner, [], _) = source.kind
+                && matches!(path.ident.name.as_str(), "enumerate" | "copied" | "cloned")
+            {
+                source = inner;
+            }
+            matches!(source.kind, E::Path(hir::QPath::Resolved(_, path))
+                if path.res == Res::Local(key))
+        })
 }

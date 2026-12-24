@@ -204,6 +204,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             ("is_multiple_of", [_]) if !integer.is_signed() => {
                 format!("if {y} == 0 {{ {x} == 0 }} else {{ {x} % {y} == 0 }}")
             }
+            ("div_ceil", [_]) if !integer.is_signed() => {
+                format!("if {x} % {y} > 0 {{ {x} / {y} + 1 }} else {{ {x} / {y} }}")
+            }
             ("leading_zeros" | "trailing_zeros" | "count_ones" | "ilog2", []) => {
                 let bits = format!("baBits{suffix}");
                 let count = format!("baCount{suffix}");

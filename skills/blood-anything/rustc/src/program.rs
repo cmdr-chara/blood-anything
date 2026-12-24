@@ -47,6 +47,8 @@ pub struct Function<'tcx> {
     pub projections: BTreeSet<String>,
     // Fn parameters become Blood function values.
     pub callables: HashMap<u32, String>,
+    // Iterator parameters received as a slice of their items.
+    pub streams: HashMap<u32, ty::Ty<'tcx>>,
     pub operations: Vec<Operation>,
     pub output: String,
     pub snapshot_text: bool,
@@ -127,6 +129,49 @@ fn callable<'tcx>(
     Ok(Some(format!("({inputs}) -> {}", types.blood(output)?)))
 }
 
+// An iterator parameter with a known item type is only consumed by the callee,
+// so the items can arrive as a slice.
+fn stream<'tcx>(
+    types: &Types<'tcx>,
+    id: DefId,
+    param: &ty::GenericParamDef,
+) -> Option<ty::Ty<'tcx>> {
+    let tcx = types.tcx;
+    let is_param = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Param(p) if p.index == param.index);
+    let mut item = None;
+    for clause in tcx.param_env(id).caller_bounds() {
+        if let Some(bound) = clause.as_trait_clause()
+            && let bound = bound.skip_binder()
+            && is_param(bound.self_ty())
+            && !tcx.is_lang_item(bound.def_id(), crate::LangItem::Iterator)
+            && !tcx.is_lang_item(bound.def_id(), crate::LangItem::Sized)
+            && !tcx.is_lang_item(bound.def_id(), crate::LangItem::MetaSized)
+            && !(tcx.crate_name(bound.def_id().krate).as_str() == "core"
+                && tcx.item_name(bound.def_id()).as_str() == "ExactSizeIterator")
+        {
+            return None;
+        }
+        if let Some(bound) = clause.as_projection_clause()
+            && let bound = bound.skip_binder()
+            && is_param(bound.projection_term.self_ty())
+            && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, bound.def_id())
+        {
+            item = bound.term.as_type();
+        }
+    }
+    let item = item?;
+    let value = match item.kind() {
+        ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+        _ => item,
+    };
+    (!value.has_non_region_param()
+        && !crate::types::wide_int(value)
+        && !value.is_ref()
+        && types.is_copy(value)
+        && !types.borrowed(value))
+    .then_some(value)
+}
+
 impl<'tcx> Function<'tcx> {
     fn signature(
         &mut self,
@@ -151,6 +196,11 @@ impl<'tcx> Function<'tcx> {
                     if let Some(callable) = callable(types, id, param)? =>
                 {
                     self.callables.insert(param.index, callable);
+                }
+                ty::GenericParamDefKind::Type { .. }
+                    if let Some(item) = stream(types, id, param) =>
+                {
+                    self.streams.insert(param.index, item);
                 }
                 ty::GenericParamDefKind::Type { .. } => {
                     // Blood requires separate bounds for ordering and equality.
@@ -204,6 +254,14 @@ impl<'tcx> Function<'tcx> {
             let mapped = match ty.peel_refs().kind() {
                 ty::Param(p) if let Some(callable) = self.callables.get(&p.index) => {
                     callable.clone()
+                }
+                ty::Param(p) if let Some(&item) = self.streams.get(&p.index) => {
+                    if ty.is_ref() {
+                        return Err("borrowed iterator parameter".into());
+                    }
+                    self.params
+                        .push((name, format!("[{}]", types.blood(item)?)));
+                    continue;
                 }
                 _ => types.signature_type(ty)?,
             };

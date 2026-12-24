@@ -291,6 +291,64 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // let (chunks, _) = slice.as_chunks::<N>(). Shared scalars cannot change
+    // while the chunks are borrowed, so a grouped copy reads the same values.
+    fn byte_chunks(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let E::MethodCall(_, receiver, [], _) = init.kind else {
+            return Ok(false);
+        };
+        let Some(id) = self.check.type_dependent_def_id(init.hir_id) else {
+            return Ok(false);
+        };
+        if self.tcx.crate_name(id.krate).as_str() != "core"
+            || self.tcx.item_name(id).as_str() != "as_chunks"
+        {
+            return Ok(false);
+        }
+        let PatKind::Tuple([chunks, rest], dots) = pat.kind else {
+            return Ok(false);
+        };
+        let (PatKind::Binding(hir::BindingMode::NONE, key, _, None), PatKind::Wild, None) =
+            (chunks.kind, rest.kind, dots.as_opt_usize())
+        else {
+            return Ok(false);
+        };
+        let ty::Slice(chunk) = self.check.pat_ty(chunks).peel_refs().kind() else {
+            return Ok(false);
+        };
+        let ty::Array(element, size) = chunk.kind() else {
+            return Ok(false);
+        };
+        let size = size.try_to_target_usize(self.tcx).unwrap_or(0);
+        if size == 0 || size > 64 || scalar_default(*element).is_none() || wide_int(*element) {
+            return Ok(false);
+        }
+        let n = init.hir_id.local_id.as_u32();
+        let [source, at] = ["baBytes", "baAt"].map(|x| self.unique_local(format!("{x}{n}")));
+        let name = self.local_name(key);
+        lines.push(format!(
+            "let {source}: [{}] = {}",
+            self.ty(*element)?,
+            self.expr(receiver)?
+        ));
+        lines.push(format!("let {name}: Vec<{}> = []", self.ty(*chunk)?));
+        lines.push(format!("let {at}: u64 = 0"));
+        let parts = (0..size)
+            .map(|i| format!("{source}[{at} + {i}]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "while {source}.len() - {at} >= {size} {}",
+            block(&[format!("{name}.push([{parts}])"), format!("{at} += {size}")])
+        ));
+        Ok(true)
+    }
+
     // A derived Default builds each field from its own Default.
     fn derived_default(&self, ty: Ty<'tcx>) -> Option<String> {
         match ty.kind() {
@@ -509,7 +567,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
-    fn tuple_binding(&self, pat: &'tcx Pat<'tcx>) -> Code {
+    fn tuple_binding(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         if !self.plain_copy_data(self.check.pat_ty(pat)) {
             return Err("non-scalar tuple binding".into());
         }
@@ -575,7 +633,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         matches!(pat.kind, PatKind::Expr(_)) && self.check.pat_ty(pat).is_floating_point()
     }
 
-    fn arm_pattern(&self, pat: &'tcx Pat<'tcx>) -> Code {
+    fn arm_pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         if self.float_literal(pat)
             && let PatKind::Expr(value) = pat.kind
             && let PatExprKind::Lit { ref lit, negated } = value.kind
@@ -642,7 +700,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(format!("{name} if {}", tests.join(" && ")))
     }
 
-    fn pattern(&self, pat: &'tcx Pat<'tcx>) -> Code {
+    fn pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         match pat.kind {
             PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::REF, key, _, None) => {
                 // Match ergonomics can bind a reference even without an
@@ -659,6 +717,34 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             PatKind::Wild => Ok("_".into()),
             PatKind::Ref(p, ..) => self.pattern(p),
+            // An array of plain bindings always matches. Bind it whole and
+            // read the elements from that copy.
+            PatKind::Slice(parts, None, [])
+                if let ty::Array(element, _) = self.check.pat_ty(pat).kind()
+                    && scalar_default(*element).is_some()
+                    && !wide_int(*element) =>
+            {
+                let name = self.unique_local(format!("baParts{}", pat.hir_id.local_id.as_u32()));
+                for (index, part) in parts.iter().enumerate() {
+                    match part.kind {
+                        PatKind::Wild => (),
+                        PatKind::Binding(
+                            hir::BindingMode::NONE | hir::BindingMode::REF,
+                            key,
+                            _,
+                            None,
+                        ) if !matches!(
+                            self.check.instantiate(self.check.node_type(key)).kind(),
+                            ty::Ref(_, _, hir::Mutability::Mut)
+                        ) =>
+                        {
+                            self.bindings.insert(key, format!("{name}[{index}]"));
+                        }
+                        _ => return Err("pattern".into()),
+                    }
+                }
+                Ok(name)
+            }
             PatKind::Tuple(fields, rest)
                 if fields.len() >= 2
                     && rest.as_opt_usize().is_none()
@@ -671,6 +757,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("({})", fields.join(", ")))
             }
             PatKind::Or(alternatives) => {
+                let mut arrays = false;
+                pat.walk(|part| {
+                    arrays |= matches!(part.kind, PatKind::Slice(..));
+                    true
+                });
+                if arrays {
+                    return Err("pattern".into());
+                }
                 let patterns = alternatives
                     .iter()
                     .map(|part| self.pattern(part))
@@ -833,6 +927,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         && local.els.is_none()
                     {
                         self.local_closures.insert(key, init);
+                        continue;
+                    }
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && self.byte_chunks(local.pat, init, &mut lines)?
+                    {
                         continue;
                     }
                     if wide_int(ty)
