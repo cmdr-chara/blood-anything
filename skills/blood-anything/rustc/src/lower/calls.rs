@@ -451,7 +451,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &[&'tcx Expr<'tcx>],
         payload: Option<&str>,
     ) -> Code {
-        self.invoke_instantiated(key, args, payload, None)
+        self.invoke_instantiated(key, args, payload, None, None)
     }
 
     fn invoke_instantiated(
@@ -460,6 +460,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &[&'tcx Expr<'tcx>],
         payload: Option<&str>,
         instantiation: Option<ty::GenericArgsRef<'tcx>>,
+        receiver_override: Option<&str>,
     ) -> Code {
         let Some(function) = self.program.functions.get(&key) else {
             if key.args.is_some() && self.program.functions.contains_key(&Key::original(key.id)) {
@@ -577,6 +578,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 continue;
             }
             let mut value = if index == 0
+                && let Some(overridden) = receiver_override
+            {
+                overridden.to_owned()
+            } else if index == 0
                 && let Some(binding) = payload
             {
                 binding.to_owned()
@@ -1797,6 +1802,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             &args.iter().collect::<Vec<_>>(),
             None,
             Some(types),
+            None,
         )
     }
 
@@ -2186,6 +2192,31 @@ impl<'tcx> Lower<'_, 'tcx> {
             })
     }
 
+    fn snapshot_unwrap_receiver(&self, e: &Expr<'tcx>) -> bool {
+        let parent = self.tcx.parent_hir_id(e.hir_id);
+        let hir::Node::Expr(parent) = self.tcx.hir_node(parent) else {
+            return false;
+        };
+        matches!(parent.kind, E::MethodCall(_, receiver, ..) if receiver.hir_id == e.hir_id)
+    }
+
+    fn unwrap_snapshot_option(&self, value: Ty<'tcx>, receiver: &str) -> Code {
+        let value = match value.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if self.program.types.cloneable_data(*inner) =>
+            {
+                *inner
+            }
+            _ => value,
+        };
+        if self.program.types.borrowed(value) || !self.program.types.cloneable_data(value) {
+            return Err("non-Copy or borrowed Option payload".into());
+        }
+        Ok(format!(
+            "(match {receiver} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
+        ))
+    }
+
     pub(super) fn unwrap_option(&self, value: Ty<'tcx>, receiver: &str) -> Code {
         // A shared borrow of a scalar cannot observe writes, so copy the value.
         let value = match value.kind() {
@@ -2353,6 +2384,116 @@ impl<'tcx> Lower<'_, 'tcx> {
             .collect()
     }
 
+    // A mutable method through an owned Box runs on the unique payload while
+    // the box is empty. The scoped defer puts the payload back on normal
+    // returns and on structured failure propagation, before later code can observe the
+    // empty container. Results borrowing from the payload are rejected: their
+    // lifetime would extend beyond this scope.
+    fn boxed_mut_method(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+        id: DefId,
+    ) -> Code {
+        let boxed = self.check.expr_ty(receiver).peel_refs();
+        let Some(inner) = self.program.types.boxed_value(boxed) else {
+            return Err("mutable Box dereference".into());
+        };
+        let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+        if !target.is_local() {
+            return Err("mutable Box dereference".into());
+        }
+        let key = self.call_key(target, types)?;
+        let Some(function) = self.program.functions.get(&key) else {
+            if key.args.is_some() && self.program.functions.contains_key(&Key::original(key.id)) {
+                self.request = Some(key);
+            }
+            return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
+        };
+        if !function.effects.mutable.contains(&0) {
+            return Err("mutable Box dereference".into());
+        }
+        let output = normalized_signature(self.tcx, key)?.output();
+        let borrows = output.walk().any(|arg| {
+            arg.as_region()
+                .is_some_and(|region| region != self.tcx.lifetimes.re_static)
+                || arg.as_type().is_some_and(|ty| {
+                    matches!(
+                        ty.kind(),
+                        ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..) | ty::Param(_)
+                    )
+                })
+        });
+        if borrows {
+            return Err("mutable Box borrow result".into());
+        }
+        // A reference-valued argument could provide another path through which
+        // a borrow of the extracted payload escapes the scoped writeback.
+        // Owned scalar/data arguments cannot extend that lifetime.
+        for arg in args {
+            let borrowed = self.check.expr_ty_adjusted(arg).walk().any(|part| {
+                part.as_region()
+                    .is_some_and(|region| region != self.tcx.lifetimes.re_static)
+                    || part.as_type().is_some_and(|ty| {
+                        matches!(
+                            ty.kind(),
+                            ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..) | ty::Param(_)
+                        )
+                    })
+            });
+            if borrowed {
+                return Err("mutable Box borrowed argument".into());
+            }
+        }
+        // Rust's two-phase mutable receiver borrow lets arguments copy the
+        // receiver before the reservation is activated. Extracting first
+        // would make those reads observe an empty box, so reject overlapping
+        // argument trees conservatively.
+        if let Some(root) = self.place_root(receiver) {
+            for arg in args {
+                let mut scan = KeyUseScan {
+                    check: &self.check,
+                    key: root,
+                    found: false,
+                };
+                intravisit::walk_expr(&mut scan, arg);
+                if scan.found {
+                    return Err("mutable Box argument overlap".into());
+                }
+            }
+        }
+
+        let mut setup = Vec::new();
+        self.suppress_box_copy = true;
+        let place = self.exclusive_place(receiver, &mut setup);
+        self.suppress_box_copy = false;
+        let Some(place) = place? else {
+            return Err("mutable Box place".into());
+        };
+        if !setup.is_empty() {
+            return Err("computed mutable Box place".into());
+        }
+
+        let serial = e.hir_id.local_id.as_u32();
+        let value = self.unique_local(format!("baBoxMut{serial}"));
+        let inner_ty = self.ty(inner)?;
+        let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
+        let call = self.invoke_instantiated(key, &all, None, Some(types), Some(&value))?;
+        let scope = block(&[
+            format!("let {value}: {inner_ty} = {place}.take()"),
+            format!("defer {place}.set(move {value})"),
+            call,
+        ]);
+        if setup.is_empty() {
+            Ok(scope)
+        } else {
+            let mut lines = setup;
+            lines.push(scope);
+            Ok(block(&lines))
+        }
+    }
+
     pub(super) fn method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -2371,7 +2512,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Ref(_, _, hir::Mutability::Mut)
         ) && self.box_write_place(receiver)
         {
-            return Err("mutable Box dereference".into());
+            return self.boxed_mut_method(e, receiver, args, id);
         }
         if name == "get"
             && args.is_empty()
@@ -2614,6 +2755,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     &[receiver],
                     None,
                     Some(instance.args),
+                    None,
                 );
             }
             // Local aggregate clones are only structural when the value
@@ -2646,6 +2788,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 &all,
                 None,
                 Some(types),
+                None,
             );
         }
         if ty.is_floating_point()
@@ -2945,6 +3088,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.option_method(e, receiver, name, arg, None);
         }
         let core = tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
+        if option && core && name == "as_ref" && args.is_empty() {
+            let ty::Adt(_, option_args) = ty.kind() else {
+                return Err("Option::as_ref receiver".into());
+            };
+            let payload = option_args.type_at(0);
+            let output_payload = match self.check.expr_ty(e).kind() {
+                ty::Adt(def, out_args) if tcx.is_lang_item(def.did(), LangItem::Option) => {
+                    match out_args.type_at(0).kind() {
+                        ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+                        _ => return Err("Option::as_ref output".into()),
+                    }
+                }
+                _ => return Err("Option::as_ref output".into()),
+            };
+            if output_payload != payload {
+                return Err("Option::as_ref output".into());
+            }
+            if !self.program.types.cloneable_data(payload) {
+                return Err("Option::as_ref payload".into());
+            }
+            return self.expr(receiver);
+        }
         if name == "len"
             && args.is_empty()
             && matches!(receiver.kind, E::Path(_))
@@ -3041,6 +3206,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(element);
             }
             let recv = self.expr(receiver)?;
+            if self.snapshot_unwrap_receiver(e) {
+                return self.unwrap_snapshot_option(self.check.expr_ty(e), &recv);
+            }
             return self.unwrap_option(self.check.expr_ty(e), &recv);
         }
         let vector = is(sym::Vec);
@@ -3718,6 +3886,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.hash_container_method(e, receiver, ty, name, args);
         }
+        if matches!(name, "copied" | "cloned")
+            && args.is_empty()
+            && tcx.trait_of_assoc(id).is_none()
+            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "std" | "alloc")
+        {
+            // Blood never hands out references into its containers, so these
+            // options already hold a copy of the pointee.
+            let receiver_ty = self.check.expr_ty_adjusted(receiver);
+            let inner_ref = match receiver_ty.kind() {
+                ty::Adt(def, oargs) if tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
+                    match oargs.type_at(0).kind() {
+                        ty::Ref(_, pointee, _) => Some(*pointee),
+                        _ => None,
+                    }
+                }
+                _ => None,
+            };
+            if let Some(pointee) = inner_ref {
+                if !self.program.types.cloneable_data(pointee) {
+                    return Err("copied/cloned of a non-cloneable pointee".into());
+                }
+                if name == "cloned"
+                    && !self.program.types.is_copy(pointee)
+                    && let Some(clone) = tcx
+                        .lang_items()
+                        .clone_trait()
+                        .and_then(|tr| tcx.associated_item_def_ids(tr).first().copied())
+                    && self.handwritten_clone_in_tree(pointee, clone, 0, &mut Vec::new())
+                {
+                    return Err("cloned of a type with a handwritten Clone impl".into());
+                }
+                return self.expr(receiver);
+            }
+        }
         let map = self.program.types.tree_map(ty)
             && args.is_empty()
             && tcx.crate_name(id.krate).as_str() == "alloc"
@@ -3796,6 +3998,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         &[receiver],
                         None,
                         Some(ftypes),
+                        None,
                     );
                 }
             }

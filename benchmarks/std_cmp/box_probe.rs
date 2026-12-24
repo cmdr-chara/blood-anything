@@ -99,6 +99,8 @@ mod compression {
 }
 
 mod avl {
+    use std::cmp::max;
+
     struct AVLNode {
         value: u32,
         height: usize,
@@ -141,6 +143,25 @@ mod avl {
                 Side::Right => &self.right,
             }
         }
+
+        fn height(&self, side: Side) -> usize {
+            self.child(side).as_ref().map_or(0, |n| n.height)
+        }
+
+        /// Returns the height difference between the left and right subtrees.
+        fn balance_factor(&self) -> i8 {
+            let (left, right) = (self.height(Side::Left), self.height(Side::Right));
+            if left < right {
+                (right - left) as i8
+            } else {
+                -((left - right) as i8)
+            }
+        }
+
+        /// Recomputes the `height` field.
+        fn update_height(&mut self) {
+            self.height = 1 + max(self.height(Side::Left), self.height(Side::Right));
+        }
     }
 
     impl Default for AVLTree {
@@ -176,6 +197,13 @@ mod avl {
             Some(child) => child.height as u64,
             None => 0,
         };
+        let measured_height = root.height(Side::Left) as u64 + 10 * root.height(Side::Right) as u64;
+        let balance = (root.balance_factor() as i64 + 128) as u64;
+        let mut unupdated = node(seed % 17 + 2, 1);
+        unupdated.left = Some(Box::new(node(1, 2)));
+        unupdated.right = Some(Box::new(node(3, 4)));
+        unupdated.update_height();
+        let updated = unupdated.height as u64;
         (new_tree.is_empty() as u64)
             + 10 * (new_tree.len() as u64)
             + 100 * (default_tree.is_empty() as u64)
@@ -184,6 +212,9 @@ mod avl {
             + 100_000 * (manual_tree.is_empty() as u64)
             + 1_000_000 * left_value
             + 10_000_000 * right_height
+            + 100_000_000 * measured_height
+            + 1_000_000_000 * balance
+            + 10_000_000_000 * updated
     }
 }
 
@@ -208,17 +239,60 @@ mod binary_search {
                 right: None,
             }
         }
+
+        /// Returns the smallest value in this tree
+        pub fn minimum(&self) -> Option<&u32> {
+            match &self.left {
+                Some(node) => node.minimum(),
+                None => self.value.as_ref(),
+            }
+        }
+
+        /// Returns the largest value in this tree
+        pub fn maximum(&self) -> Option<&u32> {
+            match &self.right {
+                Some(node) => node.maximum(),
+                None => self.value.as_ref(),
+            }
+        }
     }
 
-    pub fn check(_seed: u32) -> u64 {
+    pub fn check(seed: u32) -> u64 {
         let new_tree: BinarySearchTree = BinarySearchTree::new();
         let default_tree: BinarySearchTree = Default::default();
+        let mut tree: BinarySearchTree = BinarySearchTree::new();
+        tree.value = Some(20 + seed % 5);
+        tree.left = Some(Box::new(BinarySearchTree {
+            value: Some(10),
+            left: Some(Box::new(BinarySearchTree {
+                value: Some(5),
+                left: None,
+                right: None,
+            })),
+            right: None,
+        }));
+        tree.right = Some(Box::new(BinarySearchTree {
+            value: Some(30),
+            left: None,
+            right: Some(Box::new(BinarySearchTree {
+                value: Some(35),
+                left: None,
+                right: None,
+            })),
+        }));
+        let minimum = match tree.minimum() { Some(value) => *value, None => 999 } as u64;
+        let maximum = match tree.maximum() { Some(value) => *value, None => 999 } as u64;
+        let empty_extremes = (new_tree.minimum().is_none() as u64)
+            + 10 * (new_tree.maximum().is_none() as u64);
         (new_tree.value.is_none() as u64)
             + 10 * (new_tree.left.is_none() as u64)
             + 100 * (new_tree.right.is_none() as u64)
             + 1_000 * (default_tree.value.is_none() as u64)
             + 10_000 * (default_tree.left.is_none() as u64)
             + 100_000 * (default_tree.right.is_none() as u64)
+            + 1_000_000 * minimum
+            + 10_000_000 * maximum
+            + 100_000_000 * empty_extremes
     }
 }
 
@@ -265,6 +339,10 @@ mod treap {
                 Side::Right => &self.right,
             }
         }
+
+        fn priority(&self, side: Side) -> usize {
+            self.child(side).as_ref().map_or(0, |n| n.priority)
+        }
     }
 
     impl Default for Treap {
@@ -300,6 +378,7 @@ mod treap {
             Some(child) => child.value as u64,
             None => 0,
         };
+        let priorities = root.priority(Side::Left) as u64 + 10 * root.priority(Side::Right) as u64;
         (new_tree.is_empty() as u64)
             + 10 * (new_tree.len() as u64)
             + 100 * (default_tree.is_empty() as u64)
@@ -308,6 +387,7 @@ mod treap {
             + 100_000 * (manual_tree.is_empty() as u64)
             + 1_000_000 * left_priority
             + 10_000_000 * right_value
+            + 100_000_000 * priorities
     }
 }
 
@@ -366,6 +446,129 @@ mod veb {
             self.min = value;
             self.max = value;
         }
+
+        // Inserts value into the tree.
+        pub fn insert(&mut self, mut value: u32) {
+            assert!(value < self.size);
+
+            if self.empty() {
+                self.insert_empty(value);
+                return;
+            }
+
+            if value < self.min {
+                // If the new value is less than the current tree's min, set the min to the new value
+                // and insert the old min.
+                (value, self.min) = (self.min, value);
+            }
+
+            if self.size > 2 {
+                // Non base case. The checks for min/max will handle trees of size 2.
+                let high = self.high(value);
+                let low = self.low(value);
+                if self.cluster[high as usize].empty() {
+                    // If the cluster tree for the value is empty, we set the min/max of the tree to
+                    // value and record that the cluster tree has an elements in the summary.
+                    self.cluster[high as usize].insert_empty(low);
+                    if let Some(summary) = self.summary.as_mut() {
+                        summary.insert(high);
+                    }
+                } else {
+                    // If the cluster tree already has a value, the summary does not need to be
+                    // updated. Recursively insert the value into the cluster tree.
+                    self.cluster[high as usize].insert(low);
+                }
+            }
+
+            if value > self.max {
+                self.max = value;
+            }
+        }
+
+        // Returns the next greatest value(successor) in the tree after pred. Returns
+        // `None` if there is no successor.
+        pub fn succ(&self, pred: u32) -> Option<u32> {
+            if self.empty() {
+                return None;
+            }
+
+            if self.size == 2 {
+                // Base case. If pred is 0, and 1 exists in the tree (max is set to 1), the successor
+                // is 1.
+                return if pred == 0 && self.max == 1 {
+                    Some(1)
+                } else {
+                    None
+                };
+            }
+
+            if pred < self.min {
+                // If the predecessor is less than the minimum of this tree, the successor is the min.
+                return Some(self.min);
+            }
+
+            let low = self.low(pred);
+            let high = self.high(pred);
+
+            if !self.cluster[high as usize].empty() && low < self.cluster[high as usize].max {
+                // The successor is within the same cluster as the predecessor
+                return Some(self.index(high, self.cluster[high as usize].succ(low).unwrap()));
+            };
+
+            // If we reach this point, the successor exists in a different cluster. We use the summary
+            // to efficiently query which cluster the successor lives in. If there is no successor
+            // cluster, return None.
+            let succ_cluster = self.summary.as_ref().unwrap().succ(high);
+            succ_cluster
+                .map(|succ_cluster| self.index(succ_cluster, self.cluster[succ_cluster as usize].min))
+        }
+
+        // Returns the next smallest value(predecessor) in the tree after succ. Returns
+        // `None` if there is no predecessor. pred() is almost a mirror of succ().
+        // Differences are noted in comments.
+        pub fn pred(&self, succ: u32) -> Option<u32> {
+            if self.empty() {
+                return None;
+            }
+
+            // base case.
+            if self.size == 2 {
+                return if succ == 1 && self.min == 0 {
+                    Some(0)
+                } else {
+                    None
+                };
+            }
+
+            if succ > self.max {
+                return Some(self.max);
+            }
+
+            let low = self.low(succ);
+            let high = self.high(succ);
+
+            if !self.cluster[high as usize].empty() && low > self.cluster[high as usize].min {
+                return Some(self.index(high, self.cluster[high as usize].pred(low).unwrap()));
+            };
+
+            // Find the cluster that has the predecessor. The successor will be that cluster's max.
+            let succ_cluster = self.summary.as_ref().unwrap().pred(high);
+            match succ_cluster {
+                Some(succ_cluster) => {
+                    Some(self.index(succ_cluster, self.cluster[succ_cluster as usize].max))
+                }
+                // Special case for pred() that does not exist in succ(). The current tree's min
+                // does not exist in a cluster. So if we cannot find a cluster that could have the
+                // predecessor, the predecessor could be the min of the current tree.
+                None => {
+                    if succ > self.min {
+                        Some(self.min)
+                    } else {
+                        None
+                    }
+                }
+            }
+        }
     }
 
     pub struct VebTreeIter<'a> {
@@ -380,6 +583,17 @@ mod veb {
         }
     }
 
+    impl Iterator for VebTreeIter<'_> {
+        type Item = u32;
+
+        fn next(&mut self) -> Option<u32> {
+            let curr = self.curr;
+            curr?;
+            self.curr = self.tree.succ(curr.unwrap());
+            curr
+        }
+    }
+
     fn leaf_tree(min: u32, max: u32) -> VebTree {
         VebTree {
             size: 2,
@@ -389,6 +603,30 @@ mod veb {
             summary: None,
             cluster: Vec::new(),
         }
+    }
+
+    fn empty_leaf() -> VebTree {
+        leaf_tree(u32::MAX, u32::MIN)
+    }
+
+    fn empty_four() -> VebTree {
+        VebTree {
+            size: 4,
+            child_size: 2,
+            min: u32::MAX,
+            max: u32::MIN,
+            summary: Some(Box::new(empty_leaf())),
+            cluster: vec![empty_leaf(), empty_leaf()],
+        }
+    }
+
+    fn score_option(value: Option<u32>) -> u64 {
+        value.map_or(999, |value| value as u64)
+    }
+
+    pub fn insert_out_of_range() {
+        let mut tree = empty_four();
+        tree.insert(4);
     }
 
     pub fn check(seed: u32) -> u64 {
@@ -414,6 +652,27 @@ mod veb {
         let arithmetic = populated.high(value + 1) as u64
             + 10 * populated.low(value + 1) as u64
             + 100 * populated.index(value + 1, value) as u64;
+        let mut inserted = empty_four();
+        inserted.insert(value);
+        inserted.insert(3);
+        inserted.insert(((seed % 4) + 1) % 4);
+        let duplicate_before = inserted.search(((seed % 4) + 1) % 4) as u64;
+        inserted.insert(((seed % 4) + 1) % 4);
+        let duplicate_after = inserted.search(((seed % 4) + 1) % 4) as u64;
+        let successors = score_option(inserted.succ(0))
+            + 10 * score_option(inserted.succ(1))
+            + 100 * score_option(inserted.succ(2))
+            + 1_000 * score_option(inserted.succ(3));
+        let predecessors = score_option(inserted.pred(0))
+            + 10 * score_option(inserted.pred(1))
+            + 100 * score_option(inserted.pred(2))
+            + 1_000 * score_option(inserted.pred(3));
+        let mut iterator = inserted.iter();
+        let iterated = score_option(Iterator::next(&mut iterator))
+            + 10 * score_option(Iterator::next(&mut iterator))
+            + 100 * score_option(Iterator::next(&mut iterator))
+            + 1_000 * score_option(Iterator::next(&mut iterator))
+            + 10_000 * score_option(Iterator::next(&mut iterator));
         was_empty
             + 10 * (empty.empty() as u64)
             + 100 * (empty.min() as u64)
@@ -424,6 +683,11 @@ mod veb {
             + 10_000_000 * iter_curr
             + 100_000_000 * iter_tree_min
             + 1_000_000_000 * arithmetic
+            + 10_000_000_000 * duplicate_before
+            + 20_000_000_000 * duplicate_after
+            + successors.rotate_left(7)
+            + predecessors.rotate_left(17)
+            + iterated.rotate_left(27)
     }
 }
 

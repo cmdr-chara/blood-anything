@@ -306,6 +306,145 @@ pub fn closure_capture(slot: &mut Limits) -> bool {
             },
         )
 
+    def test_box_mutation_methods_option_writebacks_and_replacement(self):
+        source = self.root / "box_mutations.rs"
+        source.write_text("""
+struct Node { value: u64, next: Option<Box<Node>> }
+impl Node {
+    fn bump(&mut self, x: u64) -> u64 { self.value += x; self.value }
+}
+fn leaf(value: u64) -> Node { Node { value, next: None } }
+fn mutate_and_return(mut b: Box<Node>, x: u64) -> Box<Node> { b.bump(x); b }
+fn replace_param(b: &mut Box<Node>, x: u64) { **b = leaf(x) }
+fn choose(flag: bool) -> Option<u64> { if flag { None } else { Some(7) } }
+fn mutate_child(n: &mut Node, x: u64, fail: bool) -> Option<u64> {
+    if let Some(child) = n.next.as_mut() {
+        child.bump(x);
+        let extra = choose(fail)?;
+        return Some(child.value + extra);
+    }
+    Some(0)
+}
+fn break_child(n: &mut Node, x: u64) -> u64 {
+    if let Some(child) = n.next.as_mut() {
+        child.bump(x);
+        for i in 0..4u64 {
+            if i == x % 3 { break; }
+        }
+    }
+    n.value + match n.next.as_ref() { Some(child) => child.value, None => 0 }
+}
+pub fn box_mutations(x: u32) -> u64 {
+    let mut n = Node { value: x as u64, next: Some(Box::new(leaf(1))) };
+    let fail = x % 5 == 0;
+    let early = mutate_child(&mut n, (x % 7) as u64 + 1, fail).unwrap_or(1000);
+    let after = match n.next { Some(child) => child.value, None => 0 };
+    let mut m = Node { value: 2, next: Some(Box::new(leaf(3))) };
+    let looped = break_child(&mut m, x as u64);
+    let mut r = Box::new(leaf(x as u64));
+    *r = leaf((x as u64) + 10);
+    replace_param(&mut r, (x as u64) + 20);
+    let returned = mutate_and_return(Box::new(leaf(1)), x as u64);
+    early + 10 * after + 100 * looped + 1000 * r.value + 10_000 * returned.value
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["box_mutations"])
+        for name in ["Node_bump", "mutate_and_return", "replace_param", "mutate_child", "break_child", "box_mutations"]:
+            self.assertIsNone(functions[name]["todo"])
+        blood = (self.root / "port" / "module.blood").read_text()
+        blood += (self.root / "port" / "port.blood").read_text()
+        self.assertIn(".take()", blood)
+        self.assertIn("defer", blood)
+        self.assertIn("std.mem.replace", blood)
+        self.assertIn(".set(move baBoxRhs", blood)
+
+    def test_box_option_as_mut_rejects_alias_escape(self):
+        source = self.root / "box_option_escape.rs"
+        source.write_text("""
+struct Node { value: u64, next: Option<Box<Node>> }
+pub fn reborrowed(n: &mut Node) -> bool {
+    if let Some(child) = n.next.as_mut() {
+        let alias = child;
+        alias.value == 0
+    } else {
+        false
+    }
+}
+pub fn original_read(n: &mut Node) -> u64 {
+    if let Some(child) = n.next.as_mut() {
+        child.value + match n.next.as_ref() { Some(child) => child.value, None => 0 }
+    } else {
+        0
+    }
+}
+""")
+        report, functions = self.translate(source, self.root / "escape_port")
+        self.assertEqual(report["translated"], 0)
+        self.assertEqual(report["blocked"], 2)
+        self.assertEqual(
+            {name: functions[name]["todo"] for name in functions},
+            {
+                "reborrowed": "unsafe Option::as_mut alias use",
+                "original_read": "unsafe Option::as_mut alias use",
+            },
+        )
+
+    def test_box_mutation_panic_traps_like_rust(self):
+        source = self.root / "box_mutation_panic.rs"
+        core = """
+struct Node { value: u64, next: Option<Box<Node>> }
+impl Node {
+    fn bump(&mut self, x: u64) -> u64 { self.value += x; self.value }
+}
+fn explode_child(n: &mut Node, x: u64) -> u64 {
+    if let Some(child) = n.next.as_mut() {
+        child.bump(x);
+        if x % 2 == 0 { panic!("explode") }
+        return child.value;
+    }
+    0
+}
+pub fn panic_probe(x: u32) -> u64 {
+    let mut n = Node { value: 1, next: Some(Box::new(Node { value: 2, next: None })) };
+    explode_child(&mut n, x as u64)
+}
+"""
+        source.write_text(core)
+        output = self.root / "panic_port"
+        subprocess.run([*CLI, source, output], check=True)
+        report = json.loads((output / "translation.json").read_text())
+        functions = {item["name"]: item for item in report["functions"]}
+        self.assertIsNone(functions["explode_child"]["todo"])
+        (output / "panic_test.blood").write_text("""
+namespace baport
+test "panic after nested box mutation" {
+    let x = panic_probe(2)
+    assert x == 0
+}
+""")
+        blood = subprocess.run(
+            ["blood", "test"], cwd=output, text=True, capture_output=True, timeout=30
+        )
+        self.assertNotEqual(blood.returncode, 0)
+        self.assertIn("failed=1", blood.stdout + blood.stderr)
+
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(core + """
+fn main() {
+    println!("{}", panic_probe(2));
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(
+            ["rustc", "+nightly-2026-10-01", "--edition", "2024", oracle, "-o", binary],
+            check=True,
+        )
+        rust = subprocess.run([binary], text=True, capture_output=True)
+        self.assertNotEqual(rust.returncode, 0)
+        self.assertIn("explode", rust.stderr)
+
     def test_text_ranges_and_option_try(self):
         source = self.root / "lyrics.rs"
         source.write_text("""
@@ -858,9 +997,12 @@ test "External error identity" {
         source.write_text("""
 use std::cell::Cell;
 struct Node { value: u64, next: Option<Box<Node>> }
+struct NodeReader<'a> { value: &'a u64 }
 impl Node {
+    fn read_borrow(&mut self) -> NodeReader<'_> { NodeReader { value: &self.value } }
     fn get_value(&self) -> u64 { self.value }
     fn set_value(&mut self, n: u64) { self.value = n }
+    fn set_shared(&mut self, n: &u64) { self.value = *n }
 }
 fn pass_box(b: Box<Node>) -> Box<Node> { b }
 fn read_box(b: &Box<Node>) -> u64 { b.value + (*b).get_value() }
@@ -878,9 +1020,20 @@ pub fn tuple(x: u32) -> u32 {
     pair = Box::new((old.1, 7));
     pair.0.wrapping_add(old.0) ^ pair.1
 }
+pub fn mutate_roundtrip(x: u32) -> u32 {
+    let leaf = Node { value: x as u64, next: None };
+    let mut owned = Box::new(Node { value: 1, next: Some(Box::new(leaf)) });
+    call_mut(&mut owned, (x as u64).wrapping_add(9));
+    owned.value as u32
+}
 fn write_field(b: &mut Box<Node>, n: u64) { b.value = n; }
 fn write_explicit(b: &mut Box<Node>, n: u64) { (*b).value = n; }
 fn call_mut(b: &mut Box<Node>, n: u64) { b.set_value(n); }
+fn overlap_arg(b: &mut Box<Node>) { b.set_value(b.value); }
+fn take_node(n: &mut Node, x: u64) { n.value = x; }
+fn explicit_arg(b: &mut Box<Node>, x: u64) { take_node(&mut *b, x); }
+fn borrow_result(b: &mut Box<Node>) -> NodeReader<'_> { b.read_borrow() }
+fn borrowed_arg(b: &mut Box<Node>, x: &u64) { b.set_shared(x); }
 struct MutNode { cell: Cell<u64>, next: Option<Box<MutNode>> }
 fn bad_cell(n: u64) -> MutNode { MutNode { cell: Cell::new(n), next: None } }
 struct DropNode { next: Option<Box<DropNode>> }
@@ -888,12 +1041,16 @@ impl Drop for DropNode { fn drop(&mut self) {} }
 fn bad_drop() -> DropNode { DropNode { next: None } }
 """)
         report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
-        self.assertEqual(report["verified_symbols"], ["roundtrip", "tuple"])
+        self.assertCountEqual(report["verified_symbols"], ["roundtrip", "tuple", "mutate_roundtrip"])
         self.assertFalse(functions["pass_box"].get("todo"))
         self.assertFalse(functions["read_box"].get("todo"))
         self.assertEqual(functions["write_field"]["todo"], "mutable Box dereference")
         self.assertEqual(functions["write_explicit"]["todo"], "mutable Box dereference")
-        self.assertEqual(functions["call_mut"]["todo"], "mutable Box dereference")
+        self.assertIsNone(functions["call_mut"]["todo"])
+        self.assertEqual(functions["overlap_arg"]["todo"], "mutable Box argument overlap")
+        self.assertEqual(functions["explicit_arg"]["todo"], "mutable Box dereference")
+        self.assertEqual(functions["borrow_result"]["todo"], "mutable Box borrow result")
+        self.assertEqual(functions["borrowed_arg"]["todo"], "mutable Box borrowed argument")
         self.assertEqual(functions["bad_cell"]["todo"], "unsupported item MutNode")
         self.assertEqual(functions["bad_drop"]["todo"], "unsupported item DropNode")
 
@@ -1823,7 +1980,7 @@ test "none" { let ignored = increment(4294967295) }
     def test_partial_port_verifies_only_supported_exports(self):
         source = self.root / "partial.rs"
         source.write_text("""
-pub fn broken(x: i32) -> i32 { Some(vec![x]).unwrap().len() as i32 }
+pub fn broken(x: i32) -> i32 { let f: fn(i32) -> i32 = helper; f(x) }
 fn helper(mut x: i32) -> i32 { x += 1; x }
 pub fn good(x: i32) -> i32 { crate::helper(x) }
 """)

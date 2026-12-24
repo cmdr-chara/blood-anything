@@ -951,6 +951,22 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
+    pub fn comparable_hash_container(&self, ty: Ty<'tcx>) -> bool {
+        self.hash_set(ty)
+            || matches!(ty.kind(), ty::Adt(_, args)
+                if self.hash_map(ty) && self.plain_equality(args.type_at(1)))
+    }
+
+    fn plain_equality(&self, ty: Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Float(_) => true,
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                self.plain_equality(args.type_at(0))
+            }
+            _ => self.hash_key(ty),
+        }
+    }
+
     pub fn hash_map(&self, ty: Ty<'tcx>) -> bool {
         self.hash_container(ty, sym::HashMap, 2)
     }

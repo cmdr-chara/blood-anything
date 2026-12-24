@@ -46,7 +46,9 @@
 #   aes_probe.rs        Rust/src/ciphers/aes.rs           type aliases, SBOX/INV_SBOX, enum AesMode,
 #                                                       fn sub_word/sub_bytes/bytes_to_word/
 #                                                       word_to_bytes/rot_word verbatim
-#   bmp_header_probe.rs image/src/codecs/bmp/decoder.rs  ParsedBitfields and ParsedIccProfile verbatim
+#   bmp_header_probe.rs image/src/codecs/bmp/decoder.rs  ParsedBitfields, ParsedIccProfile and
+#                                                       BmpDecoder::get_palette verbatim; the palette owner is a
+#                                                       field-identical scaffold because the real decoder has I/O state
 #   tga_probe.rs        image/src/codecs/tga/decoder.rs   fn expand_rgb15_to_rgb24 verbatim
 #   gif_blend_probe.rs  image/src/codecs/gif.rs           fn blend_and_dispose_pixel verbatim;
 #                                                       scaffold Rgba tuple struct and DisposalMethod
@@ -69,13 +71,27 @@
 #                       Numeric wrappers are scaffolding outside the compared bodies.
 #   hash_negative.rs    hand-shaped negative probes: custom hasher, map iteration order,
 #                       entry API must stay TODO.
+#   hash2_probe.rs      hand-shaped: hash indexing with trap on missing key
+#                       (panic path compared manually: exit 101 in both languages
+#                       on the same inputs, values bitwise on present keys),
+#                       Option<&T>::copied/cloned as identity, HashMap ==/clone
+#   hash3_probe.rs      Rust/src/greedy/stable_matching.rs woman_prefers_new_man verbatim;
+#                       Rust/src/compression/huffman_encoding.rs enum HuffmanNode +
+#                       generate_codes verbatim; Rust/src/string/autocomplete_using_trie.rs
+#                       Trie/Autocomplete ctors verbatim; imageproc/src/union_find.rs
+#                       trees verbatim over scaffold root() with safe indexing
+#                       (get_unchecked in-bounds is exact indexing, assert guards the rest)
+#   hash_negative.rs    hand-shaped negative probes: custom hasher, map iteration,
+#                       entry API, struct keys, interior-mutability values must stay TODO
 #   imagebuffer_probe.rs  image/src/images/buffer.rs      impl Clone verbatim over scaffold
 #                       Pixel/CicpRgb/ImageBuffer with identical field names and shapes
 #   box_probe.rs        Rust compression/data-structures/general/machine-learning/sorting
-#                       owned-Box constructors, accessors and read-only traversals verbatim;
-#                       generic recursive scaffolding is monomorphized to u32 because Blood
-#                       0.0.19 cannot build concrete instances of generic recursive types,
-#                       while every compared function body remains verbatim
+#                       owned-Box constructors, accessors, traversals and mutation/writeback
+#                       bodies verbatim, including AVL/BST/Treap accessors and VEB
+#                       insert/succ/pred/Iterator::next; generic recursive scaffolding is
+#                       monomorphized to u32 because Blood 0.0.19 cannot build concrete
+#                       instances of generic recursive types, while every compared function
+#                       body remains verbatim
 #   edge_probe.rs       hand-shaped edge checks: clone-on-pass ordering and handwritten
 #                       Clone non-invocation, extend_from_slice zero-length and cloned-source,
 #                       iter_mut().enumerate() on Vec with break/continue/return,

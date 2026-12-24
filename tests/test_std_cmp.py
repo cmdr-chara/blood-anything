@@ -73,8 +73,8 @@ CASES = {
         "aes rot_word/sub_word/word_to_bytes (SBOX verbatim)",
     ),
     "bmp_header_probe.rs": (
-        ["bitfields_check", "icc_check"],
-        "ParsedBitfields::parse and ParsedIccProfile::parse",
+        ["bitfields_check", "icc_check", "palette_check"],
+        "ParsedBitfields::parse, ParsedIccProfile::parse and BmpDecoder::get_palette",
     ),
     "tga_probe.rs": (["expand_check"], "expand_rgb15_to_rgb24"),
     "gif_blend_probe.rs": (["blend_check"], "blend_and_dispose_pixel (scaffold Rgba/DisposalMethod)"),
@@ -108,6 +108,25 @@ CASES = {
         "HashMap/HashSet verbatim bodies: boyer_moore chain, is_isomorphic/check_mapping, "
         "two_sum, baby_step_giant_step, encrypt_part, count_ways_until, connected, graph ctors",
     ),
+    "hash2_probe.rs": (
+        [
+            "index_probe",
+            "copied_probe",
+            "cloned_probe",
+            "equality_probe",
+        ],
+        "hash indexing with trap, Option<&T>::copied/cloned identity, Map equality/clone",
+    ),
+    "hash3_probe.rs": (
+        [
+            "woman_probe",
+            "huffman_probe",
+            "trie_probe",
+            "trees_probe",
+        ],
+        "woman_prefers_new_man nested indexing verbatim, generate_codes verbatim, "
+        "Trie/Autocomplete ctors verbatim, DisjointSetForest::trees verbatim",
+    ),
     "edge_probe.rs": (
         [
             "pass_check",
@@ -139,9 +158,11 @@ class StdCmp(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         failures = []
+        ports = {}
         for probe, (symbols, bodies) in sorted(CASES.items()):
             source = PROBES / probe
             output = Path(tmp.name) / probe.replace(".rs", "")
+            ports[probe] = output
             result = subprocess.run(
                 [*CLI, source, output, "--verify", "--edges", "--count", "40"],
                 capture_output=True,
@@ -156,6 +177,39 @@ class StdCmp(unittest.TestCase):
                     f"{probe} ({bodies}): verified {report.get('verified_symbols')}"
                 )
         self.assertEqual(failures, [])
+
+        box_port = ports["box_probe.rs"]
+        (box_port / "panic_test.blood").write_text("""
+namespace baport
+test "veb insert out of range" {
+    insert_out_of_range()
+}
+""")
+        blood = subprocess.run(
+            ["blood", "test"], cwd=box_port, text=True, capture_output=True, timeout=30
+        )
+        self.assertNotEqual(blood.returncode, 0)
+        self.assertIn("assertion_failed", blood.stdout + blood.stderr)
+        self.assertIn("failed=1", blood.stdout + blood.stderr)
+
+        oracle = Path(tmp.name) / "veb_panic_oracle.rs"
+        probe_path = str(PROBES / "box_probe.rs")
+        oracle.write_text(
+            'mod oracle {\n'
+            f'    include!("{probe_path}");\n'
+            '    pub fn run() { veb::insert_out_of_range() }\n'
+            '}\n'
+            'fn main() { oracle::run() }\n'
+        )
+        binary = Path(tmp.name) / "veb_panic_oracle"
+        subprocess.run(
+            ["rustc", f"+{TOOLCHAIN}", "--edition", "2024", oracle, "-o", binary],
+            check=True,
+            capture_output=True,
+        )
+        rust = subprocess.run([binary], text=True, capture_output=True)
+        self.assertNotEqual(rust.returncode, 0)
+        self.assertIn("assertion failed: value < self.size", rust.stderr)
 
     def test_hash_negative_probes_stay_todo(self):
         # Forms that must remain TODO: iteration order of hash containers is
@@ -176,6 +230,31 @@ class StdCmp(unittest.TestCase):
         self.assertEqual(todos["custom_key"], "hash container key")
         self.assertTrue(todos["iterate_map"])
         self.assertTrue(todos["entry_api"])
+        self.assertTrue(todos["struct_key"])
+        self.assertTrue(todos["copied_cell_like"])
+        self.assertTrue(todos["index_noncloneable"])
+        self.assertTrue(todos["map_equality_custom"])
+        self.assertIn("handwritten Clone", todos["cloned_custom"])
+
+    def test_missing_map_index_traps(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        output = Path(tmp.name) / "index"
+        subprocess.run(
+            [*CLI, PROBES / "panicidx_probe.rs", output],
+            check=True,
+            capture_output=True,
+        )
+        (output / "index_test.blood").write_text(
+            "namespace baport\n"
+            'test "present" { assert index_trap_probe(2) == 21 }\n'
+            'test "missing" { assert index_trap_probe(1) >= 0 }\n'
+        )
+        result = subprocess.run(
+            ["blood", "test"], cwd=output, capture_output=True, text=True
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=1", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

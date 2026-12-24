@@ -108,6 +108,7 @@ pub struct Lower<'a, 'tcx> {
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     writebacks: Vec<ActiveWriteback>,
+    suppress_box_copy: bool,
     in_closure: bool,
     loop_depth: usize,
     loop_labels: HashMap<hir::HirId, usize>,
@@ -271,6 +272,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             local_closures: HashMap::new(),
             lazy_iterators: HashMap::new(),
             writebacks: Vec::new(),
+            suppress_box_copy: false,
             calls: Vec::new(),
             operations: Vec::new(),
             request: None,
@@ -883,7 +885,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Err("Option::as_mut payload".into());
         };
         let payload = *payload;
-        if !payload.is_primitive() || wide_int(payload) {
+        let boxed_payload = self.program.types.boxed_value(payload).is_some();
+        if (!payload.is_primitive() || wide_int(payload)) && !boxed_payload {
             return Err("non-scalar Option::as_mut payload".into());
         }
         let receiver_option = self.check.expr_ty(receiver).peel_refs();
@@ -914,20 +917,49 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             root,
             allowed: HashSet::new(),
             methods: Vec::new(),
+            defer_writeback: boxed_payload,
             violation: false,
         };
         intravisit::walk_expr(&mut scan, yes);
         if scan.violation
-            || !scan
-                .methods
-                .iter()
-                .all(|id| self.integer_impl(*id).is_some())
+            || (!boxed_payload
+                && !scan
+                    .methods
+                    .iter()
+                    .all(|id| self.integer_impl(*id).is_some()))
         {
             return Err("unsafe Option::as_mut alias use".into());
         }
 
         let serial = local.init.hir_id.local_id.as_u32();
         let source = self.unique_local(format!("baAsMSrc{serial}"));
+        if boxed_payload {
+            self.ty(payload)?;
+            let none = no
+                .map(|e| self.direct_value(e))
+                .transpose()?
+                .unwrap_or_else(|| "()".into());
+            let saved = self.bindings.insert(key, source.clone());
+            let value_ty = self.check.expr_ty(yes);
+            let lowered = if value_ty.is_unit() {
+                self.expr(yes)
+            } else {
+                self.direct_value(yes)
+            };
+            match saved {
+                Some(previous) => {
+                    self.bindings.insert(key, previous);
+                }
+                None => {
+                    self.bindings.remove(&key);
+                }
+            }
+            let yes_code = lowered?;
+            let arm = block(&[format!("defer {place} = .Some({source})"), yes_code]);
+            return Ok(Some(format!(
+                "match move std.mem.replace(mut {place}, .None) {{ .Some({source}) => {arm}, .None => {none} }}"
+            )));
+        }
         let copy = self.unique_local(format!("baAsMCopy{serial}"));
         let enum_ty = self.ty(receiver_option)?;
         let payload_ty = self.ty(payload)?;
@@ -3171,6 +3203,55 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn box_replacement_target<'x>(&self, place: &'x Expr<'tcx>) -> Option<&'x Expr<'tcx>> {
+        match place.kind {
+            E::Unary(UnOp::Deref, inner)
+                if self
+                    .program
+                    .types
+                    .boxed_value(self.check.expr_ty(inner).peel_refs())
+                    .is_some() =>
+            {
+                Some(inner)
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => self.box_replacement_target(inner),
+            _ => None,
+        }
+    }
+
+    // Replacing the whole payload of an owned Box does not need an empty
+    // intermediate state: the old payload is inaccessible and represented box
+    // payloads have no observable Drop. Evaluating the value before the stable
+    // place also matches Rust's assignment order.
+    fn box_replacement(&mut self, place: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
+        let Some(target) = self.box_replacement_target(place) else {
+            return Err("not a Box replacement".into());
+        };
+        let boxed = self.check.expr_ty(target).peel_refs();
+        let Some(inner) = self.program.types.boxed_value(boxed) else {
+            return Err("mutable Box dereference".into());
+        };
+        if self.check.expr_ty(place) != inner {
+            return Err("Box replacement type".into());
+        }
+        let mut setup = Vec::new();
+        self.suppress_box_copy = true;
+        let target = self.exclusive_place(target, &mut setup);
+        self.suppress_box_copy = false;
+        let Some(target) = target? else {
+            return Err("mutable Box place".into());
+        };
+        if !setup.is_empty() {
+            return Err("computed mutable Box place".into());
+        }
+        let rhs = self.unique_local(format!("baBoxRhs{}", place.hir_id.local_id.as_u32()));
+        let inner_ty = self.ty(inner)?;
+        Ok(block(&[
+            format!("let {rhs}: {inner_ty} = {}", self.value(value)?),
+            format!("{target}.set(move {rhs})"),
+        ]))
+    }
+
     /// Rust runs the right side of an assignment before the operands of the
     /// place. Blood runs them in source order, which only matters when the
     /// right side can change what the place reads.
@@ -4061,7 +4142,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
-        let box_copy = self.box_copy_adjustment(e);
+        let box_copy = !self.suppress_box_copy && self.box_copy_adjustment(e);
         if box_copy
             && matches!(
                 self.check.expr_ty_adjusted(e).kind(),
@@ -4256,6 +4337,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     && !both_textual
                     && !ordered
                 {
+                    // Both languages compare hash containers by content, not by
+                    // insertion order. Nominal values may define their own equality.
+                    let container = left.peel_refs();
+                    if matches!(op.node.as_str(), "==" | "!=")
+                        && container == self.check.expr_ty(y).peel_refs()
+                        && self.program.types.comparable_hash_container(container)
+                    {
+                        let lhs = self.expr(x)?;
+                        let rhs = self.expr(y)?;
+                        return Ok(format!("{lhs} {} {rhs}", op.node.as_str()));
+                    }
                     if let Some(owner) = self.bound_trait(id, left) {
                         return self.call_operation(e, owner, id, &[x, y], false);
                     }
@@ -4318,6 +4410,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Assign(x, y, _) => {
                 if self.box_write_place(x) {
+                    if self.box_replacement_target(x).is_some() {
+                        return self.box_replacement(x, y);
+                    }
                     return Err("mutable Box dereference".into());
                 }
                 let place = self.expr(x)?;
@@ -4626,6 +4721,40 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
             }
             E::Index(x, index, _) => {
+                let container = self.check.expr_ty(x).peel_refs();
+                if self.program.types.hash_map(container) || self.program.types.hash_set(container)
+                {
+                    // A missing key panics in Rust after the receiver and the key.
+                    let value_ty = match container.kind() {
+                        ty::Adt(_, cargs) if self.program.types.hash_map(container) => {
+                            cargs.type_at(1)
+                        }
+                        ty::Adt(_, cargs) => cargs.type_at(0),
+                        _ => return Err("hash index shape".into()),
+                    };
+                    if self.program.types.hash_set(container)
+                        || !self.program.types.cloneable_data(value_ty)
+                    {
+                        return Err("hash index value".into());
+                    }
+                    if !self
+                        .program
+                        .types
+                        .cloneable_data(self.check.expr_ty(index).peel_refs())
+                    {
+                        return Err("hash index key".into());
+                    }
+                    let recv = self.expr(x)?;
+                    let key = self.expr(index)?;
+                    let n = e.hir_id.local_id.as_u32();
+                    let found = self.unique_local(format!("baHashHit{n}"));
+                    return Ok(block(&[
+                        format!("let {found} = (try {recv}.get({key})).ok()"),
+                        format!(
+                            "match {found} {{\n    .Some(v) => v,\n    .None => assert false,\n}}"
+                        ),
+                    ]));
+                }
                 if !self.range_full(index) && !self.builtin_index(x, index) {
                     return Err("overloaded index".into());
                 }
@@ -5075,14 +5204,15 @@ struct OptionAsMutScan<'a, 'tcx> {
     root: hir::HirId,
     allowed: HashSet<hir::HirId>,
     methods: Vec<DefId>,
+    defer_writeback: bool,
     violation: bool,
 }
 
 impl<'tcx> intravisit::Visitor<'tcx> for OptionAsMutScan<'_, 'tcx> {
     fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
         match e.kind {
-            E::Break(..) | E::Continue(..) => self.violation = true,
-            E::Match(_, _, MatchSource::TryDesugar(_)) => self.violation = true,
+            E::Break(..) | E::Continue(..) => self.violation |= !self.defer_writeback,
+            E::Match(_, _, MatchSource::TryDesugar(_)) => self.violation |= !self.defer_writeback,
             E::AddrOf(_, _, target) => {
                 let mut nested = KeyUseScan {
                     check: self.check,
@@ -5102,6 +5232,24 @@ impl<'tcx> intravisit::Visitor<'tcx> for OptionAsMutScan<'_, 'tcx> {
                     )
                 {
                     self.allowed.insert(inner.hir_id);
+                }
+            }
+            E::Field(base, _) => {
+                let mut nested = KeyUseScan {
+                    check: self.check,
+                    key: self.key,
+                    found: false,
+                };
+                <KeyUseScan as intravisit::Visitor>::visit_expr(&mut nested, base);
+                if nested.found
+                    && self.defer_writeback
+                    && let E::Path(ref path) = base.kind
+                    && matches!(
+                        self.check.qpath_res(path, base.hir_id),
+                        Res::Local(id) if id == self.key
+                    )
+                {
+                    self.allowed.insert(base.hir_id);
                 }
             }
             E::MethodCall(_, receiver, ..) => {
