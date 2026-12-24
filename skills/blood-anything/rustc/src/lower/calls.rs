@@ -4457,8 +4457,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => None,
         };
         if let Some(symbol) = c_symbol
-            && matches!(ty.kind(), ty::Float(ty::FloatTy::F64))
+            && matches!(
+                ty.kind(),
+                ty::Float(ty::FloatTy::F64) | ty::Float(ty::FloatTy::F32)
+            )
         {
+            // f32 calls the single-precision libm symbols (sinf, ...): Rust std
+            // lowers the same intrinsics to the same calls, verified bitwise
+            // over edge inputs in both debug and release.
+            let f32 = matches!(ty.kind(), ty::Float(ty::FloatTy::F32));
+            let symbol = if f32 {
+                format!("{symbol}f")
+            } else {
+                symbol.to_owned()
+            };
             return Some((|| {
                 let recv = self.expr(receiver)?;
                 self.effects.needs.insert("BaFfi".into());
@@ -4468,18 +4480,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                 })
             })());
         }
-        if name == "sin_cos" && args.is_empty() && matches!(ty.kind(), ty::Float(ty::FloatTy::F64))
+        if name == "sin_cos"
+            && args.is_empty()
+            && matches!(
+                ty.kind(),
+                ty::Float(ty::FloatTy::F64) | ty::Float(ty::FloatTy::F32)
+            )
         {
             return Some((|| {
                 // The receiver appears twice, so it is evaluated once into a
                 // typed local first — exactly Rust's single evaluation.
+                let f32 = matches!(ty.kind(), ty::Float(ty::FloatTy::F32));
+                let (sin, cos, fty) = if f32 {
+                    ("sinf", "cosf", "f32")
+                } else {
+                    ("sin", "cos", "f64")
+                };
                 let n = e.hir_id.local_id.as_u32();
                 let base = self.unique_local(format!("baSinCos{n}"));
                 let recv = self.expr(receiver)?;
                 self.effects.needs.insert("BaFfi".into());
                 Ok(block(&[
-                    format!("let {base}: f64 = {recv}"),
-                    format!("(BaFfi.sin({base}), BaFfi.cos({base}))"),
+                    format!("let {base}: {fty} = {recv}"),
+                    format!("(BaFfi.{sin}({base}), BaFfi.{cos}({base}))"),
                 ]))
             })());
         }

@@ -49,6 +49,18 @@ CASES = {
         ["list_take_probe", "field_take_probe"],
         "Option::take on owned payloads",
     ),
+    "f32_probe.rs": (
+        ["sinc_probe", "gaussian_probe", "rotate_probe", "f32_effect_probe", "f32_literal_probe"],
+        "f32 transcendentals",
+    ),
+    "f32_shapeprobe.rs": (
+        ["f32_sin_probe", "f32_sincos_probe", "f32_atan2_probe", "f32_ln_probe"],
+        "f32 shapes",
+    ),
+    "f32_bits_probe.rs": (
+        ["unary_bits", "atan2_bits", "sin_cos_bits", "sinc_bits", "lanczos_bits", "lanczos3_bits", "gaussian_bits", "rotate_bits"],
+        "f32 transcendentals bit for bit",
+    ),
     "chacha_probe.rs": (["chacha20_check"], "chacha20"),
     "salsa_probe.rs": (["salsa20_check"], "salsa20"),
     "shiftrows_probe.rs": (["shift_rows_check"], "shift_rows"),
@@ -300,7 +312,7 @@ test "veb insert out of range" {
         untranslated = [
             f["name"] for f in report["functions"] if not f.get("todo")
         ]
-        self.assertEqual(untranslated, [], "f32 transcendentals must stay TODO")
+        self.assertEqual(untranslated, [], "non-dispatch float methods must stay TODO")
 
     def test_case_negative_probes_stay_todo(self):
         tmp = tempfile.TemporaryDirectory()

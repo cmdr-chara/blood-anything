@@ -155,7 +155,7 @@ for probe in "$repo"/benchmarks/std_cmp/*_probe.rs; do
   #   seeds; train_naive_bayes uses iterator patterns outside this block so the
   #   bayes model is hand-built while predict_naive_bayes/gaussian_log_pdf are
   #   compared verbatim. trans_fxprobe.rs probes receivers/arguments with side
-  #   effects and unsuffixed literals; trans_negprobe.rs asserts f32 stays TODO.
+  #   effects and unsuffixed literals; trans_negprobe.rs asserts the non-dispatch float methods (hypot/exp_m1/ln_1p/log-with-base) stay TODO.
   #   Bitwise exactness of the BaFfi/libm path was established against the system
   #   libm on 373 inputs x 7 functions incl. +-0.0, subnormals and extremes.
   # case_probe*.rs — block C (Unicode casing): the blood implementation uses
@@ -171,6 +171,18 @@ for probe in "$repo"/benchmarks/std_cmp/*_probe.rs; do
   #   smith_waterman.rs. case_probe3.rs: verbatim pre-test extractions of
   #   conversions/{pressure,weight,order_of_magnitude_conversion}.rs with duplicate
   #   use-statements merged. char casing stays TODO (case_negprobe.rs).
+  # f32_probe.rs — f32 transcendentals via the single-precision libm symbols
+  #   (sinf, cosf, ...): verified bitwise against Rust std over 17,410 oracle
+  #   comparisons (edge inputs, debug and release) before integration.
+  #   Verbatim extractions: sinc/lanczos/lanczos3_kernel from
+  #   image/src/imageops/sample.rs (visibility widened; consts path qualified
+  #   with std:: — same constant, not part of the compared arithmetic),
+  #   gaussian_weight from imageproc/src/filter/bilateral.rs,
+  #   Projection::rotate from imageproc/src/geometric_transformations.rs with a
+  #   field-identical Projection/TransformationClass scaffold.
+  #   f32_shapeprobe.rs: hand-shaped sin/sin_cos/atan2/ln forms.
+  #   Effect and literal probes cover receiver/argument side effects and
+  #   unsuffixed literals per the standing rule.
   # multiprod documents a body that translates but cannot be runtime-compared
   # (instantiating it needs iterator values, out of scope by design).
   if [ "$name" = multiprod_probe ]; then
