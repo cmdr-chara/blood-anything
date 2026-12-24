@@ -771,6 +771,37 @@ rx="$src/regex"
   sed -n '144,157p' "$src/json/src/value/index.rs" | sed "s/^struct Type/pub struct Type/; s/(&'a Value)/(pub \&'a Value)/"
 } > "$probe/src/json_type_original.rs"
 {
+  echo 'use std::borrow::Cow;'
+  sed -n '1406,1414p' "$src/json/src/value/de.rs"
+  echo '}'
+  echo 'pub fn content_after_new<'"'"'a>(value: Cow<'"'"'a, str>) -> String {'
+  echo '    let deserializer = BorrowedCowStrDeserializer::new(value);'
+  echo '    deserializer.value.into_owned()'
+  echo '}'
+} > "$probe/src/cow_json_sources.rs"
+{
+  echo 'use image::ExtendedColorType;'
+  echo 'pub struct AvifColorFixture { pub inner: u8 }'
+  echo 'impl AvifColorFixture {'
+  sed -n '144,146p' "$src/image/src/codecs/avif/encoder.rs" | sed 's/^    fn set_color/    pub fn set_color/'
+  echo '}'
+  echo 'pub fn set_color_probe(color: ExtendedColorType) -> u8 {'
+  echo '    let mut fixture = AvifColorFixture { inner: 7 };'
+  echo '    fixture.set_color(color);'
+  echo '    fixture.inner'
+  echo '}'
+} > "$probe/src/avif_color_sources.rs"
+{
+  echo 'use gif::{DisposalMethod, Frame};'
+  echo 'mod animation { pub use image::Delay; }'
+  sed -n '421,441p' "$src/image/src/codecs/gif.rs" | sed 's/^struct FrameInfo/pub struct FrameInfo/; s/^    \([a-z_]*\):/    pub \1:/; s/^    fn new_from_frame/    pub fn new_from_frame/'
+  echo '}'
+  echo 'pub fn parts_from_frame(frame: &Frame) -> (u32, u32, u32, u32, DisposalMethod, u32) {'
+  echo '    let info = FrameInfo::new_from_frame(frame);'
+  echo '    (info.left, info.top, info.width, info.height, info.disposal_method, info.delay.as_millis())'
+  echo '}'
+} > "$probe/src/gif_frame_sources.rs"
+{
   echo 'use image::codecs::pnm::PnmHeader;'
   echo 'use image::ExtendedColorType;'
   sed -n '26,30p' "$src/image/src/codecs/pnm/encoder.rs"

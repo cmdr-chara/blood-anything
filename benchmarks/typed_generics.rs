@@ -15,6 +15,15 @@ mod animation_original {
 mod jpeg_color_original {
     include!("jpeg_color_sources.rs");
 }
+mod cow_json_original {
+    include!("cow_json_sources.rs");
+}
+mod avif_color_original {
+    include!("avif_color_sources.rs");
+}
+mod gif_frame_original {
+    include!("gif_frame_sources.rs");
+}
 
 use imageproc::{corners::Corner, point::Point};
 use itertools::EitherOrBoth::{self, Both, Left, Right};
@@ -5224,6 +5233,117 @@ fn segments() {
     println!("}}");
 }
 
+
+fn byte_vec(bytes: &[u8]) -> String {
+    format!(
+        "[{}]",
+        bytes
+            .iter()
+            .map(|byte| format!("{byte}u8"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn regex_cow_snapshots() {
+    use regex::bytes::Replacer as BytesReplacer;
+    use regex::Replacer as StringReplacer;
+
+    struct ByteDefault;
+    impl BytesReplacer for ByteDefault {
+        fn replace_append(&mut self, _: &regex::bytes::Captures<'_>, _: &mut Vec<u8>) {}
+    }
+    struct StringDefault;
+    impl StringReplacer for StringDefault {
+        fn replace_append(&mut self, _: &regex::Captures<'_>, _: &mut String) {}
+    }
+
+    println!("impl BaTrait_regex_bytes_Replacer for u8 {{
+}}");
+    println!("impl BaTrait_regex_string_Replacer for u8 {{
+}}");
+    let mut byte_default = ByteDefault;
+    assert!(BytesReplacer::no_expansion(&mut byte_default).is_none());
+    println!("test \"regex bytes Cow replacer default\" {{");
+    println!("    let br = 0u8");
+    println!("    assert match no_expansion<u8>(mut br) {{ .Some(_) => false, .None => true }}");
+    println!("}}");
+    let mut string_default = StringDefault;
+    assert!(StringReplacer::no_expansion(&mut string_default).is_none());
+    println!("test \"regex string Cow replacer default\" {{");
+    println!("    let sr = 0u8");
+    println!("    assert match no_expansion_3<u8>(mut sr) {{ .Some(_) => false, .None => true }}");
+    println!("}}");
+}
+
+fn json_cow_snapshots() {
+    println!("test \"json Cow constructor and conversion\" {{");
+    for (case, input) in ["", "true", "é key"].iter().enumerate() {
+        let borrowed = cow_json_original::content_after_new(std::borrow::Cow::Borrowed(*input));
+        let owned = cow_json_original::content_after_new(std::borrow::Cow::Owned((*input).to_owned()));
+        assert_eq!(borrowed, *input);
+        assert_eq!(owned, *input);
+        println!("    let de{case} = value__de__BorrowedCowStrDeserializer__de__new({input:?})");
+        println!("    assert de{case}.value == {input:?}");
+        for variant in ["borrowed", "owned"] {
+            let value = if variant == "borrowed" {
+                serde_json::Value::from(std::borrow::Cow::Borrowed(*input))
+            } else {
+                serde_json::Value::from(std::borrow::Cow::Owned((*input).to_owned()))
+            };
+            let serde_json::Value::String(text) = value else {
+                panic!("expected a string Value")
+            };
+            assert_eq!(text, *input);
+            println!("    assert match value__Value_from_16({input:?}) {{ .String {{ field0: x }} => x == {input:?}, _ => false }}");
+        }
+    }
+    println!("}}");
+}
+
+fn image_cow_snapshots() {
+    println!("test \"image avif set_color copy-on-write type\" {{");
+    for color in [image::ExtendedColorType::Rgb8, image::ExtendedColorType::Rgba8] {
+        assert_eq!(avif_color_original::set_color_probe(color), 7);
+    }
+    println!("    let enc = Ext_ravif__Encoder {{ quantizer: 80u8, alpha_quantizer: 80u8, speed: 4u8, premultiplied_alpha: false, color_model: Ext_ravif__ColorModel.RGB, threads: Option<u64>.None, alpha_color_mode: Ext_ravif__AlphaColorMode.UnassociatedDirty, output_depth: Ext_ravif__BitDepth.Eight, exif: Option<Vec<u8>>.None }}");
+    println!("    let av = AvifEncoder<u8> {{ inner: 7u8, encoder: enc }}");
+    println!("    codecs__avif__encoder__AvifEncoder_W__set_color<u8>(mut av, ExtendedColorType.Rgb8)");
+    println!("    assert av.inner == 7u8");
+    println!("}}");
+
+    println!("test \"image gif FrameInfo ignores Cow storage\" {{");
+    for (case, borrowed) in [(0usize, true), (1, false)] {
+        let buffer: &'static [u8] = b"abc";
+        let frame = gif::Frame {
+            delay: 3,
+            dispose: gif::DisposalMethod::Background,
+            transparent: None,
+            needs_user_input: false,
+            top: 2,
+            left: 1,
+            width: 4,
+            height: 5,
+            interlaced: false,
+            palette: None,
+            buffer: if borrowed {
+                std::borrow::Cow::Borrowed(buffer)
+            } else {
+                std::borrow::Cow::Owned(buffer.to_vec())
+            },
+        };
+        let (left, top, width, height, dispose, millis) = gif_frame_original::parts_from_frame(&frame);
+        assert_eq!(dispose, gif::DisposalMethod::Background);
+        let rendered = byte_vec(buffer);
+        println!("    let gf{case} = Ext_gif__Frame {{ delay: {}u16, dispose: Ext_gif__DisposalMethod.Background, transparent: Option<u8>.None, needs_user_input: false, top: {}u16, left: {}u16, width: {}u16, height: {}u16, interlaced: false, palette: Option<Vec<u8>>.None, buffer: {rendered} }}", frame.delay, frame.top, frame.left, frame.width, frame.height);
+        println!("    let fi{case} = codecs__gif__FrameInfo_new_from_frame(gf{case})");
+        println!("    assert fi{case}.left == {left} && fi{case}.top == {top} && fi{case}.width == {width} && fi{case}.height == {height}");
+        println!("    assert match fi{case}.disposal_method {{ .Background => true, _ => false }}");
+        println!("    assert animation__Delay_as_millis(fi{case}.delay) == {millis}");
+    }
+    println!("}}");
+}
+
 fn byte_arrays(cases: &[&[&[u8]]]) -> Vec<String> {
     cases
         .iter()
@@ -5348,6 +5468,7 @@ fn main() {
             typed_traits::image_direct_generic_blend();
             typed_traits::image_trait_defaults();
             animation_nonzero_snapshots();
+            image_cow_snapshots();
             typed_floats::image();
             typed_kernels::image();
             typed_searches::image();
@@ -5359,6 +5480,7 @@ fn main() {
             typed_fmt::forward_regex();
             byte_search();
             regex_matches();
+            regex_cow_snapshots();
         }
         Some("Rust") => {
             digests();
@@ -5492,6 +5614,7 @@ fn main() {
             typed_texts::json();
             json_reader_snapshots();
             json_digit_first();
+            json_cow_snapshots();
             typed_missing::json();
             for shift in [0, 4] {
                 println!("test \"hex table shift {shift}\" {{");

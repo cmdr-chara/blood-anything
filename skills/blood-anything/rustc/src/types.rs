@@ -109,6 +109,29 @@ pub fn projection_copy(tcx: TyCtxt<'_>, id: DefId) -> bool {
         })
 }
 
+pub fn cow_str<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Adt(def, args) = ty.kind() else {
+        return false;
+    };
+    matches!(
+        tcx.def_path_str(def.did()).as_str(),
+        "alloc::borrow::Cow" | "std::borrow::Cow"
+    ) && args.types().next().is_some_and(|inner| inner.is_str())
+}
+
+pub fn cow_byte_slice<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Adt(def, args) = ty.kind() else {
+        return false;
+    };
+    matches!(
+        tcx.def_path_str(def.did()).as_str(),
+        "alloc::borrow::Cow" | "std::borrow::Cow"
+    ) && args
+        .types()
+        .next()
+        .is_some_and(|inner| matches!(inner.kind(), ty::Slice(element) if *element == tcx.types.u8))
+}
+
 // Valid Rust executions only construct nonzero values of these transparent
 // wrappers; the supported constructors preserve that invariant in Blood.
 pub fn nonzero_primitive<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
@@ -256,7 +279,12 @@ impl<'tcx> Types<'tcx> {
                 self.cloneable_data_at(*inner, depth + 1, visiting)
             }
             ty::Ref(..) => false,
-            _ if nonzero_primitive(self.tcx, ty).is_some() => true,
+            _ if cow_str(self.tcx, ty)
+                || cow_byte_slice(self.tcx, ty)
+                || nonzero_primitive(self.tcx, ty).is_some() =>
+            {
+                true
+            }
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
@@ -658,6 +686,12 @@ impl<'tcx> Types<'tcx> {
         }
         if let Some(inner) = nonzero_primitive(tcx, ty) {
             return self.blood(inner);
+        }
+        if cow_str(tcx, ty) {
+            return Ok("str".into());
+        }
+        if cow_byte_slice(tcx, ty) {
+            return Ok("Vec<u8>".into());
         }
         match *ty.kind() {
             ty::Bool => Ok("bool".into()),

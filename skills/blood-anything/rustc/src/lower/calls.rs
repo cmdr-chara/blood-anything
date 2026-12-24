@@ -1279,6 +1279,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         if matches!(tcx.def_kind(id), DefKind::Ctor(..)) {
             let parent = tcx.parent(id);
             if let [arg] = args {
+                if crate::types::cow_str(tcx, self.check.expr_ty(e)) {
+                    return self.value(arg);
+                }
+                if crate::types::cow_byte_slice(tcx, self.check.expr_ty(e)) {
+                    let value = self.value(arg)?;
+                    return if tcx.item_name(parent).as_str() == "Borrowed" {
+                        Ok(format!("(({value})[..]).to_vec()"))
+                    } else {
+                        Ok(value)
+                    };
+                }
                 if tcx.is_lang_item(parent, LangItem::ResultOk) {
                     if wide_int(self.check.expr_ty(arg)) {
                         return self.wide_value(arg);
@@ -2235,6 +2246,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             && crate::types::nonzero_primitive(tcx, self.check.expr_ty(receiver)).is_some()
         {
             return self.expr(receiver);
+        }
+        if args.is_empty()
+            && (crate::types::cow_str(tcx, self.check.expr_ty(receiver).peel_refs())
+                || crate::types::cow_byte_slice(tcx, self.check.expr_ty(receiver).peel_refs()))
+        {
+            if name == "into_owned" {
+                return self.value(receiver);
+            }
+            if name == "len" {
+                return Ok(format!("({}).len()", self.expr(receiver)?));
+            }
         }
         if let Some(buf) = self.fmt_buffer()
             && (name == "finish" || name.starts_with("debug_"))

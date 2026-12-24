@@ -3006,6 +3006,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(patterns.join(" | "))
             }
             PatKind::TupleStruct(ref path, parts, dots) => {
+                if crate::types::cow_str(self.tcx, self.check.pat_ty(pat))
+                    || crate::types::cow_byte_slice(self.tcx, self.check.pat_ty(pat))
+                {
+                    return Err("observable Cow variant".into());
+                }
                 let id = self
                     .check
                     .qpath_res(path, pat.hir_id)
@@ -4043,6 +4048,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if crate::types::shared_str(self.check.expr_ty_adjusted(e))
             && !ty.is_never()
             && !ty.peel_refs().is_str()
+            && !crate::types::cow_str(self.tcx, ty.peel_refs())
             && !ty
                 .peel_refs()
                 .ty_adt_def()
@@ -4064,6 +4070,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .peel_refs()
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+            && !crate::types::cow_byte_slice(self.tcx, ty.peel_refs())
         {
             return Err("overloaded slice dereference".into());
         }
@@ -4169,6 +4176,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let textual = |ty: Ty<'tcx>| {
                     let peeled = ty.peel_refs();
                     peeled.is_str()
+                        || crate::types::cow_str(self.tcx, peeled)
                         || peeled.ty_adt_def().is_some_and(|def| {
                             self.tcx.is_lang_item(def.did(), crate::LangItem::String)
                         })
@@ -4528,6 +4536,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Index(x, index, _) if self.range_full(index) && ty.peel_refs().is_str() => {
                 Ok(format!("({}).clone()", self.expr(x)?))
+            }
+            E::Index(x, index, _) if self.range_full(index) && ty.peel_refs().is_slice() => {
+                Ok(format!("{}[..]", self.expr(x)?))
             }
             E::Index(x, index, _) if self.partial_range(index) => {
                 if let Some(range) = self.inline_range(index) {

@@ -492,6 +492,37 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
     }
 }
 
+fn cow_output<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
+    ty.walk()
+        .filter_map(|arg| arg.as_type())
+        .any(|part| crate::types::cow_str(tcx, part) || crate::types::cow_byte_slice(tcx, part))
+}
+
+fn none_output<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &hir::Expr<'tcx>,
+) -> bool {
+    match expr.kind {
+        hir::ExprKind::Block(block, _) => {
+            block.stmts.is_empty() && block.expr.is_some_and(|tail| none_output(tcx, check, tail))
+        }
+        hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) => {
+            none_output(tcx, check, inner)
+        }
+        hir::ExprKind::Path(ref path) => {
+            let direct = match path {
+                hir::QPath::Resolved(_, resolved) => resolved.res.opt_def_id(),
+                _ => None,
+            };
+            direct
+                .or_else(|| check.qpath_res(path, expr.hir_id).opt_def_id())
+                .is_some_and(|id| tcx.def_path_str(id).ends_with("::None"))
+        }
+        _ => false,
+    }
+}
+
 fn trait_uses<'tcx>(
     tcx: TyCtxt<'tcx>,
     check: &'tcx TypeckResults<'tcx>,
@@ -523,7 +554,11 @@ impl<'tcx> Function<'tcx> {
         types.projections.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
         let body = tcx.hir_body_owned_by(id.expect_local());
-        let needed_traits = trait_uses(tcx, tcx.typeck(body.id().hir_id.owner.def_id), body);
+        let check = tcx.typeck(body.id().hir_id.owner.def_id);
+        if cow_output(tcx, sig.output()) && !none_output(tcx, check, body.value) {
+            return Err("observable Cow variant".into());
+        }
+        let needed_traits = trait_uses(tcx, check, body);
         let generics = tcx.generics_of(id);
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_trait_clause() else {

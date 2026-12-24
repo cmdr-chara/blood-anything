@@ -219,6 +219,11 @@ pub fn passing_never_clones(seed: u64) -> u64 {
     let v = vec![H { n: seed as i32 }];
     read(&v, read(&v, 1)) as u64
 }
+pub fn full_view(seed: u64) -> u64 {
+    let v = vec![seed, 2];
+    let c = &v[..];
+    c[0].wrapping_add(c.len() as u64)
+}
 pub fn callback_order(seed: u64) -> u64 {
     let mut k = seed as i32;
     let r = fallible({ k = k.wrapping_add(1); k }).unwrap_or_else(|e| e.wrapping_add(k));
@@ -230,7 +235,7 @@ pub fn callback_order(seed: u64) -> u64 {
         )
         self.assertEqual(
             sorted(report["verified_symbols"]),
-            ["callback_order", "full_range", "passing_never_clones", "reused_source"],
+            ["callback_order", "full_range", "full_view", "passing_never_clones", "reused_source"],
         )
 
     def test_unsupported_clones_and_results_stay_todo(self):
