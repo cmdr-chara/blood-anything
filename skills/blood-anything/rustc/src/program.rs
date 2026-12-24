@@ -61,6 +61,11 @@ pub struct Function<'tcx> {
     pub calls: Vec<Call<'tcx>>,
     pub todo: Option<String>,
     pub verifiable: bool,
+    // A Display::fmt impl lowers to a function of the receiver alone that
+    // returns the text written. The formatter parameter is append-only and
+    // infallible, so the written text is a pure function of the input.
+    pub display_fmt: bool,
+    pub fmt_param: Option<usize>,
 }
 
 // Both the signature and the body need the same concrete Rust types, including
@@ -295,6 +300,27 @@ impl<'tcx> Function<'tcx> {
         if sig.inputs().len() != body.params.len() {
             return Err("desugared signature".into());
         }
+        // Display::fmt(&self, f: &mut Formatter) -> fmt::Result: the buffer is
+        // append-only and cannot fail in memory, so the impl is exactly a
+        // function from the receiver to the text it writes.
+        // Any trait method shaped like Display::fmt uses the same in-memory
+        // buffer model: exactness does not depend on which trait declared it
+        // (serde's Expected::fmt, manual Debug impls, …).
+        let display_fmt = (tcx.trait_of_assoc(id).is_some() || tcx.impl_of_assoc(id).is_some())
+            && sig.inputs().len() == 2
+            && matches!(
+                result_parts(tcx, sig.output()),
+                Some((value, error)) if value.is_unit()
+                    && matches!(error.kind(), ty::Adt(def, _) if matches!(tcx.def_path_str(def.did()).as_str(), "core::fmt::Error" | "std::fmt::Error"))
+            )
+            && matches!(
+                sig.inputs()[1].peel_refs().kind(),
+                ty::Adt(def, _) if matches!(
+                    tcx.def_path_str(def.did()).as_str(),
+                    "core::fmt::Formatter" | "std::fmt::Formatter"
+                )
+            );
+        self.display_fmt = display_fmt;
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
             let rebindable_shared = matches!(
                 param.pat.kind,
@@ -329,6 +355,11 @@ impl<'tcx> Function<'tcx> {
                 }
                 _ => return Err("destructuring parameter".into()),
             };
+            if display_fmt && index == 1 {
+                self.fmt_param = Some(index);
+                self.params.push((name, "str".into()));
+                continue;
+            }
             let mapped = match ty.peel_refs().kind() {
                 ty::Param(p) if self.text_queries.contains(&p.index) => "str".into(),
                 ty::Param(p) if let Some(callable) = self.callables.get(&p.index) => {
@@ -359,6 +390,10 @@ impl<'tcx> Function<'tcx> {
             self.params.push((name, mapped));
         }
         let mut output = sig.output();
+        if display_fmt {
+            self.output = "str".into();
+            return Ok(());
+        }
         if let Some((value, error)) = result_parts(tcx, output) {
             if error.has_non_region_param() || types.borrowed(error) {
                 return Err("generic or borrowed error type".into());
@@ -451,6 +486,7 @@ impl<'tcx> Function<'tcx> {
             .params
             .iter()
             .enumerate()
+            .filter(|(i, _)| self.fmt_param != Some(*i))
             .map(|(i, (param, ty))| {
                 let mode = if self.effects.mutable.contains(&i) {
                     "mut "
@@ -494,7 +530,12 @@ impl<'tcx> Program<'tcx> {
             .replace(self.functions[&key].projections.clone());
         let mut lower = Lower::new(self, key);
         let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
-        let code = lower.expr(body.value).map(|code| lower.wrap_prologue(code));
+        let code = (if self.functions[&key].display_fmt {
+            lower.fmt_root(body.value)
+        } else {
+            lower.expr(body.value)
+        })
+        .map(|code| lower.wrap_prologue(code));
         (code, lower)
     }
 

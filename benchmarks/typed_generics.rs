@@ -3052,6 +3052,8 @@ fn json_numbers() {
 }
 
 mod typed_asserts;
+mod fmt_sources;
+mod typed_fmt;
 mod typed_errors;
 mod typed_floats;
 mod typed_kernels;
@@ -4465,6 +4467,7 @@ fn main() {
         Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
         Some("imageproc") => {
+            typed_fmt::imageproc();
             canvas_projection_snapshots();
             typed_floats::imageproc();
             typed_kernels::imageproc();
@@ -4524,6 +4527,7 @@ fn main() {
             imageproc_borrow_snapshots();
         }
         Some("image") => {
+            typed_fmt::image();
             colors();
             pixel_borrows();
             image_private_borrow_snapshots();
@@ -4548,6 +4552,7 @@ fn main() {
             typed_patterns::algorithms();
             typed_texts::algorithms();
             typed_asserts::algorithms();
+            typed_fmt::algorithms();
             winning_lines();
             ordered_searches();
             comparison_results();
@@ -4643,6 +4648,7 @@ fn main() {
         }
         Some("log") => levels(),
         Some("json") => {
+            typed_fmt::json();
             json_numbers();
             typed_errors::json_errors::compare();
             typed_values::compare();

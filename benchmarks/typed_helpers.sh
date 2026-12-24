@@ -401,6 +401,95 @@ cp benchmarks/typed_texts.rs "$probe/src/"
 } > "$probe/src/text_helpers.rs"
 
 # Private bodies guarded by assertion macros.
+cp benchmarks/typed_fmt.rs "$probe/src/"
+# Verbatim Display/fmt originals: conversion enums in full (self-contained),
+# error enums plus their Display impls, the serde expecting shims.
+alg="$src/Rust/src"
+img="$src/image/src"
+json="$src/json/src"
+{
+  echo '#![allow(dead_code)]'
+  echo 'pub mod pressure {'; sed 's|^//!|//|' "$alg/conversions/pressure.rs"; echo '}'
+  echo 'pub mod speed {'; sed 's|^//!|//|' "$alg/conversions/speed.rs"; echo '}'
+  echo 'pub mod weight {'; sed 's|^//!|//|' "$alg/conversions/weight.rs"; echo '}'
+  echo 'pub mod order {'; sed 's|^//!|//|' "$alg/conversions/order_of_magnitude_conversion.rs"; echo '}'
+  echo 'pub mod lz77 {'
+  echo 'use std::fmt;'
+  sed -n '/^pub struct Token {/,/^}/p; /^impl fmt::Display for Token {/,/^}/p' "$alg/compression/lz77.rs"
+  echo '}'
+  echo 'pub mod ipv4 {'
+  sed -n '/^pub enum Ipv4Error {/,/^}/p; /^impl std::fmt::Display for Ipv4Error {/,/^}/p' "$alg/conversions/ipv4_conversion.rs"
+  echo '}'
+  echo 'pub mod svc {'
+  echo '#[derive(Debug)]'
+  sed -n '/^pub enum SVCError {/,/^}/p; /^impl std::fmt::Display for SVCError {/,/^}/p' "$alg/machine_learning/support_vector_classifier.rs"
+  echo '}'
+  echo 'pub mod graph {'
+  echo 'use std::fmt;'
+  sed -n '/^pub struct NodeNotInGraph;/p; /^impl fmt::Display for NodeNotInGraph {/,/^}/p' "$alg/data_structures/graph.rs"
+  echo '}'
+  sed -n '/^pub fn all_rotations(/,/^}/p' "$alg/compression/burrows_wheeler_transform.rs"
+  echo 'pub mod image_types {'
+  echo 'use std::fmt::{self, Display};'
+  bmp="$img/codecs/bmp/decoder.rs"
+  echo '#[derive(Clone, Copy, Debug)]'; sed -n '/^enum ChannelWidthError {/,/^}/p; /^impl fmt::Display for ChannelWidthError {/,/^}/p' "$bmp" | sed 's/^enum/pub enum/'
+  sed -n '/^enum DecoderError {/,/^}/p; /^impl fmt::Display for DecoderError {/,/^}/p' "$bmp" | sed 's/^enum/pub enum/'
+  hdr="$img/codecs/hdr/decoder.rs"
+  sed -n '/^enum LineType {/,/^}/p; /^impl fmt::Display for LineType {/,/^}/p' "$hdr" | sed 's/^enum/pub enum/'
+  ico="$img/codecs/ico/decoder.rs"
+  sed -n '/^enum IcoEntryImageFormat {/,/^}/p; /^impl fmt::Display for IcoEntryImageFormat {/,/^}/p' "$ico" | sed 's/^enum/pub enum/'
+  jpg="$img/codecs/jpeg/encoder.rs"
+  sed -n '/^enum EncoderError {/,/^}/p; /^impl fmt::Display for EncoderError {/,/^}/p' "$jpg" | sed 's/^enum EncoderError/pub enum JpegEncoderError/; s/^impl fmt::Display for EncoderError/impl fmt::Display for JpegEncoderError/; s/EncoderError::/JpegEncoderError::/g'
+  tga="$img/codecs/tga/encoder.rs"
+  sed -n '/^enum EncoderError {/,/^}/p; /^impl fmt::Display for EncoderError {/,/^}/p' "$tga" | sed 's/^enum EncoderError/pub enum TgaEncoderError/; s/^impl fmt::Display for EncoderError/impl fmt::Display for TgaEncoderError/; s/EncoderError::/TgaEncoderError::/g'
+  pnm="$img/codecs/pnm/decoder.rs"
+  sed -n '/^enum PnmHeaderLine {/,/^}/p; /^impl Display for PnmHeaderLine {/,/^}/p' "$pnm" | sed 's/^enum/pub enum/'
+  sed -n '/^enum ErrorDataSource {/,/^}/p; /^impl Display for ErrorDataSource {/,/^}/p' "$pnm" | sed 's/^enum/pub enum/'
+  err="$img/error.rs"
+  echo '#[derive(Debug)]'
+  sed -n '/^pub enum LimitErrorKind {/,/^}/p' "$err" | sed 's/crate:://g'
+  echo '#[derive(Debug)] pub struct LimitError { pub kind: LimitErrorKind }'
+  sed -n '/^impl fmt::Display for LimitError {/,/^}/p' "$err"
+  echo '#[derive(Debug)] pub struct LimitSupport {}'
+  echo '#[derive(Debug)]'; sed -n '/^pub struct Limits {/,/^}/p' "$src/image/src/io/limits.rs"
+  echo 'const MAX_WIDTH_HEIGHT: i32 = 0xFFFF;'
+  echo '}'
+  echo 'pub mod imageproc_types {'
+  sed -n '/^enum Color {/,/^}/p' "$src/imageproc/src/utils.rs" | sed 's/^enum/pub enum/'
+  sed -n '/^fn colored(/,/^}/p' "$src/imageproc/src/utils.rs" | sed 's/^fn/pub fn/'
+  echo '}'
+  echo 'pub mod serde_shims {'
+  echo 'use std::fmt;'
+  echo 'pub struct KeyClassifier; pub struct ValueVisitor; pub struct NumberVisitor; pub struct MapVisitor;'
+  echo 'pub trait ExpectingShim { fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result; }'
+  echo 'impl ExpectingShim for KeyClassifier {'
+  sed -n '1353,1355p' "$json/value/de.rs" | sed 's/^    //'
+  echo '}'
+  echo 'impl ExpectingShim for ValueVisitor {'
+  sed -n '33,35p' "$json/value/de.rs" | sed 's/^            //'
+  echo '}'
+  echo 'impl ExpectingShim for NumberVisitor {'
+  sed -n '415,417p' "$json/number.rs" | sed 's/^            //'
+  echo '}'
+  echo 'impl ExpectingShim for MapVisitor {'
+  sed -n '525,527p' "$json/map.rs" | sed 's/^            //'
+  echo '}'
+  echo '}'
+  echo 'pub fn serde_expecting_texts() -> Vec<(&'\''static str, String)> {'
+  echo '    use serde_shims::*;'
+  echo '    vec!['
+  echo '        ("value__de__KeyClassifier_expecting(KeyClassifier { })", format!("{}", ShimDisplay(KeyClassifier))),'
+  echo '        ("value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_expecting(ValueVisitor { })", format!("{}", ShimDisplay(ValueVisitor))),'
+  echo '        ("_number__Number_as_serde__Deserialize__de____deserialize__NumberVisitor_expecting(NumberVisitor { })", format!("{}", ShimDisplay(NumberVisitor))),'
+  echo '        ("_map__Map_alloc__string__String__value__Value__as_serde__Deserialize__de____deserialize__Visitor_expecting(Visitor { })", format!("{}", ShimDisplay(MapVisitor))),'
+  echo '    ]'
+  echo '}'
+  echo 'use serde_shims::ExpectingShim;'
+  echo 'struct ShimDisplay<T: ExpectingShim>(T);'
+  echo 'impl<T: ExpectingShim> std::fmt::Display for ShimDisplay<T> {'
+  echo '    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result { self.0.expecting(f) }'
+  echo '}'
+} > "$probe/src/fmt_sources.rs"
 cp benchmarks/typed_asserts.rs "$probe/src/"
 {
   sed -n '/^const AES_WORD_SIZE:/p; /^fn bytes_to_word(/,/^}/p' "$src/Rust/src/ciphers/aes.rs" | sed 's/^fn/pub fn/'

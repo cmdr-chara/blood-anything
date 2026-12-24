@@ -637,6 +637,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // must_use is the identity function.
+        if tcx.item_name(id).as_str() == "must_use"
+            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
+            && let [inner] = args
+        {
+            return self.expr(inner);
+        }
+        // format! builds the same template in a fresh buffer and returns it.
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::fmt::format" | "std::fmt::format"
+        ) && let [template] = args
+        {
+            let Some((tokens, values)) = self.fmt_parse_write(template) else {
+                return Err("fmt format shape".into());
+            };
+            let buf = self.unique_local(format!("baFmtText{}", e.hir_id.local_id.as_u32()));
+            let mut lines = vec!["let ".to_string() + &buf + " = \"\".clone()"];
+            self.fmt_emit(&buf, &tokens, values, &mut lines)?;
+            lines.push(buf);
+            return Ok(block(&lines));
+        }
         // A panic macro reaches a core::panicking call. It diverges in Rust,
         // so an assertion that can never fall through is the exact behavior:
         // reaching it crashes both sides. The trailing value is dead code
@@ -1567,6 +1589,79 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if let Some(buf) = self.fmt_buffer()
+            && self.fmt_param_use(receiver)
+        {
+            if name == "write_str"
+                && let [piece] = args
+            {
+                let piece = self.expr(piece)?;
+                return Ok(format!("{{ {buf}.push({piece}) }}"));
+            }
+            if name == "write_fmt"
+                && let [template] = args
+            {
+                let Some((tokens, values)) = self.fmt_parse_write(template) else {
+                    return Err("fmt write shape".into());
+                };
+                let mut lines = Vec::new();
+                self.fmt_emit(&buf, &tokens, values, &mut lines)?;
+                return Ok(block(&lines));
+            }
+            if name == "write_char"
+                && let [c] = args
+            {
+                let c = self.expr(c)?;
+                return Ok(format!(
+                    "{{ std.text.push_char(mut {buf}, std.text.Char({c})) }}"
+                ));
+            }
+            return Err("fmt formatter method".into());
+        }
+        if let Some(buf) = self.fmt_buffer()
+            && name == "fmt"
+            && args.len() == 1
+            && self.fmt_param_use(&args[0])
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Display, tr))
+        {
+            // A nested forward writes the inner text in place: the buffer is
+            // append-only, so pushing the inner result is the same bytes.
+            let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+            if target.is_local() {
+                let write = self.invoke(self.call_key(target, types)?, &[receiver], None)?;
+                return Ok(format!("{{ {buf}.push({write}) }}"));
+            }
+            return Err("fmt forward".into());
+        }
+        if name == "to_string" && args.is_empty() && {
+            // Exact only for the blanket impl: a manual ToString can differ.
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            let instance = ty::Instance::try_resolve(tcx, env, id, self.check.node_args(e.hir_id));
+            matches!(instance, Ok(Some(i)) if !i.def_id().is_local()
+                && tcx.impl_of_assoc(i.def_id()).is_some())
+        } {
+            // ToString's blanket impl writes self through Display into a fresh
+            // buffer and returns it: exactly the Display text.
+            let display = (|| {
+                let tr = tcx.get_diagnostic_item(sym::Display)?;
+                let fmt = tcx
+                    .associated_items(tr)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "fmt")?;
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                let recv = self.check.expr_ty_adjusted(receiver).peel_refs();
+                let args = tcx.mk_args(&[recv.into()]);
+                let instance = ty::Instance::try_resolve(tcx, env, fmt.def_id, args).ok()??;
+                Some((instance.def_id(), instance.args))
+            })();
+            if let Some((ftarget, ftypes)) = display
+                && ftarget.is_local()
+            {
+                return self.invoke(self.call_key(ftarget, ftypes)?, &[receiver], None);
+            }
+        }
         let ty = self.check.expr_ty(receiver).peel_refs();
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
         if args.is_empty() && self.primitive_conversion(id, receiver, self.check.expr_ty(e)) {
