@@ -74,6 +74,9 @@ pub struct Function<'tcx> {
     pub snapshot_text: bool,
     pub snapshot_borrows: bool,
     pub error: Option<String>,
+    // The error type depends on type parameters or borrows, so the Result is
+    // a real Blood value (std.Result) instead of a fail channel.
+    pub error_value: bool,
     pub effects: Effects,
     pub calls: Vec<Call<'tcx>>,
     pub todo: Option<String>,
@@ -1009,16 +1012,30 @@ impl<'tcx> Function<'tcx> {
             self.output = "str".into();
             return Ok(());
         }
+        let mut value_result = None;
+        // Instances of a generic whose error type needed the value
+        // representation keep it at concrete substitutions: input types and
+        // body shapes are fixed by the generic, and a channel instance could
+        // not even name the input type.
+        let generic_needs_value = key.args.is_some()
+            && normalized_signature(tcx, Key::original(key.id))
+                .ok()
+                .and_then(|sig| result_parts(tcx, sig.output()))
+                .is_some_and(|(_, error)| types.error_needs_value(error));
         if let Some((value, error)) = result_parts(tcx, output) {
-            if error.has_non_region_param() || types.borrowed(error) {
-                return Err("generic or borrowed error type".into());
-            }
+            if types.error_needs_value(error) || generic_needs_value {
+                let vb = types.signature_type(value)?;
+                let eb = types.blood(error)?;
+                value_result = Some(format!("std.Result<{vb}, {eb}>"));
+                self.error_value = true;
+            } else {
             let ty = types.blood(error)?;
             let wrapper = format!("BaError{}", errors.len());
             let wrapper = errors.entry(ty).or_insert(wrapper).clone();
             self.error = Some(wrapper.clone());
             self.effects.fails.insert(wrapper);
             output = value;
+            }
         }
         self.snapshot_text = self.error.is_none()
             && (types.snapshot_output(output) || forwards_input_slice(tcx, types, body, output));
@@ -1035,10 +1052,12 @@ impl<'tcx> Function<'tcx> {
         if self.snapshot_borrows {
             self.snapshot_text = true;
         }
-        if !self.snapshot_text && types.borrowed(output) {
+        if !self.snapshot_text && !self.error_value && types.borrowed(output) {
             return Err("escaping borrow".into());
         }
-        self.output = if let Some(snapshot) = snapshot_borrow_type {
+        self.output = if let Some(result) = value_result {
+            result
+        } else if let Some(snapshot) = snapshot_borrow_type {
             snapshot
         } else {
             types.signature_type(output)?
@@ -1108,7 +1127,7 @@ impl<'tcx> Function<'tcx> {
                     .any(|arg| match arg.as_type() {
                         Some(ty) => {
                             ty.has_non_region_param()
-                                && !matches!(ty.kind(), ty::Param(p) if p.index == param.index)
+                                && !matches!(ty.kind(), ty::Param(_))
                         }
                         None => arg.as_region().is_none(),
                     })
@@ -2350,7 +2369,15 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     supported = false;
                     break;
                 };
-                let error_matches = if operation.fallible {
+                let error_matches = if operation.error_value {
+                    function.error_value
+                        || (function.error.is_some()
+                            && function.effects.fails.len() == 1
+                            && function
+                                .error
+                                .as_ref()
+                                .is_some_and(|error| function.effects.fails.contains(error)))
+                } else if operation.fallible {
                     function.error.is_some()
                         && function.effects.fails.len() == 1
                         && function
@@ -2453,7 +2480,28 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 } else {
                     output.as_str()
                 };
-                let (result, body) = if operation.fallible {
+                let (result, body) = if operation.error_value && function.error_value {
+                    (
+                        output,
+                        format!("{}{}({})", function.name, instantiation, forward.join(", ")),
+                    )
+                } else if operation.error_value {
+                    (
+                        concrete_operation_type(
+                            &operation.result,
+                            tcx,
+                            &associated,
+                            &arguments,
+                            &implementor,
+                        ),
+                        format!(
+                            "match (try {}{}({})) {{ .Ok(baOk) => .Ok(baOk), .Err(baErr) => .Err(baErr.value) }}",
+                            function.name,
+                            instantiation,
+                            forward.join(", ")
+                        ),
+                    )
+                } else if operation.fallible {
                     let error = function.error.as_ref().unwrap();
                     (
                         format!("std.Result<{value}, {error}>"),

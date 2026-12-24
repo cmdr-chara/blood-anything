@@ -14,6 +14,9 @@ pub struct Operation {
     pub result: String,
     pub arg_count: usize,
     pub fallible: bool,
+    // The error is a generic/projection value: implementations unwrap the
+    // concrete fail-channel payload instead of forwarding the wrapper.
+    pub error_value: bool,
     pub constant: bool,
     pub projection: Option<DefId>,
 }
@@ -302,6 +305,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             result: output,
             arg_count: 0,
             fallible: false,
+            error_value: false,
             constant: true,
             projection,
         });
@@ -631,16 +635,44 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         };
         let mut wrapper = None;
+        let mut error_value = false;
         let result = if let Some((value, error)) = result_parts(tcx, sig.output()) {
             let own = normalized_signature(tcx, self.key)?;
+            // Projection aliases print distinct inherent/opaque markers even
+            // for the same projection; compare def_id and args instead.
+            let alias_projection = |alias: &ty::AliasTy<'tcx>| match alias.kind {
+                ty::AliasTyKind::Projection { def_id } => Some((def_id, alias.args)),
+                _ => None,
+            };
+            let projection_eq = |a: Ty<'tcx>, b: Ty<'tcx>| {
+                match (a.kind(), b.kind()) {
+                    (ty::Alias(_, x), ty::Alias(_, y)) => {
+                        alias_projection(x).is_some_and(|x| {
+                            alias_projection(y).is_some_and(|y| x == y)
+                        })
+                    }
+                    _ => false,
+                }
+            };
             let same = result_parts(tcx, own.output()).is_some_and(|(_, e)| {
-                tcx.erase_and_anonymize_regions(e) == tcx.erase_and_anonymize_regions(error)
+                let e = tcx.erase_and_anonymize_regions(e);
+                let error = tcx.erase_and_anonymize_regions(error);
+                e == error || projection_eq(e, error)
             });
+            if self.program.types.error_needs_value(error) {
+                if !same {
+                    return Err("trait operation error type".into());
+                }
+                let ty = format!("std.Result<{}, {}>", output(value)?, output(error)?);
+                error_value = true;
+                ty
+            } else {
             let name = self.program.functions[&self.key].error.clone();
             let name = name.filter(|_| same).ok_or("trait operation error type")?;
             let ty = format!("std.Result<{}, {name}>", output(value)?);
             wrapper = Some(name);
             ty
+            }
         } else {
             if self.program.types.borrowed(sig.output()) {
                 return Err("borrowed trait operation result".into());
@@ -680,7 +712,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             result: result.clone(),
             name: name.clone(),
             arg_count: args.len(),
-            fallible: wrapper.is_some(),
+            fallible: wrapper.is_some() || error_value,
+            error_value,
             constant: false,
             projection,
         });

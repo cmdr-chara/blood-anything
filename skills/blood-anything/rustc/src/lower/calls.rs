@@ -945,6 +945,48 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // A local Result call normally propagates with '?'. When the caller
     // inspects it, capture only that call's failure, preserving argument effects.
+
+    // A Result whose error type depends on type parameters or borrows is a
+    // real Blood std.Result value, not a fail-channel capture.
+    pub(super) fn value_result_ty(&self, ty: Ty<'tcx>) -> bool {
+        let Some((_, error)) = result_parts(self.tcx, ty) else {
+            return false;
+        };
+        self.program.types.error_needs_value(error)
+    }
+
+
+    // Does this expression produce a std.Result value rather than riding a
+    // fail channel? Type parameters and borrows force the value world; at
+    // concrete instantiations the callee's mode decides.
+    pub(super) fn expr_is_value_result(&self, expr: &Expr<'tcx>) -> bool {
+        if self.value_result_ty(self.check.expr_ty(expr)) {
+            return true;
+        }
+        let callee = match expr.kind {
+            E::Call(fun, _) => match self.check.expr_ty(fun).kind() {
+                ty::FnDef(id, _) => Some(*id),
+                _ => None,
+            },
+            E::MethodCall(..) => self.check.type_dependent_def_id(expr.hir_id),
+            _ => None,
+        };
+        if let Some(id) = callee {
+            // The value/channel mode of a function is fixed by its generic
+            // definition, so every instance key sharing the id agrees. Trait
+            // methods resolve to their impls, whose ids share the mode.
+            if let Some(function) = self
+                .program
+                .functions
+                .iter()
+                .find_map(|(key, function)| (key.id == id).then_some(function))
+            {
+                return function.error_value;
+            }
+        }
+        false
+    }
+
     pub(super) fn capture_result(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
         if let Some(code) = self.trait_operation(expr, true) {
             return code;
@@ -976,7 +1018,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
             return self.dispatch(tr, method, &all, true);
         }
+        if self.value_result_ty(self.check.expr_ty(expr)) {
+            return self.expr(expr);
+        }
         if !matches!(expr.kind, E::Call(..) | E::MethodCall(..)) {
+            if self.program.functions[&self.key].error_value {
+                return self.expr(expr);
+            }
             return Err("stored Result".into());
         }
         let start = self.calls.len();
@@ -986,6 +1034,11 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     fn capture_invocation(&mut self, start: usize, code: String) -> Code {
         let call = self.calls[start..].last_mut().ok_or("non-local Result")?;
+        if self.program.functions[&call.target].error_value {
+            // A value-mode callee already yields the std.Result value: no
+            // channel capture is needed or possible.
+            return Ok(code);
+        }
         let invocation = code.strip_suffix('?').ok_or("indirect Result")?;
         if self.program.functions[&call.target].error.is_none() {
             return Err("non-Result call".into());
@@ -1670,17 +1723,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if wide_int(self.check.expr_ty(arg)) {
                         return self.wide_value(arg);
                     }
+                    if self.value_result_ty(self.check.expr_ty(e))
+                        || self.program.functions[&self.key].error_value
+                    {
+                        let mut value = self.expr(arg)?;
+                        if self.program.types.text_snapshot(self.check.expr_ty(arg)) {
+                            value = format!("({value}).clone()");
+                        }
+                        return Ok(format!(".Ok({value})"));
+                    }
                     return self.expr(arg);
                 }
                 if tcx.is_lang_item(parent, LangItem::ResultErr) {
-                    let wrapper = self.program.functions[&self.key]
-                        .error
-                        .as_ref()
-                        .ok_or("Err outside Result function")?;
                     let mut value = self.expr(arg)?;
                     if self.program.types.text_snapshot(self.check.expr_ty(arg)) {
                         value = format!("({value}).clone()");
                     }
+                    if self.value_result_ty(self.check.expr_ty(e))
+                        || self.program.functions[&self.key].error_value
+                    {
+                        return Ok(format!(".Err({value})"));
+                    }
+                    let wrapper = self.program.functions[&self.key]
+                        .error
+                        .as_ref()
+                        .ok_or("Err outside Result function")?;
                     return Ok(format!("fail {wrapper} {{ value: {value} }}"));
                 }
                 if tcx.is_lang_item(parent, LangItem::OptionSome) {
@@ -2896,6 +2963,72 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    // One conversion step of a map_err chain applied to the operand: a
+    // single-field variant constructor, a local function or a closure.
+    fn map_err_conversion(
+        &mut self,
+        conversion: &'tcx Expr<'tcx>,
+        converted_ty: Ty<'tcx>,
+        operand: &str,
+        conversion_lines: &mut Vec<String>,
+    ) -> Result<String, String> {
+        let tcx = self.tcx;
+        // A function path conversion is a plain call of the error payload;
+        // the primitive-input restriction of iterator callbacks does not
+        // apply to a once-only error conversion.
+        let ctor = match *self.check.expr_ty(conversion).kind() {
+            ty::FnDef(id, _) if matches!(tcx.def_kind(id), DefKind::Ctor(..)) => Some(id),
+            _ => None,
+        };
+        if let Some(id) = ctor {
+            // A tuple variant constructor used as the conversion wraps
+            // the payload in the variant, exactly once.
+            let variant = tcx.parent(id);
+            let enum_id = tcx.parent(variant);
+            let fields = match tcx.def_kind(variant) {
+                DefKind::Variant => &tcx.adt_def(enum_id).variant_with_id(variant).fields,
+                _ => return Err("map_err conversion constructor".into()),
+            };
+            if fields.len() != 1 {
+                return Err("map_err conversion constructor arity".into());
+            }
+            let enum_ty = self.program.types.blood(converted_ty)?;
+            return Ok(format!(
+                "{enum_ty}.{} {{ field0: {operand} }}",
+                crate::lower::ident(tcx.item_name(variant))
+            ));
+        }
+        if let ty::FnDef(id, _) = *self.check.expr_ty(conversion).kind()
+            && id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let key = Key::original(id);
+            let sig = normalized_signature(tcx, key)?;
+            if sig.inputs().len() != 1 {
+                return Err("map_err conversion arity".into());
+            }
+            if result_parts(tcx, sig.output()).is_some() {
+                return Err("map_err conversion failure".into());
+            }
+            let function = self
+                .program
+                .functions
+                .get(&key)
+                .ok_or("map_err conversion function")?;
+            if !function.effects.fails.is_empty() || !function.effects.needs.is_empty() {
+                return Err("map_err conversion effects".into());
+            }
+            let name = function.name.clone();
+            self.calls.push(crate::program::Call {
+                target: key,
+                handles_error: false,
+                origins: vec![None],
+            });
+            return Ok(format!("{name}({operand})"));
+        }
+        self.closure(conversion, &[&operand], conversion_lines)
+    }
+
     // x.map_err(f) in a propagation position (body tail or operand of ?)
     // captures the receiver and applies the conversion only on the failure
     // path, exactly once, matching Rust's control flow.
@@ -2946,48 +3079,157 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(crate::lower::block(&all));
         }
-        let captured = self.capture_result(receiver)?;
+        // Peel chained map_err receivers: base.map_err(f).map_err(g) applies
+        // f then g on the failure path alone, so the whole chain is one
+        // capture with the conversions composed in application order.
+        let mut conversions = vec![(conversion, converted)];
+        let mut base = receiver;
+        while let E::MethodCall(segment, inner, [inner_conversion], _) = base.kind
+            && segment.ident.name.as_str() == "map_err"
+            && result_parts(tcx, self.check.expr_ty(inner)).is_some()
+        {
+            let Some((_, inner_converted)) = result_parts(tcx, self.check.expr_ty(base)) else {
+                return Err("map_err chain output".into());
+            };
+            conversions.push((inner_conversion, inner_converted));
+            base = inner;
+        }
+        conversions.reverse();
         let suffix = expr.hir_id.local_id.as_u32();
+        // An integer try_into/try_from feeding the chain has no fail channel:
+        // in range it is the conversion, out of range it takes the failure
+        // path. The TryFromIntError payload is unobservable, so the first
+        // conversion of the chain must not read it.
+        let int_conversion_input = (|this: &mut Self| -> Result<Option<&'tcx Expr<'tcx>>, String> {
+            let Some((payload, _)) = result_parts(tcx, this.check.expr_ty(base)) else {
+                return Ok(None);
+            };
+            if !payload.is_integral() || crate::types::wide_int(payload) {
+                return Ok(None);
+            }
+            match base.kind {
+                E::MethodCall(conv, value, [], _)
+                    if conv.ident.name.as_str() == "try_into"
+                        && this
+                            .check
+                            .type_dependent_def_id(base.hir_id)
+                            .and_then(|callee| tcx.trait_of_assoc(callee))
+                            .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryInto, tr)) =>
+                {
+                    Ok(Some(value))
+                }
+                E::Call(fun, [value])
+                    if matches!(*this.check.expr_ty(fun).kind(), ty::FnDef(callee, _)
+                        if tcx
+                            .trait_of_assoc(callee)
+                            .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryFrom, tr))) =>
+                {
+                    Ok(Some(value))
+                }
+                _ => Ok(None),
+            }
+        })(self)?;
+        if let Some(value) = int_conversion_input {
+            let Some((payload, _)) = result_parts(tcx, self.check.expr_ty(base)) else {
+                return Err("map_err try conversion".into());
+            };
+            let first = conversions[0].0;
+            if matches!(*self.check.expr_ty(first).kind(), ty::FnDef(..)) {
+                return Err("map_err try conversion fn-path payload".into());
+            }
+            let marker = format!("baMeTryPayload{suffix}");
+            let mut probe_lines = Vec::new();
+            let probe = self.closure(first, &[&marker], &mut probe_lines)?;
+            if probe.contains(&marker) || probe_lines.iter().any(|l| l.contains(&marker)) {
+                return Err("map_err try conversion reads the error payload".into());
+            }
+            let source = self.check.expr_ty(value);
+            if crate::types::wide_int(source) || !source.is_integral() {
+                return Err("map_err try conversion integer".into());
+            }
+            let source_name = self.ty(source)?;
+            let target = self.ty(payload)?;
+            let bounds = |ty: Ty<'tcx>| {
+                let (size, signed) = ty.int_size_and_signed(tcx);
+                if signed {
+                    (size.signed_int_min(), size.signed_int_max())
+                } else {
+                    (0, size.unsigned_int_max() as i128)
+                }
+            };
+            let (min, max) = bounds(source);
+            let (lower, upper) = bounds(payload);
+            let temp = self.unique_local(format!("baMeTryVal{suffix}"));
+            let mut pre = vec![format!("let {temp}: {source_name} = {}", self.expr(value)?)];
+            let mut checks = Vec::new();
+            if min < lower {
+                checks.push(format!("{temp} >= {lower}"));
+            }
+            if max > upper {
+                checks.push(format!("{temp} <= {upper}"));
+            }
+            let in_range = if checks.is_empty() {
+                "true".to_owned()
+            } else {
+                checks.join(" && ")
+            };
+            let converted_value = if target == source_name {
+                temp.clone()
+            } else {
+                format!("{temp}.to_{target}()")
+            };
+            // The failure arm composes the chain on a payload nothing reads.
+            let mut arm_lines: Vec<String> = Vec::new();
+            let mut operand = "()".to_owned();
+            let mut last = operand.clone();
+            for (depth, (conversion, converted_ty)) in conversions.iter().enumerate() {
+                let mut conversion_lines = Vec::new();
+                let code = self.map_err_conversion(conversion, *converted_ty, &operand, &mut conversion_lines)?;
+                last = format!("baMeConv{suffix}x{depth}");
+                arm_lines.extend(conversion_lines);
+                arm_lines.push(format!("let {last} = {code}"));
+                operand = last.clone();
+            }
+            pre.push(format!(
+                "if {in_range} {{ {converted_value} }} else {{ {}; fail {wrapper} {{ value: {last} }} }}",
+                arm_lines.join("; ")
+            ));
+            return Ok(crate::lower::block(&pre));
+        }
+        let captured = self.capture_result(base)?;
         let cap = self.unique_local(format!("baMeCap{suffix}"));
         let payload = self.unique_local(format!("baMeOk{suffix}"));
         let failed = self.unique_local(format!("baMeErr{suffix}"));
         let mut lines = vec![format!("let {cap} = {captured}")];
-        let operand = format!("{failed}.value");
-        // A function path conversion is a plain call of the error payload;
-        // the primitive-input restriction of iterator callbacks does not
-        // apply to a once-only error conversion.
-        let conversion = if let ty::FnDef(id, _) = *self.check.expr_ty(conversion).kind()
-            && id.is_local()
-            && tcx.trait_of_assoc(id).is_none()
-        {
-            let key = Key::original(id);
-            let sig = normalized_signature(tcx, key)?;
-            if sig.inputs().len() != 1 {
-                return Err("map_err conversion arity".into());
+        // Every conversion runs exactly once, in chain order, inside the
+        // failure arm: binding each result to its own local keeps effects
+        // single and ordered even when a closure reads the payload twice.
+        let mut arm_lines: Vec<String> = Vec::new();
+        let mut operand = format!("{failed}.value");
+        let mut last = operand.clone();
+        let mut inline: Option<String> = None;
+        for (depth, (conversion, converted_ty)) in conversions.iter().enumerate() {
+            let mut conversion_lines = Vec::new();
+            let code = self.map_err_conversion(conversion, *converted_ty, &operand, &mut conversion_lines)?;
+            if conversions.len() == 1 && conversion_lines.is_empty() {
+                inline = Some(code);
+                break;
             }
-            if result_parts(tcx, sig.output()).is_some() {
-                return Err("map_err conversion failure".into());
-            }
-            let function = self
-                .program
-                .functions
-                .get(&key)
-                .ok_or("map_err conversion function")?;
-            if !function.effects.fails.is_empty() || !function.effects.needs.is_empty() {
-                return Err("map_err conversion effects".into());
-            }
-            let name = function.name.clone();
-            self.calls.push(crate::program::Call {
-                target: key,
-                handles_error: false,
-                origins: vec![None],
-            });
-            format!("{name}({operand})")
+            last = format!("baMeConv{suffix}x{depth}");
+            arm_lines.extend(conversion_lines);
+            arm_lines.push(format!("let {last} = {code}"));
+            operand = last.clone();
+        }
+        let failure = if let Some(code) = inline {
+            format!("fail {wrapper} {{ value: {code} }}")
         } else {
-            self.closure(conversion, &[&operand], &mut lines)?
+            format!(
+                "{{ {}; fail {wrapper} {{ value: {last} }} }}",
+                arm_lines.join("; ")
+            )
         };
         lines.push(format!(
-            "match {cap} {{ .Ok({payload}) => {payload}, .Err({failed}) => fail {wrapper} {{ value: {conversion} }} }}"
+            "match {cap} {{ .Ok({payload}) => {payload}, .Err({failed}) => {failure} }}"
         ));
         Ok(crate::lower::block(&lines))
     }
@@ -3723,8 +3965,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "err" && args.is_empty() && result_parts(tcx, ty).is_some() {
             let captured = self.capture_result(receiver)?;
             let option = self.ty(self.check.expr_ty(e))?;
+            let payload = if self.expr_is_value_result(receiver) {
+                "baErr"
+            } else {
+                "baErr.value"
+            };
             return Ok(format!(
-                "(match {captured} {{ .Ok(_) => {option}.None, .Err(baErr) => {option}.Some(baErr.value) }})"
+                "(match {captured} {{ .Ok(_) => {option}.None, .Err(baErr) => {option}.Some({payload}) }})"
             ));
         }
         let is = |sym| adt.is_some_and(|id| tcx.is_diagnostic_item(sym, id));

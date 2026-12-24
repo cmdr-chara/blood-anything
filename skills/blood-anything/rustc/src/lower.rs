@@ -5314,8 +5314,62 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 let (_, error) =
                     result_parts(self.tcx, self.check.expr_ty(value)).ok_or("non-Result ?")?;
-                if result_parts(self.tcx, ret)
-                    .map(|pair| self.tcx.erase_and_anonymize_regions(pair.1))
+                let operand_value = self.expr_is_value_result(value);
+                let enclosing_value = self.program.functions[&self.key].error_value;
+                if operand_value || enclosing_value {
+                    let ret_error = result_parts(self.tcx, ret).map(|pair| pair.1);
+                    let same = ret_error.map(|pair| self.tcx.erase_and_anonymize_regions(pair))
+                        == Some(self.tcx.erase_and_anonymize_regions(error));
+                    if !same {
+                        return Err("implicit error conversion".into());
+                    }
+                    let n = e.hir_id.local_id.as_u32();
+                    let subject = self.unique_local(format!("baTry{n}"));
+                    let payload = self.unique_local(format!("baTryOk{n}"));
+                    let failed = self.unique_local(format!("baTryErr{n}"));
+                    if enclosing_value {
+                        let operand = if operand_value {
+                            self.expr(value)?
+                        } else {
+                            // Channel callee, value-mode function: capture the
+                            // fail channel and unwrap the payload, which is
+                            // exactly the error value Rust propagates.
+                            self.capture_result(value)?
+                        };
+                        let propagated = if operand_value {
+                            format!("move {failed}")
+                        } else {
+                            format!("{failed}.value")
+                        };
+                        return Ok(block(&[
+                            format!("let {subject} = {operand}"),
+                            format!(
+                                "match {subject} {{ .Ok({payload}) => {payload}, .Err({failed}) => {{ return .Err({propagated}) }} }}"
+                            ),
+                        ]));
+                    }
+                    let wrapper = self.program.functions[&self.key]
+                        .error
+                        .clone()
+                        .ok_or("error value bridge outside Result function")?;
+                    let operand = if operand_value {
+                        self.expr(value)?
+                    } else {
+                        self.capture_result(value)?
+                    };
+                    let payload_expr = if operand_value {
+                        failed.clone()
+                    } else {
+                        format!("{failed}.value")
+                    };
+                    return Ok(block(&[
+                        format!("let {subject} = {operand}"),
+                        format!(
+                            "match {subject} {{ .Ok({payload}) => {payload}, .Err({failed}) => fail {wrapper} {{ value: {payload_expr} }} }}"
+                        ),
+                    ]));
+                }
+                if result_parts(self.tcx, ret).map(|pair| self.tcx.erase_and_anonymize_regions(pair.1))
                     != Some(self.tcx.erase_and_anonymize_regions(error))
                 {
                     // `?` applies From::from to the error before propagating.
@@ -5376,10 +5430,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             .tcx
                             .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
                         {
+                            let value_world =
+                                self.expr_is_value_result(head)
+                                    || self.program.functions[&self.key].error_value;
                             match inner.kind {
                                 PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
-                                    self.bindings
-                                        .insert(key, format!("{}.value", self.local_name(key)));
+                                    if value_world {
+                                        self.bindings
+                                            .insert(key, self.local_name(key));
+                                    } else {
+                                        self.bindings
+                                            .insert(key, format!("{}.value", self.local_name(key)));
+                                    }
                                 }
                                 PatKind::Wild => (),
                                 PatKind::TupleStruct(_, [field], _)

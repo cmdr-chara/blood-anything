@@ -517,6 +517,17 @@ impl<'tcx> Types<'tcx> {
 
     // Static string literals can outlive any caller. Other references,
     // including ones hidden in Option or tuples, need a lifetime contract.
+    // A Result error type cannot ride the fail channel when it mentions type
+    // parameters or real borrows. Text references are exempt: Blood stores
+    // them as owned copies either way, so the channel payload is exact.
+    pub fn error_needs_value(&self, ty: Ty<'tcx>) -> bool {
+        ty.has_non_region_param()
+            || ty.has_aliases()
+            || ty.walk().filter_map(|arg| arg.as_type()).any(|t| {
+                matches!(*t.kind(), ty::Ref(..)) && !shared_str(t)
+            })
+    }
+
     pub fn borrowed(&self, ty: Ty<'tcx>) -> bool {
         ty.walk().filter_map(|arg| arg.as_type()).any(|t| {
             matches!(*t.kind(), ty::Ref(region, ..) if region != self.tcx.lifetimes.re_static || !shared_str(t))
@@ -814,6 +825,18 @@ impl<'tcx> Types<'tcx> {
         let tcx = self.tcx;
         if wide_int(ty) {
             return Ok("(u64, u64)".into());
+        }
+        // A Result whose error type leaves the concrete world is Blood's own
+        // std.Result value; the fail-channel representation only exists for
+        // concrete errors in return position.
+        if let Some((value, error)) = result_parts(tcx, ty)
+            && self.error_needs_value(error)
+        {
+            return Ok(format!(
+                "std.Result<{}, {}>",
+                self.blood(value)?,
+                self.blood(error)?
+            ));
         }
         if let Some(inner) = nonzero_primitive(tcx, ty) {
             return self.blood(inner);

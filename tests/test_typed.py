@@ -1322,7 +1322,7 @@ pub fn recover(x: i32) -> i32 {
         self.assertEqual(items["recover"]["fails"], [])
         self.assertEqual(len(report["instances"]), 2)
         for instance in report["instances"]:
-            self.assertEqual(instance["fails"], ["BaError0"])
+            self.assertEqual(instance["fails"], [])
 
     def test_blocked_specializations_and_growing_types(self):
         source = self.root / "blocked.rs"

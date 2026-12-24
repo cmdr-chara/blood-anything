@@ -40,7 +40,7 @@ pub fn generic2<T, S>(x: S) -> T where T: FP<S>, S: Copy { <T as FP<S>>::from_pr
             functions = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(functions["direct"]["todo"])
             self.assertIsNone(functions["generic"]["todo"])
-            self.assertEqual(functions["generic2"]["todo"], "call to FP::from_primitive")
+            self.assertEqual(functions["generic2"]["todo"], "generic trait operation argument")
             check = subprocess.run(
                 ["blood", "check"], cwd=output, capture_output=True, text=True
             )

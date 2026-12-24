@@ -213,6 +213,14 @@ CASES = {
         ["effectful_construction", "literal_arms", "effectful_kind_check"],
         "error effects and literals",
     ),
+    "vresult_probe.rs": (
+        ["observe_rl2", "observe_direct", "observe_rl2_fx", "observe_chain", "observe_chain_fx"],
+        "Result as value: parameter and associated error types, witness dispatch",
+    ),
+    "chain_probe.rs": (
+        ["observe", "observe_mixed", "chained_literal", "observe_fx", "observe_lit", "observe_try", "observe_try_lit"],
+        "chained map_err and try_into chains",
+    ),
 }
 
 
@@ -344,6 +352,25 @@ test "veb insert out of range" {
         ]
         self.assertEqual(untranslated, [], "char casing must stay TODO")
 
+    def test_vresult_negative_probes_stay_todo(self):
+        # A trait type parameter as the error type cannot thread through the
+        # witness machinery (associated types only); a concrete-error Result
+        # stored in a local has no value representation in channel world.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        output = Path(tmp.name) / "neg"
+        result = subprocess.run(
+            [*CLI, PROBES / "vresult_negprobe.rs", output],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-400:])
+        report = json.loads((output / "translation.json").read_text())
+        by_name = {f["name"]: f for f in report["functions"]}
+        for name in ("chain_param", "stored_concrete"):
+            self.assertIn(name, by_name)
+            self.assertTrue(by_name[name].get("todo"), f"{name} must stay TODO")
+
     def test_error_negative_probes_stay_todo(self):
         # io::Error::new with a non-text payload cannot capture the Display
         # chain exactly; nested enum-variant destructuring in error position
@@ -360,6 +387,24 @@ test "veb insert out of range" {
         report = json.loads((output / "translation.json").read_text())
         by_name = {f["name"]: f for f in report["functions"]}
         for name in ("payload_error", "nested_destructure", "parse_payload_read", "parse_fnpath"):
+            self.assertIn(name, by_name)
+            self.assertTrue(by_name[name].get("todo"), f"{name} must stay TODO")
+
+    def test_chain_negative_probes_stay_todo(self):
+        # A try_into chain conversion reading the unobservable TryFromIntError
+        # payload, or a function path as the first conversion, must stay TODO.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        output = Path(tmp.name) / "neg"
+        result = subprocess.run(
+            [*CLI, PROBES / "chain_negprobe.rs", output],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr[-400:])
+        report = json.loads((output / "translation.json").read_text())
+        by_name = {f["name"]: f for f in report["functions"]}
+        for name in ("conv_reads", "conv_fnpath_first"):
             self.assertIn(name, by_name)
             self.assertTrue(by_name[name].get("todo"), f"{name} must stay TODO")
 
