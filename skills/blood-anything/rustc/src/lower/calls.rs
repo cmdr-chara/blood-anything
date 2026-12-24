@@ -2976,7 +2976,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
         }) {
-            return self.reduce(e, receiver, name, args);
+            let local_impl = self
+                .resolved(id, self.check.node_args(e.hir_id))
+                .0
+                .is_local();
+            if !local_impl {
+                return self.reduce(e, receiver, name, args);
+            }
         }
         if name == "into"
             && args.is_empty()

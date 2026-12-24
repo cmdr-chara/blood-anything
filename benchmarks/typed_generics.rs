@@ -198,6 +198,54 @@ fn generic_operator_snapshots() {
         println!("    draw_hollow_circle_mut<u8, CanvasProbe>(mut hc{case}, ({}, {}), {}, 7u8)", center.0, center.1, radius);
         println!("    assert hc{case}.data == {:?}", probe.data);
     }
+    let f32lit = |x: f32| format!("{:?}f32", x);
+    for (case, start, end) in [
+        (0usize, (0.0f32, 0.0f32), (3.0f32, 3.0f32)),
+        (1, (-1.0, 1.0), (4.0, 2.0)),
+    ] {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_line_segment_mut(&mut probe, start, end, imageproc::image::Luma([9]));
+        println!("    let ls{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!(
+            "    draw_line_segment_mut<u8, CanvasProbe>(mut ls{case}, ({}, {}), ({}, {}), 9u8)",
+            f32lit(start.0), f32lit(start.1), f32lit(end.0), f32lit(end.1)
+        );
+        println!("    assert ls{case}.data == {:?}", probe.data);
+    }
+    for (case, center, radius) in [(0usize, (2i32, 2i32), 2i32), (1, (1, 1), 3)] {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_filled_circle_mut(&mut probe, center, radius, imageproc::image::Luma([6]));
+        println!("    let fc{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!("    draw_filled_circle_mut<u8, CanvasProbe>(mut fc{case}, ({}, {}), {}, 6u8)", center.0, center.1, radius);
+        println!("    assert fc{case}.data == {:?}", probe.data);
+    }
+    for (case, rect) in [
+        (0usize, imageproc::rect::Rect::at(0, 0).of_size(3, 3)),
+        (1, imageproc::rect::Rect::at(-1, 1).of_size(4, 3)),
+    ] {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_hollow_rect_mut(&mut probe, rect, imageproc::image::Luma([5]));
+        println!("    let hr{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!(
+            "    draw_hollow_rect_mut<u8, CanvasProbe>(mut hr{case}, Rect {{ left: {}, top: {}, width: {}, height: {} }}, 5u8)",
+            rect.left(), rect.top(), rect.width(), rect.height()
+        );
+        println!("    assert hr{case}.data == {:?}", probe.data);
+    }
+    for (case, start, end, control_a, control_b) in [
+        (0usize, (0.0f32, 0.0f32), (3.0f32, 0.0f32), (1.0f32, 2.0f32), (2.0f32, 2.0f32)),
+        (1, (0.0, 3.0), (3.0, 3.0), (1.0, 0.0), (2.0, 0.0)),
+    ] {
+        let mut probe = CanvasProbe { data: [0; 16] };
+        imageproc::drawing::draw_cubic_bezier_curve_mut(&mut probe, start, end, control_a, control_b, imageproc::image::Luma([8]));
+        println!("    let cb{case} = CanvasProbe {{ data: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0] }}");
+        println!(
+            "    draw_cubic_bezier_curve_mut<u8, CanvasProbe>(mut cb{case}, ({}, {}), ({}, {}), ({}, {}), ({}, {}), 8u8)",
+            f32lit(start.0), f32lit(start.1), f32lit(end.0), f32lit(end.1),
+            f32lit(control_a.0), f32lit(control_a.1), f32lit(control_b.0), f32lit(control_b.1)
+        );
+        println!("    assert cb{case}.data == {:?}", probe.data);
+    }
     println!("}}");
 }
 
@@ -4203,6 +4251,25 @@ fn pixel_borrows() {
             "    assert color__Rgba_T__index(p, 2) == {}",
             pixel.index(2)
         );
+        println!(
+            "    assert color__Rgba_T__alpha__u8(p) == {}",
+            pixel.alpha()
+        );
+        println!("}}");
+    }
+    for (case, pixel) in [Rgba([300u16, 400, 500, 600]), Rgba([9, 8, 7, u16::MAX])]
+        .into_iter()
+        .enumerate()
+    {
+        println!("test \"Rgba u16 alpha {case}\" {{");
+        println!(
+            "    let p: Rgba<u16> = Rgba<u16> {{ field0: {:?} }}",
+            pixel.0
+        );
+        println!(
+            "    assert color__Rgba_T__alpha__u16(p) == {}",
+            pixel.alpha()
+        );
         println!("}}");
     }
     for (case, pixel) in [LumaA([8u8, 9]), LumaA([200, 255])].into_iter().enumerate() {
@@ -4218,6 +4285,25 @@ fn pixel_borrows() {
         println!(
             "    assert color__LumaA_T__index(p, 0) == {}",
             pixel.index(0)
+        );
+        println!(
+            "    assert color__LumaA_T__alpha__u8(p) == {}",
+            pixel.alpha()
+        );
+        println!("}}");
+    }
+    for (case, pixel) in [LumaA([300u16, 400]), LumaA([200, u16::MAX])]
+        .into_iter()
+        .enumerate()
+    {
+        println!("test \"LumaA u16 alpha {case}\" {{");
+        println!(
+            "    let p: LumaA<u16> = LumaA<u16> {{ field0: {:?} }}",
+            pixel.0
+        );
+        println!(
+            "    assert color__LumaA_T__alpha__u16(p) == {}",
+            pixel.alpha()
         );
         println!("}}");
     }

@@ -1937,7 +1937,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let StmtKind::Expr(next) = stmt.kind else {
             return Err("for next".into());
         };
-        let E::Match(_, [_, some], MatchSource::ForLoopDesugar) = next.kind else {
+        let E::Match(scrutinee, [_, some], MatchSource::ForLoopDesugar) = next.kind else {
             return Err("for arms".into());
         };
         let PatKind::Struct(_, [field], _) = some.pat.kind else {
@@ -2124,6 +2124,32 @@ impl<'tcx> Lower<'_, 'tcx> {
             setup.push(format!("let {len} = if {left}.len() < {right}.len() {{ {left}.len() }} else {{ {right}.len() }}"));
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
             return Ok(block(&setup));
+        }
+        if let PatKind::Binding(_, iter_key, _, None) = outer.pat.kind {
+            let source_ty = self.check.expr_ty(source);
+            let iterator_ty = self.check.expr_ty(head);
+            if source_ty == iterator_ty
+                && matches!(source_ty.kind(), ty::Adt(def, _) if def.did().is_local())
+                && !source_ty.is_ref()
+            {
+                let suffix = head.hir_id.local_id.as_u32();
+                let iterator = self.unique_local(format!("baIterator{suffix}"));
+                let ty = self.ty(iterator_ty)?;
+                let value = self.direct_value(source)?;
+                self.bindings.insert(iter_key, iterator.clone());
+                let next = self.expr(scrutinee)?;
+                setup.push(format!("let {iterator}: {ty} = {value}"));
+                let mut loop_steps = Vec::new();
+                self.bind_pattern(field.pat, &item, &mut loop_steps)?;
+                let body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
+                loop_steps.push(body);
+                let iteration = format!(
+                    "match {next} {{ .Some({binder}) => {}, .None => break }}",
+                    block(&loop_steps)
+                );
+                setup.push(format!("while true {}", block(&[iteration])));
+                return Ok(block(&setup));
+            }
         }
         let (source, _) = self.pipeline(source, false, &mut setup, &mut steps, &mut item)?;
         self.seal_positions(&source, &mut steps);
