@@ -320,3 +320,23 @@ cp benchmarks/typed_patterns.rs "$probe/src/"
   sed -n '/^    pub fn neighbors(/,/^    }/p' "$bfs"
   echo '}'
 } > "$probe/src/pattern_helpers.rs"
+
+# Private matrix, window and clustering originals.
+cp benchmarks/typed_texts.rs "$probe/src/"
+{
+  rust="$src/Rust/src"
+  echo 'pub struct HillCipher;'
+  echo 'impl HillCipher {'
+  for name in determinant get_minor cofactor_matrix; do
+    sed -n "/^    fn $name(/,/^    }/p" "$rust/ciphers/hill_cipher.rs" | sed 's/^    fn/    pub fn/'
+  done
+  echo '}'
+  sed -n '/^pub struct Token {/,/^}/p; /^impl Token {/,/^}/p; /^pub struct LZ77Compressor {/,/^}/p; /^impl LZ77Compressor {/,/^}/p' "$rust/compression/lz77.rs" | sed 's/^    fn/    pub fn/'
+  sed -n '/^fn derivative(/,/^}/p' "$rust/machine_learning/logistic_regression.rs" | sed 's/^fn/pub fn/'
+  echo '#[derive(Copy, Clone, PartialEq, Eq, Debug)]'
+  sed -n '/^pub enum Players {/,/^}/p' "$rust/graph/depth_first_search_tic_tac_toe.rs"
+  sed -n '/^struct Position {/,/^}/p; /^fn available_positions(/,/^}/p' "$rust/graph/depth_first_search_tic_tac_toe.rs" | sed 's/^struct/pub struct/; s/^fn/pub fn/; s/^    \([xy]\): u8/    pub \1: u8/'
+  echo 'pub mod kmeans {'
+  sed -n '/^macro_rules! impl_kmeans/,/^}/p; /^impl_kmeans!/p' "$rust/general/kmeans.rs" | sed 's/^            fn recompute/            pub fn recompute/'
+  echo '}'
+} > "$probe/src/text_helpers.rs"

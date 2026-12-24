@@ -262,6 +262,15 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // Values whose only references are text, which Blood stores as owned copies.
+    pub fn owned_text(&self, ty: Ty<'tcx>) -> bool {
+        self.cloneable_data(ty)
+            && ty
+                .walk()
+                .filter_map(|arg| arg.as_type())
+                .all(|t| !t.is_ref() || shared_str(t))
+    }
+
     pub fn in_trait<T>(&self, tr: DefId, map: impl FnOnce(&Self) -> T) -> T {
         let own = associated_types(self.tcx, tr)
             .into_iter()

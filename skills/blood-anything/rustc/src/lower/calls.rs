@@ -307,10 +307,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("aliased mutable argument".into());
             }
         }
-        let streams = (!function.streams.is_empty())
+        let streams = (!function.streams.is_empty() || !function.readers.is_empty())
             .then(|| self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder());
         let mut values = Vec::new();
         for (index, &arg) in args.iter().enumerate() {
+            if let Some(inputs) = streams
+                && let ty::Param(param) = inputs[index].kind()
+                && function.readers.contains(&param.index)
+            {
+                if !self.reader(self.check.expr_ty(arg)) {
+                    return Err("reader argument".into());
+                }
+                values.push(self.expr(arg)?);
+                continue;
+            }
             if let Some(inputs) = streams
                 && let ty::Param(param) = inputs[index].kind()
                 && let Some(&item) = function.streams.get(&param.index)
@@ -993,8 +1003,175 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    fn reader(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Param(p)
+            if self.program.functions[&self.key].readers.contains(&p.index))
+    }
+
+    // reader.take(limit).read_to_string(&mut text).ok(), on a moved reader.
+    fn read_text(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let io = |lower: &Self, e: &Expr<'_>| {
+            lower
+                .check
+                .type_dependent_def_id(e.hir_id)
+                .is_some_and(|id| {
+                    lower
+                        .tcx
+                        .trait_of_assoc(id)
+                        .is_some_and(|tr| crate::program::is_io_read(lower.tcx, tr))
+                })
+        };
+        let E::MethodCall(read, source, [text], _) = call.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(take, reader, [limit], _) = source.kind else {
+            return Ok(None);
+        };
+        if read.ident.name.as_str() != "read_to_string"
+            || take.ident.name.as_str() != "take"
+            || !io(self, call)
+            || !io(self, source)
+            || !matches!(reader.kind, E::Path(_))
+            || !self.reader(self.check.expr_ty(reader))
+            || !self.check.expr_adjustments(reader).is_empty()
+        {
+            return Ok(None);
+        }
+        let E::AddrOf(hir::BorrowKind::Ref, _, text) = text.kind else {
+            return Ok(None);
+        };
+        self.helper("baReadText");
+        Ok(Some(format!(
+            "baReadText({}, {}, mut {})",
+            self.expr(reader)?,
+            self.expr(limit)?,
+            self.expr(text)?
+        )))
+    }
+
+    fn helper(&self, name: &'static str) {
+        self.program.types.helpers.borrow_mut().insert(name);
+    }
+
+    // str::parse on integers, as an Option without the error.
+    fn parse_integer(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let E::MethodCall(_, text, [], _) = call.kind else {
+            return Ok(None);
+        };
+        let Some((number, _)) = result_parts(self.tcx, self.check.expr_ty(call)) else {
+            return Ok(None);
+        };
+        if !self
+            .check
+            .type_dependent_def_id(call.hir_id)
+            .is_some_and(|id| self.tcx.def_path_str(id) == "core::str::<impl str>::parse")
+            || !number.is_integral()
+            || wide_int(number)
+        {
+            return Ok(None);
+        }
+        let signed = number.is_signed();
+        let helper = if signed {
+            "baParseSigned"
+        } else {
+            "baParseUnsigned"
+        };
+        self.helper(helper);
+        let number = self.ty(number)?;
+        let wide = if signed { "i64" } else { "u64" };
+        let bits: u32 = number[1..].parse().map_err(|_| "integer width")?;
+        let max = u64::MAX >> (64 - bits + signed as u32);
+        let call = format!("{helper}({}, {max})", self.expr(text)?);
+        Ok(Some(if number == wide {
+            call
+        } else {
+            format!(
+                "(match {call} {{ .Some(baValue) => Option<{number}>.Some(baValue.to_{number}()), .None => Option<{number}>.None }})"
+            )
+        }))
+    }
+
+    // Sort a permutation of precomputed keys, then rebuild the elements.
+    fn sort_by_key(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let E::Closure(closure) = callback.kind else {
+            return Err("sort key".into());
+        };
+        let shared = |capture: &&ty::CapturedPlace<'tcx>| {
+            matches!(
+                capture.info.capture_kind,
+                ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)
+            )
+        };
+        let element = match self.check.expr_ty(receiver).peel_refs().kind() {
+            ty::Slice(element) | ty::Array(element, _) => *element,
+            ty::Adt(_, args) => args.type_at(0),
+            _ => return Err("sort receiver".into()),
+        };
+        if !self
+            .tcx
+            .closure_captures(closure.def_id)
+            .iter()
+            .all(|c| shared(c))
+            || !self.program.types.cloneable_data(element)
+        {
+            return Err("sort key".into());
+        }
+        let ty::Closure(_, parts) = self.check.expr_ty(callback).kind() else {
+            return Err("sort key".into());
+        };
+        let key = parts.as_closure().sig().output().skip_binder();
+        let (scalar, optional) = match key.kind() {
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), LangItem::Option) => {
+                (args.type_at(0), true)
+            }
+            _ => (key, false),
+        };
+        if !(scalar.is_integral() && !wide_int(scalar) || scalar.is_char()) {
+            return Err("sort key".into());
+        }
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+            return Err("sort receiver".into());
+        };
+        self.helper("baStableOrder");
+        let n = e.hir_id.local_id.as_u32();
+        let [item, keys, some, order, old, at] =
+            ["baItem", "baKeys", "baSome", "baOrder", "baOld", "baAt"]
+                .map(|x| self.unique_local(format!("{x}{n}")));
+        let mut steps = Vec::new();
+        let value = self.closure(callback, &[&item], &mut steps)?;
+        if optional {
+            steps.push(format!("let {at}: {} = {value}", self.ty(key)?));
+            steps.push(format!("{some}.push({at}.is_some())"));
+            let default = scalar_default(scalar).ok_or("sort key")?;
+            steps.push(format!("{keys}.push({at}.unwrap_or({default}))"));
+        } else {
+            steps.push(format!("{some}.push(true)"));
+            steps.push(format!("{keys}.push({value})"));
+        }
+        let sorted = block(&[
+            format!("let {keys}: Vec<{}> = []", self.ty(scalar)?),
+            format!("let {some}: Vec<bool> = []"),
+            format!("for {item} in {place} {}", block(&steps)),
+            format!("let {order}: Vec<u64> = baStableOrder({some}, {keys})"),
+            format!("let {old}: Vec<{}> = []", self.ty(element)?),
+            format!("for {item} in {place} {{ {old}.push({item}.clone()) }}"),
+            format!(
+                "for {at} in 0..{order}.len() {{ {place}[{at}] = {old}[{order}[{at}]].clone() }}"
+            ),
+        ]);
+        // Rust never calls the key function for fewer than two elements.
+        lines.push(format!("if {place}.len() > 1 {sorted}"));
+        Ok(block(&lines))
+    }
+
     // A search for a fixed char or string. Closures and char sets differ.
-    fn text_pattern(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+    pub(super) fn text_pattern(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
         if let E::Lit(lit) = e.kind
             && let rustc_ast::LitKind::Char(c) = lit.node
         {
@@ -1089,8 +1266,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if !self.program.types.cloneable_data(ty)
             || !self.program.types.cloneable_data(output)
-            || (self.program.types.borrowed(ty) && !self.program.types.snapshot_output(ty))
-            || (self.program.types.borrowed(output) && !self.program.types.snapshot_output(output))
+            || (self.program.types.borrowed(ty)
+                && !self.program.types.snapshot_output(ty)
+                && !self.program.types.owned_text(ty))
+            || (self.program.types.borrowed(output)
+                && !self.program.types.snapshot_output(output)
+                && !self.program.types.owned_text(output))
         {
             return Err("non-cloneable or borrowed Option callback".into());
         }
@@ -1240,6 +1421,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.array_map(e, receiver, element, callback);
         }
+        if ty.is_char()
+            && args.is_empty()
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+            && let Some((helper, _)) = crate::helpers::char_predicate(name)
+        {
+            self.helper(helper);
+            return Ok(format!("{helper}({})", self.expr(receiver)?));
+        }
         if (ty.is_char() || ty == tcx.types.u8)
             && args.is_empty()
             && !id.is_local()
@@ -1322,32 +1513,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 fits
             });
         }
-        if name == "ok"
-            && let E::MethodCall(_, text, [], _) = receiver.kind
-            && let Some(parse) = self.check.type_dependent_def_id(receiver.hir_id)
-            && tcx.def_path_str(parse) == "core::str::<impl str>::parse"
-            && let Some((number, _)) = result_parts(tcx, ty)
-            && number.is_integral()
-            && !wide_int(number)
-        {
-            let signed = number.is_signed();
-            let helper = if signed {
-                "baParseSigned"
-            } else {
-                "baParseUnsigned"
-            };
-            self.program.types.helpers.borrow_mut().insert(helper);
-            let number = self.ty(number)?;
-            let wide = if signed { "i64" } else { "u64" };
-            let bits: u32 = number[1..].parse().map_err(|_| "integer width")?;
-            let max = u64::MAX >> (64 - bits + signed as u32);
-            let call = format!("{helper}({}, {max})", self.expr(text)?);
-            if number == wide {
-                return Ok(call);
+        if name == "ok" && args.is_empty() && result_parts(tcx, ty).is_some() {
+            if let Some(code) = self.parse_integer(receiver)? {
+                return Ok(code);
             }
-            return Ok(format!(
-                "(match {call} {{ .Some(baValue) => Option<{number}>.Some(baValue.to_{number}()), .None => Option<{number}>.None }})"
-            ));
+            if let Some(code) = self.read_text(receiver)? {
+                return Ok(code);
+            }
+        }
+        if name == "unwrap_or"
+            && let [default] = args
+            && result_parts(tcx, ty).is_some()
+            && let Some(parsed) = self.parse_integer(receiver)?
+        {
+            return Ok(format!("({parsed}).unwrap_or({})", self.expr(default)?));
         }
         if result_parts(tcx, ty).is_some() && matches!(name, "ok" | "is_err" | "is_ok") {
             return Ok(format!("{}.{name}()", self.capture_result(receiver)?));
@@ -1611,6 +1790,100 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("let {copy}: str = ({text}).clone()"),
                 format!("({copy}[{range}]).clone()"),
             ]));
+        }
+        if text
+            && name == "replace"
+            && let [from, to] = args
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+            && let Some(from) = self.text_pattern(from)?
+        {
+            self.helper("baReplace");
+            return Ok(format!(
+                "baReplace({}, {from}, {})",
+                self.expr(receiver)?,
+                self.expr(to)?
+            ));
+        }
+        if inherent
+            && let [pattern] = args
+            && let Some(helper) = match name {
+                "strip_prefix" => Some("baStripPrefix"),
+                "strip_suffix" => Some("baStripSuffix"),
+                _ => None,
+            }
+            && let Some(pattern) = self.text_pattern(pattern)?
+        {
+            self.helper(helper);
+            return Ok(format!("{helper}({}, {pattern})", self.expr(receiver)?));
+        }
+        if inherent
+            && let [pattern] = args
+            && matches!(name, "trim_start_matches" | "trim_end_matches")
+            && let E::Lit(lit) = pattern.kind
+            && matches!(lit.node, rustc_ast::LitKind::Char(_))
+            && let Some(pattern) = self.text_pattern(pattern)?
+        {
+            let helper = if name == "trim_start_matches" {
+                "baStripPrefix"
+            } else {
+                "baStripSuffix"
+            };
+            self.helper(helper);
+            let left = self.unique_local(format!("baTrimmed{}", e.hir_id.local_id.as_u32()));
+            return Ok(block(&[
+                format!("let {left}: str = ({}).clone()", self.expr(receiver)?),
+                format!(
+                    "while true {{ {left} = match {helper}({left}, {pattern}) {{ .Some(baValue) => baValue, .None => break }} }}"
+                ),
+                left,
+            ]));
+        }
+        if text
+            && args.is_empty()
+            && matches!(name, "to_ascii_lowercase" | "to_ascii_uppercase")
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            self.helper("baAsciiCase");
+            return Ok(format!(
+                "baAsciiCase({}, {})",
+                self.expr(receiver)?,
+                name.ends_with("uppercase")
+            ));
+        }
+        if string
+            && name == "as_str"
+            && args.is_empty()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            return self.expr(receiver);
+        }
+        if vector
+            && name == "truncate"
+            && let [length] = args
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("truncated place".into());
+            };
+            let n = e.hir_id.local_id.as_u32();
+            let [keep, gone] = ["baKeep", "baGone"].map(|x| self.unique_local(format!("{x}{n}")));
+            lines.push(format!("let {keep}: u64 = {}", self.expr(length)?));
+            lines.push(format!(
+                "while {place}.len() > {keep} {{ let {gone}: bool = (try {place}.pop()).is_ok() }}"
+            ));
+            return Ok(block(&lines));
+        }
+        if name == "sort_by_key"
+            && let [callback] = args
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            return self.sort_by_key(e, receiver, callback);
         }
         if inherent
             && name == "split_once"

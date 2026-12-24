@@ -1781,6 +1781,125 @@ test "iterator parameters" {
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_text_methods_stable_sorting_and_owned_rows(self):
+        source = self.root / "texts.rs"
+        source.write_text(r"""
+pub struct W { pub at: i64, pub end: Option<i64> }
+pub struct L { pub start: Option<i64>, pub text: String, pub words: Vec<W> }
+pub fn units(s: &str) -> usize { s.encode_utf16().count() }
+pub fn control(s: &str) -> bool { s.bytes().any(|b| matches!(b, 0..=8 | 11 | 12 | 14..=31 | 127)) }
+pub fn clean(s: &str) -> String { s.trim_start_matches('\u{feff}').replace("\r\n", "\n").replace('\r', "\n") }
+pub fn markup(s: &str) -> bool { s.trim_start().strip_prefix('<').and_then(|s| s.chars().next()).is_some_and(|c| c.is_alphabetic() || matches!(c, '_' | '?' | '!' | '/')) }
+pub fn lines(s: &str) -> usize { let mut n = 0; for (i, raw) in s.split('\n').enumerate() { let c = raw.trim(); n = n * 31 + i + c.len(); } n }
+pub fn tags(s: &str) -> usize { let mut content = s.trim(); let mut n = 0; while let Some((tag, rest)) = content.strip_prefix('[').and_then(|s| s.split_once(']')) { n = n * 7 + tag.len(); content = rest.trim_start(); } n * 100 + content.len() }
+pub fn key(s: &str) -> i64 { match s.to_ascii_lowercase().as_str() { "offset" => 1, "ar" | "al" => 2, _ => 3 } }
+pub fn num(s: &str, d: i64) -> i64 { s.trim().parse().unwrap_or(d) }
+pub fn cut(v: &mut Vec<L>) -> Option<usize> { let last = v.iter().rposition(|l| !l.text.is_empty())?; v.truncate(last + 1); Some(last) }
+pub fn shift(v: &mut Vec<L>, by: i64) { let adjust = |ms: i64| ms.saturating_sub(by).max(0); for l in v { l.start = l.start.map(adjust); for w in &mut l.words { w.at = adjust(w.at); w.end = w.end.map(adjust); } } }
+pub fn sorted(v: &mut Vec<L>) { v.sort_by_key(|l| l.start); }
+pub fn groups(v: &mut Vec<L>) { let mut group = None; let mut next = None; for l in v.iter_mut().rev() { if l.start != group { next = group; group = l.start; } if let Some(limit) = next && l.words.iter().any(|w| w.at >= limit || w.end.is_some_and(|e| e > limit)) { l.words.clear(); } } }
+pub fn moved(times: Vec<i64>, words: &[W], first: i64) -> Vec<L> { let mut out = Vec::new(); for start in times { let relocate = |ms: i64| start.saturating_add(ms - first); let words = words.iter().map(|w| W { at: relocate(w.at), end: w.end.map(relocate) }).collect(); out.push(L { start: Some(start), text: String::new(), words }); } out }
+pub fn give(mut v: Vec<L>, s: String) -> Option<(String, Vec<L>)> { if v.is_empty() { return None; } v.clear(); Some((s, v)) }
+pub fn arc(s: String) -> std::sync::Arc<str> { std::sync::Arc::<str>::from(s) }
+pub fn rows(v: &[Vec<i64>], w: &[Vec<i64>]) -> Vec<usize> {
+    let mut out = Vec::new();
+    for (i, row) in v.iter().enumerate() { out.push(i * 10 + row.len()); }
+    v.iter().zip(w.iter()).for_each(|(a, b)| out.push(a.len() * 100 + b.len()));
+    out
+}
+""")
+        port = self.root / "port"
+        _, items = self.translate(source, port)
+        self.assertEqual([name for name, item in items.items() if item["todo"]], [])
+        # Expected values come from running the same Rust source.
+        (port / "texts_test.blood").write_text(r"""namespace baport
+test "texts" {
+    assert units("") == 0 && control("") == false && clean("") == "" && markup("") == false && lines("") == 0 && tags("") == 0 && key("") == 3 && num("", -5) == -5 && arc("") == ""
+    assert units("\u{d}\u{d}\u{a}\u{a}") == 4 && control("\u{d}\u{d}\u{a}\u{a}") == false && clean("\u{d}\u{d}\u{a}\u{a}") == "\u{a}\u{a}\u{a}" && markup("\u{d}\u{d}\u{a}\u{a}") == false && lines("\u{d}\u{d}\u{a}\u{a}") == 33 && tags("\u{d}\u{d}\u{a}\u{a}") == 0 && key("\u{d}\u{d}\u{a}\u{a}") == 3 && num("\u{d}\u{d}\u{a}\u{a}", -5) == -5 && arc("\u{d}\u{d}\u{a}\u{a}") == "\u{d}\u{d}\u{a}\u{a}"
+    assert units("\u{feff}\u{feff}\u{61}\u{feff}") == 4 && control("\u{feff}\u{feff}\u{61}\u{feff}") == false && clean("\u{feff}\u{feff}\u{61}\u{feff}") == "\u{61}\u{feff}" && markup("\u{feff}\u{feff}\u{61}\u{feff}") == false && lines("\u{feff}\u{feff}\u{61}\u{feff}") == 10 && tags("\u{feff}\u{feff}\u{61}\u{feff}") == 10 && key("\u{feff}\u{feff}\u{61}\u{feff}") == 3 && num("\u{feff}\u{feff}\u{61}\u{feff}", -5) == -5 && arc("\u{feff}\u{feff}\u{61}\u{feff}") == "\u{feff}\u{feff}\u{61}\u{feff}"
+    assert units("\u{3c}\u{61}") == 2 && control("\u{3c}\u{61}") == false && clean("\u{3c}\u{61}") == "\u{3c}\u{61}" && markup("\u{3c}\u{61}") == true && lines("\u{3c}\u{61}") == 2 && tags("\u{3c}\u{61}") == 2 && key("\u{3c}\u{61}") == 3 && num("\u{3c}\u{61}", -5) == -5 && arc("\u{3c}\u{61}") == "\u{3c}\u{61}"
+    assert units("\u{3c}\u{e9}\u{3e}") == 3 && control("\u{3c}\u{e9}\u{3e}") == false && clean("\u{3c}\u{e9}\u{3e}") == "\u{3c}\u{e9}\u{3e}" && markup("\u{3c}\u{e9}\u{3e}") == true && lines("\u{3c}\u{e9}\u{3e}") == 4 && tags("\u{3c}\u{e9}\u{3e}") == 4 && key("\u{3c}\u{e9}\u{3e}") == 3 && num("\u{3c}\u{e9}\u{3e}", -5) == -5 && arc("\u{3c}\u{e9}\u{3e}") == "\u{3c}\u{e9}\u{3e}"
+    assert units("\u{3c}\u{4e2d}") == 2 && control("\u{3c}\u{4e2d}") == false && clean("\u{3c}\u{4e2d}") == "\u{3c}\u{4e2d}" && markup("\u{3c}\u{4e2d}") == true && lines("\u{3c}\u{4e2d}") == 4 && tags("\u{3c}\u{4e2d}") == 4 && key("\u{3c}\u{4e2d}") == 3 && num("\u{3c}\u{4e2d}", -5) == -5 && arc("\u{3c}\u{4e2d}") == "\u{3c}\u{4e2d}"
+    assert units("\u{3c}") == 1 && control("\u{3c}") == false && clean("\u{3c}") == "\u{3c}" && markup("\u{3c}") == false && lines("\u{3c}") == 1 && tags("\u{3c}") == 1 && key("\u{3c}") == 3 && num("\u{3c}", -5) == -5 && arc("\u{3c}") == "\u{3c}"
+    assert units("\u{5b}\u{61}\u{5d}\u{62}") == 4 && control("\u{5b}\u{61}\u{5d}\u{62}") == false && clean("\u{5b}\u{61}\u{5d}\u{62}") == "\u{5b}\u{61}\u{5d}\u{62}" && markup("\u{5b}\u{61}\u{5d}\u{62}") == false && lines("\u{5b}\u{61}\u{5d}\u{62}") == 4 && tags("\u{5b}\u{61}\u{5d}\u{62}") == 101 && key("\u{5b}\u{61}\u{5d}\u{62}") == 3 && num("\u{5b}\u{61}\u{5d}\u{62}", -5) == -5 && arc("\u{5b}\u{61}\u{5d}\u{62}") == "\u{5b}\u{61}\u{5d}\u{62}"
+    assert units("\u{5b}\u{61}\u{5d}\u{5b}") == 4 && control("\u{5b}\u{61}\u{5d}\u{5b}") == false && clean("\u{5b}\u{61}\u{5d}\u{5b}") == "\u{5b}\u{61}\u{5d}\u{5b}" && markup("\u{5b}\u{61}\u{5d}\u{5b}") == false && lines("\u{5b}\u{61}\u{5d}\u{5b}") == 4 && tags("\u{5b}\u{61}\u{5d}\u{5b}") == 101 && key("\u{5b}\u{61}\u{5d}\u{5b}") == 3 && num("\u{5b}\u{61}\u{5d}\u{5b}", -5) == -5 && arc("\u{5b}\u{61}\u{5d}\u{5b}") == "\u{5b}\u{61}\u{5d}\u{5b}"
+    assert units("\u{5b}\u{5d}") == 2 && control("\u{5b}\u{5d}") == false && clean("\u{5b}\u{5d}") == "\u{5b}\u{5d}" && markup("\u{5b}\u{5d}") == false && lines("\u{5b}\u{5d}") == 2 && tags("\u{5b}\u{5d}") == 0 && key("\u{5b}\u{5d}") == 3 && num("\u{5b}\u{5d}", -5) == -5 && arc("\u{5b}\u{5d}") == "\u{5b}\u{5d}"
+    assert units("\u{78}\u{a}\u{79}\u{a}") == 4 && control("\u{78}\u{a}\u{79}\u{a}") == false && clean("\u{78}\u{a}\u{79}\u{a}") == "\u{78}\u{a}\u{79}\u{a}" && markup("\u{78}\u{a}\u{79}\u{a}") == false && lines("\u{78}\u{a}\u{79}\u{a}") == 1025 && tags("\u{78}\u{a}\u{79}\u{a}") == 3 && key("\u{78}\u{a}\u{79}\u{a}") == 3 && num("\u{78}\u{a}\u{79}\u{a}", -5) == -5 && arc("\u{78}\u{a}\u{79}\u{a}") == "\u{78}\u{a}\u{79}\u{a}"
+    assert units("\u{a}") == 1 && control("\u{a}") == false && clean("\u{a}") == "\u{a}" && markup("\u{a}") == false && lines("\u{a}") == 1 && tags("\u{a}") == 0 && key("\u{a}") == 3 && num("\u{a}", -5) == -5 && arc("\u{a}") == "\u{a}"
+    assert units("\u{8}") == 1 && control("\u{8}") == true && clean("\u{8}") == "\u{8}" && markup("\u{8}") == false && lines("\u{8}") == 1 && tags("\u{8}") == 1 && key("\u{8}") == 3 && num("\u{8}", -5) == -5 && arc("\u{8}") == "\u{8}"
+    assert units("\u{e}") == 1 && control("\u{e}") == true && clean("\u{e}") == "\u{e}" && markup("\u{e}") == false && lines("\u{e}") == 1 && tags("\u{e}") == 1 && key("\u{e}") == 3 && num("\u{e}", -5) == -5 && arc("\u{e}") == "\u{e}"
+    assert units("\u{9}\u{b}") == 2 && control("\u{9}\u{b}") == true && clean("\u{9}\u{b}") == "\u{9}\u{b}" && markup("\u{9}\u{b}") == false && lines("\u{9}\u{b}") == 0 && tags("\u{9}\u{b}") == 0 && key("\u{9}\u{b}") == 3 && num("\u{9}\u{b}", -5) == -5 && arc("\u{9}\u{b}") == "\u{9}\u{b}"
+    assert units("\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}") == 6 && control("\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}") == false && clean("\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}") == "\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}" && markup("\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}") == false && lines("\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}") == 6 && tags("\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}") == 6 && key("\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}") == 1 && num("\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}", -5) == -5 && arc("\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}") == "\u{4f}\u{46}\u{46}\u{53}\u{45}\u{54}"
+    assert units("\u{41}\u{4c}\u{c9}") == 3 && control("\u{41}\u{4c}\u{c9}") == false && clean("\u{41}\u{4c}\u{c9}") == "\u{41}\u{4c}\u{c9}" && markup("\u{41}\u{4c}\u{c9}") == false && lines("\u{41}\u{4c}\u{c9}") == 4 && tags("\u{41}\u{4c}\u{c9}") == 4 && key("\u{41}\u{4c}\u{c9}") == 3 && num("\u{41}\u{4c}\u{c9}", -5) == -5 && arc("\u{41}\u{4c}\u{c9}") == "\u{41}\u{4c}\u{c9}"
+    assert units("\u{20}\u{2d}\u{39}\u{20}") == 4 && control("\u{20}\u{2d}\u{39}\u{20}") == false && clean("\u{20}\u{2d}\u{39}\u{20}") == "\u{20}\u{2d}\u{39}\u{20}" && markup("\u{20}\u{2d}\u{39}\u{20}") == false && lines("\u{20}\u{2d}\u{39}\u{20}") == 2 && tags("\u{20}\u{2d}\u{39}\u{20}") == 2 && key("\u{20}\u{2d}\u{39}\u{20}") == 3 && num("\u{20}\u{2d}\u{39}\u{20}", -5) == -9 && arc("\u{20}\u{2d}\u{39}\u{20}") == "\u{20}\u{2d}\u{39}\u{20}"
+}
+test "lists 2" {
+    let sortedv: Vec<L> = [L { start: Option<i64>.Some(3), text: "\u{74}\u{30}", words: [W { at: 0, end: Option<i64>.None }] }, L { start: Option<i64>.None, text: "\u{74}\u{31}", words: [W { at: 7, end: Option<i64>.Some(5) }] }, L { start: Option<i64>.Some(1), text: "", words: [W { at: 3, end: Option<i64>.None }] }, L { start: Option<i64>.Some(3), text: "\u{74}\u{33}", words: [W { at: 10, end: Option<i64>.Some(2) }] }, L { start: Option<i64>.None, text: "\u{74}\u{34}", words: [W { at: 6, end: Option<i64>.None }] }, L { start: Option<i64>.Some(-2), text: "", words: [W { at: 2, end: Option<i64>.Some(12) }] }]
+    sorted(mut sortedv)
+    assert sortedv.len() == 6
+    assert sortedv[0].start == Option<i64>.None && sortedv[0].text == "\u{74}\u{31}" && sortedv[0].words.len() == 1
+    assert sortedv[0].words[0].at == 7 && sortedv[0].words[0].end == Option<i64>.Some(5)
+    assert sortedv[1].start == Option<i64>.None && sortedv[1].text == "\u{74}\u{34}" && sortedv[1].words.len() == 1
+    assert sortedv[1].words[0].at == 6 && sortedv[1].words[0].end == Option<i64>.None
+    assert sortedv[2].start == Option<i64>.Some(-2) && sortedv[2].text == "" && sortedv[2].words.len() == 1
+    assert sortedv[2].words[0].at == 2 && sortedv[2].words[0].end == Option<i64>.Some(12)
+    assert sortedv[3].start == Option<i64>.Some(1) && sortedv[3].text == "" && sortedv[3].words.len() == 1
+    assert sortedv[3].words[0].at == 3 && sortedv[3].words[0].end == Option<i64>.None
+    assert sortedv[4].start == Option<i64>.Some(3) && sortedv[4].text == "\u{74}\u{30}" && sortedv[4].words.len() == 1
+    assert sortedv[4].words[0].at == 0 && sortedv[4].words[0].end == Option<i64>.None
+    assert sortedv[5].start == Option<i64>.Some(3) && sortedv[5].text == "\u{74}\u{33}" && sortedv[5].words.len() == 1
+    assert sortedv[5].words[0].at == 10 && sortedv[5].words[0].end == Option<i64>.Some(2)
+    let groupsv: Vec<L> = [L { start: Option<i64>.Some(3), text: "\u{74}\u{30}", words: [W { at: 0, end: Option<i64>.None }] }, L { start: Option<i64>.None, text: "\u{74}\u{31}", words: [W { at: 7, end: Option<i64>.Some(5) }] }, L { start: Option<i64>.Some(1), text: "", words: [W { at: 3, end: Option<i64>.None }] }, L { start: Option<i64>.Some(3), text: "\u{74}\u{33}", words: [W { at: 10, end: Option<i64>.Some(2) }] }, L { start: Option<i64>.None, text: "\u{74}\u{34}", words: [W { at: 6, end: Option<i64>.None }] }, L { start: Option<i64>.Some(-2), text: "", words: [W { at: 2, end: Option<i64>.Some(12) }] }]
+    groups(mut groupsv)
+    assert groupsv.len() == 6
+    assert groupsv[0].start == Option<i64>.Some(3) && groupsv[0].text == "\u{74}\u{30}" && groupsv[0].words.len() == 1
+    assert groupsv[0].words[0].at == 0 && groupsv[0].words[0].end == Option<i64>.None
+    assert groupsv[1].start == Option<i64>.None && groupsv[1].text == "\u{74}\u{31}" && groupsv[1].words.len() == 0
+    assert groupsv[2].start == Option<i64>.Some(1) && groupsv[2].text == "" && groupsv[2].words.len() == 0
+    assert groupsv[3].start == Option<i64>.Some(3) && groupsv[3].text == "\u{74}\u{33}" && groupsv[3].words.len() == 1
+    assert groupsv[3].words[0].at == 10 && groupsv[3].words[0].end == Option<i64>.Some(2)
+    assert groupsv[4].start == Option<i64>.None && groupsv[4].text == "\u{74}\u{34}" && groupsv[4].words.len() == 0
+    assert groupsv[5].start == Option<i64>.Some(-2) && groupsv[5].text == "" && groupsv[5].words.len() == 1
+    assert groupsv[5].words[0].at == 2 && groupsv[5].words[0].end == Option<i64>.Some(12)
+    let c: Vec<L> = [L { start: Option<i64>.Some(3), text: "\u{74}\u{30}", words: [W { at: 0, end: Option<i64>.None }] }, L { start: Option<i64>.None, text: "\u{74}\u{31}", words: [W { at: 7, end: Option<i64>.Some(5) }] }, L { start: Option<i64>.Some(1), text: "", words: [W { at: 3, end: Option<i64>.None }] }, L { start: Option<i64>.Some(3), text: "\u{74}\u{33}", words: [W { at: 10, end: Option<i64>.Some(2) }] }, L { start: Option<i64>.None, text: "\u{74}\u{34}", words: [W { at: 6, end: Option<i64>.None }] }, L { start: Option<i64>.Some(-2), text: "", words: [W { at: 2, end: Option<i64>.Some(12) }] }]
+    assert cut(mut c) == Option<u64>.Some(4)
+    assert c.len() == 5
+    assert c[0].start == Option<i64>.Some(3) && c[0].text == "\u{74}\u{30}" && c[0].words.len() == 1
+    assert c[0].words[0].at == 0 && c[0].words[0].end == Option<i64>.None
+    assert c[1].start == Option<i64>.None && c[1].text == "\u{74}\u{31}" && c[1].words.len() == 1
+    assert c[1].words[0].at == 7 && c[1].words[0].end == Option<i64>.Some(5)
+    assert c[2].start == Option<i64>.Some(1) && c[2].text == "" && c[2].words.len() == 1
+    assert c[2].words[0].at == 3 && c[2].words[0].end == Option<i64>.None
+    assert c[3].start == Option<i64>.Some(3) && c[3].text == "\u{74}\u{33}" && c[3].words.len() == 1
+    assert c[3].words[0].at == 10 && c[3].words[0].end == Option<i64>.Some(2)
+    assert c[4].start == Option<i64>.None && c[4].text == "\u{74}\u{34}" && c[4].words.len() == 1
+    assert c[4].words[0].at == 6 && c[4].words[0].end == Option<i64>.None
+    let h: Vec<L> = [L { start: Option<i64>.Some(3), text: "\u{74}\u{30}", words: [W { at: 0, end: Option<i64>.None }] }, L { start: Option<i64>.None, text: "\u{74}\u{31}", words: [W { at: 7, end: Option<i64>.Some(5) }] }, L { start: Option<i64>.Some(1), text: "", words: [W { at: 3, end: Option<i64>.None }] }, L { start: Option<i64>.Some(3), text: "\u{74}\u{33}", words: [W { at: 10, end: Option<i64>.Some(2) }] }, L { start: Option<i64>.None, text: "\u{74}\u{34}", words: [W { at: 6, end: Option<i64>.None }] }, L { start: Option<i64>.Some(-2), text: "", words: [W { at: 2, end: Option<i64>.Some(12) }] }]
+    shift(mut h, 3)
+    assert h.len() == 6
+    assert h[0].start == Option<i64>.Some(0) && h[0].text == "\u{74}\u{30}" && h[0].words.len() == 1
+    assert h[0].words[0].at == 0 && h[0].words[0].end == Option<i64>.None
+    assert h[1].start == Option<i64>.None && h[1].text == "\u{74}\u{31}" && h[1].words.len() == 1
+    assert h[1].words[0].at == 4 && h[1].words[0].end == Option<i64>.Some(2)
+    assert h[2].start == Option<i64>.Some(0) && h[2].text == "" && h[2].words.len() == 1
+    assert h[2].words[0].at == 0 && h[2].words[0].end == Option<i64>.None
+    assert h[3].start == Option<i64>.Some(0) && h[3].text == "\u{74}\u{33}" && h[3].words.len() == 1
+    assert h[3].words[0].at == 7 && h[3].words[0].end == Option<i64>.Some(0)
+    assert h[4].start == Option<i64>.None && h[4].text == "\u{74}\u{34}" && h[4].words.len() == 1
+    assert h[4].words[0].at == 3 && h[4].words[0].end == Option<i64>.None
+    assert h[5].start == Option<i64>.Some(0) && h[5].text == "" && h[5].words.len() == 1
+    assert h[5].words[0].at == 0 && h[5].words[0].end == Option<i64>.Some(9)
+}
+test "row lengths" {
+    let a: Vec<Vec<i64>> = [[1, 2], [3], []]
+    let b: Vec<Vec<i64>> = [[], [4, 5, 6]]
+    let r: Vec<u64> = rows(a, b)
+    assert r.len() == 5 && r[0] == 2 && r[1] == 11 && r[2] == 20 && r[3] == 200 && r[4] == 103
+}
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_partial_slices_and_nth(self):
         source = self.root / "slices.rs"
         source.write_text("""
@@ -2481,7 +2600,7 @@ pub fn values(x: u32) -> u32 {
 pub fn nested(x: &[u32]) -> Vec<Vec<u32>> {
     x.iter().map(|c| vec![*c; 2]).collect()
 }
-pub fn unsupported(s: &str) -> bool { s.chars().all(|c| c.is_alphabetic()) }
+pub fn alphabetic(s: &str) -> bool { s.chars().all(|c| c.is_alphabetic()) }
 pub fn other(s: &str) -> String { s.chars().collect() }
 struct Branch<T> { key: T, children: Vec<Branch<T>> }
 fn children<T>(n: usize) -> Vec<Branch<T>> { Vec::with_capacity(n) }
@@ -2491,7 +2610,7 @@ pub fn recursive(n: u32) -> u32 { children::<u8>(n as usize).len() as u32 }
         self.assertCountEqual(report["verified_symbols"], ["unicode", "order", "values"])
         self.assertEqual(report["verified_samples"], 96)
         self.assertIsNone(items["nested"]["todo"])
-        self.assertIn("is_alphabetic", items["unsupported"]["todo"])
+        self.assertIsNone(items["alphabetic"]["todo"])
         self.assertIsNone(items["other"]["todo"])
         self.assertEqual(items["children"]["todo"], "recursive generic vector capacity")
         instances = {f["name"]: f for f in report["instances"]}

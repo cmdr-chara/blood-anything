@@ -17,7 +17,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Blood materializes tuple elements, including borrowed rows.
         let ty = self.check.pat_ty(root);
-        if matches!(ty.peel_refs().kind(), ty::Tuple(_)) && !self.plain_copy_data(ty) {
+        if matches!(ty.peel_refs().kind(), ty::Tuple(_))
+            && !self.plain_copy_data(ty)
+            && !self.program.types.cloneable_data(ty)
+        {
             return Err("non-scalar iterator tuple".into());
         }
         match pat.kind {
@@ -211,6 +214,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 ("baSplitAfterWhitespace", None)
             }
+            ("split", [by])
+                if let E::Lit(lit) = by.kind
+                    && match lit.node {
+                        rustc_ast::LitKind::Char(_) => true,
+                        rustc_ast::LitKind::Str(text, _) => !text.is_empty(),
+                        _ => false,
+                    } =>
+            {
+                let n = recv.hir_id.local_id.as_u32();
+                let parts = self.unique_local(format!("baParts{n}"));
+                let by = self.text_pattern(by)?.ok_or("split pattern")?;
+                self.program.types.helpers.borrow_mut().insert("baSplit");
+                setup.push(format!("let {parts} = baSplit({}, {by})", self.expr(recv)?));
+                return Ok(Some(parts));
+            }
+            ("encode_utf16", []) => ("baUtf16", None),
             ("match_indices", [by])
                 if let E::Array(chars) = by.kind
                     && chars.iter().all(|c| self.check.expr_ty(c).is_char()) =>
@@ -560,10 +579,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let count = format!("baEnumerate{n}");
                         let pair = format!("baEnumerated{n}");
                         setup.push(format!("let {count}: u64 = 0"));
-                        // A pair owns its text, while the loop only lends it.
+                        // A pair owns its value, while the loop only lends it.
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                        let text = recv_item(self.tcx, env, self.check.expr_ty(recv))
-                            .is_some_and(|ty| ty.peel_refs().is_str());
+                        let text =
+                            recv_item(self.tcx, env, self.check.expr_ty(recv)).is_some_and(|ty| {
+                                let value = ty.peel_refs();
+                                value.is_str()
+                                    || !self.program.types.is_copy(value)
+                                        && self.program.types.cloneable_data(ty)
+                            });
                         let value = if text {
                             format!("({item}).clone()")
                         } else {
@@ -619,8 +643,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                         setup.push(format!(
                             "let {len} = if {left}.len() < {right}.len() {{ {left}.len() }} else {{ {right}.len() }}"
                         ));
-                        steps.push(format!("let {left_item} = {left}[{item}]"));
-                        steps.push(format!("let {right_item} = {right}[{item}]"));
+                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                        let pair_ty = recv_item(self.tcx, env, self.check.expr_ty(x));
+                        let part = |index: usize, value: String| {
+                            let owned = match pair_ty.map(|ty| ty.kind()) {
+                                Some(ty::Tuple(parts)) => {
+                                    let ty = parts[index].peel_refs();
+                                    !self.program.types.is_copy(ty)
+                                        && self.program.types.cloneable_data(ty)
+                                }
+                                _ => false,
+                            };
+                            if owned {
+                                format!("{value}.clone()")
+                            } else {
+                                value
+                            }
+                        };
+                        steps.push(format!(
+                            "let {left_item} = {}",
+                            part(0, format!("{left}[{item}]"))
+                        ));
+                        steps.push(format!(
+                            "let {right_item} = {}",
+                            part(1, format!("{right}[{item}]"))
+                        ));
                         steps.push(format!("let {pair} = ({left_item}, {right_item})"));
                         *item = pair;
                         return Ok((format!("0..{len}"), false));
@@ -801,10 +848,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("position predicate".into());
             };
             let input = self.tcx.hir_body(closure.body).params[0].pat;
-            if !self.plain_copy_data(self.check.pat_ty(input)) {
+            let input = self.check.pat_ty(input);
+            let shared = self.program.types.snapshot_ref(input);
+            if !self.plain_copy_data(input) && !shared {
                 return Err("position item".into());
             }
             let index = self.unique_local(format!("baPosition{n}"));
+            if name == "rposition" && indexable && steps.is_empty() {
+                item = format!("{source}[{index}]");
+            }
             let test = self.closure(f, &[&item], &mut setup)?;
             let found = format!("if {test} {{\n    {acc} = .Some({index})\n    break\n}}");
             setup.push(format!("let {acc}: Option<u64> = .None"));
@@ -814,7 +866,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 setup.push(format!("let {index}: u64 = {source}.len()"));
                 steps.push(format!("{index} -= 1"));
-                steps.push(format!("let {binder} = {source}[{index}]"));
+                if item == binder {
+                    steps.push(format!("let {binder} = {source}[{index}]"));
+                }
                 steps.push(found);
                 setup.push(format!("while {index} > 0 {}", block(&steps)));
             } else {
@@ -894,6 +948,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ".None".into(),
                     format!("if {test} {{\n    {acc} = .Some({value})\n    break\n}}"),
                 )
+            }
+            ("next", []) if matches!(recv.kind, E::MethodCall(..)) => {
+                let found = self.check.expr_ty(e);
+                if !self.check.expr_ty(recv).is_adt()
+                    || !self.plain_copy_data(found)
+                    || self.program.types.borrowed(found)
+                {
+                    return Err("next item".into());
+                }
+                (".None".into(), format!("{acc} = .Some({item})\nbreak"))
             }
             ("nth", [count]) => {
                 let ty::Adt(def, types) = self.check.expr_ty(e).kind() else {
@@ -1067,6 +1131,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.bind_pattern(field.pat, &binder, &mut steps)?;
             steps.push(self.expr(some.body)?);
             setup.push(format!("while {condition} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
+        if let E::MethodCall(rev, inner, [], _) = source.kind
+            && rev.ident.name.as_str() == "rev"
+            && let E::MethodCall(iter, place, [], _) = inner.kind
+            && iter.ident.name.as_str() == "iter_mut"
+            && [source, inner].iter().all(|x| {
+                self.check
+                    .type_dependent_def_id(x.hir_id)
+                    .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
+            })
+            && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = field.pat.kind
+            && let Some(place) = self.exclusive_place(place, &mut setup)?
+        {
+            let index = self.unique_local(format!("baIndex{}", source.hir_id.local_id.as_u32()));
+            setup.push(format!("let {index}: u64 = {place}.len()"));
+            self.bindings.insert(key, format!("{place}[{index}]"));
+            // Step first, so continue cannot repeat an element.
+            let body = [format!("{index} -= 1"), self.expr(some.body)?];
+            setup.push(format!("while {index} > 0 {}", block(&body)));
             return Ok(block(&setup));
         }
         if let E::MethodCall(zip, left, [right], _) = source.kind

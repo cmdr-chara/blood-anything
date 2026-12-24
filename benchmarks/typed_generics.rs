@@ -2169,6 +2169,7 @@ mod typed_errors;
 mod typed_floats;
 mod typed_kernels;
 mod typed_patterns;
+mod typed_texts;
 mod typed_traits;
 mod typed_values;
 mod typed_vectors;
@@ -3432,6 +3433,7 @@ fn main() {
             typed_floats::algorithms();
             typed_kernels::algorithms();
             typed_patterns::algorithms();
+            typed_texts::algorithms();
             winning_lines();
             ordered_searches();
             comparison_results();
@@ -3464,6 +3466,7 @@ fn main() {
             typed_floats::json();
             typed_kernels::json();
             typed_patterns::json();
+            typed_texts::json();
             json_reader_snapshots();
             json_digit_first();
             for shift in [0, 4] {

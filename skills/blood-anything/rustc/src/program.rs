@@ -49,6 +49,8 @@ pub struct Function<'tcx> {
     pub callables: HashMap<u32, String>,
     // Iterator parameters received as a slice of their items.
     pub streams: HashMap<u32, ty::Ty<'tcx>>,
+    // std::io::Read parameters received as the bytes a bridge has read.
+    pub readers: HashSet<u32>,
     pub operations: Vec<Operation>,
     pub output: String,
     pub snapshot_text: bool,
@@ -172,6 +174,30 @@ fn stream<'tcx>(
     .then_some(value)
 }
 
+pub fn is_io_read(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && matches!(
+            tcx.def_path_str(id).as_str(),
+            "std::io::Read" | "core::io::Read"
+        )
+}
+
+fn reader(tcx: TyCtxt<'_>, id: DefId, param: &ty::GenericParamDef) -> bool {
+    let bounds: Vec<_> = tcx
+        .param_env(id)
+        .caller_bounds()
+        .filter_map(|clause| clause.as_trait_clause())
+        .map(|bound| bound.skip_binder())
+        .filter(|bound| matches!(bound.self_ty().kind(), ty::Param(p) if p.index == param.index))
+        .map(|bound| bound.def_id())
+        .filter(|&bound| {
+            !tcx.is_lang_item(bound, crate::LangItem::Sized)
+                && !tcx.is_lang_item(bound, crate::LangItem::MetaSized)
+        })
+        .collect();
+    matches!(bounds[..], [bound] if is_io_read(tcx, bound))
+}
+
 impl<'tcx> Function<'tcx> {
     fn signature(
         &mut self,
@@ -188,6 +214,15 @@ impl<'tcx> Function<'tcx> {
         types.projections.borrow_mut().clear();
         let body = tcx.hir_body_owned_by(id.expect_local());
         let generics = tcx.generics_of(id);
+        // A type that also appears inside Self or another argument still needs
+        // its own name, so only whole parameters can be replaced.
+        let whole = |index: u32| {
+            let is = |ty: ty::Ty<'tcx>| matches!(ty.kind(), ty::Param(p) if p.index == index);
+            let within = |ty: ty::Ty<'tcx>| ty.walk().filter_map(|arg| arg.as_type()).any(is);
+            sig.inputs().iter().any(|&ty| is(ty))
+                && sig.inputs().iter().all(|&ty| is(ty) || !within(ty))
+                && !within(sig.output())
+        };
         for i in 0..generics.count() {
             let param = generics.param_at(i, tcx);
             match param.kind {
@@ -198,7 +233,13 @@ impl<'tcx> Function<'tcx> {
                     self.callables.insert(param.index, callable);
                 }
                 ty::GenericParamDefKind::Type { .. }
-                    if let Some(item) = stream(types, id, param) =>
+                    if whole(param.index) && reader(tcx, id, param) =>
+                {
+                    self.readers.insert(param.index);
+                }
+                ty::GenericParamDefKind::Type { .. }
+                    if whole(param.index)
+                        && let Some(item) = stream(types, id, param) =>
                 {
                     self.streams.insert(param.index, item);
                 }
@@ -254,6 +295,13 @@ impl<'tcx> Function<'tcx> {
             let mapped = match ty.peel_refs().kind() {
                 ty::Param(p) if let Some(callable) = self.callables.get(&p.index) => {
                     callable.clone()
+                }
+                ty::Param(p) if self.readers.contains(&p.index) => {
+                    if ty.is_ref() {
+                        return Err("borrowed reader parameter".into());
+                    }
+                    self.params.push((name, "Option<Vec<u8>>".into()));
+                    continue;
                 }
                 ty::Param(p) if let Some(&item) = self.streams.get(&p.index) => {
                     if ty.is_ref() {
@@ -707,8 +755,8 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     let mut emitted = BTreeSet::new();
     for name in program.types.helpers.borrow().iter() {
         for source in crate::helpers::sources(name) {
-            if emitted.insert(source) {
-                definitions.push(source.to_string());
+            if emitted.insert(source.clone()) {
+                definitions.push(source);
             }
         }
     }

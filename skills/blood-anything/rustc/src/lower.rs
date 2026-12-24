@@ -568,7 +568,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn tuple_binding(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
-        if !self.plain_copy_data(self.check.pat_ty(pat)) {
+        let ty = self.check.pat_ty(pat);
+        if !self.plain_copy_data(ty) && !self.program.types.owned_text(ty) {
             return Err("non-scalar tuple binding".into());
         }
         match pat.kind {
@@ -673,8 +674,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             return Ok(format!("{name} if {}", tests.join(" && ")));
         }
-        let PatKind::Range(lo, hi, end) = pat.kind else {
-            return self.pattern(pat);
+        let ranges = match pat.kind {
+            PatKind::Range(..) => std::slice::from_ref(pat),
+            PatKind::Or(parts) if parts.iter().any(|p| matches!(p.kind, PatKind::Range(..))) => {
+                parts
+            }
+            _ => return self.pattern(pat),
         };
         let ty = self.check.pat_ty(pat);
         if !ty.is_integral() && !ty.is_char() {
@@ -683,21 +688,41 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // Blood guards bind the already evaluated subject. Keep the original
         // bound so an inclusive maximum never requires adding one.
         let name = self.unique_local(format!("baRange{}", pat.hir_id.local_id.as_u32()));
-        let upper = match end {
-            hir::RangeEnd::Included => "<=",
-            hir::RangeEnd::Excluded => "<",
+        let bound = |bound: &hir::PatExpr<'_>| {
+            let PatExprKind::Lit { ref lit, negated } = bound.kind else {
+                return Err("non-literal range pattern".to_string());
+            };
+            Ok(format!(
+                "{}{}",
+                if negated { "-" } else { "" },
+                literal(lit)?
+            ))
         };
-        let mut tests = Vec::new();
-        for (bound, op) in [(lo, ">="), (hi, upper)] {
-            if let Some(bound) = bound {
-                let PatExprKind::Lit { ref lit, negated } = bound.kind else {
-                    return Err("non-literal range pattern".into());
-                };
-                let sign = if negated { "-" } else { "" };
-                tests.push(format!("{name} {op} {sign}{}", literal(lit)?));
-            }
+        let mut choices = Vec::new();
+        for part in ranges {
+            choices.push(match part.kind {
+                PatKind::Expr(value) => format!("{name} == {}", bound(value)?),
+                PatKind::Range(lo, hi, end) => {
+                    let upper = match end {
+                        hir::RangeEnd::Included => "<=",
+                        hir::RangeEnd::Excluded => "<",
+                    };
+                    let mut tests = Vec::new();
+                    for (limit, op) in [(lo, ">="), (hi, upper)] {
+                        if let Some(limit) = limit {
+                            tests.push(format!("{name} {op} {}", bound(limit)?));
+                        }
+                    }
+                    tests.join(" && ")
+                }
+                _ => return Err("range alternative".into()),
+            });
         }
-        Ok(format!("{name} if {}", tests.join(" && ")))
+        Ok(if let [only] = &choices[..] {
+            format!("{name} if {only}")
+        } else {
+            format!("{name} if (({}))", choices.join(") || ("))
+        })
     }
 
     fn pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
@@ -969,6 +994,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             continue;
                         }
                         return Err("local mutable reference alias".into());
+                    }
+                    if crate::types::shared_str(ty)
+                        && let PatKind::Binding(hir::BindingMode::MUT, key, _, None) =
+                            local.pat.kind
+                        && let Some(init) = local.init
+                        && local.els.is_none()
+                    {
+                        lines.push(format!(
+                            "let {}: str = ({}).clone()",
+                            self.local_name(key),
+                            self.expr(init)?
+                        ));
+                        continue;
                     }
                     if ty.is_ref()
                         && matches!(local.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
@@ -1526,6 +1564,25 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     && left == self.check.expr_ty(y)
                     && matches!(left.peel_refs().kind(), ty::Param(p)
                         if self.program.functions[&self.key].ordered.contains(&p.index));
+                // Blood compares optional scalars by value, as Rust does.
+                let optional = matches!(op.node.as_str(), "==" | "!=")
+                    && left == self.check.expr_ty(y)
+                    && matches!(left.kind(), ty::Adt(def, args)
+                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                            && scalar_default(args.type_at(0)).is_some()
+                            && !args.type_at(0).is_floating_point()
+                            && !wide_int(args.type_at(0)));
+                if optional {
+                    let option = self.ty(left)?;
+                    let n = e.hir_id.local_id.as_u32();
+                    let [a, b] =
+                        ["baLeft", "baRight"].map(|x| self.unique_local(format!("{x}{n}")));
+                    return Ok(block(&[
+                        format!("let {a}: {option} = {}", self.expr(x)?),
+                        format!("let {b}: {option} = {}", self.expr(y)?),
+                        format!("({a} {} {b})", op.node.as_str()),
+                    ]));
+                }
                 if self.check.type_dependent_def_id(e.hir_id).is_some()
                     && !left.peel_refs().is_primitive()
                     && !left.peel_refs().is_str()
@@ -1890,16 +1947,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.expr(value)
             }
             E::Match(head, arms, MatchSource::Normal) => {
-                if arms
-                    .iter()
-                    .any(|arm| matches!(arm.pat.kind, PatKind::Range(..)))
-                    && !arms.iter().any(|arm| {
-                        matches!(
-                            arm.pat.kind,
-                            PatKind::Wild | PatKind::Binding(_, _, _, None)
-                        )
-                    })
-                {
+                if arms.iter().any(|arm| match arm.pat.kind {
+                    PatKind::Range(..) => true,
+                    PatKind::Or(parts) => {
+                        parts.iter().any(|p| matches!(p.kind, PatKind::Range(..)))
+                    }
+                    _ => false,
+                }) && !arms.iter().any(|arm| {
+                    matches!(
+                        arm.pat.kind,
+                        PatKind::Wild | PatKind::Binding(_, _, _, None)
+                    )
+                }) {
                     return Err("range match without fallback".into());
                 }
                 let result = result_parts(self.tcx, self.check.expr_ty(head)).is_some();
@@ -1990,9 +2049,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         if result || matches!(guard.kind, E::Let(_)) {
                             return Err("match guard".into());
                         }
-                        let joint = if self.float_literal(arm.pat)
-                            || matches!(arm.pat.kind, PatKind::Range(..) | PatKind::Slice(..))
-                        {
+                        // Generated names mark patterns that already have a guard.
+                        let joint = if pattern.starts_with("ba") && pattern.contains(" if ") {
                             "&&"
                         } else {
                             "if"

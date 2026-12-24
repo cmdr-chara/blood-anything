@@ -154,8 +154,203 @@ const MATCH_CHARS: &str = "fn baMatchChars(s: str, set: [u32]) -> Vec<(u64, str)
     found
 }";
 
-pub fn sources(name: &str) -> &'static [&'static str] {
+const REPLACE: &str = "fn baReplace(s: str, from: str, to: str) -> str {
+    let out: str = \"\"
+    let at: u64 = 0
+    if from.len() == 0 {
+        for c in s.chars() {
+            std.text.push(mut out, to)
+            std.text.push_scalar(mut out, c)
+        }
+        std.text.push(mut out, to)
+        return out
+    }
+    while at <= s.len() {
+        let next: u64 = match (try s.find_from(from, at)) { .Ok(i) => i, .Err(_) => break }
+        std.text.push(mut out, s[at..next])
+        std.text.push(mut out, to)
+        at = next + from.len()
+    }
+    std.text.push(mut out, s[at..])
+    out
+}";
+
+const STRIP_PREFIX: &str = "fn baStripPrefix(s: str, by: str) -> Option<str> {
+    if s.starts_with(by) { .Some((s[by.len()..]).clone()) } else { .None }
+}";
+
+const STRIP_SUFFIX: &str = "fn baStripSuffix(s: str, by: str) -> Option<str> {
+    if s.ends_with(by) { .Some((s[0..s.len() - by.len()]).clone()) } else { .None }
+}";
+
+const SPLIT: &str = "fn baSplit(s: str, by: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let at: u64 = 0
+    while at <= s.len() {
+        let next: u64 = match (try s.find_from(by, at)) { .Ok(i) => i, .Err(_) => break }
+        parts.push((s[at..next]).clone())
+        at = next + by.len()
+    }
+    parts.push((s[at..]).clone())
+    parts
+}";
+
+const ASCII_CASE: &str = "fn baAsciiCase(s: str, upper: bool) -> str {
+    let out: str = \"\"
+    for c in s.chars() {
+        let next: u32 = if upper && c >= 97 && c <= 122 { c - 32 } else if !upper && c >= 65 && c <= 90 { c + 32 } else { c }
+        std.text.push_scalar(mut out, next)
+    }
+    out
+}";
+
+const UTF16: &str = "fn baUtf16(s: str) -> Vec<u16> {
+    let units: Vec<u16> = []
+    for c in s.chars() {
+        if c < 65536 {
+            units.push(c.to_u16())
+        } else {
+            units.push((55296 + ((c - 65536) >> 10)).to_u16())
+            units.push((56320 + ((c - 65536) & 1023)).to_u16())
+        }
+    }
+    units
+}";
+
+// A bridge passes the bytes it read, or None after an I/O error.
+const READ_TEXT: &str =
+    "fn baReadText(source: Option<Vec<u8>>, limit: u64, mut text: str) -> Option<u64> {
+    match source {
+        .Some(bytes) => {
+            let end: u64 = if bytes.len() < limit { bytes.len() } else { limit }
+            match (try std.text.from_utf8_slice(bytes[0..end])) {
+                .Ok(read) => {
+                    std.text.push(mut text, read)
+                    .Some(end)
+                }
+                .Err(_) => .None
+            }
+        }
+        .None => .None
+    }
+}";
+
+// Stable merge order. Equal keys keep their original positions.
+const STABLE_ORDER: &str =
+    "fn baStableOrder<T: Copy + Ord + Eq>(some: [bool], keys: [T]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    let width: u64 = 1
+    while width < order.len() {
+        let next: Vec<u64> = []
+        let from: u64 = 0
+        while from < order.len() {
+            let left: u64 = from
+            let mid: u64 = if from + width < order.len() { from + width } else { order.len() }
+            let right: u64 = mid
+            let end: u64 = if mid + width < order.len() { mid + width } else { order.len() }
+            while left < mid || right < end {
+                let take: bool = if left == mid {
+                    true
+                } else if right == end {
+                    false
+                } else {
+                    let a: u64 = order[left]
+                    let b: u64 = order[right]
+                    if some[a] != some[b] { some[a] } else { some[a] && keys[b] < keys[a] }
+                }
+                if take {
+                    next.push(order[right])
+                    right += 1
+                } else {
+                    next.push(order[left])
+                    left += 1
+                }
+            }
+            from = end
+        }
+        order = next
+        width = width * 2
+    }
+    order
+}";
+
+// Unicode properties come from the pinned toolchain's own tables.
+pub fn char_predicate(name: &str) -> Option<(&'static str, fn(char) -> bool)> {
+    Some(match name {
+        "is_alphabetic" => ("baCharAlphabetic", char::is_alphabetic),
+        "is_alphanumeric" => ("baCharAlphanumeric", char::is_alphanumeric),
+        "is_numeric" => ("baCharNumeric", char::is_numeric),
+        "is_lowercase" => ("baCharLowercase", char::is_lowercase),
+        "is_uppercase" => ("baCharUppercase", char::is_uppercase),
+        "is_whitespace" => ("baCharWhitespace", char::is_whitespace),
+        "is_control" => ("baCharControl", char::is_control),
+        _ => return None,
+    })
+}
+
+fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
+    let mut bounds = Vec::new();
+    let mut inside = false;
+    for code in 0..=0x110000 {
+        let now = char::from_u32(code).is_some_and(predicate);
+        if now != inside {
+            bounds.push(code.to_string());
+            inside = now;
+        }
+    }
+    // An odd number of bounds at or below c means c is inside an interval.
+    format!(
+        "fn {name}(c: u32) -> bool {{
+    let bounds: [u32; {}] = [{}]
+    let low: u64 = 0
+    let high: u64 = {}
+    while low < high {{
+        let mid: u64 = (low + high) / 2
+        if bounds[mid] <= c {{ low = mid + 1 }} else {{ high = mid }}
+    }}
+    low % 2 == 1
+}}",
+        bounds.len(),
+        bounds.join(", "),
+        bounds.len()
+    )
+}
+
+pub fn sources(name: &str) -> Vec<String> {
+    for predicate in [
+        "is_alphabetic",
+        "is_alphanumeric",
+        "is_numeric",
+        "is_lowercase",
+        "is_uppercase",
+        "is_whitespace",
+        "is_control",
+    ] {
+        if let Some((helper, test)) = char_predicate(predicate)
+            && helper == name
+        {
+            return vec![char_table(helper, test)];
+        }
+    }
+    fixed(name)
+        .iter()
+        .map(|source| source.to_string())
+        .collect()
+}
+
+fn fixed(name: &str) -> &'static [&'static str] {
     match name {
+        "baReplace" => &[REPLACE],
+        "baStripPrefix" => &[STRIP_PREFIX],
+        "baStripSuffix" => &[STRIP_SUFFIX],
+        "baSplit" => &[SPLIT],
+        "baAsciiCase" => &[ASCII_CASE],
+        "baUtf16" => &[UTF16],
+        "baReadText" => &[READ_TEXT],
+        "baStableOrder" => &[STABLE_ORDER],
         "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
         "baSplitWhitespace" => &[WHITESPACE, CHAR_WIDTH, SPLIT_WHITESPACE],
         "baSplitAfterWhitespace" => &[WHITESPACE, CHAR_WIDTH, SPLIT_AFTER_WHITESPACE],
