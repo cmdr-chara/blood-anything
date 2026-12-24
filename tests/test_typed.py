@@ -150,6 +150,139 @@ pub fn computed_index(x: u32) -> u32 {
         _, functions = self.translate(source, self.root / "port")
         self.assertEqual(functions["computed_index"]["todo"], "mutable slice access shape")
 
+    def test_mutable_slice_views_escape_and_write_through(self):
+        source = self.root / "mutable_slice_views.rs"
+        source.write_text("""
+pub struct W { data: Vec<u8> }
+impl W {
+    pub fn data_mut(&mut self) -> &mut [u8] { &mut self.data[..] }
+    pub fn asmut(&mut self) -> &mut [u8] { self.data.as_mut() }
+}
+fn id_mut<'a>(x: &'a mut [u8]) -> &'a mut [u8] { x }
+fn choose<'a>(x: &'a mut [u8], yes: bool) -> &'a mut [u8] {
+    if yes { &mut x[..2] } else { &mut x[1..] }
+}
+fn opt_tail<'a>(x: &'a mut [u8], yes: bool) -> Option<&'a mut [u8]> {
+    if yes { Some(&mut x[1..]) } else { None }
+}
+pub fn views(n: u32) -> u64 {
+    let mut w = W { data: vec![1, 2, 3] };
+    w.asmut()[(n % 3) as usize] += 4;
+    {
+        let x = w.data_mut();
+        x[0] += (n % 2) as u8;
+    }
+    id_mut(&mut w.data)[1] += 2;
+    choose(&mut w.data, n % 2 == 0)[0] += 3;
+    if let Some(x) = opt_tail(&mut w.data, n % 3 != 0) { x[0] += 5; }
+    w.data.iter().map(|&x| x as u64).sum()
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["views"])
+        for name in ["W_data_mut", "W_asmut", "id_mut", "choose", "opt_tail", "views"]:
+            self.assertIsNone(functions[name]["todo"])
+
+    def test_mutable_vector_output_stays_todo(self):
+        source = self.root / "mutable_vector_output.rs"
+        source.write_text("""
+pub fn relu(array: &mut Vec<f32>) -> &mut Vec<f32> {
+    for value in &mut *array {
+        if value <= &mut 0. {
+            *value = 0.;
+        }
+    }
+    array
+}
+fn optv<'a>(x: &'a mut Vec<u8>, yes: bool) -> Option<&'a mut Vec<u8>> {
+    if yes { Some(x) } else { None }
+}
+pub fn vector_views(n: u32) -> u64 {
+    let mut xs = vec![1.0, -2.0, n as f32];
+    relu(&mut xs);
+    let mut ys = vec![1u8, 2];
+    if let Some(x) = optv(&mut ys, n % 2 == 0) { x[0] = 9; }
+    (xs[0] as u64) + (xs[1] as u64) + ys[0] as u64
+}
+""")
+        _, functions = self.translate(source, self.root / "port")
+        self.assertEqual(functions["relu"]["todo"], "escaping borrow")
+        self.assertEqual(functions["optv"]["todo"], "escaping borrow")
+        self.assertIsNotNone(functions["vector_views"]["todo"])
+
+    def test_mutable_unit_views_write_original_elements(self):
+        source = self.root / "mutable_unit_views.rs"
+        source.write_text("""
+use std::ops::{Index, IndexMut};
+pub struct Px(pub Vec<u8>);
+impl Index<usize> for Px {
+    type Output = u8;
+    fn index(&self, index: usize) -> &u8 { &self.0[index] }
+}
+impl IndexMut<usize> for Px {
+    fn index_mut(&mut self, index: usize) -> &mut u8 { &mut self.0[index] }
+}
+pub fn unit_views(n: u32) -> u64 {
+    let mut px = Px(vec![1, 2, 3]);
+    let at = (n % 3) as usize;
+    *px.index_mut(at) += (n % 5) as u8;
+    *px.index_mut((at + 1) % 3) = 9;
+    px.0.iter().map(|&x| x as u64).sum()
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["unit_views"])
+        self.assertIsNone(functions["Px_index_mut"]["todo"])
+
+    def test_mutable_unit_view_requires_contiguous_storage(self):
+        source = self.root / "mutable_unit_negative.rs"
+        source.write_text("""
+pub fn scalar_escape(x: &mut u8) -> &mut u8 { x }
+pub struct G<T: Copy>(pub [T; 3]);
+impl<T: Copy> std::ops::Index<usize> for G<T> {
+    type Output = T;
+    fn index(&self, index: usize) -> &T { &self.0[index] }
+}
+impl<T: Copy> std::ops::IndexMut<usize> for G<T> {
+    fn index_mut(&mut self, index: usize) -> &mut T { &mut self.0[index] }
+}
+pub struct Px(pub [u8; 3]);
+impl std::ops::Index<usize> for Px {
+    type Output = u8;
+    fn index(&self, index: usize) -> &u8 { &self.0[index] }
+}
+impl std::ops::IndexMut<usize> for Px {
+    fn index_mut(&mut self, index: usize) -> &mut u8 { &mut self.0[index] }
+}
+""")
+        _, functions = self.translate(source, self.root / "port")
+        self.assertEqual(functions["scalar_escape"]["todo"], "mutable unit view source")
+        self.assertEqual(functions["Px_index_mut"]["todo"], "mutable unit view storage")
+        self.assertIsNone(functions["G_T__index_mut"]["todo"])
+
+    def test_mutable_tuple_pattern_aliases_rotate_in_place(self):
+        source = self.root / "mutable_tuple_pattern.rs"
+        source.write_text("""
+pub fn shift2(t: &mut (u64, u64), mut item: u64) {
+    use std::mem::replace;
+    let &mut (ref mut a, ref mut b) = t;
+    item = replace(b, item);
+    item = replace(a, item);
+    drop(item);
+}
+pub fn rotate_probe(n: u32) -> u64 {
+    let mut pair = (n as u64 % 7 + 1, n as u64 % 5 + 20);
+    shift2(&mut pair, n as u64 % 11 + 30);
+    pair.0 * 100 + pair.1
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["rotate_probe"])
+        self.assertIsNone(functions["shift2"]["todo"])
+
     def test_mutable_vector_iterator_accumulators(self):
         source = self.root / "mutable_accumulators.rs"
         source.write_text("""

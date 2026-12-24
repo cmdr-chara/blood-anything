@@ -129,6 +129,7 @@ pub struct Lower<'a, 'tcx> {
     pub calls: Vec<Call<'tcx>>,
     pub operations: Vec<Operation>,
     pub request: Option<Key<'tcx>>,
+    pub storable: std::collections::BTreeSet<u32>,
     prologues: Vec<String>,
     pattern_guards: RefCell<Vec<String>>,
     bindings: HashMap<hir::HirId, String>,
@@ -315,6 +316,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             calls: Vec::new(),
             operations: Vec::new(),
             request: None,
+            storable: Default::default(),
             prologues,
             pattern_guards: RefCell::new(Vec::new()),
             in_closure: false,
@@ -359,6 +361,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let function = &self.program.functions[&self.key];
         if function.snapshot_borrows && self.program.types.shared_borrowed_output(ty) {
             return self.program.types.snapshot_type(ty);
+        }
+        if self.program.types.mutable_view_output(ty) {
+            return self.program.types.mutable_view_type(ty);
         }
         self.ty(ty)
     }
@@ -2830,6 +2835,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if arm.guard.is_some() || self.check.expr_ty(head).is_ref() {
             return None;
         }
+        // When the function itself hands back a mutable slice view, matching
+        // must borrow the original enum payload. A copy/writeback would sever
+        // exactly the write-through connection the caller observes.
+        if self
+            .program
+            .types
+            .mutable_view_output(normalized_signature(self.tcx, self.key).ok()?.output())
+        {
+            return None;
+        }
         let PatKind::TupleStruct(ref path, [inner], dots) = arm.pat.kind else {
             return None;
         };
@@ -3297,6 +3312,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 // explicit ref modifier. Blood captures a separate value.
                 let binding_ty = self.check.instantiate(self.check.node_type(key));
                 if let ty::Ref(_, inner, mutability) = binding_ty.kind()
+                    && !crate::types::mutable_view(self.tcx, binding_ty)
                     && (*mutability == hir::Mutability::Mut
                         || !inner
                             .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id)))
@@ -3551,6 +3567,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             format!("let {rhs}: {inner_ty} = {}", self.value(value)?),
             format!("{target}.set(move {rhs})"),
         ]))
+    }
+
+    fn computed_mutable_slice_index(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(String, String, String, String)>, String> {
+        let E::Index(base, index, _) = place.kind else {
+            return Ok(None);
+        };
+        if !crate::types::mutable_slice(self.check.expr_ty(base)) || self.place_root(base).is_some()
+        {
+            return Ok(None);
+        }
+        let n = place.hir_id.local_id.as_u32();
+        let view = self.unique_local(format!("baMutPlace{n}"));
+        let view_ty = self
+            .program
+            .types
+            .signature_type(self.check.expr_ty(base))?;
+        let base = self.expr(base)?;
+        let index = self.expr(index)?;
+        Ok(Some((view, view_ty, base, index)))
     }
 
     /// Rust runs the right side of an assignment before the operands of the
@@ -3881,6 +3919,59 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         ));
                         continue;
                     }
+                    // Destructuring disjoint mutable tuple fields creates
+                    // independent aliases to those fields. Keeping each alias
+                    // as the field place is exact; there is no temporary copy
+                    // whose destruction or panic path could skip a writeback.
+                    if local.els.is_none()
+                        && let Some(init) = local.init
+                        && let PatKind::Ref(inner, ..) = local.pat.kind
+                        && let PatKind::Tuple(fields, rest) = inner.kind
+                        && rest.as_opt_usize().is_none()
+                        && fields.iter().all(|field| {
+                            matches!(
+                                field.kind,
+                                PatKind::Binding(hir::BindingMode::REF_MUT, _, _, None)
+                            )
+                        })
+                        && matches!(
+                            self.check.expr_ty(init).kind(),
+                            ty::Ref(_, inner, hir::Mutability::Mut)
+                                if matches!(inner.kind(), ty::Tuple(..))
+                        )
+                    {
+                        let Some(place) = self.exclusive_place(init, &mut lines)? else {
+                            return Err("mutable tuple pattern place".into());
+                        };
+                        for (index, field) in fields.iter().enumerate() {
+                            let PatKind::Binding(_, key, _, None) = field.kind else {
+                                unreachable!()
+                            };
+                            self.bindings.insert(key, format!("{place}.{index}"));
+                            if let Some(root) = self.place_root(init) {
+                                self.aliases.insert(key, root);
+                            }
+                        }
+                        continue;
+                    }
+                    if crate::types::mutable_view(self.tcx, ty)
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(
+                            hir::BindingMode::NONE | hir::BindingMode::MUT,
+                            key,
+                            _,
+                            None,
+                        ) = local.pat.kind
+                        && local.els.is_none()
+                    {
+                        let local_ty = self.program.types.mutable_view_type(ty)?;
+                        let value = self.expr(init)?;
+                        lines.push(format!(
+                            "let {}: {local_ty} = {value}",
+                            self.local_name(key)
+                        ));
+                        continue;
+                    }
                     if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                         // The borrow is exclusive while the name is in use, so
                         // the name can stand for the place itself.
@@ -4101,7 +4192,126 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(block(&lines))
     }
 
+    // Calls and method calls whose Rust result is a mutable unit reference
+    // are represented as a one-element mutable slice. Only the call result
+    // carries that representation; mutable reference parameters do not.
+    fn mutable_unit_source(&self, expr: &'tcx Expr<'tcx>) -> Option<ty::Ty<'tcx>> {
+        if !crate::types::mutable_unit(self.check.expr_ty(expr)) {
+            return None;
+        }
+        let mut cursor = expr;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        let (id, args) = match cursor.kind {
+            E::MethodCall(_, _, _, _) => {
+                let id = self.check.type_dependent_def_id(cursor.hir_id)?;
+                let args = self.check.node_args(cursor.hir_id);
+                self.resolved(id, args)
+            }
+            E::Call(fun, _) => {
+                let ty::FnDef(id, args) = *self.check.expr_ty(fun).kind() else {
+                    return None;
+                };
+                self.resolved(id, args.skip_binder())
+            }
+            _ => return None,
+        };
+        if !id.is_local() {
+            return None;
+        }
+        let output = normalized_signature(
+            self.tcx,
+            Key {
+                id,
+                args: Some(args),
+            },
+        )
+        .ok()?
+        .output();
+        if !crate::types::mutable_unit(output) {
+            return None;
+        }
+        let ty::Ref(_, inner, _) = output.kind() else {
+            return None;
+        };
+        Some(*inner)
+    }
+
+    fn mutable_unit_place(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(String, String)>, String> {
+        let mut cursor = place;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        let E::Unary(UnOp::Deref, inner) = cursor.kind else {
+            return Ok(None);
+        };
+        let Some(element) = self.mutable_unit_source(inner) else {
+            return Ok(None);
+        };
+        let code = self.expr(inner)?;
+        let ty = self.program.types.blood(element)?;
+        Ok(Some((code, ty)))
+    }
+
+    // A mutable reference to one contiguous element leaves the function as a
+    // one-element mutable slice. Blood then keeps the exact write-through
+    // connection without needing a general mutable scalar reference type.
+    fn mutable_unit_return(&mut self, expr: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let output = normalized_signature(self.tcx, self.key)?.output();
+        if !crate::types::mutable_unit(output) {
+            return Ok(None);
+        }
+        let mut cursor = expr;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        let E::AddrOf(_, hir::Mutability::Mut, place) = cursor.kind else {
+            return Err("mutable unit view source".into());
+        };
+        let E::Index(base, index, _) = place.kind else {
+            return Err("mutable unit view place".into());
+        };
+        let base_ty = self.check.expr_ty(base).peel_refs();
+        // Blood can hand out a mutable view of vector/slice storage. Array
+        // storage works only while the element remains generic: a concrete
+        // array projection is copied in Blood 0.0.19 and would come back as
+        // an immutable view in the caller.
+        let contiguous = matches!(base_ty.kind(), ty::Slice(_))
+            || matches!(base_ty.kind(), ty::Array(element, _) if element.has_non_region_param())
+            || base_ty
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()));
+        if !contiguous {
+            return Err("mutable unit view storage".into());
+        }
+        let element = match base_ty.kind() {
+            ty::Array(element, _) | ty::Slice(element) => *element,
+            ty::Adt(_, args) => args.type_at(0),
+            _ => return Err("mutable unit view storage".into()),
+        };
+        let n = place.hir_id.local_id.as_u32();
+        let name = self.unique_local(format!("baUnitView{n}"));
+        let at = self.unique_local(format!("baUnitAt{n}"));
+        let base_code = self.expr(base)?;
+        let index_code = self.slice_bound(index)?;
+        Ok(Some(block(&[
+            format!(
+                "let {name}: [{}] = {base_code}",
+                self.program.types.blood(element)?
+            ),
+            format!("let {at}: u64 = {index_code}"),
+            format!("{name}[{at}..{at} + 1]"),
+        ])))
+    }
+
     fn return_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(result) = self.mutable_unit_return(expr)? {
+            return Ok(result);
+        }
         let result = self.direct_value(expr)?;
         let option_none = if let E::Path(ref path) = expr.kind {
             matches!(
@@ -4572,6 +4782,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.wide_value(x)
             }
             E::DropTemps(x) | E::AddrOf(_, _, x) | E::Use(x, _) => self.expr(x),
+            E::Unary(UnOp::Deref, x) if self.mutable_unit_source(x).is_some() => {
+                Ok(format!("({})[0]", self.expr(x)?))
+            }
             E::Unary(UnOp::Deref, x) if self.check.expr_ty(x).is_ref() => self.expr(x),
             E::Unary(UnOp::Deref, x) if self.check.expr_ty(x).is_box() => {
                 let boxed = self.check.expr_ty(x);
@@ -4772,16 +4985,43 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let Some((unit_view, unit_ty)) = self.mutable_unit_place(x)? {
+                    // Rust evaluates the right side before the destination
+                    // place. Keep that order and bind the returned unit view
+                    // exactly once before writing its first element.
+                    let first =
+                        self.unique_local(format!("baAssigned{}", e.hir_id.local_id.as_u32()));
+                    let view =
+                        self.unique_local(format!("baUnitAssign{}", e.hir_id.local_id.as_u32()));
+                    return Ok(block(&[
+                        format!("let {first} = {}", self.value(y)?),
+                        format!("let {view}: [{unit_ty}] = {unit_view}"),
+                        format!("{view}[0] = {first}"),
+                    ]));
+                }
                 if self.box_write_place(x) {
                     if self.box_replacement_target(x).is_some() {
                         return self.box_replacement(x, y);
                     }
                     return Err("mutable Box dereference".into());
                 }
-                let place = self.expr(x)?;
+                let computed = self.computed_mutable_slice_index(x)?;
+                let place = if computed.is_some() {
+                    String::new()
+                } else {
+                    self.expr(x)?
+                };
                 let value = self.value(y)?;
                 let writebacks = self.assignment_writebacks(x);
-                let mut lines = if self.assigns_value_first(x, y) {
+                let mut lines = if let Some((view, view_ty, base, index)) = computed {
+                    let first =
+                        self.unique_local(format!("baAssigned{}", e.hir_id.local_id.as_u32()));
+                    vec![
+                        format!("let {first} = {value}"),
+                        format!("let {view}: {view_ty} = {base}"),
+                        format!("{view}[{index}] = {first}"),
+                    ]
+                } else if self.assigns_value_first(x, y) {
                     let first =
                         self.unique_local(format!("baAssigned{}", e.hir_id.local_id.as_u32()));
                     vec![
@@ -4839,7 +5079,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     };
                     return Ok(format!("{lhs} = {value}"));
                 }
-                let lhs = self.expr(x)?;
+                let computed = self.computed_mutable_slice_index(x)?;
+                let lhs = if computed.is_some() {
+                    String::new()
+                } else {
+                    self.expr(x)?
+                };
                 // Rust evaluates the RHS of a builtin compound assignment
                 // before evaluating the destination place, including indices.
                 let source = self.ty(place)?;
@@ -4849,7 +5094,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     self.expr(y)?
                 };
                 let rhs = self.unique_local(format!("baOperand{}", e.hir_id.local_id.as_u32()));
-                let assignment = if place.is_bool() {
+                let assignment = if let Some((view, _, _, index)) = &computed {
+                    format!("{view}[{index}] {op} {rhs}")
+                } else if place.is_bool() {
                     // Only a local can be repeated without evaluating a place
                     // twice. The RHS is already saved, so it always runs.
                     if !matches!(x.kind, E::Path(_)) {
@@ -4865,7 +5112,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     format!("{lhs} {op} {rhs}")
                 };
-                let mut lines = vec![format!("let {rhs}: {source} = {value}"), assignment];
+                let mut lines = vec![format!("let {rhs}: {source} = {value}")];
+                if let Some((unit_view, unit_ty)) = self.mutable_unit_place(x)? {
+                    let view =
+                        self.unique_local(format!("baUnitAssign{}", e.hir_id.local_id.as_u32()));
+                    lines.push(format!("let {view}: [{unit_ty}] = {unit_view}"));
+                    lines.push(format!("{view}[0] {op} {rhs}"));
+                    return Ok(block(&lines));
+                }
+                if let Some((view, view_ty, base, _)) = computed {
+                    lines.push(format!("let {view}: {view_ty} = {base}"));
+                }
+                lines.push(assignment);
                 lines.extend(self.assignment_writebacks(x));
                 Ok(block(&lines))
             }
@@ -5130,6 +5388,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         format!("let {at}: u64 = {}", self.expr(index)?),
                         format!("assert {at} < {len}"),
                         value,
+                    ]));
+                }
+                if crate::types::mutable_slice(self.check.expr_ty(x))
+                    && self.place_root(x).is_none()
+                {
+                    let n = e.hir_id.local_id.as_u32();
+                    let view = self.unique_local(format!("baMutSlice{n}"));
+                    let view_ty = self
+                        .program
+                        .types
+                        .signature_type(self.check.expr_ty_adjusted(x))?;
+                    return Ok(block(&[
+                        format!("let {view}: {view_ty} = {}", self.expr(x)?),
+                        format!("{view}[{}]", self.expr(index)?),
                     ]));
                 }
                 let container = self.check.expr_ty(x).peel_refs();

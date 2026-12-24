@@ -189,6 +189,27 @@ CASES = {
         "woman_prefers_new_man nested indexing verbatim, generate_codes verbatim, "
         "Trie/Autocomplete ctors verbatim, DisjointSetForest::trees verbatim",
     ),
+    "tuple_shift_probe.rs": (
+        [
+            "shift2_probe", "shift3_probe", "shift4_probe", "shift5_probe",
+            "shift6_probe", "shift7_probe", "shift8_probe", "shift9_probe",
+            "shift10_probe", "shift11_probe", "shift12_probe",
+            "shift2_noncopy_probe", "shift2_generic_trait_probe",
+        ],
+        "TupleCollect::left_shift_push widths 2..12",
+    ),
+    "pixel_views_probe.rs": (
+        ["pixel_views_probe"],
+        "Pixel::channels_mut and IndexMut::index_mut for Luma/LumaA/Rgb/Rgba",
+    ),
+    "unit_views_probe.rs": (
+        ["unit_views_probe"],
+        "Matrix::index_mut and bmp get_row_mut",
+    ),
+    "json_borrow_probe.rs": (
+        ["json_borrow_probe"],
+        "Value::take and both deserialize_ignored_any bodies",
+    ),
     "edge_probe.rs": (
         [
             "pass_check",

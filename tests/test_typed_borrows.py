@@ -213,18 +213,23 @@ pub fn byte_sum(text: &str) -> u64 {
 }
 pub fn byte_at(text: &str, index: usize) -> u8 { text.as_bytes()[index] }
 fn tail_mut<'a>(xs: &'a mut [i32]) -> &'a mut [i32] { &mut xs[1..] }
+pub fn tail_mut_probe(n: i32) -> i32 {
+    let mut row = [3, 5, 8, 13];
+    tail_mut(&mut row)[0] += n % 2;
+    row.iter().sum()
+}
 struct Reader<'a> { slice: &'a [u8], index: usize }
 impl<'a> Reader<'a> {
     fn truncate(&mut self) { self.slice = &self.slice[..self.index]; }
 }
 ''')
         report, items = self.translate(source, self.root / "port", "--verify", "--count", "8")
-        self.assertEqual(report["verified_samples"], 16)
+        self.assertEqual(report["verified_samples"], 24)
         self.assertIsNone(items["Pair_at"]["todo"])
         self.assertIsNone(items["tail"]["todo"])
         self.assertIsNone(items["byte_sum"]["todo"])
         self.assertIsNone(items["byte_at"]["todo"])
-        self.assertEqual(items["tail_mut"]["todo"], "escaping borrow")
+        self.assertIsNone(items["tail_mut"]["todo"])
         self.assertEqual(items["Reader__a__truncate"]["todo"], "borrowed place alias")
 
     def test_copy_text_struct_snapshots(self):
@@ -506,7 +511,7 @@ impl MutableData {
         flat = items["ImageData_flat_u8"]
         self.assertIsNone(flat["todo"])
         self.assertEqual(items["cell_direct"]["todo"], "escaping borrow")
-        self.assertEqual(items["MutableData_mut_slice"]["todo"], "escaping borrow")
+        self.assertEqual(items["MutableData_mut_slice"]["todo"], "mutable pattern alias")
         self.assertIsNotNone(items["dynamic_expect"]["todo"])
         blood = (self.root / "port/port.blood").read_text()
         blood += (self.root / "port/module.blood").read_text()

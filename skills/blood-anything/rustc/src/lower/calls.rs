@@ -333,6 +333,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !target.is_local() || args.iter().all(|a| a.as_region().is_some()) {
             return Ok(Key::original(target));
         }
+        // Rust never specializes a generic body. When that body hands back a
+        // mutable view, keep the generic Blood function instead of producing
+        // a concrete copy: Blood correctly propagates mutable access through
+        // the type parameter, while a concrete array projection would look
+        // like immutable copied storage.
+        if target.is_local()
+            && let Ok(sig) = normalized_signature(self.tcx, Key::original(target))
+        {
+            let output = sig.output();
+            if crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output) {
+                return Ok(Key::original(target));
+            }
+        }
         // Falling back to the unspecialized definition for grow::<(T, T)>
         // would pass the same unbounded recursion on to Blood.
         if target == self.id
@@ -1633,6 +1646,44 @@ impl<'tcx> Lower<'_, 'tcx> {
         // so an assertion that can never fall through is the exact behavior:
         // reaching it crashes both sides. The trailing value is dead code
         // that only satisfies Blood typing.
+        // Blood has no drop glue. Moving the argument into an unused local
+        // consumes it in the same ownership discipline; custom destructors
+        // are outside the representable value model.
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::mem::drop" | "std::mem::drop"
+        ) && let [value] = args
+        {
+            let dropped = self.unique_local(format!("baDrop{}", e.hir_id.local_id.as_u32()));
+            return Ok(block(&[format!("let {dropped} = {}", self.expr(value)?)]));
+        }
+        // mem::replace evaluates its destination before the replacement
+        // value. Emit the place first, then hand both to Blood's atomic
+        // replacement operation so the old value and the write stay paired.
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::mem::replace" | "std::mem::replace"
+        ) && let [dest, value] = args
+        {
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(dest, &mut lines)? else {
+                return Err("replace of a non-place".into());
+            };
+            for ty in [self.check.expr_ty(dest), self.check.expr_ty(value)] {
+                for arg in ty.walk() {
+                    if let Some(ty) = arg.as_type()
+                        && let ty::Param(param) = ty.kind()
+                    {
+                        self.storable.insert(param.index);
+                    }
+                }
+            }
+            lines.push(format!(
+                "std.mem.replace(mut {place}, move {})",
+                self.expr(value)?
+            ));
+            return Ok(block(&lines));
+        }
         // mem::swap on two exclusive places: exact because Rust's &mut
         // no-alias guarantee means temporaries cannot observe either write.
         if matches!(
@@ -3643,11 +3694,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let ty = self.check.expr_ty(receiver).peel_refs();
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
-        if name == "as_ref"
+        if matches!(name, "as_ref" | "as_mut")
             && args.is_empty()
-            && tcx
-                .trait_of_assoc(id)
-                .is_some_and(|tr| tcx.is_diagnostic_item(sym::AsRef, tr))
+            && tcx.trait_of_assoc(id).is_some_and(|tr| {
+                tcx.is_diagnostic_item(sym::AsRef, tr) || tcx.is_diagnostic_item(sym::AsMut, tr)
+            })
         {
             let slice_element = |mut ty: ty::Ty<'tcx>| {
                 loop {
