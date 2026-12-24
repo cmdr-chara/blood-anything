@@ -39,6 +39,46 @@ class GenericTraitOperations(unittest.TestCase):
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
         return json.loads((port / "translation.json").read_text())
 
+
+    def test_unimplemented_literal_diverges_at_runtime(self):
+        source = r"""
+fn always_unimplemented() -> u32 { unimplemented!("intentionally not implemented") }
+pub fn use_valid(x: u32) -> u32 { if x == 123456789 { always_unimplemented() } else { x } }
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            report = self.translate(root, source)
+            self.assertEqual(report["verified_symbols"], ["use_valid"])
+            (root / "port" / "divergence.blood").write_text(
+                'namespace baport\n\ntest "unimplemented divergence" {\n'
+                "    let x = always_unimplemented()\n"
+                "    assert x == x\n"
+                "}\n"
+            )
+            blood = subprocess.run(
+                ["blood", "test", "unimplemented divergence", "--engine", "native"],
+                cwd=root / "port",
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(blood.returncode, 0)
+            self.assertIn("assertion_failed", blood.stdout + blood.stderr)
+            runner = root / "runner.rs"
+            runner.write_text(
+                'fn main() { let _ = always_unimplemented(); }\n'
+                'fn always_unimplemented() -> u32 { unimplemented!("intentionally not implemented") }\n'
+            )
+            binary = root / "runner"
+            compile_result = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", runner, "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compile_result.returncode, 0, compile_result.stderr)
+            rust = subprocess.run([binary], capture_output=True, text=True)
+            self.assertNotEqual(rust.returncode, 0)
+            self.assertIn("intentionally not implemented", rust.stderr)
+
     def test_constants_static_methods_and_projection_operators(self):
         with tempfile.TemporaryDirectory() as temporary:
             report = self.translate(
@@ -120,7 +160,7 @@ pub fn use_pair() -> u64 {
             self.assertEqual(todos, {})
             self.assertEqual(report["verified_symbols"], ["use_pair"])
 
-    def test_negative_trait_generic_and_nested_projection(self):
+    def test_trait_generic_and_projection(self):
         with tempfile.TemporaryDirectory() as temporary:
             report = self.translate(
                 Path(temporary),
@@ -139,7 +179,7 @@ pub fn dummy(n: i32) -> i32 { n }
             )
             todos = {item["name"]: item["todo"] for item in report["functions"]}
             self.assertIsNone(todos.get("nested"))
-            self.assertIn(todos.get("generic_conversion"), {"unresolved trait argument", "call to Narrow::narrow"})
+            self.assertIsNone(todos.get("generic_conversion"))
 
     def test_mutable_parameters_and_compound_trait_assignment(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -186,6 +226,156 @@ pub fn after(a: i32, b: i32) -> i32 { let mut p = P { a, b }; let r = mix(p, b /
             self.assertEqual(todos, {"changed": reason, "generic": reason})
             self.assertCountEqual(report["verified_symbols"], ["scalar", "after"])
 
+
+
+    def test_method_level_output_projection_is_not_a_trait_operation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report = self.translate(
+                Path(temporary),
+                r"""
+pub trait Visitor {
+    type Value;
+    fn visit(self) -> Self::Value;
+}
+pub trait Deserializer {
+    fn deserialize_any<V: Visitor>(self, visitor: V) -> V::Value;
+    fn deserialize_bool<V: Visitor>(self, visitor: V) -> V::Value;
+}
+#[derive(Copy, Clone)]
+pub struct Number;
+impl Deserializer for Number {
+    fn deserialize_any<V: Visitor>(self, visitor: V) -> V::Value { visitor.visit() }
+    fn deserialize_bool<V: Visitor>(self, visitor: V) -> V::Value {
+        self.deserialize_any(visitor)
+    }
+}
+#[derive(Copy, Clone)]
+struct Flag;
+impl Visitor for Flag {
+    type Value = u64;
+    fn visit(self) -> u64 { 1 }
+}
+pub fn use_bool() -> u64 { Number.deserialize_bool(Flag) }
+""",
+            )
+            todos = {
+                item["name"]: item["todo"] for item in report["functions"] if item["todo"]
+            }
+            self.assertEqual(todos, {})
+            self.assertEqual(report["verified_symbols"], ["use_bool"])
+
+    def test_static_from_and_shift_operand_names(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report = self.translate(
+                Path(temporary),
+                r"""
+use std::ops::{BitXor, Shl};
+pub trait Shift: Copy
+    + BitXor<Output = Self>
+    + Shl<u32, Output = Self>
+    + Shl<i32, Output = Self>
+    + From<u8>
+{
+}
+impl Shift for u32 {}
+pub fn shifts<I: Shift>(x: I) -> I {
+    (I::from(3u8) << 1u32) ^ (x << 1i32)
+}
+pub fn use_shifts(x: u32) -> u32 { shifts(x) }
+""",
+            )
+            todos = {
+                item["name"]: item["todo"] for item in report["functions"] if item["todo"]
+            }
+            self.assertEqual(todos, {})
+            self.assertEqual(report["verified_symbols"], ["use_shifts"])
+
+    def test_static_cast_through_projection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report = self.translate(
+                Path(temporary),
+                r"""
+pub trait CastInto<T: Copy>: Copy {
+    fn cast(self) -> T;
+}
+pub trait CastFrom<T: Copy>: Copy {
+    fn cast_from(value: T) -> Self;
+}
+impl CastInto<u32> for u32 {
+    fn cast(self) -> u32 { self }
+}
+impl<T: Copy, U: CastInto<T> + Copy> CastFrom<U> for T {
+    fn cast_from(value: U) -> Self { value.cast() }
+}
+pub trait Fl: Copy {
+    type Int: Copy + CastInto<u32> + core::ops::Shr<u32, Output = Self::Int>;
+    const SIG_BITS: u32;
+    const EXP_SAT: u32;
+    fn bits(self) -> Self::Int;
+}
+impl Fl for f32 {
+    type Int = u32;
+    const SIG_BITS: u32 = 23;
+    const EXP_SAT: u32 = 255;
+    fn bits(self) -> u32 { self.to_bits() }
+}
+pub fn exponent<F: Fl>(x: F) -> u32 {
+    u32::cast_from(x.bits() >> F::SIG_BITS) & F::EXP_SAT
+}
+pub fn use_exponent(x: f32) -> u32 { exponent(x) }
+""",
+            )
+            todos = {
+                item["name"]: item["todo"] for item in report["functions"] if item["todo"]
+            }
+            self.assertEqual(todos, {"T_cast_from": "call to CastInto::cast"})
+            self.assertEqual(report["verified_symbols"], ["use_exponent"])
+
+    def test_copy_closure_arguments_and_formatted_panic_shapes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report = self.translate(
+                Path(temporary),
+                r"""
+use std::ops::{Add, Div, Sub};
+pub trait Scale: Copy + Add<Output = Self> + Sub<Output = Self> + Div<Output = Self> {
+    const BITS: u32;
+    const ONE: Self;
+    const EPSILON: Self;
+}
+impl Scale for f32 {
+    const BITS: u32 = 32;
+    const ONE: Self = 1.0;
+    const EPSILON: Self = f32::EPSILON;
+}
+fn close_round<F: Scale>(x: F) -> F {
+    let toint = F::ONE / F::EPSILON;
+    let force = |x| if F::BITS == 32 { x } else { x };
+    force(force(x) + toint) - toint
+}
+pub struct ParseError(&'static str);
+fn parse_positive(x: u32) -> Result<f32, ParseError> {
+    if x == 0 { Err(ParseError("not positive")) } else { Ok(x as f32) }
+}
+fn parse_or_panic(x: u32) -> f32 {
+    match parse_positive(x) {
+        Ok(value) => value,
+        Err(ParseError(message)) => panic!("{}", message),
+    }
+}
+fn unimplemented_shape() -> u32 { unimplemented!("only used in unreachable cases") }
+fn valid_or_unreachable(x: u32) -> u32 {
+    if x == 123456789 { unimplemented_shape() } else { x }
+}
+pub fn use_valid(x: u32) -> u32 { valid_or_unreachable(x) ^ parse_or_panic(if x == 0 { 1 } else { x }) as u32 }
+pub fn use_round(x: f32) -> f32 { close_round(x) }
+""",
+            )
+            todos = {
+                item["name"]: item["todo"] for item in report["functions"] if item["todo"]
+            }
+            self.assertEqual(todos, {})
+            self.assertCountEqual(report["verified_symbols"], ["use_valid", "use_round"])
+
     def test_projected_operator_with_several_operands(self):
         with tempfile.TemporaryDirectory() as temporary:
             report = self.translate(
@@ -209,3 +399,44 @@ pub fn use_twice(a: i32) -> i32 { twice(S { v: a }).a }
             )
             self.assertEqual([i["name"] for i in report["functions"] if i["todo"]], [])
             self.assertEqual(report["verified_symbols"], ["use_twice"])
+
+    def test_primitive_shift_checks_the_original_count(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self.translate(
+                root,
+                r"""
+use std::ops::{Mul, Shl};
+pub fn shift<T: Shl<i32, Output = T> + Copy>(a: T, b: i32) -> T { a << b }
+pub fn scale<T: Mul<f32, Output = T> + Copy>(a: T) -> T { a * 2.5 }
+pub fn use_shift(a: i32) -> i32 { shift(a, 3) }
+pub fn use_scale(a: f32) -> f32 { scale(a) }
+""",
+            )
+            port = root / "port"
+            for expression, passes in [
+                ("shift(3u8, 7i32)", True),
+                ("shift(3u8, 256i32)", False),
+                ("shift(3u8, -1i32)", False),
+                ("shift(3i8, 256i32)", False),
+            ]:
+                kind = "u8" if "u8" in expression else "i8"
+                (port / "shift_test.blood").write_text(
+                    f'namespace baport\ntest "case" {{ let v: {kind} = {expression}\n assert v == v }}\n'
+                )
+                run = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+                self.assertIn("passed=1" if passes else "failed=1", run.stdout + run.stderr)
+
+    def test_fixed_and_open_associated_types_share_one_operation(self):
+        source = r"""
+pub trait Fl: Copy { type Int: Copy + From<u8> + std::ops::Add<Output = Self::Int> + PartialOrd; fn bits(self) -> Self::Int; fn of(i: Self::Int) -> Self; } impl Fl for f32 { type Int = u32; fn bits(self) -> u32 { self.to_bits() } fn of(i: u32) -> f32 { f32::from_bits(i) } } impl Fl for f64 { type Int = u64; fn bits(self) -> u64 { self.to_bits() } fn of(i: u64) -> f64 { f64::from_bits(i) } }
+pub fn nx<F: Fl>(x: F) -> F { if x.bits() < F::Int::from(9u8) { F::of(x.bits() + F::Int::from(1u8)) } else { x } } pub fn mix<A: Fl, B: Fl<Int = u64>>(a: A, b: B) -> u64 { if a.bits() < A::Int::from(3u8) { b.bits() } else { b.bits() + B::Int::from(2u8) } }
+pub fn go(a: i32, b: i32) -> i32 { nx(a as f32).to_bits() as i32 ^ nx((b & 1) as f64) as i32 ^ mix(a as f32, b as f64) as i32 }
+"""
+        ports = set()
+        for _ in range(4):
+            with tempfile.TemporaryDirectory() as temporary:
+                report = self.translate(Path(temporary), source)
+                self.assertEqual([i["name"] for i in report["functions"] if i["todo"]], [])
+                ports.add((Path(temporary) / "port/module.blood").read_text())
+        self.assertEqual(len(ports), 1)

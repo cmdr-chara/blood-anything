@@ -701,6 +701,12 @@ pub fn image() {
     invert_case!(8, Rgba, u16, "u16", "u16", u16::MAX, [0, 32768, 65535, 66]);
     println!("}}");
 
+    // AArch64 with NEON compiles the variant that calls MulAdd.
+    if cfg!(target_arch = "aarch64") {
+        for ty in ["u32", "i32"] {
+            println!("impl BaTrait_num_traits_MulAdd<{ty}> for {ty} {{ fn mul_add(arg0: {ty}, arg1: {ty}, arg2: {ty}) -> {ty} {{ (arg0 * arg1) + arg2 }} }}");
+        }
+    }
     println!("test \"missing image numeric kernels\" {{");
     for (case, value) in [(0, 0u8), (1, 255), (2, 128)] {
         println!("    assert f32_from_primitive<u8>({value}u8).to_bits() == {}", (value as f32).to_bits());
@@ -714,14 +720,11 @@ pub fn image() {
     for value in [-0.0f64, 1.5, f64::MAX] {
         println!("    assert f32_from_primitive<f64>({}).to_bits() == {}", f64_expr(value), (value as f32).to_bits());
     }
-    // AArch64 with NEON compiles the fused variant, which stays a TODO.
-    if cfg!(target_arch = "x86_64") {
-        for (acc, a, b) in [(0u32, 3u32, 4u32), (u32::MAX - 20, 2, 10), (7, 0, u32::MAX)] {
-            println!("    assert multiply_accumulate<u32, u32>({acc}u32, {a}u32, {b}u32) == {}u32", acc.wrapping_add(a.wrapping_mul(b)));
-        }
-        for (acc, a, b) in [(-3i32, 3, -4), (9, -2, 5)] {
-            println!("    assert multiply_accumulate<i32, i32>({acc}, {a}, {b}) == {}", acc + a * b);
-        }
+    for (acc, a, b) in [(0u32, 3u32, 4u32), (u32::MAX - 20, 2, 10), (7, 0, u32::MAX)] {
+        println!("    assert multiply_accumulate({acc}u32, {a}u32, {b}u32) == {}u32", acc.wrapping_add(a.wrapping_mul(b)));
+    }
+    for (acc, a, b) in [(-3i32, 3, -4), (9, -2, 5)] {
+        println!("    assert multiply_accumulate({acc}i32, {a}i32, {b}i32) == {}", acc + a * b);
     }
     for (a, min, max) in [(0u32, 1, 9), (5, 1, 9), (20, 1, 9)] {
         println!("    assert clamp<u32>({a}u32, {min}u32, {max}u32) == {}u32", a.clamp(min, max));

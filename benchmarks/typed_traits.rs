@@ -8,6 +8,10 @@ mod parser {
     include!("parser_number.rs");
 }
 
+mod goldschmidt_original {
+    include!("libm_goldschmidt.rs");
+}
+
 include!("encoder_default_trait.rs");
 include!("pnm_header_trait.rs");
 use encoder_original::{CopiedImageEncoder, MethodSealedToImage};
@@ -440,6 +444,8 @@ pub fn libm_trait_defaults() {
         println!("    fn BITS() -> u32 {{ {bits}u32 }}");
         println!("    fn EPSILON() -> Self {{ {float}_from_bits({epsbits}{int}) }}");
         println!("    fn EXP_BIAS() -> u32 {{ {bias}u32 }}");
+        println!("    fn EXP_BITS() -> u32 {{ {}u32 }}", bits - sigbits - 1);
+        println!("    fn EXP_SAT() -> u32 {{ {expsat}u32 }}");
         println!("    fn EXP_MAX() -> i32 {{ {expmax} }}");
         println!("    fn EXP_MIN() -> i32 {{ {expmin} }}");
         println!("    fn EXP_MASK() -> {int} {{ {expmask}{int} }}");
@@ -494,17 +500,41 @@ pub fn libm_trait_defaults() {
             );
             println!("    }}");
         }
+        if int == "u32" {
+            println!("    fn int_MAX() -> u32 {{ 0xffff_ffffu32 }}");
+        } else {
+            println!("    fn int_MAX() -> u64 {{ 0xffff_ffff_ffff_ffffu64 }}");
+        }
+        println!("    fn int_ONE() -> {int} {{ 1{int} }}");
         println!("    fn int_ZERO() -> {int} {{ 0{int} }}");
         println!("    fn int_add_assign(mut x: {int}, move y: {int}) -> () {{ x += y }}");
         println!("    fn int_bitand(move x: {int}, move y: {int}) -> {int} {{ (x & y) }}");
         println!("    fn int_bitand_assign(mut x: {int}, move y: {int}) -> () {{ x &= y }}");
+        println!("    fn int_bitor(move x: {int}, move y: {int}) -> {int} {{ (x | y) }}");
         println!("    fn int_bitor_assign(mut x: {int}, move y: {int}) -> () {{ x |= y }}");
+        if int == "u32" {
+            println!("    fn int_cast_from__Self_as_math__support__float_traits__Float___Int(move x: u32) -> u32 {{ x }}");
+            println!("    fn int_cast_from_i32(x: i32) -> u32 {{ assert x >= 0; x.to_u32() }}");
+            println!("    fn int_cast_from_u32(x: u32) -> u32 {{ x }}");
+        } else {
+            println!("    fn int_cast_from__Self_as_math__support__float_traits__Float___Int(move x: u64) -> u32 {{ assert x <= 4294967295u64; x.to_u32() }}");
+            println!("    fn int_cast_from_i32(x: i32) -> u64 {{ assert x >= 0; x.to_u64() }}");
+            println!("    fn int_cast_from_u32(x: u32) -> u64 {{ x.to_u64() }}");
+        }
         println!("    fn int_eq(x: {int}, y: {int}) -> bool {{ (x == y) }}");
+        println!("    fn int_le(x: {int}, y: {int}) -> bool {{ (x <= y) }}");
+        println!("    fn int_leading_zeros(move x: {int}) -> u32 {{ {int}_leading_zeros(x) }}");
         println!("    fn int_ne(x: {int}, y: {int}) -> bool {{ (x != y) }}");
         println!("    fn int_not(move x: {int}) -> {int} {{ (~x) }}");
+        println!("    fn int_shl_assign_i32(mut x: {int}, y: i32) -> () {{ x <<= y.to_u32() }}");
+        println!("    fn int_shl_assign_u32(mut x: {int}, y: u32) -> () {{ x <<= y }}");
         println!("    fn int_shl_i32(move x: {int}, y: i32) -> {int} {{ x << y.to_u32() }}");
+        println!("    fn int_shl_u32(move x: {int}, y: u32) -> {int} {{ x << y }}");
+        println!("    fn int_shr_assign_i32(mut x: {int}, y: i32) -> () {{ x >>= y.to_u32() }}");
         println!("    fn int_shr_u32(move x: {int}, y: u32) -> {int} {{ x >> y }}");
         println!("    fn int_signed(move x: {int}) -> {signed} {{ x.to_{signed}() }}");
+        println!("    fn int_sub_assign(mut x: {int}, move y: {int}) -> () {{ x -= y }}");
+        println!("    fn int_wrapping_sub(move x: {int}, move y: {int}) -> {int} {{ {int}_wrapping_sub(x, y) }}");
         println!("    fn is_nan(this: {float}) -> bool {{ {float}_is_nan(this) }}");
         println!(
             "    fn is_sign_negative(this: {float}) -> bool {{ {float}_is_sign_negative(this) }}"
@@ -515,6 +545,14 @@ pub fn libm_trait_defaults() {
         println!("    fn to_bits(this: {float}) -> {int} {{ {float}_to_bits(this) }}");
         println!("}}");
     }
+    println!("impl BaTrait_math_support_int_traits_CastInto for u32 {{  }}");
+    println!("impl BaTrait_math_support_int_traits_CastFrom for u32 {{  }}");
+    println!("impl BaTrait_core_convert_From for u32 {{");
+    println!("    fn from_u8(x: u8) -> u32 {{ x.to_u32() }}");
+    println!("}}");
+    println!("impl BaTrait_core_fmt_LowerHex for u32 {{  }}");
+    println!("impl BaTrait_core_fmt_Binary for u32 {{  }}");
+    println!("impl BaTrait_core_fmt_Display for u32 {{  }}");
     println!("test \"libm float trait default methods\" {{");
     for bits in [
         0u32,
@@ -630,6 +668,179 @@ pub fn libm_trait_defaults() {
             "    assert to_bits_signed<u64, i64, f64>(f64.from_bits({bits})) == {}i64",
             Float::to_bits_signed(x)
         );
+    }
+    println!("}}");
+    println!("test \"libm direct float generic bodies\" {{");
+    for bits in [
+        0u32,
+        0x8000_0000,
+        1,
+        0x007f_ffff,
+        0x0080_0000,
+        0x3f80_0000,
+        0xbf80_0000,
+        0x7f7f_ffff,
+        0x7f80_0000,
+        0xff80_0000,
+        0x7fc0_0001,
+    ] {
+        let x = f32::from_bits(bits);
+        println!(
+            "    assert ex<u32, i32, f32>(f32.from_bits({bits})) == {}",
+            Float::ex(x)
+        );
+    }
+    for bits in [
+        0u64,
+        0x8000_0000_0000_0000,
+        1,
+        0x000f_ffff_ffff_ffff,
+        0x0010_0000_0000_0000,
+        0x3ff0_0000_0000_0000,
+        0xbff0_0000_0000_0000,
+        0x7fef_ffff_ffff_ffff,
+        0x7ff0_0000_0000_0000,
+        0xfff0_0000_0000_0000,
+        0x7ff8_0000_0000_0001,
+    ] {
+        let x = f64::from_bits(bits);
+        println!(
+            "    assert ex<u64, i64, f64>(f64.from_bits({bits})) == {}",
+            Float::ex(x)
+        );
+    }
+    for (negative, exponent, significand) in [
+        (false, 0, 0),
+        (true, 0, 1),
+        (false, 127, 0x0040_0000),
+        (true, 255, 0x007f_ffff),
+        (false, 300, 0xffff_ffff),
+    ] {
+        let expected = <f32 as Float>::from_parts(negative, exponent, significand).to_bits();
+        println!(
+            "    assert from_parts<u32, i32, f32, f32>({negative}, {exponent}u32, {significand}u32).to_bits() == {expected}"
+        );
+    }
+    for (negative, exponent, significand) in [
+        (false, 0, 0),
+        (true, 0, 1),
+        (false, 1023, 0x0008_0000_0000_0000),
+        (true, 2047, 0x000f_ffff_ffff_ffff),
+        (false, 4095, 0xffff_ffff_ffff_ffff),
+    ] {
+        let expected = <f64 as Float>::from_parts(negative, exponent, significand).to_bits();
+        println!(
+            "    assert from_parts<u64, i64, f64, f64>({negative}, {exponent}u32, {significand}u64).to_bits() == {expected}"
+        );
+    }
+    for (x, y) in [
+        (0x3f80_0000u32, 0x3f80_0000u32),
+        (0x4049_0fdb, 0x3fc9_0fdb),
+        (0xbf80_0000, 0x4049_0fdb),
+        (0x0000_0001, 0x3f80_0000),
+        (0x7f80_0000, 0x3f80_0000),
+        (0x3f80_0000, 0x0000_0000),
+        (0x7fc0_0001, 0x3f80_0000),
+    ] {
+        let (x, y) = (f32::from_bits(x), f32::from_bits(y));
+        let expected = libm::fmodf(x, y).to_bits();
+        println!(
+            "    assert fmod<u32, i32, f32, f32>(f32.from_bits({}), f32.from_bits({})).to_bits() == {expected}",
+            x.to_bits(),
+            y.to_bits()
+        );
+    }
+    for (x, y) in [
+        (0x3ff0_0000_0000_0000u64, 0x3ff0_0000_0000_0000u64),
+        (0x4009_21fb_5444_2d18, 0x3ff9_21fb_5444_2d18),
+        (0xbff0_0000_0000_0000, 0x4009_21fb_5444_2d18),
+        (0x0000_0000_0000_0001, 0x3ff0_0000_0000_0000),
+        (0x7ff0_0000_0000_0000, 0x3ff0_0000_0000_0000),
+        (0x3ff0_0000_0000_0000, 0x0000_0000_0000_0000),
+        (0x7ff8_0000_0000_0001, 0x3ff0_0000_0000_0000),
+    ] {
+        let (x, y) = (f64::from_bits(x), f64::from_bits(y));
+        let expected = libm::fmod(x, y).to_bits();
+        println!(
+            "    assert fmod<u64, i64, f64, f64>(f64.from_bits({}), f64.from_bits({})).to_bits() == {expected}",
+            x.to_bits(),
+            y.to_bits()
+        );
+    }
+    println!("}}");
+    println!("test \"libm direct rounding generic bodies\" {{");
+    for bits in [
+        0u32,
+        0x8000_0000,
+        0x3e88_0000,
+        0xbe88_0000,
+        0x3f00_0000,
+        0xbf00_0000,
+        0x3fc0_0000,
+        0xbfc0_0000,
+        0x4023_3333,
+        0xc023_3333,
+        0x4b00_0000,
+        0x7f80_0000,
+    ] {
+        let x = f32::from_bits(bits);
+        let rint = libm::rintf(x).to_bits();
+        let even = libm::roundevenf(x).to_bits();
+        println!("    let rr32_{bits} = rint_round<u32, i32, f32, f32>(f32.from_bits({bits}), Round.Nearest)");
+        println!("    assert rr32_{bits}.val.to_bits() == {rint} && rr32_{bits}.status.field0 == 0u8");
+        println!(
+            "    assert roundeven_impl<u32, i32, f32, f32>(f32.from_bits({bits})).to_bits() == {even}"
+        );
+    }
+    for bits in [
+        0u64,
+        0x8000_0000_0000_0000,
+        0x3fb1_0000_0000_0000,
+        0xbfb1_0000_0000_0000,
+        0x3fe0_0000_0000_0000,
+        0xbfe0_0000_0000_0000,
+        0x3ff8_0000_0000_0000,
+        0xbff8_0000_0000_0000,
+        0x4004_6666_6666_6666,
+        0xc004_6666_6666_6666,
+        0x4300_0000_0000_0000,
+        0x7ff0_0000_0000_0000,
+    ] {
+        let x = f64::from_bits(bits);
+        let rint = libm::rint(x).to_bits();
+        let even = libm::roundeven(x).to_bits();
+        println!("    let rr64_{bits} = rint_round<u64, i64, f64, f64>(f64.from_bits({bits}), Round.Nearest)");
+        println!("    assert rr64_{bits}.val.to_bits() == {rint} && rr64_{bits}.status.field0 == 0u8");
+        println!(
+            "    assert roundeven_impl<u64, i64, f64, f64>(f64.from_bits({bits})).to_bits() == {even}"
+        );
+    }
+    println!("}}");
+    println!("test \"libm hex constructors and goldschmidt\" {{");
+    for text in ["0x1p0", "-0x1.8p+1", "0x1.fffffep127", "0x1p-149"] {
+        println!(
+            "    assert hf32(\"{text}\").to_bits() == {}",
+            libm::support::hf32(text).to_bits()
+        );
+    }
+    for text in ["0x1p0", "-0x1.8p+1", "0x1.fffffffffffffp1023", "0x1p-1074"] {
+        println!(
+            "    assert hf64(\"{text}\").to_bits() == {}",
+            libm::support::hf64(text).to_bits()
+        );
+    }
+    for (case, (r, s, count, final_set)) in [
+        (0, (100_000u32, 200_000u32, 2, true)),
+        (1, (1, 1, 1, false)),
+        (2, (u32::MAX, 0x8000_0000, 3, true)),
+        (3, (0x4000_0000, 0x2000_0000, 0, true)),
+        (4, (0x1234_5678, 0x7654_3210, 4, false)),
+    ] {
+        let expected = goldschmidt_original::goldschmidt::<f32, u32>(r, s, count, final_set);
+        println!(
+            "    let gs{case} = goldschmidt<f32, u64, u32, i32, u32, u32>({r}u32, {s}u32, {count}u32, {final_set})"
+        );
+        println!("    assert gs{case}.0 == {}u32 && gs{case}.1 == {}u32", expected.0, expected.1);
     }
     println!("}}");
     println!("test \"libm integer lo_hi default\" {{");
@@ -1107,6 +1318,123 @@ pub fn json() {
             (&Map::new()).deserialize_ignored_any(trace),
         );
     }
+    println!("}}");
+}
+
+
+pub fn rust_generic_counting_sort() {
+    println!("impl BaTrait_std_convert_From for u8 {{\n    fn from_u8(x: u8) -> u8 {{ x }}\n}}");
+    println!("impl BaTrait_std_convert_Into for u8 {{\n    fn into_u64(x: u8) -> u64 {{ x.to_u64() }}\n}}");
+    println!("impl BaTrait_std_convert_From for u16 {{\n    fn from_u8(x: u8) -> u16 {{ x.to_u16() }}\n}}");
+    println!("impl BaTrait_std_convert_Into for u16 {{\n    fn into_u64(x: u16) -> u64 {{ x.to_u64() }}\n}}");
+    println!("test \"direct generic counting sort\" {{");
+    for (case, input, maxval) in [
+        (0, vec![4u8, 1, 3, 1, 0], 4usize),
+        (1, vec![120u8, 30, 60, 10, 20, 1], 120),
+    ] {
+        let mut data = input.clone();
+        the_algorithms_rust::sorting::generic_counting_sort(&mut data, maxval);
+        let blood: Vec<_> = input.iter().map(|x| format!("{x}u8")).collect();
+        println!("    let a{case}: [u8; {}] = [{}]", input.len(), blood.join(", "));
+        println!("    generic_counting_sort<u8>(mut a{case}, {maxval})");
+        for (index, expected) in data.iter().enumerate() {
+            println!("    assert a{case}[{index}] == {expected}u8");
+        }
+    }
+    for (case, input, maxval) in [(2, vec![600u16, 1, 500, 2, 600], 600usize)] {
+        let mut data = input.clone();
+        the_algorithms_rust::sorting::generic_counting_sort(&mut data, maxval);
+        let blood: Vec<_> = input.iter().map(|x| format!("{x}u16")).collect();
+        println!("    let a{case}: [u16; {}] = [{}]", input.len(), blood.join(", "));
+        println!("    generic_counting_sort<u16>(mut a{case}, {maxval})");
+        for (index, expected) in data.iter().enumerate() {
+            println!("    assert a{case}[{index}] == {expected}u16");
+        }
+    }
+    println!("}}");
+}
+
+pub fn imageproc_weighted_channel_sum() {
+    println!("impl BaTrait_std_convert_Into for u8 {{\n    fn into_f32(x: u8) -> f32 {{ x.to_f32() }}\n}}");
+    println!("impl BaTrait_definitions_Clamp for u8 {{\n    fn clamp_f32(x: f32) -> u8 {{ u8_clamp_5(x) }}\n}}");
+    println!("impl BaTrait_std_convert_Into for u16 {{\n    fn into_f32(x: u16) -> f32 {{ x.to_f32() }}\n}}");
+    println!("impl BaTrait_definitions_Clamp for u16 {{\n    fn clamp_f32(x: f32) -> u16 {{ u16_clamp_2(x) }}\n}}");
+    println!("test \"direct generic weighted channel sum\" {{");
+    for (left, right, lw, rw) in [(10u8, 20u8, 0.5f32, 0.5f32), (150, 150, 1.8, 0.8), (0, 255, 0.0, 1.0)] {
+        let expected: u8 = imageproc::definitions::Clamp::clamp(<u8 as Into<f32>>::into(left) * lw + <u8 as Into<f32>>::into(right) * rw);
+        println!("    assert weighted_channel_sum<u8>({left}u8, {right}u8, {lw:?}f32, {rw:?}f32) == {expected}u8");
+    }
+    for (left, right, lw, rw) in [(10u16, 20u16, 0.5f32, 0.5f32), (60000, 60000, 1.8, 0.8), (0, 65535, 0.0, 1.0)] {
+        let expected: u16 = imageproc::definitions::Clamp::clamp(<u16 as Into<f32>>::into(left) * lw + <u16 as Into<f32>>::into(right) * rw);
+        println!("    assert weighted_channel_sum<u16>({left}u16, {right}u16, {lw:?}f32, {rw:?}f32) == {expected}u16");
+    }
+    println!("}}");
+}
+
+pub fn image_direct_generic_blend() {
+    for ty in ["u8", "u16"] {
+        println!("impl BaTrait_primitive_sealed_NearestFrom for {ty} {{");
+        println!("    fn clamp_nearest_from_f32(x: f32) -> {ty} {{ {ty}_clamp_nearest_from(x) }}");
+        println!("    fn nearest_from_f32(x: f32) -> {ty} {{ {ty}_nearest_from(x) }}");
+        println!("}}");
+        println!("impl BaTrait_num_traits_Zero for {ty} {{\n    fn is_zero(x: {ty}) -> bool {{ x == 0{ty} }}\n}}");
+    }
+    println!("test \"direct generic image blend\" {{");
+    for (case, bgv, fgv) in [
+        (0, [100u8, 128], [200u8, 128]),
+        (1, [0u8, 0], [255, 0]),
+        (2, [20u8, 200], [250, 255]),
+    ] {
+        let mut bg = image::LumaA(bgv);
+        let fg = image::LumaA(fgv);
+        image::Pixel::blend(&mut bg, &fg);
+        let bi: Vec<_> = bgv.iter().map(|x| format!("{x}u8")).collect();
+        let fi: Vec<_> = fgv.iter().map(|x| format!("{x}u8")).collect();
+        println!("    let la{case} = LumaA<u8> {{ field0: [{}] }}", bi.join(", "));
+        println!("    color__LumaA_T__blend_2<u8>(mut la{case}, LumaA<u8> {{ field0: [{}] }})", fi.join(", "));
+        println!("    assert la{case}.field0[0] == {}u8 && la{case}.field0[1] == {}u8", bg.0[0], bg.0[1]);
+    }
+    for (case, bgv, fgv) in [
+        (3, [100u8, 255, 0, 128], [200, 100, 255, 128]),
+        (4, [0u8, 0, 0, 0], [255, 255, 255, 0]),
+        (5, [20u8, 30, 40, 200], [250, 200, 100, 255]),
+    ] {
+        let mut bg = image::Rgba(bgv);
+        let fg = image::Rgba(fgv);
+        image::Pixel::blend(&mut bg, &fg);
+        let bi: Vec<_> = bgv.iter().map(|x| format!("{x}u8")).collect();
+        let fi: Vec<_> = fgv.iter().map(|x| format!("{x}u8")).collect();
+        println!("    let ra{case} = Rgba<u8> {{ field0: [{}] }}", bi.join(", "));
+        println!("    color__Rgba_T__blend_2<u8>(mut ra{case}, Rgba<u8> {{ field0: [{}] }})", fi.join(", "));
+        println!("    assert ra{case}.field0[0] == {}u8 && ra{case}.field0[1] == {}u8 && ra{case}.field0[2] == {}u8 && ra{case}.field0[3] == {}u8", bg.0[0], bg.0[1], bg.0[2], bg.0[3]);
+    }
+    for (case, bgv, fgv) in [(6, [1000u16, 32768], [60000u16, 32768])] {
+        let mut bg = image::LumaA(bgv);
+        let fg = image::LumaA(fgv);
+        image::Pixel::blend(&mut bg, &fg);
+        let bi: Vec<_> = bgv.iter().map(|x| format!("{x}u16")).collect();
+        let fi: Vec<_> = fgv.iter().map(|x| format!("{x}u16")).collect();
+        println!("    let lb{case} = LumaA<u16> {{ field0: [{}] }}", bi.join(", "));
+        println!("    color__LumaA_T__blend_2<u16>(mut lb{case}, LumaA<u16> {{ field0: [{}] }})", fi.join(", "));
+        println!("    assert lb{case}.field0[0] == {}u16 && lb{case}.field0[1] == {}u16", bg.0[0], bg.0[1]);
+    }
+    println!("}}");
+    println!("test \"direct generic image accumulator store\" {{");
+    for (value, weight) in [(200.0f32, 0.5f32), (-2.0, 1.0), (700.0, 1.0), (12.75, 2.0)] {
+        println!("    assert f32_to_store<u8>({value:?}f32, {weight:?}f32) == {}u8", <u8 as crate::typed_floats::original::NearestFrom<f32>>::clamp_nearest_from(value * weight));
+        println!("    assert f32_to_store<u16>({value:?}f32, {weight:?}f32) == {}u16", <u16 as crate::typed_floats::original::NearestFrom<f32>>::clamp_nearest_from(value * weight));
+    }
+    println!("}}");
+}
+
+pub fn json_direct_generic_option_from() {
+    println!("impl BaTrait_core_convert_Into for bool {{\n    fn into_value__Value(x: bool) -> Value {{ Value.Bool {{ field0: x }} }}\n}}");
+    println!("impl BaTrait_core_convert_Into for u64 {{\n    fn into_value__Value(x: u64) -> Value {{ Value.Number {{ field0: number__Number_from_5(x) }} }}\n}}");
+    println!("test \"direct generic Value from Option\" {{");
+    println!("    assert match value__Value_from_23<bool>(.Some(true)) {{ .Bool {{ field0: x }} => x == true, _ => false }}");
+    println!("    assert match value__Value_from_23<bool>(.None) {{ .Null => true, _ => false }}");
+    println!("    assert match value__Value_from_23<u64>(.Some(7)) {{ .Number {{ field0: x }} => match number__Number_as_u64(x) {{ .Some(v) => v == 7, _ => false }}, _ => false }}");
+    println!("    assert match value__Value_from_23<u64>(.None) {{ .Null => true, _ => false }}");
     println!("}}");
 }
 

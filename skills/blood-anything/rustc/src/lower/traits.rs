@@ -229,9 +229,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         let method = self.check.type_dependent_def_id(e.hir_id)?;
         let receiver_ty = self.check.expr_ty(receiver);
         let tr = self.bound_trait(method, receiver_ty).or_else(|| {
-            self.tcx
-                .trait_of_assoc(method)
-                .filter(|_| self.projected_receiver(receiver_ty))
+            let tr = self.tcx.trait_of_assoc(method)?;
+            let parents = self.tcx.generics_of(tr).count();
+            let projected_trait_argument = self
+                .check
+                .node_args(e.hir_id)
+                .iter()
+                .take(parents)
+                .filter_map(|arg| arg.as_type())
+                .any(|ty| {
+                    ty.walk()
+                        .filter_map(|arg| arg.as_type())
+                        .any(|part| self.projected_receiver(part))
+                });
+            (self.projected_receiver(receiver_ty) || projected_trait_argument).then_some(tr)
         })?;
         if let ty::Param(param) = receiver_ty.peel_refs().kind() {
             let path = self.tcx.def_path_str(tr);
@@ -272,8 +283,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &[&'tcx Expr<'tcx>],
         capture: bool,
     ) -> Code {
+        self.call_operation_with_site(e, tr, method, args, capture, None)
+    }
+
+    pub(super) fn call_operation_with_site(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        tr: DefId,
+        method: DefId,
+        args: &[&'tcx Expr<'tcx>],
+        capture: bool,
+        site_override: Option<ty::GenericArgsRef<'tcx>>,
+    ) -> Code {
         let tcx = self.tcx;
-        let site = self.check.node_args(e.hir_id);
+        let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
         let mut owner = tr;
         let mut projection = None;
         let mut projection_parameter = None;
@@ -310,6 +333,44 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let parents = tcx.generics_of(tr).count();
+        if projection.is_none() {
+            let function = &self.program.functions[&self.key];
+            let site_types = site.iter().take(parents).filter_map(|arg| arg.as_type());
+            'site_args: for arg in site_types {
+                for part in arg.walk().filter_map(|arg| arg.as_type()) {
+                    let ty::Alias(_, alias) = part.peel_refs().kind() else {
+                        continue;
+                    };
+                    let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+                        continue;
+                    };
+                    let ty::Param(param) = alias.args.type_at(0).kind() else {
+                        continue;
+                    };
+                    let outer = tcx.parent(assoc);
+                    if tcx.def_kind(outer) != hir::def::DefKind::Trait
+                        || !function.traits.contains(&(outer, param.index))
+                    {
+                        continue;
+                    }
+                    let name = projection_name(tcx, param.name, assoc);
+                    if !function.projections.contains(&name) {
+                        continue;
+                    }
+                    projection_type = Some(part.peel_refs());
+                    projection_outer_type = Some(alias.args.type_at(0));
+                    owner = outer;
+                    projection = Some(assoc);
+                    projection_parameter = Some(projection_name(tcx, "Self", assoc));
+                    projection_implementor = Some(if param.name == rustc_span::kw::SelfUpper {
+                        "BaSelf".into()
+                    } else {
+                        ident(param.name)
+                    });
+                    break 'site_args;
+                }
+            }
+        }
         if site
             .iter()
             .skip(parents)
@@ -375,6 +436,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             .iter()
             .find_map(|arg| arg.as_type())
             .map(|ty| ty.peel_refs());
+        let implementor_is_contextual_self = implementor.is_some_and(|implementor| {
+            projection_type.is_none()
+                || projection_type.is_some_and(|projection| projection == implementor)
+                || projection_outer_type.is_some_and(|outer| outer.peel_refs() == implementor)
+        });
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
         let normalize = |ty: Ty<'tcx>| {
             tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
@@ -392,11 +458,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             None
         };
+        // Keep an associated type symbolic when this caller fixes it to a
+        // concrete type: other callers of the same operation may not.
+        let operand_type = |ty: Ty<'tcx>| {
+            let normal = normalize(ty);
+            if owner_projection(ty).is_some() && !normal.has_non_region_param() {
+                ty
+            } else {
+                normal
+            }
+        };
         for (index, (&arg, &raw_ty)) in args.iter().zip(sig.inputs()).enumerate() {
-            let ty = normalize(raw_ty);
+            let ty = operand_type(raw_ty);
             let place = matches!(arg.kind, E::Path(_) | E::Field(..));
             let value = lowered[index].clone().unwrap();
-            let self_input = implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
+            let self_input = implementor_is_contextual_self
+                && implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
             let mapped = if let Some(projection) = owner_projection(ty) {
                 projection
             } else if projection_outer_type.is_some_and(|outer| ty.peel_refs() == outer) {
@@ -430,8 +507,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             values.push(format!("{mode}{value}"));
         }
         let output = |ty: Ty<'tcx>| {
-            let ty = normalize(ty);
-            let self_output = implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
+            let ty = operand_type(ty);
+            let self_output = implementor_is_contextual_self
+                && implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
             if let Some(projection) = owner_projection(ty) {
                 Ok(projection)
             } else if projection_outer_type.is_some_and(|outer| ty.peel_refs() == outer) {
@@ -479,7 +557,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             .iter()
             .take(parents)
             .skip(1)
-            .filter(|arg| projection.is_some() && arg.as_type() != receiver);
+            .filter(|arg| arg.as_type() != receiver);
         let suffix: String = operands
             .chain(site.iter().skip(parents))
             .filter(|arg| arg.as_region().is_none())

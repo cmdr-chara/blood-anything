@@ -5284,6 +5284,7 @@ fn main() {
             println!("}}");
             typed_searches::imageproc();
             typed_traits::imageproc_trait_defaults();
+            typed_traits::imageproc_weighted_channel_sum();
             typed_missing::imageproc();
             typed_external::imageproc();
             for (x, y, w, h) in [(0, 0, 1, 1), (-4, 2, 5, 7), (3, -3, 8, 1)] {
@@ -5327,6 +5328,7 @@ fn main() {
             subimage_projection_snapshots();
             typed_errors::image_errors::compare();
             typed_traits::image();
+            typed_traits::image_direct_generic_blend();
             typed_traits::image_trait_defaults();
             animation_nonzero_snapshots();
             typed_floats::image();
@@ -5344,6 +5346,7 @@ fn main() {
         Some("Rust") => {
             typed_external::rust();
             typed_missing::rust();
+            typed_traits::rust_generic_counting_sort();
             typed_floats::algorithms();
             typed_kernels::algorithms();
             typed_searches::algorithms();
@@ -5464,6 +5467,7 @@ fn main() {
             typed_errors::json_errors::compare();
             typed_values::compare();
             typed_traits::json();
+            typed_traits::json_direct_generic_option_from();
             typed_floats::json();
             typed_kernels::json();
             typed_patterns::json();

@@ -87,9 +87,12 @@ pub fn for_outer(x: u32) -> u32 {
     }
     x
 }
-pub fn custom_unreachable(x: u32) -> u32 {
+fn custom_unreachable(x: u32) -> u32 {
     if x == 0 { unreachable!("custom") }
     x
+}
+pub fn custom_valid(x: u32) -> u32 {
+    if x == 0 { 1 } else { custom_unreachable(x) }
 }
 """)
             port = root / "port"
@@ -108,12 +111,12 @@ pub fn custom_unreachable(x: u32) -> u32 {
                 "nonzero_ratio",
                 "redundant_label",
                 "unreachable_arm",
+                "custom_unreachable",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
-            self.assertEqual(report["verified_samples"], 112)
+            self.assertEqual(report["verified_samples"], 128)
             self.assertIsNotNone(items["nested_outer"]["todo"])
             self.assertIsNotNone(items["for_outer"]["todo"])
-            self.assertIsNotNone(items["custom_unreachable"]["todo"])
     def test_reassigned_shared_slice_can_return_none(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

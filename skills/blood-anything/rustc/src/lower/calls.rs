@@ -802,7 +802,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut names = Vec::new();
             for (index, arg) in args.iter().enumerate() {
                 let ty = self.check.expr_ty_adjusted(arg);
-                if !ty.is_primitive() || ty != self.check.expr_ty(arg) {
+                if !(ty.is_primitive() || self.program.types.is_copy(ty))
+                    || ty != self.check.expr_ty(arg)
+                {
                     return Err("non-scalar closure argument".into());
                 }
                 let name =
@@ -1144,26 +1146,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         // the formatting itself reads through a shared reference, and the
         // payload is outside the supported ABI, so diverging afterwards is
         // exact.
-        if tcx.def_path_str(id).as_str() == "core::panicking::panic_display"
-            && let [message] = args
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::panicking::panic_display" | "std::rt::panic_display"
+        ) && let [message] = args
         {
             let mut value = message;
             while let E::AddrOf(_, _, inner) = value.kind {
                 value = inner;
             }
+            if !matches!(
+                self.check.expr_ty_adjusted(value).peel_refs().kind(),
+                ty::Str
+            ) {
+                return Err("panic display payload".into());
+            }
             let name = self.unique_local(format!("baPanicDisp{}", e.hir_id.local_id.as_u32()));
-            let target = self.check.expr_ty_adjusted(e);
             let mut lines = vec![format!("let {name} = {}", self.expr(value)?)];
             lines.push("assert false".into());
-            if !target.is_unit() {
-                let Some(dummy) = scalar_default(target)
-                    .map(str::to_string)
-                    .or_else(|| self.plain_default(target))
-                else {
-                    return Err("panic in non-scalar position".into());
-                };
-                lines.push(dummy);
-            }
             return Ok(block(&lines));
         }
         // Formatting primitive scalars or text reads has no observable
@@ -1194,7 +1194,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let ty::FnDef(make, _) = *self.check.expr_ty(constructor).kind()
             && !make.is_local()
             && tcx.crate_name(make.krate).as_str() == "core"
-            && tcx.item_name(make).as_str() == "from_str"
+            && matches!(
+                tcx.item_name(make).as_str(),
+                "from_str" | "from_str_nonconst"
+            )
             && let E::Lit(lit) = literal.kind
             && matches!(lit.node, LitKind::Str(..))
         {
@@ -1523,16 +1526,56 @@ impl<'tcx> Lower<'_, 'tcx> {
             && matches!(tcx.def_kind(enclosing), DefKind::Trait)
             && tcx.trait_of_assoc(id) == Some(enclosing)
         {
-            return self.call_operation(e, enclosing, id, &args.iter().collect::<Vec<_>>(), false);
+            return self.call_operation_with_site(
+                e,
+                enclosing,
+                id,
+                &args.iter().collect::<Vec<_>>(),
+                false,
+                Some(generic_args.skip_binder()),
+            );
         }
         if self.key.args.is_none()
             && let Some(owner) = tcx.trait_of_assoc(id)
-            && self.program.functions[&self.key]
+        {
+            let direct = self.program.functions[&self.key]
                 .traits
                 .iter()
-                .any(|&(candidate, _)| candidate == owner)
-        {
-            return self.call_operation(e, owner, id, &args.iter().collect::<Vec<_>>(), false);
+                .any(|&(candidate, _)| candidate == owner);
+            let projected = generic_args
+                .skip_binder()
+                .iter()
+                .filter_map(|arg| arg.as_type())
+                .flat_map(|ty| {
+                    ty.walk()
+                        .filter_map(|arg| arg.as_type())
+                        .collect::<Vec<_>>()
+                })
+                .any(|ty| {
+                    let ty::Alias(_, alias) = ty.peel_refs().kind() else {
+                        return false;
+                    };
+                    let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+                        return false;
+                    };
+                    let ty::Param(param) = alias.args.type_at(0).kind() else {
+                        return false;
+                    };
+                    let outer = tcx.parent(assoc);
+                    self.program.functions[&self.key]
+                        .traits
+                        .contains(&(outer, param.index))
+                });
+            if direct || projected {
+                return self.call_operation_with_site(
+                    e,
+                    owner,
+                    id,
+                    &args.iter().collect::<Vec<_>>(),
+                    false,
+                    Some(generic_args.skip_binder()),
+                );
+            }
         }
         let (target, types) = self.resolved(id, generic_args.skip_binder());
         self.invoke_instantiated(

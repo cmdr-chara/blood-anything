@@ -146,6 +146,12 @@ cp benchmarks/typed_floats.rs benchmarks/typed_kernels.rs "$probe/src/"
 for f in rem_pio2 rem_pio2_large rem_pio2f; do
   sed '/^#!\[allow(unused_unsafe)\]/d; s/^pub(crate) fn/pub fn/' "$src/libm/libm/src/math/$f.rs" > "$probe/src/$f.rs"
 done
+{
+  echo 'use libm::support::{DInt, HInt};'
+  echo 'pub trait SqrtHelper {}'
+  echo 'impl SqrtHelper for f32 {}'
+  sed -n '236,286p' "$src/libm/libm/src/math/generic/sqrt.rs" | sed 's/^fn /pub fn /'
+} > "$probe/src/libm_goldschmidt.rs"
 for f in ceil floor trunc; do
   {
     echo "pub mod ${f}_original {"

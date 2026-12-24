@@ -3467,7 +3467,7 @@ fn inverted(n: i32) -> i32 { n.clamp(5, 2) }
 """)
         port = self.root / "port"
         report, _ = self.translate(source, port, "--verify", "--edges")
-        self.assertEqual(report["translated"], 5)
+        self.assertEqual(report["translated"], 6)
         self.assertCountEqual(report["verified_symbols"], ["scale", "shifted", "ordered"])
         self.assertEqual(report["verified_samples"], 96)
         (port / "clamp_test.blood").write_text("""namespace baport

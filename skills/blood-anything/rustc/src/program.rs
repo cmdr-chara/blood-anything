@@ -854,7 +854,10 @@ impl<'tcx> Function<'tcx> {
                     .iter()
                     .skip(1)
                     .any(|arg| match arg.as_type() {
-                        Some(ty) => !matches!(ty.kind(), ty::Param(p) if p.index == param.index),
+                        Some(ty) => {
+                            ty.has_non_region_param()
+                                && !matches!(ty.kind(), ty::Param(p) if p.index == param.index)
+                        }
                         None => arg.as_region().is_none(),
                     })
                 || tcx.is_lang_item(owner, crate::LangItem::Iterator)
@@ -1234,19 +1237,29 @@ fn primitive_operation_body(operator: &str, arg_count: usize, input_types: &[Str
     if arg_count == 1 {
         return format!("({operator}arg0)");
     }
-    let rhs = if matches!(operator, "<<" | ">>" | "<<=" | ">>=")
-        && input_types.len() == 2
-        && input_types[0] != input_types[1]
-    {
+    let shift = matches!(operator, "<<" | ">>" | "<<=" | ">>=");
+    let converted = shift && input_types.len() == 2 && input_types[0] != input_types[1];
+    let rhs = if converted {
         format!("arg1.to_{}()", input_types[0])
     } else {
         "arg1".into()
     };
-    if operator.ends_with('=') {
+    let operation = if operator.ends_with('=') {
         format!("arg0 {operator} {rhs}")
     } else {
         format!("(arg0 {operator} {rhs})")
+    };
+    if !converted {
+        return operation;
     }
+    // The conversion can wrap a count that Rust rejects.
+    let width = input_types[0].trim_start_matches(|c: char| !c.is_ascii_digit());
+    let lower = if input_types[1].starts_with('i') {
+        "assert arg1 >= 0; "
+    } else {
+        ""
+    };
+    format!("{lower}assert arg1 < {width}; {operation}")
 }
 
 fn constant_value<'tcx>(
@@ -1576,7 +1589,13 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         }
     }
     let mut traits = BTreeMap::<String, (DefId, BTreeMap<String, Operation>)>::new();
-    for f in program.functions.values().filter(|f| f.todo.is_none()) {
+    let mut users: Vec<_> = program
+        .functions
+        .values()
+        .filter(|f| f.todo.is_none())
+        .collect();
+    users.sort_by(|a, b| a.name.cmp(&b.name));
+    for f in users {
         for &(id, _) in &f.traits {
             traits
                 .entry(trait_name(tcx, id))
@@ -1711,6 +1730,12 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                             concrete_operation_type(ty, tcx, &associated, &arguments, implementor)
                         })
                         .collect();
+                    // A primitive only implements the operator for its own type.
+                    if concrete_inputs.iter().any(|ty| ty != implementor)
+                        && !matches!(operator, "<<" | ">>" | "<<=" | ">>=")
+                    {
+                        continue 'implementors;
+                    }
                     let params: Vec<String> = input_types
                         .iter()
                         .enumerate()
@@ -1753,6 +1778,15 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 }
             }
         }
+        let mut implementation_count = HashMap::<_, usize>::new();
+        for &imp in &local_impls {
+            let implementor_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            if !wide_int(implementor_ty)
+                && let Ok(implementor) = program.types.blood(implementor_ty)
+            {
+                *implementation_count.entry(implementor).or_insert(0) += 1;
+            }
+        }
         for imp in local_impls {
             let implementor_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
             if wide_int(implementor_ty) {
@@ -1762,6 +1796,14 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 Ok(ty) => ty,
                 Err(_) => continue,
             };
+            // usize/isize erase to u64/i64 in Blood. Two different Rust impls
+            // can therefore collide in the erased trait. Blood has no witness
+            // that can represent both, so keep neither rather than choosing a
+            // possibly wrong one; a test or downstream crate can still supply
+            // the exact witness for the single instantiation it exercises.
+            if implementation_count.get(&implementor).copied().unwrap_or(0) != 1 {
+                continue;
+            }
             let mut arguments = Vec::new();
             let mut supported = true;
             for &item in &associated {
