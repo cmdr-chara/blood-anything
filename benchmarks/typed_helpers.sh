@@ -30,6 +30,18 @@ done
   sed -n '/^enum TransformationClass {/,/^}/p; /^pub struct Projection {/,/^}/p; /^impl Mul<Projection> for Projection/,/^}/p' "$src"/imageproc/src/geometric_transformations.rs | sed 's/^enum/pub enum/; s/^    \([a-z]*: .*,\)$/    pub \1/'
   echo 'use std::ops::Range;'
   sed -n '/^fn start_positions(/,/^}/p' "$src"/imageproc/src/haar.rs
+  sed -n '/^fn index(/,/^}/p' "$src"/Rust/src/big_integer/fast_factorial.rs
+  sed -n '/^fn floor(/,/^}/p' "$src"/Rust/src/math/trial_division.rs
+  sed -n '/^fn dp_fits_u64(/,/^}/p' "$src"/imageproc/src/seam_carving.rs
+  echo 'impl Projection {'
+  sed -n '/^    fn map_projective(/,/^    }/p; /^    fn map_affine(/,/^    }/p; /^    fn map_translation(/,/^    }/p' "$src"/imageproc/src/geometric_transformations.rs
+  echo '}'
+  sed -n '/^impl Mul<(f32, f32)> for Projection/,/^}/p' "$src"/imageproc/src/geometric_transformations.rs
+  sed -n '/^pub struct HogSpec {/,/^}/p' "$src"/imageproc/src/hog.rs | sed 's/^    \([a-z_]*: .*,\)$/    pub \1/'
+  sed -n '/^pub struct HogOptions {/,/^}/p' "$src"/imageproc/src/hog.rs
+  echo 'impl HogSpec {'
+  sed -n '/^    pub fn descriptor_length(/,/^    }/p; /^    fn block_descriptor_length(/,/^    }/p; /^    fn block_grid_lengths(/,/^    }/p' "$src"/imageproc/src/hog.rs | sed 's/^    fn/    pub fn/'
+  echo '}'
   sed -n '/^pub fn checked_binomial(/,/^}/p' "$src"/itertools/src/adaptors/mod.rs
   sed -n '/^impl PartialEq for N {/,/^}/p' "$src"/json/src/number.rs
   alg="$src"/Rust/src
@@ -73,6 +85,8 @@ sed '/^#\[cfg(test)\]/,$d; /^\/\/!/d' "$src/Rust/src/backtracking/sudoku.rs" > "
 sed -n '/^pub enum ArbitraryTuplType {/,/^}/p; /^impl ArbitraryTuplType {/,/^}/p' "$src/image/src/codecs/pnm/header.rs" >> "$probe/src/main.rs"
 sed -n '/^pub fn binary_count_trailing_zeros_bitwise(/,/^}/p' "$src"/Rust/src/bit_manipulation/binary_count_trailing_zeros.rs >> "$probe/src/main.rs"
 sed -n '/^fn initialize_z_array_from_previous_match(/,/^}/p' "$src"/Rust/src/string/z_algorithm.rs >> "$probe/src/main.rs"
+sed -n '/^const MOD:/p; /^const RADIX:/p; /^fn compute_hash(/,/^}/p; /^fn update_hash(/,/^}/p' "$src"/Rust/src/string/rabin_karp.rs >> "$probe/src/main.rs"
+sed -n '165,197p' "$src/itertools/src/duplicates_impl.rs" >> "$probe/src/main.rs"
 alg="$src/Rust/src"
 {
   echo '#[derive(Copy, Clone, PartialEq, Eq, Debug)]'
@@ -153,6 +167,12 @@ json="$src/json/src"
   echo 'impl ImageInfo {'
   sed -n '/^    fn total_bytes_buffer(/,/^    }/p' "$img/codecs/tiff.rs"
   echo '}'
+{
+  sed -n '123,127p; 134,143p; 169,181p' "$src/image/src/codecs/hdr/encoder.rs"
+  sed -n '26,30p; 628,641p' "$src/image/src/codecs/pnm/encoder.rs"
+  echo '}'
+  sed -n '682,692p' "$src/image/src/codecs/pnm/encoder.rs"
+} >> "$probe/src/main.rs"
   sed -n '/^pub struct Rect {/,/^}/p' "$img/math/rect.rs"
   echo 'impl Rect {'
   sed -n '/^    fn is_in_bounds(/,/^    }/p' "$img/math/rect.rs"
@@ -230,6 +250,16 @@ sed -n '/^const fn u128_ilog2(/,/^}/p' "$math/support/hex_float.rs" >> "$probe/s
     "$math/support/float_traits.rs"
 } >> "$probe/src/main.rs"
 sed -n '/^const fn decode_hex_val_slow(/,/^}/p' "$src"/json/src/read.rs >> "$probe/src/main.rs"
+{
+  sed -n '166,181p' "$src/json/src/read.rs"
+  echo "impl<'a> SliceRead<'a> {"
+  sed -n '438,446p; 510,516p; 595,598p; 610,612p; 572,582p; 585,593p' "$src/json/src/read.rs" | sed 's/Result<Option<u8>>/serde_json::Result<Option<u8>>/'
+  echo '}'
+  echo "impl<'a> StrRead<'a> {"
+  sed -n '704,711p; 757,760p; 770,772p; 748,750p; 753,755p' "$src/json/src/read.rs" | sed 's/Result<Option<u8>>/serde_json::Result<Option<u8>>/'
+  echo '}'
+  sed -n '901,903p' "$src/json/src/read.rs"
+} >> "$probe/src/main.rs"
 {
   sed -n '/^const ALPHABET_LENGTH:/p; /^fn shift_char(/,/^}/p' "$alg/ciphers/caesar.rs"
   sed -n '/^const ALPHABET_LEN:/p; /^fn shift_char(/,/^}/p' "$alg/ciphers/gronsfeld.rs" | sed 's/fn shift_char/fn shift_char_2/'

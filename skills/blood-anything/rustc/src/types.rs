@@ -17,6 +17,10 @@ pub fn shared_str(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
 }
 
+pub fn shared_slice(ty: Ty<'_>) -> bool {
+    matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if matches!(inner.kind(), ty::Slice(element) if !element.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))))
+}
+
 pub fn array_len<'tcx>(tcx: TyCtxt<'tcx>, size: ty::Const<'tcx>) -> Option<u64> {
     if size.has_non_region_param() {
         return None;
@@ -157,6 +161,22 @@ impl<'tcx> Types<'tcx> {
                         .any(|t| t.ty_adt_def() == Some(*def))
                 })
         })
+    }
+
+    // A shared slice is already a Blood view. Other immutable Copy data can
+    // leave its original scope as a value snapshot without changing what safe
+    // Rust code can observe.
+    pub fn snapshot_ref(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() else {
+            return false;
+        };
+        if inner.is_str() || matches!(inner.kind(), ty::Slice(_)) {
+            return shared_str(ty) || shared_slice(ty);
+        }
+        !inner
+            .walk()
+            .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
+            && self.is_copy(*inner)
     }
 
     // Static string literals can outlive any caller. Other references,
@@ -490,7 +510,18 @@ impl<'tcx> Types<'tcx> {
         } else {
             format!("{name}<{}>", params.join(", "))
         };
-        let derive = if self.is_copy(tcx.type_of(id).instantiate_identity().skip_normalization()) {
+        let text_snapshot_struct = def.is_struct()
+            && def.variants().iter().all(|variant| variant.ctor.is_none())
+            && def.all_fields().any(|field| {
+                shared_str(
+                    tcx.type_of(field.did)
+                        .instantiate_identity()
+                        .skip_normalization(),
+                )
+            });
+        let derive = if self.is_copy(tcx.type_of(id).instantiate_identity().skip_normalization())
+            && !text_snapshot_struct
+        {
             "@derive(Copy)\n"
         } else {
             ""
@@ -508,10 +539,11 @@ impl<'tcx> Types<'tcx> {
                 if ty
                     .walk()
                     .any(|arg| arg.as_type().is_some_and(|t| t.is_ref()))
-                    && !(derive.is_empty()
-                        && def.is_struct()
-                        && variant.ctor.is_none()
-                        && shared_str(ty))
+                    && !(shared_slice(ty)
+                        || (derive.is_empty()
+                            && def.is_struct()
+                            && variant.ctor.is_none()
+                            && shared_str(ty)))
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }

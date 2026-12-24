@@ -21,7 +21,13 @@ fn size_hints() {
     fn literal((lower, upper): SizeHint) -> String {
         format!("({lower}, Option<u64>.{upper:?})")
     }
-    let cases = [(0, None), (0, Some(0)), (1, Some(3)), (4, None), (usize::MAX, Some(usize::MAX))];
+    let cases = [
+        (0, None),
+        (0, Some(0)),
+        (1, Some(3)),
+        (4, None),
+        (usize::MAX, Some(usize::MAX)),
+    ];
     for (i, left) in cases.into_iter().enumerate() {
         println!("test \"Size hint {i}\" {{");
         println!("    let a: (u64, Option<u64>) = {}", literal(left));
@@ -32,14 +38,30 @@ fn size_hints() {
                 ("mul", size_hint::mul(left, right)),
                 ("min_2", size_hint::min(left, right)),
                 ("max_2", size_hint::max(left, right)),
-                ("merge_join__MergeFuncLR_F__std__cmp__Ordering__size_hint<i32, i32, i32>", merge_hint_1(left, right)),
-                ("merge_join__MergeFuncLR_F__bool__size_hint<i32, i32, i32>", merge_hint_2(left, right)),
+                (
+                    "merge_join__MergeFuncLR_F__std__cmp__Ordering__size_hint<i32, i32, i32>",
+                    merge_hint_1(left, right),
+                ),
+                (
+                    "merge_join__MergeFuncLR_F__bool__size_hint<i32, i32, i32>",
+                    merge_hint_2(left, right),
+                ),
                 ("F_size_hint<i32, i32>", merge_hint_3(left, right)),
-                ("merge_join__MergeLte_size_hint<i32>", merge_hint_4(left, right)),
+                (
+                    "merge_join__MergeLte_size_hint<i32>",
+                    merge_hint_4(left, right),
+                ),
                 ("add_scalar", size_hint::add_scalar(left, right.0)),
                 ("sub_scalar", size_hint::sub_scalar(left, right.0)),
-            ].into_iter().enumerate() {
-                let arg = if name.ends_with("_scalar") { format!("b{j}.0") } else { format!("b{j}") };
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let arg = if name.ends_with("_scalar") {
+                    format!("b{j}.0")
+                } else {
+                    format!("b{j}")
+                };
                 let result = format!("hint{j}_{k}");
                 println!("    let {result} = {name}(a, {arg})");
                 println!("    assert {result}.0 == {}", expected.0);
@@ -66,6 +88,7 @@ mod marker {
 fn either_or_both() {
     marker::compare();
     size_hints();
+    itertools_key_refs();
     let cases: [EitherOrBoth<i32, u32>; 3] = [Left(-7), Right(42), Both(1, 2)];
     let prefix = "either_or_both__EitherOrBoth_A__B__";
     for (i, item) in cases.into_iter().enumerate() {
@@ -176,48 +199,87 @@ mod pixels {
             let data = [1u8, 2, 3, 4, 5, 6];
             let mut image = ImageBuffer::<Rgb<u8>, _>::from_raw(width, height, &data[..]).unwrap();
             println!("test \"RGB buffer {width} by {height}\" {{");
-            println!("    let srgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
-            println!("    let img = ImageBuffer<Rgb<u8>, [u8; 6]> {{ width: {width}, height: {height}, color: srgb, data: {data:?}, _phantom: () }}");
+            println!(
+                "    let srgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}"
+            );
+            println!(
+                "    let img = ImageBuffer<Rgb<u8>, [u8; 6]> {{ width: {width}, height: {height}, color: srgb, data: {data:?}, _phantom: () }}"
+            );
             println!("    assert {prefix}width(img) == {}", image.width());
             println!("    assert {prefix}height(img) == {}", image.height());
-            for (suffix, (w, h)) in [("", image.dimensions()), ("_2", GenericImageView::dimensions(&image))] {
+            for (suffix, (w, h)) in [
+                ("", image.dimensions()),
+                ("_2", GenericImageView::dimensions(&image)),
+            ] {
                 println!("    let dims{suffix} = {prefix}dimensions{suffix}(img)");
                 println!("    assert dims{suffix}.0 == {w} && dims{suffix}.1 == {h}");
             }
             image.set_rgb_primaries(CicpColorPrimaries::Rgb2020);
             println!("    {prefix}set_rgb_primaries(mut img, .Rgb2020)");
-            println!("    assert match img.color.primaries {{ .{:?} => true, _ => false }}", image.color_space().primaries);
+            println!(
+                "    assert match img.color.primaries {{ .{:?} => true, _ => false }}",
+                image.color_space().primaries
+            );
             image.set_transfer_function(CicpTransferCharacteristics::Linear);
             println!("    {prefix}set_transfer_function(mut img, .Linear)");
-            println!("    assert match img.color.transfer {{ .{:?} => true, _ => false }}", image.color_space().transfer);
+            println!(
+                "    assert match img.color.transfer {{ .{:?} => true, _ => false }}",
+                image.color_space().transfer
+            );
             let color = |c: Cicp| CicpRgb {
                 primaries: c.primaries,
                 transfer: c.transfer,
                 luminance: DerivedLuminance::NonConstant,
             };
-            let mut buffer = ColorBuffer { color: color(image.color_space()) };
+            let mut buffer = ColorBuffer {
+                color: color(image.color_space()),
+            };
             buffer.set_rgb_color_space(color(Cicp::SRGB));
             println!("    {prefix}set_rgb_color_space(mut img, srgb)");
-            println!("    assert match img.color.primaries {{ .{:?} => true, _ => false }}", buffer.color.primaries);
-            println!("    assert match img.color.transfer {{ .{:?} => true, _ => false }}", buffer.color.transfer);
-            let DerivedLuminance::NonConstant = buffer.color.luminance else { unreachable!() };
+            println!(
+                "    assert match img.color.primaries {{ .{:?} => true, _ => false }}",
+                buffer.color.primaries
+            );
+            println!(
+                "    assert match img.color.transfer {{ .{:?} => true, _ => false }}",
+                buffer.color.transfer
+            );
+            let DerivedLuminance::NonConstant = buffer.color.luminance else {
+                unreachable!()
+            };
             println!("    assert match img.color.luminance {{ .NonConstant => true, _ => false }}");
+            println!("    let shared_raw = {prefix}as_raw(img)");
+            for (i, value) in image.as_raw().iter().enumerate() {
+                println!("    assert shared_raw[{i}] == {value}");
+            }
             println!("    let raw = {prefix}into_raw(move img)");
             for (i, value) in image.into_raw().iter().enumerate() {
                 println!("    assert raw[{i}] == {value}");
             }
             println!("}}");
             let layout = image::flat::SampleLayout::row_major_packed(3, width, height);
-            let mut flat = image::FlatSamples { samples: data, layout, color_hint: None };
+            let mut flat = image::FlatSamples {
+                samples: data,
+                layout,
+                color_hint: None,
+            };
             println!("test \"Shrink {width} by {height}\" {{");
-            println!("    let layout = SampleLayout {{ channels: 3, channel_stride: 1, width: {width}, width_stride: 3, height: {height}, height_stride: {} }}", layout.height_stride);
-            println!("    let flat = FlatSamples_2<[u8; 6]> {{ samples: {data:?}, layout: layout, color_hint: .None }}");
+            println!(
+                "    let layout = SampleLayout {{ channels: 3, channel_stride: 1, width: {width}, width_stride: 3, height: {height}, height_stride: {} }}",
+                layout.height_stride
+            );
+            println!(
+                "    let flat = FlatSamples_2<[u8; 6]> {{ samples: {data:?}, layout: layout, color_hint: .None }}"
+            );
             let mut smaller = layout;
             smaller.shrink_to(2, 1, 1);
             let mut cropped = flat.clone();
             cropped.shrink_to(4, 1, 1);
             println!("    images__flat__SampleLayout_shrink_to(mut layout, 2, 1, 1)");
-            println!("    assert layout.channels == {} && layout.width == {} && layout.height == {}", smaller.channels, smaller.width, smaller.height);
+            println!(
+                "    assert layout.channels == {} && layout.width == {} && layout.height == {}",
+                smaller.channels, smaller.width, smaller.height
+            );
             for name in ["View", "ViewMut"] {
                 let dims = if name == "View" {
                     let mut view = flat.as_view::<Rgb<u8>>().unwrap();
@@ -228,33 +290,69 @@ mod pixels {
                     view.shrink_to(1, 1);
                     view.dimensions()
                 };
-                println!("    let v{name} = {name}<[u8; 6], Rgb<u8>> {{ inner: flat.clone(), phantom: () }}");
+                println!(
+                    "    let v{name} = {name}<[u8; 6], Rgb<u8>> {{ inner: flat.clone(), phantom: () }}"
+                );
                 println!("    images__flat__{name}_Buffer__P__shrink_to(mut v{name}, 1, 1)");
-                println!("    assert v{name}.inner.layout.width == {} && v{name}.inner.layout.height == {}", dims.0, dims.1);
+                println!(
+                    "    assert v{name}.inner.layout.width == {} && v{name}.inner.layout.height == {}",
+                    dims.0, dims.1
+                );
                 println!("    assert v{name}.inner.layout.channels == 3");
             }
             println!("    images__flat__FlatSamples_Buffer__shrink_to(mut flat, 4, 1, 1)");
             let small = cropped.layout;
-            println!("    assert flat.layout.channels == {} && flat.layout.width == {} && flat.layout.height == {}", small.channels, small.width, small.height);
+            println!(
+                "    assert flat.layout.channels == {} && flat.layout.width == {} && flat.layout.height == {}",
+                small.channels, small.width, small.height
+            );
             println!("}}");
             for name in ["View", "ViewMut"] {
                 let prefix = format!("images__flat__{name}_Buffer__P__");
                 println!("test \"{name} {width} by {height}\" {{");
-                println!("    let layout = SampleLayout {{ channels: 3, channel_stride: 1, width: {width}, width_stride: 3, height: {height}, height_stride: {} }}", layout.height_stride);
-                println!("    let flat = FlatSamples_2<[u8; 6]> {{ samples: {data:?}, layout: layout, color_hint: .None }}");
+                println!(
+                    "    let layout = SampleLayout {{ channels: 3, channel_stride: 1, width: {width}, width_stride: 3, height: {height}, height_stride: {} }}",
+                    layout.height_stride
+                );
+                println!(
+                    "    let flat = FlatSamples_2<[u8; 6]> {{ samples: {data:?}, layout: layout, color_hint: .None }}"
+                );
                 println!("    let v = {name}<[u8; 6], Rgb<u8>> {{ inner: flat, phantom: () }}");
                 let ((w, h), length, inner) = if name == "View" {
                     let v = flat.as_view::<Rgb<u8>>().unwrap();
-                    let (sx, sy) = ViewLayout { inner: flat.clone() }.strides_wh();
+                    let (sx, sy) = ViewLayout {
+                        inner: flat.clone(),
+                    }
+                    .strides_wh();
                     println!("    let strides = {prefix}strides_wh(v)");
                     println!("    assert strides.0 == {sx} && strides.1 == {sy}");
+                    let sample_values: Vec<_> = v.samples().iter().copied().collect();
+                    println!("    let samples = {prefix}samples(v)");
+                    println!("    assert samples.len() == {}", sample_values.len());
+                    for (i, value) in sample_values.iter().enumerate() {
+                        println!("    assert samples[{i}] == {value}");
+                    }
                     (v.dimensions(), v.min_length(), v.into_inner())
                 } else {
                     let v = flat.as_view_mut::<Rgb<u8>>().unwrap();
+                    let sample_values: Vec<_> = v.samples().iter().copied().collect();
+                    println!("    let samples = {prefix}samples(v)");
+                    println!("    assert samples.len() == {}", sample_values.len());
+                    for (i, value) in sample_values.iter().enumerate() {
+                        println!("    assert samples[{i}] == {value}");
+                    }
                     let dims = v.dimensions();
                     let len = v.min_length();
                     let inner = v.into_inner();
-                    (dims, len, image::FlatSamples { samples: &*inner.samples, layout: inner.layout, color_hint: inner.color_hint })
+                    (
+                        dims,
+                        len,
+                        image::FlatSamples {
+                            samples: &*inner.samples,
+                            layout: inner.layout,
+                            color_hint: inner.color_hint,
+                        },
+                    )
                 };
                 println!("    let dims = {prefix}dimensions(v)");
                 println!("    assert dims.0 == {w} && dims.1 == {h}");
@@ -266,8 +364,14 @@ mod pixels {
                     println!("    assert inner.samples[{i}] == {value}");
                 }
                 let l = inner.layout;
-                println!("    assert inner.layout.width == {} && inner.layout.height == {} && inner.layout.channels == {}", l.width, l.height, l.channels);
-                println!("    assert inner.layout.width_stride == {} && inner.layout.height_stride == {} && inner.layout.channel_stride == {}", l.width_stride, l.height_stride, l.channel_stride);
+                println!(
+                    "    assert inner.layout.width == {} && inner.layout.height == {} && inner.layout.channels == {}",
+                    l.width, l.height, l.channels
+                );
+                println!(
+                    "    assert inner.layout.width_stride == {} && inner.layout.height_stride == {} && inner.layout.channel_stride == {}",
+                    l.width_stride, l.height_stride, l.channel_stride
+                );
                 println!("}}");
             }
         }
@@ -275,34 +379,67 @@ mod pixels {
 
     fn layouts() {
         image_buffers();
-        use image::{flat::SampleLayout, FlatSamples};
-        for (i, (width, stride)) in [(3, 9), (0, 0), (2, 0), (1, usize::MAX - 2), (2, usize::MAX)].into_iter().enumerate() {
+        use image::{FlatSamples, flat::SampleLayout};
+        for (i, (width, stride)) in [(3, 9), (0, 0), (2, 0), (1, usize::MAX - 2), (2, usize::MAX)]
+            .into_iter()
+            .enumerate()
+        {
             let layout = SampleLayout {
-                channels: 3, channel_stride: 1, width, width_stride: 3, height: 2, height_stride: stride,
+                channels: 3,
+                channel_stride: 1,
+                width,
+                width_stride: 3,
+                height: 2,
+                height_stride: stride,
             };
-            let flat = FlatSamples { samples: 0u8, layout, color_hint: None };
+            let flat = FlatSamples {
+                samples: 0u8,
+                layout,
+                color_hint: None,
+            };
             println!("test \"Flat layout {i}\" {{");
-            println!("    let layout = SampleLayout {{ channels: 3, channel_stride: 1, width: {width}, width_stride: 3, height: 2, height_stride: {stride} }}");
-            println!("    let flat: FlatSamples_2<u8> = FlatSamples_2<u8> {{ samples: 0, layout: layout, color_hint: .None }}");
+            println!(
+                "    let layout = SampleLayout {{ channels: 3, channel_stride: 1, width: {width}, width_stride: 3, height: 2, height_stride: {stride} }}"
+            );
+            println!(
+                "    let flat: FlatSamples_2<u8> = FlatSamples_2<u8> {{ samples: 0, layout: layout, color_hint: .None }}"
+            );
             for (prefix, receiver, length) in [
                 ("images__flat__SampleLayout_", "layout", layout.min_length()),
-                ("images__flat__FlatSamples_Buffer__", "flat", flat.min_length()),
+                (
+                    "images__flat__FlatSamples_Buffer__",
+                    "flat",
+                    flat.min_length(),
+                ),
             ] {
                 super::check_index(&format!("{prefix}min_length({receiver})"), length);
                 for len in [0, 17, 18, usize::MAX] {
-                    let expected = if receiver == "flat" { flat.fits(len) } else { layout.fits(len) };
+                    let expected = if receiver == "flat" {
+                        flat.fits(len)
+                    } else {
+                        layout.fits(len)
+                    };
                     println!("    assert {prefix}fits({receiver}, {len}) == {expected}");
                 }
                 for (c, x, y) in [(0, 0, 0), (2, 0, 1), (2, 2, 1), (3, 0, 0), (0, 1, 2)] {
                     let raw = (c as usize, x as usize, y as usize);
                     let (checked, unchecked) = if receiver == "flat" {
-                        (flat.index(c, x, y), flat.index_ignoring_bounds(raw.0, raw.1, raw.2))
+                        (
+                            flat.index(c, x, y),
+                            flat.index_ignoring_bounds(raw.0, raw.1, raw.2),
+                        )
                     } else {
-                        (layout.index(c, x, y), layout.index_ignoring_bounds(raw.0, raw.1, raw.2))
+                        (
+                            layout.index(c, x, y),
+                            layout.index_ignoring_bounds(raw.0, raw.1, raw.2),
+                        )
                     };
                     let args = format!("{receiver}, {c}, {x}, {y}");
                     super::check_index(&format!("{prefix}index({args})"), checked);
-                    super::check_index(&format!("{prefix}index_ignoring_bounds({args})"), unchecked);
+                    super::check_index(
+                        &format!("{prefix}index_ignoring_bounds({args})"),
+                        unchecked,
+                    );
                 }
             }
             println!("}}");
@@ -313,7 +450,16 @@ mod pixels {
     pub fn compare() {
         layouts();
         println!("test \"Storage conversions and geometry\" {{");
-        for n in [0u32, 16383, 16384, 32768, 255 << 15, 256 << 15, 1 << 31, u32::MAX - 16384] {
+        for n in [
+            0u32,
+            16383,
+            16384,
+            32768,
+            255 << 15,
+            256 << 15,
+            1 << 31,
+            u32::MAX - 16384,
+        ] {
             let byte: u8 = n.to_();
             let word: u16 = n.to_();
             println!("    assert u32_to_({n}) == {byte}");
@@ -326,7 +472,9 @@ mod pixels {
         }
         for a in 0..=4 {
             let expected = compare_fraction((a, 4), (1, 2));
-            println!("    assert match compare_fraction(({a}, 4), (1, 2)) {{ .{expected:?} => true, _ => false }}");
+            println!(
+                "    assert match compare_fraction(({a}, 4), (1, 2)) {{ .{expected:?} => true, _ => false }}"
+            );
         }
         println!("}}");
         println!("test \"Clipped overlay coordinates\" {{");
@@ -379,7 +527,9 @@ mod pixels {
             );
             for (w, h) in [(1, 256), (512, 255), (255, 128), (256, 256)] {
                 let expected = entry.matches_dimensions(w, h);
-                println!("    assert codecs__ico__decoder__DirEntry_matches_dimensions(entry, {w}, {h}) == {expected}");
+                println!(
+                    "    assert codecs__ico__decoder__DirEntry_matches_dimensions(entry, {w}, {h}) == {expected}"
+                );
             }
             println!("}}");
         }
@@ -653,21 +803,39 @@ mod haar {
 
     pub fn compare() {
         use HaarFeatureType::*;
-        for feature_type in [TwoRegionHorizontal, TwoRegionVertical, ThreeRegionHorizontal, ThreeRegionVertical, FourRegion] {
+        for feature_type in [
+            TwoRegionHorizontal,
+            TwoRegionVertical,
+            ThreeRegionHorizontal,
+            ThreeRegionVertical,
+            FourRegion,
+        ] {
             let shape = feature_type.shape();
             let block_size = Size::<Pixels>::new(4, 7);
             let size = feature_size(feature_type, block_size);
-            let feature = HaarFeature { sign: Sign::Positive, feature_type, block_size, left: 10, top: 20 };
+            let feature = HaarFeature {
+                sign: Sign::Positive,
+                feature_type,
+                block_size,
+                left: 10,
+                top: 20,
+            };
             let (x, y) = feature.block_boundary(shape.width, shape.height);
             println!("test \"Haar geometry {feature_type:?}\" {{");
             println!("    let kind = HaarFeatureType.{feature_type:?}");
             println!("    let block = haar__Size_T__new<Pixels>(4, 7)");
             println!("    let shape = haar__HaarFeatureType_shape(kind)");
             println!("    let size = feature_size(kind, block)");
-            for (name, w, h) in [("block", block_size.width, block_size.height), ("shape", shape.width, shape.height), ("size", size.width, size.height)] {
+            for (name, w, h) in [
+                ("block", block_size.width, block_size.height),
+                ("shape", shape.width, shape.height),
+                ("size", size.width, size.height),
+            ] {
                 println!("    assert {name}.width == {w} && {name}.height == {h}");
             }
-            println!("    let f = HaarFeature {{ sign: .Positive, feature_type: kind, block_size: block, left: 10, top: 20 }}");
+            println!(
+                "    let f = HaarFeature {{ sign: .Positive, feature_type: kind, block_size: block, left: 10, top: 20 }}"
+            );
             for (method, expected) in [
                 ("blocks_wide", feature.blocks_wide()),
                 ("blocks_high", feature.blocks_high()),
@@ -676,7 +844,9 @@ mod haar {
             ] {
                 println!("    assert haar__HaarFeature_{method}(f) == {expected}");
             }
-            println!("    let point = haar__HaarFeature_block_boundary(f, shape.width, shape.height)");
+            println!(
+                "    let point = haar__HaarFeature_block_boundary(f, shape.width, shape.height)"
+            );
             println!("    assert point.0 == {x} && point.1 == {y}");
             println!("}}");
         }
@@ -991,7 +1161,10 @@ fn wide_fibonacci() {
             println!("test \"Fibonacci from {n}\" {{");
         }
         check_words(&format!("classical_fibonacci({n})"), classical_fibonacci(n));
-        check_words(&format!("logarithmic_fibonacci({n})"), logarithmic_fibonacci(n));
+        check_words(
+            &format!("logarithmic_fibonacci({n})"),
+            logarithmic_fibonacci(n),
+        );
         // These four functions also compute F(n + 1), which overflows at n = 186.
         if n < 186 {
             check_words(&format!("fibonacci({n})"), fibonacci(n));
@@ -1015,9 +1188,8 @@ mod sudoku {
     include!("sudoku.rs");
 
     pub fn compare() {
-        let full: [[u8; 9]; 9] = std::array::from_fn(|r| {
-            std::array::from_fn(|c| ((3 * r + r / 3 + c) % 9 + 1) as u8)
-        });
+        let full: [[u8; 9]; 9] =
+            std::array::from_fn(|r| std::array::from_fn(|c| ((3 * r + r / 3 + c) % 9 + 1) as u8));
         let mut partial = full;
         for i in 0..9 {
             partial[i][i] = 0;
@@ -1030,12 +1202,19 @@ mod sudoku {
             println!("    let board: [[u8; 9]; 9] = {input:?}");
             let mut solver = SudokuSolver::new(input);
             println!("    let solver = SudokuSolver {{ board: board }}");
-            println!("    assert backtracking__sudoku__SudokuSolver_solve(mut solver) == {}", solver.solve());
+            println!(
+                "    assert backtracking__sudoku__SudokuSolver_solve(mut solver) == {}",
+                solver.solve()
+            );
             println!("    let expected: [[u8; 9]; 9] = {:?}", solver.board);
-            println!("    for r in 0..9 {{ for c in 0..9 {{ assert solver.board[r][c] == expected[r][c] }} }}");
+            println!(
+                "    for r in 0..9 {{ for c in 0..9 {{ assert solver.board[r][c] == expected[r][c] }} }}"
+            );
             if let Some(result) = sudoku_solver(&input) {
                 assert_eq!(result, solver.board);
-                println!("    match sudoku_solver(board) {{ .Some(out) => {{ for r in 0..9 {{ for c in 0..9 {{ assert out[r][c] == expected[r][c] }} }} }}, .None => {{ assert false }} }}");
+                println!(
+                    "    match sudoku_solver(board) {{ .Some(out) => {{ for r in 0..9 {{ for c in 0..9 {{ assert out[r][c] == expected[r][c] }} }} }}, .None => {{ assert false }} }}"
+                );
             } else {
                 println!("    assert sudoku_solver(board).is_none()");
             }
@@ -1047,17 +1226,24 @@ mod sudoku {
 fn algorithms() {
     println!("test \"local tuple step\" {{");
     for x in (-16..=16).filter(|&x| x != 0) {
-        println!("    assert mod_inverse_2({x}, 17) == {}", mod_inverse(x, 17));
+        println!(
+            "    assert mod_inverse_2({x}, 17) == {}",
+            mod_inverse(x, 17)
+        );
     }
     println!("}}");
     sudoku::compare();
     wide_fibonacci();
-    let words = ["", "a", "aa", "kitten", "sitting", "café", "東京", "e\u{301}"];
+    let words = [
+        "", "a", "aa", "kitten", "sitting", "café", "東京", "e\u{301}",
+    ];
     println!("test \"Optimized Levenshtein distance\" {{");
     for left in words {
         for right in words {
             let distance = the_algorithms_rust::string::optimized_levenshtein_distance(left, right);
-            println!("    assert optimized_levenshtein_distance(\"{left}\", \"{right}\") == {distance}");
+            println!(
+                "    assert optimized_levenshtein_distance(\"{left}\", \"{right}\") == {distance}"
+            );
         }
     }
     println!("}}");
@@ -1412,8 +1598,16 @@ fn floats() {
         ($ty:ident, $scalbn:ident, $ldexp:ident, $entry:literal) => {{
             let ty = stringify!($ty);
             for x in [
-                0.0, -0.0, 1.0, -1.5, $ty::from_bits(1), $ty::MIN_POSITIVE,
-                $ty::MAX, $ty::NEG_INFINITY, $ty::INFINITY, $ty::NAN,
+                0.0,
+                -0.0,
+                1.0,
+                -1.5,
+                $ty::from_bits(1),
+                $ty::MIN_POSITIVE,
+                $ty::MAX,
+                $ty::NEG_INFINITY,
+                $ty::INFINITY,
+                $ty::NAN,
             ] {
                 let bits = x.to_bits();
                 println!("test \"{ty} scale bits {bits}\" {{");
@@ -1423,13 +1617,19 @@ fn floats() {
                         ($entry, libm::$scalbn(x, n)),
                         (stringify!($ldexp), libm::$ldexp(x, n)),
                     ] {
-                        println!("    assert {op}({args}).to_bits() == {}", expected.to_bits());
+                        println!(
+                            "    assert {op}({args}).to_bits() == {}",
+                            expected.to_bits()
+                        );
                     }
                     for (op, expected) in [
                         ("scalbn", libm::Libm::<$ty>::scalbn(x, n)),
                         ("ldexp", libm::Libm::<$ty>::ldexp(x, n)),
                     ] {
-                        println!("    assert libm_helper__Libm_{ty}__{op}({args}).to_bits() == {}", expected.to_bits());
+                        println!(
+                            "    assert libm_helper__Libm_{ty}__{op}({args}).to_bits() == {}",
+                            expected.to_bits()
+                        );
                     }
                 }
                 println!("}}");
@@ -1444,8 +1644,16 @@ fn floats() {
             let ty = stringify!($ty);
             println!("test \"{ty} signs and absolute values\" {{");
             for x in [
-                0.0, -0.0, -2.5, 1.25, $ty::from_bits(1), -$ty::MAX,
-                $ty::NEG_INFINITY, $ty::INFINITY, $ty::NAN, -$ty::NAN,
+                0.0,
+                -0.0,
+                -2.5,
+                1.25,
+                $ty::from_bits(1),
+                -$ty::MAX,
+                $ty::NEG_INFINITY,
+                $ty::INFINITY,
+                $ty::NAN,
+                -$ty::NAN,
             ] {
                 let arg = format!("{ty}.from_bits({})", x.to_bits());
                 let negative = Float::is_sign_negative(x);
@@ -1453,16 +1661,26 @@ fn floats() {
                 for (function, result) in [
                     ($entry.to_string(), libm::$abs(x)),
                     (format!("{ty}_abs"), Float::abs(x)),
-                    (format!("libm_helper__Libm_{ty}__fabs"), libm::Libm::<$ty>::fabs(x)),
+                    (
+                        format!("libm_helper__Libm_{ty}__fabs"),
+                        libm::Libm::<$ty>::fabs(x),
+                    ),
                 ] {
-                    println!("    assert {function}({arg}).to_bits() == {}", result.to_bits());
+                    println!(
+                        "    assert {function}({arg}).to_bits() == {}",
+                        result.to_bits()
+                    );
                 }
             }
             // In this interval erfc delegates directly to the private erfc1.
             for i in 54..80 {
                 let x = i as $ty / 64.0;
                 let expected = libm::$erfc(x).to_bits();
-                println!("    assert {}({ty}.from_bits({})).to_bits() == {expected}", $inner, x.to_bits());
+                println!(
+                    "    assert {}({ty}.from_bits({})).to_bits() == {expected}",
+                    $inner,
+                    x.to_bits()
+                );
             }
             println!("}}");
         }};
@@ -1605,7 +1823,10 @@ fn wide_arithmetic<T: libm::support::Int + Copy>(
         let left = words(x);
         println!("test \"{name} arithmetic {i}\" {{");
         println!("    assert {name}_is_zero({left}) == {}", a.is_zero());
-        check_words(&format!("{name}_wrapping_neg({left})"), bits(a.wrapping_neg()));
+        check_words(
+            &format!("{name}_wrapping_neg({left})"),
+            bits(a.wrapping_neg()),
+        );
         for &y in inputs {
             let b = from_bits(y);
             let args = format!("({left}, {})", words(y));
@@ -1616,10 +1837,9 @@ fn wide_arithmetic<T: libm::support::Int + Copy>(
             ] {
                 check_words(&format!("{name}_wrapping_{op}{args}"), bits(value));
             }
-            for (op, (value, flag)) in [
-                ("add", a.overflowing_add(b)),
-                ("sub", a.overflowing_sub(b)),
-            ] {
+            for (op, (value, flag)) in
+                [("add", a.overflowing_add(b)), ("sub", a.overflowing_sub(b))]
+            {
                 println!("    let result = {name}_overflowing_{op}{args}");
                 check_words("result.0", bits(value));
                 println!("    assert result.1 == {flag}");
@@ -1945,12 +2165,106 @@ fn json_numbers() {
     }
 }
 
-mod typed_vectors;
 mod typed_errors;
 mod typed_floats;
 mod typed_kernels;
 mod typed_traits;
 mod typed_values;
+mod typed_vectors;
+
+fn json_reader_snapshots() {
+    println!("test \"json slice reader immutable offsets\" {{");
+    for (case, input) in [
+        &b""[..],
+        &b"abc\""[..],
+        &b"xx\\yy"[..],
+        &[1u8, 2, 3, 0x1f, 9][..],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let initial = SliceRead::new(input);
+        println!("    let bytes{case}: Vec<u8> = {input:?}");
+        println!("    let sr{case} = read__SliceRead__a__new(bytes{case})");
+        println!(
+            "    assert read__SliceRead__a__byte_offset(sr{case}) == {}",
+            initial.byte_offset()
+        );
+        let mut discarded = SliceRead::new(input);
+        discarded.discard();
+        println!("    read__SliceRead__a__discard(mut sr{case})");
+        println!(
+            "    assert read__SliceRead__a__byte_offset(sr{case}) == {}",
+            discarded.byte_offset()
+        );
+        let mut escaped = SliceRead::new(input);
+        escaped.skip_to_escape_slow();
+        println!("    let se{case} = read__SliceRead__a__new(bytes{case})");
+        println!("    read__SliceRead__a__skip_to_escape_slow(mut se{case})");
+        println!(
+            "    assert read__SliceRead__a__byte_offset(se{case}) == {}",
+            escaped.byte_offset()
+        );
+        let mut reader = SliceRead::new(input);
+        println!("    let read{case} = read__SliceRead__a__new(bytes{case})");
+        for _ in 0..input.len() + 2 {
+            for (name, value) in [("peek", reader.peek()), ("next", reader.next())] {
+                let value = value
+                    .unwrap()
+                    .map_or(".None".into(), |x| format!(".Some({x})"));
+                println!(
+                    "    assert match (try read__SliceRead__a__{name}(mut read{case})) {{ .Ok(byte) => byte == {value}, .Err(_) => false }}"
+                );
+            }
+        }
+    }
+    println!("}}");
+    println!("test \"json string reader immutable offsets\" {{");
+    for (case, input) in ["", "abc\"", "αβ\\水"].into_iter().enumerate() {
+        let initial = StrRead::new(input);
+        println!("    let tr{case} = read__StrRead__a__new({input:?})");
+        println!(
+            "    assert read__StrRead__a__byte_offset(tr{case}) == {}",
+            initial.byte_offset()
+        );
+        let mut reader = StrRead::new(input);
+        println!("    let text{case} = read__StrRead__a__new({input:?})");
+        for _ in 0..input.len() + 2 {
+            for (name, value) in [("peek", reader.peek()), ("next", reader.next())] {
+                let value = value
+                    .unwrap()
+                    .map_or(".None".into(), |x| format!(".Some({x})"));
+                println!(
+                    "    assert match (try read__StrRead__a__{name}(mut text{case})) {{ .Ok(byte) => byte == {value}, .Err(_) => false }}"
+                );
+            }
+        }
+        let mut discarded = StrRead::new(input);
+        discarded.discard();
+        println!("    read__StrRead__a__discard(mut tr{case})");
+        println!(
+            "    assert read__StrRead__a__byte_offset(tr{case}) == {}",
+            discarded.byte_offset()
+        );
+    }
+    println!("}}");
+    println!("test \"json pretty formatter indent snapshot\" {{");
+    for (case, indent) in [&b"  "[..], &b"\t"[..], "α".as_bytes()]
+        .into_iter()
+        .enumerate()
+    {
+        let formatter = serde_json::ser::PrettyFormatter::with_indent(indent);
+        let _ = format!("{formatter:?}");
+        println!("    let indent{case}: Vec<u8> = {indent:?}");
+        println!("    let pf{case} = ser__PrettyFormatter__a__with_indent(indent{case})");
+        println!("    assert pf{case}.current_indent == 0 && !pf{case}.has_value");
+        println!("    assert pf{case}.indent.len() == {}", indent.len());
+        for (i, byte) in indent.iter().enumerate() {
+            println!("    assert pf{case}.indent[{i}] == {byte}");
+        }
+    }
+    println!("}}");
+}
 
 fn levels() {
     for (i, (constructor, builder)) in [
@@ -2026,8 +2340,12 @@ fn levels() {
             let backward = filter.partial_cmp(&level).unwrap();
             let left = format!("Level.{level:?}");
             let right = format!("LevelFilter.{filter:?}");
-            println!("    assert match Level_partial_cmp({left}, {right}) {{ .Some(.{forward:?}) => true, _ => false }}");
-            println!("    assert match LevelFilter_partial_cmp({right}, {left}) {{ .Some(.{backward:?}) => true, _ => false }}");
+            println!(
+                "    assert match Level_partial_cmp({left}, {right}) {{ .Some(.{forward:?}) => true, _ => false }}"
+            );
+            println!(
+                "    assert match LevelFilter_partial_cmp({right}, {left}) {{ .Some(.{backward:?}) => true, _ => false }}"
+            );
             println!(
                 "    assert Level_eq(Level.{level:?}, LevelFilter.{filter:?}) == {}",
                 level == filter
@@ -2082,17 +2400,394 @@ fn levels() {
     println!("}}");
 }
 
+fn itertools_key_refs() {
+    println!("test \"itertools key reference snapshots\" {{");
+    for (case, (key, value)) in [(7i32, 11i32), (-3, 40), (0, i32::MAX)]
+        .into_iter()
+        .enumerate()
+    {
+        let pair = KeyValue(key, value);
+        println!(
+            "    let kv{case}: KeyValue<i32, i32> = KeyValue<i32, i32> {{ field0: {key}, field1: {value} }}"
+        );
+        println!(
+            "    assert duplicates_impl__private__KeyValue_K__V__key_ref(kv{case}) == {}",
+            *pair.key_ref()
+        );
+    }
+    for (case, value) in [-8i32, 0, 19].into_iter().enumerate() {
+        let just = JustValue(value);
+        println!("    let jv{case}: JustValue<i32> = JustValue<i32> {{ field0: {value} }}");
+        println!(
+            "    assert duplicates_impl__private__JustValue_V__key_ref(jv{case}) == {}",
+            *just.key_ref()
+        );
+    }
+    println!("}}");
+}
+
+fn imageproc_borrow_snapshots() {
+    println!("test \"imageproc kernel slice snapshot\" {{");
+    for (case, (data, width, height)) in [
+        (vec![1i32, 0, -1, 2, 0, -2], 3u32, 2u32),
+        (vec![4i32, 9, 7, 11], 2, 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let kernel = imageproc::kernel::Kernel::new(&data, width, height);
+        println!("    let data{case}: Vec<i32> = {data:?}");
+        println!(
+            "    let k{case}: Kernel<i32> = kernel__Kernel__a__K__new(data{case}, {width}, {height})"
+        );
+        println!("    assert k{case}.width == {width} && k{case}.height == {height}");
+        for x in 0..width {
+            for y in 0..height {
+                println!(
+                    "    assert k{case}.data[{}] == {}",
+                    (y * width + x) as usize,
+                    kernel.get(x, y)
+                );
+            }
+        }
+    }
+    println!("}}");
+    println!("test \"vertical seam energy snapshot\" {{");
+    for (case, (width, height, pixels)) in [
+        (2u32, 2u32, vec![1u8, 100, 100, 1]),
+        (3u32, 2u32, vec![1u8, 100, 10, 100, 1, 10]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let image = imageproc::image::GrayImage::from_raw(width, height, pixels).unwrap();
+        let seams = imageproc::seam_carving::find_vertical_seams(&image);
+        let energies = seams.seam_energies();
+        println!(
+            "    let vs{case} = VerticalSeams {{ deltas: [], seam_energies: {energies:?}, width: {width}, height: {height} }}"
+        );
+        println!("    let out{case} = seam_carving__VerticalSeams_seam_energies(vs{case})");
+        println!("    assert out{case}.len() == {}", energies.len());
+        for (i, energy) in energies.iter().enumerate() {
+            println!("    assert out{case}[{i}] == {energy}");
+        }
+    }
+    println!("}}");
+}
+
+fn image_private_borrow_snapshots() {
+    println!("test \"HDR iterator byte view constructors\" {{");
+    for (case, input) in [&b""[..], &b"abcabc"[..], &[0u8, 255, 255, 255, 9][..]]
+        .into_iter()
+        .enumerate()
+    {
+        let run = RunIterator::new(input);
+        println!("    let bytes{case}: Vec<u8> = {input:?}");
+        println!("    let run{case} = codecs__hdr__encoder__RunIterator__a__new(bytes{case})");
+        println!("    assert run{case}.curidx == {}", run.curidx);
+        println!("    assert run{case}.data.len() == {}", run.data.len());
+        for (i, byte) in run.data.iter().enumerate() {
+            println!("    assert run{case}.data[{i}] == {byte}");
+        }
+        let combined = NorunCombineIterator::new(input);
+        println!(
+            "    let combine{case} = codecs__hdr__encoder__NorunCombineIterator__a__new(bytes{case})"
+        );
+        println!(
+            "    assert combine{case}.runiter.curidx == {}",
+            combined.runiter.curidx
+        );
+        println!(
+            "    assert combine{case}.runiter.data.len() == {}",
+            combined.runiter.data.len()
+        );
+        println!("    assert combine{case}.prev.is_none()");
+    }
+    println!("}}");
+    println!("test \"PNM flat sample views\" {{");
+    for (case, input) in [&b""[..], &b"abc"[..], &[0u8, 128, 255][..]]
+        .into_iter()
+        .enumerate()
+    {
+        let samples = FlatSamples::from(input);
+        println!("    let bytes{case}: Vec<u8> = {input:?}");
+        println!("    let fs{case} = codecs__pnm__encoder__FlatSamples__a__from(bytes{case})");
+        println!(
+            "    assert codecs__pnm__encoder__FlatSamples__a__len(fs{case}) == {}",
+            samples.len()
+        );
+        for max in [0u32, 127, 255] {
+            println!(
+                "    assert codecs__pnm__encoder__FlatSamples__a__all_smaller(fs{case}, {max}) == {}",
+                samples.all_smaller(max)
+            );
+        }
+    }
+    for (case, input) in [&[][..] as &[u16], &[1u16, 255, 256, u16::MAX][..]]
+        .into_iter()
+        .enumerate()
+    {
+        let samples = FlatSamples::from(input);
+        println!("    let words{case}: Vec<u16> = {input:?}");
+        println!("    let fw{case} = codecs__pnm__encoder__FlatSamples__a__from_2(words{case})");
+        println!(
+            "    assert codecs__pnm__encoder__FlatSamples__a__len(fw{case}) == {}",
+            samples.len()
+        );
+        for max in [0u32, 255, 256, 65535] {
+            println!(
+                "    assert codecs__pnm__encoder__FlatSamples__a__all_smaller(fw{case}, {max}) == {}",
+                samples.all_smaller(max)
+            );
+        }
+    }
+    println!("}}");
+}
+
+fn pixel_borrows() {
+    use image::{Luma, LumaA, Pixel, Rgb, Rgba};
+    use std::ops::Index;
+    for (case, pixel) in [Rgb([3u8, 9, 255]), Rgb([0, 128, 7])]
+        .into_iter()
+        .enumerate()
+    {
+        println!("test \"Rgb shared channels {case}\" {{");
+        println!("    let p: Rgb<u8> = Rgb<u8> {{ field0: {:?} }}", pixel.0);
+        println!("    let c = color__Rgb_T__channels(p)");
+        println!("    assert c.len() == {}", pixel.channels().len());
+        for (i, expected) in pixel.channels().iter().enumerate() {
+            println!("    assert c[{i}] == {expected}u8");
+        }
+        for (i, expected) in pixel.channels().iter().enumerate() {
+            println!(
+                "    assert color__Rgb_T__index(p, {i}) == {}",
+                pixel.index(i)
+            );
+            assert_eq!(*expected, *pixel.index(i));
+        }
+        println!("}}");
+    }
+    for (case, pixel) in [Luma([17u8]), Luma([255])].into_iter().enumerate() {
+        println!("test \"Luma shared channels {case}\" {{");
+        println!("    let p: Luma<u8> = Luma<u8> {{ field0: {:?} }}", pixel.0);
+        println!(
+            "    assert color__Luma_T__channels(p)[0] == {}",
+            pixel.channels()[0]
+        );
+        println!(
+            "    assert color__Luma_T__index(p, 0) == {}",
+            pixel.index(0)
+        );
+        println!("}}");
+    }
+    for (case, pixel) in [Rgba([1u8, 2, 3, 4]), Rgba([9, 8, 7, 6])]
+        .into_iter()
+        .enumerate()
+    {
+        println!("test \"Rgba shared channels {case}\" {{");
+        println!("    let p: Rgba<u8> = Rgba<u8> {{ field0: {:?} }}", pixel.0);
+        println!(
+            "    assert color__Rgba_T__channels(p)[3] == {}",
+            pixel.channels()[3]
+        );
+        println!(
+            "    assert color__Rgba_T__index(p, 2) == {}",
+            pixel.index(2)
+        );
+        println!("}}");
+    }
+    for (case, pixel) in [LumaA([8u8, 9]), LumaA([200, 255])].into_iter().enumerate() {
+        println!("test \"LumaA shared channels {case}\" {{");
+        println!(
+            "    let p: LumaA<u8> = LumaA<u8> {{ field0: {:?} }}",
+            pixel.0
+        );
+        println!(
+            "    assert color__LumaA_T__channels(p)[1] == {}",
+            pixel.channels()[1]
+        );
+        println!(
+            "    assert color__LumaA_T__index(p, 0) == {}",
+            pixel.index(0)
+        );
+        println!("}}");
+    }
+}
+
+fn regex_matches() {
+    let string_re = regex::Regex::new("α+").unwrap();
+    let bytes_re = regex::bytes::Regex::new("α+").unwrap();
+    let mut case = 0;
+    for text in ["α", "xxααβ", "Greek: αβγδ", "水α水αα"] {
+        let m = string_re.find(text).unwrap();
+        println!("test \"regex string match {case}\" {{");
+        println!("    let text = {text:?}");
+        println!(
+            "    let m = regex__string__Match__h__new(text, {}, {})",
+            m.start(),
+            m.end()
+        );
+        println!(
+            "    assert regex__string__Match__h__range(m) == ({}, {}) && core__ops__Range_usize__from_2(m) == ({}, {})",
+            m.range().start,
+            m.range().end,
+            m.start(),
+            m.end()
+        );
+        println!(
+            "    assert regex__string__Match__h__start(m) == {}",
+            m.start()
+        );
+        println!("    assert regex__string__Match__h__end(m) == {}", m.end());
+        println!("    assert regex__string__Match__h__len(m) == {}", m.len());
+        println!(
+            "    assert regex__string__Match__h__is_empty(m) == {}",
+            m.is_empty()
+        );
+        println!(
+            "    assert regex__string__Match__h__as_str(m) == {:?}",
+            m.as_str()
+        );
+        println!("    assert __h_str_from(m) == {:?}", m.as_str());
+        println!("}}");
+        let b = bytes_re.find(text.as_bytes()).unwrap();
+        println!("test \"regex bytes match {case}\" {{");
+        println!("    let text = {text:?}");
+        println!("    let bytes = std.bytes.of_str(text)");
+        println!(
+            "    let m = regex__bytes__Match__h__new(bytes, {}, {})",
+            b.start(),
+            b.end()
+        );
+        println!(
+            "    assert regex__bytes__Match__h__range(m) == ({}, {}) && core__ops__Range_usize__from(m) == ({}, {})",
+            b.range().start,
+            b.range().end,
+            b.start(),
+            b.end()
+        );
+        println!(
+            "    assert regex__bytes__Match__h__start(m) == {}",
+            b.start()
+        );
+        println!("    assert regex__bytes__Match__h__end(m) == {}", b.end());
+        println!("    assert regex__bytes__Match__h__len(m) == {}", b.len());
+        println!(
+            "    assert regex__bytes__Match__h__is_empty(m) == {}",
+            b.is_empty()
+        );
+        println!(
+            "    assert std.bytes.cmp(regex__bytes__Match__h__as_bytes(m), std.bytes.of_str({:?})) == .Equal",
+            str::from_utf8(b.as_bytes()).unwrap()
+        );
+        println!(
+            "    assert std.bytes.cmp(__h__u8__from(m), std.bytes.of_str({:?})) == .Equal",
+            str::from_utf8(b.as_bytes()).unwrap()
+        );
+        println!("}}");
+        case += 1;
+    }
+}
+
+fn rust_borrow_snapshots() {
+    println!("test \"longest common substring byte lengths\" {{");
+    for (s1, s2) in [
+        ("", ""),
+        ("abcdef", "bcd"),
+        ("abcdxyz", "xyzabcd"),
+        ("αβγδ", "xxβγ"),
+        ("aaaaaaaaaaaaa", "aaa"),
+    ] {
+        println!(
+            "    assert longest_common_substring({s1:?}, {s2:?}) == {}",
+            the_algorithms_rust::dynamic_programming::longest_common_substring(s1, s2)
+        );
+    }
+    println!("}}");
+    for (case, input) in [
+        vec![],
+        vec![1],
+        vec![5, 4, 3, 2, 1],
+        vec![1, 2, 2, 3, 4, 2],
+        vec![3, 2, 1, 1, 2, 3, 4],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected =
+            the_algorithms_rust::dynamic_programming::longest_continuous_increasing_subsequence(
+                &input,
+            );
+        println!("test \"longest continuous increasing slice {case}\" {{");
+        println!("    let input: Vec<i32> = {input:?}");
+        println!("    let out = longest_continuous_increasing_subsequence(input)");
+        println!("    assert out.len() == {}", expected.len());
+        for (i, value) in expected.iter().enumerate() {
+            println!("    assert out[{i}] == {value}");
+        }
+        println!("}}");
+    }
+}
+
+fn text_byte_views() {
+    println!("test \"xor through immutable text bytes\" {{");
+    for (i, (text, key)) in [
+        ("", 0u8),
+        ("test string", 32),
+        ("The quick brown fox", 64),
+        ("日本語", 42),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected = the_algorithms_rust::ciphers::xor(text, key);
+        println!("    let out{i} = xor({text:?}, {key})");
+        println!("    assert out{i}.len() == {}", expected.len());
+        for (j, byte) in expected.iter().enumerate() {
+            println!("    assert out{i}[{j}] == {byte}");
+        }
+    }
+    println!("}}");
+    println!("test \"Rabin Karp byte hash snapshots\" {{");
+    for (i, text) in ["abcabd", "αβγδ", "水α水αα"].into_iter().enumerate() {
+        println!(
+            "    assert compute_hash({text:?}) == {}",
+            compute_hash(text)
+        );
+        for (old, new, width) in [(0usize, 2, 2), (1, 4, 3)] {
+            if new < text.len() {
+                let mut radix_pow = 1;
+                for _ in 0..width - 1 {
+                    radix_pow = (radix_pow * RADIX) % MOD;
+                }
+                let seed = (old * 17 + new + width) % MOD;
+                println!(
+                    "    assert update_hash({text:?}, {old}, {new}, {seed}, {radix_pow}) == {}",
+                    update_hash(text, old, new, seed, radix_pow)
+                );
+            }
+        }
+    }
+    println!("}}");
+}
+
 #[allow(deprecated)]
 fn byte_search() {
     use std::error::Error;
     println!("test \"regex error descriptions\" {{");
     for text in ["", "unclosed group", "gruppo α"] {
         let err = regex::Error::Syntax(text.into());
-        println!("    assert error__Error_description(Error.Syntax {{ field0: {text:?} }}) == {:?}", err.description());
+        println!(
+            "    assert error__Error_description(Error.Syntax {{ field0: {text:?} }}) == {:?}",
+            err.description()
+        );
     }
     for limit in [0, 1024, usize::MAX] {
         let err = regex::Error::CompiledTooBig(limit);
-        println!("    assert error__Error_description(Error.CompiledTooBig {{ field0: {limit} }}) == {:?}", err.description());
+        println!(
+            "    assert error__Error_description(Error.CompiledTooBig {{ field0: {limit} }}) == {:?}",
+            err.description()
+        );
     }
     println!("}}");
     let inputs = [
@@ -2123,8 +2818,15 @@ fn byte_search() {
 fn lookup_tables() {
     let ramp = std::array::from_fn(|i| i as u32);
     let step = std::array::from_fn(|i| if i < 120 { 0 } else { u32::MAX });
-    for (case, (a, b)) in [([0; 256], ramp), (ramp, [0; 256]), (ramp, ramp), (ramp, step), (step, ramp)]
-        .into_iter().enumerate()
+    for (case, (a, b)) in [
+        ([0; 256], ramp),
+        (ramp, [0; 256]),
+        (ramp, ramp),
+        (ramp, step),
+        (step, ramp),
+    ]
+    .into_iter()
+    .enumerate()
     {
         println!("test \"histogram lookup {case}\" {{");
         println!("    let source: [u32; 256] = {a:?}");
@@ -2141,7 +2843,10 @@ fn array_results() {
         println!("    for x in 0u64..5 {{ for y in 0u64..5 {{ for z in 0u64..64 {{");
         println!("        assert state[x][y][z] == cells_{label}[x][y][z]");
         println!("    }} }} }}");
-        println!("    let expected_{label}: [bool; 1600] = {:?}", state_dump(state));
+        println!(
+            "    let expected_{label}: [bool; 1600] = {:?}",
+            state_dump(state)
+        );
         println!("    let actual_{label} = state_dump(state)");
         println!("    for i in 0u64..1600 {{ assert actual_{label}[i] == expected_{label}[i] }}");
     }
@@ -2170,10 +2875,19 @@ fn buffer_sizes<T: Clone + Default>(prefix: &str, new: T) {
     // without inspecting any uninitialized Rust storage.
     let cloned = new.clone();
     println!("test \"fresh buffer storage\" {{");
-    for (name, arg, value) in [("new", "", new), ("default", "", T::default()), ("clone", "fresh_new", cloned)] {
+    for (name, arg, value) in [
+        ("new", "", new),
+        ("default", "", T::default()),
+        ("clone", "fresh_new", cloned),
+    ] {
         println!("    let fresh_{name} = {prefix}Buffer_{name}({arg})");
-        println!("    assert fresh_{name}.bytes.len() == {}", std::mem::size_of_val(&value));
-        println!("    for i in 0u64..fresh_{name}.bytes.len() {{ assert fresh_{name}.bytes[i].is_none() }}");
+        println!(
+            "    assert fresh_{name}.bytes.len() == {}",
+            std::mem::size_of_val(&value)
+        );
+        println!(
+            "    for i in 0u64..fresh_{name}.bytes.len() {{ assert fresh_{name}.bytes[i].is_none() }}"
+        );
     }
     println!("}}");
 }
@@ -2231,12 +2945,16 @@ fn ordered_searches() {
         interpolation_search, saddleback_search, ternary_search_rec,
     };
     for (i, row) in [vec![], vec![2], vec![1, 2, 2, 4, 8], vec![8, 4, 2, 2, 1]]
-        .into_iter().enumerate()
+        .into_iter()
+        .enumerate()
     {
         println!("test \"Ordered search row {i}\" {{");
         println!("    let row: Vec<i32> = {row:?}");
         for x in 0..=9 {
-            check_index(&format!("binary_search({x}i32, row)"), binary_search(&x, &row));
+            check_index(
+                &format!("binary_search({x}i32, row)"),
+                binary_search(&x, &row),
+            );
             check_index(
                 &format!("binary_search_rec({x}i32, row, 0, row.len())"),
                 binary_search_rec(&x, &row, 0, row.len()),
@@ -2247,12 +2965,20 @@ fn ordered_searches() {
                 let found = match_compare(&x, &row, &mut left, &mut right, asc);
                 println!("    let left{x}: u64 = 0");
                 println!("    let right{x} = row.len()");
-                println!("    assert match_compare({x}i32, row, mut left{x}, mut right{x}, {asc}) == {found}");
+                println!(
+                    "    assert match_compare({x}i32, row, mut left{x}, mut right{x}, {asc}) == {found}"
+                );
                 println!("    assert left{x} == {left} && right{x} == {right}");
             }
             if row.is_sorted() {
-                check_index(&format!("exponential_search({x}i32, row)"), exponential_search(&x, &row));
-                check_index(&format!("fibonacci_search({x}i32, row)"), fibonacci_search(&x, &row));
+                check_index(
+                    &format!("exponential_search({x}i32, row)"),
+                    exponential_search(&x, &row),
+                );
+                check_index(
+                    &format!("fibonacci_search({x}i32, row)"),
+                    fibonacci_search(&x, &row),
+                );
                 if row.is_empty() || x >= row[0] {
                     let end = row.len().saturating_sub(1);
                     check_index(
@@ -2277,13 +3003,17 @@ fn ordered_searches() {
             Ok(n) => format!(".Ok(v) => v == {n}"),
             Err(n) => format!(".Err(e) => e.value == {n}"),
         };
-        println!("    assert match (try interpolation_search<i32>(nums, {x})) {{ {expected}, _ => false }}");
+        println!(
+            "    assert match (try interpolation_search<i32>(nums, {x})) {{ {expected}, _ => false }}"
+        );
     }
     println!("}}");
 }
 
 fn comparison_results() {
-    use the_algorithms_rust::dynamic_programming::{maximum_subarray, minimum_palindrome_partitions};
+    use the_algorithms_rust::dynamic_programming::{
+        maximum_subarray, minimum_palindrome_partitions,
+    };
     use the_algorithms_rust::math::perfect_cube_binary_search;
     println!("test \"Cubes and palindrome cuts\" {{");
     for x in -65..=65 {
@@ -2295,7 +3025,10 @@ fn comparison_results() {
         println!("    assert minimum_palindrome_partitions({s:?}) == {cuts}");
     }
     println!("}}");
-    for (i, data) in [vec![], vec![-4], vec![-3, 4, -1, 3], vec![-5, -2, -7]].into_iter().enumerate() {
+    for (i, data) in [vec![], vec![-4], vec![-3, 4, -1, 3], vec![-5, -2, -7]]
+        .into_iter()
+        .enumerate()
+    {
         let expected = match maximum_subarray(&data) {
             Ok(n) => format!(".Ok(v) => v == {n}"),
             Err(e) => format!(".Err(e) => match e.value {{ .{e:?} => true }}"),
@@ -2333,20 +3066,40 @@ fn comparison_results() {
     println!("}}");
     for (i, (x, y)) in [(1, 2), (2, 1), (1, 1)].into_iter().enumerate() {
         println!("test \"Candidate and suffix comparison {i}\" {{");
-        let candidate = |weight| Candidate { estimated_weight: weight, real_weight: 0, state: 3 };
+        let candidate = |weight| Candidate {
+            estimated_weight: weight,
+            real_weight: 0,
+            state: 3,
+        };
         let (a, b) = (candidate(x), candidate(y));
         for (name, weight) in [("a", x), ("b", y)] {
-            println!("    let {name} = Candidate<i32, i32> {{ estimated_weight: {weight}, real_weight: 0, state: 3 }}");
+            println!(
+                "    let {name} = Candidate<i32, i32> {{ estimated_weight: {weight}, real_weight: 0, state: 3 }}"
+            );
         }
         let prefix = "graph__astar__Candidate_V__E__";
-        println!("    assert match {prefix}cmp(a, b) {{ .{:?} => true, _ => false }}", a.cmp(&b));
+        println!(
+            "    assert match {prefix}cmp(a, b) {{ .{:?} => true, _ => false }}",
+            a.cmp(&b)
+        );
         let partial = a.partial_cmp(&b).unwrap();
-        println!("    assert match {prefix}partial_cmp(a, b) {{ .Some(.{partial:?}) => true, _ => false }}");
-        let s = Suffix { index: 0, rank: (x, 2) };
-        let t = Suffix { index: 1, rank: (y, 4) };
+        println!(
+            "    assert match {prefix}partial_cmp(a, b) {{ .Some(.{partial:?}) => true, _ => false }}"
+        );
+        let s = Suffix {
+            index: 0,
+            rank: (x, 2),
+        };
+        let t = Suffix {
+            index: 1,
+            rank: (y, 4),
+        };
         println!("    let s = Suffix {{ index: 0, rank: ({x}, 2) }}");
         println!("    let t = Suffix {{ index: 1, rank: ({y}, 4) }}");
-        println!("    assert match string__suffix_array__Suffix_cmp(s, t) {{ .{:?} => true, _ => false }}", s.cmp(&t));
+        println!(
+            "    assert match string__suffix_array__Suffix_cmp(s, t) {{ .{:?} => true, _ => false }}",
+            s.cmp(&t)
+        );
         println!("}}");
     }
 }
@@ -2362,14 +3115,23 @@ fn checked_algorithms() {
     }
     for n in 0..=12 {
         for k in 0..=n {
-            println!("    assert combinations({n}, {k}) == {}", combinations(n, k));
+            println!(
+                "    assert combinations({n}, {k}) == {}",
+                combinations(n, k)
+            );
         }
     }
     for a in 0..17 {
-        println!("    assert legendre_symbol({a}, 17) == {}", legendre_symbol(a, 17));
+        println!(
+            "    assert legendre_symbol({a}, 17) == {}",
+            legendre_symbol(a, 17)
+        );
     }
     for x in 1..17 {
-        println!("    assert mod_inverse_3({x}, 17) == {}", mod_inverse(x, 17));
+        println!(
+            "    assert mod_inverse_3({x}, 17) == {}",
+            mod_inverse(x, 17)
+        );
         for power in [-3, -1, 0, 1, 6] {
             let value = modular_exponential(x, power, 17);
             println!("    assert modular_exponential({x}, {power}, 17) == {value}");
@@ -2379,7 +3141,10 @@ fn checked_algorithms() {
 
     println!("test \"owned text and matrix data\" {{");
     for text in ["", "aMz z!", "éü水abc"] {
-        println!("    assert theoretical_rot13({text:?}) == {:?}", theoretical_rot13(text));
+        println!(
+            "    assert theoretical_rot13({text:?}) == {:?}",
+            theoretical_rot13(text)
+        );
     }
     let data = vec![0, 1, 2, -3, 4, 5];
     let matrix = Matrix::new(data.clone(), 2, 3);
@@ -2415,13 +3180,21 @@ fn segments() {
         let y = if i == 5 { -1. } else { x };
         let point = Point::new(x, y);
         println!("    let p{i} = geometry__point__Point_new({x:?}, {y:?})");
-        println!("    assert {prefix}on_segment(line, p{i}) == {}", line.on_segment(&point));
+        println!(
+            "    assert {prefix}on_segment(line, p{i}) == {}",
+            line.on_segment(&point)
+        );
         if line.is_colinear(&point) {
             let expected = line.colinear_point_on_segment(&point);
             println!("    assert {prefix}colinear_point_on_segment(line, p{i}) == {expected}");
         }
     }
-    for (a, b, c, d) in [(0., 3., 3., 0.), (3., 3., 4., 5.), (1., 1., 2., 2.), (0., 2., 1., 3.)] {
+    for (a, b, c, d) in [
+        (0., 3., 3., 0.),
+        (3., 3., 4., 5.),
+        (1., 1., 2., 2.),
+        (0., 2., 1., 3.),
+    ] {
         let expected = line.intersects(&Segment::new(a, b, c, d));
         let other = format!("{prefix}new({a:?}, {b:?}, {c:?}, {d:?})");
         println!("    assert {prefix}intersects(line, {other}) == {expected}");
@@ -2444,23 +3217,39 @@ fn main() {
             for (x, y, w, h) in [(0, 0, 1, 1), (-4, 2, 5, 7), (3, -3, 8, 1)] {
                 let rect = imageproc::rect::Rect::at(x, y).of_size(w, h);
                 println!("test \"rectangle {x} {y}\" {{");
-                println!("    let r = rect__RectPosition_of_size(rect__Rect_at({x}, {y}), {w}, {h})");
-                println!("    assert r.left == {} && r.top == {}", rect.left(), rect.top());
-                println!("    assert r.width == {} && r.height == {}", rect.width(), rect.height());
+                println!(
+                    "    let r = rect__RectPosition_of_size(rect__Rect_at({x}, {y}), {w}, {h})"
+                );
+                println!(
+                    "    assert r.left == {} && r.top == {}",
+                    rect.left(),
+                    rect.top()
+                );
+                println!(
+                    "    assert r.width == {} && r.height == {}",
+                    rect.width(),
+                    rect.height()
+                );
                 println!("}}");
             }
             lookup_tables();
             points();
             forest::constructors();
+            imageproc_borrow_snapshots();
         }
         Some("image") => {
             colors();
+            pixel_borrows();
+            image_private_borrow_snapshots();
             typed_errors::image_errors::compare();
             typed_traits::image();
             typed_floats::image();
             typed_kernels::image();
         }
-        Some("regex") => byte_search(),
+        Some("regex") => {
+            byte_search();
+            regex_matches();
+        }
         Some("Rust") => {
             typed_floats::algorithms();
             typed_kernels::algorithms();
@@ -2478,6 +3267,8 @@ fn main() {
             text_and_bytes();
             typed_vectors::compare();
             schedules();
+            text_byte_views();
+            rust_borrow_snapshots();
         }
         Some("libm") => {
             integers();
@@ -2492,9 +3283,13 @@ fn main() {
             typed_traits::json();
             typed_floats::json();
             typed_kernels::json();
+            json_reader_snapshots();
             for shift in [0, 4] {
                 println!("test \"hex table shift {shift}\" {{");
-                println!("    let expected: [i16; 256] = {:?}", build_hex_table(shift));
+                println!(
+                    "    let expected: [i16; 256] = {:?}",
+                    build_hex_table(shift)
+                );
                 println!("    let actual = build_hex_table({shift})");
                 println!("    for i in 0u64..256 {{ assert actual[i] == expected[i] }}\n}}");
             }

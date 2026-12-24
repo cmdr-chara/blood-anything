@@ -340,6 +340,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::AddrOf(_, _, array) if matches!(array.kind, E::Array(_)) => array,
             _ => recv,
         };
+        if let Some(view) = self.byte_text_view(recv)? {
+            return Ok(view);
+        }
         let ty = self.check.expr_ty(recv);
         let borrowed = self.check.expr_ty_adjusted(recv).is_ref();
         // A plain loop can evaluate its borrow directly, even for adj[v].

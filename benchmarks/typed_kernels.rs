@@ -1,11 +1,15 @@
 // Compare libm kernels, enum pairs and matrix products through the original code.
 use crate::typed_floats::original::{
-    N, Projection as Matrix, TransformationClass, checked_binomial, start_positions,
+    HogOptions, HogSpec, N, Projection as Matrix, TransformationClass, checked_binomial,
+    dp_fits_u64, floor, index, start_positions,
 };
 use image::flat::NormalForm;
 use libm::support::{HInt, Int};
-use the_algorithms_rust::dynamic_programming::coin_change;
-use the_algorithms_rust::math::{chinese_remainder_theorem, greatest_common_divisor_stein};
+use the_algorithms_rust::dynamic_programming::{coin_change, egg_drop, matrix_chain_multiply};
+use the_algorithms_rust::hashing::fletcher;
+use the_algorithms_rust::math::{
+    chinese_remainder_theorem, get_nth_frizzy, greatest_common_divisor_stein, is_armstrong_number,
+};
 
 #[allow(dead_code, clippy::all)]
 mod j0 {
@@ -324,6 +328,86 @@ pub fn imageproc() {
         );
     }
     println!("}}");
+    println!("test \"seam bounds and HOG lengths\" {{");
+    for width in [0, 1, 640, 1 << 20, 1 << 40, usize::MAX] {
+        for height in [0, 1, 2, 3, 480, 8193, 1 << 24] {
+            println!(
+                "    assert dp_fits_u64({width}, {height}) == {}",
+                dp_fits_u64(width, height)
+            );
+        }
+    }
+    for (orientations, block_side, blocks_wide, blocks_high) in
+        [(9, 2, 7, 15), (1, 1, 1, 1), (8, 3, 0, 4)]
+    {
+        let options = HogOptions {
+            orientations,
+            signed: true,
+            cell_side: 8,
+            block_side,
+            block_stride: 1,
+        };
+        let spec = HogSpec {
+            options,
+            cells_wide: 8,
+            cells_high: 16,
+            blocks_wide,
+            blocks_high,
+        };
+        let call = format!(
+            "HogSpec {{ options: HogOptions {{ orientations: {orientations}, signed: true, cell_side: 8, block_side: {block_side}, block_stride: 1 }}, cells_wide: 8, cells_high: 16, blocks_wide: {blocks_wide}, blocks_high: {blocks_high} }}"
+        );
+        println!(
+            "    assert hog__HogSpec_descriptor_length({call}) == {}",
+            spec.descriptor_length()
+        );
+        println!(
+            "    assert hog__HogSpec_block_descriptor_length({call}) == {}",
+            spec.block_descriptor_length()
+        );
+        println!(
+            "    assert hog__HogSpec_block_grid_lengths({call}) == {:?}",
+            spec.block_grid_lengths()
+        );
+    }
+    println!("}}");
+    println!("test \"projected points\" {{");
+    let transform = [1.5f32, -0.25, 3.0, 0.75, 2.0, -7.5, 0.01, -0.02, 1.0];
+    for class in 0..3 {
+        let name = ["Translation", "Affine", "Projection"][class];
+        println!(
+            "    let point{class} = Projection {{ transform: {transform:?}, inverse: {transform:?}, class: TransformationClass.{name} }}"
+        );
+        for (x, y) in [
+            (0.0f32, 0.0f32),
+            (-0.0, 1.0),
+            (13.25, -4.5),
+            (-100.0, 0.0),
+            (1e30, 1e30),
+        ] {
+            let matrix = Matrix {
+                transform,
+                inverse: transform,
+                class: match class {
+                    0 => TransformationClass::Translation,
+                    1 => TransformationClass::Affine,
+                    _ => TransformationClass::Projection,
+                },
+            };
+            let (a, b) = matrix * (x, y);
+            println!(
+                "    let (a, b): (f32, f32) = geometric_transformations__Projection_mul_2(point{class}, ({}, {}))",
+                bits32(x),
+                bits32(y)
+            );
+            println!(
+                "    assert {}\n    assert {}",
+                same!("a".to_string(), a),
+                same!("b".to_string(), b)
+            );
+        }
+    }
+    println!("}}");
     println!("test \"projection composition\" {{");
     let classes = || [Translation, Affine, Projection];
     for (i, a) in classes().into_iter().enumerate() {
@@ -401,6 +485,74 @@ pub fn algorithms() {
             format!("chinese_remainder_theorem(residues{i}, moduli{i})"),
             chinese_remainder_theorem(a, m),
         );
+    }
+    println!("}}");
+    println!("test \"integer powers in algorithms\" {{");
+    for eggs in 0..6 {
+        for floors in 0..13 {
+            option(
+                format!("egg_drop({eggs}, {floors})"),
+                egg_drop(eggs, floors),
+            );
+        }
+    }
+    for text in [
+        "",
+        "a",
+        "abcde",
+        "abcdefgh",
+        "h\u{e9}\u{1f600}",
+        "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~",
+    ] {
+        println!("    assert fletcher(\"{text}\") == {}", fletcher(text));
+    }
+    for n in [
+        0, 1, 9, 10, 153, 154, 370, 371, 407, 1634, 8208, 9474, 9475, 1741725, 146511208,
+    ] {
+        println!(
+            "    assert is_armstrong_number({n}) == {}",
+            is_armstrong_number(n)
+        );
+    }
+    for base in [-3, 0, 1, 2, 3, 7] {
+        for n in [-1, 0, 1, 2, 3, 8, 21, 100] {
+            println!(
+                "    assert {}",
+                same!(
+                    format!("get_nth_frizzy({base}, {n})"),
+                    get_nth_frizzy(base, n)
+                )
+            );
+        }
+    }
+    for p in [2, 3, 5, 7, 97] {
+        for n in [0, 1, 4, 10, 99, 100, 1000] {
+            println!("    assert index({p}, {n}) == {}", index(p, n));
+        }
+    }
+    for x in [0.0, -0.0, 1.2345, -1.2345, 7.999, 1e9] {
+        for scale in [0, 1, 3, 9] {
+            println!(
+                "    assert {}",
+                same!(format!("floor({}, {scale})", bits64(x)), floor(x, scale))
+            );
+        }
+    }
+    for dimensions in [
+        vec![2, 3],
+        vec![40, 20, 30, 10, 30],
+        vec![1, 2, 3, 4, 3],
+        vec![10, 20, 30],
+        vec![5, 4, 6, 2, 7, 9],
+    ] {
+        println!(
+            "    assert (try matrix_chain_multiply({dimensions:?})).ok() == .Some({})",
+            matrix_chain_multiply(dimensions.clone()).unwrap()
+        );
+    }
+    for dimensions in [vec![], vec![5]] {
+        assert!(matrix_chain_multiply(dimensions.clone()).is_err());
+        println!("    assert (try matrix_chain_multiply({dimensions:?})).is_err()");
     }
     println!("}}");
 }

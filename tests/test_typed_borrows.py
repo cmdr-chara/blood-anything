@@ -1,0 +1,250 @@
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class TypedBorrowTranslation(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def translate(self, source, output, *flags):
+        subprocess.run([*CLI, source, output, *flags], check=True)
+        subprocess.run(["blood", "check"], cwd=output, check=True)
+        report = json.loads((output / "translation.json").read_text())
+        self.assertEqual(report["parser"], "rustc_driver")
+        return report, {f["name"]: f for f in report["functions"]}
+
+    def test_match_string_and_bytes_views(self):
+        source = self.root / "match_views.rs"
+        source.write_text(r'''
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct MatchStr<'h> {
+    haystack: &'h str,
+    start: usize,
+    end: usize,
+}
+
+impl<'h> MatchStr<'h> {
+    pub fn start(&self) -> usize { self.start }
+    pub fn end(&self) -> usize { self.end }
+    pub fn is_empty(&self) -> bool { self.start == self.end }
+    pub fn len(&self) -> usize { self.end - self.start }
+    pub fn range(&self) -> core::ops::Range<usize> { self.start..self.end }
+    pub fn as_str(&self) -> &'h str { &self.haystack[self.range()] }
+    fn new(haystack: &'h str, start: usize, end: usize) -> MatchStr<'h> {
+        MatchStr { haystack, start, end }
+    }
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+pub struct MatchBytes<'h> {
+    haystack: &'h [u8],
+    start: usize,
+    end: usize,
+}
+
+impl<'h> MatchBytes<'h> {
+    pub fn start(&self) -> usize { self.start }
+    pub fn end(&self) -> usize { self.end }
+    pub fn is_empty(&self) -> bool { self.start == self.end }
+    pub fn len(&self) -> usize { self.end - self.start }
+    pub fn range(&self) -> core::ops::Range<usize> { self.start..self.end }
+    pub fn as_bytes(&self) -> &'h [u8] { &self.haystack[self.range()] }
+    fn new(haystack: &'h [u8], start: usize, end: usize) -> MatchBytes<'h> {
+        MatchBytes { haystack, start, end }
+    }
+}
+
+pub fn string_match_len(n: i32) -> i32 {
+    let text = "Greek: αβγδ";
+    let m = MatchStr::new(text, 7, 15);
+    m.len() as i32 + n * 0
+}
+
+pub fn string_match_start(n: i32) -> i32 {
+    let text = "Greek: αβγδ";
+    let m = MatchStr::new(text, 7, 15);
+    m.start() as i32 + n * 0
+}
+
+pub fn string_slice_len(n: i32) -> i32 {
+    let text = "Greek: αβγδ";
+    let m = MatchStr::new(text, 7, 15);
+    m.as_str().len() as i32 + n * 0
+}
+
+pub fn bytes_slice_len(n: i32) -> i32 {
+    let text = "Greek: αβγδ".as_bytes();
+    let m = MatchBytes::new(text, 7, 15);
+    m.as_bytes().len() as i32 + n * 0
+}
+''')
+        report, items = self.translate(
+            source, self.root / "verify-port", "--verify", "--count", "16"
+        )
+        port = self.root / "port"
+        self.translate(source, port)
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(
+            report["verified_symbols"],
+            ["string_match_len", "string_match_start", "string_slice_len", "bytes_slice_len"],
+        )
+        self.assertEqual(report["verified_samples"], 64)
+        self.assertIsNone(items["MatchStr__h__as_str"]["todo"])
+        self.assertIsNone(items["MatchBytes__h__as_bytes"]["todo"])
+        blood = (port / "port.blood").read_text()
+        self.assertIn("pub struct MatchStr { haystack: str", blood)
+        self.assertIn("pub struct MatchBytes { haystack: [u8]", blood)
+        self.assertIn("this.haystack[this.start..this.end]", blood)
+        (port / "behavior.blood").write_text('''namespace baport
+
+test "UTF-8 string and byte views match" {
+    let text = "Greek: αβγδ"
+    let bytes = std.bytes.of_str(text)
+    let s = MatchStr__h__new(text, 7, 15)
+    let b = MatchBytes__h__new(bytes, 7, 15)
+    assert MatchStr__h__as_str(s) == "αβγδ"
+    assert MatchStr__h__len(s) == 8
+    assert MatchBytes__h__len(b) == 8
+    assert MatchStr__h__range(s) == (7, 15) && MatchBytes__h__range(b) == (7, 15)
+    assert std.bytes.cmp(MatchBytes__h__as_bytes(b), std.bytes.of_str("αβγδ")) == .Equal
+}
+''')
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
+    def test_unrepresentable_borrowed_fields_and_returns_stay_todo(self):
+        source = self.root / "unsupported_borrows.rs"
+        source.write_text(r'''
+pub struct MutableBytes<'h> {
+    haystack: &'h mut [u8],
+}
+
+pub struct NestedText<'h> {
+    pair: (&'h str, i32),
+}
+
+pub struct Wrapper(i32);
+impl Wrapper {
+    pub fn deref(&self) -> &i32 { &self.0 }
+}
+pub fn free(n: i32) -> i32 { n }
+''')
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["symbols"], ["Wrapper_deref", "free"])
+        self.assertIsNone(items["Wrapper_deref"]["todo"])
+        diagnostics = "\n".join(report["diagnostics"])
+        self.assertIn("borrowed field MutableBytes.haystack", diagnostics)
+        self.assertIn("borrowed field NestedText.pair", diagnostics)
+
+    def test_inlining_requires_exact_start_end_range_method(self):
+        source = self.root / "range_shape.rs"
+        source.write_text(r'''
+pub struct Span<'h> {
+    haystack: &'h str,
+    start: usize,
+    end: usize,
+}
+impl<'h> Span<'h> {
+    fn new(haystack: &'h str) -> Span<'h> {
+        Span { haystack, start: 1, end: 4 }
+    }
+    pub fn wrong_range(&self) -> core::ops::Range<usize> { self.end..self.start }
+    pub fn slice_wrong(&self) -> &'h str { &self.haystack[self.wrong_range()] }
+    pub fn range(&self) -> core::ops::Range<usize> { self.start..self.end }
+    pub fn slice_right(&self) -> &'h str { &self.haystack[self.range()] }
+}
+pub fn right(n: i32) -> i32 {
+    let span = Span::new("abcdef");
+    span.slice_right().len() as i32 + n * 0
+}
+pub fn wrong(n: i32) -> i32 {
+    let span = Span::new("abcdef");
+    span.slice_wrong().len() as i32 + n * 0
+}
+''')
+        _, items = self.translate(source, self.root / "port")
+        self.assertIsNone(items["Span__h__slice_right"]["todo"])
+        self.assertIsNone(items["right"]["todo"])
+        self.assertTrue(items["Span__h__slice_wrong"]["todo"])
+        self.assertTrue(items["wrong"]["todo"])
+
+    def test_copy_snapshots_and_shared_slice_views(self):
+        source = self.root / "copy_snapshots.rs"
+        source.write_text(r'''
+pub struct Pair([i32; 2]);
+impl Pair {
+    fn new() -> Pair { Pair([7, 11]) }
+    pub fn at(&self, index: usize) -> &i32 { &self.0[index] }
+}
+pub fn copy_cell(n: i32) -> i32 {
+    let pair = Pair::new();
+    *pair.at(n as usize % 2)
+}
+pub fn tail_len(n: i32) -> i32 {
+    let row = [3, 5, 8, 13];
+    tail(&row).len() as i32 + n * 0
+}
+fn tail<'a>(xs: &'a [i32]) -> &'a [i32] { &xs[1..] }
+pub fn byte_sum(text: &str) -> u64 {
+    let mut sum = 0;
+    for byte in text.as_bytes() { sum += *byte as u64; }
+    sum
+}
+pub fn byte_at(text: &str, index: usize) -> u8 { text.as_bytes()[index] }
+fn tail_mut<'a>(xs: &'a mut [i32]) -> &'a mut [i32] { &mut xs[1..] }
+struct Reader<'a> { slice: &'a [u8], index: usize }
+impl<'a> Reader<'a> {
+    fn truncate(&mut self) { self.slice = &self.slice[..self.index]; }
+}
+''')
+        report, items = self.translate(source, self.root / "port", "--verify", "--count", "8")
+        self.assertEqual(report["verified_samples"], 16)
+        self.assertIsNone(items["Pair_at"]["todo"])
+        self.assertIsNone(items["tail"]["todo"])
+        self.assertIsNone(items["byte_sum"]["todo"])
+        self.assertIsNone(items["byte_at"]["todo"])
+        self.assertEqual(items["tail_mut"]["todo"], "escaping borrow")
+        self.assertEqual(items["Reader__a__truncate"]["todo"], "borrowed place alias")
+
+    def test_copy_text_struct_snapshots(self):
+        source = self.root / "copy_text.rs"
+        source.write_text(r'''
+#[derive(Clone, Copy)]
+pub struct CopyLabel<'a> { text: &'a str }
+impl<'a> CopyLabel<'a> {
+    fn new(text: &'a str) -> CopyLabel<'a> { CopyLabel { text } }
+    pub fn read(&self) -> &'a str { self.text }
+}
+pub fn label_len(n: i32) -> i32 {
+    CopyLabel::new("αβγδ").read().len() as i32 + n * 0
+}
+''')
+        report, items = self.translate(source, self.root / "port", "--verify", "--count", "8")
+        self.assertEqual(report["verified_samples"], 8)
+        self.assertIsNone(items["CopyLabel__a__read"]["todo"])
+        plain = self.root / "plain-port"
+        self.translate(source, plain)
+        blood = (plain / "port.blood").read_text()
+        self.assertIn("pub struct CopyLabel { text: str }", blood)
+        self.assertIn("text: (text).clone()", blood)

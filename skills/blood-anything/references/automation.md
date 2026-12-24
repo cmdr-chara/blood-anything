@@ -74,6 +74,8 @@ A `ref mut` binding to a primitive payload of a local enum is copied, updated an
 
 `Range` values of integers become pairs and can be stored, read, cloned and iterated. `Arc<str>` becomes a `str` copy; `Arc::get_mut` and `Arc::ptr_eq` stay TODOs because a copy cannot answer them. `?` on an `Option` returns early outside closures. `partition_point` probes the same elements as the standard library. `trim`, `split_once` and integer `parse().ok()` use generated helpers, since Blood's `trim` only removes ASCII whitespace.
 
+A function returning a shared reference to immutable `Copy` data returns a copy, and a shared slice stays a Blood view. References to data with interior mutability or to values that are not `Copy` stay TODOs. `bytes`, `match_indices` with a character list, `split_whitespace` and `split_inclusive(char::is_whitespace)` are collected before the loop, which Rust code cannot observe. Integer `pow` stops on overflow.
+
 Associated types become extra trait parameters. A function taking `V: Visitor` and returning `V::Value` takes a `V_Value` parameter and requires `BaTrait_serde_de_Visitor<V_Value>`. The generated trait lists only the operations used. Implement it in Blood for each type passed in. Those types must be `Copy`. Iterator and closure traits, traits with type arguments and generic error types remain TODOs.
 
 The driver uses the compiler’s `Ordering` enum for `Ord::cmp` and handles `min` and `max` on supported scalar and `Ord`-bounded operands. It evaluates both arguments once, from left to right. Generic calls that require a custom Rust ordering remain TODOs.

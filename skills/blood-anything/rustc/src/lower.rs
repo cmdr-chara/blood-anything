@@ -709,6 +709,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             || (mode == hir::BindingMode::NONE && ty.is_ref()))
                         && local.els.is_none()
                     {
+                        // A shared slice is already a Blood view, so keep its
+                        // lender relationship instead of flattening it to a copy.
+                        if crate::types::shared_slice(ty) {
+                            let local_ty = self.program.types.signature_type(ty)?;
+                            lines.push(format!(
+                                "let {}: {local_ty} = {value}",
+                                self.local_name(key)
+                            ));
+                            continue;
+                        }
                         // A shared str cannot observe writes. Materialize the
                         // text once, even if the initializer calls a getter.
                         if crate::types::shared_str(ty) {
@@ -1003,6 +1013,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
     }
 
+    pub(super) fn byte_text_view(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, receiver, [], _) = expr.kind else {
+            return Ok(None);
+        };
+        let ty = self.check.expr_ty(receiver).peel_refs();
+        let text = ty.is_str()
+            || ty
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String));
+        if !text
+            || self
+                .check
+                .type_dependent_def_id(expr.hir_id)
+                .is_none_or(|id| self.tcx.item_name(id).as_str() != "as_bytes")
+        {
+            return Ok(None);
+        }
+        let value = self.expr(expr)?;
+        let name = self.unique_local(format!("baByteText{}", expr.hir_id.local_id.as_u32()));
+        Ok(Some(block(&[format!("let {name}: [u8] = {value}"), name])))
+    }
+
     fn contains_partial_slice(&self, expr: &'tcx Expr<'tcx>) -> bool {
         match expr.kind {
             E::Index(base, index, _) => {
@@ -1210,6 +1245,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Err("assignment through partial slice".into())
             }
             E::Assign(x, y, _)
+                if self.contains_partial_slice(y)
+                    && self.place_root(x).is_some()
+                    && self.place_root(x) == self.place_root(y) =>
+            {
+                Err("borrowed place alias".into())
+            }
+            E::Assign(x, y, _)
                 if wide_int(self.check.expr_ty(x))
                     && let E::Path(path) = &x.kind
                     && matches!(self.check.qpath_res(path, x.hir_id), Res::Local(_)) =>
@@ -1377,12 +1419,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 };
                 Ok(format!("{}.{name}", self.expr(x)?))
             }
-            E::Index(x, index, _) if self.partial_range(index) => self.partial_slice(x, index),
+            E::Index(x, index, _) if self.partial_range(index) => {
+                if let Some(range) = self.inline_range(index) {
+                    Ok(format!("{}[{}]", self.expr(x)?, range))
+                } else {
+                    self.partial_slice(x, index)
+                }
+            }
             E::Index(x, index, _) => {
                 if !self.range_full(index) && !self.builtin_index(x, index) {
                     return Err("overloaded index".into());
                 }
-                let element = format!("{}[{}]", self.expr(x)?, self.expr(index)?);
+                let base = if let Some(view) = self.byte_text_view(x)? {
+                    view
+                } else {
+                    self.expr(x)?
+                };
+                let element = format!("{}[{}]", base, self.expr(index)?);
                 // A string read from a literal table must outlive the temporary array.
                 if ty.peel_refs().is_str()
                     && let E::Path(path) = &x.kind

@@ -145,6 +145,40 @@ test "text and ranges" {
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_string_pieces_powers_and_optional_minimum(self):
+        source = self.root / "pieces.rs"
+        source.write_text("""
+pub struct L { pub words: Vec<i64>, pub n: i64 }
+pub fn power(x: i64, n: u32) -> i64 { x.pow(n) }
+pub fn digits(a: &str, b: &str) -> bool { [a, b].iter().all(|s| s.bytes().all(|b| b.is_ascii_digit())) }
+pub fn least(a: Option<i64>, b: Option<i64>) -> Option<i64> { [a, b].into_iter().flatten().min() }
+pub fn marks(s: &str) -> usize { let mut n = 0; for (at, d) in s.match_indices(['<', '\\u{e9}']) { n = n * 31 + at + d.len(); } n }
+pub fn sizes(s: &str) -> usize { s.split_whitespace().fold(0, |n, w| n * 31 + w.len()) }
+pub fn pieces(s: &str) -> usize { s.split_inclusive(char::is_whitespace).fold(0, |n, w| n * 31 + w.len()) }
+pub fn words(v: &[L], i: usize) -> usize { let w = &v[i].words; w.len() + w.partition_point(|x| *x < 3) }
+pub fn moved(v: &[L], k: usize) -> i64 { let mut i = k; let w = &v[i].n; i += 1; *w + i as i64 }
+pub fn edited(v: &mut Vec<L>) -> i64 { let w = &v[0].n; let n = *w; v[0].n = 9; n }
+""")
+        port = self.root / "port"
+        _, functions = self.translate(source, port)
+        for name, function in functions.items():
+            self.assertEqual(bool(function["todo"]), name in {"moved", "edited"}, name)
+        # Expected values come from running the same Rust source.
+        (port / "pieces_test.blood").write_text("""namespace baport
+test "splitting text" {
+    assert power(2, 62) == 4611686018427387904 && power(-2, 63) == -9223372036854775807 - 1
+    assert power(0, 0) == 1 && digits("12", "") && !digits("1", "/")
+    assert least(Option<i64>.Some(3), Option<i64>.Some(-1)) == .Some(-1)
+    assert least(Option<i64>.None, Option<i64>.None).is_none()
+    assert marks("a<\\u{e9}") == 66 && marks("") == 0
+    assert sizes(" ab\\u{3000}c ") == 63 && pieces(" ab\\u{3000}c ") == 1118
+    let v: Vec<L> = [L { words: [1, 2, 3], n: 4 }]
+    assert words(v, 0) == 5
+}
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_refmut_writeback_rejects_alias_escape(self):
         source = self.root / "writeback_bad.rs"
         source.write_text("""
@@ -3139,7 +3173,7 @@ fn coerced(w: &Wrapper) -> &str { w }
         self.assertEqual(items["mutable"]["todo"], "escaping borrow")
         self.assertEqual(items["mutable_static"]["todo"], "escaping borrow")
         self.assertEqual(items["nested"]["todo"], "escaping borrow")
-        self.assertIn("unsupported item", items["copy_label"]["todo"])
+        self.assertIsNone(items["copy_label"]["todo"])
         self.assertIn("custom string coercion", items["coerced"]["todo"])
 
     def test_string_edits(self):

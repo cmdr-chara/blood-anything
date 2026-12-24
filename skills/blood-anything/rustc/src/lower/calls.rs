@@ -349,6 +349,91 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{name}({}){suffix}", values.join(", ")))
     }
 
+    // A std Range value cannot be represented in Blood, but a slice such as
+    // `text[self.range()]` can be inlined when `range()` is exactly the pair
+    // of `start` and `end` fields on its receiver.
+    pub(super) fn inline_range(&mut self, index: &'tcx Expr<'tcx>) -> Option<String> {
+        let range = self.check.expr_ty(index).ty_adt_def()?;
+        if !self.tcx.is_lang_item(range.did(), LangItem::Range) {
+            return None;
+        }
+        let E::MethodCall(_, receiver, [], _) = index.kind else {
+            return None;
+        };
+        if !matches!(receiver.kind, E::Path(_)) {
+            return None;
+        }
+        let id = self.check.type_dependent_def_id(index.hir_id)?;
+        let target = self.resolve(id, index.hir_id);
+        if !target.is_local() {
+            return None;
+        }
+        let local = target.expect_local();
+        let body = self.tcx.hir_body_owned_by(local);
+        let [param] = body.params else {
+            return None;
+        };
+        let PatKind::Binding(_, key, _, None) = param.pat.kind else {
+            return None;
+        };
+        let mut tail = body.value;
+        loop {
+            match tail.kind {
+                E::Block(block, None) if block.stmts.is_empty() && block.expr.is_some() => {
+                    tail = block.expr.unwrap();
+                }
+                E::DropTemps(inner) | E::Use(inner, _) => tail = inner,
+                _ => break,
+            }
+        }
+        let E::Struct(_, fields, hir::StructTailExpr::None) = tail.kind else {
+            return None;
+        };
+        if fields.len() != 2 {
+            return None;
+        }
+        let check = self.tcx.typeck(local);
+        let mut bounds = Vec::new();
+        for field in fields {
+            let name = field.ident.name.as_str();
+            if !matches!(name, "start" | "end") {
+                return None;
+            }
+            let E::Field(mut base, field_name) = field.expr.kind else {
+                return None;
+            };
+            if field_name.name != field.ident.name {
+                return None;
+            }
+            loop {
+                match base.kind {
+                    E::DropTemps(inner) | E::Use(inner, _) | E::Unary(UnOp::Deref, inner) => {
+                        base = inner;
+                    }
+                    _ => break,
+                }
+            }
+            let E::Path(ref path) = base.kind else {
+                return None;
+            };
+            if !matches!(check.qpath_res(path, base.hir_id), Res::Local(id) if id == key) {
+                return None;
+            }
+            bounds.push(name.to_owned());
+        }
+        if bounds
+            .iter()
+            .filter(|name| name.as_str() == "start")
+            .count()
+            != 1
+            || bounds.iter().filter(|name| name.as_str() == "end").count() != 1
+        {
+            return None;
+        }
+        let receiver = self.expr(receiver).ok()?;
+        Some(format!("{receiver}.start..{receiver}.end"))
+    }
+
     // A local Result call normally propagates with '?'. When the caller
     // inspects it, capture only that call's failure, preserving argument effects.
     pub(super) fn capture_result(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
@@ -1386,6 +1471,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
         {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
+        }
+        if name == "as_bytes" && args.is_empty() && text && tcx.trait_of_assoc(id).is_none() {
+            return self.expr(receiver);
         }
         if text
             && name == "repeat"

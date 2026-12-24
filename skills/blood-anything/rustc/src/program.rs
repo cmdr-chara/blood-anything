@@ -226,7 +226,7 @@ impl<'tcx> Function<'tcx> {
             self.effects.fails.insert(wrapper);
             output = value;
         }
-        self.snapshot_text = self.error.is_none() && crate::types::shared_str(output);
+        self.snapshot_text = self.error.is_none() && types.snapshot_ref(output);
         if !self.snapshot_text && types.borrowed(output) {
             return Err("escaping borrow".into());
         }
