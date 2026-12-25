@@ -1037,6 +1037,75 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         return Ok(expr);
     }
 
+    // A dependency can wrap str::trim_matches in a tiny function. rustc
+    // passes a noncapturing closure as a zero-sized constant. Inspect its
+    // actual MIR, admitting only scalar comparisons and boolean control flow.
+    fn trim_predicate(&mut self, operand: &mir::Operand<'tcx>) -> Code {
+        let tcx = self.tcx();
+        let ty::Closure(id, args) = *self.place_ty_of(operand).kind() else {
+            return Err("mir trim predicate".into());
+        };
+        if !matches!(operand, mir::Operand::Constant(_))
+            || !args.as_closure().upvar_tys().is_empty()
+            || !tcx.is_mir_available(id)
+        {
+            return Err("mir trim capture".into());
+        }
+        let body = tcx.optimized_mir(id);
+        if body.arg_count != 2
+            || !body.return_ty().is_bool()
+            || !body.local_decls[mir::Local::from_usize(2)].ty.is_char()
+        {
+            return Err("mir trim signature".into());
+        }
+        for data in body.basic_blocks.iter() {
+            if !matches!(
+                data.terminator().kind,
+                mir::TerminatorKind::Goto { .. }
+                    | mir::TerminatorKind::SwitchInt { .. }
+                    | mir::TerminatorKind::Return
+            ) {
+                return Err("mir trim predicate control flow".into());
+            }
+            for statement in &data.statements {
+                if let mir::StatementKind::Assign(assign) = &statement.kind {
+                    let (place, value) = &**assign;
+                    let ty = body.local_decls[place.local].ty;
+                    if !(ty.is_char() || ty.is_bool())
+                        || !matches!(
+                            value,
+                            mir::Rvalue::Use(..)
+                                | mir::Rvalue::BinaryOp(
+                                    mir::BinOp::Eq
+                                        | mir::BinOp::Ne
+                                        | mir::BinOp::Lt
+                                        | mir::BinOp::Le
+                                        | mir::BinOp::Gt
+                                        | mir::BinOp::Ge,
+                                    _
+                                )
+                        )
+                    {
+                        return Err("mir trim predicate expression".into());
+                    }
+                }
+            }
+        }
+        let scalar = self.value("baScalar".into(), tcx.types.char);
+        let mut nested = MirInline {
+            lower: self.lower,
+            body,
+            args,
+            depth: self.depth + 1,
+            aliases: Default::default(),
+            closures: Default::default(),
+            machine: false,
+        };
+        let env = HashMap::from([(mir::Local::from_usize(2), scalar)]);
+        let test = nested.eval_block(mir::BasicBlock::ZERO, env, &mut 64, &mut HashSet::new())?;
+        Ok(format!("{{ (baScalar: u32) -> bool => {} }}", test.text))
+    }
+
     fn eval_block(
         &mut self,
         start: mir::BasicBlock,
@@ -1116,6 +1185,37 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     return Err("mir indirect call".into());
                 };
                 let nested_args = nested_args.skip_binder();
+                if let [source, pattern] = args.as_ref()
+                    && self.place_ty_of(&source.node).peel_refs().is_str()
+                    && self.tcx().crate_name(id.krate).as_str() == "core"
+                    && self.tcx().trait_of_assoc(id).is_none()
+                    && let name = self.tcx().item_name(id)
+                    && matches!(
+                        name.as_str(),
+                        "trim_matches" | "trim_start_matches" | "trim_end_matches"
+                    )
+                    && destination.projection.is_empty()
+                    && let Some(next) = target
+                {
+                    let text = self.eval_operand(&source.node, &env)?.text;
+                    let test = if self.place_ty_of(&pattern.node).is_char() {
+                        let ch = self.eval_operand(&pattern.node, &env)?.text;
+                        format!("{{ (baScalar: u32) -> bool => baScalar == {ch} }}")
+                    } else {
+                        self.trim_predicate(&pattern.node)?
+                    };
+                    self.lower.helper("baTrimBy");
+                    let left = name.as_str() != "trim_end_matches";
+                    let right = name.as_str() != "trim_start_matches";
+                    let code = format!("baTrimBy({text}, {left}, {right}, {test})");
+                    env.insert(
+                        destination.local,
+                        self.value(code, self.local_ty(destination.local)),
+                    );
+                    let out = self.eval_block(*next, env, gas, path);
+                    path.remove(&start);
+                    return out;
+                }
                 let mut inputs = Vec::new();
                 for operand in args.iter() {
                     inputs.push(self.eval_operand(&operand.node, &env)?);

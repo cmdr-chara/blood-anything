@@ -40,6 +40,94 @@ const TRIM: &str = "fn baTrim(s: str) -> str {
     (s[start..end]).clone()
 }";
 
+// Only total, side-effect-free predicates can be scanned from left to right
+// for a suffix. Both offsets are byte positions at scalar boundaries.
+const TRIM_BY: &str = "fn baTrimBy(s: str, left: bool, right: bool, by: u32 -> bool) -> str {
+    let at: u64 = 0
+    let start: u64 = 0
+    let end: u64 = if right { 0 } else { s.len() }
+    for c in s.chars() {
+        let next: u64 = at + baCharWidth(c)
+        if by(c) {
+            if left && start == at { start = next }
+        } else {
+            if !right { break }
+            end = next
+        }
+        at = next
+    }
+    if start >= end { return \"\" }
+    (s[start..end]).clone()
+}";
+
+const CHAR_IN: &str = "fn baCharIn(set: [u32], c: u32) -> bool {
+    for x in set {
+        if x == c { return true }
+    }
+    false
+}";
+
+const TRIM_TEXT: &str = "fn baTrimText(s: str, by: str, left: bool) -> str {
+    if by.len() == 0 { return s.clone() }
+    let start: u64 = 0
+    let end: u64 = s.len()
+    if left {
+        while s[start..].starts_with(by) { start += by.len() }
+    } else {
+        while s[0..end].ends_with(by) { end -= by.len() }
+    }
+    (s[start..end]).clone()
+}";
+
+const SPLIT_ONCE_BY: &str = "fn baSplitOnceBy(s: str, last: bool, by: u32 -> bool) -> Option<(str, str)> {
+    let at: u64 = 0
+    let start: u64 = 0
+    let end: u64 = 0
+    for c in s.chars() {
+        let next: u64 = at + baCharWidth(c)
+        if by(c) {
+            start = at
+            end = next
+            if !last { break }
+        }
+        at = next
+    }
+    if end == 0 { return .None }
+    .Some(((s[0..start]).clone(), (s[end..]).clone()))
+}";
+
+// For rsplitn leave all but the last limit - 1 matches in the prefix.
+const SPLIT_BY: &str = "fn baSplitBy(s: str, limit: u64, reverse: bool, inclusive: bool, terminator: bool, words: bool, by: u32 -> bool) -> Vec<str> {
+    let parts: Vec<str> = []
+    if limit == 0 { return parts }
+    let skip: u64 = 0
+    if reverse && limit <= s.len() {
+        for c in s.chars() {
+            if by(c) { skip += 1 }
+        }
+        skip = if skip >= limit { skip - (limit - 1) } else { 0 }
+    }
+    let at: u64 = 0
+    let start: u64 = 0
+    for c in s.chars() {
+        if parts.len() == limit - 1 { break }
+        let next: u64 = at + baCharWidth(c)
+        if by(c) {
+            if skip > 0 {
+                skip -= 1
+            } else {
+                let end: u64 = if inclusive { next } else { at }
+                if !words || start < end { parts.push((s[start..end]).clone()) }
+                start = next
+            }
+        }
+        at = next
+    }
+    if !terminator || start < s.len() { parts.push((s[start..]).clone()) }
+    if reverse { parts.reverse() }
+    parts
+}";
+
 const SPLIT_ONCE: &str = "fn baSplitOnce(s: str, by: str) -> Option<(str, str)> {
     let at: u64 = match (try s.find(by)) { .Ok(i) => i, .Err(_) => return .None }
     .Some(((s[0..at]).clone(), (s[at + by.len()..]).clone()))
@@ -431,10 +519,15 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],
         "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
+        "baTrimBy" => &[CHAR_WIDTH, TRIM_BY],
+        "baTrimText" => &[TRIM_TEXT],
+        "baCharIn" => &[CHAR_IN],
         "baSplitWhitespace" => &[WHITESPACE, CHAR_WIDTH, SPLIT_WHITESPACE],
         "baSplitAfterWhitespace" => &[WHITESPACE, CHAR_WIDTH, SPLIT_AFTER_WHITESPACE],
         "baMatchChars" => &[CHAR_WIDTH, MATCH_CHARS],
         "baSplitOnce" => &[SPLIT_ONCE],
+        "baSplitOnceBy" => &[CHAR_WIDTH, SPLIT_ONCE_BY],
+        "baSplitBy" => &[CHAR_WIDTH, SPLIT_BY],
         "baParseSigned" => &[PARSE_SIGNED],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
         "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
