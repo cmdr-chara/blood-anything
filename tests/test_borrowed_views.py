@@ -1,0 +1,237 @@
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+
+SKILL = Path(__file__).resolve().parents[1] / "skills/blood-anything"
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+SOURCE = r"""
+#![allow(dead_code)]
+use std::{cell::Cell, rc::Rc, sync::{Arc, Mutex}};
+
+struct Ticket(Rc<Cell<u32>>);
+impl Drop for Ticket {
+    fn drop(&mut self) { self.0.set(self.0.get() + 1); }
+}
+pub struct Counter { n: u32, ticket: Ticket }
+impl Counter {
+    pub fn add(&mut self, amount: u32) -> u32 {
+        self.n = self.n.wrapping_add(amount);
+        self.n
+    }
+}
+pub trait Current { fn current(&self) -> u32; }
+impl Current for Counter { fn current(&self) -> u32 { self.n } }
+pub struct State<T> {
+    counter: Counter, value: T, data: Vec<u32>,
+    cache: Arc<Mutex<u32>>, saved: Rc<u32>, hook: Box<dyn Fn(&str) -> u32>,
+}
+pub fn read<T: Copy>(s: &State<T>) -> T { s.value }
+pub fn update<T>(s: &mut State<T>, amount: u32) -> u32 {
+    let c = &mut s.counter;
+    return c.add(amount);
+}
+pub fn checked(s: &mut State<u32>, delta: u32) -> Result<u32, u32> {
+    let n = update(s, delta);
+    if n == 0 { Err(41) } else { Ok(n) }
+}
+pub fn twice(s: &mut State<u32>, amount: u32) -> Result<u32, u32> {
+    let n = checked(s, amount)?;
+    Ok(update(s, n))
+}
+pub fn take(s: &mut State<u32>) -> Vec<u32> { std::mem::take(&mut s.data) }
+pub fn observe(s: &State<u32>, other: &State<u32>) -> u32 {
+    let shared = s;
+    shared.counter.current().wrapping_add(read(other))
+}
+pub fn forwarded(s: &State<u32>) -> u32 { observe(s, s) }
+pub fn borrowed(s: &State<u32>) -> &u32 { &s.counter.n }
+pub fn effects(s: &mut State<u32>, t: &mut State<u32>) -> u32 {
+    s.counter.add({ t.counter.add(2); t.counter.n })
+}
+pub fn indexed(s: &mut State<u32>, t: &mut State<u32>) -> u32 {
+    let alias = &mut *s;
+    let slot = &mut alias.data[{ t.counter.add(1); 0 }];
+    *slot = slot.wrapping_add(t.counter.n);
+    s.data[0]
+}
+"""
+
+
+ORACLE = r"""
+fn main() {
+    for (start, delta) in [(0, 0), (u32::MAX, 1), (1, 7), (u32::MAX, u32::MAX)] {
+        let drops = Rc::new(Cell::new(0));
+        let cache = Arc::new(Mutex::new(37));
+        let saved = Rc::new(12);
+        let make = |n| State {
+            counter: Counter { n, ticket: Ticket(drops.clone()) },
+            value: 13u32, data: vec![n, delta],
+            cache: cache.clone(), saved: saved.clone(), hook: Box::new(|_| panic!()),
+        };
+        let mut s = make(start);
+        let mut t = make(delta);
+        let v = read(&s);
+        let a = update(&mut s, delta);
+        let result = twice(&mut s, 0);
+        let b = *borrowed(&s);
+        let c = forwarded(&s);
+        let d = effects(&mut s, &mut t);
+        let indexed_value = indexed(&mut s, &mut t);
+        let data = take(&mut s);
+        assert_eq!(indexed_value, data[0]);
+        println!("{start} {delta} {v} {a} {} {} {b} {c} {d} {} {} {} {}",
+            result.is_err(), result.unwrap_or_else(|e| e), s.counter.n, t.counter.n,
+            data[0], s.data.len());
+        assert_eq!(*cache.lock().unwrap(), 37);
+        assert_eq!((Arc::strong_count(&cache), Rc::strong_count(&saved)), (3, 3));
+        assert_eq!(drops.get(), 0);
+        drop((s, t));
+        assert_eq!(drops.get(), 2);
+    }
+}
+"""
+
+
+@unittest.skipUnless(
+    shutil.which("blood") and shutil.which("rustup")
+    and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
+    "requires Blood and the pinned rustc-dev nightly",
+)
+class BorrowedViews(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.port = self.root / "port"
+
+    def translate(self, source):
+        path = self.root / "views.rs"
+        path.write_text(source)
+        subprocess.run([sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc",
+                        path, self.port], check=True)
+        subprocess.run(["blood", "check"], cwd=self.port, check=True)
+        report = json.loads((self.port / "translation.json").read_text())
+        return {f["name"]: f["todo"] for f in report["functions"]}
+
+    def test_borrowed_fields_match_rust(self):
+        todos = self.translate(SOURCE)
+        self.assertEqual([name for name, reason in todos.items() if reason], ["Ticket_drop"])
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(SOURCE + ORACLE)
+        binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
+        rows = subprocess.check_output([binary], text=True).splitlines()
+        self.assertEqual(len(rows), 4)
+        tests = ["namespace baport"]
+        for i, row in enumerate(rows):
+            start, delta, v, a, failed, result, b, c, d, left, right, first, length = row.split()
+            tests.append(f"""
+test "partial borrow {i}" {{
+    let s = StateView<u32> {{ counter: CounterView {{ n: {start} }}, value: 13, data: [{start}, {delta}] }}
+    let t = StateView<u32> {{ counter: CounterView {{ n: {delta} }}, value: 13, data: [{delta}, {delta}] }}
+    assert read<u32>(s) == {v}
+    assert update<u32>(mut s, {delta}) == {a}
+    let r = try twice(mut s, 0)
+    assert r.is_err() == {failed}
+    assert match r {{ .Ok(n) => n == {result}, .Err(e) => e.value == {result} }}
+    assert borrowed(s) == {b}
+    assert forwarded(s) == {c}
+    assert effects(mut s, mut t) == {d}
+    assert indexed(mut s, mut t) == {first}
+    assert s.counter.n == {left} && t.counter.n == {right}
+    let extracted = take(mut s)
+    assert extracted[0] == {first} && extracted[1] == {delta} && s.data.len() == {length}
+}}
+""")
+        (self.port / "views_test.blood").write_text("\n".join(tests))
+        subprocess.run(["blood", "test"], cwd=self.port, check=True)
+
+    def test_transitive_hidden_arguments_and_lifetimes(self):
+        todos = self.translate(r"""
+use std::sync::Arc;
+struct Guard(u32);
+impl Drop for Guard { fn drop(&mut self) { assert!(self.0 != 0); } }
+pub struct Inner<'a, T> {
+    count: u32, owner: Arc<T>, loan: &'a mut u32,
+    maybe: Option<Guard>, pair: (Guard, u32), items: Vec<Guard>,
+}
+pub struct Outer<'a, T> { state: Inner<'a, T> }
+pub fn count(s: &Outer<Arc<u32>>) -> u32 { s.state.count }
+pub fn update(s: &mut Outer<Arc<u32>>) -> u32 {
+    s.state.count = s.state.count.wrapping_add(1);
+    count(s)
+}
+pub fn loan(s: &mut Outer<Arc<u32>>) { *s.state.loan = 9; }
+pub fn pop(s: &mut Outer<Arc<u32>>) { s.state.items.pop(); }
+pub fn clear(s: &mut Outer<Arc<u32>>) { s.state.maybe = None; }
+pub fn pair(s: &Outer<Arc<u32>>) -> u32 { s.state.pair.1 }
+pub fn local() -> u32 { let g = Guard(0); g.0 }
+""")
+        self.assertIsNone(todos["count"])
+        self.assertIsNone(todos["update"])
+        for name in ("loan", "pop", "clear", "pair", "local", "Guard_drop"):
+            self.assertTrue(todos[name], name)
+        (self.port / "views_test.blood").write_text("""
+namespace baport
+test "omitted generic and mutable loan" {
+    let s = OuterView { state: InnerView { count: 4294967295 } }
+    assert update(mut s) == 0
+    assert count(s) == 0
+}
+""")
+        subprocess.run(["blood", "test"], cwd=self.port, check=True)
+
+    def test_whole_or_hidden_uses_are_blocked(self):
+        todos = self.translate(SOURCE + r"""
+pub fn consume(s: State<u32>) -> u32 { s.counter.n }
+pub fn return_owned(s: State<u32>) -> State<u32> { s }
+pub fn return_ref(s: &State<u32>) -> &State<u32> { s }
+pub fn escape(s: &State<u32>) -> Option<&Counter> { Some(&s.counter) }
+pub fn replace(s: &mut State<u32>, t: &mut State<u32>) {
+    std::mem::swap(&mut s.counter, &mut t.counter);
+}
+pub fn swap(s: &mut State<u32>, t: &mut State<u32>) { std::mem::swap(s, t); }
+pub fn same(s: &State<u32>, t: &State<u32>) -> bool { std::ptr::eq(s, t) }
+pub fn omitted(s: &State<u32>) -> u32 { *s.saved }
+pub fn via_call(s: &State<u32>) -> u32 { omitted(s) }
+pub fn ignored(s: &State<u32>) { let _ = &s.cache; }
+pub fn capture(s: &State<u32>, xs: &[u32]) -> bool { xs.iter().any(|x| *x == *s.saved) }
+pub fn hook(s: &State<u32>) -> u32 { (s.hook)("x") }
+pub fn alias(s: &State<u32>) -> u32 { let r = s; *r.saved }
+pub fn destructure(s: &State<u32>) -> u32 { let State { saved, .. } = s; **saved }
+pub fn nested(s: &State<u32>) -> u32 { s.counter.ticket.0.get() }
+pub fn hidden_mut(s: &mut State<u32>) { s.saved = Rc::new(4); }
+pub fn aliased(x: &State<Cell<u32>>, y: &State<Cell<u32>>) -> u32 {
+    x.value.set(6);
+    y.value.get()
+}
+pub struct Buffer { storage: Vec<Cell<u32>>, tag: u32, handle: Rc<u32> }
+pub fn tag(b: &Buffer) -> u32 { b.tag }
+pub fn indirect(x: &Buffer, y: &Buffer) -> u32 {
+    x.storage[0].set(7);
+    y.storage[0].get()
+}
+pub fn same_buffer(x: &Buffer) -> u32 { indirect(x, x) }
+pub fn aggregate(s: &State<u32>) -> usize { std::mem::size_of_val(s) }
+pub fn hidden_drop(c: Counter) -> u32 { c.n }
+""")
+        for name in ("consume", "return_owned", "return_ref", "escape", "replace", "swap",
+                     "same", "omitted", "via_call", "ignored", "capture", "hook", "alias",
+                     "destructure", "nested", "hidden_mut", "aliased", "aggregate", "hidden_drop",
+                     "indirect", "same_buffer"):
+            self.assertTrue(todos[name], name)
+        self.assertIsNone(todos["tag"])
+        self.assertIn("Buffer.storage", todos["indirect"])
+        self.assertIn("blocked by omitted", todos["via_call"])
+        self.assertIn("Counter.ticket", todos["nested"])
+        self.assertIn("State.saved", todos["alias"])

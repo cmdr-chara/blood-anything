@@ -1,0 +1,335 @@
+//! A partial struct is only a representation of a borrow. Keep it out of
+//! Types::names, so owned types, constructors, returns and snapshots still
+//! require the complete Rust representation.
+
+use super::{Code, Types, ident, type_param_name};
+use hir::def_id::DefId;
+use hir::{
+    ExprKind as E, PatKind,
+    def::{DefKind, Res},
+    intravisit::Visitor,
+};
+use rustc_middle::ty::{self, Ty, TypeVisitableExt};
+use rustc_span::Symbol;
+use std::collections::{HashMap, HashSet};
+
+pub struct View {
+    pub(super) name: String,
+    pub(super) declaration: String,
+    params: Vec<usize>,
+    // A nested view is still partial. Only a complete field ends the check.
+    fields: HashMap<Symbol, Option<DefId>>,
+}
+
+fn applied(name: &str, args: &[String]) -> String {
+    if args.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{name}<{}>", args.join(", "))
+    }
+}
+
+impl<'tcx> Types<'tcx> {
+    pub fn prepare_views(
+        &mut self,
+        pruned: Vec<(DefId, String)>,
+        mut unique: impl FnMut(String) -> String,
+    ) {
+        let mut pending = HashMap::new();
+        for (id, name) in &pruned {
+            let def = self.tcx.adt_def(*id);
+            if def.has_dtor(self.tcx)
+                || self
+                    .tcx
+                    .generics_of(*id)
+                    .own_params
+                    .iter()
+                    .any(|p| matches!(p.kind, ty::GenericParamDefKind::Const { .. }))
+            {
+                continue;
+            }
+            pending.insert(
+                *id,
+                unique(format!("{}View", name.trim_start_matches("r#"))),
+            );
+        }
+        for (id, _) in pruned {
+            self.prepare_view(id, &mut pending);
+        }
+    }
+
+    fn prepare_view(&mut self, id: DefId, pending: &mut HashMap<DefId, String>) {
+        let Some(name) = pending.remove(&id) else {
+            return;
+        };
+        let tcx = self.tcx;
+        let env = ty::TypingEnv::post_analysis(tcx, id);
+        let mut fields = HashMap::new();
+        let mut used_params = HashSet::new();
+        let mut rendered = Vec::new();
+        let mut has_hidden_drop = false;
+        for field in tcx.adt_def(id).all_fields() {
+            let ty = tcx
+                .type_of(field.did)
+                .instantiate_identity()
+                .skip_normalization();
+            if ty.has_aliases() {
+                continue;
+            }
+            let nested = ty.ty_adt_def().map(|d| d.did());
+            if let Some(child) = nested {
+                self.prepare_view(child, pending);
+            }
+            let nested = nested.filter(|child| self.views.contains_key(child));
+            let mapped = if let Some(child) = nested {
+                has_hidden_drop = true;
+                self.view_type(child, ty).ok()
+            } else if self.view_field(ty, env) {
+                self.blood(ty).ok()
+            } else {
+                None
+            };
+            if let Some(mapped) = mapped {
+                rendered.push(format!("{}: {mapped}", ident(field.name)));
+                fields.insert(field.name, nested);
+                let mut record_params = |field: Ty<'tcx>| {
+                    for part in field.walk().filter_map(|a| a.as_type()) {
+                        if let ty::Param(param) = part.kind() {
+                            used_params.insert(param.index);
+                        }
+                    }
+                };
+                if let (Some(child), ty::Adt(_, args)) = (nested, ty.kind()) {
+                    for &index in &self.views[&child].params {
+                        record_params(args.type_at(index));
+                    }
+                } else {
+                    record_params(ty);
+                }
+            } else if ty.needs_drop(tcx, env) {
+                has_hidden_drop = true;
+            }
+        }
+        if !has_hidden_drop || fields.is_empty() {
+            return;
+        }
+        // A type argument used only behind an omitted field can itself be
+        // unrepresentable, e.g. Cache<Arc<...>>.
+        let (params, names): (Vec<_>, Vec<_>) = tcx
+            .generics_of(id)
+            .own_params
+            .iter()
+            .filter(|p| used_params.contains(&p.index))
+            .map(|p| (p.index as usize, type_param_name(p.name, p.index)))
+            .unzip();
+        let declaration = format!(
+            "pub struct {} {{ {} }}",
+            applied(&name, &names),
+            rendered.join(", ")
+        );
+        self.views.insert(
+            id,
+            View {
+                name,
+                params,
+                declaration,
+                fields,
+            },
+        );
+    }
+
+    fn view_field(&self, ty: Ty<'tcx>, env: ty::TypingEnv<'tcx>) -> bool {
+        // Freeze alone does not look through allocations, e.g. Vec<Cell<_>>.
+        // Check the contents as well before exposing a field to shared aliases.
+        !self.borrowed(ty)
+            && self.cloneable_data(ty)
+            && (ty.has_non_region_param() || ty.is_freeze(self.tcx, env))
+    }
+
+    fn view_type(&self, id: DefId, ty: Ty<'tcx>) -> Code {
+        let ty::Adt(_, args) = ty.kind() else {
+            return Err(format!("expected struct view for {ty}"));
+        };
+        let mut params = Vec::new();
+        for &index in &self.views[&id].params {
+            let arg = args.type_at(index);
+            if self.borrowed(arg)
+                || (!matches!(arg.kind(), ty::Param(_)) && !self.cloneable_data(arg))
+            {
+                return Err(format!("unsupported view argument {arg}"));
+            }
+            params.push(self.blood(arg)?);
+        }
+        Ok(applied(&self.views[&id].name, &params))
+    }
+
+    pub fn input_type(&self, body: &'tcx hir::Body<'tcx>, index: usize, ty: Ty<'tcx>) -> Code {
+        let ty::Ref(_, inner, _) = *ty.kind() else {
+            return self.signature_type(ty);
+        };
+        let Some(def) = inner
+            .ty_adt_def()
+            .filter(|d| self.views.contains_key(&d.did()))
+        else {
+            return self.signature_type(ty);
+        };
+        let pat = body.params[index].pat;
+        match pat.kind {
+            PatKind::Binding(hir::BindingMode::NONE, binding, _, None) => {
+                let mut scan = Uses {
+                    types: self,
+                    check: self.tcx.typeck_body(body.id()),
+                    env: ty::TypingEnv::post_analysis(self.tcx, binding.owner.def_id),
+                    places: HashMap::from([(binding, def.did())]),
+                    error: None,
+                };
+                scan.visit_expr(body.value);
+                if let Some(reason) = scan.error {
+                    return Err(reason);
+                }
+            }
+            PatKind::Wild => (),
+            _ => return Err("destructuring partial struct".into()),
+        }
+        self.view_type(def.did(), inner)
+    }
+}
+
+// Check the source HIR, including operands that a lowering shortcut might
+// elide. Only fixed reference aliases and reborrows for another checked
+// local function can use a partial place without projecting a field.
+struct Uses<'a, 'tcx> {
+    types: &'a Types<'tcx>,
+    check: &'a ty::TypeckResults<'tcx>,
+    env: ty::TypingEnv<'tcx>,
+    places: HashMap<hir::HirId, DefId>,
+    error: Option<String>,
+}
+
+impl<'tcx> Visitor<'tcx> for Uses<'_, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if self.error.is_some() {
+            return;
+        }
+        if let E::Path(hir::QPath::Resolved(_, path)) = expr.kind
+            && let Res::Local(id) = path.res
+            && let Some(&root) = self.places.get(&id)
+        {
+            self.error = self.check_place(expr, root).err();
+        } else if let E::Closure(closure) = expr.kind {
+            self.visit_expr(self.types.tcx.hir_body(closure.body).value);
+        } else {
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+}
+
+impl<'tcx> Uses<'_, 'tcx> {
+    fn check_place(
+        &mut self,
+        expr: &'tcx hir::Expr<'tcx>,
+        mut current: DefId,
+    ) -> Result<(), String> {
+        let tcx = self.types.tcx;
+        let check = self.check;
+        let mut child = expr.hir_id;
+        for (_, parent) in tcx.hir_parent_iter(child) {
+            if let hir::Node::LetStmt(local) = parent
+                && local.init.is_some_and(|init| init.hir_id == child)
+                && local.els.is_none()
+                && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                && let ty::Ref(_, inner, _) = check.pat_ty(local.pat).kind()
+                && inner.ty_adt_def().is_some_and(|d| d.did() == current)
+            {
+                self.places.insert(key, current);
+                return Ok(());
+            }
+            let hir::Node::Expr(parent) = parent else {
+                break;
+            };
+            match parent.kind {
+                E::Field(base, field) => {
+                    if check
+                        .expr_ty_adjusted(base)
+                        .peel_refs()
+                        .ty_adt_def()
+                        .map(|d| d.did())
+                        != Some(current)
+                    {
+                        break;
+                    }
+                    match self.types.views[&current].fields.get(&field.name) {
+                        None => {
+                            return Err(format!(
+                                "unavailable field {}.{field}",
+                                tcx.def_path_str(current)
+                            ));
+                        }
+                        Some(None) => {
+                            // A generic field can hide a destructor or interior
+                            // mutability at its point of use.
+                            let ty = check.expr_ty(parent);
+                            if !self.types.view_field(ty, self.env) {
+                                return Err(format!("unsupported view field {field}: {ty}"));
+                            }
+                            return Ok(());
+                        }
+                        Some(Some(nested)) => current = *nested,
+                    }
+                }
+                E::Unary(hir::UnOp::Deref, inner) if check.expr_ty(inner).is_ref() => {}
+                E::AddrOf(hir::BorrowKind::Ref, ..) | E::DropTemps(_) => {}
+                _ if self.borrowed_input(parent, child) == Some(current) => return Ok(()),
+                _ => break,
+            }
+            child = parent.hir_id;
+        }
+        Err(format!(
+            "whole use of partial struct {}",
+            tcx.def_path_str(current)
+        ))
+    }
+
+    // Only a concrete local reference parameter runs through input_type too.
+    // The normal call graph propagates a rejected body back to this caller.
+    fn borrowed_input(&self, call: &hir::Expr<'tcx>, child: hir::HirId) -> Option<DefId> {
+        let tcx = self.types.tcx;
+        let check = self.check;
+        let (mut id, generics, index) = match call.kind {
+            E::Call(fun, args) => {
+                let ty::FnDef(id, generics) = *check.expr_ty(fun).kind() else {
+                    return None;
+                };
+                let index = args.iter().position(|arg| arg.hir_id == child)?;
+                (id, generics.skip_binder(), index)
+            }
+            E::MethodCall(_, receiver, args, _) => {
+                let index = std::iter::once(receiver)
+                    .chain(args)
+                    .position(|arg| arg.hir_id == child)?;
+                (
+                    check.type_dependent_def_id(call.hir_id)?,
+                    check.node_args(call.hir_id),
+                    index,
+                )
+            }
+            _ => return None,
+        };
+        if !matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn) {
+            return None;
+        }
+        if tcx.trait_of_assoc(id).is_some()
+            && let Ok(Some(instance)) = ty::Instance::try_resolve(tcx, self.env, id, generics)
+        {
+            id = instance.def_id();
+        }
+        if !id.is_local() {
+            return None;
+        }
+        let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+        let ty::Ref(_, inner, _) = sig.inputs().get(index)?.kind() else {
+            return None;
+        };
+        Some(inner.ty_adt_def()?.did())
+    }
+}

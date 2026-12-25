@@ -28,6 +28,8 @@ use rustc_span::sym;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
+mod views;
+
 pub type Code = Result<String, String>;
 
 pub fn wide_int(ty: Ty<'_>) -> bool {
@@ -639,6 +641,7 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 }
 
 pub struct Types<'tcx> {
+    pub views: HashMap<DefId, views::View>,
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub io_error_used: std::cell::Cell<bool>,
     pub cow_str_used: std::cell::Cell<bool>,
@@ -1221,37 +1224,27 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
-    pub fn external_declarations(&self, used: &str) -> Vec<String> {
-        fn names(text: &str) -> Vec<String> {
-            let mut found = Vec::new();
-            let mut rest = text;
-            while let Some(at) = rest.find("Ext_") {
-                let tail = &rest[at..];
-                let len = tail
-                    .chars()
-                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                    .count();
-                found.push(tail[..len].to_owned());
-                rest = &tail[len..];
-            }
-            found
+    pub fn referenced_declarations(&self, used: &str) -> Vec<String> {
+        fn names(text: &str) -> impl Iterator<Item = &str> {
+            text.split(|c: char| !c.is_alphanumeric() && c != '_')
         }
         let declarations = self.external_definitions.borrow();
-        let mut by_name = HashMap::new();
-        for declaration in declarations.values() {
-            if let Some(name) = names(declaration).first() {
-                by_name.insert(name.clone(), declaration.clone());
-            }
+        if declarations.is_empty() && self.views.is_empty() {
+            return Vec::new();
         }
-        let mut pending = names(used);
+        let mut by_name = HashMap::new();
+        for (&id, declaration) in declarations.iter() {
+            by_name.insert(self.external_name(id), declaration);
+        }
+        for view in self.views.values() {
+            by_name.insert(view.name.clone(), &view.declaration);
+        }
+        let mut pending: Vec<_> = names(used).filter_map(|name| by_name.get(name)).collect();
         let mut seen = HashSet::new();
         let mut selected = Vec::new();
-        while let Some(name) = pending.pop() {
-            if !seen.insert(name.clone()) {
-                continue;
-            }
-            if let Some(declaration) = by_name.get(&name) {
-                pending.extend(names(declaration).into_iter().skip(1));
+        while let Some(&declaration) = pending.pop() {
+            if seen.insert(declaration) {
+                pending.extend(names(declaration).filter_map(|name| by_name.get(name)));
                 selected.push(declaration.clone());
             }
         }

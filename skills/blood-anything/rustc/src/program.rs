@@ -1797,7 +1797,7 @@ impl<'tcx> Function<'tcx> {
                         .push((name, format!("[{}]", types.blood(item)?)));
                     continue;
                 }
-                _ => types.signature_type(ty)?,
+                _ => types.input_type(body, index, ty)?,
             };
             let callable_mut_ref = matches!(
                 ty.kind(),
@@ -3173,6 +3173,7 @@ fn fuse_clone_implementation(operations: &BTreeMap<String, Operation>) -> Option
 pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace>) -> Value {
     let mut types = Types {
         tcx,
+        views: HashMap::new(),
         names: HashMap::new(),
         helpers: Default::default(),
         opaque_fields: Default::default(),
@@ -3297,6 +3298,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
     let mut diagnostics = Vec::new();
     let mut definitions = Vec::new();
+    let mut pruned_structs = Vec::new();
     // Remove unavailable field types transitively before lowering any signatures.
     loop {
         let size = data.len();
@@ -3304,7 +3306,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             Ok(_) => true,
             Err(reason) => {
                 diagnostics.push(format!("{}: {reason}", tcx.def_path_str(id)));
-                types.names.remove(&id);
+                if let Some(name) = types.names.remove(&id)
+                    && tcx.def_kind(id) == DefKind::Struct
+                {
+                    pruned_structs.push((id, name));
+                }
                 false
             }
         });
@@ -3321,6 +3327,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             definitions.push(text);
         }
     }
+    types.prepare_views(pruned_structs, |name| unique_name(name, &mut used));
     let mut errors = BTreeMap::new();
     let needed_trait_map = needed_trait_uses(tcx, &ids, &types.all_trait_impls);
     let empty_traits = HashSet::new();
@@ -4644,7 +4651,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         // Unicode case tables, emitted only in packages that case text.
         definitions.insert(0, crate::case_tables::CASE_HELPERS.trim().to_owned());
     }
-    definitions.extend(program.types.external_declarations(&used_external));
+    definitions.extend(program.types.referenced_declarations(&used_external));
     let mut output = json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics});
     if let Some(workspace) = workspace {
         workspace.export(&program, &clone_needing, &mut output);
