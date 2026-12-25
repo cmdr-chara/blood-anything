@@ -10,7 +10,7 @@ python3 examples/translate/live.py
 
 ## Typed Rust translation
 
-`translate --rustc` is experimental. On ten Rust libraries it emitted 3,629 of 6,696 active function bodies (54.20%) and left 3,067 TODOs (45.80%). All ten partial packages passed `blood check`. `regex` has the lowest share, with 33 of 311 bodies. All ten still require manual work. Runtime checks covered 91,886 results from 1,873 functions in all ten partial packages.
+`translate --rustc` is experimental. On ten Rust libraries on Linux x86-64 it emitted 3,708 of 6,692 active function bodies (55.41%) and left 2,984 TODOs (44.59%). All ten partial packages passed `blood check` and the main fixtures passed 1,967 native tests. `regex` has the lowest share, with 41 of 311 bodies. All ten still require manual work.
 
 When reporting a port, give the generated and blocked counts out of `translated + blocked`. Report type-check results separately. Name the exports compared at runtime and the sample count, or state that no comparisons ran. Use the current input's report for these numbers.
 

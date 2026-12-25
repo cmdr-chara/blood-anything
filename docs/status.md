@@ -19,7 +19,9 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 6,083 checked bodies out of 29,796 across 49 libraries and one binary. Blood rejected 103 of the 6,230 candidate bodies directly and 44 more depended on rejected code. The remaining functions include 145 distinct cross-target caller/callee pairs. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 9,469 checked bodies out of 29,796 (31.78%) across 49 libraries and one binary. The remaining 20,327 bodies have TODOs. The checked subset includes 900 of 1,560 bodies in `pz-core` (57.69%) and 319 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+
+The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. For the current run, five native Blood tests compared 85 results against Rust. They exercised the boolean parser from `pz-animals` through `pz-world`, boolean reads and writes in `pz-core`, integer option reads, zoom and streamer mode updates, and 28 getters on two UI element states.
 
 ~~~sh
 git clone https://github.com/H4ZM47/pz-rs.git ../pz-rs
@@ -29,29 +31,33 @@ python3 skills/blood-anything/scripts/ba.py translate --rustc --workspace ../pz-
 python3 -m unittest discover -s tests -p test_typed_workspace.py
 ~~~
 
-The differential test uses a small Cargo workspace with a renamed dependency, a generic identity function, mutation and error propagation. The real workspace still requires manual porting, especially for types with custom destructors, external types and calls requiring trait witnesses.
+The differential test uses a small Cargo workspace with a renamed dependency, a generic identity function, mutation and error propagation. It compares Rust and Blood after updating a nested boxed field through an imported view. Hidden fields stay in Rust. Shared ownership, interior mutability and calls requiring trait witnesses still account for many TODOs in the public workspace.
+
+For a scalar getter such as `self.st().x` where `st` only calls `self.state.borrow()`, the host can supply an `Option<StateView>` snapshot. Use `Some` with the projected fields when `try_borrow()` succeeds and `None` when it fails. The generated getter traps on `None`. This support is limited to owners with no ordinary visible fields and a local, nongeneric partial state. Guard returns, mutating accessors and accessors with other effects stay blocked.
 
 ## Typed library inventory
 
-**The experimental driver generated 54.20% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,067 bodies (45.80%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**On Linux x86-64 the experimental driver generated 55.41% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 2,984 bodies (44.59%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 1,967 native Blood tests with Clang 19. The separate iterator and image fixtures passed 56 and 41 tests respectively. Both expected iterator traps fired.
 
-| Library | Active bodies | Generated | Blocked | Generated share |
-| --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 795 | 542 | 59.46% |
-| imageproc | 504 | 198 | 306 | 39.29% |
-| itertools | 914 | 437 | 477 | 47.81% |
-| itoa | 26 | 6 | 20 | 23.08% |
-| ryu | 40 | 28 | 12 | 70.00% |
-| regex | 311 | 33 | 278 | 10.61% |
-| log | 81 | 36 | 45 | 44.44% |
-| json | 1,009 | 492 | 517 | 48.76% |
-| image | 1,441 | 584 | 857 | 40.53% |
-| libm | 1,033 | 1,020 | 13 | 98.74% |
-| **Total** | **6,696** | **3,629** | **3,067** | **54.20%** |
+| Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Rust | 1,337 | 830 | 507 | 62.08% | 424 |
+| imageproc | 504 | 209 | 295 | 41.47% | 89 |
+| itertools | 914 | 442 | 472 | 48.36% | 46 |
+| itoa | 26 | 6 | 20 | 23.08% | 1 |
+| ryu | 40 | 28 | 12 | 70.00% | 1 |
+| regex | 311 | 41 | 270 | 13.18% | 20 |
+| log | 81 | 38 | 43 | 46.91% | 18 |
+| json | 1,009 | 494 | 515 | 48.96% | 522 |
+| image | 1,441 | 604 | 837 | 41.92% | 212 |
+| libm | 1,029 | 1,016 | 13 | 98.74% | 634 |
+| **Total** | **6,692** | **3,708** | **2,984** | **55.41%** | **1,967** |
 
-The report lists 835 local specializations under `instances`. The driver emitted 339 of them and recorded a TODO for 496. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+Compared with `6185539`, 13 previously generated functions have less restrictive `Copy` or `Clone` bounds. Seven are in `imageproc` and six in `image`. All 723 baseline `impl` lines remain. The driver added ten in TheAlgorithms/Rust and one in `image`. Handwritten `Pixel` implementations now need `apply`, `apply2` and `apply_with_alpha` for the three generic mapping defaults.
+
+The reports list 863 local specializations under `instances`. The driver emitted 371 of them and recorded a TODO for 492. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -71,7 +77,9 @@ done
 
 ### Runtime comparisons in Cargo packages
 
-The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The 973 generated tests contain 32,147 Blood assertions. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes.
+An earlier run recorded 91,886 Rust/Blood comparisons on 1,873 functions across all ten partial Cargo packages. In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+
+The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes.
 
 The immutable snapshot cases cover checked slice indexing in `kth_factor`, the private JSON digit test, JSON string and number accessors, four optional PNM header views, the PNM decoder header, the flat descriptors of both image views and all twelve immutable dynamic image accessors. They use the pinned Rust implementations as oracles, including public constructors for the PNM values and an extracted private body for `starts_with_digit`. Recursive JSON values cover object and array snapshots, numeric indexing, and owned and borrowed `IntoDeserializer` identity implementations. Borrowed textual keys cover `Map::get`, `contains_key`, `get_key_value` and `remove`, plus full-string indexing through both `str` and `String`; the fixtures include hits, misses, nested arrays and objects, removal and absent-key behavior.
 
@@ -101,7 +109,7 @@ Mutable methods run through `Box` and `Option<Box>` by moving the content out an
 
 Cloning a struct or enum with a derived `Clone` copies its fields. A type whose tree contains a handwritten `Clone` stays a TODO unless that implementation is translated and called directly. An or-pattern that binds a non-`Copy` plain-data value is a TODO.
 
-`str::to_uppercase` and `str::to_lowercase` use Unicode tables generated from the pinned toolchain, including multi-character mappings and the final sigma. The `char` versions stay TODOs.
+`str::to_uppercase` and `str::to_lowercase` use Unicode tables generated from the pinned toolchain, including multi-character mappings and the final sigma. Local `char::to_uppercase` and `char::to_lowercase` iterators support successive `next()` calls.
 
 Chains of `step_by`, `skip`, `take`, `rev`, `enumerate` and `zip` over slices, ranges, `chunks`, `chunks_exact` and `windows` loop by index without an intermediate list. `as_chunks` reads each chunk from the source bytes. `to_vec`, `first` and `last` on its result, and iterators passed to another function, still build a list. `str::split` returns views, or copies the text first when a `&str` variable can be reassigned during the loop.
 
@@ -272,7 +280,7 @@ python3 skills/blood-anything/scripts/ba.py translate words.rs port-words --rust
 
 Calls into dependencies can translate even though the driver never sees their Rust source. When the callee is safe, loop-free and has no visible effects, the driver reads its MIR and inlines it. Arithmetic that can panic, 128-bit values, destructors and unsafe callees keep the call a TODO. The [dependency tests](../tests/test_dependency_bodies.py) compare enum discriminants, integer casts, nested conditions and `Result` values with Rust. A mutable borrow stored in a tuple, array or `Vec` is a TODO, because Blood would copy the value and lose later writes.
 
-A function that returns `&mut` to a field, or to the owner itself, returns a one-element vector; the caller writes the element back when it is done. Overlapping borrows, computed owners and loans that escape stay TODOs. The [loan probe](../benchmarks/std_cmp/loan_probe.rs) compares these bodies with Rust.
+A function that returns `&mut` to a field or to the owner itself can return a one-element vector that the caller writes back. For an indexed element of a vector tied to one input, the caller can instead mutate a one-element slice directly. This also supports lookups that choose between two vectors on the same owner. Overlapping borrows, computed owners and loans that escape stay TODOs. The [loan probe](../benchmarks/std_cmp/loan_probe.rs) compares these bodies with Rust.
 
 `VecDeque` and `LinkedList` become `Vec`, so operations at the front take linear time. Methods whose `Vec` version behaves differently, such as `remove`, stay TODOs. `sort_by` is a stable merge sort and accepts only comparators without mutable or interior-mutable captures.
 
