@@ -40,6 +40,25 @@ pub fn both<T: Copy + Two<u8> + Two<u16>>(x: T) -> u32 { x.two(3u8).wrapping_add
 pub fn any_of<S: Copy, T: Copy + Two<S>>(x: T, s: S) -> u32 { x.two(s) }
 """
 
+POINTERS = """
+fn sub(a: u32, b: u32) -> u32 { a.wrapping_mul(3).wrapping_sub(b) }
+pub fn late(f: fn(u32, u32) -> u32, mut x: u32) -> u32 { f(x, { x += 1; x }).wrapping_mul(10) + x }
+pub fn cell(f: fn(&std::cell::Cell<u32>) -> u32, x: u32) -> u32 { let c = std::cell::Cell::new(x); f(&c) + c.get() }
+pub fn plain(f: fn(u32, u32) -> u32, x: u32) -> u32 { f(x, 2) }
+pub fn run(x: u32) -> u32 { plain(sub, x) }
+"""
+
+ORDER = """
+use std::cmp::Ordering;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct R(u32);
+impl PartialOrd for R { fn partial_cmp(&self, o: &R) -> Option<Ordering> { Some(self.cmp(o)) } }
+impl Ord for R { fn cmp(&self, o: &R) -> Ordering { o.0.cmp(&self.0) } }
+fn pick<T: Copy, F: Fn(&T, &T) -> Ordering>(a: T, b: T, f: F) -> T { if f(&a, &b) == Ordering::Less { a } else { b } }
+pub fn reversed(x: u32) -> u32 { pick(R(x), R(7), <R as Ord>::cmp).0 }
+pub fn natural(x: u32) -> u32 { pick(x, 7, <u32 as Ord>::cmp) }
+"""
+
 
 class DeliveryReview(unittest.TestCase):
     def todos(self, source, *flags):
@@ -68,6 +87,17 @@ class DeliveryReview(unittest.TestCase):
         todos = self.todos(BOUNDS)
         self.assertEqual(todos["both"], "two instances of one parameterized trait")
         self.assertIsNone(todos["any_of"])
+
+    def test_function_pointer_arguments_keep_their_order(self):
+        todos = self.todos(POINTERS)
+        self.assertEqual(todos["late"], "fn pointer argument order")
+        self.assertEqual(todos["cell"], "fn pointer to shared mutable state")
+        self.assertIsNone(todos["run"])
+
+    def test_handwritten_order_is_not_replaced_as_a_callback(self):
+        todos = self.todos(ORDER, "--verify")
+        self.assertIn("unsupported ordering", todos["reversed"])
+        self.assertIsNone(todos["natural"])
 
 
 if __name__ == "__main__":

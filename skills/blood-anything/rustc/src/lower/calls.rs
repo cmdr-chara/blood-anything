@@ -604,6 +604,19 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // A custom Rust Ord implementation can reverse the natural ordering.
     // Only forward parameters with the same bound or use built-in scalar order.
+    // Types whose `<` in Blood is the `Ord` Rust uses.
+    fn blood_ordered(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Param(p)
+            if self.program.functions[&self.key].ordered.contains(&p.index))
+            || ty.is_integral()
+            || ty.is_char()
+            || ty.is_bool()
+            || ty.is_str()
+            || ty
+                .ty_adt_def()
+                .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
+    }
+
     fn check_ordering(&self, target: DefId, args: ty::GenericArgsRef<'tcx>) -> Result<(), String> {
         let Some(function) = self.program.functions.get(&Key::original(target)) else {
             return Ok(());
@@ -673,17 +686,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some(arg) = args.get(index as usize).and_then(|a| a.as_type()) else {
                 return Err("unresolved ordering argument".into());
             };
-            let forwarded = matches!(arg.kind(), ty::Param(p)
-                if self.program.functions[&self.key].ordered.contains(&p.index));
-            if !forwarded
-                && !arg.is_integral()
-                && !arg.is_char()
-                && !arg.is_bool()
-                && !arg.is_str()
-                && !arg
-                    .ty_adt_def()
-                    .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
-            {
+            if !self.blood_ordered(arg) {
                 return Err(format!("unsupported ordering for {arg}"));
             }
         }
@@ -854,6 +857,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let [left_ty, right_ty] = sig.inputs() else {
                     return Err("unsupported function callback".into());
                 };
+                if !self.blood_ordered(left_ty.peel_refs()) {
+                    return Err(format!("unsupported ordering for {}", left_ty.peel_refs()));
+                }
                 let (left, right, output) = (
                     self.ty(*left_ty)?,
                     self.ty(*right_ty)?,
