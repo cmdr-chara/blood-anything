@@ -112,12 +112,16 @@ class WorkspaceTranslation(unittest.TestCase):
             sys.path.pop(0)
         good = dict(name="a.good", code="pub fn good() -> i32 { 1 }")
         bad = dict(name="a.bad", code="pub fn bad() -> i32 { true }")
+        duplicate = dict(name="a.twice", code="pub fn twice(x: i32, x: i32) -> i32 { x }")
         caller = dict(name="b.user", code="pub fn user() -> i32 { a.bad() }", calls=["a.bad"])
-        groups = [("a/mod.blood", "a", [good, bad]), ("b/mod.blood", "b", [caller])]
+        valid = dict(name="b.ok", code="pub fn ok() -> i32 { a.good() }", calls=["a.good"])
+        groups = [("a/mod.blood", "a", [good, bad, duplicate]), ("b/mod.blood", "b", [caller, valid])]
         with tempfile.TemporaryDirectory() as tmp:
             port = Path(tmp) / "out"
             cargo_workspace.check_workspace(port, groups, [])
             self.assertIn("type_mismatch", bad["todo"])
+            self.assertIn("syntax_error", duplicate["todo"])
             self.assertEqual(caller["todo"], "blocked by a.bad")
+            self.assertNotIn("todo", valid)
             self.assertIn(good["code"], (port / "a/mod.blood").read_text())
             subprocess.run(["blood", "check"], cwd=port, check=True)

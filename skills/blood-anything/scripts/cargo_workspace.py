@@ -160,9 +160,14 @@ def check_workspace(pkg, groups, diagnostics):
         if check.returncode == 0 and report["ok"]:
             return
         rejected = deque()
-        for diagnostic in report["diagnostics"]:
-            header = diagnostic.splitlines()[0]
-            match = re.search(r"(?: at |\(in )([^:]+\.blood):(\d+):\d+", header)
+        headers = [diagnostic.splitlines()[0] for diagnostic in report["diagnostics"]]
+        # A parse failure hides every other item in its file. Retry before
+        # treating the resulting name resolution errors as independent gaps.
+        syntax = [header for header in headers if "rejected syntax_error:" in header]
+        for header in syntax or headers:
+            # A duplicate binding can mention the first declaration as
+            # "at byte N (file.blood)" before the actual source location.
+            match = re.search(r"(?: at |\(in )([\w./-]+\.blood):(\d+):\d+", header)
             if not match:
                 continue
             filename, line = match.groups()
