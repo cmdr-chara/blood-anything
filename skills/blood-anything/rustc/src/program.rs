@@ -1739,6 +1739,20 @@ impl<'tcx> Function<'tcx> {
                 }
                 _ => return Err("destructuring parameter".into()),
             };
+            // Both Rust `self` and an explicit `this` map to Blood `this`.
+            // Keep the first spelling and reserve later parameters as well
+            // so a suffix never displaces a user-supplied `this_2`.
+            let name = if self.params.iter().any(|(used, _)| *used == name) {
+                let mut reserved: HashSet<_> = self.params.iter().map(|(n, _)| n.clone()).collect();
+                for param in body.params {
+                    if let PatKind::Binding(_, _, other, None) = param.pat.kind {
+                        reserved.insert(ident(other));
+                    }
+                }
+                unique_name(name, &mut reserved)
+            } else {
+                name
+            };
             if display_fmt && index == 1 {
                 self.fmt_param = Some(index);
                 self.params.push((name, "str".into()));
@@ -3199,9 +3213,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     let mut program = Program {
         types,
         functions: HashMap::new(),
-        global_names: used,
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
+        global_names: used,
     };
     for &key in &ids {
         let mut f = Function {

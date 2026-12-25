@@ -5066,7 +5066,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     let (name, ty) = &self.program.functions[&self.key].params[index];
                     lines.push(format!("let {pat}: {ty} = {name}"));
                 }
-                if let PatKind::Binding(hir::BindingMode::MUT, key, name, _) = param.pat.kind
+                if let PatKind::Binding(hir::BindingMode::MUT, key, _, _) = param.pat.kind
                     && !self.check.pat_ty(param.pat).is_ref()
                     && !matches!(
                         self.check.pat_ty(param.pat).kind(),
@@ -5077,7 +5077,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     )
                 {
                     let local = self.local_name(key);
-                    lines.push(format!("let {local} = {}", ident(name)));
+                    let source = &self.program.functions[&self.key].params[index].0;
+                    lines.push(format!("let {local} = {source}"));
                     self.bindings.insert(key, local);
                 }
             }

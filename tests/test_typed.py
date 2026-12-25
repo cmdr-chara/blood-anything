@@ -3589,6 +3589,32 @@ test "direct carry" {
 """)
         subprocess.run(["blood", "test", "direct carry"], cwd=port, check=True)
 
+    def test_receiver_and_explicit_this_parameter(self):
+        source = self.root / "receiver.rs"
+        source.write_text("""
+pub struct LightingState { mask: u32 }
+impl LightingState {
+    pub fn test_vision_adjacent(&self, this: u32, this_2: u32) -> u32 {
+        self.mask.wrapping_add(this).rotate_left(this_2)
+    }
+    pub fn adjust(&self, mut this: u32) -> u32 {
+        this = this.wrapping_sub(self.mask);
+        this
+    }
+}
+pub fn probe(mask: u32, n: u32, shift: u32) -> u32 {
+    let state = LightingState { mask };
+    state.test_vision_adjacent(n, shift) ^ state.adjust(n)
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertIn("probe", report["verified_symbols"])
+        generated = (port / "module.blood").read_text()
+        self.assertIn("test_vision_adjacent(this: LightingState, this_3: u32, this_2: u32)", generated)
+        self.assertIn("adjust(this: LightingState, this_2: u32)", generated)
+
     def test_operand_snapshots_and_local_name_collisions(self):
         source = self.root / "snapshots.rs"
         source.write_text("""
