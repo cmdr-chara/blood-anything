@@ -663,6 +663,9 @@ pub fn rust() {
 }
 
 pub fn itertools() {
+    for ty in ["u8", "u16", "u32", "u64", "i32"] {
+        println!("impl BaTrait_std_clone_Clone for {ty} {{ fn clone_op(arg0: Self) -> Self {{ arg0 }} }}");
+    }
     use crate::typed_external::merge_original::{MergeLte, OrderingOrBool};
     println!("test \"missing merge lte ordering\" {{");
     for (case, (left, right)) in [(-3i32, -3i32), (-4, 7), (9, -2), (i32::MIN, i32::MAX)].into_iter().enumerate() {
@@ -697,6 +700,7 @@ pub fn itertools() {
     }
     println!("@derive(Copy)");
     println!("pub struct TwoIter {{ field0: u32 }}");
+    println!("impl BaTrait_std_clone_Clone for TwoIter {{ fn clone_op(arg0: Self) -> Self {{ arg0 }} }}");
     println!("test \"missing multi product iterator new\" {{");
     for value in [0u32, 7, u32::MAX] {
         let oracle = multi_product_original::MultiProductIter::new(TwoIter(value));
@@ -1331,8 +1335,8 @@ pub fn image() {
     let data8 = (1u8..=12).collect::<Vec<_>>();
     let oracle8 = image::ImageBuffer::<image::Luma<u8>, Vec<u8>>::from_raw(4, 3, data8.clone()).unwrap();
     let cloned8 = oracle8.clone();
-    println!("    let cb0 = ImageBuffer<Luma<u8>, [u8]> {{ width: 4u32, height: 3u32, color: {srgb}, data: {:?}, _phantom: () }}", data8);
-    println!("    let cl0 = images__buffer__ImageBuffer_P__Container__clone<Luma<u8>, [u8]>(cb0)");
+    println!("    let cb0: ImageBuffer<Luma<u8>, [u8; 12]> = ImageBuffer<Luma<u8>, [u8; 12]> {{ width: 4u32, height: 3u32, color: {srgb}, data: {:?}, _phantom: () }}", data8);
+    println!("    let cl0 = images__buffer__ImageBuffer_P__Container__clone<Luma<u8>, [u8; 12]>(cb0)");
     println!("    assert cl0.width == {}u32 && cl0.height == {}u32 && cl0.data == {:?}", cloned8.width(), cloned8.height(), cloned8.as_raw());
     let flat8 = oracle8.into_flat_samples();
     println!("    let fb0 = ImageBuffer<Luma<u8>, [u8]> {{ width: 4u32, height: 3u32, color: {srgb}, data: {:?}, _phantom: () }}", data8);

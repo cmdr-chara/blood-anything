@@ -374,8 +374,17 @@ pub fn json() {
         "    fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<i64, Error> {{ .Ok(6) }}"
     );
     println!(
-        "    fn visit_unit_error__Error(move arg0: Self) -> std.Result<i64, Error> {{ if arg0.refuse {{ .Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedColon, line: 3, column: 4 }} }}) }} else {{ .Ok(4) }} }}\n}}"
+        "    fn visit_unit_error__Error(move arg0: Self) -> std.Result<i64, Error> {{ if arg0.refuse {{ .Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedColon, line: 3, column: 4 }} }}) }} else {{ .Ok(4) }} }}"
     );
+    println!("    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
+    println!("    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
+    println!("    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
+    println!("    fn visit_newtype_struct_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
+    println!("    fn visit_none_error__Error(move arg0: Self) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
+    println!("    fn visit_some__value__Value(move arg0: Self, arg1: Value) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
+    println!("    fn visit_some_value__Value(move arg0: Self, move arg1: Value) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
+    println!("    fn visit_some_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<i64, Error> {{ std.Result<i64, Error>.Err(Error {{ err: ErrorImpl {{ code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 }} }}) }}");
+    println!("}}");
     println!("test \"ignored values visit unit\" {{");
     for (name, make) in [
         ("value__Value", "Value.Bool { field0: true }"),

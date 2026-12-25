@@ -57,6 +57,9 @@ pub struct Function<'tcx> {
     pub owned: BTreeSet<usize>,
     pub generics: Vec<String>,
     pub ordered: BTreeSet<u32>,
+    // Type parameters for which the generated Blood signature requires Copy.
+    // This includes both Rust Copy bounds and the conservative legacy fallback.
+    pub copies: BTreeSet<u32>,
     // Borrowed key parameters of a String map are represented as text.
     pub text_queries: BTreeSet<u32>,
     // Traits whose associated types are passed as extra parameters.
@@ -68,6 +71,10 @@ pub struct Function<'tcx> {
     pub projection_substitutions: HashMap<u32, (String, String)>,
     // Synthetic associated-type parameter -> (trait, owner type parameter, associated item).
     pub projection_sources: BTreeMap<String, (DefId, u32, DefId)>,
+    // Synthetic associated-type parameter -> concrete Rust term fixed by an equality bound.
+    pub projection_terms: BTreeMap<String, ty::Ty<'tcx>>,
+    // Synthetic associated-type parameters whose generated declaration carries Copy.
+    pub projection_copies: BTreeSet<String>,
     // Traits required by bounds on associated types, even when no operation
     // of the trait is used directly by this body.
     pub nested_traits: HashSet<DefId>,
@@ -541,15 +548,11 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 {
                     let ty = self.check.expr_ty(receiver);
                     let native_comparison = self.native_comparison(tr, ty);
-                    let clone = matches!(
-                        self.tcx.def_path_str(tr).as_str(),
-                        "core::clone::Clone" | "std::clone::Clone"
-                    );
                     if let Some(ord) = native_comparison {
                         if let ty::Param(param) = ty.peel_refs().kind() {
                             self.uses.insert((ord, param.index));
                         }
-                    } else if !clone {
+                    } else {
                         self.record(ty, tr);
                     }
                 }
@@ -614,13 +617,15 @@ fn marker_or_auto_trait(tcx: TyCtxt<'_>, owner: DefId) -> bool {
         || tcx.trait_is_auto(owner)
 }
 
+fn clone_or_debug_trait(tcx: TyCtxt<'_>, owner: DefId) -> bool {
+    tcx.is_lang_item(owner, crate::LangItem::Clone)
+        || tcx.is_diagnostic_item(rustc_span::sym::Debug, owner)
+}
+
 fn representable_needed_trait(tcx: TyCtxt<'_>, tr: ty::TraitRef<'_>, param_index: u32) -> bool {
     let owner = tr.def_id;
     !marker_or_auto_trait(tcx, owner)
-        && !matches!(
-            tcx.def_path_str(owner).as_str(),
-            "core::clone::Clone" | "std::clone::Clone" | "core::fmt::Debug" | "std::fmt::Debug"
-        )
+        && !clone_or_debug_trait(tcx, owner)
         && matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param_index)
         && !tr.args.iter().skip(1).any(|arg| match arg.as_type() {
             Some(ty) => {
@@ -747,10 +752,7 @@ fn projection_item_bounds<'tcx>(
         }
         if marker_or_auto_trait(tcx, nested)
             || tcx.is_diagnostic_item(rustc_span::sym::Ord, nested)
-            || matches!(
-                tcx.def_path_str(nested).as_str(),
-                "core::clone::Clone" | "std::clone::Clone" | "core::fmt::Debug" | "std::fmt::Debug"
-            )
+            || tcx.is_diagnostic_item(rustc_span::sym::Debug, nested)
         {
             continue;
         }
@@ -811,6 +813,48 @@ fn projection_item_bounds<'tcx>(
         }
     }
     result
+}
+
+fn uses_trait_projection<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    ty: ty::Ty<'tcx>,
+    owner: DefId,
+    param_index: u32,
+) -> bool {
+    fn visit<'tcx>(
+        tcx: TyCtxt<'tcx>,
+        ty: ty::Ty<'tcx>,
+        owner: DefId,
+        param_index: u32,
+        seen: &mut HashSet<DefId>,
+    ) -> bool {
+        for part in ty.walk().filter_map(|arg| arg.as_type()) {
+            if let ty::Alias(_, alias) = part.kind()
+                && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                && tcx.parent(def_id) == owner
+                && matches!(alias.args.type_at(0).kind(), ty::Param(param) if param.index == param_index)
+            {
+                return true;
+            }
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        if !def.did().is_local() || !seen.insert(def.did()) {
+            return false;
+        }
+        for field in def.all_fields() {
+            let field_ty = tcx
+                .type_of(field.did)
+                .instantiate(tcx, args)
+                .skip_normalization();
+            if visit(tcx, field_ty, owner, param_index, seen) {
+                return true;
+            }
+        }
+        false
+    }
+    visit(tcx, ty, owner, param_index, &mut HashSet::new())
 }
 
 impl<'tcx> Function<'tcx> {
@@ -915,6 +959,7 @@ impl<'tcx> Function<'tcx> {
                     });
                     let mut bounds = String::new();
                     if copy_bound || self.legacy_copy {
+                        self.copies.insert(param.index);
                         bounds.push_str("Copy");
                     } else {
                         self.copy_relaxed = true;
@@ -1227,19 +1272,12 @@ impl<'tcx> Function<'tcx> {
                 continue;
             };
             let owner = tr.def_id();
-            // Blood already models sizedness and Copy in the type system. Debug
-            // and Clone witnesses carry no operation in this encoding either;
-            // keeping them as empty synthetic traits only forces meaningless
-            // impl boilerplate onto every test type.
+            // Blood already models sizedness and Copy in the type system.
+            // Debug carries no operation in this encoding; keeping it as an
+            // empty synthetic trait only forces meaningless impl boilerplate.
             if marker_or_auto_trait(tcx, owner)
                 || tcx.is_diagnostic_item(rustc_span::sym::Ord, owner)
-                || matches!(
-                    tcx.def_path_str(owner).as_str(),
-                    "core::clone::Clone"
-                        | "std::clone::Clone"
-                        | "core::fmt::Debug"
-                        | "std::fmt::Debug"
-                )
+                || tcx.is_diagnostic_item(rustc_span::sym::Debug, owner)
             {
                 continue;
             }
@@ -1248,7 +1286,7 @@ impl<'tcx> Function<'tcx> {
                     matches!(t.kind(), ty::Alias(_, alias)
                         if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if tcx.parent(def_id) == owner)
                             && is_param(alias.args.type_at(0)))
-                })
+                }) || uses_trait_projection(tcx, ty, owner, param.index)
             });
             let needed = needed_traits.contains(&(owner, param.index));
 
@@ -1270,6 +1308,7 @@ impl<'tcx> Function<'tcx> {
             }
             let associated = associated_types(tcx, owner);
             let mut concrete = HashMap::new();
+            let mut concrete_terms = HashMap::new();
             for clause in tcx.param_env(id).caller_bounds() {
                 let Some(bound) = clause.as_projection_clause() else {
                     continue;
@@ -1291,14 +1330,16 @@ impl<'tcx> Function<'tcx> {
                 } else {
                     None
                 };
-                if let Some(term) = symbolic {
-                    concrete.insert(bound.def_id(), term);
+                if let Some(symbolic_name) = symbolic {
+                    concrete.insert(bound.def_id(), symbolic_name);
+                    concrete_terms.insert(bound.def_id(), term);
                     continue;
                 }
                 if !term.has_aliases()
-                    && let Ok(term) = types.blood(term)
+                    && let Ok(rendered) = types.blood(term)
                 {
-                    concrete.insert(bound.def_id(), term);
+                    concrete_terms.insert(bound.def_id(), term);
+                    concrete.insert(bound.def_id(), rendered);
                 }
             }
             let mut arguments = Vec::new();
@@ -1310,7 +1351,10 @@ impl<'tcx> Function<'tcx> {
                     .insert(name.clone(), (owner, param.index, item));
                 if let Some(term) = concrete.get(&item) {
                     arguments.push(term.clone());
-                    self.projection_types.insert(name, term.clone());
+                    self.projection_types.insert(name.clone(), term.clone());
+                    if let Some(original) = concrete_terms.get(&item) {
+                        self.projection_terms.insert(name.clone(), *original);
+                    }
                 } else {
                     arguments.push(name.clone());
                     symbolic_names.push(name.clone());
@@ -1340,6 +1384,7 @@ impl<'tcx> Function<'tcx> {
                     if (projection_copy(tcx, item) || caller_copy)
                         && !bounds.iter().any(|bound| bound == "Copy")
                     {
+                        self.projection_copies.insert(name.clone());
                         bounds.insert(0, "Copy".into());
                     }
                     if bounds.is_empty() {

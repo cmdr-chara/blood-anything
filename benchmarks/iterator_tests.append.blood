@@ -20,6 +20,7 @@ impl baport.BaTrait_std_iter_Iterator<i32> for ScalarProbe {
     fn count(move arg0: Self) -> u64 {
         4u64 - arg0.at.to_u64()
     }
+    fn item_clone(arg0: i32) -> i32 { arg0 }
     fn next(mut arg0: Self) -> Option<i32> {
         if arg0.at == 0 {
             arg0.at = 1
@@ -89,6 +90,7 @@ impl baport.BaTrait_std_iter_Iterator<Option<i32>> for OptionProbe {
     fn count(move arg0: Self) -> u64 {
         4u64 - arg0.at.to_u64()
     }
+    fn item_clone(arg0: Option<i32>) -> Option<i32> { arg0 }
     fn next(mut arg0: Self) -> Option<Option<i32>> {
         if arg0.at == 0 {
             arg0.at = 1
@@ -152,6 +154,12 @@ impl baport.BaTrait_std_iter_Iterator<std.Result<i32, bool>> for ResultProbe {
     }
     fn count(move arg0: Self) -> u64 {
         4u64 - arg0.at.to_u64()
+    }
+    fn item_clone(arg0: std.Result<i32, bool>) -> std.Result<i32, bool> {
+        match arg0 {
+            .Ok(x) => std.Result<i32, bool>.Ok(x),
+            .Err(e) => std.Result<i32, bool>.Err(e),
+        }
     }
     fn next(mut arg0: Self) -> Option<std.Result<i32, bool>> {
         if arg0.at == 0 {
@@ -217,6 +225,7 @@ impl baport.BaTrait_std_iter_Iterator<i32> for InexactProbe {
     fn count(move arg0: Self) -> u64 {
         4u64 - arg0.at.to_u64()
     }
+    fn item_clone(arg0: i32) -> i32 { arg0 }
     fn next(mut arg0: Self) -> Option<i32> {
         if arg0.at == 0 {
             arg0.at = 1
@@ -283,6 +292,9 @@ fn scalar_min_from(mut p: ScalarProbe, best: i32) -> i32 {
 }
 
 impl baport.BaTrait_std_iter_IntoIterator<i32, ScalarProbe> for ScalarProbe {
+    fn into_iter_intersperse(move arg0: ScalarProbe, move arg1: i32) -> baport.IntersperseWith<ScalarProbe, baport.IntersperseElementSimple<i32>, i32> {
+        baport.IntersperseWith<ScalarProbe, baport.IntersperseElementSimple<i32>, i32> { peek: Option<Option<i32>>.None, iter: baport.BaTrait_std_iter_Iterator.fuse(move arg0), element: baport.IntersperseElementSimple<i32> { field0: move arg1 } }
+    }
     fn into_iter_next(mut arg0: ScalarProbe) -> Option<i32> { baport.BaTrait_std_iter_Iterator.next(mut arg0) }
     fn into_iter(move arg0: Self) -> ScalarProbe { arg0 }
     fn into_iter_enumerate(move arg0: ScalarProbe) -> baport.Ext_std__iter__Enumerate<ScalarProbe> {
@@ -313,6 +325,9 @@ impl baport.BaTrait_std_iter_IntoIterator<i32, ScalarProbe> for ScalarProbe {
 @derive(Copy)
 pub struct UnitF {  }
 impl baport.BaTrait_Itertools for ScalarProbe {  }
+impl baport.BaTrait_std_clone_Clone for ScalarProbe {
+    fn clone_op(arg0: Self) -> Self { arg0 }
+}
 
 test "iterator core method comparisons" {
     let p = scalar_probe(10)
@@ -504,4 +519,460 @@ test "repeatn backward and peeking" {
     let rp = baport.RepeatN<i32> { elt: Option<i32>.Some(7), n: 2 }
     assert baport.repeatn__RepeatN_T__peeking_next<i32>(mut rp, accept_seven) == Option<i32>.Some(7)
     assert baport.repeatn__RepeatN_T__peeking_next<i32>(mut rp, accept_eight) == Option<i32>.None
+}
+
+@derive(Copy)
+pub struct PredProbe { seed: i32 }
+
+@derive(Copy)
+pub struct RangeProbe { at: i32, limit: i32 }
+
+fn range_probe(first: i32, limit: i32) -> RangeProbe {
+    RangeProbe { at: first, limit: limit }
+}
+
+fn range_max_from(mut p: RangeProbe, best: i32) -> i32 {
+    match baport.BaTrait_std_iter_Iterator.next(mut p) {
+        .Some(x) => range_max_from(mut p, if x > best { x } else { best }),
+        .None => best,
+    }
+}
+fn range_min_from(mut p: RangeProbe, best: i32) -> i32 {
+    match baport.BaTrait_std_iter_Iterator.next(mut p) {
+        .Some(x) => range_min_from(mut p, if x < best { x } else { best }),
+        .None => best,
+    }
+}
+
+impl baport.BaTrait_std_iter_Iterator<i32> for RangeProbe {
+    fn cycle(move arg0: Self) -> baport.Ext_std__iter__Cycle<RangeProbe> {
+        let original = arg0
+        baport.Ext_std__iter__Cycle<RangeProbe> { orig: original, iter: arg0 }
+    }
+    fn enumerate(move arg0: Self) -> baport.Ext_std__iter__Enumerate<RangeProbe> {
+        baport.Ext_std__iter__Enumerate<RangeProbe> { iter: move arg0, count: 0u64 }
+    }
+    fn fuse(move arg0: Self) -> baport.Ext_std__iter__Fuse<RangeProbe> {
+        baport.Ext_std__iter__Fuse<RangeProbe> { iter: Option<RangeProbe>.Some(move arg0) }
+    }
+    fn skip(move arg0: Self, arg1: u64) -> baport.Ext_std__iter__Skip<RangeProbe> {
+        baport.Ext_std__iter__Skip<RangeProbe> { iter: move arg0, n: arg1 }
+    }
+    fn take(move arg0: Self, arg1: u64) -> baport.Ext_std__iter__Take<RangeProbe> {
+        baport.Ext_std__iter__Take<RangeProbe> { iter: move arg0, n: arg1 }
+    }
+    fn count(move arg0: Self) -> u64 {
+        (arg0.limit - arg0.at).to_u64()
+    }
+    fn item_clone(arg0: i32) -> i32 { arg0 }
+    fn next(mut arg0: Self) -> Option<i32> {
+        if arg0.at < arg0.limit {
+            let out = arg0.at
+            arg0.at = arg0.at + 1
+            Option<i32>.Some(out)
+        } else {
+            Option<i32>.None
+        }
+    }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<i32> {
+        let target = arg0.at.to_u64() + arg1
+        if target < arg0.limit.to_u64() {
+            arg0.at = target.to_i32() + 1
+            Option<i32>.Some(target.to_i32())
+        } else {
+            arg0.at = arg0.limit
+            Option<i32>.None
+        }
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        let left = (arg0.limit - arg0.at).to_u64()
+        (left, Option<u64>.Some(left))
+    }
+}
+
+impl baport.BaTrait_std_iter_IntoIterator<i32, RangeProbe> for RangeProbe {
+    fn into_iter_intersperse(move arg0: RangeProbe, move arg1: i32) -> baport.IntersperseWith<RangeProbe, baport.IntersperseElementSimple<i32>, i32> {
+        baport.IntersperseWith<RangeProbe, baport.IntersperseElementSimple<i32>, i32> { peek: Option<Option<i32>>.None, iter: baport.BaTrait_std_iter_Iterator.fuse(move arg0), element: baport.IntersperseElementSimple<i32> { field0: move arg1 } }
+    }
+    fn into_iter(move arg0: Self) -> RangeProbe { arg0 }
+    fn into_iter_next(mut arg0: RangeProbe) -> Option<i32> {
+        baport.BaTrait_std_iter_Iterator.next(mut arg0)
+    }
+    fn into_iter_enumerate(move arg0: RangeProbe) -> baport.Ext_std__iter__Enumerate<RangeProbe> {
+        baport.Ext_std__iter__Enumerate<RangeProbe> { iter: arg0, count: 0 }
+    }
+    fn into_iter_fuse(move arg0: RangeProbe) -> baport.Ext_std__iter__Fuse<RangeProbe> {
+        baport.Ext_std__iter__Fuse<RangeProbe> { iter: Option<RangeProbe>.Some(arg0) }
+    }
+    fn into_iter_max(move arg0: RangeProbe) -> Option<i32> {
+        let rest = arg0
+        match baport.BaTrait_std_iter_Iterator.next(mut rest) {
+            .Some(x) => Option<i32>.Some(range_max_from(mut rest, x)),
+            .None => Option<i32>.None,
+        }
+    }
+    fn into_iter_min(move arg0: RangeProbe) -> Option<i32> {
+        let rest = arg0
+        match baport.BaTrait_std_iter_Iterator.next(mut rest) {
+            .Some(x) => Option<i32>.Some(range_min_from(mut rest, x)),
+            .None => Option<i32>.None,
+        }
+    }
+    fn into_iter_rev(move arg0: RangeProbe) -> baport.Ext_std__iter__Rev<RangeProbe> {
+        baport.Ext_std__iter__Rev<RangeProbe> { iter: arg0 }
+    }
+}
+impl baport.BaTrait_std_clone_Clone for RangeProbe {
+    fn clone_op(arg0: Self) -> Self { arg0 }
+}
+
+@derive(Copy)
+pub struct CloneProbe { at: i32, limit: i32, cloned: i32 }
+
+fn clone_probe(first: i32, limit: i32) -> CloneProbe {
+    CloneProbe { at: first, limit: limit, cloned: 0 }
+}
+
+impl baport.BaTrait_std_iter_Iterator<i32> for CloneProbe {
+    fn cycle(move arg0: Self) -> baport.Ext_std__iter__Cycle<CloneProbe> {
+        let original = baport.BaTrait_std_clone_Clone.clone_op(arg0)
+        baport.Ext_std__iter__Cycle<CloneProbe> { orig: original, iter: arg0 }
+    }
+    fn enumerate(move arg0: Self) -> baport.Ext_std__iter__Enumerate<CloneProbe> {
+        baport.Ext_std__iter__Enumerate<CloneProbe> { iter: move arg0, count: 0u64 }
+    }
+    fn fuse(move arg0: Self) -> baport.Ext_std__iter__Fuse<CloneProbe> {
+        baport.Ext_std__iter__Fuse<CloneProbe> { iter: Option<CloneProbe>.Some(move arg0) }
+    }
+    fn skip(move arg0: Self, arg1: u64) -> baport.Ext_std__iter__Skip<CloneProbe> {
+        baport.Ext_std__iter__Skip<CloneProbe> { iter: move arg0, n: arg1 }
+    }
+    fn take(move arg0: Self, arg1: u64) -> baport.Ext_std__iter__Take<CloneProbe> {
+        baport.Ext_std__iter__Take<CloneProbe> { iter: move arg0, n: arg1 }
+    }
+    fn count(move arg0: Self) -> u64 {
+        (arg0.limit - arg0.at).to_u64()
+    }
+    fn item_clone(arg0: i32) -> i32 { arg0 }
+    fn next(mut arg0: Self) -> Option<i32> {
+        if arg0.at < arg0.limit {
+            let out = arg0.at
+            arg0.at = arg0.at + 1
+            Option<i32>.Some(out)
+        } else {
+            Option<i32>.None
+        }
+    }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<i32> {
+        let target = arg0.at.to_u64() + arg1
+        if target < arg0.limit.to_u64() {
+            arg0.at = target.to_i32() + 1
+            Option<i32>.Some(target.to_i32())
+        } else {
+            arg0.at = arg0.limit
+            Option<i32>.None
+        }
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        let left = (arg0.limit - arg0.at).to_u64()
+        (left, Option<u64>.Some(left))
+    }
+}
+
+impl baport.BaTrait_std_clone_Clone for CloneProbe {
+    fn clone_op(arg0: Self) -> Self {
+        CloneProbe { at: arg0.at, limit: arg0.limit, cloned: arg0.cloned + 1 }
+    }
+}
+
+test "projection constructors store exact inputs" {
+    let c = baport.coalesce<i32, ScalarProbe, PredProbe>(move scalar_probe(10), move PredProbe { seed: 7 })
+    assert c.iter.at == 0 && c.iter.v0 == 10 && c.last.is_none() && c.f.seed == 7
+
+    let db = baport.dedup_by<i32, ScalarProbe, PredProbe>(move scalar_probe(11), move PredProbe { seed: 8 })
+    assert db.iter.at == 0 && db.iter.v0 == 11 && db.last.is_none() && db.f.field0.seed == 8
+
+    let dbk = baport.dedup_by_key<i32, ScalarProbe, PredProbe>(move scalar_probe(12), move PredProbe { seed: 9 })
+    assert dbk.iter.at == 0 && dbk.iter.v0 == 12 && dbk.last.is_none() && dbk.f.field0.field0.seed == 9
+
+    let dd = baport.dedup<i32, ScalarProbe>(move scalar_probe(13))
+    assert dd.iter.at == 0 && dd.iter.v0 == 13 && dd.last.is_none()
+
+    let dbc = baport.dedup_by_with_count<i32, ScalarProbe, PredProbe>(move scalar_probe(14), move PredProbe { seed: 10 })
+    assert dbc.iter.at == 0 && dbc.iter.v0 == 14 && dbc.last.is_none() && dbc.f.field0.seed == 10
+
+    let dwc = baport.dedup_with_count<i32, ScalarProbe>(move scalar_probe(15))
+    assert dwc.iter.at == 0 && dwc.iter.v0 == 15 && dwc.last.is_none()
+}
+
+test "projection constructor trait forwards" {
+    let c = baport.coalesce_2<i32, ScalarProbe, PredProbe>(move scalar_probe(20), move PredProbe { seed: 17 })
+    assert c.iter.at == 0 && c.iter.v0 == 20 && c.last.is_none() && c.f.seed == 17
+    let dd = baport.dedup_2<i32, ScalarProbe>(move scalar_probe(21))
+    assert dd.iter.at == 0 && dd.iter.v0 == 21 && dd.last.is_none()
+    let db = baport.dedup_by_2<i32, ScalarProbe, PredProbe>(move scalar_probe(22), move PredProbe { seed: 18 })
+    assert db.iter.at == 0 && db.iter.v0 == 22 && db.last.is_none() && db.f.field0.seed == 18
+    let dbk = baport.dedup_by_key_2<i32, ScalarProbe, PredProbe, i32>(move scalar_probe(23), move PredProbe { seed: 19 })
+    assert dbk.iter.at == 0 && dbk.iter.v0 == 23 && dbk.last.is_none() && dbk.f.field0.field0.seed == 19
+    let dwc = baport.dedup_with_count_2<i32, ScalarProbe>(move scalar_probe(24))
+    assert dwc.iter.at == 0 && dwc.iter.v0 == 24 && dwc.last.is_none()
+    let dbc = baport.dedup_by_with_count_2<i32, ScalarProbe, PredProbe>(move scalar_probe(25), move PredProbe { seed: 20 })
+    assert dbc.iter.at == 0 && dbc.iter.v0 == 25 && dbc.last.is_none() && dbc.f.field0.seed == 20
+}
+
+@derive(Copy)
+pub struct ItemCloneProbe { value: i32, cloned: i32 }
+
+impl baport.BaTrait_std_clone_Clone for ItemCloneProbe {
+    fn clone_op(arg0: Self) -> Self {
+        ItemCloneProbe { value: arg0.value, cloned: arg0.cloned + 1 }
+    }
+}
+
+@derive(Copy)
+pub struct ItemProbe { at: i32, cloned: i32 }
+
+impl baport.BaTrait_std_clone_Clone for ItemProbe {
+    fn clone_op(arg0: Self) -> Self {
+        ItemProbe { at: arg0.at, cloned: arg0.cloned + 1 }
+    }
+}
+
+impl baport.BaTrait_std_iter_Iterator<ItemCloneProbe> for ItemProbe {
+    fn cycle(move arg0: Self) -> baport.Ext_std__iter__Cycle<ItemProbe> {
+        let original = baport.BaTrait_std_clone_Clone.clone_op(arg0)
+        baport.Ext_std__iter__Cycle<ItemProbe> { orig: original, iter: arg0 }
+    }
+    fn enumerate(move arg0: Self) -> baport.Ext_std__iter__Enumerate<ItemProbe> {
+        baport.Ext_std__iter__Enumerate<ItemProbe> { iter: move arg0, count: 0u64 }
+    }
+    fn fuse(move arg0: Self) -> baport.Ext_std__iter__Fuse<ItemProbe> {
+        baport.Ext_std__iter__Fuse<ItemProbe> { iter: Option<ItemProbe>.Some(move arg0) }
+    }
+    fn skip(move arg0: Self, arg1: u64) -> baport.Ext_std__iter__Skip<ItemProbe> {
+        baport.Ext_std__iter__Skip<ItemProbe> { iter: move arg0, n: arg1 }
+    }
+    fn take(move arg0: Self, arg1: u64) -> baport.Ext_std__iter__Take<ItemProbe> {
+        baport.Ext_std__iter__Take<ItemProbe> { iter: move arg0, n: arg1 }
+    }
+    fn count(move arg0: Self) -> u64 { (2 - arg0.at).to_u64() }
+    fn item_clone(arg0: ItemCloneProbe) -> ItemCloneProbe {
+        baport.BaTrait_std_clone_Clone.clone_op(arg0)
+    }
+    fn next(mut arg0: Self) -> Option<ItemCloneProbe> {
+        if arg0.at < 2 {
+            arg0.at = arg0.at + 1
+            Option<ItemCloneProbe>.Some(ItemCloneProbe { value: arg0.at, cloned: 0 })
+        } else {
+            Option<ItemCloneProbe>.None
+        }
+    }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<ItemCloneProbe> {
+        if arg1 == 0 {
+            baport.BaTrait_std_iter_Iterator.next(mut arg0)
+        } else {
+            arg0.at = 2
+            Option<ItemCloneProbe>.None
+        }
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        let left = (2 - arg0.at).to_u64()
+        (left, Option<u64>.Some(left))
+    }
+}
+
+test "handwritten clone witness feeds constructors" {
+    let cp = baport.cartesian_product<i32, CloneProbe, CloneProbe>(move clone_probe(10, 20), move clone_probe(30, 40))
+    assert cp.a.cloned == 0 && cp.b.cloned == 1 && cp.b_orig.cloned == 0
+    assert cp.a_cur.is_none() && cp.b.at == 30 && cp.b_orig.at == 30
+
+    let ht = baport.HeadTail<CloneProbe, i32> { head: 9, tail: clone_probe(10, 20) }
+    let hc = baport.kmerge_impl__HeadTail_I__clone<i32, CloneProbe>(ht)
+    assert hc.head == 9 && hc.tail.cloned == 1 && ht.tail.cloned == 0
+    assert hc.tail.at == 10 && ht.tail.at == 10
+
+    let hit = baport.HeadTail<ItemProbe, ItemCloneProbe> {
+        head: ItemCloneProbe { value: 4, cloned: 0 },
+        tail: ItemProbe { at: 0, cloned: 0 },
+    }
+    let hic = baport.kmerge_impl__HeadTail_I__clone<ItemCloneProbe, ItemProbe>(hit)
+    assert hic.head.cloned == 1 && hit.head.cloned == 0
+    assert hic.tail.cloned == 1 && hit.tail.cloned == 0
+    assert hic.head.value == 4 && hic.tail.at == 0
+}
+
+test "while_some next consumes wrapped options" {
+    let ws = baport.WhileSome<OptionProbe> { iter: option_probe(10) }
+    assert baport.adaptors__WhileSome_I__next(mut ws) == Option<i32>.Some(10)
+    assert ws.iter.at == 1
+    assert baport.adaptors__WhileSome_I__next(mut ws) == Option<i32>.Some(11)
+    assert ws.iter.at == 2
+    assert baport.adaptors__WhileSome_I__next(mut ws) == Option<i32>.Some(12)
+    assert baport.adaptors__WhileSome_I__next(mut ws) == Option<i32>.Some(13)
+    assert baport.adaptors__WhileSome_I__next(mut ws) == Option<i32>.None
+}
+
+test "tuple collect no buffer consumes in order" {
+    assert baport._A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) == Option<(i32, i32)>.Some((10, 11))
+    assert baport._A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) == Option<(i32, i32, i32)>.Some((10, 11, 12))
+    assert baport._A__A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) == Option<(i32, i32, i32, i32)>.Some((10, 11, 12, 13))
+    match baport._A__A__A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) {
+        .Some(v) => {
+            assert v.0 == 10
+            assert v.1 == 11
+            assert v.2 == 12
+            assert v.3 == 13
+            assert v.4 == 14
+        },
+        .None => assert false,
+    }
+    match baport._A__A__A__A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) {
+        .Some(v) => {
+            assert v.0 == 10
+            assert v.1 == 11
+            assert v.2 == 12
+            assert v.3 == 13
+            assert v.4 == 14
+            assert v.5 == 15
+        },
+        .None => assert false,
+    }
+    match baport._A__A__A__A__A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) {
+        .Some(v) => {
+            assert v.0 == 10
+            assert v.1 == 11
+            assert v.2 == 12
+            assert v.3 == 13
+            assert v.4 == 14
+            assert v.5 == 15
+            assert v.6 == 16
+        },
+        .None => assert false,
+    }
+    match baport._A__A__A__A__A__A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) {
+        .Some(v) => {
+            assert v.0 == 10
+            assert v.1 == 11
+            assert v.2 == 12
+            assert v.3 == 13
+            assert v.4 == 14
+            assert v.5 == 15
+            assert v.6 == 16
+            assert v.7 == 17
+        },
+        .None => assert false,
+    }
+    match baport._A__A__A__A__A__A__A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) {
+        .Some(v) => {
+            assert v.0 == 10
+            assert v.1 == 11
+            assert v.2 == 12
+            assert v.3 == 13
+            assert v.4 == 14
+            assert v.5 == 15
+            assert v.6 == 16
+            assert v.7 == 17
+            assert v.8 == 18
+        },
+        .None => assert false,
+    }
+    match baport._A__A__A__A__A__A__A__A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) {
+        .Some(v) => {
+            assert v.0 == 10
+            assert v.1 == 11
+            assert v.2 == 12
+            assert v.3 == 13
+            assert v.4 == 14
+            assert v.5 == 15
+            assert v.6 == 16
+            assert v.7 == 17
+            assert v.8 == 18
+            assert v.9 == 19
+        },
+        .None => assert false,
+    }
+    match baport._A__A__A__A__A__A__A__A__A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) {
+        .Some(v) => {
+            assert v.0 == 10
+            assert v.1 == 11
+            assert v.2 == 12
+            assert v.3 == 13
+            assert v.4 == 14
+            assert v.5 == 15
+            assert v.6 == 16
+            assert v.7 == 17
+            assert v.8 == 18
+            assert v.9 == 19
+            assert v.10 == 20
+        },
+        .None => assert false,
+    }
+    match baport._A__A__A__A__A__A__A__A__A__A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 30)) {
+        .Some(v) => {
+            assert v.0 == 10
+            assert v.1 == 11
+            assert v.2 == 12
+            assert v.3 == 13
+            assert v.4 == 14
+            assert v.5 == 15
+            assert v.6 == 16
+            assert v.7 == 17
+            assert v.8 == 18
+            assert v.9 == 19
+            assert v.10 == 20
+            assert v.11 == 21
+        },
+        .None => assert false,
+    }
+    match baport._A__A__A__A__A__A__A__A__A__A__A__A__collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 11)) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+}
+
+@derive(Copy)
+pub struct EmptyNestedResultProbe {  }
+
+impl baport.BaTrait_std_iter_Iterator<std.Result<ScalarProbe, bool>> for EmptyNestedResultProbe {
+    fn cycle(move arg0: Self) -> baport.Ext_std__iter__Cycle<EmptyNestedResultProbe> {
+        baport.Ext_std__iter__Cycle<EmptyNestedResultProbe> { orig: arg0, iter: arg0 }
+    }
+    fn enumerate(move arg0: Self) -> baport.Ext_std__iter__Enumerate<EmptyNestedResultProbe> {
+        baport.Ext_std__iter__Enumerate<EmptyNestedResultProbe> { iter: move arg0, count: 0u64 }
+    }
+    fn fuse(move arg0: Self) -> baport.Ext_std__iter__Fuse<EmptyNestedResultProbe> {
+        baport.Ext_std__iter__Fuse<EmptyNestedResultProbe> { iter: Option<EmptyNestedResultProbe>.Some(move arg0) }
+    }
+    fn skip(move arg0: Self, arg1: u64) -> baport.Ext_std__iter__Skip<EmptyNestedResultProbe> {
+        baport.Ext_std__iter__Skip<EmptyNestedResultProbe> { iter: move arg0, n: arg1 }
+    }
+    fn take(move arg0: Self, arg1: u64) -> baport.Ext_std__iter__Take<EmptyNestedResultProbe> {
+        baport.Ext_std__iter__Take<EmptyNestedResultProbe> { iter: move arg0, n: arg1 }
+    }
+    fn count(move arg0: Self) -> u64 { 0u64 }
+    fn item_clone(arg0: std.Result<ScalarProbe, bool>) -> std.Result<ScalarProbe, bool> { arg0 }
+    fn next(mut arg0: Self) -> Option<std.Result<ScalarProbe, bool>> { Option<std.Result<ScalarProbe, bool>>.None }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<std.Result<ScalarProbe, bool>> { Option<std.Result<ScalarProbe, bool>>.None }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) { (0u64, Option<u64>.Some(0u64)) }
+}
+impl baport.BaTrait_Itertools for EmptyNestedResultProbe {  }
+
+test "projection free constructors store exact inputs" {
+    let pb = baport.put_back<i32, ScalarProbe, ScalarProbe>(move scalar_probe(10))
+    assert pb.top.is_none() && pb.iter.at == 0 && pb.iter.v0 == 10
+
+    let pbn = baport.put_back_n<i32, ScalarProbe, ScalarProbe>(move scalar_probe(11))
+    assert pbn.top.len() == 0u64 && pbn.iter.at == 0 && pbn.iter.v0 == 11
+
+    let isp = baport.intersperse<i32, ScalarProbe, ScalarProbe>(move scalar_probe(12), move 99)
+    assert isp.peek.is_none() && isp.element.field0 == 99
+    assert match isp.iter.iter { .Some(inner) => inner.at == 0 && inner.v0 == 12, .None => false }
+
+    let fo = baport.flatten_ok<EmptyNestedResultProbe, i32, ScalarProbe, ScalarProbe, bool>(move EmptyNestedResultProbe {  })
+    assert fo.inner_front.is_none() && fo.inner_back.is_none()
+    assert match fo.iter.iter { .Some(_) => true, .None => false }
+
+    let fo2 = baport.flatten_ok_2<EmptyNestedResultProbe, i32, ScalarProbe, ScalarProbe, bool>(move EmptyNestedResultProbe {  })
+    assert fo2.inner_front.is_none() && fo2.inner_back.is_none()
+    assert match fo2.iter.iter { .Some(_) => true, .None => false }
 }

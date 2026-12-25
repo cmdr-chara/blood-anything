@@ -38,7 +38,7 @@ impl Iterator for OptionProbe {
     fn next(&mut self) -> Option<Self::Item> {
         if self.at >= 4 { return None; }
         self.at += 1;
-        Some(Some(self.at as i32))
+        Some(Some(9 + self.at as i32))
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
         let left = 4 - self.at;
@@ -100,6 +100,12 @@ fn main() {
 
     assert_eq!(ScalarProbe::new(10).cartesian_product(ScalarProbe::new(20)).size_hint(), (16, Some(16)));
     assert_eq!(OptionProbe { at: 0 }.while_some().size_hint(), (0, Some(4)));
+    let mut some = OptionProbe { at: 0 }.while_some();
+    assert_eq!(some.next(), Some(10));
+    assert_eq!(some.next(), Some(11));
+    assert_eq!(some.next(), Some(12));
+    assert_eq!(some.next(), Some(13));
+    assert_eq!(some.next(), None);
 
     let tuple1 = ScalarProbe::new(10).tuple_combinations::<(i32,)>();
     assert_eq!(tuple1.size_hint(), (4, Some(4)));

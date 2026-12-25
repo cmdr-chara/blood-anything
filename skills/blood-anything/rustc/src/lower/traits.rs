@@ -131,6 +131,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !ty.has_non_region_param() {
             return true;
         }
+        let mut exact = function.projection_terms.iter().filter(|(name, term)| {
+            **term == ty
+                && function
+                    .projection_sources
+                    .get(*name)
+                    .is_some_and(|(trait_owner, _, _)| *trait_owner == owner)
+        });
+        if let Some((caller, _)) = exact.next() {
+            if exact.next().is_some() {
+                return false;
+            }
+            let Some(rendered) = function.projection_types.get(caller) else {
+                return false;
+            };
+            let declaration = projection_name(tcx, "Self", function.projection_sources[caller].2);
+            if !replacements.iter().any(|(from, _)| from == rendered) {
+                replacements.push((rendered.clone(), declaration));
+            }
+            return true;
+        }
         match ty.kind() {
             ty::Alias(_, alias)
                 if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
@@ -139,7 +159,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && function.traits.contains(&(owner, param.index)) =>
             {
                 let caller = projection_name(tcx, param.name, assoc);
-                if !function.projections.contains(&caller) {
+                if !function.projections.contains(&caller)
+                    && !function.projection_types.contains_key(&caller)
+                {
                     return false;
                 }
                 let declaration = projection_name(tcx, "Self", assoc);
@@ -230,8 +252,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("generic trait operation".into());
         }
         let mut mapped = self.program.types.signature_type(ty)?;
+        replacements.sort_by_key(|(from, _)| std::cmp::Reverse(from.len()));
         for (from, to) in replacements {
-            mapped = replace_type_token(&mapped, &from, &to);
+            mapped = if from.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+                replace_type_token(&mapped, &from, &to)
+            } else {
+                mapped.replace(&from, &to)
+            };
         }
         Ok(mapped)
     }
@@ -615,7 +642,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         for (index, (&arg, &raw_ty)) in args.iter().zip(sig.inputs()).enumerate() {
             let ty = operand_type(raw_ty);
-            let place = matches!(arg.kind, E::Path(_) | E::Field(..));
+            // An explicit `&mut place` reborrow lowers to the place itself
+            // (Blood passes mutable places directly), so it is as much of a
+            // place as the plain path: peel the reborrow layers here.
+            let mut peeled = arg;
+            while let E::AddrOf(_, _, inner) | E::Use(inner, _) | E::DropTemps(inner) = peeled.kind
+            {
+                peeled = inner;
+            }
+            let place = matches!(peeled.kind, E::Path(_) | E::Field(..));
             let value = lowered[index].clone().unwrap();
             let self_input = implementor_is_contextual_self
                 && implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
@@ -697,7 +732,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let mut channel_error = false;
         let mut error_value = false;
-        let result = if let Some((value, error)) = result_parts(tcx, sig.output()) {
+        let mut error_conversion: Option<String> = None;
+        let mut conversion_call: Option<crate::program::Key<'tcx>> = None;
+        // Method-level type parameters are already instantiated from the
+        // call site here, so a projection like <D as Deserializer>::Error with
+        // a concrete implementor normalizes to the concrete error type; only
+        // genuinely parametric projections survive normalization.
+        let normalized_output = normalize(sig.output());
+        let result = if let Some((value, error)) = result_parts(tcx, normalized_output) {
             let own = normalized_signature(tcx, self.key)?;
             // Projection aliases print distinct inherent/opaque markers even
             // for the same projection; compare def_id and args instead.
@@ -726,13 +768,31 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 // The operation yields the raw error value like every other
                 // std.Result in the program: the wrapper only exists on the
-                // channel, and the dispatch unwraps it exactly once.
-                if self.program.functions[&self.key].error.is_none() || !same {
+                // channel, and the dispatch unwraps it exactly once. When the
+                // operation error differs from the channel error but a unique
+                // local From conversion exists, the dispatch converts on the
+                // failure branch exactly like `?` does in Rust.
+                // A captured operation keeps its own error type.
+                if !capture && self.program.functions[&self.key].error.is_none() {
                     return Err("trait operation error type".into());
                 }
+                if !capture && !same {
+                    let Some((_, own_error)) = result_parts(tcx, own.output()) else {
+                        return Err("trait operation error type".into());
+                    };
+                    let Some((key, name)) = crate::lower::calls::scan_error_conversion(
+                        tcx,
+                        &self.program,
+                        error,
+                        own_error,
+                    ) else {
+                        return Err("trait operation error type".into());
+                    };
+                    conversion_call = Some(key);
+                    error_conversion = Some(name);
+                }
                 channel_error = true;
-                let ty = format!("std.Result<{}, {}>", output(value)?, output(error)?);
-                ty
+                format!("std.Result<{}, {}>", output(value)?, output(error)?)
             }
         } else {
             if self.program.types.borrowed(sig.output()) {
@@ -740,6 +800,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             output(sig.output())?
         };
+        if let Some(key) = conversion_call {
+            self.calls.push(crate::program::Call {
+                target: key,
+                handles_error: false,
+                origins: vec![None],
+            });
+        }
         let output_self = self_type_token(&result);
         if projection.is_none() && !input_self && !output_self {
             return Err("uninferable static trait operation".into());
@@ -757,6 +824,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             .map(|arg| format!("_{arg}").replace(|c: char| !c.is_ascii_alphanumeric(), "_"))
             .collect();
         let method_name = tcx.item_name(method);
+        let original_clone = tcx.is_lang_item(tr, crate::LangItem::Clone);
+        if method_name.as_str() == "clone" && !original_clone {
+            return Err("reserved trait operation".into());
+        }
+        let method_name =
+            if tcx.is_lang_item(owner, crate::LangItem::Clone) && method_name.as_str() == "clone" {
+                "clone_op"
+            } else {
+                method_name.as_str()
+            };
         let name = if let Some(assoc) = projection {
             format!(
                 "{}_{method_name}{suffix}",
@@ -859,8 +936,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .error
                 .clone()
                 .ok_or("trait operation error type")?;
+            let payload = match &error_conversion {
+                Some(conversion) => format!("{conversion}(baErr)"),
+                None => "baErr".into(),
+            };
             return Ok(format!(
-                "(match {call} {{ .Ok(baOk) => baOk, .Err(baErr) => {{ fail {channel} {{ value: baErr }} }} }})"
+                "(match {call} {{ .Ok(baOk) => baOk, .Err(baErr) => {{ fail {channel} {{ value: {payload} }} }} }})"
             ));
         }
         Ok(call)

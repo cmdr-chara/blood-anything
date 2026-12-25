@@ -1,5 +1,9 @@
 @derive(Copy)
 pub struct HugeCountProbe {  }
+impl baport.BaTrait_std_clone_Clone for HugeCountProbe {
+    fn clone_op(arg0: Self) -> Self { HugeCountProbe {  } }
+}
+
 impl baport.BaTrait_std_iter_Iterator<i32> for HugeCountProbe {
     fn cycle(move arg0: Self) -> Ext_std__iter__Cycle<HugeCountProbe> {
         Ext_std__iter__Cycle<HugeCountProbe> { orig: arg0, iter: arg0 }
@@ -17,6 +21,7 @@ impl baport.BaTrait_std_iter_Iterator<i32> for HugeCountProbe {
         Ext_std__iter__Take<HugeCountProbe> { iter: move arg0, n: arg1 }
     }
     fn count(move arg0: Self) -> u64 { 18446744073709551615u64 }
+    fn item_clone(arg0: i32) -> i32 { arg0 }
     fn next(mut arg0: Self) -> Option<i32> { Option<i32>.None }
     fn nth(mut arg0: Self, arg1: u64) -> Option<i32> { Option<i32>.None }
     fn size_hint(arg0: Self) -> (u64, Option<u64>) {

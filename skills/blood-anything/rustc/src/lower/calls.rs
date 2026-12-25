@@ -456,6 +456,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("unresolved trait argument".into());
             }
         }
+        for &index in &function.copies {
+            let Some(arg) = args.get(index as usize).and_then(|a| a.as_type()) else {
+                return Err("unresolved copy argument".into());
+            };
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            let caller = &self.program.functions[&self.key];
+            let generated_copy = match arg.kind() {
+                ty::Param(param) => caller.copies.contains(&param.index),
+                ty::Alias(_, alias)
+                    if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                        && let ty::Param(owner) = alias.args.type_at(0).kind() =>
+                {
+                    caller
+                        .projection_copies
+                        .contains(&crate::types::projection_name(self.tcx, owner.name, assoc))
+                }
+                _ => false,
+            };
+            if arg.has_non_region_param()
+                && !generated_copy
+                && !self.tcx.type_is_copy_modulo_regions(env, arg)
+            {
+                return Err("unresolved copy argument".into());
+            }
+        }
         for &index in &function.ordered {
             let Some(arg) = args.get(index as usize).and_then(|a| a.as_type()) else {
                 return Err("unresolved ordering argument".into());
@@ -3251,16 +3276,29 @@ impl<'tcx> Lower<'_, 'tcx> {
     // exactly one From impl must convert the source error type into the
     // target. Only local, effect-free implementations can run; anything else
     // stays an implicit conversion TODO.
-    pub(super) fn error_conversion(
+    /// The unique local `From` conversion from `source` to `target`, when one
+    /// exists and translates cleanly. Shared by the `?` conversion path and
+    /// the witness-operation error bridge.
+    pub(super) fn find_error_conversion(
         &mut self,
-        value: &'tcx Expr<'tcx>,
         source: Ty<'tcx>,
         target: Ty<'tcx>,
-    ) -> Result<Option<String>, String> {
-        let tcx = self.tcx;
-        let Some(from) = tcx.get_diagnostic_item(sym::From) else {
-            return Ok(None);
-        };
+    ) -> Option<(Key<'tcx>, String)> {
+        scan_error_conversion(self.tcx, &self.program, source, target)
+    }
+}
+
+/// The unique local `From` conversion from `source` to `target`, when one
+/// exists and translates cleanly. Free of the lowering state so it can run
+/// while the operation operand mapping is still borrowed.
+pub(super) fn scan_error_conversion<'tcx>(
+    tcx: ty::TyCtxt<'tcx>,
+    program: &crate::program::Program<'tcx>,
+    source: Ty<'tcx>,
+    target: Ty<'tcx>,
+) -> Option<(Key<'tcx>, String)> {
+    {
+        let from = tcx.get_diagnostic_item(sym::From)?;
         let mut matches = Vec::new();
         for imp in tcx.all_impls(from) {
             let tref = tcx
@@ -3281,25 +3319,38 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let [imp] = matches[..] else {
-            return Ok(None);
+            return None;
         };
-        let Some(method) = tcx
+        let method = tcx
             .associated_items(imp)
             .in_definition_order()
-            .find(|item| item.name().as_str() == "from")
-        else {
-            return Ok(None);
-        };
+            .find(|item| item.name().as_str() == "from")?;
         if !method.def_id.is_local() {
-            return Ok(None);
+            return None;
         }
         let key = Key::original(method.def_id);
-        let Some(function) = self.program.functions.get(&key) else {
+        let clean = program
+            .functions
+            .get(&key)
+            .filter(|function| {
+                function.effects.fails.is_empty() && function.effects.needs.is_empty()
+            })
+            .map(|function| function.name.clone());
+        let name = clean?;
+        Some((key, name))
+    }
+}
+
+impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn error_conversion(
+        &mut self,
+        value: &'tcx Expr<'tcx>,
+        source: Ty<'tcx>,
+        target: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some((key, name)) = self.find_error_conversion(source, target) else {
             return Ok(None);
         };
-        if !function.effects.fails.is_empty() || !function.effects.needs.is_empty() {
-            return Ok(None);
-        }
         let wrapper = self.program.functions[&self.key]
             .error
             .clone()
@@ -3309,7 +3360,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         let cap = self.unique_local(format!("baCvCap{suffix}"));
         let payload = self.unique_local(format!("baCvOk{suffix}"));
         let failed = self.unique_local(format!("baCvErr{suffix}"));
-        let name = function.name.clone();
         self.calls.push(crate::program::Call {
             target: key,
             handles_error: false,

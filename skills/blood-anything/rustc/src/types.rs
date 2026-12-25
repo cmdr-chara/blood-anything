@@ -959,6 +959,15 @@ impl<'tcx> Types<'tcx> {
             self.cow_bytes_used.set(true);
             return Ok("BaCowBytes".into());
         }
+        if matches!(ty.kind(), ty::Alias(..))
+            && ty.has_non_region_param()
+            && let Some(env) = *self.typing_env.borrow()
+            && let Ok(normal) =
+                tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
+            && normal != ty
+        {
+            return self.blood(normal);
+        }
         match *ty.kind() {
             ty::Bool => Ok("bool".into()),
             ty::Char => Ok("u32".into()),

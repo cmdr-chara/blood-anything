@@ -39,6 +39,70 @@ mod missing_image_thumbnail;
 mod size_hint;
 use size_hint::SizeHint;
 
+#[derive(Copy)]
+struct CloneContainerProbe {
+    data: [u8; 6],
+    cloned: u32,
+}
+
+impl Clone for CloneContainerProbe {
+    fn clone(&self) -> Self {
+        let mut data = self.data;
+        for value in &mut data {
+            *value = value.wrapping_add(1);
+        }
+        Self {
+            data,
+            cloned: self.cloned + 1,
+        }
+    }
+
+    fn clone_from(&mut self, source: &Self) {
+        *self = source.clone();
+    }
+}
+
+impl core::ops::Deref for CloneContainerProbe {
+    type Target = [u8];
+
+    fn deref(&self) -> &Self::Target {
+        &self.data
+    }
+}
+
+fn print_image_clone_witnesses() {
+    for ty in [
+        "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
+    ] {
+        println!("impl BaTrait_std_clone_Clone for {ty} {{");
+        println!("    fn clone_op(arg0: Self) -> Self {{ arg0 }}");
+        println!("    fn clone_from(mut arg0: Self, arg1: Self) -> () {{ arg0 = arg1 }}");
+        println!("}}");
+    }
+    println!("impl BaTrait_std_clone_Clone for [u8; 12] {{");
+    println!("    fn clone_op(arg0: Self) -> Self {{ arg0 }}");
+    println!("    fn clone_from(mut arg0: Self, arg1: Self) -> () {{ arg0 = arg1 }}");
+    println!("}}");
+}
+
+fn print_clone_container_probe() {
+    println!("@derive(Copy)\npub struct CloneContainerProbe {{ data: [u8; 6], cloned: u32 }}");
+    println!("impl BaTrait_std_clone_Clone for CloneContainerProbe {{");
+    println!("    fn clone_op(arg0: Self) -> Self {{");
+    println!("        let data = arg0.data");
+    for index in 0..6 {
+        println!("        data[{index}] = data[{index}] + 1");
+    }
+    println!("        CloneContainerProbe {{ data: data, cloned: arg0.cloned + 1 }}");
+    println!("    }}");
+    println!("    fn clone_from(mut arg0: Self, arg1: Self) -> () {{");
+    println!("        let copied = BaTrait_std_clone_Clone.clone_op(arg1)");
+    println!("        arg0.data = copied.data");
+    println!("        arg0.cloned = copied.cloned");
+    println!("    }}");
+    println!("}}");
+}
+
 #[derive(Clone, Copy)]
 struct CanvasProbe {
     data: [u8; 16],
@@ -5629,6 +5693,40 @@ fn segments() {
 
 
 
+fn imagebuffer_clone_from_runtime() {
+    use image::{ImageBuffer, Rgb};
+
+    print_clone_container_probe();
+    let source_container = CloneContainerProbe {
+        data: [1, 2, 3, 4, 5, 6],
+        cloned: 0,
+    };
+    let target_container = CloneContainerProbe {
+        data: [9, 9, 9, 9, 9, 9],
+        cloned: 0,
+    };
+    let source = ImageBuffer::<Rgb<u8>, _>::from_raw(2, 1, source_container).unwrap();
+    let mut target = ImageBuffer::<Rgb<u8>, _>::from_raw(1, 2, target_container).unwrap();
+    target.clone_from(&source);
+    assert_eq!(target.width(), 2);
+    assert_eq!(target.height(), 1);
+    assert_eq!(target.as_raw().data, [2, 3, 4, 5, 6, 7]);
+
+    println!("test \"imagebuffer clone_from handwritten container witness\" {{");
+    println!("    let srgb = CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+    println!("    let sourcec = CloneContainerProbe {{ data: [1u8, 2u8, 3u8, 4u8, 5u8, 6u8], cloned: 0 }}");
+    println!("    let targetc = CloneContainerProbe {{ data: [9u8, 9u8, 9u8, 9u8, 9u8, 9u8], cloned: 0 }}");
+    println!("    let source = ImageBuffer<Rgb<u8>, CloneContainerProbe> {{ width: 2, height: 1, color: srgb, data: sourcec, _phantom: () }}");
+    println!("    let target = ImageBuffer<Rgb<u8>, CloneContainerProbe> {{ width: 1, height: 2, color: srgb, data: targetc, _phantom: () }}");
+    println!("    images__buffer__ImageBuffer_P__Container__clone_from(mut target, source)");
+    println!("    assert target.width == 2 && target.height == 1");
+    for (index, value) in [2u8, 3, 4, 5, 6, 7].iter().enumerate() {
+        println!("    assert target.data.data[{index}] == {value}u8");
+    }
+    println!("    assert target.data.cloned == 1");
+    println!("}}");
+}
+
 fn clone_aggregate_image_runtime() {
     use image::error::{
         DecodingError, EncodingError, ImageFormatHint, LimitError, LimitErrorKind,
@@ -6011,7 +6109,7 @@ fn image_cow_snapshots() {
     for color in [image::ExtendedColorType::Rgb8, image::ExtendedColorType::Rgba8] {
         assert_eq!(avif_color_original::set_color_probe(color), 7);
     }
-    println!("    let enc = Ext_ravif__Encoder {{ quantizer: 80u8, alpha_quantizer: 80u8, speed: 4u8, premultiplied_alpha: false, color_model: Ext_ravif__ColorModel.RGB, threads: Option<u64>.None, alpha_color_mode: Ext_ravif__AlphaColorMode.UnassociatedDirty, output_depth: Ext_ravif__BitDepth.Eight, exif: Option<Vec<u8>>.None }}");
+    println!("    let enc = Ext_ravif__Encoder {{ quantizer: 80u8, alpha_quantizer: 80u8, speed: 4u8, premultiplied_alpha: false, color_model: Ext_ravif__ColorModel.RGB, threads: Option<u64>.None, alpha_color_mode: Ext_ravif__AlphaColorMode.UnassociatedDirty, output_depth: Ext_ravif__BitDepth.Eight, exif: Option<BaCowBytes>.None }}");
     println!("    let av = AvifEncoder<u8> {{ inner: 7u8, encoder: enc }}");
     println!("    codecs__avif__encoder__AvifEncoder_W__set_color<u8>(mut av, ExtendedColorType.Rgb8)");
     println!("    assert av.inner == 7u8");
@@ -6171,7 +6269,9 @@ fn main() {
             dynamic_flat_variant_snapshots();
             sample_layout_snapshots();
             subimage_projection_snapshots();
+            print_image_clone_witnesses();
             typed_errors::image_errors::compare();
+            imagebuffer_clone_from_runtime();
             clone_aggregate_image_runtime();
             clone_aggregate_hdr_runtime();
             typed_traits::image();

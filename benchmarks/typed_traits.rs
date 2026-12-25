@@ -926,15 +926,15 @@ pub fn image_trait_defaults() {
 
     println!("@derive(Copy)\npub struct TestDecoder {{  }}");
     println!(
-        "fn test_prepare_image(mut this: TestDecoder) -> std.Result<DecoderPreparedImage, BaError0> {{"
+        "fn test_prepare_image(mut this: TestDecoder) -> std.Result<DecoderPreparedImage, ImageError> {{"
     );
     println!(
-        "    std.Result<DecoderPreparedImage, BaError0>.Ok(DecoderPreparedImage {{ layout: ImageLayout {{ color: ColorType.L8, width: 4, height: 3 }} }})"
+        "    std.Result<DecoderPreparedImage, ImageError>.Ok(DecoderPreparedImage {{ layout: ImageLayout {{ color: ColorType.L8, width: 4, height: 3 }} }})"
     );
     println!("}}");
     println!("impl BaTrait_io_decoder_ImageDecoder for TestDecoder {{");
     println!(
-        "    fn prepare_image(mut arg0: Self) -> std.Result<DecoderPreparedImage, BaError0> {{ test_prepare_image(mut arg0) }}\n}}"
+        "    fn prepare_image(mut arg0: Self) -> std.Result<DecoderPreparedImage, ImageError> {{ test_prepare_image(mut arg0) }}\n}}"
     );
     println!("test \"decoder default methods\" {{");
     println!("    let d = TestDecoder {{  }}");
@@ -1018,23 +1018,23 @@ pub fn image_trait_defaults() {
     );
     println!("}}");
 
-    println!("fn sample_error() -> BaError0 {{");
+    println!("fn sample_error() -> ImageError {{");
     println!(
-        "    BaError0 {{ value: ImageError.Parameter {{ field0: ParameterError {{ kind: ParameterErrorKind.NoMoreData, underlying: Option<BaOpaqueError>.None }} }} }}"
+        "    ImageError.Parameter {{ field0: ParameterError {{ kind: ParameterErrorKind.NoMoreData, underlying: Option<BaOpaqueError>.None }} }}"
     );
     println!("}}");
     println!(
         "@derive(Copy)\npub struct HeaderValues {{ values: [u32; 3], at: u32, fail_at: u32 }}"
     );
-    println!("fn next_header_value(mut this: HeaderValues) -> std.Result<u32, BaError0> {{");
+    println!("fn next_header_value(mut this: HeaderValues) -> std.Result<u32, ImageError> {{");
     println!("    if this.at == this.fail_at {{");
-    println!("        std.Result<u32, BaError0>.Err(sample_error())");
+    println!("        std.Result<u32, ImageError>.Err(sample_error())");
     println!("    }} else {{");
     println!("        let i = this.at\n        this.at = this.at + 1");
-    println!("        std.Result<u32, BaError0>.Ok(this.values[i])\n    }}\n}}");
+    println!("        std.Result<u32, ImageError>.Ok(this.values[i])\n    }}\n}}");
     println!("impl BaTrait_codecs_pnm_decoder_HeaderReader for HeaderValues {{");
     println!(
-        "    fn read_next_u32(mut arg0: Self) -> std.Result<u32, BaError0> {{ next_header_value(mut arg0) }}\n}}"
+        "    fn read_next_u32(mut arg0: Self) -> std.Result<u32, ImageError> {{ next_header_value(mut arg0) }}\n}}"
     );
     println!("test \"pnm header default methods\" {{");
     for (case, encoding) in [(0, SampleEncoding::Binary), (1, SampleEncoding::Ascii)] {
@@ -1175,6 +1175,14 @@ pub fn json() {
             "    fn visit_{name}_error__Error(move arg0: Self{arg}) -> std.Result<Seen, Error> {{ traced(arg0, {kind}, {bits}) }}"
         );
     }
+    println!("    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_newtype_struct_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_none_error__Error(move arg0: Self) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_some__value__Value(move arg0: Self, arg1: Value) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_some_value__Value(move arg0: Self, move arg1: Value) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
+    println!("    fn visit_some_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<Seen, Error> {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}");
     println!("}}");
 
     let numbers = [

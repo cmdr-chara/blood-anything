@@ -107,7 +107,18 @@ impl BaTrait_serde_de_Visitor<u64> for CowProbeVisitor {
     }
     fn visit_unit_error__Error(move arg0: Self) -> std.Result<u64, Error> {
         std.Result<u64, Error>.Ok(0)
+    }    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<u64, Error> { std.Result<u64, Error>.Err(Error { err: ErrorImpl { code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 } }) }
+    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { std.Result<u64, Error>.Err(Error { err: ErrorImpl { code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 } }) }
+    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(match arg1 { .Bool { field0: b } => if b { 41 } else { 40 }, _ => 49 })
     }
+    fn visit_newtype_struct_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> { std.Result<u64, Error>.Err(Error { err: ErrorImpl { code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 } }) }
+    fn visit_none_error__Error(move arg0: Self) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(20) }
+    fn visit_some__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { std.Result<u64, Error>.Err(Error { err: ErrorImpl { code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 } }) }
+    fn visit_some_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(match arg1 { .Bool { field0: b } => if b { 31 } else { 30 }, _ => 39 })
+    }
+    fn visit_some_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> { std.Result<u64, Error>.Err(Error { err: ErrorImpl { code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 } }) }
 }
 test "cow chain borrowed dispatches visit_borrowed_str" {
     let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } };
@@ -600,4 +611,14 @@ test "line col iterator next across newline error eof" {
     assert match r4 { .Some(.Err(e)) => e.message == "feed", _ => false }
     let r5 = iter__LineColIterator_I__next(mut it)
     assert match r5 { .None => true, _ => false }
+}
+
+test "value deserialize option coverage" {
+    assert match (try value__Value_deserialize_option<u64, CowProbeVisitor>(move Value.Null, CowProbeVisitor { })) { .Ok(v) => v == 20, .Err(_) => false }
+    assert match (try value__Value_deserialize_option<u64, CowProbeVisitor>(move Value.Bool { field0: true }, CowProbeVisitor { })) { .Ok(v) => v == 31, .Err(_) => false }
+    assert match (try value__Value_deserialize_option<u64, CowProbeVisitor>(move Value.Bool { field0: false }, CowProbeVisitor { })) { .Ok(v) => v == 30, .Err(_) => false }
+}
+test "value deserialize newtype struct coverage" {
+    assert match (try value__Value_deserialize_newtype_struct<u64, CowProbeVisitor>(move Value.Bool { field0: true }, "n", CowProbeVisitor { })) { .Ok(v) => v == 41, .Err(_) => false }
+    assert match (try value__Value_deserialize_newtype_struct<u64, CowProbeVisitor>(move Value.Null, "n", CowProbeVisitor { })) { .Ok(v) => v == 49, .Err(_) => false }
 }
