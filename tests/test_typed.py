@@ -3888,6 +3888,26 @@ pub fn tiny() -> f64 { f64::MIN_POSITIVE }
         self.assertIn("18446744073709551615", code)  # u64::MAX
         self.assertIn("(4294967295", code)  # u32::MAX
 
+    def test_literal_float_divisions(self):
+        source = self.root / "division.rs"
+        source.write_text("""
+pub fn invalid32() -> u32 { (0.0f32 / 0.0).to_bits() }
+pub fn invalid64() -> u64 { (0.0 / 0.0f64).to_bits() }
+pub fn rounded() -> u32 { (16_777_217.0f32 / 5.0).to_bits() }
+pub fn negative_zero() -> u64 { (-0.0f64 / 3.0).to_bits() }
+pub fn infinity() -> u64 { (1.0f64 / -0.0).to_bits() }
+pub fn runtime(x: f64) -> f64 { x / 3.0 }
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], [
+            "invalid32", "invalid64", "rounded", "negative_zero", "infinity", "runtime",
+        ])
+        code = (port / "port.blood").read_text()
+        self.assertIn("f32.from_bits(2143289344)", code)
+        self.assertIn("f64.from_bits(9221120237041090560)", code)
+        self.assertIn("x / 3.0", code)
+
     def test_exact_denominators_and_negative_fractions(self):
         source = self.root / "fractions.rs"
         source.write_text("""

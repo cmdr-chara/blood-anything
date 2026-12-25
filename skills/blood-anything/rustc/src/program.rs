@@ -1865,7 +1865,9 @@ impl<'tcx> Function<'tcx> {
         } else {
             None
         };
-        if crate::types::repeated_parameterized_bound(tcx, id) {
+        // Blood cannot choose between two witnesses on the same parameter.
+        // A concrete instance resolves each trait call with rustc instead.
+        if key.args.is_none() && crate::types::repeated_parameterized_bound(tcx, id) {
             return Err("two instances of one parameterized trait".into());
         }
         // A loan wrapper inside the return type cannot be represented: the

@@ -1,10 +1,45 @@
 use super::*;
 use rustc_abi::{Endian, Size};
+use rustc_apfloat::{
+    Float,
+    ieee::{Double, Single},
+};
 use rustc_middle::mir::ConstValue;
 use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
 use rustc_middle::ty::consts::ConstExt;
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // rustc folds literal divisions before code generation. A runtime
+    // division can produce a different NaN sign (notably 0.0 / 0.0 on
+    // x86). Evaluate in the source precision and preserve the result bits.
+    pub(super) fn literal_float_division(
+        &self,
+        ty: Ty<'tcx>,
+        x: &Expr<'_>,
+        y: &Expr<'_>,
+    ) -> Option<String> {
+        fn operand<F: Float>(e: &Expr<'_>) -> Option<F> {
+            match e.kind {
+                E::Lit(lit) if matches!(lit.node, LitKind::Float(..)) => {
+                    literal(&lit).ok()?.parse().ok()
+                }
+                E::Unary(UnOp::Neg, inner) => Some(-operand::<F>(inner)?),
+                _ => None,
+            }
+        }
+        let bits = match ty.kind() {
+            ty::Float(ty::FloatTy::F32) => (operand::<Single>(x)? / operand::<Single>(y)?)
+                .value
+                .to_bits(),
+            ty::Float(ty::FloatTy::F64) => (operand::<Double>(x)? / operand::<Double>(y)?)
+                .value
+                .to_bits(),
+            _ => return None,
+        };
+        self.render_scalar(ty, bits, self.scalar_width(ty)?, "")
+            .ok()
+    }
+
     pub(super) fn enum_cast(&mut self, value: &'tcx Expr<'tcx>, target: Ty<'tcx>) -> Code {
         let source = self.check.expr_ty(value);
         let def = source.ty_adt_def().ok_or("enum cast")?;

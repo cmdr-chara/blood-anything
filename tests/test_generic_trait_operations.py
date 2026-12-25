@@ -40,6 +40,64 @@ class GenericTraitOperations(unittest.TestCase):
         return json.loads((port / "translation.json").read_text())
 
 
+    def test_concrete_repeated_trait_and_wide_default_method(self):
+        source = """
+pub trait Two<S> { fn two(self, s: S) -> u32; }
+impl Two<u8> for u32 { fn two(self, s: u8) -> u32 { self.wrapping_add(s as u32) } }
+impl Two<u16> for u32 { fn two(self, s: u16) -> u32 { self.wrapping_mul(s as u32) } }
+pub fn both<S: Copy, T: Copy + Two<S> + Two<u16>>(x: T, s: S) -> u32 {
+    x.two(s).wrapping_add(x.two(5u16))
+}
+pub fn concrete(x: u32, s: u8) -> u32 { both(x, s) }
+
+pub trait Pair: Copy {
+    fn low(self) -> u64;
+    fn high(self) -> u64;
+    fn words(self) -> (u64, u64) { (self.low(), self.high()) }
+}
+impl Pair for u128 {
+    fn low(self) -> u64 { self as u64 }
+    fn high(self) -> u64 { (self >> 64) as u64 }
+}
+impl Pair for i128 {
+    fn low(self) -> u64 { self as u64 }
+    fn high(self) -> u64 { !(self >> 64) as u64 }
+}
+impl Pair for u64 {
+    fn low(self) -> u64 { self }
+    fn high(self) -> u64 { 0 }
+}
+pub fn unsigned(a: u64, b: u64) -> u64 {
+    let (lo, hi) = ((a as u128) * (b as u128)).words();
+    lo ^ hi
+}
+pub fn signed(a: i64) -> u64 {
+    let (lo, hi) = (a as i128).words();
+    lo ^ hi
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            report = self.translate(root, source)
+            self.assertCountEqual(report["verified_symbols"], ["concrete", "unsigned", "signed"])
+            todos = {f["name"]: f["todo"] for f in report["functions"]}
+            self.assertEqual(todos["both"], "two instances of one parameterized trait")
+            port = root / "port"
+            (port / "generic_test.blood").write_text("""
+namespace baport
+
+test "concrete witnesses and generic default" {
+    assert both__u8_u32(4, 3) == 27
+    let pair = words<u64>(move 42u64)
+    assert pair.0 == 42
+    assert pair.1 == 0
+    assert words__u128((1, 2)).1 == 2
+    assert words__i128((1, 2)).1 == 18446744073709551613u64
+}
+""")
+            run = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_view_method_name_and_stored_concrete_result(self):
         source = """
             pub struct Grid { data: Vec<u32> }

@@ -1,6 +1,7 @@
 #![feature(rustc_private)]
 
 extern crate rustc_abi;
+extern crate rustc_apfloat;
 extern crate rustc_ast;
 extern crate rustc_attr_ir;
 extern crate rustc_driver;

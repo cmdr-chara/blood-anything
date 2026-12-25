@@ -185,6 +185,14 @@ pub fn libm() {
         println!("}}");
     }
 
+    // With libm's default features, math/arch/mod.rs adds a second body
+    // for these four functions only on NEON. The wasm32 rounding routines
+    // require unstable-intrinsics, which the benchmark does not enable.
+    let has_neon = cfg!(all(
+        any(target_arch = "aarch64", target_arch = "arm64ec"),
+        target_feature = "neon"
+    ));
+    let available = |name: &&str| has_neon || !name.ends_with("_2");
     println!("test \"fma and rounding modes\" {{");
     for (index, &xb) in wide.iter().step_by(3).enumerate() {
         let yb = wide[(index * 5 + 1) % wide.len()];
@@ -192,7 +200,10 @@ pub fn libm() {
         let (x, y, z) = (f64::from_bits(xb), f64::from_bits(yb), f64::from_bits(zb));
         let result = libm::fma(x, y, z).to_bits();
         let args = format!("f64.from_bits({xb}), f64.from_bits({yb}), f64.from_bits({zb})");
-        for name in ["fma", "fma_2", "f64_fma", "libm_helper__Libm_f64__fma"] {
+        for name in ["fma", "fma_2", "f64_fma", "libm_helper__Libm_f64__fma"]
+            .into_iter()
+            .filter(available)
+        {
             println!("    assert {name}({args}).to_bits() == {result}");
         }
         let (x, y, z) = (
@@ -205,19 +216,28 @@ pub fn libm() {
             "f32.from_bits({}), f32.from_bits({}), f32.from_bits({})",
             xb as u32, yb as u32, zb as u32
         );
-        for name in ["fmaf", "fmaf_2", "f32_fma", "libm_helper__Libm_f32__fma"] {
+        for name in ["fmaf", "fmaf_2", "f32_fma", "libm_helper__Libm_f32__fma"]
+            .into_iter()
+            .filter(available)
+        {
             println!("    assert {name}({args}).to_bits() == {result}");
         }
     }
     for &bits in wide.iter().step_by(2) {
         let x = f64::from_bits(bits);
         let result = libm::rint(x).to_bits();
-        for name in ["rint", "rint_2", "libm_helper__Libm_f64__rint"] {
+        for name in ["rint", "rint_2", "libm_helper__Libm_f64__rint"]
+            .into_iter()
+            .filter(available)
+        {
             println!("    assert {name}(f64.from_bits({bits})).to_bits() == {result}");
         }
         let x32 = f32::from_bits(bits as u32);
         let result = libm::rintf(x32).to_bits();
-        for name in ["rintf", "rintf_2", "libm_helper__Libm_f32__rint"] {
+        for name in ["rintf", "rintf_2", "libm_helper__Libm_f32__rint"]
+            .into_iter()
+            .filter(available)
+        {
             println!(
                 "    assert {name}(f32.from_bits({})).to_bits() == {result}",
                 bits as u32

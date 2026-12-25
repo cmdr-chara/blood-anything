@@ -6648,6 +6648,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Binary(op, x, y) => {
                 let left = self.check.expr_ty(x);
+                if op.node == hir::BinOpKind::Div
+                    && left == ty
+                    && left == self.check.expr_ty(y)
+                    && let Some(value) = self.literal_float_division(ty, x, y)
+                {
+                    return Ok(value);
+                }
                 // BaIoErrorKind derives Eq in Blood, so kind equality is the
                 // native comparison — no discriminant lowering needed.
                 if matches!(op.node.as_str(), "==" | "!=")
