@@ -3,6 +3,13 @@ use rustc_span::sym;
 
 use hir::intravisit::Visitor;
 
+enum TextCallback {
+    Trim,
+    Copy,
+    Len,
+    IsEmpty,
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
     // Text that keeps its storage while views into it are alive. A `&str`
     // local can be pointed elsewhere during the loop; Blood stores it by value.
@@ -108,6 +115,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.callback(id, args.skip_binder(), names);
         }
+        if let [item] = names
+            && let Some(callback) = self.text_callback(expr)
+        {
+            return Ok(match callback {
+                TextCallback::Trim => {
+                    self.helper("baTrim");
+                    format!("baTrim({item})")
+                }
+                // Clone the full slice so both str and view str (from
+                // split) produce owned text, even for empty pieces.
+                TextCallback::Copy => format!("({item})[0..].clone()"),
+                TextCallback::Len => format!("({item}).len()"),
+                TextCallback::IsEmpty => format!("({item}).is_empty()"),
+            });
+        }
         // Lossless numeric conversions, as in map(u32::from).
         if let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind()
             && let [name] = names
@@ -190,6 +212,62 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         locals.push(result?);
         Ok(block(&locals))
+    }
+
+    // A block producing a function item can have setup effects even
+    // though its type is the same as the bare function path.
+    fn text_callback(&self, expr: &Expr<'tcx>) -> Option<TextCallback> {
+        let E::Path(_) = expr.kind else {
+            return None;
+        };
+        let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind() else {
+            return None;
+        };
+        if id.is_local() {
+            return None;
+        }
+        let tcx = self.tcx;
+        let args = args.skip_binder();
+        if self.str_method(id, "trim") {
+            return Some(TextCallback::Trim);
+        }
+        if self.str_method(id, "len") {
+            return Some(TextCallback::Len);
+        }
+        if self.str_method(id, "is_empty") {
+            return Some(TextCallback::IsEmpty);
+        }
+        let string = |ty: Ty<'tcx>| {
+            ty.ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
+        };
+        let copy = match tcx.item_name(id).as_str() {
+            "as_str" => {
+                tcx.trait_of_assoc(id).is_none()
+                    && tcx
+                        .impl_of_assoc(id)
+                        .is_some_and(|imp| string(tcx.type_of(imp).skip_binder()))
+            }
+            "from" => {
+                tcx.trait_of_assoc(id)
+                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::From, tr))
+                    && string(args.type_at(0))
+                    && crate::types::shared_str(args.type_at(1))
+            }
+            "to_string" | "to_owned" => {
+                tcx.crate_name(id.krate).as_str() == "alloc"
+                    && matches!(
+                        tcx.def_path_str(id).as_str(),
+                        "std::string::ToString::to_string"
+                            | "alloc::string::ToString::to_string"
+                            | "std::borrow::ToOwned::to_owned"
+                            | "alloc::borrow::ToOwned::to_owned"
+                    )
+                    && (args.type_at(0).is_str() || string(args.type_at(0)))
+            }
+            _ => false,
+        };
+        copy.then_some(TextCallback::Copy)
     }
 
     // Call a local function passed by name with scalar values.
@@ -2749,8 +2827,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()));
                     let fresh = matches!(recv.kind, E::MethodCall(path, _, [f], _)
                         if path.ident.name.as_str() == "map" && matches!(f.kind, E::Closure(_)));
+                    // Both baTrim and the copy conversions yield owned Blood
+                    // strings, including when Rust returns a shared str.
+                    let mapped_text = matches!(recv.kind, E::MethodCall(_, _, [f], _)
+                        if self.iterator_method(recv, "map")
+                        && matches!(self.text_callback(f), Some(TextCallback::Trim | TextCallback::Copy)));
                     if scalar {
                         ("[]".into(), format!("{acc}.push({item})"))
+                    } else if mapped_text {
+                        ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if refers {
                         return Err("collect element".into());
                     } else if fresh {

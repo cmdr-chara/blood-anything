@@ -60,7 +60,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && crate::types::shared_str(params.type_at(0)))
     }
 
-    fn str_method(&self, id: DefId, name: &str) -> bool {
+    pub(super) fn str_method(&self, id: DefId, name: &str) -> bool {
         let tcx = self.tcx;
         tcx.item_name(id).as_str() == name
             && tcx.crate_name(id.krate).as_str() == "core"
