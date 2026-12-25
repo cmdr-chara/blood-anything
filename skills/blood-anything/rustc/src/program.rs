@@ -2421,6 +2421,7 @@ fn regex_lite_word_present(text: &str, word: &str) -> bool {
 pub struct Program<'tcx> {
     pub types: Types<'tcx>,
     pub functions: HashMap<Key<'tcx>, Function<'tcx>>,
+    pub global_names: HashSet<String>,
     // Concrete standard implementors (Vec/array/slice) that need a synthesized
     // Deref impl because a generic body is instantiated on them:
     // (trait, implementor, target, body).
@@ -3198,6 +3199,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     let mut program = Program {
         types,
         functions: HashMap::new(),
+        global_names: used,
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
     };
@@ -3281,7 +3283,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             let suffix = suffix.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
             let stem = format!("{}__{suffix}", program.types.names[&key.id]);
             let mut f = Function {
-                name: unique_name(stem, &mut used),
+                name: unique_name(stem, &mut program.global_names),
                 ..Function::default()
             };
             let depth = depths[cursor] + 1;

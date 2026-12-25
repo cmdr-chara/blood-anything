@@ -521,7 +521,7 @@ impl MutableData {
             "pub fn ImageData_flat_u8(this: ImageData) -> Option<Flat<Vec<u8>>>",
             blood,
         )
-        self.assertIn("samples: ((pixels_ba11)[..]).to_vec()", blood)
+        self.assertIn("samples: ((pixels)[..]).to_vec()", blood)
 
     def test_composite_snapshots_copy_received_references(self):
         source = self.root / "received_references.rs"

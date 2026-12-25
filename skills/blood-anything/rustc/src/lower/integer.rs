@@ -1,6 +1,27 @@
 use super::*;
 use hir::def::DefKind;
 
+// These inherent methods lower to typed expressions that use each operand
+// once, without introducing a new try scope.
+fn direct_method(name: &str) -> bool {
+    matches!(
+        name,
+        "wrapping_add"
+            | "wrapping_sub"
+            | "wrapping_mul"
+            | "wrapping_neg"
+            | "wrapping_shl"
+            | "wrapping_shr"
+            | "rotate_left"
+            | "rotate_right"
+            | "saturating_add"
+            | "saturating_mul"
+            | "swap_bytes"
+            | "reverse_bits"
+            | "unsigned_abs"
+    )
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
     // Compare in the original type. Only bounds strictly inside its range
     // need a check, so each emitted constant is representable in Blood.
@@ -157,9 +178,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(format!("{}{target_ty}", n.get()));
         }
-        let count = format!("baShift{}", expr.hir_id.local_id.as_u32());
         let source_ty = self.ty(source)?;
-        let mut lines = vec![format!("let {count}: {source_ty} = {}", self.expr(expr)?)];
+        let raw = self.expr(expr)?;
+        let mut lines = Vec::new();
+        let count = self.scalar_atom(expr, &raw, &source_ty).unwrap_or_else(|| {
+            let count = self.unique_local(format!("baShift{}", expr.hir_id.local_id.as_u32()));
+            lines.push(format!("let {count}: {source_ty} = {raw}"));
+            count
+        });
         let checked = self.tcx.sess.overflow_checks();
         if checked {
             if source.is_signed() {
@@ -176,12 +202,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             format!("{count}.to_{target_ty}()")
         };
-        lines.push(if checked {
+        let result = if checked {
             value
         } else {
             format!("({value} & {})", width - 1)
-        });
-        Ok(block(&lines))
+        };
+        Ok(with_setup(lines, result))
     }
 
     // Only inherent primitive methods, never an extension trait with the same name.
@@ -196,6 +222,39 @@ impl<'tcx> Lower<'_, 'tcx> {
             .instantiate_identity()
             .skip_normalization();
         ty.is_integral().then_some(ty)
+    }
+
+    // Only chain through known primitive methods. In particular, a call that
+    // mutates the receiver's source in a nested RHS still needs a snapshot.
+    pub(super) fn simple_integer_chain(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        let ty = self.check.expr_ty(expr);
+        if !ty.is_integral() || wide_int(ty) {
+            return false;
+        }
+        match expr.kind {
+            E::Lit(_) => true,
+            E::Path(ref path) => {
+                matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(id)
+                    if self.bindings.get(&id).is_none_or(|value| plain_name(value)))
+            }
+            // A no-op cast can leave an unsuffixed literal without context.
+            E::Cast(arg, _) => {
+                self.simple_integer_chain(arg)
+                    && self.check.expr_ty(arg).int_size_and_signed(self.tcx)
+                        != ty.int_size_and_signed(self.tcx)
+            }
+            E::MethodCall(_, receiver, args, _) => {
+                self.check
+                    .type_dependent_def_id(expr.hir_id)
+                    .is_some_and(|id| {
+                        self.integer_impl(id).is_some()
+                            && direct_method(self.tcx.item_name(id).as_str())
+                    })
+                    && self.simple_integer_chain(receiver)
+                    && args.iter().all(|arg| self.simple_integer_chain(arg))
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn integer(
@@ -217,22 +276,41 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty = self.ty(integer)?;
         let width = integer.int_size_and_signed(self.tcx).0.bits();
         let unsigned = format!("u{width}");
-        // Snapshot both operands in Rust order. Overflow, comparisons and
-        // masked shifts can otherwise evaluate the same expression twice.
         let suffix = e.hir_id.local_id.as_u32();
-        let x = format!("baLhs{suffix}");
-        let y = format!("baRhs{suffix}");
-        let mut lines = vec![format!("let {x}: {ty} = {}", self.expr(receiver)?)];
-        if let [rhs] = args {
-            let rhs_ty = self.ty(self.check.expr_ty(rhs))?;
-            lines.push(format!("let {y}: {rhs_ty} = {}", self.expr(rhs)?));
-        }
+        // The pow loop mutates both operands. A computed RHS may also
+        // overwrite the receiver's source, so snapshot both in Rust order.
+        let snapshot = name == "pow" || args.iter().any(|arg| !self.simple_integer_chain(arg));
+        let mut lines = Vec::new();
+        let mut operand = |expr: &'tcx Expr<'tcx>, prefix: &str| -> Code {
+            let mapped = self.ty(self.check.expr_ty(expr).peel_refs())?;
+            let value = self.expr(expr)?;
+            if !snapshot {
+                if let Some(atom) = self.scalar_atom(expr, &value, &mapped) {
+                    return Ok(atom);
+                }
+                if direct_method(name)
+                    && matches!(expr.kind, E::MethodCall(..) | E::Cast(..))
+                    && self.simple_integer_chain(expr)
+                {
+                    return Ok(value);
+                }
+            }
+            let temp = self.unique_local(format!("{prefix}{suffix}"));
+            lines.push(format!("let {temp}: {mapped} = {value}"));
+            Ok(temp)
+        };
+        let x = operand(receiver, "baLhs")?;
+        let y = if let [rhs] = args {
+            operand(rhs, "baRhs")?
+        } else {
+            String::new()
+        };
         let result = match (name, args) {
             ("to_be_bytes" | "to_le_bytes" | "to_ne_bytes", []) => {
                 // The byte order of to_ne_bytes is the target's. Blood
                 // compiles to little-endian machines, matching the Rust
                 // targets this translation is verified against.
-                let bits = format!("baByteBits{suffix}");
+                let bits = self.unique_local(format!("baByteBits{suffix}"));
                 let conversion = if integer.is_signed() {
                     format!("{x}.to_{unsigned}()")
                 } else {
@@ -297,13 +375,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             ("pow", [_]) => {
                 // Skip the final square, which can overflow when the power fits.
-                let power = format!("baPower{suffix}");
+                let power = self.unique_local(format!("baPower{suffix}"));
                 lines.push(format!("let {power}: {ty} = 1"));
                 lines.push(format!("while {y} > 0 {{\n    if ({y} & 1) == 1 {{ {power} = {power} * {x} }}\n    {y} = {y} >> 1\n    if {y} > 0 {{ {x} = {x} * {x} }}\n}}"));
                 power
             }
             ("rem_euclid", [_]) => {
-                let rem = format!("baRemEuclid{suffix}");
+                let rem = self.unique_local(format!("baRemEuclid{suffix}"));
                 lines.push(format!("let {rem}: {ty} = {x} % {y}"));
                 if integer.is_signed() {
                     format!(
@@ -327,12 +405,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 format!("(try {x}.checked_sub({y})).ok().unwrap_or({limit})")
             }
-            ("wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right", [_]) => {
-                let shift = format!("({y} % {width}u32)");
-                let shift = if ty == "u32" {
-                    shift
+            ("wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right", [rhs]) => {
+                let shift = if let E::Lit(lit) = rhs.kind
+                    && let LitKind::Int(n, _) = lit.node
+                {
+                    format!("{}{ty}", n.get() % u128::from(width))
+                } else if ty == "u32" {
+                    format!("({y} % {width}u32)")
                 } else {
-                    format!("{shift}.to_{ty}()")
+                    format!("({y} % {width}u32).to_{ty}()")
                 };
                 match name {
                     "wrapping_shl" => format!("({x} << {shift})"),
@@ -347,18 +428,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if integer.is_signed() {
                     format!("({diff}).to_{unsigned}()")
                 } else {
-                    diff
+                    format!("({diff})")
                 }
             }
             ("is_multiple_of", [_]) if !integer.is_signed() => {
-                format!("if {y} == 0 {{ {x} == 0 }} else {{ {x} % {y} == 0 }}")
+                format!("(if {y} == 0 {{ {x} == 0 }} else {{ {x} % {y} == 0 }})")
             }
             ("div_ceil", [_]) if !integer.is_signed() => {
-                format!("if {x} % {y} > 0 {{ {x} / {y} + 1 }} else {{ {x} / {y} }}")
+                format!("(if {x} % {y} > 0 {{ {x} / {y} + 1 }} else {{ {x} / {y} }})")
             }
             ("leading_zeros" | "trailing_zeros" | "count_ones" | "ilog2", []) => {
-                let bits = format!("baBits{suffix}");
-                let count = format!("baCount{suffix}");
+                let bits = self.unique_local(format!("baBits{suffix}"));
+                let count = self.unique_local(format!("baCount{suffix}"));
                 let raw = if integer.is_signed() {
                     format!("{x}.to_{unsigned}()")
                 } else {
@@ -382,7 +463,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => return Err(format!("method {}", self.tcx.def_path_str(id))),
         };
-        lines.push(result);
-        Ok(block(&lines))
+        Ok(with_setup(lines, result))
     }
 }

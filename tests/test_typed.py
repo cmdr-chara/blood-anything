@@ -2395,7 +2395,7 @@ pub fn push_text(n: u32) -> u64 {
         generated = (port / "port.blood").read_text()
         self.assertNotIn("read_big((", generated)
         self.assertNotIn("read_box((", generated)
-        self.assertNotIn("std.text.push(mut s_ba15, (part_ba7).clone())", generated)
+        self.assertNotIn("std.text.push(mut s, (part).clone())", generated)
 
     def test_copy_and_skip(self):
         source = self.root / "copy_skip.rs"
@@ -3541,6 +3541,109 @@ test "width" { let ignored = binary(8) }
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("passed=1 failed=3", result.stdout + result.stderr)
+
+    def test_readable_integer_expressions_and_generic_body(self):
+        source = self.root / "readable.rs"
+        source.write_text("""
+pub fn mix(seed: u32, step: u32) -> u32 {
+    let initial = seed.wrapping_add(5);
+    let mixed = initial.wrapping_mul(17).rotate_left(36);
+    mixed.wrapping_sub(step).wrapping_add(3u32.wrapping_mul(seed))
+}
+pub fn narrow(n: u32) -> u64 {
+    let byte = n as u8;
+    let wrapped = 255u8.wrapping_add(byte);
+    let flags = (wrapped == 0, byte == 1);
+    let (zero, one) = flags;
+    if zero & one { 42 } else { (wrapped as u64).wrapping_add(n.rotate_right(4) as u64) }
+}
+pub fn carry<T>(item: T, seed: u32) -> (T, u32) {
+    let code = seed.wrapping_mul(7).wrapping_add(1);
+    (item, code)
+}
+#[allow(non_snake_case)]
+pub fn caller(n: u32) -> u32 {
+    let carry__u32 = n.wrapping_add(1);
+    carry(n, carry__u32).1
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges", "--count", "64")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["mix", "narrow", "caller"])
+        generated = (port / "port.blood").read_text() + (port / "module.blood").read_text()
+        self.assertIn("let initial: u32 = seed.wrapping_add(5u32)", generated)
+        self.assertIn("initial.wrapping_mul(17u32).rotate_left(4u32)", generated)
+        self.assertIn("mixed.wrapping_sub(step).wrapping_add(3u32.wrapping_mul(seed))", generated)
+        self.assertIn("let byte: u8 = n.to_u8()", generated)
+        self.assertIn("255u8.wrapping_add(byte)", generated)
+        self.assertIn("wrapped.to_u64().wrapping_add(n.rotate_right(4u32).to_u64())", generated)
+        self.assertIn("(zero && one)", generated)
+        self.assertNotIn("let carry__u32:", generated)
+        self.assertNotRegex(generated, r"_ba\d+|ba(?:Lhs|Rhs|Left|Right|Cast)")
+        (port / "direct_test.blood").write_text("""namespace baport
+test "direct carry" {
+    let (bytes, code) = carry<Vec<u8>>([4, 8], 4294967295u32)
+    assert bytes[1] == 8 && code == 4294967290u32
+}
+""")
+        subprocess.run(["blood", "test", "direct carry"], cwd=port, check=True)
+
+    def test_operand_snapshots_and_local_name_collisions(self):
+        source = self.root / "snapshots.rs"
+        source.write_text("""
+#![allow(non_snake_case)]
+fn bump(n: u32) -> u32 { n.wrapping_add(3) }
+pub fn names(value: u32) -> u32 {
+    let value_2 = value.wrapping_mul(5);
+    let value = value.wrapping_add(value_2);
+    let bump = value.wrapping_sub(7);
+    let r#match = crate::bump(bump);
+    let baLhs7 = r#match.wrapping_add(2);
+    let local_baLhs7 = baLhs7.rotate_left(3);
+    let π = local_baLhs7 ^ value;
+    π.wrapping_add(baLhs7)
+}
+pub fn ordered(n: u32) -> u32 {
+    let mut state = n;
+    let sum = state.wrapping_add(3u32.wrapping_mul({
+        state = state.wrapping_add(1);
+        state
+    }));
+    let difference = { state = state.wrapping_add(9); state }
+        .abs_diff({ state = state.wrapping_mul(5); state });
+    sum ^ difference ^ state
+}
+pub fn eager(n: u32) -> u32 {
+    let mut count = 0;
+    let flag = n > 0;
+    let both = flag & { count += 1; n < 9 };
+    let either = flag | { count += 2; n == 0 };
+    count + (both as u32) * 10 + (either as u32) * 100
+}
+pub fn power(n: u32) -> u32 {
+    let base = n % 6;
+    let exponent = n % 5;
+    let value = base.pow(exponent);
+    value + base * 100 + exponent * 1000
+}
+fn maybe(n: u32) -> Option<u32> {
+    Some(n.wrapping_add(n.checked_sub(3)?))
+}
+pub fn exits(n: u32) -> u32 {
+    let value = maybe(n).unwrap_or(17);
+    value.wrapping_add({ if n == 0 { return 7; } n })
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["names", "ordered", "eager", "power", "exits"])
+        generated = (port / "port.blood").read_text()
+        self.assertIn("let value_2: u32", generated)
+        self.assertNotIn("let bump:", generated)
+        self.assertNotIn("let match:", generated)
+        self.assertNotIn("let baLhs7:", generated)
 
     def test_primitive_integer_operations(self):
         source = self.root / "integers.rs"

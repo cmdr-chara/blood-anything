@@ -151,6 +151,54 @@ pub(super) struct MutableRangeAlias {
     pub end: String,
 }
 
+// Patterns, macro expansions and inlined closures can bind the same spelling.
+// Keep the allocation for each binding even while its value is temporarily
+// substituted in Lower::bindings.
+#[derive(Default)]
+struct LocalNames {
+    by_id: HashMap<hir::HirId, String>,
+    used: HashSet<String>,
+}
+
+impl LocalNames {
+    fn name(&mut self, program: &Program<'_>, key: hir::HirId) -> String {
+        if let Some(name) = self.by_id.get(&key) {
+            return name.clone();
+        }
+        let mut base = program.types.tcx.hir_name(key).to_string();
+        // Blood requires ASCII identifiers and reserves uppercase initials
+        // for types. Keep generated names separate from user bindings.
+        if let Some(first) = base.get_mut(..1) {
+            first.make_ascii_lowercase();
+        }
+        if !plain_name(&base) || base == "_" {
+            base = "local".into();
+        }
+        if base
+            .strip_prefix("ba")
+            .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_uppercase()))
+            || base
+                .strip_prefix("ignored")
+                .is_some_and(|s| s.starts_with(|c: char| c.is_ascii_digit()))
+        {
+            base = format!("local_{base}");
+        }
+        if ident(&base) != base || base == "std" {
+            base.push('_');
+        }
+        // Leave room for a disambiguator within Blood's 128-byte limit.
+        base.truncate(116);
+        let mut name = base.clone();
+        let mut index = 1;
+        while program.global_names.contains(&name) || !self.used.insert(name.clone()) {
+            index += 1;
+            name = format!("{base}_{index}");
+        }
+        self.by_id.insert(key, name.clone());
+        name
+    }
+}
+
 pub struct Lower<'a, 'tcx> {
     program: &'a Program<'tcx>,
     tcx: TyCtxt<'tcx>,
@@ -171,6 +219,7 @@ pub struct Lower<'a, 'tcx> {
     pattern_guards: RefCell<Vec<String>>,
     or_pattern_depth: std::cell::Cell<u32>,
     bindings: HashMap<hir::HirId, String>,
+    local_names: RefCell<LocalNames>,
     origins: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
@@ -304,6 +353,19 @@ fn block(lines: &[String]) -> String {
     format!("{{\n    {}\n}}", lines.join("\n").replace('\n', "\n    "))
 }
 
+fn plain_name(value: &str) -> bool {
+    value.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn with_setup(mut lines: Vec<String>, result: String) -> String {
+    if lines.is_empty() {
+        return result;
+    }
+    lines.push(result);
+    block(&lines)
+}
+
 fn string_literal(text: &str) -> Code {
     if text.contains('$') {
         return Err("string interpolation".into());
@@ -371,6 +433,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let tcx = program.types.tcx;
         let mut origins = HashMap::new();
         let mut bindings = HashMap::new();
+        let mut local_names = LocalNames::default();
+        for (param, _) in &program.functions[&key].params {
+            local_names
+                .used
+                .insert(param.trim_start_matches("r#").into());
+        }
         let mut prologues = Vec::new();
         let sig = normalized_signature(tcx, key).expect("only lower validated signatures");
         for (i, param) in tcx
@@ -384,15 +452,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let rebindable_shared = mode == hir::BindingMode::MUT
                     && (crate::types::shared_str(ty) || crate::types::shared_slice(ty));
                 if rebindable_shared {
-                    let mut local =
-                        format!("{}_ba{}", tcx.hir_name(binding), binding.local_id.as_u32());
-                    while program.functions[&key]
-                        .params
-                        .iter()
-                        .any(|(param, _)| *param == local)
-                    {
-                        local.push('_');
-                    }
+                    let local = local_names.name(program, binding);
                     let source = program.functions[&key].params[i].0.clone();
                     let mapped = if crate::types::shared_str(ty) {
                         "view str".into()
@@ -425,6 +485,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             },
             effects: program.functions[&key].effects.clone(),
             bindings,
+            local_names: RefCell::new(local_names),
             origins,
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
@@ -1479,8 +1540,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         self.origins.get(&self.place_root(expr)?).copied()
     }
 
-    // Expanded macros can have distinct bindings with identical spelling.
-    // Use the resolved binding id for both declarations and their uses.
     pub fn wrap_prologue(&self, code: String) -> String {
         if self.prologues.is_empty() {
             return code;
@@ -1491,23 +1550,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn local_name(&self, key: hir::HirId) -> String {
-        let mut name = self.tcx.hir_name(key).to_string();
-        if let Some(first) = name.chars().next()
-            && first.is_uppercase()
-        {
-            // Macro type parameters can become uppercase value bindings in
-            // expansion. Blood reserves that shape for types, not locals.
-            let rest = &name[first.len_utf8()..];
-            name = first.to_lowercase().collect::<String>() + rest;
-        }
-        self.unique_local(format!("{name}_ba{}", key.local_id.as_u32()))
+        self.local_names.borrow_mut().name(self.program, key)
     }
 
     fn unique_local(&self, mut name: String) -> String {
-        while self.program.functions[&self.key]
-            .params
-            .iter()
-            .any(|(p, _)| *p == name)
+        while self.program.global_names.contains(&name)
+            || self.local_names.borrow().used.contains(&name)
         {
             name.push('_');
         }
@@ -5028,7 +5076,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 .contains_key(&param_ty.index)
                     )
                 {
-                    let local = format!("baLocal{index}");
+                    let local = self.local_name(key);
                     lines.push(format!("let {local} = {}", ident(name)));
                     self.bindings.insert(key, local);
                 }
@@ -6129,6 +6177,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         false
     }
 
+    // A path can stand for an indexed access or other substituted expression.
+    // Only plain scalar names and literals are safe to repeat or skip. Integer
+    // literals need their type back when the typed let disappears.
+    fn scalar_atom(&self, expr: &Expr<'tcx>, value: &str, ty: &str) -> Option<String> {
+        let source = self.check.expr_ty(expr);
+        if !(source.is_numeric() || source.is_bool() || source.is_char()) || wide_int(source) {
+            return None;
+        }
+        match expr.kind {
+            E::Lit(_) if source.is_integral() || source.is_char() => Some(format!("{value}{ty}")),
+            E::Lit(_) => Some(value.to_owned()),
+            E::Path(ref path)
+                if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_))
+                    && plain_name(value) =>
+            {
+                Some(value.to_owned())
+            }
+            _ => None,
+        }
+    }
+
     fn scalar_conversion(&mut self, arg: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
         let source = self.check.expr_ty(arg);
         if wide_int(source) || wide_int(dest) {
@@ -6148,10 +6217,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if target == source {
             return Ok(value);
         }
+        if let Some(atom) = self.scalar_atom(arg, &value, &source) {
+            return Ok(format!("{atom}.to_{target}()"));
+        }
+        if matches!(arg.kind, E::MethodCall(..) | E::Cast(..)) && self.simple_integer_chain(arg) {
+            return Ok(format!("{value}.to_{target}()"));
+        }
         // A method receiver supplies no type context for e.g. -1 as u64.
+        let temp = self.unique_local("baCast".into());
         Ok(block(&[
-            format!("let baCast: {source} = {value}"),
-            format!("baCast.to_{target}()"),
+            format!("let {temp}: {source} = {value}"),
+            format!("{temp}.to_{target}()"),
         ]))
     }
 
@@ -6871,10 +6947,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 if ty.is_bool() && matches!(op.node.as_str(), "&" | "|") {
                     // Rust evaluates both operands before applying the operator.
+                    let operator = if op.node.as_str() == "&" { "&&" } else { "||" };
+                    if self.scalar_atom(x, &lhs, "bool").is_some()
+                        && self.scalar_atom(y, &rhs, "bool").is_some()
+                    {
+                        return Ok(format!("({lhs} {operator} {rhs})"));
+                    }
                     let suffix = e.hir_id.local_id.as_u32();
                     let a = self.unique_local(format!("baLeft{suffix}"));
                     let b = self.unique_local(format!("baRight{suffix}"));
-                    let operator = if op.node.as_str() == "&" { "&&" } else { "||" };
                     return Ok(block(&[
                         format!("let {a}: bool = {lhs}"),
                         format!("let {b}: bool = {rhs}"),

@@ -228,7 +228,7 @@ pub fn swap_owned<T>(x: (T, T)) -> (T, T) { let (a, b) = x; (b, a) }
             self.assertIsNone(functions["swap_owned"]["todo"])
             generated = (port / "port.blood").read_text()
             self.assertIn("match move x", generated)
-            self.assertIn("let (a_ba", generated)
+            self.assertIn("let (a, b)", generated)
             (port / "direct_affine_moves.blood").write_text(
                 'namespace baport\n\n'
                 'test "affine owned moves" {\n'
