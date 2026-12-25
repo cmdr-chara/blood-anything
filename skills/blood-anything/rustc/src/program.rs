@@ -1447,6 +1447,25 @@ fn loan_projection<'tcx>(
 }
 
 impl<'tcx> Function<'tcx> {
+    fn supports_operation(&self, operation: &Operation) -> bool {
+        let forwards_error = self.effects.fails.len() == 1
+            && self
+                .error
+                .as_ref()
+                .is_some_and(|error| self.effects.fails.contains(error));
+        let error_matches = if operation.error_value {
+            self.error_value || forwards_error
+        } else if operation.fallible {
+            forwards_error
+        } else {
+            self.error.is_none() && self.effects.fails.is_empty()
+        };
+        self.todo.is_none()
+            && self.effects.needs.is_empty()
+            && self.params.len() == operation.arg_count
+            && error_matches
+    }
+
     fn signature(
         &mut self,
         types: &Types<'tcx>,
@@ -2433,6 +2452,101 @@ pub struct Program<'tcx> {
 }
 
 impl<'tcx> Program<'tcx> {
+    // Specialization and emission must agree on the concrete witnesses.
+    // In particular, usize/u64 and isize/i64 can collide after erasure.
+    fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
+        let tcx = self.types.tcx;
+        let mut rows = Vec::new();
+        let mut counts = HashMap::<_, usize>::new();
+        for &imp in self
+            .types
+            .trait_implementations
+            .get(&tr)
+            .into_iter()
+            .flatten()
+        {
+            let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            if ty.has_non_region_param() || wide_int(ty) || crate::types::uninhabited_ty(tcx, ty, 0)
+            {
+                continue;
+            }
+            if let Ok(name) = self.types.blood(ty) {
+                *counts.entry(name.clone()).or_default() += 1;
+                rows.push((imp, ty, name));
+            }
+        }
+        rows.retain(|(_, _, name)| counts[name] == 1);
+        rows
+    }
+
+    // Only direct local defaults without associated types need a new
+    // specialization. Projected operations have their own dispatch type.
+    pub fn default_targets(&self, op: &Operation) -> Vec<Key<'tcx>> {
+        let tcx = self.types.tcx;
+        if op.constant
+            || op.projection.is_some()
+            || !op.owner.is_local()
+            || tcx.trait_of_assoc(op.method) != Some(op.owner)
+            || !tcx.defaultness(op.method).has_value()
+            || !associated_types(tcx, op.owner).is_empty()
+        {
+            return Vec::new();
+        }
+        let rows = self.witness_impls(op.owner);
+        if rows
+            .iter()
+            .all(|(imp, _, _)| tcx.impl_item_implementor_ids(*imp).contains_key(&op.method))
+        {
+            return Vec::new();
+        }
+        rows.into_iter()
+            .map(|(imp, ty, _)| self.witness_key(op, imp, ty))
+            .collect()
+    }
+
+    fn witness_key(&self, op: &Operation, imp: DefId, ty: Ty<'tcx>) -> Key<'tcx> {
+        let tcx = self.types.tcx;
+        if let Some(&id) = tcx.impl_item_implementor_ids(imp).get(&op.method) {
+            return Key::original(id);
+        }
+        if op.projection.is_none() && associated_types(tcx, op.owner).is_empty() {
+            return Key {
+                id: op.method,
+                args: Some(tcx.mk_args(&[ty.into()])),
+            };
+        }
+        Key::original(op.method)
+    }
+
+    // The specialization worklist visits witnesses after their generic users.
+    // A blocked default or override must not discard a previously usable impl.
+    fn validate_defaults(&mut self, ids: &[Key<'tcx>]) {
+        loop {
+            let mut changed = false;
+            for &id in ids {
+                let f = &self.functions[&id];
+                if f.todo.is_none()
+                    && f.operations.iter().any(|op| {
+                        self.default_targets(op).iter().any(|key| {
+                            !self
+                                .functions
+                                .get(key)
+                                .is_some_and(|target| target.supports_operation(op))
+                        })
+                    })
+                {
+                    self.functions.get_mut(&id).unwrap().todo =
+                        Some("inherited trait operation witness".into());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+            self.propagate(ids);
+        }
+    }
+
     fn body(&self, key: Key<'tcx>) -> (Code, Lower<'_, 'tcx>) {
         self.types
             .projections
@@ -3651,6 +3765,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         }
     }
     program.propagate(&ids);
+    program.validate_defaults(&ids);
     // The Clone witness copy insertion is only visible in the lowered body,
     // so the witness requirement propagates to callers here, where every
     // body is available. Copy implies Clone in Rust: the bound only restates
@@ -3841,14 +3956,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             "pub trait {name}{params} {{\n    {}\n}}",
             declarations.join("\n    ")
         ));
-        let local_impls: Vec<_> = program
-            .types
-            .trait_implementations
-            .get(&id)
-            .into_iter()
-            .flatten()
-            .copied()
-            .collect();
+        let local_impls = program.witness_impls(id);
         let primitive_trait = matches!(
             tcx.def_path_str(id).as_str(),
             "core::clone::Clone"
@@ -4130,42 +4238,19 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 } else {
                     format!("<{}>", vec![target.clone(); associated.len()].join(", "))
                 };
+                // A bound alone can register a container without any live
+                // call to deref. Such a trait only needs a marker impl.
+                let method = if operations.contains_key("deref") {
+                    format!("fn deref(arg0: {implementor}) -> {target} {{ {body} }}")
+                } else {
+                    String::new()
+                };
                 definitions.push(format!(
-                    "impl {name}{arguments} for {implementor} {{
-    fn deref(arg0: {implementor}) -> {target} {{ {body} }}
-}}"
+                    "impl {name}{arguments} for {implementor} {{\n    {method}\n}}"
                 ));
             }
         }
-        let mut implementation_count = HashMap::<_, usize>::new();
-        for &imp in &local_impls {
-            let implementor_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
-            // A generic implementor never yields a concrete witness row, and
-            // counting its erased name would collide with the concrete impls
-            // the erase-detection is meant to protect.
-            if implementor_ty.has_non_region_param()
-                || crate::types::uninhabited_ty(tcx, implementor_ty, 0)
-            {
-                continue;
-            }
-            if !wide_int(implementor_ty)
-                && let Ok(implementor) = program.types.blood(implementor_ty)
-            {
-                *implementation_count.entry(implementor).or_insert(0) += 1;
-            }
-        }
-        for imp in local_impls {
-            let implementor_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
-            if implementor_ty.has_non_region_param()
-                || wide_int(implementor_ty)
-                || crate::types::uninhabited_ty(tcx, implementor_ty, 0)
-            {
-                continue;
-            }
-            let implementor = match program.types.blood(implementor_ty) {
-                Ok(ty) => ty,
-                Err(_) => continue,
-            };
+        for (imp, implementor_ty, implementor) in local_impls {
             let imp_trait = tcx
                 .impl_trait_ref(imp)
                 .instantiate_identity()
@@ -4196,14 +4281,6 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 trait_arguments.push(actual);
             }
             if !trait_arguments_supported {
-                continue;
-            }
-            // usize/isize erase to u64/i64 in Blood. Two different Rust impls
-            // can therefore collide in the erased trait. Blood has no witness
-            // that can represent both, so keep neither rather than choosing a
-            // possibly wrong one; a test or downstream crate can still supply
-            // the exact witness for the single instantiation it exercises.
-            if implementation_count.get(&implementor).copied().unwrap_or(0) != 1 {
                 continue;
             }
             let mut arguments = Vec::new();
@@ -4343,34 +4420,15 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     ));
                     continue;
                 }
-                let target = tcx
-                    .impl_item_implementor_ids(dispatch_imp)
-                    .get(&operation.method)
-                    .copied()
-                    .unwrap_or(operation.method);
-                let key = Key::original(target);
+                let key = program.witness_key(operation, dispatch_imp, dispatch_ty);
                 let Some(function) = program.functions.get(&key) else {
                     supported = false;
                     break;
                 };
-                let error_matches = if operation.error_value {
-                    function.error_value
-                        || (function.error.is_some()
-                            && function.effects.fails.len() == 1
-                            && function
-                                .error
-                                .as_ref()
-                                .is_some_and(|error| function.effects.fails.contains(error)))
-                } else if operation.fallible {
-                    function.error.is_some()
-                        && function.effects.fails.len() == 1
-                        && function
-                            .error
-                            .as_ref()
-                            .is_some_and(|error| function.effects.fails.contains(error))
-                } else {
-                    function.error.is_none() && function.effects.fails.is_empty()
-                };
+                if !function.supports_operation(operation) {
+                    supported = false;
+                    break;
+                }
                 let mut explicit = Vec::new();
                 let mut generic_defaults = true;
                 for generic in &function.generics {
@@ -4407,14 +4465,6 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                         )
                     })
                     .collect();
-                if function.todo.is_some()
-                    || !error_matches
-                    || !function.effects.needs.is_empty()
-                    || function.params.len() != operation.arg_count
-                {
-                    supported = false;
-                    break;
-                }
                 let mut params = Vec::new();
                 let mut forward = Vec::new();
                 let operation_inputs = operation_input_parts(&operation.declaration);

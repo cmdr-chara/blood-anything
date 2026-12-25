@@ -777,6 +777,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         }
                         Ok(self.value(format!("({}).to_{suffix}()", operand.text), target))
                     }
+                    // Numeric trait defaults can convert integer constants
+                    // through NumCast. Only admit exact widenings here.
+                    mir::CastKind::IntToFloat
+                        if target == self.tcx().types.f64
+                            && operand.ty.is_integral()
+                            && self
+                                .lower
+                                .scalar_width(operand.ty)
+                                .is_some_and(|bits| bits <= 32) =>
+                    {
+                        Ok(self.value(format!("({}).to_f64()", operand.text), target))
+                    }
                     mir::CastKind::PtrToPtr | mir::CastKind::Transmute => {
                         Err("mir pointer cast".into())
                     }

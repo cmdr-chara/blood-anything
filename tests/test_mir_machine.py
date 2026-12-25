@@ -56,6 +56,10 @@ pub fn scaled(width: u32) -> Option<usize> {
 pub fn mapped(width: u32) -> Option<usize> {
     Some(2usize).map(|size| size * width as usize)
 }
+
+pub fn widen(value: u32) -> Option<f64> {
+    Some(value as f64)
+}
 '''
 
 APP = r'''
@@ -82,6 +86,9 @@ pub fn use_scaled(x: u32) -> u64 {
 }
 pub fn use_mapped(x: u32) -> u64 {
     dep::mapped(x).unwrap_or(0) as u64
+}
+pub fn use_widen(x: u32) -> f64 {
+    dep::widen(x).unwrap_or(-1.0)
 }
 '''
 
@@ -113,6 +120,7 @@ fn main() {
     for x in [0u32, 1, 7, 1000, u32::MAX] {
         println!("    assert use_scaled({x}u32) == {}", app::use_scaled(x));
         println!("    assert use_mapped({x}u32) == {}", app::use_mapped(x));
+        println!("    assert use_widen({x}u32) == {:.1}f64", app::use_widen(x));
     }
     println!("}}");
 }

@@ -33,7 +33,7 @@ pub trait Shape { fn w(&self) -> i32; fn h(&self) -> i32 { self.w() * 2 } fn are
 #[derive(Clone, Copy)] pub struct B { x: i32, y: i32 }
 impl Shape for A { fn w(&self) -> i32 { self.x } fn grow(&mut self, n: i32) { self.x += n; } }
 impl Shape for B { fn w(&self) -> i32 { self.x + 1 } fn h(&self) -> i32 { self.y } fn grow(&mut self, n: i32) { self.y -= n; self.x += 1; } }
-fn total<S: Shape>(s: &S) -> i32 { s.area() + s.h() }
+pub fn total<S: Shape>(s: &S) -> i32 { s.area() + s.h() }
 pub fn dflt(n: i32) -> i32 { let a = A { x: n % 50 }; let b = B { x: n % 20, y: 3 }; a.area() * 1000 + b.area() + a.h() + total(&a) + total(&b) }
 pub fn mutate(n: i32) -> i32 { let mut a = A { x: n % 50 }; let mut b = B { x: n % 20, y: 3 }; let r = a.grow_twice(2) * 100 + b.grow_twice(5); r + a.w() * 7 + b.h() * 3 + b.w() }
 pub trait Num: Copy { const Z: i32; fn zero() -> Self; fn get(self) -> i32; fn add(self, o: Self) -> Self; fn twice(self) -> Self { self.add(self) } fn start() -> Self { Self::zero().add(Self::zero()) } }
@@ -59,6 +59,39 @@ pub fn order(n: i32) -> i32 { let mut i = n % 9; let a = M({ i += 1; i }).add(M(
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             todos = {item["name"]: item["todo"] for item in report["functions"]}
-            self.assertEqual(report["verified_symbols"], ["dflt", "mutate", "stat", "fall", "order"])
-            self.assertEqual(todos["assoc"], "generic argument that moves")
-            self.assertIsNone(todos["fall"])
+            self.assertEqual(
+                report["verified_symbols"], ["dflt", "mutate", "stat", "assoc", "fall", "order"]
+            )
+            for name in ("area", "total", "second", "pair", "assoc", "fall"):
+                self.assertIsNone(todos[name], name)
+            (port / "direct.blood").write_text("""
+namespace baport
+
+pub struct Extra { x: i32 }
+
+impl BaTrait_Shape for Extra {
+    fn w(this: Extra) -> i32 { this.x }
+    fn h(this: Extra) -> i32 { this.x + 1 }
+    fn area(this: Extra) -> i32 { this.x - 10 }
+    fn grow(mut this: Extra, move n: i32) -> () { this.x = this.x + n }
+}
+
+test "direct defaults" {
+    assert total<A>(A { x: 3 }) == 24
+    assert total<B>(B { x: 3, y: 7 }) == 35
+    let e = Extra { x: 4 }
+    assert area<Extra>(e) == 20
+    assert total<Extra>(e) == -1
+    let c = C { field0: 4 }
+    assert second<i32, C>(mut c).unwrap_or(-1) == 60
+    assert second<i32, C>(mut c).unwrap_or(-1) == -1
+    assert c.field0 == 6
+    c.field0 = 5
+    let p = pair<i32, C>(mut c)
+    assert p.0.unwrap_or(-1) == 60 && p.1.unwrap_or(-1) == -1
+}
+""")
+            blood = subprocess.run(
+                ["blood", "test", "direct defaults"], cwd=port, capture_output=True, text=True
+            )
+            self.assertEqual(blood.returncode, 0, blood.stdout + blood.stderr)
