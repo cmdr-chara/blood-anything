@@ -3748,6 +3748,149 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    // Rust repairs the unvisited suffix on unwind. Only inline predicates
+    // whose operations cannot panic or propagate a Blood failure.
+    fn retain_value(&self, e: &'tcx Expr<'tcx>) -> bool {
+        use hir::BinOpKind::*;
+        let scalar = |x: &Expr<'_>| scalar_default(self.check.expr_ty(x).peel_refs()).is_some();
+        if self
+            .check
+            .expr_adjustments(e)
+            .iter()
+            .any(|a| matches!(a.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_))))
+        {
+            return false;
+        }
+        match e.kind {
+            E::Lit(_) | E::Path(_) => true,
+            E::Field(base, _) | E::DropTemps(base) | E::Use(base, _) => self.retain_value(base),
+            E::Unary(UnOp::Deref, x) => self.check.expr_ty(x).is_ref() && self.retain_value(x),
+            E::Unary(UnOp::Not, x) => scalar(x) && self.retain_value(x),
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, x) => self.retain_value(x),
+            E::Binary(op, x, y) => {
+                let total = match op.node {
+                    Eq | Ne | Lt | Le | Gt | Ge | And | Or | BitAnd | BitOr | BitXor => true,
+                    Rem => {
+                        matches!(y.kind, E::Lit(lit) if matches!(lit.node, LitKind::Int(n, _) if n.get() > 0))
+                    }
+                    _ => false,
+                };
+                total && scalar(x) && scalar(y) && self.retain_value(x) && self.retain_value(y)
+            }
+            E::MethodCall(_, recv, args, _) => {
+                let Some(id) = self.check.type_dependent_def_id(e.hir_id) else {
+                    return false;
+                };
+                if self.tcx.trait_of_assoc(id).is_some() || !self.retain_value(recv) {
+                    return false;
+                }
+                let ty = self.check.expr_ty(recv).peel_refs();
+                let vector = ty
+                    .ty_adt_def()
+                    .is_some_and(|d| self.tcx.is_diagnostic_item(sym::Vec, d.did()));
+                match (self.tcx.item_name(id).as_str(), args) {
+                    ("len" | "is_empty", []) => vector,
+                    ("wrapping_add" | "wrapping_sub" | "wrapping_mul", [x]) => {
+                        ty.is_integral() && self.retain_value(x)
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        }
+    }
+
+    // Keep effects in statement order, outside operands that might be
+    // duplicated or reordered during expression lowering.
+    fn retain_predicate(&self, e: &'tcx Expr<'tcx>) -> bool {
+        let E::Block(body, None) = e.kind else {
+            return self.retain_value(e);
+        };
+        for stmt in body.stmts {
+            let StmtKind::Semi(effect) = stmt.kind else {
+                return false;
+            };
+            match effect.kind {
+                E::Assign(x, y, _)
+                    if matches!(x.kind, E::Path(_))
+                        && scalar_default(self.check.expr_ty(x)).is_some()
+                        && self.retain_value(y) => {}
+                E::MethodCall(_, recv, [x], _)
+                    if matches!(recv.kind, E::Path(_))
+                        && self
+                            .check
+                            .expr_ty(recv)
+                            .peel_refs()
+                            .ty_adt_def()
+                            .is_some_and(|d| self.tcx.is_diagnostic_item(sym::Vec, d.did()))
+                        && self
+                            .check
+                            .type_dependent_def_id(effect.hir_id)
+                            .is_some_and(|id| {
+                                self.tcx.item_name(id).as_str() == "push"
+                                    && self.tcx.trait_of_assoc(id).is_none()
+                            })
+                        && scalar_default(self.check.expr_ty(x)).is_some()
+                        && self.retain_value(x) => {}
+                _ => return false,
+            }
+        }
+        body.expr.is_some_and(|x| self.retain_value(x))
+    }
+
+    fn vec_retain(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+        element: Ty<'tcx>,
+    ) -> Code {
+        let E::Closure(closure) = callback.kind else {
+            return Err("Vec::retain needs an inline closure".into());
+        };
+        let root = self.place_root(receiver).ok_or("Vec::retain receiver")?;
+        for capture in self.tcx.closure_captures(closure.def_id) {
+            let key = capture.get_root_variable();
+            if self.aliases.get(&key).copied().unwrap_or(key) == root
+                || !capture.is_by_ref() && scalar_default(capture.place.base_ty).is_none()
+            {
+                return Err("Vec::retain capture".into());
+            }
+        }
+        if !self.program.types.cloneable_data(element) || self.program.types.borrowed(element) {
+            return Err("Vec::retain element".into());
+        }
+        if !self.retain_predicate(self.tcx.hir_body(closure.body).value) {
+            return Err("Vec::retain predicate".into());
+        }
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+            return Err("Vec::retain receiver".into());
+        };
+        // Only swap into holes before the cursor. Each original element
+        // reaches the predicate once, and the kept prefix stays stable.
+        let n = e.hir_id.local_id.as_u32();
+        let [at, kept, keep, gone] =
+            ["baAt", "baKept", "baKeep", "baGone"].map(|x| self.unique_local(format!("{x}{n}")));
+        let predicate = self.closure(callback, &[&format!("{place}[{at}]")], &mut lines)?;
+        lines.push(format!("let {at}: u64 = 0"));
+        lines.push(format!("let {kept}: u64 = 0"));
+        let advance = block(&[
+            format!("if {at} != {kept} {{ {place}.swap({at}, {kept}) }}"),
+            format!("{kept} += 1"),
+        ]);
+        let step = block(&[
+            format!("let {keep}: bool = {predicate}"),
+            format!("if {keep} {advance}"),
+            format!("{at} += 1"),
+        ]);
+        lines.push(format!("while {at} < {place}.len() {step}"));
+        lines.push(format!(
+            "while {place}.len() > {kept} {{ let {gone}: bool = (try {place}.pop()).is_ok() }}"
+        ));
+        Ok(block(&lines))
+    }
+
     // Sort a permutation of precomputed keys, then rebuild the elements.
     fn sort_by_key(
         &mut self,
@@ -6880,6 +7023,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         let deque = is(rustc_span::Symbol::intern("VecDeque"))
             || is(rustc_span::Symbol::intern("LinkedList"));
         let vector = is(sym::Vec) || deque;
+        if name == "retain"
+            && is(sym::Vec)
+            && let [callback] = args
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+            && let ty::Adt(_, params) = ty.kind()
+        {
+            return self.vec_retain(e, receiver, callback, params.type_at(0));
+        }
         // The emulation is a Blood Vec: back operations are the Vec ones.
         let name = if deque && tcx.trait_of_assoc(id).is_none() {
             match name {
