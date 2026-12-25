@@ -94,5 +94,5 @@ pub fn valid() -> u32 { 42 }
 """)
         items = {item["name"]: item for item in report["functions"]}
         self.assertIn("mutable static", items["mutable"]["todo"])
-        self.assertIn("string interpolation", items["template"]["todo"])
-        self.assertEqual(report["symbols"], ["valid"])
+        self.assertIsNone(items["template"]["todo"])
+        self.assertCountEqual(report["symbols"], ["template", "valid"])

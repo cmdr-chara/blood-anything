@@ -4394,7 +4394,7 @@ pub fn template() -> &'static str { TEMPLATE }
 """)
         report, items = self.translate(source, self.root / "port", "--verify")
         self.assertEqual(report["verified_symbols"], ["textual"])
-        self.assertIn("string interpolation", items["template"]["todo"])
+        self.assertIsNone(items["template"]["todo"])
 
     def test_deferred_scalar_initialization_matches_rust(self):
         source = self.root / "locals.rs"
@@ -4996,7 +4996,7 @@ pub fn compare(x: u32) -> u32 {
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertEqual(report["verified_samples"], 32)
         self.assertIn("nonliteral string table", items["indirect"]["todo"])
-        self.assertIn("string interpolation", items["escaped"]["todo"])
+        self.assertIsNone(items["escaped"]["todo"])
 
     def test_iteration_over_constant_table(self):
         source = self.root / "iterate.rs"

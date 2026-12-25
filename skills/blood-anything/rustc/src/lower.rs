@@ -43,6 +43,13 @@ pub enum FmtToken {
     },
 }
 
+struct FmtOperands<'tcx> {
+    // Rust evaluates the source tuple once, then constructs format arguments
+    // from its fields. Several constructors can refer to the same field.
+    values: Vec<&'tcx Expr<'tcx>>,
+    field_by_ctor: Vec<usize>,
+}
+
 #[derive(Default)]
 pub struct FmtSpec {
     pub fill: u32,
@@ -411,10 +418,9 @@ fn with_setup(mut lines: Vec<String>, result: String) -> String {
 }
 
 fn string_literal(text: &str) -> Code {
-    if text.contains('$') {
-        return Err("string interpolation".into());
-    }
-    Ok(format!("{text:?}"))
+    // Rust string data is never Blood source interpolation. Use the same
+    // escaping as format template fragments, including $$ for a literal $.
+    Ok(format!("\"{}\"", Lower::fmt_escape(text)))
 }
 
 fn literal(lit: &hir::Lit) -> Code {
@@ -2205,10 +2211,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         self.fmt_target.as_ref().map(|(_, buf)| buf.clone())
     }
 
-    // Decode the format template bytecode rustc emits for format_args!:
-    // length-prefixed literal chunks (lengths 1..=191), holes as byte 192 in
-    // argument order, terminated by 0. Anything else — explicit indices,
-    // width or precision spec bytes — is not a simple template.
     // One template hole: the args-array position plus the format spec, when
     // the hole carries one. Counts are (indirect, value): indirect counts
     // index into the args array as usize arguments.
@@ -2337,15 +2339,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         out
     }
 
-    // Parse the compiler-generated argument of write_fmt: a block ending in
-    // format_arguments::new(template, &args) where args is an array of
-    // format_argument::new_display(&x) calls. Returns the template tokens
-    // and the argument expressions in order. Any other shape — width,
-    // precision, Debug, hex — is not a simple write.
+    // Template positions index the constructor array, not the source tuple.
     fn fmt_parse_write(
         &self,
         e: &'tcx Expr<'tcx>,
-    ) -> Option<(Vec<FmtToken>, Vec<FmtCtor>, Vec<&'tcx Expr<'tcx>>)> {
+    ) -> Option<(Vec<FmtToken>, Vec<FmtCtor>, FmtOperands<'tcx>)> {
         struct Scan<'a, 'tcx> {
             check: &'a Checked<'tcx>,
             tcx: TyCtxt<'tcx>,
@@ -2456,24 +2454,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if scan.args.is_empty() && template.iter().any(|t| matches!(t, FmtToken::Hole { .. })) {
             return None;
         }
-        // The macro borrows operands inline, or stores them in a tuple and
-        // reads its fields. The tuple keeps evaluation order; the holes name
-        // args-array positions directly, so reuse and reordering cost nothing.
         let ctors: Vec<FmtCtor> = scan.args.iter().map(|(ctor, _)| *ctor).collect();
-        let operands: Vec<&'tcx Expr<'tcx>> = if scan
-            .args
-            .iter()
-            .all(|(_, arg)| matches!(arg.kind, E::AddrOf(..)))
-        {
-            scan.args
+        let operands = if scan.tuple.is_empty() {
+            // With inline borrows the constructor array itself evaluates the
+            // expressions in order.
+            let values = scan
+                .args
                 .iter()
                 .map(|(_, arg)| match arg.kind {
-                    E::AddrOf(_, _, inner) => inner,
-                    _ => unreachable!(),
+                    E::AddrOf(_, _, inner) => Some(inner),
+                    _ => None,
                 })
-                .collect()
+                .collect::<Option<Vec<_>>>()?;
+            FmtOperands {
+                field_by_ctor: (0..values.len()).collect(),
+                values,
+            }
         } else {
-            let order = scan
+            let field_by_ctor = scan
                 .args
                 .iter()
                 .map(|(_, arg)| match arg.kind {
@@ -2481,14 +2479,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     _ => None,
                 })
                 .collect::<Option<Vec<usize>>>()?;
-            if scan.tuple.len() < order.iter().max().map(|m| m + 1).unwrap_or(0) {
+            if field_by_ctor.iter().any(|&field| field >= scan.tuple.len()) {
                 return None;
             }
-            order.into_iter().map(|at| scan.tuple[at]).collect()
+            FmtOperands {
+                values: scan.tuple,
+                field_by_ctor,
+            }
         };
-        if operands.len() != ctors.len() {
-            return None;
-        }
         // Validate hole positions and constructor roles: usize constructors
         // feed widths only, never holes.
         for token in &template {
@@ -2519,11 +2517,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         buf: &str,
         tokens: &[FmtToken],
         ctors: Vec<FmtCtor>,
-        values: Vec<&'tcx Expr<'tcx>>,
+        operands: FmtOperands<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
-        let mut bound: Vec<(ty::Ty<'tcx>, String, &'tcx Expr<'tcx>)> = Vec::new();
-        for (index, value) in values.into_iter().enumerate() {
+        let mut fields = Vec::with_capacity(operands.values.len());
+        for (index, value) in operands.values.into_iter().enumerate() {
             let ty = self.check.expr_ty_adjusted(value).peel_refs();
             let text = if Self::fmt_repeatable(value) {
                 self.expr(value)?
@@ -2534,8 +2532,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 lines.push(format!("let {name}: {annotated} = {init}"));
                 name
             };
-            bound.push((ty, text, value));
+            fields.push((ty, text, value));
         }
+        let bound: Vec<_> = operands
+            .field_by_ctor
+            .into_iter()
+            .map(|field| fields[field].clone())
+            .collect();
         for token in tokens {
             match token {
                 FmtToken::Lit(piece) => {
@@ -2715,8 +2718,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             ty::Tuple(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Adt(..) if debug => {
-                // A local type with a translated Debug implementation.
-                let text = self.fmt_debug_text(arg)?;
+                // Use the bound value: invoking Debug on the original
+                // expression would evaluate a constructor a second time.
+                let text = if Self::fmt_repeatable(arg) {
+                    self.fmt_debug_text(arg)?
+                } else {
+                    self.fmt_debug_invoke(ty, value)?
+                };
                 lines.push(format!("{buf}.push({text})"));
                 Ok(())
             }
