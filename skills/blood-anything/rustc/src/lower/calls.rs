@@ -4459,7 +4459,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     value = inner;
                 }
                 let ty = self.check.expr_ty(value).peel_refs();
-                (ty.is_primitive() || ty.is_str()).then_some(value)
+                let string = ty
+                    .ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String));
+                (ty.is_primitive() || ty.is_str() || string).then_some(value)
             })
             .collect()
     }
