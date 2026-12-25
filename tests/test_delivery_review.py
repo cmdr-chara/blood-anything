@@ -59,6 +59,13 @@ pub fn reversed(x: u32) -> u32 { pick(R(x), R(7), <R as Ord>::cmp).0 }
 pub fn natural(x: u32) -> u32 { pick(x, 7, <u32 as Ord>::cmp) }
 """
 
+LOANS = """
+fn grow(v: &mut Vec<u32>, x: u32) -> &mut Vec<u32> { v.push(x); v }
+fn scalar(x: &mut u32) -> &mut u32 { *x = x.wrapping_add(1); x }
+pub fn through(x: u32) -> u32 { let mut v = vec![1]; grow(&mut v, x).push(5); grow(&mut v, x).swap(0, 1); v[0].wrapping_mul(9).wrapping_add(v.len() as u32) }
+pub fn assigned(x: u32) -> u32 { let mut v = vec![1]; *grow(&mut v, x) = vec![]; v.len() as u32 }
+"""
+
 
 class DeliveryReview(unittest.TestCase):
     def todos(self, source, *flags):
@@ -98,6 +105,12 @@ class DeliveryReview(unittest.TestCase):
         todos = self.todos(ORDER, "--verify")
         self.assertIn("unsupported ordering", todos["reversed"])
         self.assertIsNone(todos["natural"])
+
+    def test_writes_through_returned_loans_reach_the_owner(self):
+        todos = self.todos(LOANS, "--verify")
+        self.assertIsNone(todos["through"])
+        self.assertIsNotNone(todos["assigned"])
+        self.assertIsNotNone(todos["scalar"])
 
 
 if __name__ == "__main__":

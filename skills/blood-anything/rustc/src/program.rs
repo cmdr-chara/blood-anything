@@ -1371,15 +1371,9 @@ fn loan_projection<'tcx>(
     let PatKind::Binding(_, root, _, None) = param.pat.kind else {
         return None;
     };
-    // A whole loan views the input borrow itself as one contiguous element:
-    // sound only while the owner is storage a Blood view can share (slice,
-    // vector, array). A scalar owner would be copied in and the view would
-    // detach, silently losing every write through it.
-    let owner_contiguous = matches!(owner.kind(), ty::Slice(_) | ty::Array(..))
-        || owner
-            .ty_adt_def()
-            .is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()));
-    if !optional && payload == owner && owner_contiguous {
+    // Callers keep using their own place for a whole loan. A scalar has no
+    // such place once it is passed, so its writes would be lost.
+    if !optional && payload == owner && !owner.is_primitive() {
         let hir::ExprKind::Block(block, _) = body.value.kind else {
             return None;
         };
