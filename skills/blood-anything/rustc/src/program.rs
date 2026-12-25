@@ -1764,7 +1764,7 @@ impl<'tcx> Function<'tcx> {
                         .push((name, format!("[{}]", types.blood(item)?)));
                     continue;
                 }
-                _ => types.signature_type(ty)?,
+                _ => types.input_type(body, index, ty)?,
             };
             let callable_mut_ref = matches!(
                 ty.kind(),
@@ -3040,6 +3040,7 @@ fn fuse_clone_implementation(operations: &BTreeMap<String, Operation>) -> Option
 pub fn translate(tcx: TyCtxt<'_>) -> Value {
     let mut types = Types {
         tcx,
+        views: HashMap::new(),
         names: HashMap::new(),
         ordering_used: Default::default(),
         helpers: Default::default(),
@@ -3166,6 +3167,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             .insert(ordering, unique_name("BaOrdering".into(), &mut used));
     }
     let mut definitions = Vec::new();
+    let mut pruned_structs = Vec::new();
     // Remove unavailable field types transitively before lowering any signatures.
     loop {
         let size = data.len();
@@ -3173,7 +3175,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             Ok(_) => true,
             Err(reason) => {
                 diagnostics.push(format!("{}: {reason}", tcx.def_path_str(id)));
-                types.names.remove(&id);
+                if let Some(name) = types.names.remove(&id)
+                    && tcx.def_kind(id) == DefKind::Struct
+                {
+                    pruned_structs.push((id, name));
+                }
                 false
             }
         });
@@ -3190,6 +3196,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             definitions.push(text);
         }
     }
+    types.prepare_views(pruned_structs, |name| unique_name(name, &mut used));
     let mut errors = BTreeMap::new();
     let needed_trait_map = needed_trait_uses(tcx, &ids, &types.all_trait_impls);
     let empty_traits = HashSet::new();
@@ -4557,6 +4564,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         items
             .iter()
             .chain(&derived)
+            .chain(&instances)
             .filter(|item| item["todo"].is_null())
             .filter_map(|item| item["code"].as_str())
             .collect::<Vec<_>>()
@@ -4573,7 +4581,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         // Unicode case tables, emitted only in packages that case text.
         definitions.insert(0, crate::case_tables::CASE_HELPERS.trim().to_owned());
     }
-    definitions.extend(program.types.external_declarations(&used_external));
+    definitions.extend(program.types.referenced_declarations(&used_external));
     let mut output = json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics});
     if output.to_string().contains("BaTuple1")
         && let Some(definitions) = output["definitions"].as_array_mut()
