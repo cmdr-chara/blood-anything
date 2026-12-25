@@ -422,6 +422,10 @@ pub fn sources(name: &str) -> Vec<String> {
 
 fn fixed(name: &str) -> &'static [&'static str] {
     match name {
+        "baCharWidth" => &[CHAR_WIDTH],
+        "baChunkMut" => &["fn baChunkMut<T>(mut source: [T], start: u64, end: u64) -> [T] from { source } {
+    source[start..end]
+}"],
         "baReplace" => &[REPLACE],
         "baStripPrefix" => &[STRIP_PREFIX],
         "baStripSuffix" => &[STRIP_SUFFIX],
