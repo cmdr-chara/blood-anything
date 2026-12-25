@@ -2809,6 +2809,63 @@ test "iterator parameters" {
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_utf16_loop_code_units(self):
+        source = self.root / "utf16.rs"
+        source.write_text(r"""
+pub fn hash(s: &str) -> i32 {
+    let mut h = 0i32;
+    for unit in s.encode_utf16() {
+        h = h.wrapping_mul(31).wrapping_add(unit as i32);
+    }
+    h
+}
+pub fn probe(n: u32) -> i32 {
+    hash(match n % 5 {
+        0 => "",
+        1 => "abcdef",
+        2 => "\u{d7ff}\u{e000}\u{ffff}",
+        3 => "\u{10000}\u{10ffff}",
+        _ => "a\u{1f680}z\u{1d11e}",
+    })
+}
+pub fn units<T>(s: &str, tag: T) -> (T, Vec<u16>) {
+    let mut v = Vec::new();
+    let mut calls = 0;
+    for unit in { calls += 1; s }.encode_utf16() {
+        v.push(unit);
+    }
+    assert_eq!(calls, 1);
+    (tag, v)
+}
+struct Other(u16);
+impl Other {
+    fn encode_utf16(&self) -> Vec<u16> { vec![self.0, 7] }
+}
+pub fn custom(n: u16) -> u32 {
+    let mut sum = 0;
+    for unit in Other(n).encode_utf16() { sum += unit as u32; }
+    sum
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["probe", "custom"])
+        (port / "utf16_test.blood").write_text(r"""namespace baport
+test "UTF-16 code units in order" {
+    let (tag, v) = units<u32>("\u{ffff}\u{10000}\u{10ffff}", 7)
+    assert tag == 7 && v.len() == 5
+    assert v[0] == 65535
+    assert v[1] == 55296 && v[2] == 56320
+    assert v[3] == 56319 && v[4] == 57343
+    assert hash("abcdef") == -1424385949
+}
+test "a local encode_utf16 method keeps its own behavior" {
+    assert custom(65535) == 65542
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_text_methods_stable_sorting_and_owned_rows(self):
         source = self.root / "texts.rs"
         source.write_text(r"""

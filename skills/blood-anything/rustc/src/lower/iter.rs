@@ -979,7 +979,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(parts) = self.text_parts(id, recv, args, setup)? {
                 let part = self.unique_local(format!("baPart{}", x.hir_id.local_id.as_u32()));
                 steps.push(format!("let {part} = {item}"));
-                self.text_views.insert(part.clone());
+                // baUtf16 yields owned u16 code units, even in a text pipeline.
+                if op.as_str() != "encode_utf16" {
+                    self.text_views.insert(part.clone());
+                }
                 *item = part;
                 return Ok((format!("move {parts}"), false));
             }
