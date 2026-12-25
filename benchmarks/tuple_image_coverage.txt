@@ -1,0 +1,9 @@
+image::imageops::flip_horizontal_in_place	flip_horizontal_in_place
+image::imageops::flip_vertical_in_place	flip_vertical_in_place
+image::imageops::rotate180_in_place	rotate180_in_place
+image::imageops::invert	invert
+image::imageops::overlay	overlay
+image::imageops::replace	replace
+image::imageops::tile	tile
+image::images::generic_image::GenericImage::copy_within	copy_within_2
+image::codecs::png::PngDecoder::<R>::color_type_info	codecs__png__PngDecoder_R__color_type_info

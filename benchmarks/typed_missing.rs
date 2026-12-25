@@ -813,12 +813,17 @@ pub fn imageproc() {
     }
     println!("@derive(Copy)");
     println!("pub struct TinyCanvas {{ data: [u8; 6], width: u32, height: u32 }}");
-    println!("impl BaTrait_image_GenericImage for TinyCanvas {{  }}");
+    println!("impl BaTrait_image_GenericImage<u8> for TinyCanvas {{");
+    println!("    fn put_pixel(mut arg0: Self, x: u32, y: u32, move pixel: u8) -> () {{ arg0.data[((y * arg0.width) + x).to_u64()] = pixel }}");
+    println!("}}");
     println!("impl BaTrait_image_GenericImageView<u8> for TinyCanvas {{");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
     println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
     println!("    fn get_pixel(arg0: Self, x: u32, y: u32) -> u8 {{ arg0.data[((y * arg0.width) + x).to_u64()] }}");
+    println!("    fn pixel_black() -> u8 {{ 0 }}");
+    println!("    fn pixel_white() -> u8 {{ 255 }}");
+    println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
     println!("}}");
     println!("impl BaTrait_drawing_canvas_Canvas<u8> for TinyCanvas {{");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");

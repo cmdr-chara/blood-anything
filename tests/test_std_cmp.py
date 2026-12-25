@@ -210,6 +210,22 @@ CASES = {
         ["json_borrow_probe"],
         "Value::take and both deserialize_ignored_any bodies",
     ),
+    "borrow_snapshots_probe.rs": (
+        [
+            "graph_snapshot_probe",
+            "bst_snapshot_probe",
+            "ternary_snapshot_probe",
+            "minopt_snapshot_probe",
+            "eitheror_snapshot_probe",
+            "image_extensions_probe",
+            "image_mime_probe",
+            "bwt_probe",
+            "json_value_index_probe",
+            "json_reference_probe",
+            "json_stream_probe",
+        ],
+        "shared-borrow snapshots: graph/BST/ternary/min_opt/EitherOrBoth/extensions_str/from_mime_type/inv_burrows/serde Value/Read/StreamDeserializer",
+    ),
     "edge_probe.rs": (
         [
             "pass_check",
@@ -309,6 +325,61 @@ class StdCmp(unittest.TestCase):
                 failures.append(
                     f"{probe} ({bodies}): verified {report.get('verified_symbols')}"
                 )
+                continue
+            coverage = {
+                "borrow_snapshots_probe.rs": (
+                    "borrow_snapshots_coverage_test.blood",
+                    "namespace baport\n"
+                    'test "borrow snapshots wrappers" {\n'
+                    '    assert graph_snapshot_probe(3) >= 0\n'
+                    '    assert bst_snapshot_probe(4) >= 0\n'
+                    '    assert ternary_snapshot_probe(5) >= 0\n'
+                    '    assert minopt_snapshot_probe(6) >= 0\n'
+                    '    assert eitheror_snapshot_probe(7) >= 0\n'
+                    '    assert image_extensions_probe(8) >= 0\n'
+                    '    assert image_mime_probe(80) >= 0\n'
+                    '    assert bwt_probe(81) >= 0\n'
+                    '    assert json_value_index_probe(9) >= 0\n'
+                    '    assert json_reference_probe(10) >= 0\n'
+                    '    assert json_stream_probe(11) >= 0\n'
+                    '}\n'
+                    'test "borrow snapshots generic bodies" {\n'
+                    '    let arr: [i32] = [1, 2, 3]\n'
+                    '    assert ternary_search<i32>(2, arr).is_some()\n'
+                    '    assert match_compare<i32>(3, arr, mut 0, mut 2, true)\n'
+                    '    assert min_opt<i32>(Option<i32>.Some(2), Option<i32>.Some(1)).is_some()\n'
+                    '    let either: EitherOrBoth<i32, u32> = EitherOrBoth<i32, u32>.Both { field0: 2, field1: 3 }\n'
+                    '    assert eitheror__EitherOrBoth_A__B__has_left<i32, u32>(either)\n'
+                    '    assert eitheror__EitherOrBoth_A__B__has_right<i32, u32>(either)\n'
+                    '    assert eitheror__EitherOrBoth_A__B__is_both<i32, u32>(either)\n'
+                    '    let viewed: EitherOrBoth<i32, u32> = eitheror__EitherOrBoth_A__B__as_ref<i32, u32>(either)\n'
+                    '    assert match viewed { .Both { field0: a, field1: b } => a == 2 && b == 3, _ => false }\n'
+                    '    let reference: Reference<u64> = Reference<u64>.Borrowed { field0: 4 }\n'
+                    '    assert jsonsnap__Reference__b___c__T__deref<u64>(reference) == 4\n'
+                    '    let value: Value = Value.Array { field0: [Value.Null] }\n'
+                    '    assert _T_index_into<u64>(0, value).is_some()\n'
+                    '}\n',
+                    ROOT / "benchmarks/body_coverage/borrow_snapshots_expected.tsv",
+                ),
+            }.get(probe)
+            if coverage:
+                test_name, test_text, expected = coverage
+                test_path = output / test_name
+                test_path.write_text(test_text)
+                result = subprocess.run(
+                    [
+                        sys.executable,
+                        ROOT / "benchmarks/body_test_coverage.py",
+                        output / "translation.json",
+                        test_path,
+                        expected,
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                if result.returncode != 0:
+                    failures.append(f"{probe} ({bodies}): {result.stdout.strip()}")
+
         self.assertEqual(failures, [])
 
         box_port = ports["box_probe.rs"]
@@ -499,6 +570,42 @@ test "veb insert out of range" {
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("passed=1 failed=1", result.stdout + result.stderr)
+
+
+    def test_bwt_invalid_index_panics_like_rust(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        output = Path(tmp.name) / "bwt"
+        subprocess.run(
+            [*CLI, PROBES / "borrow_snapshots_probe.rs", output],
+            check=True,
+            capture_output=True,
+        )
+        (output / "bwt_test.blood").write_text(
+            "namespace baport\n"
+            'test "invalid inverse index" { bwt_invalid_index_probe() }\n'
+        )
+        blood = subprocess.run(
+            ["blood", "test"], cwd=output, capture_output=True, text=True, timeout=30
+        )
+        self.assertNotEqual(blood.returncode, 0)
+        self.assertIn("failed=1", blood.stdout + blood.stderr)
+
+        oracle = Path(tmp.name) / "bwt_panic_oracle.rs"
+        probe = (PROBES / "borrow_snapshots_probe.rs").read_text()
+        probe = "\n".join(
+            line for line in probe.splitlines() if not line.startswith("//!")
+        )
+        oracle.write_text(probe + "\nfn main() { bwt_invalid_index_probe() }\n")
+        binary = Path(tmp.name) / "bwt_panic_oracle"
+        subprocess.run(
+            ["rustc", f"+{TOOLCHAIN}", "--edition", "2024", oracle, "-o", binary],
+            check=True,
+            capture_output=True,
+        )
+        rust = subprocess.run([binary], text=True, capture_output=True)
+        self.assertNotEqual(rust.returncode, 0)
+        self.assertIn("index out of bounds", rust.stderr)
 
 
 if __name__ == "__main__":

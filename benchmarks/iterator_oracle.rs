@@ -28,6 +28,69 @@ impl Iterator for ScalarProbe {
     }
 }
 
+#[derive(Debug)]
+struct ZipProbe {
+    front: usize,
+    back: usize,
+    base: i32,
+}
+
+impl ZipProbe {
+    fn new(base: i32) -> Self {
+        Self::with_len(base, 4)
+    }
+    fn with_len(base: i32, len: usize) -> Self {
+        Self { front: 0, back: len, base }
+    }
+}
+
+impl Iterator for ZipProbe {
+    type Item = i32;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back { return None; }
+        let out = self.base + self.front as i32;
+        self.front += 1;
+        Some(out)
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let left = self.back - self.front;
+        (left, Some(left))
+    }
+}
+impl DoubleEndedIterator for ZipProbe {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.front >= self.back { return None; }
+        self.back -= 1;
+        Some(self.base + self.back as i32)
+    }
+}
+impl ExactSizeIterator for ZipProbe {}
+
+struct OnceEmptyProbe {
+    state: usize,
+    base: i32,
+}
+impl OnceEmptyProbe {
+    fn new(base: i32) -> Self { Self { state: 0, base } }
+}
+impl Iterator for OnceEmptyProbe {
+    type Item = i32;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.state == 0 {
+            self.state = 1;
+            None
+        } else if self.state == 1 {
+            self.state = 2;
+            Some(self.base)
+        } else if self.state == 2 {
+            self.state = 3;
+            Some(self.base + 1)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct OptionProbe {
     at: usize,
@@ -156,6 +219,48 @@ fn main() {
     zip_size!(z10, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70), ScalarProbe::new(80), ScalarProbe::new(90), ScalarProbe::new(100), ScalarProbe::new(110), ScalarProbe::new(120));
     zip_size!(z11, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70), ScalarProbe::new(80), ScalarProbe::new(90), ScalarProbe::new(100), ScalarProbe::new(110), ScalarProbe::new(120), ScalarProbe::new(130));
     zip_size!(z12, ScalarProbe::new(30), ScalarProbe::new(40), ScalarProbe::new(50), ScalarProbe::new(60), ScalarProbe::new(70), ScalarProbe::new(80), ScalarProbe::new(90), ScalarProbe::new(100), ScalarProbe::new(110), ScalarProbe::new(120), ScalarProbe::new(130), ScalarProbe::new(140));
+
+    macro_rules! zip_roundtrip {
+        ($name:ident, $($base:expr),+) => {{
+            let mut $name = itertools::Zip::from(($(ZipProbe::new($base),)+));
+            assert_eq!($name.next(), Some(($($base,)+)));
+            assert_eq!($name.next_back(), Some(($(($base + 3),)+)));
+            assert_eq!($name.next(), Some(($(($base + 1),)+)));
+            assert_eq!($name.next_back(), Some(($(($base + 2),)+)));
+            assert_eq!($name.next(), None);
+            assert_eq!($name.next_back(), None);
+        }};
+    }
+    zip_roundtrip!(zr2, 30, 40);
+    zip_roundtrip!(zr3, 30, 40, 50);
+    zip_roundtrip!(zr4, 30, 40, 50, 60);
+    zip_roundtrip!(zr5, 30, 40, 50, 60, 70);
+    zip_roundtrip!(zr6, 30, 40, 50, 60, 70, 80);
+    zip_roundtrip!(zr7, 30, 40, 50, 60, 70, 80, 90);
+    zip_roundtrip!(zr8, 30, 40, 50, 60, 70, 80, 90, 100);
+    zip_roundtrip!(zr9, 30, 40, 50, 60, 70, 80, 90, 100, 110);
+    zip_roundtrip!(zr10, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120);
+    zip_roundtrip!(zr11, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130);
+    zip_roundtrip!(zr12, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140);
+
+    let mut uneven = itertools::Zip::from((ZipProbe::with_len(30, 4), ZipProbe::with_len(40, 2)));
+    assert_eq!(uneven.next_back(), Some((31, 41)));
+    assert_eq!(uneven.next_back(), Some((30, 40)));
+    assert_eq!(uneven.next_back(), None);
+    let mut short_right = itertools::Zip::from((ZipProbe::with_len(30, 1), ZipProbe::with_len(40, 0)));
+    assert_eq!(short_right.next_back(), None);
+    assert_eq!(short_right.next(), None);
+
+    let units: () = itertools::MultiUnzip::multiunzip(vec![(), (), ()].into_iter());
+    assert_eq!(units, ());
+
+    let mut short_circuit = itertools::Zip::from((
+        ZipProbe::with_len(30, 2),
+        OnceEmptyProbe::new(40),
+        ZipProbe::with_len(50, 2),
+    ));
+    assert_eq!(short_circuit.next(), None);
+    assert_eq!(short_circuit.next(), Some((31, 40, 50)));
 
     let mut backward = itertools::repeat_n(7, 2);
     assert_eq!(backward.next_back(), Some(7));

@@ -1,0 +1,23 @@
+<IT as unziptuple::MultiUnzip<()>>::multiunzip	IT_multiunzip
+<ziptuple::Zip<(A, B, C, D, E, F, G, H, I, J, K, L)> as std::iter::Iterator>::next	ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K__L___next
+<ziptuple::Zip<(A, B, C, D, E, F, G, H, I, J, K, L)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K__L___next_back
+<ziptuple::Zip<(A, B, C, D, E, F, G, H, I, J, K)> as std::iter::Iterator>::next	ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K___next
+<ziptuple::Zip<(A, B, C, D, E, F, G, H, I, J, K)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K___next_back
+<ziptuple::Zip<(A, B, C, D, E, F, G, H, I, J)> as std::iter::Iterator>::next	ziptuple__Zip__A__B__C__D__E__F__G__H__I__J___next
+<ziptuple::Zip<(A, B, C, D, E, F, G, H, I, J)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B__C__D__E__F__G__H__I__J___next_back
+<ziptuple::Zip<(A, B, C, D, E, F, G, H, I)> as std::iter::Iterator>::next	ziptuple__Zip__A__B__C__D__E__F__G__H__I___next
+<ziptuple::Zip<(A, B, C, D, E, F, G, H, I)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B__C__D__E__F__G__H__I___next_back
+<ziptuple::Zip<(A, B, C, D, E, F, G, H)> as std::iter::Iterator>::next	ziptuple__Zip__A__B__C__D__E__F__G__H___next
+<ziptuple::Zip<(A, B, C, D, E, F, G, H)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B__C__D__E__F__G__H___next_back
+<ziptuple::Zip<(A, B, C, D, E, F, G)> as std::iter::Iterator>::next	ziptuple__Zip__A__B__C__D__E__F__G___next
+<ziptuple::Zip<(A, B, C, D, E, F, G)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B__C__D__E__F__G___next_back
+<ziptuple::Zip<(A, B, C, D, E, F)> as std::iter::Iterator>::next	ziptuple__Zip__A__B__C__D__E__F___next
+<ziptuple::Zip<(A, B, C, D, E, F)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B__C__D__E__F___next_back
+<ziptuple::Zip<(A, B, C, D, E)> as std::iter::Iterator>::next	ziptuple__Zip__A__B__C__D__E___next
+<ziptuple::Zip<(A, B, C, D, E)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B__C__D__E___next_back
+<ziptuple::Zip<(A, B, C, D)> as std::iter::Iterator>::next	ziptuple__Zip__A__B__C__D___next
+<ziptuple::Zip<(A, B, C, D)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B__C__D___next_back
+<ziptuple::Zip<(A, B, C)> as std::iter::Iterator>::next	ziptuple__Zip__A__B__C___next
+<ziptuple::Zip<(A, B, C)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B__C___next_back
+<ziptuple::Zip<(A, B)> as std::iter::Iterator>::next	ziptuple__Zip__A__B___next
+<ziptuple::Zip<(A, B)> as std::iter::DoubleEndedIterator>::next_back	ziptuple__Zip__A__B___next_back

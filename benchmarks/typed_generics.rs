@@ -144,6 +144,15 @@ fn print_canvas_probe() {
     println!("    fn get_pixel(arg0: Self, arg1: u32, arg2: u32) -> u8 {{");
     println!("        let at: u64 = ((arg2 * 4) + arg1).to_u64()");
     println!("        arg0.data[at]");
+    println!("    }}");
+    println!("    fn pixel_black() -> u8 {{ 0 }}");
+    println!("    fn pixel_white() -> u8 {{ 255 }}");
+    println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
+    println!("}}");
+    println!("impl BaTrait_image_GenericImage<u8> for CanvasProbe {{");
+    println!("    fn put_pixel(mut arg0: Self, x: u32, y: u32, move pixel: u8) -> () {{");
+    println!("        let at: u64 = ((y * 4) + x).to_u64()");
+    println!("        arg0.data[at] = pixel");
     println!("    }}\n}}");
     println!("impl BaTrait_drawing_canvas_Canvas<u8> for CanvasProbe {{");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
@@ -182,8 +191,30 @@ fn canvas_projection_snapshots() {
         println!(
             "    assert drawing__canvas__Blend_I__get_pixel<u8, CanvasProbe>(Blend<CanvasProbe> {{ field0: p }}, {x}, {y}) == {blended}"
         );
+        let mut direct_mut = probe;
+        Canvas::draw_pixel(&mut direct_mut, x, y, imageproc::image::Luma([240]));
+        let mut blend_mut = imageproc::drawing::Blend(probe);
+        Canvas::draw_pixel(&mut blend_mut, x, y, imageproc::image::Luma([230]));
+        let at = (y * 4 + x) as usize;
+        println!("    I_draw_pixel<u8, CanvasProbe>(mut p, {x}, {y}, move 240)");
+        println!("    assert p.data[{at}] == {}", direct_mut.data[at]);
+        println!("    let bp{case} = Blend<CanvasProbe> {{ field0: p }}");
+        println!("    drawing__canvas__Blend_I__draw_pixel<u8, CanvasProbe>(mut bp{case}, {x}, {y}, move 230)");
+        println!("    assert bp{case}.field0.data[{at}] == {}", blend_mut.0.data[at]);
         println!("}}");
     }
+    let feature = imageproc::haar::enumerate_haar_features(4, 4)[0];
+    let data = core::array::from_fn(|i| (i * 7 + 3) as u8);
+    let mut probe = CanvasProbe { data };
+    imageproc::haar::draw_haar_feature_mut(&mut probe, feature);
+    println!("test \"haar feature draw mut\" {{");
+    println!("    let hp = CanvasProbe {{ data: {data:?} }}");
+    println!("    let hf = HaarFeature {{ sign: Sign.Positive, feature_type: HaarFeatureType.TwoRegionHorizontal, block_size: Size<Pixels> {{ width: 1u8, height: 1u8, units: () }}, left: 0u8, top: 0u8 }}");
+    println!("    draw_haar_feature_mut<u8, CanvasProbe>(mut hp, hf)");
+    for (index, value) in probe.data.iter().enumerate() {
+        println!("    assert hp.data[{index}] == {value}");
+    }
+    println!("}}");
 }
 
 fn generic_operator_snapshots() {

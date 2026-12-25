@@ -1210,12 +1210,16 @@ impl<'tcx> Function<'tcx> {
                 output = value;
             }
         }
-        self.snapshot_text = self.error.is_none()
-            && (types.snapshot_output(output) || forwards_input_slice(tcx, types, body, output));
-        let snapshot_borrow_type = if !self.snapshot_text
-            && self.error.is_none()
+        // In the fail-channel representation an Err constructor diverges while
+        // lowering, so cloning the lowered result only ever copies successful
+        // output data.
+        self.snapshot_text =
+            types.snapshot_output(output) || forwards_input_slice(tcx, types, body, output);
+        let snapshot_borrow_type = if self.error.is_none()
             && !output.has_aliases()
-            && types.snapshot_borrowed_output(output)
+            && types.snapshot_borrowed_data(output)
+            && (types.static_borrowed_output(output)
+                || (!self.snapshot_text && types.snapshot_borrowed_output(output)))
         {
             types.snapshot_type(output).ok()
         } else {
@@ -1314,7 +1318,8 @@ impl<'tcx> Function<'tcx> {
                     continue;
                 };
                 let bound = bound.skip_binder();
-                if !is_param(bound.projection_term.self_ty()) || tcx.parent(bound.def_id()) != owner
+                if !is_param(bound.projection_term.self_ty())
+                    || !crate::types::trait_includes(tcx, owner, tcx.parent(bound.def_id()))
                 {
                     continue;
                 }
@@ -2017,7 +2022,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     .instantiate_identity()
                     .skip_normalization();
                 if tr.def_id.is_local()
-                    && tr.args.len() == 1
+                    && tr.args.types().count() == 1
                     && !tr.self_ty().has_non_region_param()
                 {
                     types

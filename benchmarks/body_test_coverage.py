@@ -19,8 +19,13 @@ def main():
     args = parser.parse_args()
 
     data = json.loads(args.translation.read_text())
-    functions = data["functions"]
-    calls = {entry["name"]: entry.get("calls", []) for entry in functions}
+    functions = data["functions"] + data.get("instances", [])
+    calls = {}
+    for entry in functions:
+        calls.setdefault(entry["name"], [])
+        for callee in entry.get("calls", []):
+            if callee not in calls[entry["name"]]:
+                calls[entry["name"]].append(callee)
     test_text = args.tests.read_text()
 
     expected = []

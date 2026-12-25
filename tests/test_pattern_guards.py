@@ -71,6 +71,16 @@ pub fn slice_write(n: i32) -> i32 {
     if let [x, ..] = a.as_mut_slice() { *x += 5; }
     a[0]
 }
+
+pub fn cell_guard(c: &std::cell::Cell<i32>) -> i32 {
+    match c {
+        x if {
+            c.set(2);
+            x.get() == 2
+        } => 1,
+        _ => 0,
+    }
+}
 """)
             result = subprocess.run(
                 [*CLI, source, port, "--verify", "--edges", "--count", "200"],
@@ -85,3 +95,4 @@ pub fn slice_write(n: i32) -> i32 {
             )
             self.assertEqual(todos["tagged_error"], "destructured error")
             self.assertIsNotNone(todos["slice_write"])
+            self.assertIsNotNone(todos["cell_guard"])

@@ -139,11 +139,99 @@ pub fn trait_name(tcx: TyCtxt<'_>, id: DefId) -> String {
 }
 
 pub fn associated_types(tcx: TyCtxt<'_>, tr: DefId) -> Vec<DefId> {
-    tcx.associated_items(tr)
-        .in_definition_order()
-        .filter(|item| item.is_type() && tcx.generics_of(item.def_id).own_params.is_empty())
-        .map(|item| item.def_id)
-        .collect()
+    fn direct(tcx: TyCtxt<'_>, tr: DefId) -> Vec<DefId> {
+        tcx.associated_items(tr)
+            .in_definition_order()
+            .filter(|item| item.is_type() && tcx.generics_of(item.def_id).own_params.is_empty())
+            .map(|item| item.def_id)
+            .collect()
+    }
+    fn inherited(tcx: TyCtxt<'_>, tr: DefId, seen: &mut HashSet<DefId>, out: &mut Vec<DefId>) {
+        if !seen.insert(tr) {
+            return;
+        }
+        for parent in tcx.supertrait_def_ids(tr) {
+            for item in direct(tcx, parent) {
+                if !out
+                    .iter()
+                    .any(|old| tcx.item_name(*old) == tcx.item_name(item))
+                {
+                    out.push(item);
+                }
+            }
+            inherited(tcx, parent, seen, out);
+        }
+    }
+    fn used_projections(ty: Ty<'_>, out: &mut HashSet<DefId>) {
+        for arg in ty.walk() {
+            let Some(ty) = arg.as_type() else {
+                continue;
+            };
+            if let ty::Alias(_, alias) = ty.kind()
+                && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                && matches!(alias.args.type_at(0).kind(), ty::Param(param) if param.name == rustc_span::kw::SelfUpper)
+            {
+                out.insert(def_id);
+            }
+        }
+    }
+    let mut out = direct(tcx, tr);
+    let mut available = Vec::new();
+    inherited(tcx, tr, &mut HashSet::new(), &mut available);
+    if available.is_empty() {
+        return out;
+    }
+    let mut used = HashSet::new();
+    for item in tcx.associated_items(tr).in_definition_order() {
+        match item.kind {
+            ty::AssocKind::Fn { .. } => {
+                let sig = tcx.liberate_late_bound_regions(
+                    item.def_id,
+                    tcx.fn_sig(item.def_id)
+                        .instantiate_identity()
+                        .skip_norm_wip(),
+                );
+                for ty in sig.inputs_and_output.iter() {
+                    used_projections(ty, &mut used);
+                }
+            }
+            ty::AssocKind::Const { .. } => {
+                used_projections(
+                    tcx.type_of(item.def_id)
+                        .instantiate_identity()
+                        .skip_norm_wip(),
+                    &mut used,
+                );
+            }
+            _ => {}
+        }
+    }
+    for item in available {
+        if used.contains(&item)
+            && !out
+                .iter()
+                .any(|old| tcx.item_name(*old) == tcx.item_name(item))
+        {
+            out.push(item);
+        }
+    }
+    out
+}
+
+pub fn trait_includes(tcx: TyCtxt<'_>, tr: DefId, ancestor: DefId) -> bool {
+    fn visit(
+        tcx: TyCtxt<'_>,
+        tr: DefId,
+        ancestor: DefId,
+        seen: &mut std::collections::HashSet<DefId>,
+    ) -> bool {
+        tr == ancestor
+            || seen.insert(tr)
+                && tcx
+                    .supertrait_def_ids(tr)
+                    .any(|parent| visit(tcx, parent, ancestor, seen))
+    }
+    visit(tcx, tr, ancestor, &mut std::collections::HashSet::new())
 }
 
 pub fn projection_name(tcx: TyCtxt<'_>, owner: impl ToString, id: DefId) -> String {
@@ -386,37 +474,68 @@ impl<'tcx> Types<'tcx> {
     // included: Blood clone copies their plain fields, and Rust shared
     // references cannot observe later writes through them.
     pub fn cloneable_data(&self, ty: Ty<'tcx>) -> bool {
-        self.cloneable_data_at(ty, 0, &mut Vec::new())
+        self.cloneable_data_at(ty, 0, &mut Vec::new(), &mut false)
     }
 
-    fn cloneable_data_at(&self, ty: Ty<'tcx>, depth: u32, visiting: &mut Vec<Ty<'tcx>>) -> bool {
+    // Snapshotting a recursive shared-reference graph could copy a cyclic or
+    // shared structure recursively. Owned recursion remains fine; a repeated
+    // type on a path containing a shared reference does not.
+    fn snapshot_cloneable_data(&self, ty: Ty<'tcx>) -> bool {
+        let mut shared_cycle = false;
+        self.cloneable_data_at(ty, 0, &mut Vec::new(), &mut shared_cycle) && !shared_cycle
+    }
+
+    fn cloneable_data_at(
+        &self,
+        ty: Ty<'tcx>,
+        depth: u32,
+        visiting: &mut Vec<Ty<'tcx>>,
+        shared_cycle: &mut bool,
+    ) -> bool {
         if depth > 64 {
             return false;
         }
-        // Recursive immutable values are finite in Rust even though their type
-        // recursion is not. Cut a repeated type here: every variant or field on
-        // the cycle is still inspected at its first occurrence, so interior
-        // mutability anywhere in the recursive shape is rejected.
+        // Owned recursion is finite in Rust even though its type recursion is
+        // not. Cut a repeated type here: every variant or field on the cycle is
+        // still inspected at its first occurrence, so interior mutability
+        // anywhere in the recursive shape is rejected. Shared-reference cycles
+        // are recorded above and rejected by snapshot_cloneable_data.
         if visiting.contains(&ty) {
+            let reference_in_cycle = visiting.iter().chain(std::iter::once(&ty)).any(|part| {
+                part.is_ref()
+                    || part
+                        .walk()
+                        .filter_map(|arg| arg.as_type())
+                        .any(|part| matches!(part.kind(), ty::Ref(_, _, hir::Mutability::Not)))
+            });
+            if reference_in_cycle {
+                *shared_cycle = true;
+            }
             return true;
         }
         visiting.push(ty);
-        let result = self.cloneable_data_inner(ty, depth, visiting);
+        let result = self.cloneable_data_inner(ty, depth, visiting, shared_cycle);
         visiting.pop();
         result
     }
 
-    fn cloneable_data_inner(&self, ty: Ty<'tcx>, depth: u32, visiting: &mut Vec<Ty<'tcx>>) -> bool {
+    fn cloneable_data_inner(
+        &self,
+        ty: Ty<'tcx>,
+        depth: u32,
+        visiting: &mut Vec<Ty<'tcx>>,
+        shared_cycle: &mut bool,
+    ) -> bool {
         match ty.kind() {
             ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => true,
             ty::Tuple(fields) => fields
                 .iter()
-                .all(|field| self.cloneable_data_at(field, depth + 1, visiting)),
+                .all(|field| self.cloneable_data_at(field, depth + 1, visiting, shared_cycle)),
             ty::Array(inner, _) | ty::Slice(inner) => {
-                self.cloneable_data_at(*inner, depth + 1, visiting)
+                self.cloneable_data_at(*inner, depth + 1, visiting, shared_cycle)
             }
             ty::Ref(_, inner, hir::Mutability::Not) => {
-                self.cloneable_data_at(*inner, depth + 1, visiting)
+                self.cloneable_data_at(*inner, depth + 1, visiting, shared_cycle)
             }
             ty::Ref(..) => false,
             _ if cow_str(self.tcx, ty)
@@ -426,7 +545,7 @@ impl<'tcx> Types<'tcx> {
                 true
             }
             ty::Adt(def, args) if def.is_box() && self.global_allocator(args) => {
-                self.cloneable_data_at(args.type_at(0), depth + 1, visiting)
+                self.cloneable_data_at(args.type_at(0), depth + 1, visiting, shared_cycle)
             }
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
@@ -435,7 +554,12 @@ impl<'tcx> Types<'tcx> {
                     return true;
                 }
                 if tcx.is_lang_item(id, crate::LangItem::Option) {
-                    return self.cloneable_data_at(args.type_at(0), depth + 1, visiting);
+                    return self.cloneable_data_at(
+                        args.type_at(0),
+                        depth + 1,
+                        visiting,
+                        shared_cycle,
+                    );
                 }
                 if tcx.is_lang_item(id, crate::LangItem::String)
                     || self.integer_range(ty)
@@ -445,18 +569,46 @@ impl<'tcx> Types<'tcx> {
                     return true;
                 }
                 if tcx.is_diagnostic_item(sym::Vec, id) {
-                    return self.cloneable_data_at(args.type_at(0), depth + 1, visiting);
+                    return self.cloneable_data_at(
+                        args.type_at(0),
+                        depth + 1,
+                        visiting,
+                        shared_cycle,
+                    );
                 }
                 if self.tree_map(ty) {
-                    return self.cloneable_data_at(args.type_at(0), depth + 1, visiting)
-                        && self.cloneable_data_at(args.type_at(1), depth + 1, visiting);
+                    return self.cloneable_data_at(
+                        args.type_at(0),
+                        depth + 1,
+                        visiting,
+                        shared_cycle,
+                    ) && self.cloneable_data_at(
+                        args.type_at(1),
+                        depth + 1,
+                        visiting,
+                        shared_cycle,
+                    );
                 }
                 if self.hash_map(ty) {
-                    return self.cloneable_data_at(args.type_at(0), depth + 1, visiting)
-                        && self.cloneable_data_at(args.type_at(1), depth + 1, visiting);
+                    return self.cloneable_data_at(
+                        args.type_at(0),
+                        depth + 1,
+                        visiting,
+                        shared_cycle,
+                    ) && self.cloneable_data_at(
+                        args.type_at(1),
+                        depth + 1,
+                        visiting,
+                        shared_cycle,
+                    );
                 }
                 if self.hash_set(ty) {
-                    return self.cloneable_data_at(args.type_at(0), depth + 1, visiting);
+                    return self.cloneable_data_at(
+                        args.type_at(0),
+                        depth + 1,
+                        visiting,
+                        shared_cycle,
+                    );
                 }
                 let structural = id.is_local() || self.external_type(id).is_ok();
                 let interior = tcx.is_diagnostic_item(sym::Cell, id)
@@ -484,7 +636,7 @@ impl<'tcx> Types<'tcx> {
                             .type_of(field.did)
                             .instantiate(tcx, args)
                             .skip_normalization();
-                        self.cloneable_data_at(field_ty, depth + 1, visiting)
+                        self.cloneable_data_at(field_ty, depth + 1, visiting, shared_cycle)
                     })
             }
             // Blood generic declarations constrain type parameters to Copy
@@ -511,7 +663,7 @@ impl<'tcx> Types<'tcx> {
             return shared_str(ty);
         }
         if let ty::Slice(element) = inner.kind() {
-            return shared_slice(ty) && self.cloneable_data(*element);
+            return self.cloneable_data(*element);
         }
         self.cloneable_data(*inner)
     }
@@ -870,9 +1022,9 @@ impl<'tcx> Types<'tcx> {
                 continue;
             }
             let cloneable = if let ty::Slice(element) = inner.kind() {
-                self.cloneable_data(*element)
+                self.snapshot_cloneable_data(*element)
             } else {
-                self.cloneable_data(*inner)
+                self.snapshot_cloneable_data(*inner)
             };
             if !cloneable {
                 return false;
@@ -885,19 +1037,24 @@ impl<'tcx> Types<'tcx> {
     // shared referent is plain cloneable data. Mutable references and interior
     // mutability remain escaping borrows.
     pub fn snapshot_borrowed_output(&self, ty: Ty<'tcx>) -> bool {
-        // Require a caller lifetime: without it the translator cannot prove
-        // the composite borrow is rooted in input data rather than a promoted
-        // temporary, so static-only composite outputs conservatively stay TODO.
-        let input_lifetime = ty.walk().any(|arg| {
-            arg.as_region().is_some_and(|region| region != self.tcx.lifetimes.re_static)
-                || arg.as_type().is_some_and(|part| {
-                    matches!(part.kind(), ty::Ref(region, ..) if *region != self.tcx.lifetimes.re_static)
-                })
-        });
-        if !input_lifetime || !self.shared_borrowed_output(ty) {
+        if !self.shared_borrowed_output(ty) {
             return false;
         }
         self.snapshot_borrowed_data(ty)
+    }
+
+    // A static-only borrow cannot be a view of caller-owned input in the
+    // erased signature. Its immutable data has to cross the boundary as an
+    // owned snapshot; non-static borrows can remain Blood views.
+    pub fn static_borrowed_output(&self, ty: Ty<'tcx>) -> bool {
+        self.shared_borrowed_output(ty)
+            && !ty.walk().any(|arg| {
+                arg.as_region()
+                    .is_some_and(|region| region != self.tcx.lifetimes.re_static)
+                    || arg.as_type().is_some_and(|part| {
+                        matches!(part.kind(), ty::Ref(region, ..) if *region != self.tcx.lifetimes.re_static)
+                    })
+            })
     }
 
     // Returned borrowed data is snapshot-safe only when no mutable reference
@@ -1509,7 +1666,8 @@ impl<'tcx> Types<'tcx> {
                     .any(|arg| arg.as_type().is_some_and(|t| t.is_ref()))
                     && !(shared_slice(ty)
                         || (derive.is_empty() && def.is_struct() && shared_str(ty))
-                        || (matches!(ty.kind(), ty::Ref(..)) && self.snapshot_ref(ty)))
+                        || (matches!(ty.kind(), ty::Ref(..)) && self.snapshot_ref(ty))
+                        || self.snapshot_borrowed_data(ty))
                 {
                     return Err(format!("borrowed field {}.{}", name, field.name));
                 }

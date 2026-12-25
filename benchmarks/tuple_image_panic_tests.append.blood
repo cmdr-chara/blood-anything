@@ -1,0 +1,9 @@
+test "tuple image copy within out of bounds panics" {
+    let img = base_image()
+    assert baport.copy_within_2<Rgba<u8>, TestImage>(mut img, Rect { x: 4u32, y: 0u32, width: 1u32, height: 1u32 }, 0u32, 0u32)
+}
+
+test "tuple image tile zero width panics" {
+    let img = base_image()
+    baport.tile<Rgba<u8>, TestImage, TestImage>(mut img, zero_top_image())
+}

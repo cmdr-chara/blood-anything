@@ -1,5 +1,5 @@
 use super::*;
-use crate::types::{ident, projection_name, result_parts, trait_name};
+use crate::types::{ident, projection_name, result_parts, trait_includes, trait_name};
 use rustc_middle::ty::TypeVisitableExt;
 
 // A Blood trait cannot declare associated types or generic operations. Pass the
@@ -154,7 +154,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         match ty.kind() {
             ty::Alias(_, alias)
                 if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
-                    && tcx.parent(assoc) == owner
+                    && trait_includes(tcx, owner, tcx.parent(assoc))
                     && let ty::Param(param) = alias.args.type_at(0).kind()
                     && function.traits.contains(&(owner, param.index)) =>
             {
@@ -361,7 +361,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             ty::Alias(_, alias)
                 if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
-                    && tcx.parent(assoc) == owner =>
+                    && trait_includes(tcx, owner, tcx.parent(assoc)) =>
             {
                 projection_name(tcx, "Self", assoc)
             }
@@ -621,7 +621,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let owner_projection = |ty: Ty<'tcx>| {
             if let ty::Alias(_, alias) = ty.peel_refs().kind()
                 && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
-                && tcx.parent(assoc) == owner
+                && trait_includes(tcx, owner, tcx.parent(assoc))
                 && (implementor
                     .is_some_and(|implementor| alias.args.type_at(0).peel_refs() == implementor)
                     || matches!(alias.args.type_at(0).peel_refs().kind(), ty::Param(param) if param.name == rustc_span::kw::SelfUpper))
@@ -795,7 +795,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("std.Result<{}, {}>", output(value)?, output(error)?)
             }
         } else {
-            if self.program.types.borrowed(sig.output()) {
+            if self.program.types.borrowed(sig.output())
+                && !self.program.types.snapshot_ref(sig.output())
+                && !self.program.types.snapshot_borrowed_output(sig.output())
+            {
                 return Err("borrowed trait operation result".into());
             }
             output(sig.output())?

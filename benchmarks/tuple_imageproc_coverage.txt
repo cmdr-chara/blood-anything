@@ -1,0 +1,3 @@
+imageproc::drawing::Canvas::draw_pixel	I_draw_pixel
+imageproc::drawing::Blend::<I>::draw_pixel	drawing__canvas__Blend_I__draw_pixel
+imageproc::haar::draw_haar_feature_mut	draw_haar_feature_mut

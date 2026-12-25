@@ -1,0 +1,880 @@
+@derive(Copy)
+pub struct TestImage { data: [Rgba<u8>; 16], width: u32, height: u32 }
+
+fn rgba_tuple_blend_channel(bg: u8, fg: u8, bg_alpha: f32, fg_alpha: f32, alpha: f32) -> u8 {
+    let out = (((fg.to_f32() / 255.0f32) * fg_alpha) + (((bg.to_f32() / 255.0f32) * bg_alpha) * (1.0f32 - fg_alpha))) / alpha
+    ((out * 255.0f32) + 0.5f32).to_u8()
+}
+
+impl baport.BaTrait_images_generic_image_GenericImageView<Rgba<u8>> for TestImage {
+    fn dimensions(this: Self) -> (u32, u32) { (this.width, this.height) }
+    fn width(this: Self) -> u32 { this.width }
+    fn height(this: Self) -> u32 { this.height }
+    fn get_pixel(this: Self, x: u32, y: u32) -> Rgba<u8> { this.data[((y * this.width) + x).to_u64()] }
+    fn pixel_invert(mut pixel: Rgba<u8>) -> () {
+        pixel.field0[0] = 255u8 - pixel.field0[0]
+        pixel.field0[1] = 255u8 - pixel.field0[1]
+        pixel.field0[2] = 255u8 - pixel.field0[2]
+    }
+    fn pixel_blend(mut bottom: Rgba<u8>, top: Rgba<u8>) -> () {
+        if top.field0[3] == 0u8 {
+        } else if top.field0[3] == 255u8 {
+            bottom = top
+        } else {
+            let bg_alpha = bottom.field0[3].to_f32() / 255.0f32
+            let fg_alpha = top.field0[3].to_f32() / 255.0f32
+            let alpha = (bg_alpha + fg_alpha) - (bg_alpha * fg_alpha)
+            bottom.field0[0] = rgba_tuple_blend_channel(bottom.field0[0], top.field0[0], bg_alpha, fg_alpha, alpha)
+            bottom.field0[1] = rgba_tuple_blend_channel(bottom.field0[1], top.field0[1], bg_alpha, fg_alpha, alpha)
+            bottom.field0[2] = rgba_tuple_blend_channel(bottom.field0[2], top.field0[2], bg_alpha, fg_alpha, alpha)
+            bottom.field0[3] = ((alpha * 255.0f32) + 0.5f32).to_u8()
+        }
+    }
+}
+impl baport.BaTrait_images_generic_image_GenericImage<Rgba<u8>> for TestImage {
+    fn put_pixel(mut this: Self, x: u32, y: u32, move pixel: Rgba<u8>) -> () {
+        this.data[((y * this.width) + x).to_u64()] = pixel
+    }
+}
+
+fn base_image() -> TestImage {
+    TestImage { data: [Rgba<u8> { field0: [0u8, 0u8, 0u8, 255u8] }, Rgba<u8> { field0: [13u8, 7u8, 5u8, 255u8] }, Rgba<u8> { field0: [26u8, 14u8, 10u8, 255u8] }, Rgba<u8> { field0: [39u8, 21u8, 15u8, 255u8] }, Rgba<u8> { field0: [52u8, 28u8, 20u8, 255u8] }, Rgba<u8> { field0: [65u8, 35u8, 25u8, 255u8] }, Rgba<u8> { field0: [78u8, 42u8, 30u8, 255u8] }, Rgba<u8> { field0: [91u8, 49u8, 35u8, 255u8] }, Rgba<u8> { field0: [104u8, 56u8, 40u8, 255u8] }, Rgba<u8> { field0: [117u8, 63u8, 45u8, 255u8] }, Rgba<u8> { field0: [130u8, 70u8, 50u8, 255u8] }, Rgba<u8> { field0: [143u8, 77u8, 55u8, 255u8] }, Rgba<u8> { field0: [156u8, 84u8, 60u8, 255u8] }, Rgba<u8> { field0: [169u8, 91u8, 65u8, 255u8] }, Rgba<u8> { field0: [182u8, 98u8, 70u8, 255u8] }, Rgba<u8> { field0: [195u8, 105u8, 75u8, 255u8] }], width: 4, height: 4 }
+}
+fn top_image() -> TestImage {
+    TestImage { data: [Rgba<u8> { field0: [101u8, 101u8, 101u8, 255u8] }, Rgba<u8> { field0: [114u8, 108u8, 106u8, 255u8] }, Rgba<u8> { field0: [127u8, 115u8, 111u8, 255u8] }, Rgba<u8> { field0: [140u8, 122u8, 116u8, 255u8] }, Rgba<u8> { field0: [153u8, 129u8, 121u8, 255u8] }, Rgba<u8> { field0: [166u8, 136u8, 126u8, 255u8] }, Rgba<u8> { field0: [179u8, 143u8, 131u8, 255u8] }, Rgba<u8> { field0: [192u8, 150u8, 136u8, 255u8] }, Rgba<u8> { field0: [205u8, 157u8, 141u8, 255u8] }, Rgba<u8> { field0: [218u8, 164u8, 146u8, 255u8] }, Rgba<u8> { field0: [231u8, 171u8, 151u8, 255u8] }, Rgba<u8> { field0: [244u8, 178u8, 156u8, 255u8] }, Rgba<u8> { field0: [1u8, 185u8, 161u8, 255u8] }, Rgba<u8> { field0: [14u8, 192u8, 166u8, 255u8] }, Rgba<u8> { field0: [27u8, 199u8, 171u8, 255u8] }, Rgba<u8> { field0: [40u8, 206u8, 176u8, 255u8] }], width: 4, height: 4 }
+}
+fn tile_top_image() -> TestImage {
+    TestImage { data: [Rgba<u8> { field0: [101u8, 101u8, 101u8, 255u8] }, Rgba<u8> { field0: [114u8, 108u8, 106u8, 255u8] }, Rgba<u8> { field0: [127u8, 115u8, 111u8, 255u8] }, Rgba<u8> { field0: [140u8, 122u8, 116u8, 255u8] }, Rgba<u8> { field0: [153u8, 129u8, 121u8, 255u8] }, Rgba<u8> { field0: [166u8, 136u8, 126u8, 255u8] }, Rgba<u8> { field0: [179u8, 143u8, 131u8, 255u8] }, Rgba<u8> { field0: [192u8, 150u8, 136u8, 255u8] }, Rgba<u8> { field0: [205u8, 157u8, 141u8, 255u8] }, Rgba<u8> { field0: [218u8, 164u8, 146u8, 255u8] }, Rgba<u8> { field0: [231u8, 171u8, 151u8, 255u8] }, Rgba<u8> { field0: [244u8, 178u8, 156u8, 255u8] }, Rgba<u8> { field0: [1u8, 185u8, 161u8, 255u8] }, Rgba<u8> { field0: [14u8, 192u8, 166u8, 255u8] }, Rgba<u8> { field0: [27u8, 199u8, 171u8, 255u8] }, Rgba<u8> { field0: [40u8, 206u8, 176u8, 255u8] }], width: 2, height: 2 }
+}
+
+
+fn zero_top_image() -> TestImage {
+    TestImage { data: [Rgba<u8> { field0: [101u8, 101u8, 101u8, 255u8] }, Rgba<u8> { field0: [114u8, 108u8, 106u8, 255u8] }, Rgba<u8> { field0: [127u8, 115u8, 111u8, 255u8] }, Rgba<u8> { field0: [140u8, 122u8, 116u8, 255u8] }, Rgba<u8> { field0: [153u8, 129u8, 121u8, 255u8] }, Rgba<u8> { field0: [166u8, 136u8, 126u8, 255u8] }, Rgba<u8> { field0: [179u8, 143u8, 131u8, 255u8] }, Rgba<u8> { field0: [192u8, 150u8, 136u8, 255u8] }, Rgba<u8> { field0: [205u8, 157u8, 141u8, 255u8] }, Rgba<u8> { field0: [218u8, 164u8, 146u8, 255u8] }, Rgba<u8> { field0: [231u8, 171u8, 151u8, 255u8] }, Rgba<u8> { field0: [244u8, 178u8, 156u8, 255u8] }, Rgba<u8> { field0: [1u8, 185u8, 161u8, 255u8] }, Rgba<u8> { field0: [14u8, 192u8, 166u8, 255u8] }, Rgba<u8> { field0: [27u8, 199u8, 171u8, 255u8] }, Rgba<u8> { field0: [40u8, 206u8, 176u8, 255u8] }], width: 0, height: 1 }
+}
+
+test "tuple image invert" {
+    let img = base_image()
+    baport.invert<Rgba<u8>, TestImage>(mut img)
+    assert img.data[0].field0[0] == 255u8
+    assert img.data[0].field0[1] == 255u8
+    assert img.data[0].field0[2] == 255u8
+    assert img.data[0].field0[3] == 255u8
+    assert img.data[1].field0[0] == 242u8
+    assert img.data[1].field0[1] == 248u8
+    assert img.data[1].field0[2] == 250u8
+    assert img.data[1].field0[3] == 255u8
+    assert img.data[2].field0[0] == 229u8
+    assert img.data[2].field0[1] == 241u8
+    assert img.data[2].field0[2] == 245u8
+    assert img.data[2].field0[3] == 255u8
+    assert img.data[3].field0[0] == 216u8
+    assert img.data[3].field0[1] == 234u8
+    assert img.data[3].field0[2] == 240u8
+    assert img.data[3].field0[3] == 255u8
+    assert img.data[4].field0[0] == 203u8
+    assert img.data[4].field0[1] == 227u8
+    assert img.data[4].field0[2] == 235u8
+    assert img.data[4].field0[3] == 255u8
+    assert img.data[5].field0[0] == 190u8
+    assert img.data[5].field0[1] == 220u8
+    assert img.data[5].field0[2] == 230u8
+    assert img.data[5].field0[3] == 255u8
+    assert img.data[6].field0[0] == 177u8
+    assert img.data[6].field0[1] == 213u8
+    assert img.data[6].field0[2] == 225u8
+    assert img.data[6].field0[3] == 255u8
+    assert img.data[7].field0[0] == 164u8
+    assert img.data[7].field0[1] == 206u8
+    assert img.data[7].field0[2] == 220u8
+    assert img.data[7].field0[3] == 255u8
+    assert img.data[8].field0[0] == 151u8
+    assert img.data[8].field0[1] == 199u8
+    assert img.data[8].field0[2] == 215u8
+    assert img.data[8].field0[3] == 255u8
+    assert img.data[9].field0[0] == 138u8
+    assert img.data[9].field0[1] == 192u8
+    assert img.data[9].field0[2] == 210u8
+    assert img.data[9].field0[3] == 255u8
+    assert img.data[10].field0[0] == 125u8
+    assert img.data[10].field0[1] == 185u8
+    assert img.data[10].field0[2] == 205u8
+    assert img.data[10].field0[3] == 255u8
+    assert img.data[11].field0[0] == 112u8
+    assert img.data[11].field0[1] == 178u8
+    assert img.data[11].field0[2] == 200u8
+    assert img.data[11].field0[3] == 255u8
+    assert img.data[12].field0[0] == 99u8
+    assert img.data[12].field0[1] == 171u8
+    assert img.data[12].field0[2] == 195u8
+    assert img.data[12].field0[3] == 255u8
+    assert img.data[13].field0[0] == 86u8
+    assert img.data[13].field0[1] == 164u8
+    assert img.data[13].field0[2] == 190u8
+    assert img.data[13].field0[3] == 255u8
+    assert img.data[14].field0[0] == 73u8
+    assert img.data[14].field0[1] == 157u8
+    assert img.data[14].field0[2] == 185u8
+    assert img.data[14].field0[3] == 255u8
+    assert img.data[15].field0[0] == 60u8
+    assert img.data[15].field0[1] == 150u8
+    assert img.data[15].field0[2] == 180u8
+    assert img.data[15].field0[3] == 255u8
+}
+
+test "tuple image flip horizontal" {
+    let img = base_image()
+    baport.flip_horizontal_in_place<Rgba<u8>, TestImage>(mut img)
+    assert img.data[0].field0[0] == 39u8
+    assert img.data[0].field0[1] == 21u8
+    assert img.data[0].field0[2] == 15u8
+    assert img.data[0].field0[3] == 255u8
+    assert img.data[1].field0[0] == 26u8
+    assert img.data[1].field0[1] == 14u8
+    assert img.data[1].field0[2] == 10u8
+    assert img.data[1].field0[3] == 255u8
+    assert img.data[2].field0[0] == 13u8
+    assert img.data[2].field0[1] == 7u8
+    assert img.data[2].field0[2] == 5u8
+    assert img.data[2].field0[3] == 255u8
+    assert img.data[3].field0[0] == 0u8
+    assert img.data[3].field0[1] == 0u8
+    assert img.data[3].field0[2] == 0u8
+    assert img.data[3].field0[3] == 255u8
+    assert img.data[4].field0[0] == 91u8
+    assert img.data[4].field0[1] == 49u8
+    assert img.data[4].field0[2] == 35u8
+    assert img.data[4].field0[3] == 255u8
+    assert img.data[5].field0[0] == 78u8
+    assert img.data[5].field0[1] == 42u8
+    assert img.data[5].field0[2] == 30u8
+    assert img.data[5].field0[3] == 255u8
+    assert img.data[6].field0[0] == 65u8
+    assert img.data[6].field0[1] == 35u8
+    assert img.data[6].field0[2] == 25u8
+    assert img.data[6].field0[3] == 255u8
+    assert img.data[7].field0[0] == 52u8
+    assert img.data[7].field0[1] == 28u8
+    assert img.data[7].field0[2] == 20u8
+    assert img.data[7].field0[3] == 255u8
+    assert img.data[8].field0[0] == 143u8
+    assert img.data[8].field0[1] == 77u8
+    assert img.data[8].field0[2] == 55u8
+    assert img.data[8].field0[3] == 255u8
+    assert img.data[9].field0[0] == 130u8
+    assert img.data[9].field0[1] == 70u8
+    assert img.data[9].field0[2] == 50u8
+    assert img.data[9].field0[3] == 255u8
+    assert img.data[10].field0[0] == 117u8
+    assert img.data[10].field0[1] == 63u8
+    assert img.data[10].field0[2] == 45u8
+    assert img.data[10].field0[3] == 255u8
+    assert img.data[11].field0[0] == 104u8
+    assert img.data[11].field0[1] == 56u8
+    assert img.data[11].field0[2] == 40u8
+    assert img.data[11].field0[3] == 255u8
+    assert img.data[12].field0[0] == 195u8
+    assert img.data[12].field0[1] == 105u8
+    assert img.data[12].field0[2] == 75u8
+    assert img.data[12].field0[3] == 255u8
+    assert img.data[13].field0[0] == 182u8
+    assert img.data[13].field0[1] == 98u8
+    assert img.data[13].field0[2] == 70u8
+    assert img.data[13].field0[3] == 255u8
+    assert img.data[14].field0[0] == 169u8
+    assert img.data[14].field0[1] == 91u8
+    assert img.data[14].field0[2] == 65u8
+    assert img.data[14].field0[3] == 255u8
+    assert img.data[15].field0[0] == 156u8
+    assert img.data[15].field0[1] == 84u8
+    assert img.data[15].field0[2] == 60u8
+    assert img.data[15].field0[3] == 255u8
+}
+
+test "tuple image flip vertical" {
+    let img = base_image()
+    baport.flip_vertical_in_place<Rgba<u8>, TestImage>(mut img)
+    assert img.data[0].field0[0] == 156u8
+    assert img.data[0].field0[1] == 84u8
+    assert img.data[0].field0[2] == 60u8
+    assert img.data[0].field0[3] == 255u8
+    assert img.data[1].field0[0] == 169u8
+    assert img.data[1].field0[1] == 91u8
+    assert img.data[1].field0[2] == 65u8
+    assert img.data[1].field0[3] == 255u8
+    assert img.data[2].field0[0] == 182u8
+    assert img.data[2].field0[1] == 98u8
+    assert img.data[2].field0[2] == 70u8
+    assert img.data[2].field0[3] == 255u8
+    assert img.data[3].field0[0] == 195u8
+    assert img.data[3].field0[1] == 105u8
+    assert img.data[3].field0[2] == 75u8
+    assert img.data[3].field0[3] == 255u8
+    assert img.data[4].field0[0] == 104u8
+    assert img.data[4].field0[1] == 56u8
+    assert img.data[4].field0[2] == 40u8
+    assert img.data[4].field0[3] == 255u8
+    assert img.data[5].field0[0] == 117u8
+    assert img.data[5].field0[1] == 63u8
+    assert img.data[5].field0[2] == 45u8
+    assert img.data[5].field0[3] == 255u8
+    assert img.data[6].field0[0] == 130u8
+    assert img.data[6].field0[1] == 70u8
+    assert img.data[6].field0[2] == 50u8
+    assert img.data[6].field0[3] == 255u8
+    assert img.data[7].field0[0] == 143u8
+    assert img.data[7].field0[1] == 77u8
+    assert img.data[7].field0[2] == 55u8
+    assert img.data[7].field0[3] == 255u8
+    assert img.data[8].field0[0] == 52u8
+    assert img.data[8].field0[1] == 28u8
+    assert img.data[8].field0[2] == 20u8
+    assert img.data[8].field0[3] == 255u8
+    assert img.data[9].field0[0] == 65u8
+    assert img.data[9].field0[1] == 35u8
+    assert img.data[9].field0[2] == 25u8
+    assert img.data[9].field0[3] == 255u8
+    assert img.data[10].field0[0] == 78u8
+    assert img.data[10].field0[1] == 42u8
+    assert img.data[10].field0[2] == 30u8
+    assert img.data[10].field0[3] == 255u8
+    assert img.data[11].field0[0] == 91u8
+    assert img.data[11].field0[1] == 49u8
+    assert img.data[11].field0[2] == 35u8
+    assert img.data[11].field0[3] == 255u8
+    assert img.data[12].field0[0] == 0u8
+    assert img.data[12].field0[1] == 0u8
+    assert img.data[12].field0[2] == 0u8
+    assert img.data[12].field0[3] == 255u8
+    assert img.data[13].field0[0] == 13u8
+    assert img.data[13].field0[1] == 7u8
+    assert img.data[13].field0[2] == 5u8
+    assert img.data[13].field0[3] == 255u8
+    assert img.data[14].field0[0] == 26u8
+    assert img.data[14].field0[1] == 14u8
+    assert img.data[14].field0[2] == 10u8
+    assert img.data[14].field0[3] == 255u8
+    assert img.data[15].field0[0] == 39u8
+    assert img.data[15].field0[1] == 21u8
+    assert img.data[15].field0[2] == 15u8
+    assert img.data[15].field0[3] == 255u8
+}
+
+test "tuple image rotate 180" {
+    let img = base_image()
+    baport.rotate180_in_place<Rgba<u8>, TestImage>(mut img)
+    assert img.data[0].field0[0] == 195u8
+    assert img.data[0].field0[1] == 105u8
+    assert img.data[0].field0[2] == 75u8
+    assert img.data[0].field0[3] == 255u8
+    assert img.data[1].field0[0] == 182u8
+    assert img.data[1].field0[1] == 98u8
+    assert img.data[1].field0[2] == 70u8
+    assert img.data[1].field0[3] == 255u8
+    assert img.data[2].field0[0] == 169u8
+    assert img.data[2].field0[1] == 91u8
+    assert img.data[2].field0[2] == 65u8
+    assert img.data[2].field0[3] == 255u8
+    assert img.data[3].field0[0] == 156u8
+    assert img.data[3].field0[1] == 84u8
+    assert img.data[3].field0[2] == 60u8
+    assert img.data[3].field0[3] == 255u8
+    assert img.data[4].field0[0] == 143u8
+    assert img.data[4].field0[1] == 77u8
+    assert img.data[4].field0[2] == 55u8
+    assert img.data[4].field0[3] == 255u8
+    assert img.data[5].field0[0] == 130u8
+    assert img.data[5].field0[1] == 70u8
+    assert img.data[5].field0[2] == 50u8
+    assert img.data[5].field0[3] == 255u8
+    assert img.data[6].field0[0] == 117u8
+    assert img.data[6].field0[1] == 63u8
+    assert img.data[6].field0[2] == 45u8
+    assert img.data[6].field0[3] == 255u8
+    assert img.data[7].field0[0] == 104u8
+    assert img.data[7].field0[1] == 56u8
+    assert img.data[7].field0[2] == 40u8
+    assert img.data[7].field0[3] == 255u8
+    assert img.data[8].field0[0] == 91u8
+    assert img.data[8].field0[1] == 49u8
+    assert img.data[8].field0[2] == 35u8
+    assert img.data[8].field0[3] == 255u8
+    assert img.data[9].field0[0] == 78u8
+    assert img.data[9].field0[1] == 42u8
+    assert img.data[9].field0[2] == 30u8
+    assert img.data[9].field0[3] == 255u8
+    assert img.data[10].field0[0] == 65u8
+    assert img.data[10].field0[1] == 35u8
+    assert img.data[10].field0[2] == 25u8
+    assert img.data[10].field0[3] == 255u8
+    assert img.data[11].field0[0] == 52u8
+    assert img.data[11].field0[1] == 28u8
+    assert img.data[11].field0[2] == 20u8
+    assert img.data[11].field0[3] == 255u8
+    assert img.data[12].field0[0] == 39u8
+    assert img.data[12].field0[1] == 21u8
+    assert img.data[12].field0[2] == 15u8
+    assert img.data[12].field0[3] == 255u8
+    assert img.data[13].field0[0] == 26u8
+    assert img.data[13].field0[1] == 14u8
+    assert img.data[13].field0[2] == 10u8
+    assert img.data[13].field0[3] == 255u8
+    assert img.data[14].field0[0] == 13u8
+    assert img.data[14].field0[1] == 7u8
+    assert img.data[14].field0[2] == 5u8
+    assert img.data[14].field0[3] == 255u8
+    assert img.data[15].field0[0] == 0u8
+    assert img.data[15].field0[1] == 0u8
+    assert img.data[15].field0[2] == 0u8
+    assert img.data[15].field0[3] == 255u8
+}
+
+test "tuple image replace" {
+    let img = base_image()
+    baport.replace<Rgba<u8>, TestImage, TestImage>(mut img, top_image(), 1, 1)
+    assert img.data[0].field0[0] == 0u8
+    assert img.data[0].field0[1] == 0u8
+    assert img.data[0].field0[2] == 0u8
+    assert img.data[0].field0[3] == 255u8
+    assert img.data[1].field0[0] == 13u8
+    assert img.data[1].field0[1] == 7u8
+    assert img.data[1].field0[2] == 5u8
+    assert img.data[1].field0[3] == 255u8
+    assert img.data[2].field0[0] == 26u8
+    assert img.data[2].field0[1] == 14u8
+    assert img.data[2].field0[2] == 10u8
+    assert img.data[2].field0[3] == 255u8
+    assert img.data[3].field0[0] == 39u8
+    assert img.data[3].field0[1] == 21u8
+    assert img.data[3].field0[2] == 15u8
+    assert img.data[3].field0[3] == 255u8
+    assert img.data[4].field0[0] == 52u8
+    assert img.data[4].field0[1] == 28u8
+    assert img.data[4].field0[2] == 20u8
+    assert img.data[4].field0[3] == 255u8
+    assert img.data[5].field0[0] == 101u8
+    assert img.data[5].field0[1] == 101u8
+    assert img.data[5].field0[2] == 101u8
+    assert img.data[5].field0[3] == 255u8
+    assert img.data[6].field0[0] == 114u8
+    assert img.data[6].field0[1] == 108u8
+    assert img.data[6].field0[2] == 106u8
+    assert img.data[6].field0[3] == 255u8
+    assert img.data[7].field0[0] == 127u8
+    assert img.data[7].field0[1] == 115u8
+    assert img.data[7].field0[2] == 111u8
+    assert img.data[7].field0[3] == 255u8
+    assert img.data[8].field0[0] == 104u8
+    assert img.data[8].field0[1] == 56u8
+    assert img.data[8].field0[2] == 40u8
+    assert img.data[8].field0[3] == 255u8
+    assert img.data[9].field0[0] == 153u8
+    assert img.data[9].field0[1] == 129u8
+    assert img.data[9].field0[2] == 121u8
+    assert img.data[9].field0[3] == 255u8
+    assert img.data[10].field0[0] == 166u8
+    assert img.data[10].field0[1] == 136u8
+    assert img.data[10].field0[2] == 126u8
+    assert img.data[10].field0[3] == 255u8
+    assert img.data[11].field0[0] == 179u8
+    assert img.data[11].field0[1] == 143u8
+    assert img.data[11].field0[2] == 131u8
+    assert img.data[11].field0[3] == 255u8
+    assert img.data[12].field0[0] == 156u8
+    assert img.data[12].field0[1] == 84u8
+    assert img.data[12].field0[2] == 60u8
+    assert img.data[12].field0[3] == 255u8
+    assert img.data[13].field0[0] == 205u8
+    assert img.data[13].field0[1] == 157u8
+    assert img.data[13].field0[2] == 141u8
+    assert img.data[13].field0[3] == 255u8
+    assert img.data[14].field0[0] == 218u8
+    assert img.data[14].field0[1] == 164u8
+    assert img.data[14].field0[2] == 146u8
+    assert img.data[14].field0[3] == 255u8
+    assert img.data[15].field0[0] == 231u8
+    assert img.data[15].field0[1] == 171u8
+    assert img.data[15].field0[2] == 151u8
+    assert img.data[15].field0[3] == 255u8
+}
+
+test "tuple image overlay" {
+    let img = base_image()
+    baport.overlay<Rgba<u8>, TestImage, TestImage>(mut img, top_image(), 1, 1)
+    assert img.data[0].field0[0] == 0u8
+    assert img.data[0].field0[1] == 0u8
+    assert img.data[0].field0[2] == 0u8
+    assert img.data[0].field0[3] == 255u8
+    assert img.data[1].field0[0] == 13u8
+    assert img.data[1].field0[1] == 7u8
+    assert img.data[1].field0[2] == 5u8
+    assert img.data[1].field0[3] == 255u8
+    assert img.data[2].field0[0] == 26u8
+    assert img.data[2].field0[1] == 14u8
+    assert img.data[2].field0[2] == 10u8
+    assert img.data[2].field0[3] == 255u8
+    assert img.data[3].field0[0] == 39u8
+    assert img.data[3].field0[1] == 21u8
+    assert img.data[3].field0[2] == 15u8
+    assert img.data[3].field0[3] == 255u8
+    assert img.data[4].field0[0] == 52u8
+    assert img.data[4].field0[1] == 28u8
+    assert img.data[4].field0[2] == 20u8
+    assert img.data[4].field0[3] == 255u8
+    assert img.data[5].field0[0] == 101u8
+    assert img.data[5].field0[1] == 101u8
+    assert img.data[5].field0[2] == 101u8
+    assert img.data[5].field0[3] == 255u8
+    assert img.data[6].field0[0] == 114u8
+    assert img.data[6].field0[1] == 108u8
+    assert img.data[6].field0[2] == 106u8
+    assert img.data[6].field0[3] == 255u8
+    assert img.data[7].field0[0] == 127u8
+    assert img.data[7].field0[1] == 115u8
+    assert img.data[7].field0[2] == 111u8
+    assert img.data[7].field0[3] == 255u8
+    assert img.data[8].field0[0] == 104u8
+    assert img.data[8].field0[1] == 56u8
+    assert img.data[8].field0[2] == 40u8
+    assert img.data[8].field0[3] == 255u8
+    assert img.data[9].field0[0] == 153u8
+    assert img.data[9].field0[1] == 129u8
+    assert img.data[9].field0[2] == 121u8
+    assert img.data[9].field0[3] == 255u8
+    assert img.data[10].field0[0] == 166u8
+    assert img.data[10].field0[1] == 136u8
+    assert img.data[10].field0[2] == 126u8
+    assert img.data[10].field0[3] == 255u8
+    assert img.data[11].field0[0] == 179u8
+    assert img.data[11].field0[1] == 143u8
+    assert img.data[11].field0[2] == 131u8
+    assert img.data[11].field0[3] == 255u8
+    assert img.data[12].field0[0] == 156u8
+    assert img.data[12].field0[1] == 84u8
+    assert img.data[12].field0[2] == 60u8
+    assert img.data[12].field0[3] == 255u8
+    assert img.data[13].field0[0] == 205u8
+    assert img.data[13].field0[1] == 157u8
+    assert img.data[13].field0[2] == 141u8
+    assert img.data[13].field0[3] == 255u8
+    assert img.data[14].field0[0] == 218u8
+    assert img.data[14].field0[1] == 164u8
+    assert img.data[14].field0[2] == 146u8
+    assert img.data[14].field0[3] == 255u8
+    assert img.data[15].field0[0] == 231u8
+    assert img.data[15].field0[1] == 171u8
+    assert img.data[15].field0[2] == 151u8
+    assert img.data[15].field0[3] == 255u8
+}
+
+test "tuple image tile" {
+    let img = base_image()
+    baport.tile<Rgba<u8>, TestImage, TestImage>(mut img, tile_top_image())
+    assert img.data[0].field0[0] == 101u8
+    assert img.data[0].field0[1] == 101u8
+    assert img.data[0].field0[2] == 101u8
+    assert img.data[0].field0[3] == 255u8
+    assert img.data[1].field0[0] == 114u8
+    assert img.data[1].field0[1] == 108u8
+    assert img.data[1].field0[2] == 106u8
+    assert img.data[1].field0[3] == 255u8
+    assert img.data[2].field0[0] == 101u8
+    assert img.data[2].field0[1] == 101u8
+    assert img.data[2].field0[2] == 101u8
+    assert img.data[2].field0[3] == 255u8
+    assert img.data[3].field0[0] == 114u8
+    assert img.data[3].field0[1] == 108u8
+    assert img.data[3].field0[2] == 106u8
+    assert img.data[3].field0[3] == 255u8
+    assert img.data[4].field0[0] == 127u8
+    assert img.data[4].field0[1] == 115u8
+    assert img.data[4].field0[2] == 111u8
+    assert img.data[4].field0[3] == 255u8
+    assert img.data[5].field0[0] == 140u8
+    assert img.data[5].field0[1] == 122u8
+    assert img.data[5].field0[2] == 116u8
+    assert img.data[5].field0[3] == 255u8
+    assert img.data[6].field0[0] == 127u8
+    assert img.data[6].field0[1] == 115u8
+    assert img.data[6].field0[2] == 111u8
+    assert img.data[6].field0[3] == 255u8
+    assert img.data[7].field0[0] == 140u8
+    assert img.data[7].field0[1] == 122u8
+    assert img.data[7].field0[2] == 116u8
+    assert img.data[7].field0[3] == 255u8
+    assert img.data[8].field0[0] == 101u8
+    assert img.data[8].field0[1] == 101u8
+    assert img.data[8].field0[2] == 101u8
+    assert img.data[8].field0[3] == 255u8
+    assert img.data[9].field0[0] == 114u8
+    assert img.data[9].field0[1] == 108u8
+    assert img.data[9].field0[2] == 106u8
+    assert img.data[9].field0[3] == 255u8
+    assert img.data[10].field0[0] == 101u8
+    assert img.data[10].field0[1] == 101u8
+    assert img.data[10].field0[2] == 101u8
+    assert img.data[10].field0[3] == 255u8
+    assert img.data[11].field0[0] == 114u8
+    assert img.data[11].field0[1] == 108u8
+    assert img.data[11].field0[2] == 106u8
+    assert img.data[11].field0[3] == 255u8
+    assert img.data[12].field0[0] == 127u8
+    assert img.data[12].field0[1] == 115u8
+    assert img.data[12].field0[2] == 111u8
+    assert img.data[12].field0[3] == 255u8
+    assert img.data[13].field0[0] == 140u8
+    assert img.data[13].field0[1] == 122u8
+    assert img.data[13].field0[2] == 116u8
+    assert img.data[13].field0[3] == 255u8
+    assert img.data[14].field0[0] == 127u8
+    assert img.data[14].field0[1] == 115u8
+    assert img.data[14].field0[2] == 111u8
+    assert img.data[14].field0[3] == 255u8
+    assert img.data[15].field0[0] == 140u8
+    assert img.data[15].field0[1] == 122u8
+    assert img.data[15].field0[2] == 116u8
+    assert img.data[15].field0[3] == 255u8
+}
+
+test "tuple image copy within overlapping" {
+    let img = base_image()
+    assert baport.copy_within_2<Rgba<u8>, TestImage>(mut img, Rect { x: 0u32, y: 0u32, width: 3u32, height: 3u32 }, 1u32, 1u32)
+    assert img.data[0].field0[0] == 0u8
+    assert img.data[0].field0[1] == 0u8
+    assert img.data[0].field0[2] == 0u8
+    assert img.data[0].field0[3] == 255u8
+    assert img.data[1].field0[0] == 13u8
+    assert img.data[1].field0[1] == 7u8
+    assert img.data[1].field0[2] == 5u8
+    assert img.data[1].field0[3] == 255u8
+    assert img.data[2].field0[0] == 26u8
+    assert img.data[2].field0[1] == 14u8
+    assert img.data[2].field0[2] == 10u8
+    assert img.data[2].field0[3] == 255u8
+    assert img.data[3].field0[0] == 39u8
+    assert img.data[3].field0[1] == 21u8
+    assert img.data[3].field0[2] == 15u8
+    assert img.data[3].field0[3] == 255u8
+    assert img.data[4].field0[0] == 52u8
+    assert img.data[4].field0[1] == 28u8
+    assert img.data[4].field0[2] == 20u8
+    assert img.data[4].field0[3] == 255u8
+    assert img.data[5].field0[0] == 0u8
+    assert img.data[5].field0[1] == 0u8
+    assert img.data[5].field0[2] == 0u8
+    assert img.data[5].field0[3] == 255u8
+    assert img.data[6].field0[0] == 13u8
+    assert img.data[6].field0[1] == 7u8
+    assert img.data[6].field0[2] == 5u8
+    assert img.data[6].field0[3] == 255u8
+    assert img.data[7].field0[0] == 26u8
+    assert img.data[7].field0[1] == 14u8
+    assert img.data[7].field0[2] == 10u8
+    assert img.data[7].field0[3] == 255u8
+    assert img.data[8].field0[0] == 104u8
+    assert img.data[8].field0[1] == 56u8
+    assert img.data[8].field0[2] == 40u8
+    assert img.data[8].field0[3] == 255u8
+    assert img.data[9].field0[0] == 52u8
+    assert img.data[9].field0[1] == 28u8
+    assert img.data[9].field0[2] == 20u8
+    assert img.data[9].field0[3] == 255u8
+    assert img.data[10].field0[0] == 65u8
+    assert img.data[10].field0[1] == 35u8
+    assert img.data[10].field0[2] == 25u8
+    assert img.data[10].field0[3] == 255u8
+    assert img.data[11].field0[0] == 78u8
+    assert img.data[11].field0[1] == 42u8
+    assert img.data[11].field0[2] == 30u8
+    assert img.data[11].field0[3] == 255u8
+    assert img.data[12].field0[0] == 156u8
+    assert img.data[12].field0[1] == 84u8
+    assert img.data[12].field0[2] == 60u8
+    assert img.data[12].field0[3] == 255u8
+    assert img.data[13].field0[0] == 104u8
+    assert img.data[13].field0[1] == 56u8
+    assert img.data[13].field0[2] == 40u8
+    assert img.data[13].field0[3] == 255u8
+    assert img.data[14].field0[0] == 117u8
+    assert img.data[14].field0[1] == 63u8
+    assert img.data[14].field0[2] == 45u8
+    assert img.data[14].field0[3] == 255u8
+    assert img.data[15].field0[0] == 130u8
+    assert img.data[15].field0[1] == 70u8
+    assert img.data[15].field0[2] == 50u8
+    assert img.data[15].field0[3] == 255u8
+}
+
+test "tuple image copy within too wide" {
+    let img = base_image()
+    assert !baport.copy_within_2<Rgba<u8>, TestImage>(mut img, Rect { x: 0u32, y: 0u32, width: 4u32, height: 1u32 }, 1u32, 0u32)
+    assert img.data[0].field0[0] == 0u8
+    assert img.data[0].field0[1] == 0u8
+    assert img.data[0].field0[2] == 0u8
+    assert img.data[0].field0[3] == 255u8
+    assert img.data[1].field0[0] == 13u8
+    assert img.data[1].field0[1] == 7u8
+    assert img.data[1].field0[2] == 5u8
+    assert img.data[1].field0[3] == 255u8
+    assert img.data[2].field0[0] == 26u8
+    assert img.data[2].field0[1] == 14u8
+    assert img.data[2].field0[2] == 10u8
+    assert img.data[2].field0[3] == 255u8
+    assert img.data[3].field0[0] == 39u8
+    assert img.data[3].field0[1] == 21u8
+    assert img.data[3].field0[2] == 15u8
+    assert img.data[3].field0[3] == 255u8
+    assert img.data[4].field0[0] == 52u8
+    assert img.data[4].field0[1] == 28u8
+    assert img.data[4].field0[2] == 20u8
+    assert img.data[4].field0[3] == 255u8
+    assert img.data[5].field0[0] == 65u8
+    assert img.data[5].field0[1] == 35u8
+    assert img.data[5].field0[2] == 25u8
+    assert img.data[5].field0[3] == 255u8
+    assert img.data[6].field0[0] == 78u8
+    assert img.data[6].field0[1] == 42u8
+    assert img.data[6].field0[2] == 30u8
+    assert img.data[6].field0[3] == 255u8
+    assert img.data[7].field0[0] == 91u8
+    assert img.data[7].field0[1] == 49u8
+    assert img.data[7].field0[2] == 35u8
+    assert img.data[7].field0[3] == 255u8
+    assert img.data[8].field0[0] == 104u8
+    assert img.data[8].field0[1] == 56u8
+    assert img.data[8].field0[2] == 40u8
+    assert img.data[8].field0[3] == 255u8
+    assert img.data[9].field0[0] == 117u8
+    assert img.data[9].field0[1] == 63u8
+    assert img.data[9].field0[2] == 45u8
+    assert img.data[9].field0[3] == 255u8
+    assert img.data[10].field0[0] == 130u8
+    assert img.data[10].field0[1] == 70u8
+    assert img.data[10].field0[2] == 50u8
+    assert img.data[10].field0[3] == 255u8
+    assert img.data[11].field0[0] == 143u8
+    assert img.data[11].field0[1] == 77u8
+    assert img.data[11].field0[2] == 55u8
+    assert img.data[11].field0[3] == 255u8
+    assert img.data[12].field0[0] == 156u8
+    assert img.data[12].field0[1] == 84u8
+    assert img.data[12].field0[2] == 60u8
+    assert img.data[12].field0[3] == 255u8
+    assert img.data[13].field0[0] == 169u8
+    assert img.data[13].field0[1] == 91u8
+    assert img.data[13].field0[2] == 65u8
+    assert img.data[13].field0[3] == 255u8
+    assert img.data[14].field0[0] == 182u8
+    assert img.data[14].field0[1] == 98u8
+    assert img.data[14].field0[2] == 70u8
+    assert img.data[14].field0[3] == 255u8
+    assert img.data[15].field0[0] == 195u8
+    assert img.data[15].field0[1] == 105u8
+    assert img.data[15].field0[2] == 75u8
+    assert img.data[15].field0[3] == 255u8
+}
+
+fn png_info(color: Ext_png__ColorType, depth: Ext_png__BitDepth) -> Ext_png__Info {
+    Ext_png__Info {
+        width: 1u32,
+        height: 1u32,
+        bit_depth: depth,
+        color_type: color,
+        interlaced: false,
+        sbit: Option<Vec<u8>>.None,
+        trns: Option<Vec<u8>>.None,
+        pixel_dims: Option<Ext_png__PixelDimensions>.None,
+        palette: Option<Vec<u8>>.None,
+        gama_chunk: Option<Ext_png__ScaledFloat>.None,
+        chrm_chunk: Option<Ext_png__SourceChromaticities>.None,
+        bkgd: Option<Vec<u8>>.None,
+        frame_control: Option<Ext_png__FrameControl>.None,
+        animation_control: Option<Ext_png__AnimationControl>.None,
+        source_gamma: Option<Ext_png__ScaledFloat>.None,
+        source_chromaticities: Option<Ext_png__SourceChromaticities>.None,
+        srgb: Option<Ext_png__SrgbRenderingIntent>.None,
+        icc_profile: Option<Vec<u8>>.None,
+        coding_independent_code_points: Option<Ext_png__CodingIndependentCodePoints>.None,
+        mastering_display_color_volume: Option<Ext_png__MasteringDisplayColorVolume>.None,
+        content_light_level: Option<Ext_png__ContentLightLevelInfo>.None,
+        exif_metadata: Option<Vec<u8>>.None,
+        uncompressed_latin1_text: [],
+        compressed_latin1_text: [],
+        utf8_text: []
+    }
+}
+
+test "png color info Grayscale One" {
+    let info = png_info(Ext_png__ColorType.Grayscale, Ext_png__BitDepth.One)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .L1 => {},
+        _ => assert false
+    }
+}
+test "png color info Grayscale Two" {
+    let info = png_info(Ext_png__ColorType.Grayscale, Ext_png__BitDepth.Two)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .L2 => {},
+        _ => assert false
+    }
+}
+test "png color info Grayscale Four" {
+    let info = png_info(Ext_png__ColorType.Grayscale, Ext_png__BitDepth.Four)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .L4 => {},
+        _ => assert false
+    }
+}
+test "png color info Grayscale Eight" {
+    let info = png_info(Ext_png__ColorType.Grayscale, Ext_png__BitDepth.Eight)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .L8 => {},
+        _ => assert false
+    }
+}
+test "png color info Grayscale Sixteen" {
+    let info = png_info(Ext_png__ColorType.Grayscale, Ext_png__BitDepth.Sixteen)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .L16 => {},
+        _ => assert false
+    }
+}
+test "png color info GrayscaleAlpha One" {
+    let info = png_info(Ext_png__ColorType.GrayscaleAlpha, Ext_png__BitDepth.One)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .La1 => {},
+        _ => assert false
+    }
+}
+test "png color info GrayscaleAlpha Two" {
+    let info = png_info(Ext_png__ColorType.GrayscaleAlpha, Ext_png__BitDepth.Two)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .La2 => {},
+        _ => assert false
+    }
+}
+test "png color info GrayscaleAlpha Four" {
+    let info = png_info(Ext_png__ColorType.GrayscaleAlpha, Ext_png__BitDepth.Four)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .La4 => {},
+        _ => assert false
+    }
+}
+test "png color info GrayscaleAlpha Eight" {
+    let info = png_info(Ext_png__ColorType.GrayscaleAlpha, Ext_png__BitDepth.Eight)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .La8 => {},
+        _ => assert false
+    }
+}
+test "png color info GrayscaleAlpha Sixteen" {
+    let info = png_info(Ext_png__ColorType.GrayscaleAlpha, Ext_png__BitDepth.Sixteen)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .La16 => {},
+        _ => assert false
+    }
+}
+test "png color info Rgb One" {
+    let info = png_info(Ext_png__ColorType.Rgb, Ext_png__BitDepth.One)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Rgb1 => {},
+        _ => assert false
+    }
+}
+test "png color info Rgb Two" {
+    let info = png_info(Ext_png__ColorType.Rgb, Ext_png__BitDepth.Two)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Rgb2 => {},
+        _ => assert false
+    }
+}
+test "png color info Rgb Four" {
+    let info = png_info(Ext_png__ColorType.Rgb, Ext_png__BitDepth.Four)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Rgb4 => {},
+        _ => assert false
+    }
+}
+test "png color info Rgb Eight" {
+    let info = png_info(Ext_png__ColorType.Rgb, Ext_png__BitDepth.Eight)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Rgb8 => {},
+        _ => assert false
+    }
+}
+test "png color info Rgb Sixteen" {
+    let info = png_info(Ext_png__ColorType.Rgb, Ext_png__BitDepth.Sixteen)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Rgb16 => {},
+        _ => assert false
+    }
+}
+test "png color info Rgba One" {
+    let info = png_info(Ext_png__ColorType.Rgba, Ext_png__BitDepth.One)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Rgba1 => {},
+        _ => assert false
+    }
+}
+test "png color info Rgba Two" {
+    let info = png_info(Ext_png__ColorType.Rgba, Ext_png__BitDepth.Two)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Rgba2 => {},
+        _ => assert false
+    }
+}
+test "png color info Rgba Four" {
+    let info = png_info(Ext_png__ColorType.Rgba, Ext_png__BitDepth.Four)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Rgba4 => {},
+        _ => assert false
+    }
+}
+test "png color info Rgba Eight" {
+    let info = png_info(Ext_png__ColorType.Rgba, Ext_png__BitDepth.Eight)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Rgba8 => {},
+        _ => assert false
+    }
+}
+test "png color info Rgba Sixteen" {
+    let info = png_info(Ext_png__ColorType.Rgba, Ext_png__BitDepth.Sixteen)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Rgba16 => {},
+        _ => assert false
+    }
+}
+test "png color info Indexed One" {
+    let info = png_info(Ext_png__ColorType.Indexed, Ext_png__BitDepth.One)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Unknown { field0: n } => assert n == 1u8,
+        _ => assert false
+    }
+}
+test "png color info Indexed Two" {
+    let info = png_info(Ext_png__ColorType.Indexed, Ext_png__BitDepth.Two)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Unknown { field0: n } => assert n == 2u8,
+        _ => assert false
+    }
+}
+test "png color info Indexed Four" {
+    let info = png_info(Ext_png__ColorType.Indexed, Ext_png__BitDepth.Four)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Unknown { field0: n } => assert n == 4u8,
+        _ => assert false
+    }
+}
+test "png color info Indexed Eight" {
+    let info = png_info(Ext_png__ColorType.Indexed, Ext_png__BitDepth.Eight)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Unknown { field0: n } => assert n == 8u8,
+        _ => assert false
+    }
+}
+test "png color info Indexed Sixteen" {
+    let info = png_info(Ext_png__ColorType.Indexed, Ext_png__BitDepth.Sixteen)
+    match baport.codecs__png__PngDecoder_R__color_type_info<u8>(info) {
+        .Unknown { field0: n } => assert n == 16u8,
+        _ => assert false
+    }
+}

@@ -236,9 +236,15 @@ pub fn itertools_constructor_defaults() {
     use itertools::Itertools;
 
     println!("@derive(Copy)\npub struct TestIter {{ values: [i32; 4], at: u32 }}");
+    println!("@derive(Copy)\npub struct ResultTestIter {{ values: [i32; 4], at: u32 }}");
+    println!("@derive(Copy)\npub struct OptionTestIter {{ values: [i32; 4], at: u32 }}");
+    println!("@derive(Copy)\npub struct PairTestIter {{ values: [i32; 4], at: u32 }}");
     println!("@derive(Copy)\npub struct TestClosure {{ add: i32 }}");
     println!("@derive(Copy)\npub struct TestHasher {{ seed: u64 }}");
-    println!("impl BaTrait_Itertools for TestIter {{  }}");
+    println!("impl BaTrait_Itertools<i32> for TestIter {{  }}");
+    println!("impl BaTrait_Itertools<std.Result<i32, bool>> for ResultTestIter {{  }}");
+    println!("impl BaTrait_Itertools<Option<i32>> for OptionTestIter {{  }}");
+    println!("impl BaTrait_Itertools<(i32, i32)> for PairTestIter {{  }}");
     println!("impl BaTrait_tuple_impl_HomogeneousTuple for (i32, i32) {{  }}");
     println!(
         "impl BaTrait_tuple_impl_TupleCollect<i32, [Option<i32>; 1]> for (i32, i32) {{ fn buffer_default() -> [Option<i32>; 1] {{ [Option<i32>.None] }} }}"
@@ -313,26 +319,38 @@ pub fn itertools_constructor_defaults() {
             "    let it{case} = TestIter {{ values: [{}, {}, {}, {}], at: 0 }}",
             values[0], values[1], values[2], values[3]
         );
+        println!(
+            "    let itr{case} = ResultTestIter {{ values: [{}, {}, {}, {}], at: 0 }}",
+            values[0], values[1], values[2], values[3]
+        );
+        println!(
+            "    let ito{case} = OptionTestIter {{ values: [{}, {}, {}, {}], at: 0 }}",
+            values[0], values[1], values[2], values[3]
+        );
+        println!(
+            "    let itp{case} = PairTestIter {{ values: [{}, {}, {}, {}], at: 0 }}",
+            values[0], values[1], values[2], values[3]
+        );
         println!("    let f{case} = TestClosure {{ add: {add} }}");
         println!("    let h{case} = TestHasher {{ seed: {seed} }}");
         for (name, call) in [
             (
                 "batching",
-                format!("batching_2<TestIter, i32, TestClosure>(it{case}, f{case})"),
+                format!("batching_2<i32, TestIter, i32, TestClosure>(it{case}, f{case})"),
             ),
             (
                 "filter_ok",
-                format!("filter_ok_2<TestIter, TestClosure, i32, bool>(it{case}, f{case})"),
+                format!("filter_ok_2<std.Result<i32, bool>, ResultTestIter, TestClosure, i32, bool>(itr{case}, f{case})"),
             ),
             (
                 "filter_map_ok",
                 format!(
-                    "filter_map_ok_2<TestIter, TestClosure, i32, i32, bool>(it{case}, f{case})"
+                    "filter_map_ok_2<std.Result<i32, bool>, ResultTestIter, TestClosure, i32, i32, bool>(itr{case}, f{case})"
                 ),
             ),
             (
                 "take_while_inclusive",
-                format!("take_while_inclusive<TestIter, TestClosure>(it{case}, f{case})"),
+                format!("take_while_inclusive<i32, TestIter, TestClosure>(it{case}, f{case})"),
             ),
         ] {
             println!("    let {name}{case} = {call}");
@@ -346,18 +364,18 @@ pub fn itertools_constructor_defaults() {
                 println!("    assert {name}{case}.predicate.add == {add} && !{name}{case}.done");
             }
         }
-        println!("    let tw{case} = tuple_windows_2<TestIter, (i32, i32)>(it{case})");
+        println!("    let tw{case} = tuple_windows_2<(i32, i32), PairTestIter, (i32, i32)>(itp{case})");
         println!(
             "    assert tw{case}.iter.values[0] == {} && tw{case}.iter.at == 0 && tw{case}.last.is_none()",
             values[0]
         );
-        println!("    let ws{case} = while_some_2<TestIter, i32>(it{case})");
+        println!("    let ws{case} = while_some_2<Option<i32>, OptionTestIter, i32>(ito{case})");
         println!(
             "    assert ws{case}.iter.values[0] == {} && ws{case}.iter.at == 0",
             values[0]
         );
         println!(
-            "    let gm{case} = into_grouping_map_with_hasher<TestIter, i32, i32, TestHasher>(it{case}, h{case})"
+            "    let gm{case} = into_grouping_map_with_hasher<(i32, i32), PairTestIter, i32, i32, TestHasher>(itp{case}, h{case})"
         );
         println!(
             "    assert gm{case}.iter.values[0] == {} && gm{case}.iter.at == 0 && gm{case}.hash_builder.seed == {seed}",
@@ -863,9 +881,34 @@ pub fn image_trait_defaults() {
     println!("fn test_view_pixel(this: TestView, x: u32, y: u32) -> Rgba<u8> {{");
     println!("    Rgba<u8> {{ field0: [(x * 31u32 + y * 17u32).to_u8(), x.to_u8(), y.to_u8(), 255u8] }}");
     println!("}}");
+    println!("fn rgba_blend_channel(bg: u8, fg: u8, bg_alpha: f32, fg_alpha: f32, alpha: f32) -> u8 {{");
+    println!("    let out = (((fg.to_f32() / 255.0f32) * fg_alpha) + (((bg.to_f32() / 255.0f32) * bg_alpha) * (1.0f32 - fg_alpha))) / alpha");
+    println!("    ((out * 255.0f32) + 0.5f32).to_u8()");
+    println!("}}");
     println!("impl BaTrait_images_generic_image_GenericImageView<Rgba<u8>> for TestView {{");
     println!("    fn dimensions(this: Self) -> (u32, u32) {{ test_view_dimensions(this) }}");
-    println!("    fn get_pixel(this: Self, x: u32, y: u32) -> Rgba<u8> {{ test_view_pixel(this, x, y) }}\n}}");
+    println!("    fn width(this: Self) -> u32 {{ this.w }}");
+    println!("    fn height(this: Self) -> u32 {{ this.h }}");
+    println!("    fn get_pixel(this: Self, x: u32, y: u32) -> Rgba<u8> {{ test_view_pixel(this, x, y) }}");
+    println!("    fn pixel_invert(mut pixel: Rgba<u8>) -> () {{");
+    println!("        pixel.field0[0] = 255u8 - pixel.field0[0]");
+    println!("        pixel.field0[1] = 255u8 - pixel.field0[1]");
+    println!("        pixel.field0[2] = 255u8 - pixel.field0[2]");
+    println!("    }}");
+    println!("    fn pixel_blend(mut bottom: Rgba<u8>, top: Rgba<u8>) -> () {{");
+    println!("        if top.field0[3] == 0u8 {{");
+    println!("        }} else if top.field0[3] == 255u8 {{");
+    println!("            bottom = top");
+    println!("        }} else {{");
+    println!("            let bg_alpha = bottom.field0[3].to_f32() / 255.0f32");
+    println!("            let fg_alpha = top.field0[3].to_f32() / 255.0f32");
+    println!("            let alpha = (bg_alpha + fg_alpha) - (bg_alpha * fg_alpha)");
+    println!("            bottom.field0[0] = rgba_blend_channel(bottom.field0[0], top.field0[0], bg_alpha, fg_alpha, alpha)");
+    println!("            bottom.field0[1] = rgba_blend_channel(bottom.field0[1], top.field0[1], bg_alpha, fg_alpha, alpha)");
+    println!("            bottom.field0[2] = rgba_blend_channel(bottom.field0[2], top.field0[2], bg_alpha, fg_alpha, alpha)");
+    println!("            bottom.field0[3] = ((alpha * 255.0f32) + 0.5f32).to_u8()");
+    println!("        }}");
+    println!("    }}\n}}");
     println!("test \"generic image view default methods\" {{");
     for (case, (w, h)) in [(7, 5), (0, 4), (3, 0)].into_iter().enumerate() {
         let view = TestView { w, h };

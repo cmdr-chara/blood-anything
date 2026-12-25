@@ -3372,8 +3372,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if let ty::Ref(_, inner, mutability) = binding_ty.kind()
                     && !crate::types::mutable_view(self.tcx, binding_ty)
                     && (*mutability == hir::Mutability::Mut
-                        || !inner
-                            .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id)))
+                        || (!inner
+                            .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+                            && !self.program.types.cloneable_data(*inner)))
                 {
                     return Err("mutable pattern alias".into());
                 }
@@ -3409,11 +3410,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 Ok(name)
             }
-            PatKind::Tuple(fields, rest)
-                if fields.len() >= 2
-                    && rest.as_opt_usize().is_none()
-                    && self.plain_copy_data(self.check.pat_ty(pat)) =>
-            {
+            PatKind::Tuple(fields, rest) if fields.len() >= 2 && rest.as_opt_usize().is_none() => {
                 let fields = fields
                     .iter()
                     .map(|field| self.pattern(field))
@@ -3995,22 +3992,39 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     // independent aliases to those fields. Keeping each alias
                     // as the field place is exact; there is no temporary copy
                     // whose destruction or panic path could skip a writeback.
+                    // Match ergonomics reaches the same shape without an
+                    // explicit outer `&mut` pattern when the fields use
+                    // `ref mut` directly.
                     if local.els.is_none()
                         && let Some(init) = local.init
-                        && let PatKind::Ref(inner, ..) = local.pat.kind
-                        && let PatKind::Tuple(fields, rest) = inner.kind
-                        && rest.as_opt_usize().is_none()
-                        && fields.iter().all(|field| {
-                            matches!(
-                                field.kind,
-                                PatKind::Binding(hir::BindingMode::REF_MUT, _, _, None)
-                            )
+                        && let Some((fields, _)) = match local.pat.kind {
+                            PatKind::Ref(inner, ..) => match inner.kind {
+                                PatKind::Tuple(fields, rest) if rest.as_opt_usize().is_none() => {
+                                    Some((fields, false))
+                                }
+                                _ => None,
+                            },
+                            PatKind::Tuple(fields, rest) if rest.as_opt_usize().is_none() => {
+                                Some((fields, true))
+                            }
+                            _ => None,
+                        }
+                        && fields.iter().all(|field| match field.kind {
+                            PatKind::Binding(mode, key, _, None) => {
+                                mode == hir::BindingMode::REF_MUT
+                                    || matches!(
+                                        self.check.instantiate(self.check.node_type(key)).kind(),
+                                        ty::Ref(_, _, hir::Mutability::Mut)
+                                    )
+                            }
+                            _ => false,
                         })
-                        && matches!(
-                            self.check.expr_ty(init).kind(),
-                            ty::Ref(_, inner, hir::Mutability::Mut)
-                                if matches!(inner.kind(), ty::Tuple(..))
-                        )
+                        && (matches!(self.check.expr_ty(init).kind(), ty::Tuple(..))
+                            || matches!(
+                                self.check.expr_ty(init).kind(),
+                                ty::Ref(_, inner, hir::Mutability::Mut)
+                                    if matches!(inner.kind(), ty::Tuple(..))
+                            ))
                     {
                         let Some(place) = self.exclusive_place(init, &mut lines)? else {
                             return Err("mutable tuple pattern place".into());
@@ -6010,6 +6024,50 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     self.value(head)?
                 };
+                if !result
+                    && let [guarded, fallback] = arms
+                    && let Some(guard) = guarded.guard
+                    && !matches!(guard.kind, E::Let(_))
+                    && let PatKind::Binding(
+                        hir::BindingMode::NONE | hir::BindingMode::REF,
+                        key,
+                        _,
+                        None,
+                    ) = guarded.pat.kind
+                    && matches!(fallback.pat.kind, PatKind::Wild)
+                    && fallback.guard.is_none()
+                    && self.program.types.cloneable_data(self.check.expr_ty(head))
+                {
+                    // Blood match guards must be pure reads. A whole-value
+                    // binding always matches, so its guard can be evaluated in
+                    // an ordinary boolean local after the scrutinee and before
+                    // either arm. This keeps effectful comparisons in source
+                    // order without changing which arm body runs.
+                    let serial = guarded.pat.hir_id.local_id.as_u32();
+                    let subject_name = self.unique_local(format!("baGuardSubject{serial}"));
+                    let guard_name = self.unique_local(format!("baGuard{serial}"));
+                    let subject_ty = self.ty(self.check.expr_ty(head))?;
+                    let saved = self.bindings.insert(key, subject_name.clone());
+                    let lowered = (|| {
+                        let guard_value = self.expr(guard)?;
+                        let yes = self.direct_value(guarded.body)?;
+                        let no = self.direct_value(fallback.body)?;
+                        Ok::<_, String>(block(&[
+                            format!("let {subject_name}: {subject_ty} = {subject}"),
+                            format!("let {guard_name}: bool = {guard_value}"),
+                            format!("if {guard_name} {{ {yes} }} else {{ {no} }}"),
+                        ]))
+                    })();
+                    match saved {
+                        Some(previous) => {
+                            self.bindings.insert(key, previous);
+                        }
+                        None => {
+                            self.bindings.remove(&key);
+                        }
+                    }
+                    return lowered;
+                }
                 let mut cases = Vec::new();
                 for arm in arms {
                     let mut destructured_error = None;

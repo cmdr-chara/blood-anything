@@ -155,7 +155,7 @@ pub fn free(n: i32) -> i32 { n }
         self.assertIsNone(items["Wrapper_deref"]["todo"])
         diagnostics = "\n".join(report["diagnostics"])
         self.assertIn("borrowed field MutableBytes.haystack", diagnostics)
-        self.assertIn("borrowed field NestedText.pair", diagnostics)
+        self.assertNotIn("borrowed field NestedText.pair", diagnostics)
 
     def test_inlining_requires_exact_start_end_range_method(self):
         source = self.root / "range_shape.rs"
@@ -428,7 +428,7 @@ pub fn forwarded_len(x: u32) -> u32 {
         self.assertIsNone(items["echo_pairs"]["todo"])
         self.assertIsNone(items["choose_pairs"]["todo"])
         self.assertIsNone(items["no_pairs"]["todo"])
-        self.assertEqual(items["temporary_pairs"]["todo"], "escaping borrow")
+        self.assertIsNone(items["temporary_pairs"]["todo"])
         self.assertEqual(items["forward_mutable"]["todo"], "escaping borrow")
         self.assertEqual(items["forward_cells"]["todo"], "escaping borrow")
         (port / "forward_test.blood").write_text('''namespace baport
@@ -440,6 +440,8 @@ test "forwarded slices" {
     assert choose_pairs(pairs, false) == .Some(pairs)
     assert choose_pairs(pairs, true) == .None
     assert no_pairs(()) == .None
+    let temp = temporary_pairs()
+    assert temp.len() == 1 && temp[0].0 == "a" && temp[0].1 == "b"
     assert forwarded_len(0) == 2 && forwarded_len(1) == 3
 }
 ''')
@@ -627,6 +629,38 @@ pub fn run_rewrap(n: i32) -> i32 { rewrap(make(&[n, 19, 20])).b[1] ^ (n * 0) }
         self.assertIn("b: ((xs)[..]).to_vec()", blood)
         self.assertIn("extra: (ys).clone()", blood)
         self.assertIn("b: ((f.b)[..]).to_vec()", blood)
+
+
+    def test_direct_error_snapshot_clone(self):
+        source = self.root / "direct_error_snapshot.rs"
+        source.write_text(r'''
+pub struct SnapError;
+
+pub fn direct_err_snapshot(seed: u64) -> Result<&'static str, SnapError> {
+    if seed % 2 == 0 {
+        return Err(SnapError);
+    }
+    Ok(if seed % 3 == 0 { "abc" } else { "abcdef" })
+}
+
+pub fn direct_err_probe(seed: u64) -> u64 {
+    match direct_err_snapshot(seed) {
+        Ok(values) => values.len() as u64,
+        Err(_) => 900,
+    }
+}
+''')
+        report, items = self.translate(
+            source, self.root / "verify-port", "--verify", "--count", "16"
+        )
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["direct_err_probe"])
+        self.assertEqual(report["verified_samples"], 16)
+        self.assertIsNone(items["direct_err_snapshot"]["todo"])
+        port = self.root / "port"
+        self.translate(source, port)
+        blood = (port / "port.blood").read_text()
+        self.assertIn(").clone()", blood)
 
     def test_plain_struct_reference_snapshots(self):
         source = self.root / "plain_struct_reference_snapshots.rs"

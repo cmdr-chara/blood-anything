@@ -277,7 +277,7 @@ fn result_probe(first: i32) -> ResultProbe {
 fn inexact_probe(first: i32) -> InexactProbe {
     InexactProbe { v0: first, v1: first + 1, v2: first + 2, v3: first + 3, at: 0 }
 }
-impl baport.BaTrait_Itertools for InexactProbe {  }
+impl baport.BaTrait_Itertools<i32> for InexactProbe {  }
 fn scalar_max_from(mut p: ScalarProbe, best: i32) -> i32 {
     match baport.BaTrait_std_iter_Iterator.next(mut p) {
         .Some(x) => scalar_max_from(mut p, if x > best { x } else { best }),
@@ -324,7 +324,7 @@ impl baport.BaTrait_std_iter_IntoIterator<i32, ScalarProbe> for ScalarProbe {
 
 @derive(Copy)
 pub struct UnitF {  }
-impl baport.BaTrait_Itertools for ScalarProbe {  }
+impl baport.BaTrait_Itertools<i32> for ScalarProbe {  }
 impl baport.BaTrait_std_clone_Clone for ScalarProbe {
     fn clone_op(arg0: Self) -> Self { arg0 }
 }
@@ -376,7 +376,7 @@ test "iterator core method comparisons" {
     assert baport.BaTrait_std_iter_Iterator.next(mut dd) == Option<i32>.Some(12)
     assert baport.BaTrait_std_iter_Iterator.next(mut dd) == Option<i32>.Some(13)
     assert baport.BaTrait_std_iter_Iterator.next(mut dd) == Option<i32>.None
-    assert (baport.try_len(scalar_probe(10))?) == 4u64
+    assert (baport.try_len<i32, ScalarProbe>(scalar_probe(10))?) == 4u64
     let failed_len = try { baport.try_len<i32, InexactProbe>(inexact_probe(1))? } catch { baport.BaError0 { .. } => 99u64 }
     assert failed_len == 99u64
 }
@@ -955,7 +955,7 @@ impl baport.BaTrait_std_iter_Iterator<std.Result<ScalarProbe, bool>> for EmptyNe
     fn nth(mut arg0: Self, arg1: u64) -> Option<std.Result<ScalarProbe, bool>> { Option<std.Result<ScalarProbe, bool>>.None }
     fn size_hint(arg0: Self) -> (u64, Option<u64>) { (0u64, Option<u64>.Some(0u64)) }
 }
-impl baport.BaTrait_Itertools for EmptyNestedResultProbe {  }
+impl baport.BaTrait_Itertools<i32> for EmptyNestedResultProbe {  }
 
 test "projection free constructors store exact inputs" {
     let pb = baport.put_back<i32, ScalarProbe, ScalarProbe>(move scalar_probe(10))
@@ -975,4 +975,412 @@ test "projection free constructors store exact inputs" {
     let fo2 = baport.flatten_ok_2<EmptyNestedResultProbe, i32, ScalarProbe, ScalarProbe, bool>(move EmptyNestedResultProbe {  })
     assert fo2.inner_front.is_none() && fo2.inner_back.is_none()
     assert match fo2.iter.iter { .Some(_) => true, .None => false }
+}
+
+pub struct ZipProbe { front: u32, back: u32, base: i32 }
+
+fn zip_probe(base: i32) -> ZipProbe {
+    ZipProbe { front: 0u32, back: 4u32, base: base }
+}
+fn zip_probe_len(base: i32, len: u32) -> ZipProbe {
+    ZipProbe { front: 0u32, back: len, base: base }
+}
+
+impl baport.BaTrait_std_iter_Iterator<i32> for ZipProbe {
+    fn cycle(move arg0: Self) -> Ext_std__iter__Cycle<ZipProbe> {
+        let original = ZipProbe { front: arg0.front, back: arg0.back, base: arg0.base }
+        Ext_std__iter__Cycle<ZipProbe> { orig: original, iter: arg0 }
+    }
+    fn enumerate(move arg0: Self) -> Ext_std__iter__Enumerate<ZipProbe> {
+        Ext_std__iter__Enumerate<ZipProbe> { iter: move arg0, count: 0u64 }
+    }
+    fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<ZipProbe> {
+        Ext_std__iter__Fuse<ZipProbe> { iter: Option<ZipProbe>.Some(move arg0) }
+    }
+    fn skip(move arg0: Self, arg1: u64) -> Ext_std__iter__Skip<ZipProbe> {
+        Ext_std__iter__Skip<ZipProbe> { iter: move arg0, n: arg1 }
+    }
+    fn take(move arg0: Self, arg1: u64) -> Ext_std__iter__Take<ZipProbe> {
+        Ext_std__iter__Take<ZipProbe> { iter: move arg0, n: arg1 }
+    }
+    fn count(move arg0: Self) -> u64 {
+        (arg0.back - arg0.front).to_u64()
+    }
+    fn next(mut arg0: Self) -> Option<i32> {
+        if arg0.front >= arg0.back {
+            Option<i32>.None
+        } else {
+            let out = arg0.base + arg0.front.to_i32()
+            arg0.front += 1u32
+            Option<i32>.Some(out)
+        }
+    }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<i32> {
+        let left = arg1
+        loop {
+            if left == 0u64 || arg0.front >= arg0.back {
+                break
+            }
+            arg0.front += 1u32
+            left -= 1u64
+        }
+        if arg0.front >= arg0.back {
+            Option<i32>.None
+        } else {
+            let out = arg0.base + arg0.front.to_i32()
+            arg0.front += 1u32
+            Option<i32>.Some(out)
+        }
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        let left = (arg0.back - arg0.front).to_u64()
+        (left, Option<u64>.Some(left))
+    }
+}
+
+impl baport.BaTrait_std_iter_ExactSizeIterator for ZipProbe {
+    fn len(arg0: Self) -> u64 {
+        (arg0.back - arg0.front).to_u64()
+    }
+}
+
+impl baport.BaTrait_std_iter_DoubleEndedIterator<i32> for ZipProbe {
+    fn next_back(mut arg0: Self) -> Option<i32> {
+        if arg0.front >= arg0.back {
+            Option<i32>.None
+        } else {
+            arg0.back -= 1u32
+            Option<i32>.Some(arg0.base + arg0.back.to_i32())
+        }
+    }
+}
+
+pub struct OnceEmptyProbe { state: u32, base: i32 }
+fn once_empty_probe(base: i32) -> OnceEmptyProbe {
+    OnceEmptyProbe { state: 0u32, base: base }
+}
+
+impl baport.BaTrait_std_iter_Iterator<i32> for OnceEmptyProbe {
+    fn cycle(move arg0: Self) -> Ext_std__iter__Cycle<OnceEmptyProbe> {
+        Ext_std__iter__Cycle<OnceEmptyProbe> { orig: OnceEmptyProbe { state: arg0.state, base: arg0.base }, iter: arg0 }
+    }
+    fn enumerate(move arg0: Self) -> Ext_std__iter__Enumerate<OnceEmptyProbe> {
+        Ext_std__iter__Enumerate<OnceEmptyProbe> { iter: move arg0, count: 0u64 }
+    }
+    fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<OnceEmptyProbe> {
+        Ext_std__iter__Fuse<OnceEmptyProbe> { iter: Option<OnceEmptyProbe>.Some(move arg0) }
+    }
+    fn skip(move arg0: Self, arg1: u64) -> Ext_std__iter__Skip<OnceEmptyProbe> {
+        Ext_std__iter__Skip<OnceEmptyProbe> { iter: move arg0, n: arg1 }
+    }
+    fn take(move arg0: Self, arg1: u64) -> Ext_std__iter__Take<OnceEmptyProbe> {
+        Ext_std__iter__Take<OnceEmptyProbe> { iter: move arg0, n: arg1 }
+    }
+    fn count(move arg0: Self) -> u64 {
+        if arg0.state == 1u32 {
+            2u64
+        } else if arg0.state == 2u32 {
+            1u64
+        } else {
+            0u64
+        }
+    }
+    fn next(mut arg0: Self) -> Option<i32> {
+        if arg0.state == 0u32 {
+            arg0.state = 1u32
+            Option<i32>.None
+        } else if arg0.state == 1u32 {
+            arg0.state = 2u32
+            Option<i32>.Some(arg0.base)
+        } else if arg0.state == 2u32 {
+            arg0.state = 3u32
+            Option<i32>.Some(arg0.base + 1)
+        } else {
+            Option<i32>.None
+        }
+    }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<i32> {
+        if arg1 == 0u64 {
+            baport.BaTrait_std_iter_Iterator.next(mut arg0)
+        } else {
+            Option<i32>.None
+        }
+    }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        (0u64, Option<u64>.None)
+    }
+}
+
+test "zip arity 2 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40)) }
+    match baport.ziptuple__Zip__A__B___next<i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B___next_back<i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B___next<i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B___next_back<i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B___next<i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B___next_back<i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 3 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40), zip_probe(50)) }
+    match baport.ziptuple__Zip__A__B__C___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40 && v.2 == 50,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43 && v.2 == 53,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41 && v.2 == 51,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42 && v.2 == 52,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B__C___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B__C___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 4 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe, ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40), zip_probe(50), zip_probe(60)) }
+    match baport.ziptuple__Zip__A__B__C__D___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40 && v.2 == 50 && v.3 == 60,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43 && v.2 == 53 && v.3 == 63,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41 && v.2 == 51 && v.3 == 61,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42 && v.2 == 52 && v.3 == 62,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B__C__D___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B__C__D___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 5 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40), zip_probe(50), zip_probe(60), zip_probe(70)) }
+    match baport.ziptuple__Zip__A__B__C__D__E___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40 && v.2 == 50 && v.3 == 60 && v.4 == 70,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43 && v.2 == 53 && v.3 == 63 && v.4 == 73,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41 && v.2 == 51 && v.3 == 61 && v.4 == 71,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42 && v.2 == 52 && v.3 == 62 && v.4 == 72,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B__C__D__E___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B__C__D__E___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 6 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40), zip_probe(50), zip_probe(60), zip_probe(70), zip_probe(80)) }
+    match baport.ziptuple__Zip__A__B__C__D__E__F___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40 && v.2 == 50 && v.3 == 60 && v.4 == 70 && v.5 == 80,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43 && v.2 == 53 && v.3 == 63 && v.4 == 73 && v.5 == 83,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41 && v.2 == 51 && v.3 == 61 && v.4 == 71 && v.5 == 81,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42 && v.2 == 52 && v.3 == 62 && v.4 == 72 && v.5 == 82,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B__C__D__E__F___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 7 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40), zip_probe(50), zip_probe(60), zip_probe(70), zip_probe(80), zip_probe(90)) }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40 && v.2 == 50 && v.3 == 60 && v.4 == 70 && v.5 == 80 && v.6 == 90,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43 && v.2 == 53 && v.3 == 63 && v.4 == 73 && v.5 == 83 && v.6 == 93,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41 && v.2 == 51 && v.3 == 61 && v.4 == 71 && v.5 == 81 && v.6 == 91,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42 && v.2 == 52 && v.3 == 62 && v.4 == 72 && v.5 == 82 && v.6 == 92,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 8 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40), zip_probe(50), zip_probe(60), zip_probe(70), zip_probe(80), zip_probe(90), zip_probe(100)) }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40 && v.2 == 50 && v.3 == 60 && v.4 == 70 && v.5 == 80 && v.6 == 90 && v.7 == 100,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43 && v.2 == 53 && v.3 == 63 && v.4 == 73 && v.5 == 83 && v.6 == 93 && v.7 == 103,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41 && v.2 == 51 && v.3 == 61 && v.4 == 71 && v.5 == 81 && v.6 == 91 && v.7 == 101,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42 && v.2 == 52 && v.3 == 62 && v.4 == 72 && v.5 == 82 && v.6 == 92 && v.7 == 102,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 9 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40), zip_probe(50), zip_probe(60), zip_probe(70), zip_probe(80), zip_probe(90), zip_probe(100), zip_probe(110)) }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40 && v.2 == 50 && v.3 == 60 && v.4 == 70 && v.5 == 80 && v.6 == 90 && v.7 == 100 && v.8 == 110,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43 && v.2 == 53 && v.3 == 63 && v.4 == 73 && v.5 == 83 && v.6 == 93 && v.7 == 103 && v.8 == 113,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41 && v.2 == 51 && v.3 == 61 && v.4 == 71 && v.5 == 81 && v.6 == 91 && v.7 == 101 && v.8 == 111,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42 && v.2 == 52 && v.3 == 62 && v.4 == 72 && v.5 == 82 && v.6 == 92 && v.7 == 102 && v.8 == 112,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 10 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40), zip_probe(50), zip_probe(60), zip_probe(70), zip_probe(80), zip_probe(90), zip_probe(100), zip_probe(110), zip_probe(120)) }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40 && v.2 == 50 && v.3 == 60 && v.4 == 70 && v.5 == 80 && v.6 == 90 && v.7 == 100 && v.8 == 110 && v.9 == 120,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43 && v.2 == 53 && v.3 == 63 && v.4 == 73 && v.5 == 83 && v.6 == 93 && v.7 == 103 && v.8 == 113 && v.9 == 123,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41 && v.2 == 51 && v.3 == 61 && v.4 == 71 && v.5 == 81 && v.6 == 91 && v.7 == 101 && v.8 == 111 && v.9 == 121,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42 && v.2 == 52 && v.3 == 62 && v.4 == 72 && v.5 == 82 && v.6 == 92 && v.7 == 102 && v.8 == 112 && v.9 == 122,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 11 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40), zip_probe(50), zip_probe(60), zip_probe(70), zip_probe(80), zip_probe(90), zip_probe(100), zip_probe(110), zip_probe(120), zip_probe(130)) }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40 && v.2 == 50 && v.3 == 60 && v.4 == 70 && v.5 == 80 && v.6 == 90 && v.7 == 100 && v.8 == 110 && v.9 == 120 && v.10 == 130,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43 && v.2 == 53 && v.3 == 63 && v.4 == 73 && v.5 == 83 && v.6 == 93 && v.7 == 103 && v.8 == 113 && v.9 == 123 && v.10 == 133,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41 && v.2 == 51 && v.3 == 61 && v.4 == 71 && v.5 == 81 && v.6 == 91 && v.7 == 101 && v.8 == 111 && v.9 == 121 && v.10 == 131,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42 && v.2 == 52 && v.3 == 62 && v.4 == 72 && v.5 == 82 && v.6 == 92 && v.7 == 102 && v.8 == 112 && v.9 == 122 && v.10 == 132,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 12 next and back roundtrip" {
+    let z = Zip<(ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe, ZipProbe)> { t: (zip_probe(30), zip_probe(40), zip_probe(50), zip_probe(60), zip_probe(70), zip_probe(80), zip_probe(90), zip_probe(100), zip_probe(110), zip_probe(120), zip_probe(130), zip_probe(140)) }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K__L___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40 && v.2 == 50 && v.3 == 60 && v.4 == 70 && v.5 == 80 && v.6 == 90 && v.7 == 100 && v.8 == 110 && v.9 == 120 && v.10 == 130 && v.11 == 140,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K__L___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 33 && v.1 == 43 && v.2 == 53 && v.3 == 63 && v.4 == 73 && v.5 == 83 && v.6 == 93 && v.7 == 103 && v.8 == 113 && v.9 == 123 && v.10 == 133 && v.11 == 143,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K__L___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41 && v.2 == 51 && v.3 == 61 && v.4 == 71 && v.5 == 81 && v.6 == 91 && v.7 == 101 && v.8 == 111 && v.9 == 121 && v.10 == 131 && v.11 == 141,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K__L___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 32 && v.1 == 42 && v.2 == 52 && v.3 == 62 && v.4 == 72 && v.5 == 82 && v.6 == 92 && v.7 == 102 && v.8 == 112 && v.9 == 122 && v.10 == 132 && v.11 == 142,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K__L___next<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B__C__D__E__F__G__H__I__J__K__L___next_back<i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 2 next_back trims uneven lengths" {
+    let z = Zip<(ZipProbe, ZipProbe)> { t: (zip_probe_len(30, 4u32), zip_probe_len(40, 2u32)) }
+    match baport.ziptuple__Zip__A__B___next_back<i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 41,
+        .None => assert false
+    }
+    match baport.ziptuple__Zip__A__B___next_back<i32, ZipProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 30 && v.1 == 40,
+        .None => assert false
+    }
+    assert baport.ziptuple__Zip__A__B___next_back<i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 2 next_back keeps partial consumption" {
+    let z = Zip<(ZipProbe, ZipProbe)> { t: (zip_probe_len(30, 1u32), zip_probe_len(40, 0u32)) }
+    assert baport.ziptuple__Zip__A__B___next_back<i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+    assert baport.ziptuple__Zip__A__B___next<i32, ZipProbe, i32, ZipProbe>(mut z).is_none()
+}
+
+test "zip arity 3 next stops before later iterators" {
+    let z = Zip<(ZipProbe, OnceEmptyProbe, ZipProbe)> { t: (zip_probe_len(30, 2u32), once_empty_probe(40), zip_probe_len(50, 2u32)) }
+    assert baport.ziptuple__Zip__A__B__C___next<i32, ZipProbe, i32, OnceEmptyProbe, i32, ZipProbe>(mut z).is_none()
+    match baport.ziptuple__Zip__A__B__C___next<i32, ZipProbe, i32, OnceEmptyProbe, i32, ZipProbe>(mut z) {
+        .Some(v) => assert v.0 == 31 && v.1 == 40 && v.2 == 50,
+        .None => assert false
+    }
+}
+
+test "zero arity multiunzip consumes unit items" {
+    assert baport.IT_multiunzip([(), (), ()]) == ()
 }
