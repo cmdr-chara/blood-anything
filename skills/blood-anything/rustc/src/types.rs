@@ -185,6 +185,164 @@ pub fn shared_slice_through_refs(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Slice(element) if !element.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref())))
 }
 
+fn scalar_array_element(ty: Ty<'_>) -> Option<Ty<'_>> {
+    match *ty.kind() {
+        ty::Array(element, _) if element.is_primitive() && !wide_int(element) => Some(element),
+        _ => None,
+    }
+}
+
+// A shared inner reference can be erased along with the outer borrow.
+// For &mut &[T; N], require a shared reborrow at every use: rebinding
+// *slot would replace the reference, not write to the array.
+pub fn nested_array_view<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    index: usize,
+    ty: Ty<'tcx>,
+) -> bool {
+    let ty::Ref(_, inner, outer) = *ty.kind() else {
+        return false;
+    };
+    if !matches!(inner.kind(), ty::Ref(_, array, hir::Mutability::Not)
+        if scalar_array_element(*array).is_some())
+    {
+        return false;
+    }
+    if outer == hir::Mutability::Not {
+        return true;
+    }
+    let hir::PatKind::Binding(hir::BindingMode::NONE, binding, _, None) =
+        body.params[index].pat.kind
+    else {
+        return false;
+    };
+    struct Scan<'tcx> {
+        check: &'tcx ty::TypeckResults<'tcx>,
+        binding: hir::HirId,
+        shared: bool,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if matches!(expr.kind, hir::ExprKind::Closure(_)) {
+                self.shared = false;
+            }
+            if let hir::ExprKind::Path(ref path) = expr.kind
+                && self.check.qpath_res(path, expr.hir_id) == hir::def::Res::Local(self.binding)
+                && !matches!(
+                    self.check.expr_ty_adjusted(expr).kind(),
+                    ty::Ref(_, _, hir::Mutability::Not)
+                )
+            {
+                self.shared = false;
+            }
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan {
+        check: tcx.typeck_body(body.id()),
+        binding,
+        shared: true,
+    };
+    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+    scan.shared
+}
+
+// A helper taking &T and observing T only through AsRef<[E]> can use
+// the same slice specialization for [E; N] and &[E; N]. Never substitute
+// a slice if the helper can observe T's layout or another trait impl.
+pub fn array_as_ref<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    target: DefId,
+    args: ty::GenericArgsRef<'tcx>,
+) -> Option<ty::GenericArgsRef<'tcx>> {
+    let [arg] = args.as_slice() else { return None };
+    let actual = arg.as_type()?;
+    let element = match *actual.kind() {
+        ty::Ref(_, inner, hir::Mutability::Not) => scalar_array_element(inner)?,
+        _ => scalar_array_element(actual)?,
+    };
+    if tcx.def_kind(target) != hir::def::DefKind::Fn || tcx.generics_of(target).count() != 1 {
+        return None;
+    }
+    let slice = Ty::new_slice(tcx, element);
+    for clause in tcx.param_env(target).caller_bounds() {
+        let bound = clause.as_trait_clause()?.skip_binder();
+        if !tcx.is_lang_item(bound.def_id(), crate::LangItem::Sized)
+            && !(tcx.is_diagnostic_item(sym::AsRef, bound.def_id())
+                && bound.trait_ref.args.type_at(1) == slice)
+        {
+            return None;
+        }
+    }
+    let sig = tcx
+        .fn_sig(target)
+        .instantiate_identity()
+        .skip_normalization()
+        .skip_binder();
+    let [input] = sig.inputs() else { return None };
+    if !matches!(input.kind(), ty::Ref(_, t, hir::Mutability::Not) if matches!(t.kind(), ty::Param(_)))
+        || sig.output().has_non_region_param()
+    {
+        return None;
+    }
+    let body = tcx.hir_maybe_body_owned_by(target.expect_local())?;
+    let hir::PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = body.params[0].pat.kind
+    else {
+        return None;
+    };
+    struct Uses<'tcx> {
+        tcx: TyCtxt<'tcx>,
+        check: &'tcx ty::TypeckResults<'tcx>,
+        binding: hir::HirId,
+        slice: Ty<'tcx>,
+        found: bool,
+        valid: bool,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Uses<'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if let hir::ExprKind::MethodCall(_, receiver, [], _) = expr.kind
+                && let hir::ExprKind::Path(ref path) = receiver.kind
+                && self.check.qpath_res(path, receiver.hir_id) == hir::def::Res::Local(self.binding)
+                && let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                && self
+                    .tcx
+                    .trait_of_assoc(method)
+                    .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::AsRef, tr))
+                && self.check.expr_ty(expr).peel_refs() == self.slice
+            {
+                self.found = true;
+                return;
+            }
+            if self.check.expr_ty(expr).has_non_region_param()
+                || self.check.node_args(expr.hir_id).has_non_region_param()
+                || matches!(
+                    expr.kind,
+                    hir::ExprKind::Closure(_) | hir::ExprKind::ConstBlock(_)
+                )
+            {
+                self.valid = false;
+                return;
+            }
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut uses = Uses {
+        tcx,
+        check: tcx.typeck_body(body.id()),
+        binding,
+        slice,
+        found: false,
+        valid: true,
+    };
+    hir::intravisit::Visitor::visit_expr(&mut uses, body.value);
+    if !uses.valid || !uses.found {
+        return None;
+    }
+    let view = Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, slice);
+    Some(tcx.mk_args(&[view.into()]))
+}
+
 pub fn array_len<'tcx>(tcx: TyCtxt<'tcx>, size: ty::Const<'tcx>) -> Option<u64> {
     if size.has_non_region_param() {
         return None;

@@ -467,6 +467,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         target: DefId,
         args: ty::GenericArgsRef<'tcx>,
     ) -> Result<Key<'tcx>, String> {
+        if target.is_local()
+            && let Some(view) = crate::types::array_as_ref(self.tcx, target, args)
+        {
+            self.check_ordering(target, view)?;
+            return Ok(Key {
+                id: target,
+                args: Some(view),
+            });
+        }
         self.check_ordering(target, args)?;
         self.specialization_key(target, args)
     }
