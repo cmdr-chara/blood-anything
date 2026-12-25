@@ -858,7 +858,7 @@ pub fn libm_trait_defaults() {
     ] {
         let expected = goldschmidt_original::goldschmidt::<f32, u32>(r, s, count, final_set);
         println!(
-            "    let gs{case} = goldschmidt<f32, u64, i32, u32, u32>({r}u32, {s}u32, {count}u32, {final_set})"
+            "    let gs{case} = goldschmidt<f32, u64, u32, i32, u32>({r}u32, {s}u32, {count}u32, {final_set})"
         );
         println!("    assert gs{case}.0 == {}u32 && gs{case}.1 == {}u32", expected.0, expected.1);
     }

@@ -6325,6 +6325,7 @@ fn main() {
             byte_search();
             regex_matches();
             regex_cow_snapshots();
+            typed_witness::regex();
         }
         Some("Rust") => {
             typed_merged::rust();
@@ -6451,6 +6452,7 @@ fn main() {
         Some("json") => {
             typed_merged::json();
             typed_witness::json();
+            typed_witness::json_maps();
             typed_fmt::json();
             typed_fmt::debug_json();
             json_numbers();

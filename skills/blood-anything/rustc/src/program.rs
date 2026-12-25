@@ -1969,6 +1969,25 @@ fn unique_name(base: String, used: &mut HashSet<String>) -> String {
     name
 }
 
+// The type can come from the impl of a supertrait, as MinInt::Unsigned does
+// for Int.
+fn implemented_type<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    implementor: Ty<'tcx>,
+    item: DefId,
+) -> Option<Ty<'tcx>> {
+    if tcx.generics_of(item).count() != 1 || implementor.has_non_region_param() {
+        return None;
+    }
+    let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [implementor]);
+    tcx.try_normalize_erasing_regions(
+        ty::TypingEnv::fully_monomorphized(),
+        ty::Unnormalized::new_wip(projection),
+    )
+    .ok()
+    .filter(|ty| !ty.has_aliases())
+}
+
 pub fn translate(tcx: TyCtxt<'_>) -> Value {
     let mut types = Types {
         tcx,
@@ -2609,20 +2628,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             let mut arguments = Vec::new();
             let mut supported = true;
             for &item in &associated {
-                let implemented =
-                    tcx.associated_items(imp)
-                        .in_definition_order()
-                        .find(|candidate| {
-                            candidate.is_type() && candidate.trait_item_def_id() == Some(item)
-                        });
-                let Some(implemented) = implemented else {
+                let Some(implemented) = implemented_type(tcx, implementor_ty, item) else {
                     supported = false;
                     break;
                 };
-                let ty = tcx
-                    .type_of(implemented.def_id)
-                    .instantiate_identity()
-                    .skip_normalization();
+                let ty = implemented;
                 match program.types.blood(ty) {
                     Ok(ty) => arguments.push(ty),
                     Err(_) => {
@@ -2640,21 +2650,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     let mut dispatch_ty = implementor_ty;
                     let mut dispatch_imp = imp;
                     if let Some(assoc) = operation.projection {
-                        let implemented =
-                            tcx.associated_items(imp)
-                                .in_definition_order()
-                                .find(|candidate| {
-                                    candidate.is_type()
-                                        && candidate.trait_item_def_id() == Some(assoc)
-                                });
-                        let Some(implemented) = implemented else {
+                        let Some(implemented) = implemented_type(tcx, implementor_ty, assoc) else {
                             supported = false;
                             break;
                         };
-                        dispatch_ty = tcx
-                            .type_of(implemented.def_id)
-                            .instantiate_identity()
-                            .skip_normalization();
+                        dispatch_ty = implemented;
                         if dispatch_ty.has_non_region_param() {
                             supported = false;
                             break;
@@ -2695,20 +2695,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 let mut dispatch_ty = implementor_ty;
                 let mut dispatch_imp = imp;
                 if let Some(assoc) = operation.projection {
-                    let implemented =
-                        tcx.associated_items(imp)
-                            .in_definition_order()
-                            .find(|candidate| {
-                                candidate.is_type() && candidate.trait_item_def_id() == Some(assoc)
-                            });
-                    let Some(implemented) = implemented else {
+                    let Some(implemented) = implemented_type(tcx, implementor_ty, assoc) else {
                         supported = false;
                         break;
                     };
-                    dispatch_ty = tcx
-                        .type_of(implemented.def_id)
-                        .instantiate_identity()
-                        .skip_normalization();
+                    dispatch_ty = implemented;
                     if dispatch_ty.has_non_region_param() {
                         supported = false;
                         break;

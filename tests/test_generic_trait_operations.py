@@ -61,6 +61,39 @@ class GenericTraitOperations(unittest.TestCase):
             self.assertIsNone(functions["write"])
             self.assertIsNone(functions["stored"])
 
+    def test_impl_finds_associated_type_of_a_supertrait(self):
+        source = """
+            pub trait MinInt: Copy { type Unsigned; }
+            pub trait Int: MinInt { fn distance(self, other: Self) -> Self::Unsigned; }
+            impl MinInt for i32 { type Unsigned = u32; }
+            impl Int for i32 { fn distance(self, other: i32) -> u32 { self.wrapping_sub(other) as u32 } }
+            impl MinInt for u8 { type Unsigned = u8; }
+            impl Int for u8 { fn distance(self, other: u8) -> u8 { self.wrapping_sub(other) } }
+            pub fn gap<I: Int>(a: I, b: I) -> I::Unsigned { a.distance(b) }
+            pub fn wide(a: i32, b: i32) -> u32 { gap(a, b) }
+            pub fn narrow(a: u8, b: u8) -> u8 { gap(a, b) }
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.translate(root, source)
+            # --verify keeps only the verified functions, so translate again.
+            subprocess.run(
+                [*CLI, root / "fixture.rs", root / "full"], check=True, capture_output=True
+            )
+            port = (root / "full/port.blood").read_text()
+            self.assertRegex(port, r"impl \w+Int<u32> for i32 ")
+            self.assertRegex(port, r"impl \w+Int<u8> for u8 ")
+            test = root / "full/generic_test.blood"
+            test.write_text(
+                "namespace baport\n\ntest \"generic gap\" {\n"
+                "    assert gap<u32, i32>(-1, 1) == 4294967294u32\n"
+                "    assert gap<u8, u8>(1, 3) == 254u8\n}\n"
+            )
+            run = subprocess.run(
+                ["blood", "test"], cwd=root / "full", capture_output=True, text=True
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+
     def test_unimplemented_literal_diverges_at_runtime(self):
         source = r"""
 fn always_unimplemented() -> u32 { unimplemented!("intentionally not implemented") }

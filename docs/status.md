@@ -19,23 +19,23 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 47.09% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,543 bodies (52.91%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 48.01% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,481 bodies (51.99%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 673 | 664 | 50.34% |
-| imageproc | 504 | 179 | 325 | 35.52% |
-| itertools | 914 | 284 | 630 | 31.07% |
+| Rust | 1,337 | 682 | 655 | 51.01% |
+| imageproc | 504 | 182 | 322 | 36.11% |
+| itertools | 914 | 312 | 602 | 34.14% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
-| regex | 311 | 27 | 284 | 8.68% |
+| regex | 311 | 29 | 282 | 9.32% |
 | log | 81 | 34 | 47 | 41.98% |
-| json | 1,009 | 438 | 571 | 43.41% |
-| image | 1,441 | 466 | 975 | 32.34% |
+| json | 1,009 | 447 | 562 | 44.30% |
+| image | 1,441 | 477 | 964 | 33.10% |
 | libm | 1,033 | 1,018 | 15 | 98.55% |
-| **Total** | **6,696** | **3,153** | **3,543** | **47.09%** |
+| **Total** | **6,696** | **3,215** | **3,481** | **48.01%** |
 
 The report lists 740 local specializations under `instances`. The driver emitted 232 of them and recorded a TODO for 508. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
@@ -252,3 +252,5 @@ sed -n '/^fn with_set_high_word(/,/^}/p; /^fn with_set_low_word(/,/^}/p; /^fn co
 sed -n '/^fn zero_low_word(/,/^}/p' "$math/k_tan.rs" | sed 's/^fn /pub fn /' >> words.rs
 python3 skills/blood-anything/scripts/ba.py translate words.rs port-words --rustc --verify --edges --count 64
 ~~~
+
+Shared borrows of acyclic, immutable data can be returned or stored as copies. The [borrow snapshot probe](../benchmarks/std_cmp/borrow_snapshots_probe.rs) copies 22 function bodies from TheAlgorithms/Rust, `itertools`, `image` and `serde_json` and compares them with Rust. Recursive shared graphs stay TODOs. Tuple iterators are checked in the [iterator tests](../benchmarks/iterator_tests.append.blood), and in-place image operations in the [image tests](../benchmarks/tuple_image_tests.append.blood). The [witness tests](../benchmarks/typed_witness.rs) run both `serde_json` map visitors, including an error at every step, and the two `regex` replacement checks. A Blood trait implementation resolves an associated type declared by a supertrait. Calls that need a standard trait implementation for a nonlocal type, such as `AsRef` for `Vec<u8>`, stay TODOs.

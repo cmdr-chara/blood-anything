@@ -583,3 +583,167 @@ pub fn image() {
     }
     println!("}}");
 }
+
+struct Entries {
+    keys: Vec<&'static str>,
+    step: usize,
+    stop: usize,
+}
+
+impl Entries {
+    fn advance(&mut self) -> Result<usize, de::value::Error> {
+        let step = self.step;
+        self.step += 1;
+        if step == self.stop {
+            return Err(de::Error::custom(step));
+        }
+        Ok(step)
+    }
+}
+
+impl<'de> de::MapAccess<'de> for Entries {
+    type Error = de::value::Error;
+    fn next_key_seed<K: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, Self::Error> {
+        let step = self.advance()?;
+        match self.keys.get(step / 2) {
+            Some(&key) => seed
+                .deserialize(de::value::StrDeserializer::new(key))
+                .map(Some),
+            None => Ok(None),
+        }
+    }
+    fn next_value_seed<V: de::DeserializeSeed<'de>>(
+        &mut self,
+        seed: V,
+    ) -> Result<V::Value, Self::Error> {
+        let step = self.advance()?;
+        seed.deserialize(de::value::U64Deserializer::new(step as u64))
+    }
+}
+
+const ENTRIES: &str = r#"
+struct EntriesProbe { keys: Vec<str>, step: u64, stop: u64 }
+fn entries_key(mut feed: EntriesProbe) -> std.Result<Option<str>, u64> {
+    let step = feed.step
+    feed.step += 1u64
+    if step == feed.stop { return .Err(step) }
+    if step / 2u64 >= feed.keys.len() { return .Ok(Option<str>.None) }
+    .Ok(Option<str>.Some(feed.keys[step / 2u64].clone()))
+}
+fn entries_value(mut feed: EntriesProbe) -> std.Result<Value, u64> {
+    let step = feed.step
+    feed.step += 1u64
+    if step == feed.stop { return .Err(step) }
+    .Ok(Value.Number { field0: Number { n: N.PosInt { field0: step } } })
+}
+impl BaTrait_serde_de_MapAccess<u64> for EntriesProbe {
+    fn next_entry_alloc__string__String_value__Value(mut arg0: Self) -> std.Result<Option<(str, Value)>, u64> {
+        match entries_key(mut arg0) {
+            .Err(e) => .Err(e),
+            .Ok(.None) => .Ok(Option<(str, Value)>.None),
+            .Ok(.Some(key)) => match entries_value(mut arg0) {
+                .Err(e) => .Err(e),
+                .Ok(value) => .Ok(Option<(str, Value)>.Some((key.clone(), value.clone())))
+            }
+        }
+    }
+    fn next_key_seed_value__de__KeyClassifier(mut arg0: Self, move arg1: KeyClassifier) -> std.Result<Option<KeyClass>, u64> {
+        match entries_key(mut arg0) {
+            .Err(e) => .Err(e),
+            .Ok(.None) => .Ok(Option<KeyClass>.None),
+            .Ok(.Some(key)) => .Ok(Option<KeyClass>.Some(KeyClass.Map { field0: key.clone() }))
+        }
+    }
+    fn next_value_value__Value(mut arg0: Self) -> std.Result<Value, u64> { entries_value(mut arg0) }
+}
+fn entries_number(map: Map<str, Value>, key: str) -> u64 {
+    match map__Map_alloc__string__String__value__Value__get(map, key) {
+        .Some(.Number { field0: number }) => match number.n { .PosInt { field0: n } => n, _ => 999u64 },
+        _ => 999u64
+    }
+}
+"#;
+
+fn entries_result(result: Result<serde_json::Map<String, Value>, de::value::Error>) -> String {
+    match result {
+        Err(e) => format!(".Ok(_) => false, .Err(e) => e == {e}u64"),
+        Ok(map) => {
+            let mut checks = vec![format!(
+                "map__Map_alloc__string__String__value__Value__len(map) == {}u64",
+                map.len()
+            )];
+            for (key, value) in &map {
+                checks.push(format!("entries_number(map, {key:?}) == {value}u64"));
+            }
+            format!(".Ok(MAP) => {}, _ => false", checks.join(" && "))
+        }
+    }
+}
+
+pub fn json_maps() {
+    println!("{ENTRIES}");
+    println!("test \"JSON witness map entries\" {{");
+    for keys in [vec![], vec!["b", "a"], vec!["a", "é", "a"]] {
+        for stop in (0..=2 * keys.len()).chain([99]) {
+            let feed = || Entries {
+                keys: keys.clone(),
+                step: 0,
+                stop,
+            };
+            let probe = format!("EntriesProbe {{ keys: {keys:?}, step: 0u64, stop: {stop}u64 }}");
+            let map = serde_json::Map::deserialize(de::value::MapAccessDeserializer::new(feed()));
+            println!(
+                "    assert match _map__Map_alloc__string__String__value__Value__as_serde__Deserialize__de____deserialize__Visitor_visit_map<u64, EntriesProbe>(Visitor {{ }}, {probe}) {{ {} }}",
+                entries_result(map).replace("MAP", "map")
+            );
+            let value = Value::deserialize(de::value::MapAccessDeserializer::new(feed()))
+                .map(|value| value.as_object().unwrap().clone());
+            println!(
+                "    assert match value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_map<u64, EntriesProbe>(ValueVisitor {{ }}, {probe}) {{ {} }}",
+                entries_result(value).replace("MAP", ".Object { field0: map }")
+            );
+        }
+    }
+    println!("}}");
+}
+
+pub fn regex() {
+    println!(
+        r#"
+struct ReplacementProbe {{ bytes: Vec<u8>, text: str }}
+impl BaTrait_core_convert_AsRef for ReplacementProbe {{
+    fn as_ref__u8_(arg0: Self) -> [u8] {{ arg0.bytes[..] }}
+    fn as_ref_str(arg0: Self) -> str {{ arg0.text.clone() }}
+}}
+test "regex replacement without expansion" {{"#
+    );
+    for text in ["", "plain", "$", "a$1", "é", "é$", "${name}"] {
+        let bytes = text.as_bytes().to_vec();
+        // `${` interpolates in Blood text.
+        let literal = format!("{text:?}").replace('$', "\\u{24}");
+        let probe = format!("ReplacementProbe {{ bytes: {bytes:?}, text: {literal} }}");
+        let mut by_bytes: &Vec<u8> = &bytes;
+        println!(
+            "    assert match no_expansion_2<ReplacementProbe>({probe}) {{ {} }}",
+            match regex::bytes::Replacer::no_expansion(&mut by_bytes) {
+                Some(std::borrow::Cow::Borrowed(b)) =>
+                    format!(".Some(.Borrowed {{ field0: b }}) => b == {b:?}, _ => false"),
+                Some(_) => unreachable!(),
+                None => ".None => true, _ => false".into(),
+            }
+        );
+        println!(
+            "    assert match no_expansion_4<ReplacementProbe>({probe}) {{ {} }}",
+            match regex::Replacer::no_expansion(&mut text.to_owned()) {
+                Some(std::borrow::Cow::Borrowed(s)) =>
+                    format!(".Some(.Borrowed {{ field0: s }}) => s == {s:?}, _ => false"),
+                Some(_) => unreachable!(),
+                None => ".None => true, _ => false".into(),
+            }
+        );
+    }
+    println!("}}");
+}

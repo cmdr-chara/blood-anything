@@ -955,7 +955,7 @@ impl baport.BaTrait_std_iter_Iterator<std.Result<ScalarProbe, bool>> for EmptyNe
     fn nth(mut arg0: Self, arg1: u64) -> Option<std.Result<ScalarProbe, bool>> { Option<std.Result<ScalarProbe, bool>>.None }
     fn size_hint(arg0: Self) -> (u64, Option<u64>) { (0u64, Option<u64>.Some(0u64)) }
 }
-impl baport.BaTrait_Itertools<i32> for EmptyNestedResultProbe {  }
+impl baport.BaTrait_Itertools<std.Result<ScalarProbe, bool>> for EmptyNestedResultProbe {  }
 
 test "projection free constructors store exact inputs" {
     let pb = baport.put_back<i32, ScalarProbe, ScalarProbe>(move scalar_probe(10))
@@ -972,7 +972,7 @@ test "projection free constructors store exact inputs" {
     assert fo.inner_front.is_none() && fo.inner_back.is_none()
     assert match fo.iter.iter { .Some(_) => true, .None => false }
 
-    let fo2 = baport.flatten_ok_2<EmptyNestedResultProbe, i32, ScalarProbe, ScalarProbe, bool>(move EmptyNestedResultProbe {  })
+    let fo2 = baport.flatten_ok_2<std.Result<ScalarProbe, bool>, EmptyNestedResultProbe, i32, ScalarProbe, ScalarProbe, bool>(move EmptyNestedResultProbe {  })
     assert fo2.inner_front.is_none() && fo2.inner_back.is_none()
     assert match fo2.iter.iter { .Some(_) => true, .None => false }
 }
@@ -987,6 +987,7 @@ fn zip_probe_len(base: i32, len: u32) -> ZipProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for ZipProbe {
+    fn item_clone(arg0: i32) -> i32 { arg0 }
     fn cycle(move arg0: Self) -> Ext_std__iter__Cycle<ZipProbe> {
         let original = ZipProbe { front: arg0.front, back: arg0.back, base: arg0.base }
         Ext_std__iter__Cycle<ZipProbe> { orig: original, iter: arg0 }
@@ -1061,6 +1062,7 @@ fn once_empty_probe(base: i32) -> OnceEmptyProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for OnceEmptyProbe {
+    fn item_clone(arg0: i32) -> i32 { arg0 }
     fn cycle(move arg0: Self) -> Ext_std__iter__Cycle<OnceEmptyProbe> {
         Ext_std__iter__Cycle<OnceEmptyProbe> { orig: OnceEmptyProbe { state: arg0.state, base: arg0.base }, iter: arg0 }
     }
@@ -1382,5 +1384,6 @@ test "zip arity 3 next stops before later iterators" {
 }
 
 test "zero arity multiunzip consumes unit items" {
-    assert baport.IT_multiunzip([(), (), ()]) == ()
+    let unzipped: () = baport.IT_multiunzip([(), (), ()])
+    assert unzipped == ()
 }

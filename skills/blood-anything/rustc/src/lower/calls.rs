@@ -769,6 +769,28 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
+        // Only impls translated from this crate become Blood impls. A standard
+        // trait on a standard type has no witness to pass.
+        if key.args.is_none()
+            && let Some(instantiation) = instantiation
+        {
+            for &(owner, index) in &function.traits {
+                let Some(actual) = instantiation
+                    .get(index as usize)
+                    .and_then(|arg| arg.as_type())
+                    .filter(|actual| !actual.has_non_region_param() && !actual.is_primitive())
+                else {
+                    continue;
+                };
+                let local = actual
+                    .peel_refs()
+                    .ty_adt_def()
+                    .is_some_and(|def| def.did().is_local());
+                if !owner.is_local() && !local {
+                    return Err("standard trait witness".into());
+                }
+            }
+        }
         // A trait method instantiated back on its own concrete implementor
         // needs the complete witness inside the impl itself. Blood traits are
         // all-or-nothing, so reject this recursive concrete instantiation
@@ -878,6 +900,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && matches!(arg.kind, E::Path(_) | E::Field(..))
             {
                 value = format!("move {value}");
+            } else if function.owned.contains(&index)
+                && matches!(arg.kind, E::Match(..))
+                && !self.program.types.is_copy(actual)
+            {
+                // The payload bound by an arm is a view until it is moved.
+                let held = self.unique_local("baMoved".into());
+                value = format!(
+                    "{{ let {held}: {} = {value}; move {held} }}",
+                    self.ty(actual)?
+                );
             } else if function.owned.contains(&index) && matches!(arg.kind, E::Index(..)) {
                 // Rust only reads a value out of an index when it is Copy.
                 value = format!("({value}).clone()");
