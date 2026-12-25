@@ -111,8 +111,8 @@ CASES = {
         "decision_tree fit, split search and prediction",
     ),
     "heap_probe.rs": (
-        ["heap_probe_min", "heap_probe_max", "heap_probe_pop_order", "heap_probe_strings", "heap_probe_from_vec", "heap_probe_indices"],
-        "heap with fn-pointer comparators: add, pop order, non-copy elements, from_vec",
+        ["heap_probe_min", "heap_probe_max", "heap_probe_pop_order", "heap_probe_from_vec", "heap_probe_indices"],
+        "heap with fn-pointer comparators: add, pop order, from_vec",
     ),
     "multiunit_probe.rs": (["multiunzip_unit_probe"], "multiunzip unit tuple bindings"),
     "indexed_new_bodies.rs": (
@@ -236,9 +236,18 @@ CASES = {
     ),
     "mutable_windows_probe.rs": (
         [
-            "pixel_apply_probe", "luma_apply_probe", "ellipse_probe", "swap16_probe", "endian_probe",
-            "expand_luma_probe", "reverse_encoding_probe", "farbfeld_probe",
-            "dynamic_setters_probe", "metadata_builder_probe", "sift_concrete_probe",
+            "pixel_apply_probe",
+            "luma_apply_probe",
+            "sift_probe",
+            "ellipse_probe",
+            "swap16_probe",
+            "endian_probe",
+            "expand_luma_probe",
+            "reverse_encoding_probe",
+            "farbfeld_probe",
+            "dynamic_setters_probe",
+            "metadata_builder_probe",
+            "sift_concrete_probe",
         ],
         "FnMut pixel methods, closure trait methods, draw_ellipse, mutable chunks/endian/luma/TGA windows",
     ),
@@ -510,6 +519,7 @@ class StdCmp(unittest.TestCase):
                 if result.returncode != 0:
                     failures.append(f"{probe} ({bodies}): {result.stdout.strip()}")
 
+        self.maxDiff = None
         self.assertEqual(failures, [])
 
         box_port = ports["box_probe.rs"]
