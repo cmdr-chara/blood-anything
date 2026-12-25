@@ -76,14 +76,27 @@ impl<'tcx> Types<'tcx> {
             if ty.has_aliases() {
                 continue;
             }
-            let nested = ty.ty_adt_def().map(|d| d.did());
+            // A built-in Box deref projects a unique place, so we can store
+            // the pointee's view inline. Exclude boxes whose lowering inserts
+            // std.Box.get(), which would copy the payload instead.
+            let projected = match *ty.kind() {
+                ty::Adt(def, args)
+                    if def.is_box()
+                        && self.global_allocator(args)
+                        && self.boxed_value(ty).is_none() =>
+                {
+                    args.type_at(0)
+                }
+                _ => ty,
+            };
+            let nested = projected.ty_adt_def().map(|d| d.did());
             if let Some(child) = nested {
                 self.prepare_view(child, pending);
             }
             let nested = nested.filter(|child| self.views.contains_key(child));
             let mapped = if let Some(child) = nested {
                 has_hidden_drop = true;
-                self.view_type(child, ty).ok()
+                self.view_type(child, projected).ok()
             } else if self.view_field(ty, env) {
                 self.blood(ty).ok()
             } else {
@@ -99,7 +112,7 @@ impl<'tcx> Types<'tcx> {
                         }
                     }
                 };
-                if let (Some(child), ty::Adt(_, args)) = (nested, ty.kind()) {
+                if let (Some(child), ty::Adt(_, args)) = (nested, projected.kind()) {
                     for &index in &self.views[&child].params {
                         record_params(args.type_at(index));
                     }
