@@ -5694,19 +5694,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(tr) = dynamic(ty) {
             return self.dispatch(tr, id, &all, false);
         }
-        if name == "for_each"
-            && tcx
-                .trait_of_assoc(id)
-                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
-        {
-            let local_impl = self
-                .resolved(id, self.check.node_args(e.hir_id))
-                .0
-                .is_local();
-            if !local_impl {
-                return self.reduce(e, receiver, name, args);
-            }
-        }
         let extend = name == "extend"
             && tcx.trait_of_assoc(id).is_some_and(|tr| {
                 tcx.item_name(tr).as_str() == "Extend"
@@ -5719,6 +5706,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(code) = self.extend_from_fuse(source, params.type_at(0), receiver)?
         {
             return Ok(code);
+        }
+        if name == "for_each"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
+        {
+            let local_impl = self
+                .resolved(id, self.check.node_args(e.hir_id))
+                .0
+                .is_local();
+            if !local_impl {
+                return self.reduce(e, receiver, name, args);
+            }
         }
         if let Some(code) = self.trait_operation(e, false) {
             return code;
