@@ -1,7 +1,7 @@
 use super::*;
 use crate::types::{
-    associated_types, encodes_trait_type_parameters, projection_name, projection_owner_name,
-    result_parts, trait_includes, trait_name,
+    encodes_trait_type_parameters, projection_name, projection_owner_name, result_parts,
+    trait_includes, trait_name,
 };
 use rustc_middle::ty::TypeVisitableExt;
 
@@ -1577,29 +1577,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("recursive concrete trait witness".into());
         }
-        if owner == tr
-            && tcx.defaultness(method).has_value()
-            && associated_types(tcx, tr).is_empty()
-            && self
-                .program
-                .types
-                .trait_implementations
-                .get(&tr)
-                .into_iter()
-                .flatten()
-                .any(|&imp| {
-                    !tcx.impl_item_implementor_ids(imp).contains_key(&method)
-                        && !tcx
-                            .type_of(imp)
-                            .instantiate_identity()
-                            .skip_normalization()
-                            .has_non_region_param()
-                })
-        {
-            return Err("inherited trait operation witness".into());
-        }
         let owner_name = trait_name(tcx, owner);
-        self.operations.push(Operation {
+        let operation = Operation {
             owner,
             method,
             declaration: format!("fn {name}({}) -> {result}", params.join(", ")),
@@ -1612,7 +1591,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection,
             concrete_witness: implementor
                 .is_some_and(|implementor| !implementor.has_non_region_param()),
-        });
+        };
+        // Keep the generic call virtual even when all local impls inherit
+        // the method. Only a concrete witness may select the default body.
+        for key in self.program.default_targets(&operation) {
+            let Some(args) = key.args else { continue };
+            // A witness supplies Self but no extra type arguments or bounds.
+            if method_generics.count() != 1
+                || !tcx.explicit_clauses_of(method).clauses.is_empty()
+                || !self.program.functions.contains_key(&Key::original(method))
+                || self.specialization_key(method, args)? != key
+                || !ty::Instance::try_resolve(
+                    tcx,
+                    ty::TypingEnv::fully_monomorphized(),
+                    method,
+                    args,
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|instance| instance.def_id() == method && instance.args == args)
+            {
+                return Err("inherited trait operation witness".into());
+            }
+            if !self.program.functions.contains_key(&key) {
+                self.request = Some(key);
+                return Err("inherited trait operation witness".into());
+            }
+        }
+        self.operations.push(operation);
         let static_implementor =
             if !input_self && (output_self || explicit_static_implementor.is_some()) {
                 if explicit_static_implementor.is_some() {

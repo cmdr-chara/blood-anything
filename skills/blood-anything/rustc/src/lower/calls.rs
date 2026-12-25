@@ -375,6 +375,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: ty::GenericArgsRef<'tcx>,
     ) -> Result<Key<'tcx>, String> {
         self.check_ordering(target, args)?;
+        self.specialization_key(target, args)
+    }
+
+    pub(super) fn specialization_key(
+        &self,
+        target: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Result<Key<'tcx>, String> {
         if !target.is_local() || args.iter().all(|a| a.as_region().is_some()) {
             return Ok(Key::original(target));
         }
@@ -986,18 +994,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("aliased mutable argument".into());
             }
         }
-        // Copy-restricted callees constrain every type argument, including
-        // parameters that do not occur in the inputs (for example a container
-        // type used only inside the body). Validate the inferred instantiation
-        // as well as the visible argument expressions.
+        // Only the parameters marked Copy in the generated signature need
+        // copyable substitutions. In particular, Self::Item: Copy says
+        // nothing about Self. Use rustc's indices, which include lifetimes.
         if key.args.is_none()
-            && function
-                .generics
-                .iter()
-                .any(|generic| generic.contains(": Copy"))
             && let Some(args) = instantiation
         {
-            for actual in args.types() {
+            for &index in &function.copies {
+                let actual = args
+                    .get(index as usize)
+                    .and_then(|arg| arg.as_type())
+                    .ok_or("unresolved copy argument")?;
                 let copy = if self.program.functions[&self.key].legacy_copy {
                     actual.has_non_region_param() || self.program.types.is_copy(actual)
                 } else {

@@ -39,6 +39,70 @@ class TraitWitnesses(unittest.TestCase):
         self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
         return port, json.loads((port / "translation.json").read_text())
 
+    def test_inherited_and_overridden_operations_and_independent_copy_bounds(self):
+        source = r"""
+pub struct Token(pub i32);
+pub fn leaf<'a, T: Copy + 'a, U>(x: &'a T, y: U) -> (T, U, T) { (*x, y, *x) }
+pub fn mid<T: Copy, U>(x: &T, y: U) -> (T, U, T) { leaf(x, y) }
+pub fn top<T: Copy, U>(x: &T, y: U) -> (T, U, T) { mid(x, y) }
+pub fn affine(x: i32) -> i32 {
+    let mut n = x % 100;
+    let t = top(&{ n += 2; n }, Token({ n *= 3; n }));
+    t.0 * 1000 + t.1.0 * 10 + t.2 + n
+}
+
+pub trait Blocked {
+    fn read(&self) -> i32 { std::process::id() as i32 }
+    fn valid(&self) -> i32;
+}
+impl Blocked for i32 { fn valid(&self) -> i32 { *self } }
+pub fn rejected<T: Blocked>(x: &T) -> i32 { x.read() }
+pub fn accepted<T: Blocked>(x: &T) -> i32 { x.valid() }
+
+pub trait Value: Copy {
+    fn value(self) -> i32;
+    fn mix(self, k: i32) -> i32 { self.value() * 5 + k }
+}
+impl Value for i32 { fn value(self) -> i32 { self } }
+impl Value for i16 {
+    fn value(self) -> i32 { self as i32 }
+    fn mix(self, k: i32) -> i32 { self.value() - k }
+}
+pub fn calc<T: Value>(x: T, n: &mut i32) -> i32 {
+    let v = { *n += 2; x }.mix({ *n *= 3; *n });
+    v + x.mix(2) + *n
+}
+pub fn effects(x: i32) -> i32 {
+    let mut n = x % 11;
+    let a = calc(x % 100, &mut n);
+    let b = calc((x % 100) as i16, &mut n);
+    a * 1000 + b + n
+}
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            port, report = self.translate(Path(temporary), source)
+            self.assertCountEqual(report["verified_symbols"], ["affine", "effects"])
+            todos = {item["name"]: item["todo"] for item in report["functions"]}
+            self.assertEqual(todos["rejected"], "inherited trait operation witness")
+            for name in ("accepted", "calc", "leaf", "mid", "top"):
+                self.assertIsNone(todos[name], name)
+            (port / "direct.blood").write_text("""
+namespace baport
+
+test "inherited operations" {
+    assert accepted<i32>(7) == 7
+    let n = 1
+    assert calc<i32>(move 3, mut n) == 50 && n == 9
+    assert calc<i16>(move 3i16, mut n) == 4 && n == 33
+    let t = top<i32, Token>(2, move Token { field0: 8 })
+    assert t.0 == 2 && t.1.field0 == 8 && t.2 == 2
+}
+""")
+            blood = subprocess.run(
+                ["blood", "test", "inherited operations"], cwd=port, capture_output=True, text=True
+            )
+            self.assertEqual(blood.returncode, 0, blood.stdout + blood.stderr)
+
     def test_forwarded_supertraits_associated_types_and_projection_fields(self):
         source = r"""
 pub trait Primitive: Copy + PartialEq {
