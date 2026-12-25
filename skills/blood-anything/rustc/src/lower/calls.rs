@@ -3483,6 +3483,37 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
+    // IEEE classification by exponent bits: exact for every bit pattern,
+    // including signaling NaNs and negative zero, because it inspects the
+    // same encoding the hardware operations observe.
+    fn float_class(&mut self, ty: Ty<'tcx>, receiver: &'tcx Expr<'tcx>, name: &str) -> Code {
+        if matches!(name, "is_sign_negative" | "is_sign_positive") {
+            return self.float_sign(ty, receiver, name);
+        }
+        let (bity, shift, emask, smask) = match ty.kind() {
+            ty::Float(ty::FloatTy::F32) => ("u32", 23u32, "255u32", "8388607u32"),
+            ty::Float(ty::FloatTy::F64) => ("u64", 52u32, "2047u64", "4503599627370495u64"),
+            _ => return Err(format!("unsupported float classification for {ty}")),
+        };
+        let n = receiver.hir_id.local_id.as_u32();
+        let value = self.unique_local(format!("baFloatBits{n}"));
+        let exponent = format!("((({value} >> {shift})) & {emask})");
+        let zero = format!("0{bity}");
+        let test = match name {
+            "is_nan" => format!("{exponent} == {emask} && ({value} & {smask}) != {zero}"),
+            "is_infinite" => format!("{exponent} == {emask} && ({value} & {smask}) == {zero}"),
+            "is_finite" => format!("{exponent} != {emask}"),
+            "is_zero" => format!("{exponent} == {zero} && ({value} & {smask}) == {zero}"),
+            "is_subnormal" => format!("{exponent} == {zero} && ({value} & {smask}) != {zero}"),
+            "is_normal" => format!("{exponent} != {zero} && {exponent} != {emask}"),
+            _ => return Err(format!("unsupported float classification {name}")),
+        };
+        Ok(block(&[
+            format!("let {value}: {bity} = ({}).to_bits()", self.expr(receiver)?),
+            test,
+        ]))
+    }
+
     // Combinators over a Result kept as a value. The error payload moves
     // through unchanged for and_then/map (same E); every arm reconstructs
     // the output variant so no borrowing of the subject survives.
@@ -4844,6 +4875,55 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.slice_access(e, receiver, args, name, id)? {
             return Ok(code);
         }
+        // Vec::extend is a per-element push loop: blood push copies scalars
+        // and immutable strings, and cloneable data is cloned per element,
+        // which matches extend exactly for data elements. The receiver must
+        // be an exclusive place so the pushes land on the original vector.
+        if name == "extend"
+            && let [source_arg] = args
+            && tcx.trait_of_assoc(id).is_some_and(|tr| {
+                tcx.item_name(tr).as_str() == "Extend"
+                    && tcx.crate_name(tr.krate).as_str() == "core"
+            })
+        {
+            let recv_ty = ty.peel_refs();
+            let element = match recv_ty.kind() {
+                ty::Adt(def, args2) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                    Some(args2.type_at(0))
+                }
+                _ => None,
+            };
+            let Some(element) = element else {
+                return Err("extend receiver".into());
+            };
+            let copyable = element.is_numeric() && !wide_int(element)
+                || element.is_bool()
+                || element.is_char()
+                || element.peel_refs().is_str();
+            if !copyable && !self.program.types.cloneable_data(element) {
+                return Err("extend element".into());
+            }
+            let mut pre = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut pre)? else {
+                return Err("extend receiver".into());
+            };
+            let n = e.hir_id.local_id.as_u32();
+            let binder = self.unique_local(format!("baItem{n}"));
+            let mut item = binder.clone();
+            let mut steps = Vec::new();
+            let mut setup = pre;
+            let (source, _) =
+                self.pipeline(source_arg, false, &mut setup, &mut steps, &mut item)?;
+            self.seal_positions(&source, &mut steps);
+            let push_item = if copyable {
+                item.clone()
+            } else {
+                format!("({item}).clone()")
+            };
+            steps.push(format!("{place}.push({push_item})"));
+            setup.push(format!("for {binder} in {source} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         if tcx.trait_of_assoc(id).is_some_and(|tr| {
             tcx.is_lang_item(tr, LangItem::Iterator)
                 || (name == "rfind"
@@ -4975,12 +5055,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if ty.is_floating_point()
             && args.is_empty()
-            && matches!(name, "is_sign_negative" | "is_sign_positive")
+            && matches!(
+                name,
+                "is_sign_negative"
+                    | "is_sign_positive"
+                    | "is_nan"
+                    | "is_infinite"
+                    | "is_finite"
+                    | "is_subnormal"
+                    | "is_normal"
+            )
             && let Some(imp) = tcx.impl_of_assoc(id)
             && matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: false })
             && tcx.type_of(imp).instantiate_identity().skip_normalization() == ty
         {
-            return self.float_sign(ty, receiver, name);
+            return self.float_class(ty, receiver, name);
         }
         if ty.is_floating_point()
             && !id.is_local()
@@ -5027,6 +5116,42 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             self.helper(helper);
             return Ok(format!("{helper}({})", self.expr(receiver)?));
+        }
+        // char::to_digit folds the three digit ranges exactly like core:
+        // values below the radix in their class, letters case-insensitive,
+        // everything else None. The radix is asserted in 2..=36 because
+        // core panics outside that range; receiver and radix evaluate in
+        // source order before the check.
+        if ty.is_char()
+            && name == "to_digit"
+            && let [radix] = args
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            if !self.check.expr_ty(radix).peel_refs().is_integral() {
+                return Err("to_digit radix".into());
+            }
+            let radix_ty = self.check.expr_ty(radix).peel_refs();
+            let radix_raw = self.expr(radix)?;
+            let radix_code = if radix_ty == tcx.types.u32 {
+                radix_raw
+            } else {
+                format!("({radix_raw}).to_u32()")
+            };
+            let n = e.hir_id.local_id.as_u32();
+            let c = self.unique_local(format!("baDigitC{n}"));
+            let r = self.unique_local(format!("baDigitR{n}"));
+            let v = self.unique_local(format!("baDigitV{n}"));
+            return Ok(block(&[
+                format!("let {c}: u32 = {}", self.expr(receiver)?),
+                format!("let {r}: u32 = {radix_code}"),
+                format!("assert {r} >= 2 && {r} <= 36"),
+                format!(
+                    "let {v}: u32 = if {c} >= 48u32 && {c} <= 57u32 {{ {c} - 48u32 }} else if {c} >= 97u32 && {c} <= 122u32 {{ {c} - 97u32 + 10u32 }} else if {c} >= 65u32 && {c} <= 90u32 {{ {c} - 65u32 + 10u32 }} else {{ 4294967295u32 }}"
+                ),
+                format!("if {v} < {r} {{ Option<u32>.Some({v}) }} else {{ Option<u32>.None }}"),
+            ]));
         }
         if (ty.is_char() || ty == tcx.types.u8)
             && args.is_empty()
@@ -5838,6 +5963,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("({}).contains({})", self.expr(receiver)?, pattern));
         }
+        // str::starts_with/ends_with with a string or char pattern: blood
+        // carries the same prefix/suffix test over byte indices, exact for
+        // chars because their UTF-8 encoding cannot straddle a boundary.
+        if inherent
+            && matches!(name, "starts_with" | "ends_with")
+            && let [pat] = args
+        {
+            let pat_ty = self.check.expr_ty(pat).peel_refs();
+            let pattern = if pat_ty.is_str() {
+                self.expr(pat)?
+            } else if pat_ty.is_char() {
+                format!("std.text.from_scalar({})", self.expr(pat)?)
+            } else {
+                return Err("starts_with pattern".into());
+            };
+            return Ok(format!("({}).{name}({})", self.expr(receiver)?, pattern));
+        }
         // <[T]>::join concatenates text items with the separator between
         // them: empty input is empty text, a single item has no separator.
         // Receiver and separator evaluate once each, receiver first. The
@@ -6158,6 +6300,97 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("{place}.sort()"));
             lines.push("()".into());
             return Ok(block(&lines));
+        }
+        // rotate_left/rotate_right permute in place. The copy-out/copy-back
+        // mirrors the reverse lowering: exact because a rotation is a
+        // bijection on positions, elements are scalars copied bitwise, and
+        // the receiver place is exclusive. A shift longer than the slice
+        // panics in Rust, so it is asserted rather than reduced.
+        if matches!(name, "rotate_left" | "rotate_right")
+            && let [shift] = args
+            && self.inherent_slice_method(id, &["rotate_left", "rotate_right"])
+        {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            let elem = match receiver_ty.kind() {
+                ty::Slice(elem) => Some(*elem),
+                ty::Array(elem, _) => Some(*elem),
+                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                    Some(params.type_at(0))
+                }
+                _ => None,
+            };
+            let Some(elem) = elem else {
+                return Err("rotate of a non-slice".into());
+            };
+            let scalar = elem.is_numeric() && !wide_int(elem)
+                || elem.is_bool()
+                || elem.is_char()
+                || elem.peel_refs().is_str();
+            if !scalar {
+                return Err("rotate of a non-scalar element".into());
+            }
+            if !self.check.expr_ty(shift).peel_refs().is_integral() {
+                return Err("rotate shift".into());
+            }
+            let suffix = e.hir_id.local_id.as_u32();
+            let src = self.unique_local(format!("baRotSrc{suffix}"));
+            let tmp = self.unique_local(format!("baRotTmp{suffix}"));
+            let at = self.unique_local(format!("baRotAt{suffix}"));
+            let kk = self.unique_local(format!("baRotK{suffix}"));
+            let len = self.unique_local(format!("baRotLen{suffix}"));
+            let shift_ty = self.check.expr_ty(shift).peel_refs();
+            let shift_code = self.expr(shift)?;
+            let shift_code = if shift_ty == tcx.types.u64 || shift_ty == tcx.types.usize {
+                shift_code
+            } else {
+                format!("({shift_code}).to_u64()")
+            };
+            let tyname = self.ty(elem)?;
+            let index = if name == "rotate_left" {
+                format!("({at} + {kk}) % {len}")
+            } else {
+                format!("({at} + {len} - {kk}) % {len}")
+            };
+            let mut lines = Vec::new();
+            let mut emit = |vec_source: String| -> Vec<String> {
+                vec![
+                    format!("let {kk}: u64 = {shift_code}"),
+                    format!("let {src}: Vec<{tyname}> = {vec_source}"),
+                    format!("let {len}: u64 = {src}.len()"),
+                    format!("assert {kk} <= {len}"),
+                    format!("let {tmp}: Vec<{tyname}> = []"),
+                    format!("let {at}: u64 = 0"),
+                    format!(
+                        "while {at} < {len} {{ {tmp}.push({src}[{index}].clone()); {at} = {at} + 1 }}"
+                    ),
+                ]
+            };
+            if let ty::Adt(def, _) = receiver_ty.kind()
+                && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+            {
+                let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                    return Err("rotate of a non-place".into());
+                };
+                let mut body = emit(format!("{place}.clone()"));
+                lines.append(&mut body);
+                lines.push(format!("{at} = 0"));
+                lines.push(format!(
+                    "while {at} < {len} {{ {place}[{at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
+                ));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            if let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? {
+                let mut body = emit(format!("{base}[{start}..{end}].to_vec()"));
+                lines.append(&mut body);
+                lines.push(format!("{at} = 0"));
+                lines.push(format!(
+                    "while {at} < {len} {{ {base}[{start} + {at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
+                ));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            return Err("rotate of a non-place".into());
         }
         // slice::reverse: in-place reversal. Blood only reverses Vec
         // natively, so arrays and slices go through an ordered copy written

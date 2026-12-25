@@ -646,7 +646,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Positional adapters over a grouped slice can be folded into the index
     // arithmetic. The token is only materialized if the chain reaches a
     // terminal without an intervening effectful or data-dependent adapter.
-    fn seal_positions(&mut self, source: &str, steps: &mut Vec<String>) {
+    pub(super) fn seal_positions(&mut self, source: &str, steps: &mut Vec<String>) {
         let Some(positional) = self.pipeline_positions.remove(source) else {
             return;
         };
@@ -692,7 +692,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Peel only compiler-resolved standard adapters. Preserve their order and
     // evaluate each map once, including when the following filter rejects it.
-    fn pipeline(
+    pub(super) fn pipeline(
         &mut self,
         x: &'tcx Expr<'tcx>,
         before_args: bool,
@@ -1943,13 +1943,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                             ty::Unnormalized::new_wip(projection),
                         )
                         .map_err(|_| "unresolved string iterator item")?;
-                    if !element.is_char() {
+                    // String concatenation is exact in blood because str
+                    // is immutable data: pushing copies the bytes, which is
+                    // precisely what FromIterator does for char, &str and
+                    // String items. Other item types (numbers, &String
+                    // references behind generics) stay TODO.
+                    let item_ty = element.peel_refs();
+                    let string_item = item_ty.is_str()
+                        || matches!(item_ty.kind(), ty::Adt(def, _)
+                            if self.tcx.is_lang_item(def.did(), crate::LangItem::String));
+                    if element.is_char() {
+                        (
+                            "\"\"".into(),
+                            format!("std.text.push_scalar(mut {acc}, {item})"),
+                        )
+                    } else if string_item {
+                        ("\"\"".into(), format!("{acc}.push({item})"))
+                    } else {
                         return Err("non-char string iterator".into());
                     }
-                    (
-                        "\"\"".into(),
-                        format!("std.text.push_scalar(mut {acc}, {item})"),
-                    )
                 } else if self.tcx.is_diagnostic_item(sym::Vec, def.did()) {
                     // Blood push copies scalars. Other elements must be plain
                     // data to clone, or values a closure has just built.

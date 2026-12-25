@@ -2682,7 +2682,9 @@ fn strings() -> String { ["a", "b"].into_iter().collect() }
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertCountEqual(report["verified_symbols"], ["limited", "nested", "edited", "text"])
         self.assertEqual(report["verified_samples"], 128)
-        self.assertEqual(items["strings"]["todo"], "non-char string iterator")
+        # Collecting string slices into String is exact concatenation, so the
+        # former non-char string iterator limitation is intentionally lifted.
+        self.assertIsNone(items["strings"]["todo"])
 
     def test_mutable_places_and_derived_defaults(self):
         source = self.root / "places.rs"
