@@ -4750,7 +4750,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             definitions.push(declaration.clone());
         }
     }
-    if used_external.contains("baToUppercase(") || used_external.contains("baToLowercase(") {
+    // Defer the scalar helper until we know a translated body uses it.
+    // An unsupported iterator operation can discard the entire body.
+    let scalar_case = used_external.contains("baCaseMapping(");
+    if scalar_case {
+        definitions.extend(crate::helpers::sources("baCaseMapping"));
+    }
+    if scalar_case
+        || used_external.contains("baToUppercase(")
+        || used_external.contains("baToLowercase(")
+    {
         // Unicode case tables, emitted only in packages that case text.
         definitions.insert(0, crate::case_tables::CASE_HELPERS.trim().to_owned());
     }

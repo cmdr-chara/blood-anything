@@ -5,6 +5,7 @@ use calls::{ascii_predicate, ascii_ranges};
 pub(super) enum CharCursor {
     CharIndices { text: String, index: String },
     Utf16 { units: String, index: String },
+    Case { scalars: String, index: String },
 }
 
 // The suffix scan and eager split may visit additional scalars, in a different
@@ -82,6 +83,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         })
     }
 
+    pub(super) fn inherent_char_method(&self, id: DefId) -> bool {
+        let tcx = self.tcx;
+        tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx
+                .impl_of_assoc(id)
+                .is_some_and(|imp| tcx.type_of(imp).skip_binder().is_char())
+    }
+
     pub(super) fn text_iterator(
         &mut self,
         mode: hir::BindingMode,
@@ -112,6 +122,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(false);
         }
         let n = key.local_id.as_u32();
+        let name = tcx.item_name(id);
+        if matches!(name.as_str(), "to_uppercase" | "to_lowercase")
+            && self.inherent_char_method(id)
+            && self.check.expr_ty(receiver).peel_refs().is_char()
+        {
+            let input = self.expr(receiver)?;
+            let scalars = self.unique_local(format!("baScalars{n}"));
+            let index = self.unique_local(format!("baCursor{n}"));
+            let upper = name.as_str() == "to_uppercase";
+            lines.push(format!(
+                "let {scalars}: [u32; 3] = baCaseMapping({input}, {upper})"
+            ));
+            lines.push(format!("let {index}: u64 = 0"));
+            self.char_cursors
+                .insert(key, CharCursor::Case { scalars, index });
+            return Ok(true);
+        }
         if self.str_method(id, "encode_utf16") {
             let ty = self.check.expr_ty(receiver).peel_refs();
             if !ty.is_str()
@@ -133,7 +160,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .insert(key, CharCursor::Utf16 { units, index });
             return Ok(true);
         }
-        if tcx.item_name(id).as_str() != "peekable"
+        if name.as_str() != "peekable"
             || !tcx
                 .trait_of_assoc(id)
                 .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator))
@@ -183,6 +210,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .trait_of_assoc(id)
                 .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator));
         match cursor {
+            CharCursor::Case { scalars, index } if next => {
+                self.helper("baReadCase");
+                Ok(Some(format!("baReadCase({scalars}, mut {index})")))
+            }
             CharCursor::Utf16 { units, index } if next => {
                 self.helper("baReadUtf16");
                 Ok(Some(format!("baReadUtf16({units}, mut {index})")))
@@ -196,6 +227,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.helper("baReadChar");
                 Ok(Some(format!("baReadChar({text}, mut {index}, {next})")))
             }
+            CharCursor::Case { .. } => Err("unsupported case iterator operation".into()),
             CharCursor::Utf16 { .. } => Err("unsupported UTF-16 cursor operation".into()),
             CharCursor::CharIndices { .. } => {
                 Err("unsupported peekable char indices operation".into())
