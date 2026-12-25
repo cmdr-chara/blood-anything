@@ -3,6 +3,7 @@ mod constants;
 mod integer;
 mod iter;
 mod mir_inline;
+mod text;
 mod traits;
 mod wide;
 
@@ -495,15 +496,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if rebindable_shared {
                     let local = local_names.name(program, binding);
                     let source = program.functions[&key].params[i].0.clone();
-                    let mapped = if crate::types::shared_str(ty) {
-                        "view str".into()
+                    let (mapped, init) = if crate::types::shared_str(ty) {
+                        // A pattern argument can rebind the receiver. Keep
+                        // the binding owned if it can escape in a snapshot.
+                        if program.functions[&key].snapshot_text {
+                            ("str".into(), format!("{source}.clone()"))
+                        } else {
+                            ("view str".into(), source)
+                        }
                     } else {
-                        program
+                        let mapped = program
                             .types
                             .signature_type(ty)
-                            .expect("validated shared reference parameter")
+                            .expect("validated shared reference parameter");
+                        (mapped, source)
                     };
-                    let init = source;
                     prologues.push(format!("let {local}: {mapped} = {init}"));
                     bindings.insert(binding, local);
                 } else {
@@ -8507,6 +8514,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             }
                             value
                         }
+                    };
+                    // A match returning either the trimmed input or a subslice
+                    // must own the selected string before leaving the arm.
+                    let body = if crate::types::shared_str(match_ty)
+                        && self.program.functions[&self.key].snapshot_text
+                        && !self.check.expr_ty(arm.body).is_never()
+                        && !self.contains_text_view(e)
+                    {
+                        format!("({body}).clone()")
+                    } else {
+                        body
                     };
                     let body = if at_prologues.is_empty() {
                         body

@@ -2167,6 +2167,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return self.float_midpoint(e, ty, first, second);
             }
         }
+        if matches!(fun.kind, E::Path(_))
+            && let [receiver, rest @ ..] = args
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx
+                .impl_of_assoc(id)
+                .is_some_and(|imp| tcx.type_of(imp).skip_binder().is_str())
+            && let Some(value) = self.text_matches(tcx.item_name(id).as_str(), receiver, rest)?
+        {
+            return Ok(value);
+        }
         // Hash container constructors lower to the native Blood ones. The
         // Default::default() on a hash container is the empty map/set: the
         // standard impl is structural, and no user impl can exist for a
@@ -3597,7 +3608,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         )))
     }
 
-    fn helper(&self, name: &'static str) {
+    pub(super) fn helper(&self, name: &'static str) {
         self.program
             .types
             .helpers
@@ -4394,7 +4405,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ".None".into(),
                 ),
                 "is_none_or" => (body, "true".into()),
-                "map" => (format!("{}.Some({body})", self.ty(output)?), ".None".into()),
+                "map" => {
+                    // Mapping a matched index to a shared record stores an
+                    // owned snapshot in Some. Cloning the outer Option at
+                    // return would already have moved the borrowed record.
+                    let body = if let ty::Adt(_, params) = output.kind()
+                        && let ty::Ref(_, inner, hir::Mutability::Not) = params.type_at(0).kind()
+                        && inner.is_adt()
+                        && self.program.types.snapshot_output(output)
+                    {
+                        format!("({body}).clone()")
+                    } else {
+                        body
+                    };
+                    (format!("{}.Some({body})", self.ty(output)?), ".None".into())
+                }
                 "and_then" => (body, ".None".into()),
                 _ => (body, default),
             }
@@ -5877,6 +5902,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return self.reduce(e, receiver, name, args);
             }
         }
+        if let Some(value) = self.split_terminal(e, id, receiver, args)? {
+            return Ok(value);
+        }
         if let Some(code) = self.trait_operation(e, false) {
             return code;
         }
@@ -7115,26 +7143,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 pattern
             ));
         }
-        if inherent && args.is_empty() && matches!(name, "trim" | "trim_start" | "trim_end") {
-            self.program
-                .types
-                .helpers
-                .borrow_mut()
-                .insert("baTrim".to_owned());
-            let text = self.expr(receiver)?;
-            if name == "trim" {
-                return Ok(format!("baTrim({text})"));
-            }
-            let copy = self.unique_local(format!("baTrimmed{}", e.hir_id.local_id.as_u32()));
-            let range = if name == "trim_start" {
-                format!("baTrimStart({copy})..")
-            } else {
-                format!("0..baTrimEnd({copy})")
-            };
-            return Ok(block(&[
-                format!("let {copy}: str = ({text}).clone()"),
-                format!("({copy}[{range}]).clone()"),
-            ]));
+        if inherent && let Some(value) = self.text_matches(name, receiver, args)? {
+            return Ok(value);
         }
         if text
             && name == "replace"
@@ -7161,28 +7171,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             self.helper(helper);
             return Ok(format!("{helper}({}, {pattern})", self.expr(receiver)?));
-        }
-        if inherent
-            && let [pattern] = args
-            && matches!(name, "trim_start_matches" | "trim_end_matches")
-            && let E::Lit(lit) = pattern.kind
-            && matches!(lit.node, rustc_ast::LitKind::Char(_))
-            && let Some(pattern) = self.text_pattern(pattern)?
-        {
-            let helper = if name == "trim_start_matches" {
-                "baStripPrefix"
-            } else {
-                "baStripSuffix"
-            };
-            self.helper(helper);
-            let left = self.unique_local(format!("baTrimmed{}", e.hir_id.local_id.as_u32()));
-            return Ok(block(&[
-                format!("let {left}: str = ({}).clone()", self.expr(receiver)?),
-                format!(
-                    "while true {{ {left} = match {helper}({left}, {pattern}) {{ .Some(baValue) => baValue, .None => break }} }}"
-                ),
-                left,
-            ]));
         }
         if text
             && args.is_empty()
@@ -7872,18 +7860,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id).is_none()
         {
             return self.sort_by(e, receiver, callback);
-        }
-        if inherent
-            && name == "split_once"
-            && let [pattern] = args
-            && let Some(pattern) = self.text_pattern(pattern)?
-        {
-            self.program
-                .types
-                .helpers
-                .borrow_mut()
-                .insert("baSplitOnce".to_owned());
-            return Ok(format!("baSplitOnce({}, {pattern})", self.expr(receiver)?));
         }
         if to_owned
             && text
@@ -8822,7 +8798,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 }
 
-fn ascii_predicate(name: &str) -> Option<fn(&u8) -> bool> {
+pub(super) fn ascii_predicate(name: &str) -> Option<fn(&u8) -> bool> {
     Some(match name {
         "is_ascii" => u8::is_ascii,
         "is_ascii_digit" => u8::is_ascii_digit,
@@ -8841,7 +8817,7 @@ fn ascii_predicate(name: &str) -> Option<fn(&u8) -> bool> {
 
 // Derive contiguous intervals from Rust's own ASCII tables at translation
 // time. Compare the full scalar so a non-ASCII char cannot match by truncation.
-fn ascii_ranges(value: &str, predicate: fn(&u8) -> bool) -> String {
+pub(super) fn ascii_ranges(value: &str, predicate: fn(&u8) -> bool) -> String {
     let accepted: Vec<_> = (0..=127).filter(predicate).collect();
     let mut tests = Vec::new();
     for range in accepted.chunk_by(|a, b| *a + 1 == *b) {
