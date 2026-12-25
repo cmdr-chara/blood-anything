@@ -1145,6 +1145,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.value_result_ty(self.check.expr_ty(expr)) {
             return true;
         }
+        if matches!(
+            expr.kind,
+            E::Path(_) | E::Field(..) | E::Index(..) | E::Unary(hir::UnOp::Deref, _)
+        ) {
+            return true;
+        }
         let callee = match expr.kind {
             E::Call(fun, _) => match self.check.expr_ty(fun).kind() {
                 ty::FnDef(id, _) => Some(*id),
@@ -1201,9 +1207,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.dispatch(tr, method, &all, true);
         }
         if self.value_result_ty(self.check.expr_ty(expr)) {
-            return self.expr(expr);
+            return self.raw_result(expr);
         }
-        if !matches!(expr.kind, E::Call(..) | E::MethodCall(..)) {
+        let constructor = matches!(expr.kind, E::Call(fun, _)
+            if matches!(*self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
+                if matches!(self.tcx.def_kind(id), DefKind::Ctor(..))));
+        if constructor || !matches!(expr.kind, E::Call(..) | E::MethodCall(..)) {
             // Every stored Result is std.Result-shaped regardless of the
             // error type or the enclosing mode: the representation is
             // uniform, so locals, parameters, fields and bindings all pass
@@ -1211,7 +1220,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.expr(expr);
         }
         let start = self.calls.len();
-        let code = self.expr(expr)?;
+        let code = self.raw_result(expr)?;
+        // Standard library calls already produce values.
+        if self.calls.len() == start && !code.ends_with('?') {
+            return Ok(code);
+        }
         let captured = self.capture_invocation(start, code)?;
         if !captured.starts_with("(try ") {
             return Ok(captured);
@@ -1443,7 +1456,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             let cow_output = tcx
                 .impl_of_assoc(id)
                 .map(|imp| tcx.type_of(imp).skip_binder().peel_refs())
-                .filter(|self_ty| crate::types::cow_str(tcx, *self_ty) || crate::types::cow_byte_slice(tcx, *self_ty))
+                .filter(|self_ty| {
+                    crate::types::cow_str(tcx, *self_ty)
+                        || crate::types::cow_byte_slice(tcx, *self_ty)
+                })
                 .unwrap_or(sig_output);
             if tcx.item_name(id).as_str() == "from"
                 && args.len() == 1
@@ -1462,7 +1478,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("cow conversion source".into());
                 };
                 let value = self.expr(&args[0])?;
-                return Ok(format!("BaCowStr.{variant} {{ field0: ({value}).clone() }}"));
+                return Ok(format!(
+                    "BaCowStr.{variant} {{ field0: ({value}).clone() }}"
+                ));
             }
             if tcx.item_name(id).as_str() == "from"
                 && args.len() == 1
@@ -1472,7 +1490,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let arg_ty = self.check.expr_ty(&args[0]);
                 let variant = if arg_ty.is_ref() { "Borrowed" } else { "Owned" };
                 let value = self.expr(&args[0])?;
-                return Ok(format!("BaCowBytes.{variant} {{ field0: ({value}).clone() }}"));
+                return Ok(format!(
+                    "BaCowBytes.{variant} {{ field0: ({value}).clone() }}"
+                ));
             }
         }
         if !id.is_local() {
@@ -2007,13 +2027,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if crate::types::cow_str(tcx, self.check.expr_ty(e)) {
                     let variant = tcx.item_name(parent);
                     let value = self.expr(arg)?;
-                    return Ok(format!("BaCowStr.{variant} {{ field0: ({value}).clone() }}"));
+                    return Ok(format!(
+                        "BaCowStr.{variant} {{ field0: ({value}).clone() }}"
+                    ));
                 }
                 if crate::types::cow_byte_slice(tcx, self.check.expr_ty(e)) {
                     let variant = tcx.item_name(parent);
                     let value = self.value(arg)?;
                     return if variant.as_str() == "Borrowed" {
-                        Ok(format!("BaCowBytes.Borrowed {{ field0: (({value})[..]).to_vec() }}"))
+                        Ok(format!(
+                            "BaCowBytes.Borrowed {{ field0: (({value})[..]).to_vec() }}"
+                        ))
                     } else {
                         Ok(format!("BaCowBytes.Owned {{ field0: {value} }}"))
                     };
@@ -3634,40 +3658,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             let view = self.ty(self.check.expr_ty(e).peel_refs())?;
             return Ok(format!("{{ let baAsSlice: {view} = {recv}; baAsSlice }}"));
         }
-        // Methods of str/String reached through Cow auto-deref read the
-        // payload out of the variant-preserving representation.
-        if !matches!(name, "into_owned" | "len" | "is_empty" | "is_borrowed" | "is_owned" | "to_mut" | "clone") {
-            let recv_ty = self.check.expr_ty(receiver).peel_refs();
-            let cow = if crate::types::cow_str(tcx, recv_ty) {
-                Some("baCowStrRead")
-            } else if crate::types::cow_byte_slice(tcx, recv_ty) {
-                Some("baCowBytesRead")
-            } else {
-                None
-            };
-            if let Some(reader) = cow {
-                let on_text = tcx.impl_of_assoc(id).is_some_and(|imp| {
-                    let self_ty = tcx.type_of(imp).skip_binder().peel_refs();
-                    self_ty.is_str()
-                        || self_ty
-                            .ty_adt_def()
-                            .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
-                }) || tcx.trait_of_assoc(id).is_some_and(|tr| {
-                    tcx.item_name(tr).as_str().is_empty()
-                });
-                if on_text {
-                    let recv = self.expr(receiver)?;
-                    let mut passed = Vec::new();
-                    for arg in args {
-                        passed.push(self.expr(arg)?);
-                    }
-                    return Ok(format!(
-                        "{reader}(({recv}).clone()).{name}({})",
-                        passed.join(", ")
-                    ));
-                }
-            }
-        }
         if name == "to_vec"
             && args.is_empty()
             && let Some((key, _)) = self.array_chunks_local(receiver)
@@ -3753,16 +3743,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("({recv}).message.clone()"));
             }
         }
-        if args.is_empty()
-            && crate::types::cow_str(tcx, self.check.expr_ty(receiver).peel_refs())
-        {
+        if args.is_empty() && crate::types::cow_str(tcx, self.check.expr_ty(receiver).peel_refs()) {
             if name == "into_owned" {
                 let recv = self.expr(receiver)?;
                 return Ok(format!("baCowStrIntoOwned(move {recv})"));
             }
             if name == "len" {
                 let recv = self.expr(receiver)?;
-                return Ok(format!("baCowStrRead(({recv}).clone()).len()"));
+                return Ok(format!("({recv}).len()"));
             }
             if name == "is_borrowed" {
                 self.program.functions[&self.key].cow_observed.set(true);
@@ -3784,7 +3772,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             if name == "len" {
                 let recv = self.expr(receiver)?;
-                return Ok(format!("baCowBytesRead(({recv}).clone()).len()"));
+                return Ok(format!("({recv}).len()"));
             }
         }
         if let Some(buf) = self.fmt_buffer()
@@ -4671,7 +4659,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("({source}).{method}()"));
         }
         let shared = self.program.types.shared_text(ty);
-        let text = ty.is_str() || string || shared;
+        // A method found through a Cow's auto-deref runs on the text itself.
+        let cow_text = crate::types::cow_str(tcx, ty)
+            && tcx
+                .impl_of_assoc(id)
+                .is_some_and(|imp| tcx.type_of(imp).skip_binder().is_str());
+        let text = ty.is_str() || string || shared || cow_text;
         if name == "clone"
             && args.is_empty()
             && tcx

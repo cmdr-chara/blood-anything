@@ -242,6 +242,14 @@ CASES = {
         ["probe_isok", "probe_iserr", "probe_ok", "probe_err", "probe_unwrap", "stored_concrete"],
         "Result methods is_ok/is_err/ok/err/unwrap on value-world results through instances",
     ),
+    "result_positions_probe.rs": (
+        ["p1", "p2", "p3", "p4", "p5", "p6", "p7", "p8", "p9", "p10", "p11", "p12", "p13", "p16", "p21", "p22", "p23", "p24", "p25", "p26", "p27", "p28", "p29"],
+        "Result stored, reassigned, nested, discarded and propagated outside exits",
+    ),
+    "cow_text_probe.rs": (
+        ["trim", "arg", "len", "bytes"],
+        "text methods reached through Cow auto-deref",
+    ),
     "cow_probe.rs": (
         ["probe_match", "probe_is_borrowed", "probe_into_owned", "probe_deref", "probe_eq", "probe_clone", "probe_from", "probe_fx"],
         "variant-preserving Cow: match/is_borrowed/into_owned/deref/eq/clone/From",

@@ -182,10 +182,9 @@ pub fn cow_byte_slice<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
         return false;
     };
     tcx.is_diagnostic_item(sym::Cow, def.did())
-        && args
-            .types()
-            .next()
-            .is_some_and(|inner| matches!(inner.kind(), ty::Slice(element) if *element == tcx.types.u8))
+        && args.types().next().is_some_and(
+            |inner| matches!(inner.kind(), ty::Slice(element) if *element == tcx.types.u8),
+        )
 }
 
 // Valid Rust executions only construct nonzero values of these transparent

@@ -150,6 +150,11 @@ pub struct Lower<'a, 'tcx> {
     fmt_target: Option<(hir::HirId, String)>,
     fmt_lets: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     terminated_blocks: HashSet<hir::HirId>,
+    // Expressions whose Result leaves the function: only these ride the fail
+    // channel, every other Result is a std.Result value.
+    result_exits: HashSet<hir::HirId>,
+    // Results whose consumer handles the raw channel form.
+    raw_results: HashSet<hir::HirId>,
 }
 
 // Only discard operands that Rust itself short-circuits, including
@@ -186,6 +191,46 @@ fn definite_divergence(expr: &Expr<'_>) -> bool {
         E::DropTemps(inner) | E::Use(inner, _) => definite_divergence(inner),
         _ => false,
     }
+}
+
+fn result_exits<'tcx>(body: &'tcx Expr<'tcx>) -> HashSet<hir::HirId> {
+    #[derive(Default)]
+    struct Exits(HashSet<hir::HirId>);
+    impl Exits {
+        fn tail(&mut self, e: &Expr<'_>) {
+            self.0.insert(e.hir_id);
+            match e.kind {
+                E::Block(block, _) => {
+                    if let Some(tail) = block.expr {
+                        self.tail(tail);
+                    }
+                }
+                E::If(_, yes, no) => {
+                    self.tail(yes);
+                    if let Some(no) = no {
+                        self.tail(no);
+                    }
+                }
+                E::Match(_, arms, source) if !matches!(source, MatchSource::TryDesugar(_)) => {
+                    arms.iter().for_each(|arm| self.tail(arm.body));
+                }
+                E::DropTemps(inner) | E::Use(inner, _) => self.tail(inner),
+                _ => (),
+            }
+        }
+    }
+    impl<'tcx> intravisit::Visitor<'tcx> for Exits {
+        fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+            if let E::Ret(Some(value)) = e.kind {
+                self.tail(value);
+            }
+            intravisit::walk_expr(self, e);
+        }
+    }
+    let mut exits = Exits::default();
+    exits.tail(body);
+    intravisit::Visitor::visit_expr(&mut exits, body);
+    exits.0
 }
 
 fn block(lines: &[String]) -> String {
@@ -336,6 +381,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fmt_target: None,
             fmt_lets: Default::default(),
             terminated_blocks: HashSet::new(),
+            result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
+            raw_results: HashSet::new(),
         }
     }
 
@@ -3859,28 +3906,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         continue;
                     }
                     if let Some(init) = local.init
-                        && local.els.is_none()
-                        && let PatKind::Binding(
-                            hir::BindingMode::NONE | hir::BindingMode::MUT,
-                            key,
-                            _,
-                            None,
-                        ) = local.pat.kind
-                        && result_parts(self.tcx, self.check.expr_ty(init)).is_some()
-                        && matches!(init.kind, E::Call(..) | E::MethodCall(..))
-                    {
-                        // Storing the outcome of a channel-mode call keeps the
-                        // whole Result as a value: capture the channel and
-                        // normalize the payload instead of propagating.
-                        let captured = self.capture_result(init)?;
-                        let local_ty = self.ty(self.check.expr_ty(init))?;
-                        lines.push(format!(
-                            "let {}: {local_ty} = {captured}",
-                            self.local_name(key)
-                        ));
-                        continue;
-                    }
-                    if let Some(init) = local.init
                         && let E::Closure(closure) = init.kind
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
                             local.pat.kind
@@ -4372,26 +4397,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let Some(result) = self.mutable_unit_return(expr)? {
             return Ok(result);
         }
-        // A channel-mode function returning a stored Result value re-raises
-        // the failure on its own channel: the representation bridge in the
-        // value-to-channel direction.
-        if let Some((_, error)) = result_parts(self.tcx, self.check.expr_ty(expr))
-            && self.channel_error_ty() == Some(self.tcx.erase_and_anonymize_regions(error))
-            && let Some(wrapper) = self.program.functions[&self.key].error.clone()
-            && matches!(expr.kind, E::Path(ref path)
-                if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)))
-        {
-            let stored = self.direct_value(expr)?;
-            let subject = self.unique_local("baRet".into());
-            let payload = self.unique_local("baRetOk".into());
-            let failed = self.unique_local("baRetErr".into());
-            return Ok(block(&[
-                format!("let {subject} = {stored}"),
-                format!(
-                    "match {subject} {{ .Ok({payload}) => {payload}, .Err({failed}) => fail {wrapper} {{ value: {failed} }} }}"
-                ),
-            ]));
-        }
         let result = self.direct_value(expr)?;
         let option_none = if let E::Path(ref path) = expr.kind {
             matches!(
@@ -4660,6 +4665,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         let ty = self.check.expr_ty(receiver).peel_refs();
         let text = ty.is_str()
+            || crate::types::cow_str(self.tcx, ty)
             || ty
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String));
@@ -4773,11 +4779,118 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Err("mutable Box dereference".into());
         }
-        let code = self.expr_unadjusted(e)?;
+        let code = if self.fallible(self.check.expr_ty(e)) && !self.raw_results.remove(&e.hir_id) {
+            self.result_expr(e)?
+        } else {
+            self.expr_unadjusted(e)?
+        };
         if box_copy {
             return Ok(format!("({code}).get()"));
         }
-        Ok(code)
+        // Auto-deref through a Cow reads its payload.
+        let source = self.check.expr_ty(e).peel_refs();
+        let read = if crate::types::cow_str(self.tcx, source) {
+            "baCowStrRead"
+        } else if crate::types::cow_byte_slice(self.tcx, source) {
+            "baCowBytesRead"
+        } else {
+            return Ok(code);
+        };
+        let through = self.check.expr_adjustments(e).iter().any(|adjustment| {
+            matches!(
+                adjustment.kind,
+                Adjust::Deref(DerefAdjustKind::Overloaded(_))
+            )
+        });
+        Ok(if through {
+            format!("{read}(({code}).clone())")
+        } else {
+            code
+        })
+    }
+
+    // Formatter results have their own lowering.
+    fn fallible(&self, ty: Ty<'tcx>) -> bool {
+        result_parts(self.tcx, ty).is_some_and(|(_, error)| {
+            !matches!(error.kind(), ty::Adt(def, _)
+                if matches!(self.tcx.def_path_str(def.did()).as_str(), "core::fmt::Error" | "std::fmt::Error"))
+        })
+    }
+
+    pub(super) fn raw_result(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        self.raw_results.insert(e.hir_id);
+        let code = self.expr(e);
+        self.raw_results.remove(&e.hir_id);
+        code
+    }
+
+    fn result_expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        let function = &self.program.functions[&self.key];
+        let exit = self.result_exits.contains(&e.hir_id) && !function.error_value;
+        let wrapper = function.error.clone().filter(|_| exit);
+        match e.kind {
+            E::Call(fun, [arg])
+                if matches!(*self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
+                    if matches!(self.tcx.def_kind(id), hir::def::DefKind::Ctor(..))) =>
+            {
+                if wrapper.is_some() {
+                    return self.expr_unadjusted(e);
+                }
+                let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+                    return Err("Result constructor".into());
+                };
+                let ok = self
+                    .tcx
+                    .is_lang_item(self.tcx.parent(id), crate::LangItem::ResultOk);
+                let arg_ty = self.check.expr_ty(arg);
+                let mut value = if wide_int(arg_ty) {
+                    self.wide_value(arg)?
+                } else {
+                    self.expr(arg)?
+                };
+                if self.program.types.text_snapshot(arg_ty)
+                    || (!arg_ty.has_param() && !self.program.types.is_copy(arg_ty))
+                {
+                    value = format!("({value}).clone()");
+                }
+                Ok(format!(".{}({value})", if ok { "Ok" } else { "Err" }))
+            }
+            E::Call(..) | E::MethodCall(..) => {
+                let start = self.calls.len();
+                if wrapper.is_none() {
+                    return self.capture_result(e);
+                }
+                let code = self.expr_unadjusted(e)?;
+                let value = self.calls[start..]
+                    .last()
+                    .is_some_and(|call| self.program.functions[&call.target].error_value)
+                    && self.expr_is_value_result(e);
+                match wrapper {
+                    Some(wrapper) if value => Ok(self.raise_stored(code, &wrapper)),
+                    _ => Ok(code),
+                }
+            }
+            E::Path(_) | E::Field(..) | E::Index(..) | E::Unary(UnOp::Deref, _) => {
+                let code = self.expr_unadjusted(e)?;
+                Ok(match wrapper {
+                    Some(wrapper) => self.raise_stored(code, &wrapper),
+                    None => code,
+                })
+            }
+            _ => self.expr_unadjusted(e),
+        }
+    }
+
+    fn raise_stored(&mut self, stored: String, wrapper: &str) -> String {
+        let subject = self.unique_local("baRet".into());
+        let payload = self.unique_local("baRetOk".into());
+        let failed = self.unique_local("baRetErr".into());
+        block(&[
+            format!("let {subject} = {stored}"),
+            format!(
+                "match {subject} {{ .Ok({payload}) => {payload}, .Err({failed}) => fail {wrapper} {{ value: {failed} }} }}"
+            ),
+        ])
     }
 
     fn expr_unadjusted(&mut self, e: &'tcx Expr<'tcx>) -> Code {
@@ -5609,9 +5722,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             {
                 // b".." as &[u8]: the array value becomes a slice view; the
                 // annotated binding performs the coercion once.
-                let ty::Array(item, _) = *self.check.expr_ty(x).peel_refs().kind() else {
-                    return Err("array cast source".into());
-                };
                 let value = self.expr(x)?;
                 Ok(format!(
                     "{{ let baSliceCast: {} = {value}; baSliceCast }}",
@@ -5777,6 +5887,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     // exactly the writes themselves.
                     return self.expr(value);
                 }
+                if matches!(value.kind, E::Call(..) | E::MethodCall(..)) {
+                    self.raw_results.insert(value.hir_id);
+                }
                 let ret = normalized_signature(self.tcx, self.key)?.output();
                 let option = |t: Ty<'tcx>| {
                     t.ty_adt_def()
@@ -5841,11 +5954,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     } else {
                         self.capture_result(value)?
                     };
-                    let payload_expr = failed.clone();
                     return Ok(block(&[
                         format!("let {subject} = {operand}"),
                         format!(
-                            "match {subject} {{ .Ok({payload}) => {payload}, .Err({failed}) => fail {wrapper} {{ value: {payload_expr} }} }}"
+                            "match {subject} {{ .Ok({payload}) => {payload}, .Err({failed}) => fail {wrapper} {{ value: {failed} }} }}"
                         ),
                     ]));
                 }
@@ -5911,15 +6023,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             .tcx
                             .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
                         {
-                            let value_world = self.expr_is_value_result(head)
-                                || self.program.functions[&self.key].error_value;
                             match inner.kind {
                                 PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
                                     // Captures are normalized at production,
                                     // so the payload is the raw error value.
-                                    let _ = value_world;
-                                    self.bindings
-                                        .insert(key, self.local_name(key));
+                                    self.bindings.insert(key, self.local_name(key));
                                 }
                                 PatKind::Wild => (),
                                 PatKind::TupleStruct(_, [field], _)
@@ -5935,8 +6043,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                     ));
                                     match field.kind {
                                         PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
-                                            self.bindings
-                                                .insert(key, format!("{outer}.field0"));
+                                            self.bindings.insert(key, format!("{outer}.field0"));
                                         }
                                         PatKind::Wild => (),
                                         _ => return Err("destructured error".into()),

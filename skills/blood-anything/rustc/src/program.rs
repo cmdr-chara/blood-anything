@@ -703,37 +703,6 @@ fn needed_trait_uses<'tcx>(
     }
 }
 
-fn cow_output<'tcx>(tcx: TyCtxt<'tcx>, ty: ty::Ty<'tcx>) -> bool {
-    ty.walk()
-        .filter_map(|arg| arg.as_type())
-        .any(|part| crate::types::cow_str(tcx, part) || crate::types::cow_byte_slice(tcx, part))
-}
-
-fn none_output<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    check: &TypeckResults<'tcx>,
-    expr: &hir::Expr<'tcx>,
-) -> bool {
-    match expr.kind {
-        hir::ExprKind::Block(block, _) => {
-            block.stmts.is_empty() && block.expr.is_some_and(|tail| none_output(tcx, check, tail))
-        }
-        hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) => {
-            none_output(tcx, check, inner)
-        }
-        hir::ExprKind::Path(ref path) => {
-            let direct = match path {
-                hir::QPath::Resolved(_, resolved) => resolved.res.opt_def_id(),
-                _ => None,
-            };
-            direct
-                .or_else(|| check.qpath_res(path, expr.hir_id).opt_def_id())
-                .is_some_and(|id| tcx.def_path_str(id).ends_with("::None"))
-        }
-        _ => false,
-    }
-}
-
 fn same_projection<'tcx>(ty: Ty<'tcx>, item: DefId, param: &ty::GenericParamDef) -> bool {
     matches!(ty.kind(), ty::Alias(_, alias)
         if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == item)
@@ -866,8 +835,6 @@ impl<'tcx> Function<'tcx> {
         let body = tcx.hir_body_owned_by(id.expect_local());
         types.projections.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
-        let check = tcx.typeck(body.id().hir_id.owner.def_id);
-
         let generics = tcx.generics_of(id);
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_trait_clause() else {
@@ -1512,7 +1479,11 @@ impl<'tcx> Function<'tcx> {
                 }
                 let mut wraps = Vec::new();
                 for (param, ty, _) in &rewrites {
-                    let ctor = if ty == "BaCowStr" { "BaCowStr" } else { "BaCowBytes" };
+                    let ctor = if ty == "BaCowStr" {
+                        "BaCowStr"
+                    } else {
+                        "BaCowBytes"
+                    };
                     wraps.push(format!(
                         "let {param} = {ctor}.Owned {{ field0: ({param}).clone() }}"
                     ));
@@ -2234,7 +2205,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         definitions.push(format!("pub struct {name} {{ value: {ty} }}"));
     }
     if program.types.cow_str_used.get() {
-        definitions.push("pub enum BaCowStr { Borrowed { field0: str }, Owned { field0: str } }".to_owned());
+        definitions.push(
+            "pub enum BaCowStr { Borrowed { field0: str }, Owned { field0: str } }".to_owned(),
+        );
         definitions.push("fn baCowStrIntoOwned(move cow: BaCowStr) -> str { match cow { .Borrowed { field0: x } => move x, .Owned { field0: x } => move x } }".to_owned());
         definitions.push("fn baCowStrRead(cow: BaCowStr) -> str { match cow { .Borrowed { field0: x } => (x).clone(), .Owned { field0: x } => (x).clone() } }".to_owned());
         definitions.push("fn baCowStrClone(cow: BaCowStr) -> BaCowStr { match cow { .Borrowed { field0: x } => BaCowStr.Borrowed { field0: (x).clone() }, .Owned { field0: x } => BaCowStr.Owned { field0: (x).clone() } } }".to_owned());
@@ -2242,7 +2215,10 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         definitions.push("fn baCowStrIsOwned(cow: BaCowStr) -> bool { match cow { .Borrowed { field0: x } => false, .Owned { field0: x } => true } }".to_owned());
     }
     if program.types.cow_bytes_used.get() {
-        definitions.push("pub enum BaCowBytes { Borrowed { field0: Vec<u8> }, Owned { field0: Vec<u8> } }".to_owned());
+        definitions.push(
+            "pub enum BaCowBytes { Borrowed { field0: Vec<u8> }, Owned { field0: Vec<u8> } }"
+                .to_owned(),
+        );
         definitions.push("fn baCowBytesIntoOwned(move cow: BaCowBytes) -> Vec<u8> { match cow { .Borrowed { field0: x } => move x, .Owned { field0: x } => move x } }".to_owned());
         definitions.push("fn baCowBytesRead(cow: BaCowBytes) -> Vec<u8> { match cow { .Borrowed { field0: x } => (x).clone(), .Owned { field0: x } => (x).clone() } }".to_owned());
         definitions.push("fn baCowBytesClone(cow: BaCowBytes) -> BaCowBytes { match cow { .Borrowed { field0: x } => BaCowBytes.Borrowed { field0: (x).clone() }, .Owned { field0: x } => BaCowBytes.Owned { field0: (x).clone() } } }".to_owned());

@@ -724,15 +724,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 error_value = true;
                 ty
             } else {
-            // The operation yields the raw error value like every other
-            // std.Result in the program: the wrapper only exists on the
-            // channel, and the dispatch unwraps it exactly once.
-            if self.program.functions[&self.key].error.is_none() || !same {
-                return Err("trait operation error type".into());
-            }
-            channel_error = true;
-            let ty = format!("std.Result<{}, {}>", output(value)?, output(error)?);
-            ty
+                // The operation yields the raw error value like every other
+                // std.Result in the program: the wrapper only exists on the
+                // channel, and the dispatch unwraps it exactly once.
+                if self.program.functions[&self.key].error.is_none() || !same {
+                    return Err("trait operation error type".into());
+                }
+                channel_error = true;
+                let ty = format!("std.Result<{}, {}>", output(value)?, output(error)?);
+                ty
             }
         } else {
             if self.program.types.borrowed(sig.output()) {
