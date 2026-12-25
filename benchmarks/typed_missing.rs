@@ -1438,6 +1438,8 @@ enum MiniJsonCode {
     EofWhileParsingValue,
     ExpectedColon,
     ExpectedSomeIdent,
+    InvalidNumber,
+    NumberOutOfRange,
     TrailingComma,
     TrailingCharacters,
 }
@@ -1447,6 +1449,55 @@ struct MiniJsonError {
     code: MiniJsonCode,
     line: usize,
     column: usize,
+}
+
+static POW10: [f64; 309] = [
+    1e000, 1e001, 1e002, 1e003, 1e004, 1e005, 1e006, 1e007, 1e008, 1e009, //
+    1e010, 1e011, 1e012, 1e013, 1e014, 1e015, 1e016, 1e017, 1e018, 1e019, //
+    1e020, 1e021, 1e022, 1e023, 1e024, 1e025, 1e026, 1e027, 1e028, 1e029, //
+    1e030, 1e031, 1e032, 1e033, 1e034, 1e035, 1e036, 1e037, 1e038, 1e039, //
+    1e040, 1e041, 1e042, 1e043, 1e044, 1e045, 1e046, 1e047, 1e048, 1e049, //
+    1e050, 1e051, 1e052, 1e053, 1e054, 1e055, 1e056, 1e057, 1e058, 1e059, //
+    1e060, 1e061, 1e062, 1e063, 1e064, 1e065, 1e066, 1e067, 1e068, 1e069, //
+    1e070, 1e071, 1e072, 1e073, 1e074, 1e075, 1e076, 1e077, 1e078, 1e079, //
+    1e080, 1e081, 1e082, 1e083, 1e084, 1e085, 1e086, 1e087, 1e088, 1e089, //
+    1e090, 1e091, 1e092, 1e093, 1e094, 1e095, 1e096, 1e097, 1e098, 1e099, //
+    1e100, 1e101, 1e102, 1e103, 1e104, 1e105, 1e106, 1e107, 1e108, 1e109, //
+    1e110, 1e111, 1e112, 1e113, 1e114, 1e115, 1e116, 1e117, 1e118, 1e119, //
+    1e120, 1e121, 1e122, 1e123, 1e124, 1e125, 1e126, 1e127, 1e128, 1e129, //
+    1e130, 1e131, 1e132, 1e133, 1e134, 1e135, 1e136, 1e137, 1e138, 1e139, //
+    1e140, 1e141, 1e142, 1e143, 1e144, 1e145, 1e146, 1e147, 1e148, 1e149, //
+    1e150, 1e151, 1e152, 1e153, 1e154, 1e155, 1e156, 1e157, 1e158, 1e159, //
+    1e160, 1e161, 1e162, 1e163, 1e164, 1e165, 1e166, 1e167, 1e168, 1e169, //
+    1e170, 1e171, 1e172, 1e173, 1e174, 1e175, 1e176, 1e177, 1e178, 1e179, //
+    1e180, 1e181, 1e182, 1e183, 1e184, 1e185, 1e186, 1e187, 1e188, 1e189, //
+    1e190, 1e191, 1e192, 1e193, 1e194, 1e195, 1e196, 1e197, 1e198, 1e199, //
+    1e200, 1e201, 1e202, 1e203, 1e204, 1e205, 1e206, 1e207, 1e208, 1e209, //
+    1e210, 1e211, 1e212, 1e213, 1e214, 1e215, 1e216, 1e217, 1e218, 1e219, //
+    1e220, 1e221, 1e222, 1e223, 1e224, 1e225, 1e226, 1e227, 1e228, 1e229, //
+    1e230, 1e231, 1e232, 1e233, 1e234, 1e235, 1e236, 1e237, 1e238, 1e239, //
+    1e240, 1e241, 1e242, 1e243, 1e244, 1e245, 1e246, 1e247, 1e248, 1e249, //
+    1e250, 1e251, 1e252, 1e253, 1e254, 1e255, 1e256, 1e257, 1e258, 1e259, //
+    1e260, 1e261, 1e262, 1e263, 1e264, 1e265, 1e266, 1e267, 1e268, 1e269, //
+    1e270, 1e271, 1e272, 1e273, 1e274, 1e275, 1e276, 1e277, 1e278, 1e279, //
+    1e280, 1e281, 1e282, 1e283, 1e284, 1e285, 1e286, 1e287, 1e288, 1e289, //
+    1e290, 1e291, 1e292, 1e293, 1e294, 1e295, 1e296, 1e297, 1e298, 1e299, //
+    1e300, 1e301, 1e302, 1e303, 1e304, 1e305, 1e306, 1e307, 1e308,
+];
+
+macro_rules! mini_overflow {
+    ($a:ident * 10 + $b:ident, $c:expr) => {
+        match $c {
+            c => $a >= c / 10 && ($a > c / 10 || $b > c % 10),
+        }
+    };
+}
+
+#[derive(Clone, Copy, Debug)]
+enum MiniNumber {
+    F64(f64),
+    U64(u64),
+    I64(i64),
 }
 
 struct MiniJson<R> {
@@ -1531,6 +1582,351 @@ impl<'de, R: serde_json::de::Read<'de>> MiniJson<R> {
             Some(_) => Err(self.peek_error(MiniJsonCode::TrailingCharacters)),
             None => Err(self.peek_error(MiniJsonCode::EofWhileParsingObject)),
         }
+    }
+
+    fn parse_any_number(&mut self, positive: bool) -> Result<MiniNumber, MiniJsonError> {
+        self.parse_integer(positive)
+    }
+
+    fn parse_integer(&mut self, positive: bool) -> Result<MiniNumber, MiniJsonError> {
+        let next = match self.read.next().unwrap() {
+            Some(b) => b,
+            None => {
+                return Err(self.error(MiniJsonCode::EofWhileParsingValue));
+            }
+        };
+
+        match next {
+            b'0' => {
+                // There can be only one leading '0'.
+                match self.peek_or_null()? {
+                    b'0'..=b'9' => Err(self.peek_error(MiniJsonCode::InvalidNumber)),
+                    _ => self.parse_number(positive, 0),
+                }
+            }
+            c @ b'1'..=b'9' => {
+                let mut significand = (c - b'0') as u64;
+
+                loop {
+                    match self.peek_or_null()? {
+                        c @ b'0'..=b'9' => {
+                            let digit = (c - b'0') as u64;
+
+                            // We need to be careful with overflow. If we can,
+                            // try to keep the number as a `u64` until we grow
+                            // too large. At that point, switch to parsing the
+                            // value as a `f64`.
+                            if mini_overflow!(significand * 10 + digit, u64::MAX) {
+                                return Ok(MiniNumber::F64(self.parse_long_integer(positive, significand)?));
+                            }
+
+                            self.read.discard();
+                            significand = significand * 10 + digit;
+                        }
+                        _ => {
+                            return self.parse_number(positive, significand);
+                        }
+                    }
+                }
+            }
+            _ => Err(self.error(MiniJsonCode::InvalidNumber)),
+        }
+    }
+
+    fn parse_number(&mut self, positive: bool, significand: u64) -> Result<MiniNumber, MiniJsonError> {
+        Ok(match self.peek_or_null()? {
+            b'.' => MiniNumber::F64(self.parse_decimal(positive, significand, 0)?),
+            b'e' | b'E' => MiniNumber::F64(self.parse_exponent(positive, significand, 0)?),
+            _ => {
+                if positive {
+                    MiniNumber::U64(significand)
+                } else {
+                    let neg = (significand as i64).wrapping_neg();
+
+                    // Convert into a float if we underflow, or on `-0`.
+                    if neg >= 0 {
+                        MiniNumber::F64(-(significand as f64))
+                    } else {
+                        MiniNumber::I64(neg)
+                    }
+                }
+            }
+        })
+    }
+
+    fn parse_decimal(
+        &mut self,
+        positive: bool,
+        mut significand: u64,
+        exponent_before_decimal_point: i32,
+    ) -> Result<f64, MiniJsonError> {
+        self.read.discard();
+
+        let mut exponent_after_decimal_point = 0;
+        while let c @ b'0'..=b'9' = self.peek_or_null()? {
+            let digit = (c - b'0') as u64;
+
+            if mini_overflow!(significand * 10 + digit, u64::MAX) {
+                let exponent = exponent_before_decimal_point + exponent_after_decimal_point;
+                return self.parse_decimal_overflow(positive, significand, exponent);
+            }
+
+            self.read.discard();
+            significand = significand * 10 + digit;
+            exponent_after_decimal_point -= 1;
+        }
+
+        // Error if there is not at least one digit after the decimal point.
+        if exponent_after_decimal_point == 0 {
+            match self.read.peek().unwrap() {
+                Some(_) => return Err(self.peek_error(MiniJsonCode::InvalidNumber)),
+                None => return Err(self.peek_error(MiniJsonCode::EofWhileParsingValue)),
+            }
+        }
+
+        let exponent = exponent_before_decimal_point + exponent_after_decimal_point;
+        match self.peek_or_null()? {
+            b'e' | b'E' => self.parse_exponent(positive, significand, exponent),
+            _ => self.f64_from_parts(positive, significand, exponent),
+        }
+    }
+
+    fn parse_exponent(
+        &mut self,
+        positive: bool,
+        significand: u64,
+        starting_exp: i32,
+    ) -> Result<f64, MiniJsonError> {
+        self.read.discard();
+
+        let positive_exp = match self.peek_or_null()? {
+            b'+' => {
+                self.read.discard();
+                true
+            }
+            b'-' => {
+                self.read.discard();
+                false
+            }
+            _ => true,
+        };
+
+        let next = match self.read.next().unwrap() {
+            Some(b) => b,
+            None => {
+                return Err(self.error(MiniJsonCode::EofWhileParsingValue));
+            }
+        };
+
+        // Make sure a digit follows the exponent place.
+        let mut exp = match next {
+            c @ b'0'..=b'9' => (c - b'0') as i32,
+            _ => {
+                return Err(self.error(MiniJsonCode::InvalidNumber));
+            }
+        };
+
+        while let c @ b'0'..=b'9' = self.peek_or_null()? {
+            self.read.discard();
+            let digit = (c - b'0') as i32;
+
+            if mini_overflow!(exp * 10 + digit, i32::MAX) {
+                let zero_significand = significand == 0;
+                return self.parse_exponent_overflow(positive, zero_significand, positive_exp);
+            }
+
+            exp = exp * 10 + digit;
+        }
+
+        let final_exp = if positive_exp {
+            starting_exp.saturating_add(exp)
+        } else {
+            starting_exp.saturating_sub(exp)
+        };
+
+        self.f64_from_parts(positive, significand, final_exp)
+    }
+
+    fn parse_long_integer(&mut self, positive: bool, significand: u64) -> Result<f64, MiniJsonError> {
+        let mut exponent = 0;
+        loop {
+            match self.peek_or_null()? {
+                b'0'..=b'9' => {
+                    self.read.discard();
+                    // This could overflow... if your integer is gigabytes long.
+                    // Ignore that possibility.
+                    exponent += 1;
+                }
+                b'.' => {
+                    return self.parse_decimal(positive, significand, exponent);
+                }
+                b'e' | b'E' => {
+                    return self.parse_exponent(positive, significand, exponent);
+                }
+                _ => {
+                    return self.f64_from_parts(positive, significand, exponent);
+                }
+            }
+        }
+    }
+
+    fn parse_decimal_overflow(
+        &mut self,
+        positive: bool,
+        significand: u64,
+        exponent: i32,
+    ) -> Result<f64, MiniJsonError> {
+        // The next multiply/add would overflow, so just ignore all further
+        // digits.
+        while let b'0'..=b'9' = self.peek_or_null()? {
+            self.read.discard();
+        }
+
+        match self.peek_or_null()? {
+            b'e' | b'E' => self.parse_exponent(positive, significand, exponent),
+            _ => self.f64_from_parts(positive, significand, exponent),
+        }
+    }
+
+    fn scan_integer128(&mut self, buf: &mut String) -> Result<(), MiniJsonError> {
+        match self.next_char_or_null()? {
+            b'0' => {
+                buf.push('0');
+                // There can be only one leading '0'.
+                match self.peek_or_null()? {
+                    b'0'..=b'9' => Err(self.peek_error(MiniJsonCode::InvalidNumber)),
+                    _ => Ok(()),
+                }
+            }
+            c @ b'1'..=b'9' => {
+                buf.push(c as char);
+                while let c @ b'0'..=b'9' = self.peek_or_null()? {
+                    self.read.discard();
+                    buf.push(c as char);
+                }
+                Ok(())
+            }
+            _ => Err(self.error(MiniJsonCode::InvalidNumber)),
+        }
+    }
+
+    fn parse_exponent_overflow(
+        &mut self,
+        positive: bool,
+        zero_significand: bool,
+        positive_exp: bool,
+    ) -> Result<f64, MiniJsonError> {
+        // Error instead of +/- infinity.
+        if !zero_significand && positive_exp {
+            return Err(self.error(MiniJsonCode::NumberOutOfRange));
+        }
+
+        while let b'0'..=b'9' = self.peek_or_null()? {
+            self.read.discard();
+        }
+        Ok(if positive { 0.0 } else { -0.0 })
+    }
+
+    fn f64_from_parts(
+        &mut self,
+        positive: bool,
+        significand: u64,
+        mut exponent: i32,
+    ) -> Result<f64, MiniJsonError> {
+        let mut f = significand as f64;
+        loop {
+            match POW10.get(exponent.wrapping_abs() as usize) {
+                Some(&pow) => {
+                    if exponent >= 0 {
+                        f *= pow;
+                        if f.is_infinite() {
+                            return Err(self.error(MiniJsonCode::NumberOutOfRange));
+                        }
+                    } else {
+                        f /= pow;
+                    }
+                    break;
+                }
+                None => {
+                    if f == 0.0 {
+                        break;
+                    }
+                    if exponent >= 0 {
+                        return Err(self.error(MiniJsonCode::NumberOutOfRange));
+                    }
+                    f /= 1e308;
+                    exponent += 308;
+                }
+            }
+        }
+        Ok(if positive { f } else { -f })
+    }
+
+    fn ignore_integer(&mut self) -> Result<(), MiniJsonError> {
+        match self.next_char_or_null()? {
+            b'0' => {
+                // There can be only one leading '0'.
+                if let b'0'..=b'9' = self.peek_or_null()? {
+                    return Err(self.peek_error(MiniJsonCode::InvalidNumber));
+                }
+            }
+            b'1'..=b'9' => {
+                while let b'0'..=b'9' = self.peek_or_null()? {
+                    self.read.discard();
+                }
+            }
+            _ => {
+                return Err(self.error(MiniJsonCode::InvalidNumber));
+            }
+        }
+
+        match self.peek_or_null()? {
+            b'.' => self.ignore_decimal(),
+            b'e' | b'E' => self.ignore_exponent(),
+            _ => Ok(()),
+        }
+    }
+
+    fn ignore_decimal(&mut self) -> Result<(), MiniJsonError> {
+        self.read.discard();
+
+        let mut at_least_one_digit = false;
+        while let b'0'..=b'9' = self.peek_or_null()? {
+            self.read.discard();
+            at_least_one_digit = true;
+        }
+
+        if !at_least_one_digit {
+            return Err(self.peek_error(MiniJsonCode::InvalidNumber));
+        }
+
+        match self.peek_or_null()? {
+            b'e' | b'E' => self.ignore_exponent(),
+            _ => Ok(()),
+        }
+    }
+
+    fn ignore_exponent(&mut self) -> Result<(), MiniJsonError> {
+        self.read.discard();
+
+        match self.peek_or_null()? {
+            b'+' | b'-' => self.read.discard(),
+            _ => {}
+        }
+
+        // Make sure a digit follows the exponent place.
+        match self.next_char_or_null()? {
+            b'0'..=b'9' => {}
+            _ => {
+                return Err(self.error(MiniJsonCode::InvalidNumber));
+            }
+        }
+
+        while let b'0'..=b'9' = self.peek_or_null()? {
+            self.read.discard();
+        }
+
+        Ok(())
     }
 }
 
@@ -2075,6 +2471,8 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
             MiniJsonCode::EofWhileParsingValue => "EofWhileParsingValue",
             MiniJsonCode::ExpectedColon => "ExpectedColon",
             MiniJsonCode::ExpectedSomeIdent => "ExpectedSomeIdent",
+            MiniJsonCode::InvalidNumber => "InvalidNumber",
+            MiniJsonCode::NumberOutOfRange => "NumberOutOfRange",
             MiniJsonCode::TrailingComma => "TrailingComma",
             MiniJsonCode::TrailingCharacters => "TrailingCharacters",
         }
@@ -2161,6 +2559,140 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
         }
     }
     println!("}}");
+
+    for (case, text) in [
+        "", "0", "00", "7", "123456789", "12x", "x", "-1", "0.", "0.5", "0.5e", "10.25E+7", "1.e4",
+        "3e", "3e+", "3e-9", "3E12,", "0e0", "9.0.1", "4e5.6", "5e\n1", ".5", "e5", "/", ":", "1:", "1/",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let bytes = text.as_bytes();
+        println!("test \"missing json deserializer ignored number {case}\" {{");
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            for method in ["ignore_integer", "ignore_decimal", "ignore_exponent"] {
+                // The last two discard the byte their caller has already peeked.
+                if bytes.is_empty() && method != "ignore_integer" {
+                    continue;
+                }
+                let var = format!("{method}_{kind}_{case}");
+                println!("    let {var} = {}", json_des_expr(kind, bytes, 0));
+                let (result, end_index) = match method {
+                    "ignore_integer" => mini_call!(kind, bytes, 0, ignore_integer()),
+                    "ignore_decimal" => mini_call!(kind, bytes, 0, ignore_decimal()),
+                    _ => mini_call!(kind, bytes, 0, ignore_exponent()),
+                };
+                print_json_unit_assert(&format!("de__Deserializer_R__{method}<{kind}>(mut {var})"), result);
+                println!("    assert {} == {end_index}", json_des_index(kind, &var));
+            }
+            let mut buffer = String::from("é-");
+            let (result, end_index) = mini_call!(kind, bytes, 0, scan_integer128(&mut buffer));
+            let var = format!("scan_{kind}_{case}");
+            println!("    let {var} = {}", json_des_expr(kind, bytes, 0));
+            println!("    let buf_{var}: str = \"é-\"");
+            print_json_unit_assert(&format!("de__Deserializer_R__scan_integer128<{kind}>(mut {var}, mut buf_{var})"), result);
+            println!("    assert buf_{var} == {buffer:?}");
+            println!("    assert {} == {end_index}", json_des_index(kind, &var));
+        }
+        println!("}}");
+    }
+
+    fn print_json_float_assert(call: &str, result: Result<f64, MiniJsonError>) {
+        match result {
+            Ok(value) => println!("    assert match (try {call}) {{ .Ok(v) => v.to_bits() == {}u64, .Err(_) => false }}", value.to_bits()),
+            Err(error) => println!(
+                "    assert match (try {call}) {{ .Ok(_) => false, .Err(e) => json_error_line(e) == {} && json_error_column(e) == {} && match e.value.err.code {{ .{} => true, _ => false }} }}",
+                error.line,
+                error.column,
+                json_code_name(error.code)
+            ),
+        }
+    }
+    for (case, bytes) in [b"".as_slice(), b"123x", b"x", b"\n9"].into_iter().enumerate() {
+        println!("test \"missing json deserializer exponent overflow {case}\" {{");
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            for flags in 0u8..8 {
+                let (positive, zero, positive_exp) = (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                let var = format!("overflow_{kind}_{case}_{flags}");
+                println!("    let {var} = {}", json_des_expr(kind, bytes, 0));
+                let (result, end_index) = mini_call!(kind, bytes, 0, parse_exponent_overflow(positive, zero, positive_exp));
+                print_json_float_assert(&format!("de__Deserializer_R__parse_exponent_overflow<{kind}>(mut {var}, {positive}, {zero}, {positive_exp})"), result);
+                println!("    assert {} == {end_index}", json_des_index(kind, &var));
+            }
+        }
+        println!("}}");
+    }
+    let kind = "MissingSliceRead";
+    let mut case = 0;
+    for significand in [0u64, 1, 3, 123456789, 9007199254740993, u64::MAX] {
+        println!("test \"missing json deserializer float parts {significand}\" {{");
+        for exponent in [0i32, 1, -1, 22, -22, 291, 308, 309, -308, -309, -324, -400, -700, i32::MAX, i32::MIN] {
+            let positive = case % 2 == 0;
+            let (result, _) = mini_call!(kind, b"1", 0, f64_from_parts(positive, significand, exponent));
+            println!("    let parts_{case} = {}", json_des_expr(kind, b"1", 0));
+            print_json_float_assert(&format!("de__Deserializer_R__f64_from_parts<{kind}>(mut parts_{case}, {positive}, {significand}u64, {exponent}i32)"), result);
+            case += 1;
+        }
+        println!("}}");
+    }
+
+    let mut texts: Vec<String> = [
+        "", "0", "00", "01", "x", "7", "42,", "0.", "0.x", "1.5", "1.50]", "1e", "1e+", "1ex", "1E5", "1e-5", "2.5e3", "0e999999999999",
+        "0.0e-0", "1e400", "1e-400", "1e309", "1.7976931348623157e308", "4.9e-324", "2.2250738585072014e-308",
+        "9223372036854775807", "9223372036854775808", "9223372036854775809", "18446744073709551615", "18446744073709551616",
+        "184467440737095516159", "99999999999999999999.5e2", "99999999999999999999e-5", "0.12345678901234567890123", "0.12345678901234567890123e7",
+        "1e2147483647", "1e2147483648", "1e-2147483648", "12.5e2147483647", "1.5\n", "100000000000000000000000000000000000000000000000000",
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect();
+    let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    for _ in 0..200 {
+        let mut text = String::new();
+        for _ in 0..1 + next(22) {
+            text.push((b'0' + next(10) as u8) as char);
+        }
+        if next(2) == 0 {
+            text.push('.');
+            for _ in 0..next(22) {
+                text.push((b'0' + next(10) as u8) as char);
+            }
+        }
+        if next(2) == 0 {
+            text.push_str(["e", "E+", "e-"][next(3) as usize]);
+            text.push_str(&next(340).to_string());
+        }
+        texts.push(text);
+    }
+    for (case, text) in texts.into_iter().enumerate() {
+        let bytes = text.leak().as_bytes();
+        println!("test \"missing json deserializer number {case}\" {{");
+        for (kind, positive) in [("MissingSliceRead", true), ("MissingStrRead", false)] {
+            let (value, end_index) = mini_call!(kind, bytes, 0, parse_any_number(positive));
+            let label = format!("num_{case}_{positive}");
+            let call = format!("de__Deserializer_R__parse_any_number<{kind}>(mut {label}, {positive})");
+            println!("    let {label} = {}", json_des_expr(kind, bytes, 0));
+            match value {
+                Ok(value) => {
+                    let (variant, test) = match value {
+                        MiniNumber::F64(v) => ("F64", format!("v.to_bits() == {}u64", v.to_bits())),
+                        MiniNumber::U64(v) => ("U64", format!("v == {v}u64")),
+                        MiniNumber::I64(v) => ("I64", format!("v == {v}i64")),
+                    };
+                    println!("    assert match (try {call}) {{ .Ok(n) => match n {{ .{variant} {{ field0: v }} => {test}, _ => false }}, .Err(_) => false }}");
+                }
+                Err(error) => print_json_unit_assert(&call, Err(error)),
+            }
+            println!("    assert {} == {end_index}", json_des_index(kind, &label));
+        }
+        println!("}}");
+    }
 
     println!("test \"missing json deserializer ends\" {{");
     for (case, bytes, method) in [

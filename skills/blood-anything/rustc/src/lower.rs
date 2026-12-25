@@ -155,6 +155,10 @@ pub struct Lower<'a, 'tcx> {
     result_exits: HashSet<hir::HirId>,
     // Results whose consumer handles the raw channel form.
     raw_results: HashSet<hir::HirId>,
+    // Hoisted match subject for `binding @ structural` desugaring, with the
+    // prologue lines each arm needs before its body.
+    at_subject: RefCell<Option<(String, bool)>>,
+    at_prologues: RefCell<Vec<String>>,
 }
 
 // Only discard operands that Rust itself short-circuits, including
@@ -383,6 +387,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             terminated_blocks: HashSet::new(),
             result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
             raw_results: HashSet::new(),
+            at_subject: RefCell::new(None),
+            at_prologues: RefCell::new(Vec::new()),
         }
     }
 
@@ -3272,7 +3278,115 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(Self::prepend_prologue(prologue, value))
     }
 
+    // Only a whole-arm binding names the hoisted subject; nested ones name a part.
+    fn has_structural_at(pat: &hir::Pat<'_>) -> bool {
+        let structural = |part: &hir::Pat<'_>| {
+            matches!(
+                part.kind,
+                PatKind::Struct(..) | PatKind::TupleStruct(..) | PatKind::Tuple(..)
+            )
+        };
+        matches!(pat.kind, PatKind::Binding(_, _, _, Some(sub))
+            if structural(sub)
+                || matches!(sub.kind, PatKind::Or(parts) if parts.iter().any(structural)))
+    }
+
     fn arm_pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
+        // `binding @ range-or-literal` — Blood guards bind the subject, so the
+        // user binding itself can carry the guard: exactness is unchanged
+        // because the subject is evaluated before matching either way.
+        if let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::REF, key, _, Some(sub)) =
+            pat.kind
+        {
+            let literal_or_range = |part: &hir::Pat<'_>| {
+                matches!(part.kind, PatKind::Range(..))
+                    || matches!(part.kind, PatKind::Expr(p) if matches!(p.kind, PatExprKind::Lit { .. }))
+            };
+            let rangeish = literal_or_range(sub)
+                || matches!(sub.kind, PatKind::Or(parts) if !parts.is_empty() && parts.iter().all(|part| literal_or_range(part)));
+            let ty = self.check.pat_ty(pat);
+            if rangeish && (ty.is_integral() || ty.is_char()) {
+                let name = self.local_name(key);
+                let bound = |bound: &hir::PatExpr<'_>| {
+                    let PatExprKind::Lit { ref lit, negated } = bound.kind else {
+                        return Err("non-literal range pattern".to_string());
+                    };
+                    Ok(format!(
+                        "{}{}",
+                        if negated { "-" } else { "" },
+                        literal(lit)?
+                    ))
+                };
+                let mut alternatives: Vec<&hir::Pat<'_>> = Vec::new();
+                match sub.kind {
+                    PatKind::Or(parts) => alternatives.extend(parts.iter()),
+                    _ => alternatives.push(sub),
+                }
+                let mut choices = Vec::new();
+                for part in alternatives {
+                    choices.push(match part.kind {
+                        PatKind::Expr(value) => format!("{name} == {}", bound(value)?),
+                        PatKind::Range(lo, hi, end) => {
+                            let upper = match end {
+                                hir::RangeEnd::Included => "<=",
+                                hir::RangeEnd::Excluded => "<",
+                            };
+                            let mut tests = Vec::new();
+                            for (limit, op) in [(lo, ">="), (hi, upper)] {
+                                if let Some(limit) = limit {
+                                    tests.push(format!("{name} {op} {}", bound(limit)?));
+                                }
+                            }
+                            tests.join(" && ")
+                        }
+                        _ => return Err("range alternative".into()),
+                    });
+                }
+                // Route the test through the implicit-guard channel so the
+                // arm joins it correctly with user guards and other implicit
+                // ones: the binding itself is the user name, not ba-prefixed,
+                // and guard detection keys on generated names.
+                let test = if let [only] = &choices[..] {
+                    only.clone()
+                } else {
+                    format!("(({}))", choices.join(") || ("))
+                };
+                self.pattern_guards.borrow_mut().push(test);
+                return Ok(name);
+            }
+        }
+        // `binding @ struct-or-variant` — the arm destructures the subpattern
+        // and the binding is the whole subject again. The match hoists its
+        // subject into a local; the arm body then re-binds it by copy, which
+        // is transparent for Blood value semantics. Mutable reborrow bindings
+        // stay unsupported: copying them would split the mutation.
+        if let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::REF, key, _, Some(sub)) =
+            pat.kind
+        {
+            let structural = |part: &hir::Pat<'_>| {
+                matches!(
+                    part.kind,
+                    PatKind::Struct(..) | PatKind::TupleStruct(..) | PatKind::Tuple(..)
+                )
+            };
+            let structural = structural(sub)
+                || matches!(sub.kind, PatKind::Or(parts) if !parts.is_empty() && parts.iter().any(|part| structural(part)));
+            let mode = match pat.kind {
+                PatKind::Binding(mode, _, _, _) => mode,
+                _ => hir::BindingMode::NONE,
+            };
+            let at = self.at_subject.take();
+            if structural
+                && let Some((subject, subject_is_ref)) = at
+                && (mode == hir::BindingMode::NONE || subject_is_ref)
+            {
+                let name = self.local_name(key);
+                self.at_prologues
+                    .borrow_mut()
+                    .push(format!("let {name} = {subject}"));
+                return self.arm_pattern(sub);
+            }
+        }
         if self.float_literal(pat)
             && let PatKind::Expr(value) = pat.kind
             && let PatExprKind::Lit { ref lit, negated } = value.kind
@@ -5452,6 +5566,34 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
                 ))
             }
+            // if-let with a range-ish pattern carries a guard, which Blood
+            // `is` cannot express: same match desugar as the or/tuple forms.
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
+                    && (matches!(local.pat.kind, PatKind::Binding(_, _, _, Some(_)))
+                        || matches!(local.pat.kind, PatKind::Range(..))
+                        || matches!(local.pat.kind, PatKind::Or(parts) if parts.iter().any(|part| matches!(part.kind, PatKind::Range(..))))) =>
+            {
+                if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                    return Err("conditional Result binding".into());
+                }
+                let subject = self.value(local.init)?;
+                let pattern = self.arm_pattern(local.pat)?;
+                let implicit = self.take_pattern_guards();
+                let pattern = if implicit.is_empty() {
+                    pattern
+                } else {
+                    format!("{pattern} if ({})", implicit.join(" && "))
+                };
+                let yes = self.expr(yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
+                ))
+            }
             E::If(cond, yes, no)
                 if let E::Let(local) = cond.kind
                     && matches!(local.pat.kind, PatKind::Or(_) | PatKind::Tuple(..)) =>
@@ -5508,6 +5650,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let E::If(cond, body, _) = b.expr.ok_or("while condition")?.kind else {
                     return Err("while".into());
                 };
+                // `while let binding @ range = ..` — Blood `is` cannot carry a
+                // guard or a bare binding, so the loop desugars to the match
+                // form, where arm guards exist. The subject still evaluates
+                // once per iteration, before the pattern test.
+                if let E::Let(local) = cond.kind
+                    && (matches!(local.pat.kind, PatKind::Binding(_, _, _, Some(_)))
+                        || matches!(local.pat.kind, PatKind::Range(..))
+                        || matches!(local.pat.kind, PatKind::Or(parts) if parts.iter().any(|part| matches!(part.kind, PatKind::Range(..)))))
+                {
+                    if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
+                        return Err("conditional Result binding".into());
+                    }
+                    let subject = self.value(local.init)?;
+                    let pattern = self.arm_pattern(local.pat)?;
+                    let implicit = self.take_pattern_guards();
+                    let pattern = if implicit.is_empty() {
+                        pattern
+                    } else {
+                        format!("{pattern} if ({})", implicit.join(" && "))
+                    };
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
                 if let E::Let(local) = cond.kind
                     && self.is_slice_pattern(local.pat)
                 {
@@ -6068,6 +6235,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                     return lowered;
                 }
+                let hoist_at = !result && arms.iter().any(|arm| Self::has_structural_at(arm.pat));
+                let hoisted = if hoist_at {
+                    let name =
+                        self.unique_local(format!("baAtSubj{}", head.hir_id.local_id.as_u32()));
+                    let is_ref = self.check.expr_ty(head).is_ref();
+                    Some((name, is_ref))
+                } else {
+                    None
+                };
                 let mut cases = Vec::new();
                 for arm in arms {
                     let mut destructured_error = None;
@@ -6172,9 +6348,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         Some(pattern) => pattern,
                         None => match slice_plan.as_ref() {
                             Some((pattern, _)) => pattern.clone(),
-                            None => self.arm_pattern(arm.pat)?,
+                            None => {
+                                if Self::has_structural_at(arm.pat) {
+                                    self.at_subject.replace(hoisted.clone());
+                                }
+                                self.arm_pattern(arm.pat)?
+                            }
                         },
                     };
+                    let at_prologues = self.at_prologues.take();
                     let implicit_guards = self.take_pattern_guards();
                     // Generated names mark patterns that already have a guard.
                     let mut has_guard = pattern.starts_with("ba") && pattern.contains(" if ");
@@ -6192,6 +6374,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         let guard = match &slice_plan {
                             Some((_, prologue)) if !prologue.is_empty() => {
                                 Self::prepend_prologue(prologue.clone(), guard)
+                            }
+                            _ if !at_prologues.is_empty() => {
+                                Self::prepend_prologue(at_prologues.clone(), guard)
                             }
                             _ => guard,
                         };
@@ -6244,7 +6429,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             value
                         }
                     };
+                    let body = if at_prologues.is_empty() {
+                        body
+                    } else {
+                        Self::prepend_prologue(at_prologues, body)
+                    };
                     cases.push(format!("{pattern} => {body}"));
+                }
+                if let Some((name, _)) = hoisted {
+                    let matched = format!("match {name} {{ {} }}", cases.join(", "));
+                    return Ok(block(&[format!("let {name} = {subject}"), matched]));
                 }
                 Ok(format!("match {subject} {{ {} }}", cases.join(", ")))
             }

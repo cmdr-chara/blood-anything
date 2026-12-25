@@ -19,7 +19,7 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 48.01% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,481 bodies (51.99%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 48.21% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,468 bodies (51.79%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
@@ -32,10 +32,10 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | ryu | 40 | 28 | 12 | 70.00% |
 | regex | 311 | 29 | 282 | 9.32% |
 | log | 81 | 34 | 47 | 41.98% |
-| json | 1,009 | 447 | 562 | 44.30% |
+| json | 1,009 | 460 | 549 | 45.59% |
 | image | 1,441 | 477 | 964 | 33.10% |
 | libm | 1,033 | 1,018 | 15 | 98.55% |
-| **Total** | **6,696** | **3,215** | **3,481** | **48.01%** |
+| **Total** | **6,696** | **3,228** | **3,468** | **48.21%** |
 
 The report lists 740 local specializations under `instances`. The driver emitted 232 of them and recorded a TODO for 508. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
