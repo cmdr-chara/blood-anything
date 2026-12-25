@@ -1,6 +1,11 @@
 // Blood functions emitted only when a translated body calls them. They follow
 // the standard library where the closest Blood builtin behaves differently.
 
+const OPTION_SLICE: &str =
+    "fn baOptionSlice<T>(source: Option<Vec<T>>) -> Option<[T]> from { source } {
+    match source { .Some(items) => .Some(items[..]), .None => .None }
+}";
+
 // Blood's own trim stops at ASCII. Rust removes the Unicode White_Space set.
 const WHITESPACE: &str = "fn baWhitespace(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
@@ -422,6 +427,7 @@ pub fn sources(name: &str) -> Vec<String> {
 
 fn fixed(name: &str) -> &'static [&'static str] {
     match name {
+        "baOptionSlice" => &[OPTION_SLICE],
         "baReplace" => &[REPLACE],
         "baStripPrefix" => &[STRIP_PREFIX],
         "baStripSuffix" => &[STRIP_SUFFIX],

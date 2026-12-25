@@ -1437,7 +1437,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let instance =
                     ty::Instance::try_resolve(tcx, env, method, tcx.mk_args(&[ty.into()]))
                         .ok()??;
-                if !tcx.is_automatically_derived(tcx.impl_of_assoc(instance.def_id())?) {
+                let implementation = tcx.impl_of_assoc(instance.def_id())?;
+                // The attribute alone is also legal on handwritten impls.
+                // Explicit field defaults override the field type's Default.
+                if !tcx.is_automatically_derived(implementation)
+                    || !tcx.def_span(implementation).in_derive_expansion()
+                    || def.all_fields().any(|field| field.value.is_some())
+                {
                     return None;
                 }
                 let fields = def
