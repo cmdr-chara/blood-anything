@@ -5470,13 +5470,112 @@ test "missing get_mut" { let ignored = missing_get() }
         rust = subprocess.run([binary], capture_output=True, text=True)
         self.assertNotEqual(rust.returncode, 0)
 
-    def test_nested_and_empty_arrays_remain_todo(self):
-        source = self.root / "unsupported.rs"
+    def test_nested_and_empty_array_constants(self):
+        source = self.root / "matrices.rs"
         source.write_text("""
 const MATRIX: [[u32; 2]; 2] = [[1, 2], [3, 4]];
-pub fn matrix(x: u32) -> u32 { MATRIX[0][(x % 2) as usize] }
+const EMPTY: [u16; 0] = [];
+pub fn matrix<T: Copy>(value: T, i: u32) -> (T, u32) {
+    (value, MATRIX[((i >> 1) & 1) as usize][(i & 1) as usize])
+}
+pub fn lookup(x: u32) -> u32 {
+    let mut calls = 0;
+    let pair = matrix({ calls += 1; x }, { calls = calls * 10 + 2; x });
+    let literal = matrix(7, 2);
+    pair.0 ^ (pair.1 + calls * 100 + literal.0 + literal.1 + EMPTY.len() as u32)
+}
+struct Transform { rows: [[f32; 2]; 2] }
+impl Transform {
+    const BASE: Self = Self {
+        rows: [[-0.0, 1.0 / 3.0], [f32::from_bits(0x7fc0ab12), 10.5]],
+    };
+}
+pub fn bits(x: u32) -> u32 {
+    let mut mat = Transform::BASE;
+    mat.rows[1][1] = 3.5;
+    mat.rows[((x >> 1) & 1) as usize][(x & 1) as usize].to_bits()
+        ^ Transform::BASE.rows[1][1].to_bits()
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["lookup", "bits"])
+        (port / "matrix_test.blood").write_text("""namespace baport
+test "generic matrix lookup" {
+    let calls = 0u32
+    let pair = matrix<u16>({ calls += 1; 9 }, { calls = calls * 10 + 2; 3 })
+    assert calls == 12 && pair.0 == 9 && pair.1 == 4
+    let literal = matrix<u16>(7, 2)
+    assert literal.0 == 7 && literal.1 == 3
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
+    def test_aggregate_constant_variants_and_layout(self):
+        source = self.root / "rows.rs"
+        source.write_text("""
+use std::num::NonZeroU32;
+#[derive(Clone, Copy)]
+struct Entry<T> { tag: u8, value: T, tail: i16 }
+impl<T> Entry<T> {
+    const WIDTH: Entry<u32> = Entry { tag: 3, value: std::mem::size_of::<T>() as u32, tail: -9 };
+}
+#[derive(Clone, Copy)]
+enum Row { Empty, Pair(u8, i64), Record { val: Entry<u32> } }
+static ROWS: [Row; 3] = [
+    Row::Empty, Row::Pair(4, -5), Row::Record { val: Entry::<u32>::WIDTH },
+];
+pub fn rows(x: u32) -> i64 {
+    let score = match ROWS[(x % 3) as usize] {
+        Row::Empty => 10,
+        Row::Pair(a, b) => a as i64 + b,
+        Row::Record { val } => val.tag as i64 + val.value as i64 + val.tail as i64,
+    };
+    score + Entry::<i16>::WIDTH.value as i64
+}
+const VALUES: [Option<NonZeroU32>; 2] = [None, NonZeroU32::new(7)];
+const MIN: [NonZeroU32; 1] = [NonZeroU32::MIN];
+pub fn niche(x: u32) -> u32 {
+    match VALUES[(x & 1) as usize] { Some(n) => n.get(), None => MIN[0].get() }
+}
+const WORDS: [(u128, [i16; 2]); 2] = [(u128::MAX, [1, -2]), (2, [3, 4])];
+pub fn wide(x: u32) -> u64 {
+    let row = WORDS[(x & 1) as usize];
+    (row.0 >> 64) as u64 ^ row.1[1] as u64
+}
+const OUTCOME: Result<(u32,), u8> = Ok((123,));
+const SPAN: std::ops::Range<u32> = 4..11;
+pub fn stored() -> u32 {
+    let ok = match OUTCOME { Ok(x) => x.0, Err(e) => e as u32 };
+    ok + SPAN.end - SPAN.start
+}
+use std::ops::Bound;
+const BOUND: Bound<[u8; 2]> = Bound::Included([1, 2]);
+pub fn bound() -> u8 { match BOUND { Bound::Included(v) => v[0], _ => 0 } }
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["rows", "niche", "wide", "stored", "bound"])
+
+    def test_unsupported_aggregate_constants_remain_todo(self):
+        source = self.root / "unsupported.rs"
+        source.write_text("""
+#[derive(Clone, Copy)]
+struct Borrow { value: &'static u32 }
+const BAD: [Borrow; 2] = [Borrow { value: &9 }; 2];
+pub fn borrowed(i: u32) -> u32 { *BAD[(i & 1) as usize].value }
+const UNKNOWN: [std::mem::MaybeUninit<u8>; 2] = [std::mem::MaybeUninit::uninit(); 2];
+fn unknown() -> [std::mem::MaybeUninit<u8>; 2] { UNKNOWN }
+const GIANT: [(); 100001] = [(); 100001];
+pub fn giant() -> usize { GIANT.len() }
+static mut MUTABLE: [[u8; 2]; 2] = [[1, 2]; 2];
+pub fn mutable() -> u8 { unsafe { MUTABLE[0][1] } }
 pub fn free(x: i32) -> i32 { x }
 """)
         report, items = self.translate(source, self.root / "port")
-        self.assertIsNotNone(items["matrix"]["todo"])
+        self.assertIn("constant type &u32", items["borrowed"]["todo"])
+        self.assertIn("MaybeUninit", items["unknown"]["todo"])
+        self.assertEqual(items["giant"]["todo"], "constant array too large")
+        self.assertIn("mutable static", items["mutable"]["todo"])
         self.assertEqual(report["symbols"], ["free"])
