@@ -64,24 +64,26 @@ macro_rules! impl_alpha_probe_pixel {
             fn to_luma_alpha(&self) -> image::LumaA<u8> {
                 ($to_luma_alpha)(self)
             }
-            fn apply<F>(&mut self, _f: F)
+            fn apply<F>(&mut self, f: F)
             where
                 F: FnMut(u8) -> u8,
             {
-                unimplemented!()
+                self.0 = self.0.map(f);
             }
-            fn apply_with_alpha<F, G>(&mut self, _f: F, _g: G)
+            fn apply_with_alpha<F, G>(&mut self, mut f: F, mut g: G)
             where
                 F: FnMut(u8) -> u8,
                 G: FnMut(u8) -> u8,
             {
-                unimplemented!()
+                self.0[0] = f(self.0[0]);
+                self.0[1] = if $has_alpha { g(self.0[1]) } else { f(self.0[1]) };
             }
-            fn apply2<F>(&mut self, _other: &Self, _f: F)
+            fn apply2<F>(&mut self, other: &Self, mut f: F)
             where
                 F: FnMut(u8, u8) -> u8,
             {
-                unimplemented!()
+                self.0[0] = f(self.0[0], other.0[0]);
+                self.0[1] = f(self.0[1], other.0[1]);
             }
             fn invert(&mut self) {
                 unimplemented!()
@@ -2281,13 +2283,31 @@ pub fn image() {
         ("Rgb<u16>", "u16", 3, false, "65535u16", "0u16"),
         ("Rgba<u16>", "u16", 4, true, "65535u16", "0u16"),
     ] {
+        let name = pixel.split_once('<').unwrap().0;
         println!("impl BaTrait_traits_Pixel<{subpixel}> for {pixel} {{");
+        println!("    fn apply(mut p: Self, f: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply<{subpixel}>(mut p, f) }}");
+        println!("    fn apply2(mut p: Self, b: Self, f: ({subpixel}, {subpixel}) -> {subpixel}) {{ color__{name}_T__apply2<{subpixel}>(mut p, b, f) }}");
+        println!("    fn apply_with_alpha(mut p: Self, f: ({subpixel}) -> {subpixel}, g: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, g) }}");
         println!("    fn CHANNEL_COUNT() -> u8 {{ {count}u8 }}");
         println!("    fn HAS_ALPHA() -> bool {{ {has_alpha} }}");
         println!("    fn broadcast(move arg0: {subpixel}) -> Self {{ {pixel} {{ field0: [arg0; {count}] }} }}");
         println!("    fn subpixel_DEFAULT_MAX_VALUE() -> {subpixel} {{ {max} }}");
         println!("    fn subpixel_zero() -> {subpixel} {{ {zero} }}");
         println!("    fn to_luma_alpha(arg0: Self) -> LumaA<{subpixel}> {{ assert false }}");
+        println!("}}");
+    }
+    {
+        use image::Pixel;
+        let p = image::Rgba([1u8, 5, 19, 255]);
+        let mapped = p.map(|v| 255 - v);
+        let alpha = p.map_with_alpha(|v| v + 1, |v| v - 2);
+        let paired = p.map2(&alpha, |a, b| a ^ b);
+        println!("test \"generic pixel callback defaults\" {{");
+        println!("    let p = Rgba<u8> {{ field0: {:?} }}", p.0);
+        println!("    assert map<u8, Rgba<u8>>(move p, {{ (v: u8) -> u8 => 255u8 - v }}).field0 == {:?}", mapped.0);
+        println!("    let a = map_with_alpha<u8, Rgba<u8>>(move p, {{ (v: u8) -> u8 => v + 1 }}, {{ (v: u8) -> u8 => v - 2 }})");
+        println!("    assert a.field0 == {:?}", alpha.0);
+        println!("    assert map2<u8, Rgba<u8>>(move p, a, {{ (x: u8, y: u8) -> u8 => x ^ y }}).field0 == {:?}", paired.0);
         println!("}}");
     }
     println!("impl BaTrait_std_ops_Deref<[u8]> for [u8] {{  }}");
@@ -2446,6 +2466,9 @@ pub fn image() {
     println!("@derive(Copy)\npub struct DefaultAlphaNoPixel {{ field0: [u8; 2] }}");
     println!("@derive(Copy)\npub struct DefaultAlphaYesPixel {{ field0: [u8; 2] }}");
     println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaNoPixel {{");
+    println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
+    println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
+    println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
     println!("    fn broadcast(move arg0: u8) -> Self {{ DefaultAlphaNoPixel {{ field0: [arg0; 2] }} }}");
@@ -2454,6 +2477,9 @@ pub fn image() {
     println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ assert false }}");
     println!("}}");
     println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaYesPixel {{");
+    println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
+    println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
+    println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(p.field0[1]) }}");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ true }}");
     println!("    fn broadcast(move arg0: u8) -> Self {{ DefaultAlphaYesPixel {{ field0: [arg0; 2] }} }}");

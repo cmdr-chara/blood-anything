@@ -23,6 +23,7 @@ use rustc_span::sym;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 pub use traits::Operation;
+pub(crate) use traits::copied_callback;
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum FmtCtor {

@@ -1072,6 +1072,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
         };
+        // An unresolved call may select an override and a concrete generic
+        // impl may lack a Blood witness. Keep the new defaults standalone
+        // until we can prove both dispatch and witness availability.
+        if function.copied_callback.is_some() {
+            return Err("unresolved callback default witness".into());
+        }
         // The caller must write the borrowed value back; only the loan paths do.
         if function.loan_projection.is_some() && !std::mem::take(&mut self.loan_claimed) {
             return Err("mutable loan use".into());

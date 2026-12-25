@@ -1721,6 +1721,9 @@ pub fn json_direct_generic_option_from() {
 pub fn image() {
     println!("@derive(Copy)\npub struct TestPixel {{ sample: u8 }}");
     println!("impl BaTrait_traits_Pixel<u8> for TestPixel {{");
+    println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.sample = f(p.sample) }}");
+    println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.sample = f(p.sample, b.sample) }}");
+    println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.sample = f(p.sample) }}");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 1 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
     println!("    fn broadcast(move arg0: u8) -> Self {{ TestPixel {{ sample: arg0 }} }}");

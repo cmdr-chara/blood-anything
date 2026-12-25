@@ -5,6 +5,176 @@ use crate::types::{
 };
 use rustc_middle::ty::TypeVisitableExt;
 
+// Recognize a default that copies *self, forwards its arguments to a
+// required method on that copy and returns it. Blood treats a local bound
+// to a read parameter as a view, so this body needs an owned Copy receiver.
+pub(crate) fn copied_callback<'tcx>(
+    types: &crate::types::Types<'tcx>,
+    id: DefId,
+    body: &'tcx hir::Body<'tcx>,
+) -> Option<DefId> {
+    let tcx = types.tcx;
+    let owner = tcx.trait_of_assoc(id)?;
+    if !owner.is_local()
+        || tcx.generics_of(owner).count() != 1
+        || tcx.generics_of(id).own_params.is_empty()
+        || types.trait_implementations.contains_key(&owner)
+        || !tcx.type_is_copy_modulo_regions(
+            ty::TypingEnv::post_analysis(tcx, id),
+            tcx.types.self_param,
+        )
+    {
+        return None;
+    }
+    let E::Block(block, _) = body.value.kind else {
+        return None;
+    };
+    let [binding, statement] = block.stmts else {
+        return None;
+    };
+    let StmtKind::Let(local) = binding.kind else {
+        return None;
+    };
+    let PatKind::Binding(hir::BindingMode::MUT, result, _, None) = local.pat.kind else {
+        return None;
+    };
+    let E::Unary(UnOp::Deref, receiver) = local.init?.kind else {
+        return None;
+    };
+    let StmtKind::Semi(call) = statement.kind else {
+        return None;
+    };
+    let E::MethodCall(_, target, args, _) = call.kind else {
+        return None;
+    };
+    let check = tcx.typeck_body(body.id());
+    let path = |expr: &Expr<'tcx>| {
+        if let E::Path(ref path) = expr.kind
+            && let Res::Local(key) = check.qpath_res(path, expr.hir_id)
+        {
+            Some(key)
+        } else {
+            None
+        }
+    };
+    if path(target)? != result
+        || path(block.expr?)? != result
+        || args.len() + 1 != body.params.len()
+    {
+        return None;
+    }
+    for (param, arg) in body
+        .params
+        .iter()
+        .zip(std::iter::once(receiver).chain(args))
+    {
+        let PatKind::Binding(_, key, _, None) = param.pat.kind else {
+            return None;
+        };
+        if path(arg)? != key {
+            return None;
+        }
+    }
+    let method = check.type_dependent_def_id(call.hir_id)?;
+    if tcx.trait_of_assoc(method) != Some(owner) || tcx.defaultness(method).has_value() {
+        return None;
+    }
+    // The two signatures must agree exactly except for receiver mutability
+    // and result. No closure, unrelated type parameter or extra bound can
+    // become part of the operation via the call site.
+    let signature = |item| {
+        tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(item).instantiate_identity().skip_normalization(),
+        )
+    };
+    let from = signature(id);
+    let to = signature(method);
+    let this = tcx.types.self_param;
+    if !matches!(from.inputs()[0].kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == this)
+        || !matches!(to.inputs()[0].kind(), ty::Ref(_, t, hir::Mutability::Mut) if *t == this)
+        || from.output() != this
+        || !to.output().is_unit()
+        || from.inputs()[1..] != to.inputs()[1..]
+        || tcx.generics_of(id).own_params.len() != tcx.generics_of(method).own_params.len()
+    {
+        return None;
+    }
+    if !callback_bounds(tcx, id, owner, from.inputs())
+        || !callback_bounds(tcx, method, owner, to.inputs())
+    {
+        return None;
+    }
+    Some(method)
+}
+
+// Each type parameter must occur as a plain value, constrained only by
+// FnMut(Self::Item, ...) -> Self::Item with a Copy item of this trait.
+fn callback_bounds<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    item: DefId,
+    owner: DefId,
+    inputs: &[Ty<'tcx>],
+) -> bool {
+    let mut callbacks = HashSet::new();
+    for ty in &inputs[1..] {
+        match ty.kind() {
+            ty::Param(p) if p.index != 0 => {
+                callbacks.insert(p.index);
+            }
+            ty::Ref(_, t, hir::Mutability::Not) if *t == tcx.types.self_param => (),
+            _ => return false,
+        }
+    }
+    if callbacks.len() != tcx.generics_of(item).own_params.len() {
+        return false;
+    }
+    let mut outputs = callbacks.clone();
+    for (clause, _) in tcx.explicit_clauses_of(item).clauses {
+        if let Some(bound) = clause.as_trait_clause() {
+            let bound = bound.skip_binder();
+            if tcx.is_lang_item(bound.def_id(), crate::LangItem::Sized) {
+                continue;
+            }
+            if !matches!(bound.self_ty().kind(), ty::Param(p) if callbacks.remove(&p.index))
+                || tcx.fn_trait_kind_from_def_id(bound.def_id()) != Some(ty::ClosureKind::FnMut)
+            {
+                return false;
+            }
+        } else if let Some(bound) = clause.as_projection_clause() {
+            let bound = bound.skip_binder();
+            if !tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
+                || !matches!(bound.projection_term.self_ty().kind(), ty::Param(p) if outputs.remove(&p.index))
+            {
+                return false;
+            }
+            let Some(output) = bound.term.as_type() else {
+                return false;
+            };
+            let ty::Alias(_, alias) = output.kind() else {
+                return false;
+            };
+            let ty::AliasTyKind::Projection { def_id } = alias.kind else {
+                return false;
+            };
+            let ty::Tuple(args) = bound.projection_term.args.type_at(1).kind() else {
+                return false;
+            };
+            if tcx.parent(def_id) != owner
+                || alias.args.len() != 1
+                || alias.args.type_at(0) != tcx.types.self_param
+                || !crate::types::projection_copy(tcx, def_id)
+                || args.is_empty()
+                || args.iter().any(|ty| ty != output)
+            {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    callbacks.is_empty() && outputs.is_empty()
+}
+
 fn numeric_literal(expr: &Expr<'_>) -> bool {
     match expr.kind {
         E::Lit(lit) => matches!(lit.node, LitKind::Int(..) | LitKind::Float(..)),
@@ -1054,11 +1224,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 trait_includes(tcx, owner, tcx.parent(assoc))
             })
         };
-        if site
-            .iter()
-            .skip(parents)
-            .filter_map(|arg| arg.as_type())
-            .any(|ty| !representable_method_arg(ty))
+        let forwarded = self.program.functions[&self.key].copied_callback == Some(method)
+            && owner == tr
+            && site.first().and_then(|arg| arg.as_type()) == Some(tcx.types.self_param);
+        if !forwarded
+            && site
+                .iter()
+                .skip(parents)
+                .filter_map(|arg| arg.as_type())
+                .any(|ty| !representable_method_arg(ty))
         {
             return Err("generic trait operation".into());
         }
@@ -1132,6 +1306,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         };
         for (index, (&arg, &raw_ty)) in args.iter().zip(sig.inputs()).enumerate() {
+            if forwarded && let ty::Param(param) = raw_ty.kind() {
+                let callback = self.program.functions[&self.key]
+                    .callables
+                    .get(&param.index)
+                    .ok_or("generic trait operation")?;
+                params.push(format!("arg{index}: {}", callback.text));
+                values.push(lowered[index].take().unwrap());
+                continue;
+            }
             let ty = operand_type(raw_ty);
             // An explicit `&mut place` reborrow lowers to the place itself
             // (Blood passes mutable places directly), so it is as much of a
@@ -1504,7 +1687,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 arg
             });
         }
-        suffix_input.extend(site.iter().skip(parents));
+        if !forwarded {
+            suffix_input.extend(site.iter().skip(parents));
+        }
         let suffix: String = suffix_input
             .into_iter()
             .filter(|arg| arg.as_region().is_none())
