@@ -381,6 +381,16 @@ sed 's/^    fn make_decrypt_key/    pub fn make_decrypt_key/; s/^    fn process_
 } >> "$probe/src/main.rs"
 sed -n '/^fn _recursive_fibonacci(/,/^}/p; /^fn _logarithmic_fibonacci(/,/^}/p' "$alg/dynamic_programming/fibonacci.rs" >> "$probe/src/main.rs"
 sed -n '/^pub fn compute_suffix(/,/^}/p; /^pub fn compute_prefix_match(/,/^}/p' "$alg/string/shortest_palindrome.rs" >> "$probe/src/typed_vectors.rs"
+cat "$src/Rust/src/backtracking/n_queens.rs" | sed 's|^//!|//|' | sed 's/^    fn /    pub fn /; s/^struct NQueensSolver/pub struct NQueensSolver/; s/^    board:/    pub board:/; s/^    solutions:/    pub solutions:/; s/^    size:/    pub size:/' > "$probe/src/batch86_nq.rs"
+{ cat "$src/Rust/src/string/jaro_winkler_distance.rs" | sed 's|^//!|//|; s/^fn /pub fn /'
+  sed -n '/^    fn get_matched_characters/,/^    }$/p' "$src/Rust/src/string/jaro_winkler_distance.rs" | sed 's/^    //' | sed 's/^fn /pub fn /'
+} > "$probe/src/batch86_jaro.rs"
+cat "$src/Rust/src/string/duval_algorithm.rs" | sed 's|^//!|//|; s/^fn /pub fn /' > "$probe/src/batch86_duval.rs"
+{ echo 'use std::collections::HashMap;'
+  echo 'pub type CharToNum = HashMap<char, String>;'
+  sed -n '/^fn encrypt_part(/,/^}/p' "$src/Rust/src/ciphers/trifid.rs" | sed 's/^fn /pub fn /'
+  sed -n '/^fn decrypt_part(/,/^}/p' "$src/Rust/src/ciphers/trifid.rs" | sed 's/^fn /pub fn /'
+} > "$probe/src/batch86_trifid.rs"
 sed -n '/^const fn eq_s(/,/^}/p; /^pub const fn moore_voting_2pass_c/,/^}/p' "$alg/searching/moore_voting.rs" >> "$probe/src/main.rs"
 img="$src/image/src"
 # Extract private helpers into the modules that exercise them. Only the fields

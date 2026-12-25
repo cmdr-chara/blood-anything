@@ -1952,7 +1952,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     let string_item = item_ty.is_str()
                         || matches!(item_ty.kind(), ty::Adt(def, _)
                             if self.tcx.is_lang_item(def.did(), crate::LangItem::String));
-                    if element.is_char() {
+                    if item_ty.is_char() {
                         (
                             "\"\"".into(),
                             format!("std.text.push_scalar(mut {acc}, {item})"),

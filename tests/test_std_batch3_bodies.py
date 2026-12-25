@@ -206,6 +206,52 @@ impl Extend for Vec<u8> { fn extend(&mut self, x: [u8; 2]) { self.push(x[1]); } 
 pub fn p_local_extend(s: u16) -> u64 { let mut v = vec![1u8]; Extend::extend(&mut v, [2, 3]); v.len() as u64 * 100 + v[v.len() - 1] as u64 + s as u64 }
 '''
 
+# Derived comparisons are structural. Handwritten ones have their own meaning,
+# at any depth, and must never be replaced by a field or discriminant test.
+COMPARISONS = r'''use std::cmp::Ordering;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum R { A, B, C }
+impl PartialOrd for R { fn partial_cmp(&self, o: &R) -> Option<Ordering> { (*o as u8).partial_cmp(&(*self as u8)) } }
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd)]
+#[repr(i8)]
+pub enum G { A = 5, B = -3, C = 0 }
+#[derive(Clone, Copy, PartialEq, PartialOrd)]
+pub enum H { A = 5, B = -3, C = 200 }
+#[derive(Clone, Copy)]
+pub struct M { a: u8, b: u8 }
+impl PartialEq for M { fn eq(&self, o: &M) -> bool { self.a == o.a } }
+#[derive(Clone, Copy, PartialEq)]
+pub struct Nest { m: M, k: u8 }
+#[derive(Clone, Copy, PartialEq)]
+pub struct F { x: f32, y: [f64; 2], g: G }
+#[derive(Clone, PartialEq)]
+pub struct V { v: Vec<u8>, s: String, o: Option<u8> }
+#[derive(Clone, Copy, PartialEq)]
+pub struct Z;
+#[derive(Clone, Copy, PartialEq)]
+pub struct T2<T>(T, u8);
+fn r(s: u8) -> R { match s % 3 { 0 => R::A, 1 => R::B, _ => R::C } }
+fn g(s: u8) -> G { match s % 3 { 0 => G::A, 1 => G::B, _ => G::C } }
+fn h(s: u8) -> H { match s % 3 { 0 => H::A, 1 => H::B, _ => H::C } }
+fn b(x: bool, k: u64) -> u64 { if x { k } else { 0 } }
+fn nx(c: &mut u8) -> F { *c += 1; F { x: *c as f32, y: [1.0, 2.0], g: G::A } }
+fn sl(a: &[u8], b: &[u8]) -> bool { a == b }
+fn slf(a: &[f32], b: &[f32; 2]) -> bool { *a == *b }
+pub fn p_rev(s: u8) -> u64 { let (x, y) = (r(s), r(s / 3)); b(x < y, 1) + b(x <= y, 2) + b(x > y, 4) + b(x == y, 8) }
+pub fn p_disc(s: u8) -> u64 { let (x, y) = (g(s), g(s / 3)); b(x < y, 1) + b(x <= y, 2) + b(x > y, 4) + b(x >= y, 8) }
+pub fn p_disch(s: u8) -> u64 { let (x, y) = (h(s), h(s / 3)); b(x < y, 1) + b(x <= y, 2) + b(x > y, 4) + b(x != y, 8) }
+pub fn p_hand(s: u8) -> u64 { let x = M { a: s % 2, b: s }; let y = M { a: 1, b: 7 }; b(x == y, 1) + b(x != y, 2) }
+pub fn p_nest(s: u8) -> u64 { let x = Nest { m: M { a: s % 2, b: s }, k: 1 }; let y = Nest { m: M { a: 1, b: 7 }, k: 1 }; b(x == y, 1) + b(x != y, 2) }
+pub fn p_flt(s: u8) -> u64 { let n = if s % 2 == 0 { f32::NAN } else { 1.0 }; let x = F { x: n, y: [0.0, s as f64], g: g(s) }; let y = F { x: n, y: [-0.0, 3.0], g: G::A }; b(x == x, 1) + b(x == y, 2) + b(x != x, 4) }
+pub fn p_eff(s: u8) -> u64 { let mut c = s % 5; let q = nx(&mut c) == nx(&mut c); b(q, 100) + c as u64 }
+pub fn p_vec(s: u8) -> u64 { let x = V { v: vec![s, 1], s: "a".to_string(), o: Some(s) }; let mut y = x.clone(); if s % 3 == 0 { y.v.push(1); } if s % 3 == 1 { y.o = None; } b(x == y, 1) + b(x != y, 2) + x.v.len() as u64 * 10 }
+pub fn p_zero(s: u8) -> u64 { b(Z == Z, 1) + s as u64 }
+pub fn p_gen(s: u8) -> u64 { let x = T2(s % 2, 1); b(x == T2(1, 1), 1) }
+pub fn p_genm(s: u8) -> u64 { let x = T2(M { a: s % 2, b: s }, 1); b(x == T2(M { a: 1, b: 9 }, 1), 1) }
+pub fn p_sl(s: u8) -> u64 { let v = [s, 2, 3]; b(sl(&v[..2], &[s, 2]), 1) + b(sl(&v, &[s, 2]), 2) + b(v == [1, 2, 3], 4) + b(v[1..] == [2, 3], 8) }
+pub fn p_slf(s: u8) -> u64 { let n = if s % 2 == 0 { f32::NAN } else { 0.0 }; b(slf(&[n, 1.0], &[n, 1.0]), 1) + b(slf(&[0.0, 1.0], &[-0.0, 1.0]), 2) }
+'''
+
 
 class StdBatch3BodiesTest(unittest.TestCase):
     def test_library_bodies_match_rust(self):
@@ -219,6 +265,22 @@ class StdBatch3BodiesTest(unittest.TestCase):
             report = json.loads((out / "translation.json").read_text())
             self.assertEqual([f["name"] for f in report["functions"] if f["todo"]], [])
             self.assertEqual(len(report["verified_symbols"]), BODIES.count("pub fn p_"))
+
+    def test_comparisons_are_derived_or_blocked(self):
+        with tempfile.TemporaryDirectory() as root:
+            path, out = Path(root, "probe.rs"), Path(root, "out")
+            path.write_text(COMPARISONS)
+            subprocess.run(
+                [sys.executable, "skills/blood-anything/scripts/ba.py", "translate",
+                 "--rustc", str(path), str(out), "--verify", "--edges", "--count", "60"],
+                cwd=ROOT, capture_output=True)
+            report = json.loads((out / "translation.json").read_text())
+            blocked = {f["name"] for f in report["functions"] if f["todo"]}
+            for name in ("p_rev", "p_hand", "p_nest", "p_genm"):
+                self.assertIn(name, blocked)
+            for name in ("p_disc", "p_disch", "p_zero", "p_gen", "p_sl", "p_slf"):
+                self.assertNotIn(name, blocked)
+                self.assertIn(name, report["verified_symbols"])
 
 
 if __name__ == "__main__":

@@ -682,6 +682,7 @@ pub fn rust() {
     rust_stdmethod_bodies();
     rust_deque_sort_bodies();
     rust_private_order_bodies();
+    rust_batch86_bodies();
 }
 
 pub fn rust_stdmethod_bodies() {
@@ -1165,6 +1166,23 @@ pub fn imageproc() {
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
     println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
     println!("    fn draw_pixel(mut arg0: Self, x: u32, y: u32, move pixel: u8) -> () {{ arg0.data[((y * arg0.width) + x).to_u64()] = pixel }}");
+    println!("}}");
+
+    println!("test \"batch86 draw hollow polygon\" {{");
+    for (case, poly, color) in [
+        (0usize, vec![(0.0f32, 0.0), (3.0, 0.0), (3.0, 3.0), (0.0, 3.0)], 200u8),
+        (1, vec![(0.5, 0.5), (4.0, 1.0), (2.0, 4.5)], 255),
+        (2, vec![], 90),
+    ] {
+        let mut oracle = TinyCanvas { data: [0u8; 6], width: 3, height: 2 };
+        let points: Vec<imageproc::point::Point<f32>> = poly.iter().map(|p| imageproc::point::Point::new(p.0, p.1)).collect();
+        imageproc::drawing::draw_hollow_polygon_mut(&mut oracle, &points, imageproc::image::Luma([color]));
+        println!("    let dhp{case}c = TinyCanvas {{ data: [0u8; 6], width: 3u32, height: 2u32 }}");
+        let points_blood: Vec<String> = poly.iter().map(|p| format!("Point<f32> {{ x: {}, y: {} }}", f32_expr(p.0), f32_expr(p.1))).collect();
+        println!("    let dhp{case}p: [Point<f32>; {}] = [{}]", poly.len(), points_blood.join(", "));
+        println!("    draw_hollow_polygon_mut<u8, TinyCanvas>(mut dhp{case}c, dhp{case}p, {color}u8)");
+        println!("    assert dhp{case}c.data == {:?}", oracle.data);
+    }
     println!("}}");
 
     println!("test \"missing imageproc point conversions\" {{");
@@ -3643,6 +3661,140 @@ fn blood_partner_checks(map: &str, golden: &Partners) {
 }
 
 /// Bodies that only `sort_by`, a deque or a private caller reaches.
+pub fn rust_batch86_bodies() {
+    use the_algorithms_rust::string::{
+        duval_algorithm as duval_real, jaro_winkler_distance as jaro_real,
+        shortest_palindrome as sp_real,
+    };
+    use the_algorithms_rust::conversions::binary_to_octal as b2o_real;
+    use the_algorithms_rust::ciphers::{trifid_decrypt as td_real, trifid_encrypt as te_real};
+    use the_algorithms_rust::backtracking::n_queens_solver as nq_real;
+
+    // trifid encrypt/decrypt round-trip goldens on valid inputs plus the
+    // error branches: alphabet without the padding character, duplicate
+    // alphabet characters and a message character outside the alphabet.
+    println!("test \"batch86 trifid encrypt decrypt\" {{");
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ.";
+    let mut case = 0usize;
+    for (message, period) in [("HELLOWORLD", 5usize), ("A", 1), ("ABCDEFGHIJKLMNOPQRSTUVWXYZ.", 3), ("THELAZYDOG", 4)] {
+        for (op, blood_name) in [("enc", "trifid_encrypt"), ("dec", "trifid_decrypt")] {
+            let golden = if op == "enc" { te_real(message, alphabet, period) } else { td_real(message, alphabet, period) };
+            match golden {
+                Ok(text) => {
+                    println!("    assert match (try {blood_name}({message:?}, {alphabet:?}, {period})) {{ .Ok(v) => v == {text:?}, .Err(_) => false }}");
+                }
+                Err(_) => {
+                    println!("    assert match (try {blood_name}({message:?}, {alphabet:?}, {period})) {{ .Ok(_) => false, .Err(_) => true }}");
+                }
+            }
+            case += 1;
+        }
+    }
+    for (message, alpha, period) in [
+        ("HELLO", "ABC", 5usize),
+        ("HELLO", "ABCDEFGHIJKLMNOPQRSTUVWXYZZ", 5),
+        ("HELLo", "ABCDEFGHIJKLMNOPQRSTUVWXYZ.", 5),
+    ] {
+        for blood_name in ["trifid_encrypt", "trifid_decrypt"] {
+            let golden = if blood_name == "trifid_encrypt" { te_real(message, alpha, period) } else { td_real(message, alpha, period) };
+            match golden {
+                Ok(text) => println!("    assert match (try {blood_name}({message:?}, {alpha:?}, {period})) {{ .Ok(v) => v == {text:?}, .Err(_) => false }}"),
+                Err(_) => println!("    assert match (try {blood_name}({message:?}, {alpha:?}, {period})) {{ .Ok(_) => false, .Err(_) => true }}"),
+            }
+        }
+    }
+    println!("}}");
+    let _ = case;
+
+    // decrypt_part and encrypt_part literal copies: build the trigram map
+    // exactly as trifid prepare does and compare parts directly.
+    println!("test \"batch86 trifid parts\" {{");
+    {
+        use std::collections::HashMap;
+        const TRIGRAMS: [&str; 27] = [
+            "111", "112", "113", "121", "122", "123", "131", "132", "133", "211", "212", "213", "221",
+            "222", "223", "231", "232", "233", "311", "312", "313", "321", "322", "323", "331", "332", "333",
+        ];
+        let mut reverse: HashMap<char, String> = HashMap::new();
+        for (i, c) in alphabet.chars().enumerate() {
+            reverse.insert(c, TRIGRAMS[i].to_string());
+        }
+        for part in ["HEL", "LOX", "ABC"] {
+            let golden = batch86_trifid::decrypt_part(part, &reverse);
+            println!("    let dp{case}m: Map<u32, str> = Map.new()");
+            let mut mc = 0usize;
+            for (c, trig) in reverse.iter() {
+                println!("    dp{case}m.insert({}, {:?})", *c as u32, trig);
+                mc += 1;
+            }
+            let _ = mc;
+            println!("    let dp{case}r = decrypt_part({part:?}, dp{case}m)");
+            println!("    assert dp{case}r == ({:?}, {:?}, {:?})", golden.0, golden.1, golden.2);
+            case += 1;
+        }
+    }
+    println!("}}");
+
+    println!("test \"batch86 binary to octal\" {{");
+    for input in ["", "0", "1", "101101", "11111111", "101010101010", "2", "10a1", " 101"] {
+        match b2o_real(input) {
+            Ok(text) => println!("    assert match (try binary_to_octal({input:?})) {{ .Ok(v) => v == {text:?}, .Err(_) => false }}"),
+            Err(_) => println!("    assert match (try binary_to_octal({input:?})) {{ .Ok(_) => false, .Err(_) => true }}"),
+        }
+    }
+    println!("}}");
+
+    println!("test \"batch86 duval\" {{");
+    for input in ["", "a", "abba", "abcabcab", "banana", "zzzyxzyx", "ababab"] {
+        println!("    assert duval_algorithm({input:?}) == {:?}", duval_real(input));
+        let chars: Vec<char> = input.chars().collect();
+        println!("    assert factorize_duval({:?}) == {:?}", chars, batch86_duval::factorize_duval(&chars));
+    }
+    println!("}}");
+
+    println!("test \"batch86 jaro winkler\" {{");
+    for (a, b) in [("", ""), ("abc", "abc"), ("martha", "marhta"), ("dwayne", "duane"), ("abc", "xyz"), ("CRATE", "TRACE"), ("abcd", "abc")] {
+        println!("    assert jaro_winkler_distance({a:?}, {b:?}).to_bits() == {}", jaro_real(a, b).to_bits());
+        println!("    assert get_matched_characters({a:?}, {b:?}) == {:?}", batch86_jaro::get_matched_characters(a, b));
+    }
+    println!("}}");
+
+    println!("test \"batch86 shortest palindrome\" {{");
+    for input in ["", "a", "abcd", "aabba", "abacaba", "racecarx", "aaab"] {
+        println!("    assert shortest_palindrome({input:?}) == {:?}", sp_real(input));
+    }
+    println!("}}");
+
+    for n in [1usize, 4, 5] {
+        println!("test \"batch86 nqueens n{n}\" {{");
+        let golden = nq_real(n);
+        println!("    assert n_queens_solver({n}) == {:?}", golden);
+        let mut solver = batch86_nq::NQueensSolver::new(n);
+        let copy_golden = solver.solve();
+        println!("    let nq{n}s = backtracking__n_queens__NQueensSolver_new({n})");
+        println!("    assert backtracking__n_queens__NQueensSolver_solve(mut nq{n}s) == {:?}", copy_golden);
+        let mut helper_solver = batch86_nq::NQueensSolver::new(n);
+        helper_solver.solve_helper(0);
+        println!("    let nq{n}h = backtracking__n_queens__NQueensSolver_new({n})");
+        println!("    backtracking__n_queens__NQueensSolver_solve_helper(mut nq{n}h, 0)");
+        println!("    assert nq{n}h.solutions == {:?}", helper_solver.solutions);
+        println!("}}");
+    }
+}
+
+mod batch86_trifid {
+    include!("batch86_trifid.rs");
+}
+mod batch86_jaro {
+    include!("batch86_jaro.rs");
+}
+mod batch86_duval {
+    include!("batch86_duval.rs");
+}
+mod batch86_nq {
+    include!("batch86_nq.rs");
+}
+
 pub fn rust_private_order_bodies() {
     use self::{point_order_original as order, stable_matching_original as stable};
     use std::collections::{HashMap, VecDeque};

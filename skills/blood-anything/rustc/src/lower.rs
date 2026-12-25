@@ -3517,6 +3517,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // Rust struct/enum constant patterns use structural equality. Blood
     // guards can reproduce that exactly for Copy aggregates made only of
     // scalar fields by comparing each leaf field.
+    fn derived_partial_ord(&self, operator: hir::HirId, ty: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let Some(partial_cmp) = self
+            .check
+            .type_dependent_def_id(operator)
+            .and_then(|method| tcx.trait_of_assoc(method))
+            .and_then(|tr| {
+                tcx.associated_items(tr)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "partial_cmp")
+            })
+        else {
+            return false;
+        };
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let args = tcx.mk_args(&[ty.into(), ty.into()]);
+        ty::Instance::try_resolve(tcx, env, partial_cmp.def_id, args)
+            .ok()
+            .flatten()
+            .and_then(|instance| tcx.impl_of_assoc(instance.def_id()))
+            .is_some_and(|imp| tcx.is_automatically_derived(imp))
+    }
+
     fn structural_equality(
         &self,
         left: &str,
@@ -3551,7 +3574,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let ty::Adt(def, args) = ty.kind() else {
             return Err("constant pattern type".into());
         };
-        if !def.did().is_local() || !def.is_struct() || def.has_dtor(self.tcx) {
+        if !def.did().is_local()
+            || !def.is_struct()
+            || def.has_dtor(self.tcx)
+            || !ty.is_structural_eq_shallow(self.tcx)
+        {
             return Err("constant pattern type".into());
         }
         let mut tests = Vec::new();
@@ -6081,16 +6108,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     let rhs = self.expr(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
-                if matches!(op.node.as_str(), "==" | "!=")
+                // Fieldless enums compare through their discriminant values,
+                // which is exactly what Rust's derived PartialOrd/PartialEq
+                // do, explicit discriminants included. A handwritten
+                // PartialOrd can order them differently.
+                if op.node.is_comparison()
                     && left == self.check.expr_ty(y)
                     && let Some(def) = left.ty_adt_def()
                     && def.is_enum()
                     && def.all_fields().next().is_none()
                     && !wide_int(def.repr().discr_type().to_ty(self.tcx))
                     && left.is_structural_eq_shallow(self.tcx)
+                    && (matches!(op.node.as_str(), "==" | "!=")
+                        || self.derived_partial_ord(e.hir_id, left))
                 {
-                    let lhs = self.enum_cast(x, self.tcx.types.u64)?;
-                    let rhs = self.enum_cast(y, self.tcx.types.u64)?;
+                    let discr = def.repr().discr_type().to_ty(self.tcx);
+                    let lhs = self.enum_cast(x, discr)?;
+                    let rhs = self.enum_cast(y, discr)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
                 if wide_int(left)
@@ -6147,6 +6181,42 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     let rhs = self.expr(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
+                // Derived equality on local structs compares leaf fields in
+                // order. Both operands are materialized once before the
+                // leaf tests, so effects keep Rust's left-to-right order;
+                // float leaves reproduce the NaN-unequal semantics exactly.
+                if matches!(op.node.as_str(), "==" | "!=")
+                    && left == self.check.expr_ty(y)
+                    && !left.is_ref()
+                    && !structural_eq(left, 0)
+                    && matches!(left.kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local())
+                {
+                    if let Ok(tests) = (|| -> Result<Vec<String>, String> {
+                        let n = e.hir_id.local_id.as_u32();
+                        let a = self.unique_local(format!("baEqL{n}"));
+                        let b = self.unique_local(format!("baEqR{n}"));
+                        let tycode = self.ty(left)?;
+                        let mut lines = vec![
+                            format!("let {a}: {tycode} = {}", self.expr(x)?),
+                            format!("let {b}: {tycode} = {}", self.expr(y)?),
+                        ];
+                        let tests = self.structural_equality(&a, left, &b)?;
+                        let joined = if tests.is_empty() {
+                            "true".to_owned()
+                        } else {
+                            tests.join(" && ")
+                        };
+                        let result = if op.node.as_str() == "==" {
+                            joined
+                        } else {
+                            format!("!({joined})")
+                        };
+                        lines.push(format!("({result})"));
+                        Ok(lines)
+                    })() {
+                        return Ok(block(&tests));
+                    }
+                }
                 let textual = |ty: Ty<'tcx>| {
                     let peeled = ty.peel_refs();
                     peeled.is_str()
@@ -6187,6 +6257,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         "(baCowBytesRead(({lhs}).clone()) {} baCowBytesRead(({rhs}).clone()))",
                         op.node.as_str()
                     ));
+                }
+                // Slice and array equality in Rust is always a content
+                // comparison, regardless of which side is a reference, a
+                // slice or an array. Blood == on slice storage compares
+                // exactly that, length included, so the operands only need
+                // materializing. Scalar elements keep the comparison pure
+                // data; NaN compares unequal in both languages.
+                let scalar_elements = |ty: Ty<'tcx>| match ty.peel_refs().kind() {
+                    ty::Slice(elem) | ty::Array(elem, _) => {
+                        elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char()
+                    }
+                    _ => false,
+                };
+                if matches!(op.node.as_str(), "==" | "!=")
+                    && scalar_elements(left)
+                    && scalar_elements(self.check.expr_ty(y))
+                {
+                    let lhs = self.expr(x)?;
+                    let rhs = self.expr(y)?;
+                    return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
                 if let Some(id) = self.check.type_dependent_def_id(e.hir_id)
                     && !left.peel_refs().is_primitive()
