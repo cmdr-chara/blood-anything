@@ -191,6 +191,30 @@ test "omitted generic and mutable loan" {
 """)
         subprocess.run(["blood", "test"], cwd=self.port, check=True)
 
+    def test_independent_field_beside_a_loan(self):
+        todos = self.translate("""
+pub struct Frame<'a> { stack: &'a mut [i32], count: i32 }
+pub fn advance(frame: &mut Frame, delta: i32) -> i32 {
+    frame.count += delta;
+    frame.count
+}
+pub fn overwrite(frame: &mut Frame) { frame.stack[0] = 0; }
+pub fn read(frame: &Frame) -> i32 { frame.stack[0] }
+pub fn consume(frame: Frame) -> i32 { frame.count }
+""")
+        self.assertIsNone(todos["advance"])
+        for name in ("overwrite", "read", "consume"):
+            self.assertTrue(todos[name], name)
+        (self.port / "frame_test.blood").write_text("""
+namespace baport
+test "borrowed stack stays outside the projection" {
+    let frame = FrameView { count: 5 }
+    assert advance(mut frame, -3) == 2
+    assert frame.count == 2
+}
+""")
+        subprocess.run(["blood", "test"], cwd=self.port, check=True)
+
     def test_whole_or_hidden_uses_are_blocked(self):
         todos = self.translate(SOURCE + r"""
 pub fn consume(s: State<u32>) -> u32 { s.counter.n }

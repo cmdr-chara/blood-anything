@@ -121,7 +121,7 @@ impl<'tcx> Types<'tcx> {
         let mut fields = HashMap::new();
         let mut used_params = HashSet::new();
         let mut rendered = Vec::new();
-        let mut has_hidden_drop = false;
+        let mut partial = false;
         for field in tcx.adt_def(id).all_fields() {
             let ty = tcx
                 .type_of(field.did)
@@ -136,7 +136,7 @@ impl<'tcx> Types<'tcx> {
             }
             let nested = nested.filter(|child| self.views.contains_key(child));
             let mapped = if let Some(child) = nested {
-                has_hidden_drop = true;
+                partial = true;
                 self.view_type(child, ty).ok()
             } else if self.view_field(ty, env) {
                 self.blood(ty).ok()
@@ -160,11 +160,13 @@ impl<'tcx> Types<'tcx> {
                 } else {
                     record_params(ty);
                 }
-            } else if ty.needs_drop(tcx, env) {
-                has_hidden_drop = true;
+            } else if ty.needs_drop(tcx, env) || ty.is_ref() {
+                // A loan can stay in Rust just like a field with drop glue.
+                // The HIR check rejects access to either through this view.
+                partial = true;
             }
         }
-        if !has_hidden_drop || fields.is_empty() {
+        if !partial || fields.is_empty() {
             return;
         }
         // A type argument used only behind an omitted field can itself be
