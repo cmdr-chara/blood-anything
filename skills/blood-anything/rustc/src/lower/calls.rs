@@ -1438,8 +1438,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let start = self.calls.len();
         let code = self.raw_result(expr)?;
-        // Standard library calls already produce values.
-        if self.calls.len() == start && !code.ends_with('?') {
+        // Standard library calls already produce values. So does every
+        // combinator lowered to a std.Result value: the registration is a
+        // side effect of its emission, while the fail-channel invocations
+        // inside it still record calls, so the call count alone cannot
+        // tell the two worlds apart.
+        if (self.calls.len() == start || self.std_results.contains(&expr.hir_id))
+            && !code.ends_with('?')
+        {
             return Ok(code);
         }
         let captured = self.capture_invocation(start, code)?;
@@ -3471,6 +3477,110 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
+    // Combinators over a Result kept as a value. The error payload moves
+    // through unchanged for and_then/map (same E); every arm reconstructs
+    // the output variant so no borrowing of the subject survives.
+    fn result_method(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let ty = self.check.expr_ty(receiver).peel_refs();
+        let output = self.check.expr_ty(e);
+        let Some((ok_ty, err_ty)) = result_parts(self.tcx, ty) else {
+            return Err("Result combinator receiver".into());
+        };
+        // Mirror the representability gate of the existing unwrap_or_else:
+        // scalars and shared str pass by copy, anything else must be data
+        // blood can clone without borrowed views.
+        let representable = |t: Ty<'tcx>| {
+            self.program.types.cloneable_data(t) || t.is_primitive() || t.is_str()
+        };
+        let out_parts = result_parts(self.tcx, output);
+        let output_parts_ok = match name {
+            "and_then" | "map" | "or_else" => out_parts
+                .is_some_and(|(o, er)| representable(o) && representable(er)),
+            _ => representable(output),
+        };
+        if !representable(ok_ty)
+            || !representable(err_ty)
+            || !output_parts_ok
+        {
+            return Err("non-cloneable or borrowed Result combinator".into());
+        }
+        let n = e.hir_id.local_id.as_u32();
+        let subject = self.unique_local(format!("baResultSubj{n}"));
+        let payload = self.unique_local(format!("baPayload{n}"));
+        let error = self.unique_local(format!("baError{n}"));
+        let mut lines = vec![format!(
+            "let {subject}: {} = {}",
+            self.ty(ty)?,
+            self.expr(receiver)?
+        )];
+        let output_ty = self.ty(output)?;
+        let (some, none) = match name {
+            "and_then" | "map" => {
+                let [arg] = args else {
+                    return Err("Result combinator arity".into());
+                };
+                let previous_cr = self.closure_result_value;
+                self.closure_result_value = true;
+                let body = self.closure(arg, &[&payload], &mut lines);
+                self.closure_result_value = previous_cr;
+                let body = body?;
+                let some = if name == "map" {
+                    format!(".Ok({body})")
+                } else {
+                    body
+                };
+                (some, format!(".Err({error})"))
+            }
+            "or_else" => {
+                let [arg] = args else {
+                    return Err("Result combinator arity".into());
+                };
+                let previous_cr = self.closure_result_value;
+                self.closure_result_value = true;
+                let body = self.closure(arg, &[&error], &mut lines);
+                self.closure_result_value = previous_cr;
+                let body = body?;
+                (format!(".Ok({payload})"), body)
+            }
+            "unwrap_or" => {
+                let [arg] = args else {
+                    return Err("Result combinator arity".into());
+                };
+                let name_d = self.unique_local(format!("baDefault{n}"));
+                lines.push(format!(
+                    "let {name_d}: {output_ty} = {}",
+                    self.expr(arg)?
+                ));
+                (payload.clone(), name_d)
+            }
+            "unwrap_or_else" => {
+                let [arg] = args else {
+                    return Err("Result combinator arity".into());
+                };
+                let previous_cr = self.closure_result_value;
+                self.closure_result_value = true;
+                let body = self.closure(arg, &[&error], &mut lines);
+                self.closure_result_value = previous_cr;
+                let body = body?;
+                (payload.clone(), body)
+            }
+            _ => return Err(format!("unsupported Result combinator {name}")),
+        };
+        let result = self.unique_local(format!("baResultOut{n}"));
+        lines.push(format!(
+            "let {result}: {output_ty} = match {subject} {{ .Ok({payload}) => {some}, .Err({error}) => {none} }}"
+        ));
+        lines.push(result);
+        self.std_results.insert(e.hir_id);
+        Ok(block(&lines))
+    }
+
     fn option_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -5089,6 +5199,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => (),
             }
         }
+        let result_adt = result_parts(tcx, ty).is_some();
+        if result_adt
+            && matches!(name, "and_then" | "map" | "or_else" | "unwrap_or" | "unwrap_or_else")
+            && !args.is_empty()
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "core"
+        {
+            return self.result_method(e, receiver, name, args);
+        }
         let option = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::Option));
         if option
             && matches!(
@@ -5107,6 +5226,58 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.crate_name(id.krate).as_str() == "core"
         {
             return self.option_method(e, receiver, name, arg, None);
+        }
+        // Option::ok_or/ok_or_else produce a std.Result value. The error
+        // argument of ok_or is evaluated eagerly after the receiver, exactly
+        // like Rust; ok_or_else runs the closure only in the None arm.
+        if option
+            && matches!(name, "ok_or" | "ok_or_else")
+            && let [arg] = args
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "core"
+        {
+            let output = self.check.expr_ty(e);
+            let representable = |t: Ty<'tcx>| {
+                self.program.types.cloneable_data(t) || t.is_primitive() || t.is_str()
+            };
+            let inner = match ty.kind() {
+                ty::Adt(_, option_args) => option_args.type_at(0),
+                _ => return Err("ok_or receiver".into()),
+            };
+            let Some((ok_out, err_out)) = result_parts(tcx, output) else {
+                return Err("ok_or output".into());
+            };
+            if !representable(inner) || !representable(err_out) || !representable(ok_out) {
+                return Err("non-cloneable or borrowed ok_or".into());
+            }
+            let n = e.hir_id.local_id.as_u32();
+            let subject = self.unique_local(format!("baOptionSubj{n}"));
+            let payload = self.unique_local(format!("baPayload{n}"));
+            let mut lines = vec![format!(
+                "let {subject}: {} = {}",
+                self.ty(ty)?,
+                self.expr(receiver)?
+            )];
+            let none = if name == "ok_or" {
+                let held = self.unique_local(format!("baErrHeld{n}"));
+                lines.push(format!(
+                    "let {held}: {} = {}",
+                    self.ty(err_out)?,
+                    self.expr(arg)?
+                ));
+                format!(".Err({held})")
+            } else {
+                let body = self.closure(arg, &[], &mut lines)?;
+                format!(".Err({body})")
+            };
+            let result = self.unique_local(format!("baResultOut{n}"));
+            let output_ty = self.ty(output)?;
+            lines.push(format!(
+                "let {result}: {output_ty} = match {subject} {{ .Some({payload}) => .Ok({payload}), .None => {none} }}"
+            ));
+            lines.push(result);
+            self.std_results.insert(e.hir_id);
+            return Ok(block(&lines));
         }
         let core = tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
         if option && core && name == "as_ref" && args.is_empty() {

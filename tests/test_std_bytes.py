@@ -148,7 +148,10 @@ pub fn try_vec(seed: u64) -> u64 {
             todo,
         )
 
-    def test_result_map_stays_todo(self):
+    def test_result_map_value_combinators_verify(self):
+        # Stored and chained value combinators on Results with cloneable
+        # error types translate exactly: the closure runs only on the Ok
+        # path and the error rides through unchanged.
         source = self.root / "neg3.rs"
         source.write_text("""
 fn fallible(x: u32) -> Result<u32, String> {
@@ -162,7 +165,7 @@ pub fn map_stored(seed: u64) -> u64 {
         Err(_) => 0,
     }
 }
-pub fn and_then_stays(seed: u64) -> u64 {
+pub fn and_then_chained(seed: u64) -> u64 {
     let r = fallible((seed % 200) as u32).and_then(|v| Ok(v + 1));
     match r {
         Ok(v) => v as u64,
@@ -170,10 +173,14 @@ pub fn and_then_stays(seed: u64) -> u64 {
     }
 }
 """)
-        _, functions = self.translate(source, self.root / "neg3-out")
-        for name in ("map_stored", "and_then_stays"):
-            todo = functions[name]["todo"]
-            self.assertIsNotNone(todo, name)
+        report, functions = self.translate(
+            source, self.root / "neg3-out", "--verify", "--edges", "--count", "40"
+        )
+        for name in ("map_stored", "and_then_chained"):
+            self.assertIsNone(functions[name]["todo"], name)
+        self.assertEqual(
+            sorted(report["verified_symbols"]), ["and_then_chained", "map_stored"]
+        )
 
     def test_try_into_length_panics_like_rust(self):
         # In Rust, try_into on a slice whose length is not N panics inside
@@ -275,8 +282,9 @@ pub fn mapped_error(n: i32) -> Result<i32, i32> { let x = fallible(n).map_err(|x
             self.assertEqual(
                 functions[name]["todo"], "clone of a type with a handwritten Clone impl"
             )
-        self.assertIsNotNone(functions["mapped"]["todo"], "mapped")
-        # map_err with a same-type scalar conversion through ? is supported.
+        # A returned value combinator with a cloneable scalar error type is
+        # exact; map_err with a same-type scalar conversion through ? as well.
+        self.assertIsNone(functions["mapped"]["todo"], "mapped")
         self.assertIsNone(functions["mapped_error"]["todo"], "mapped_error")
 
 

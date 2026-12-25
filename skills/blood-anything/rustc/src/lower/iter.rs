@@ -137,7 +137,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let body = self.tcx.hir_body(closure.body);
         // A closure's Err is an iterator item. Inlining it as a Blood failure
         // would instead exit the enclosing function, even for map(...).count().
-        if result_parts(self.tcx, self.check.expr_ty(body.value)).is_some() {
+        if result_parts(self.tcx, self.check.expr_ty(body.value)).is_some()
+            && !self.closure_result_value
+        {
             return Err("Result-valued iterator callback".into());
         }
         if body.params.len() != names.len() {
@@ -1992,6 +1994,117 @@ impl<'tcx> Lower<'_, 'tcx> {
             let body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
             steps.push(body);
             setup.push(format!("while {at} < {total} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
+        // for pixel in base.as_chunks_mut::<N>().0 (or .0.iter_mut()) runs the
+        // body on a copy of each chunk. The chunks are disjoint plain data, so
+        // a `defer` that stores the copy back on every exit is exact. The body
+        // must not touch the owner: it would read the state before the store.
+        let mut_chunks_field = match source.kind {
+            E::Field(inner, index) if index.as_str() == "0" => Some((source, inner)),
+            E::MethodCall(_, inner, [], _) => {
+                let iterated = matches!(inner.kind, E::Field(_, index) if index.as_str() == "0")
+                    && self
+                        .check
+                        .type_dependent_def_id(source.hir_id)
+                        .is_some_and(|id| {
+                            self.tcx.item_name(id).as_str() == "iter_mut"
+                                && self.tcx.crate_name(id.krate).as_str() == "core"
+                                && self.tcx.trait_of_assoc(id).is_none()
+                        });
+                if iterated {
+                    let E::Field(field, _) = inner.kind else { unreachable!() };
+                    Some((inner, field))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((field_expr, as_chunks)) = mut_chunks_field
+            && let E::MethodCall(_, base, [], _) = as_chunks.kind
+            && let Some(id) = self.check.type_dependent_def_id(as_chunks.hir_id)
+            && self.tcx.item_name(id).as_str() == "as_chunks_mut"
+            && self.tcx.crate_name(id.krate).as_str() == "core"
+            && let ty::Slice(item) = self.check.expr_ty(field_expr).peel_refs().kind()
+            && let ty::Array(elem, len) = item.kind()
+            && (elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char())
+            && let Some(count) = crate::types::array_len(self.tcx, *len)
+            && count <= 64
+        {
+            // The write-back needs the loop variable intact: only a plain
+            // binding pattern can carry the mutations.
+            let mut loop_pat = some.pat;
+            let PatKind::Struct(_, [field], _) = loop_pat.kind else {
+                return Err("for pattern".into());
+            };
+            loop_pat = field.pat;
+            while let PatKind::Ref(inner, ..) = loop_pat.kind {
+                loop_pat = inner;
+            }
+            let PatKind::Binding(_, loop_key, _, None) = loop_pat.kind else {
+                return Err("as_chunks_mut destructuring pattern".into());
+            };
+            let Some(root) = self.place_root(base) else {
+                return Err("as_chunks_mut receiver".into());
+            };
+            {
+                struct UseScan<'a, 'b, 'tcx> {
+                    lower: &'a Lower<'b, 'tcx>,
+                    key: hir::HirId,
+                    found: bool,
+                }
+                impl<'tcx> intravisit::Visitor<'tcx> for UseScan<'_, '_, 'tcx> {
+                    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                        if let E::Path(ref path) = e.kind
+                            && matches!(
+                                self.lower.check.qpath_res(path, e.hir_id),
+                                Res::Local(id) if id == self.key
+                            )
+                        {
+                            self.found = true;
+                        }
+                        intravisit::walk_expr(self, e);
+                    }
+                }
+                let mut scan = UseScan {
+                    lower: self,
+                    key: root,
+                    found: false,
+                };
+                scan.visit_expr(some.body);
+                if scan.found {
+                    return Err("as_chunks_mut base reuse".into());
+                }
+            }
+            let suffix = head.hir_id.local_id.as_u32();
+            let total = self.unique_local(format!("baChunksMutLen{suffix}"));
+            let next = self.unique_local(format!("baChunksMutNext{suffix}"));
+            let at = self.unique_local(format!("baChunksMutAt{suffix}"));
+            let array_ty = self.ty(*item)?;
+            let mut place_lines = Vec::new();
+            let Some(place) = self.exclusive_place(base, &mut place_lines)? else {
+                return Err("as_chunks_mut receiver".into());
+            };
+            setup.extend(place_lines);
+            let elements: Vec<String> = (0..count)
+                .map(|i| format!("{place}[{at} * {count} + {i}]"))
+                .collect();
+            let stores: Vec<String> = (0..count)
+                .map(|i| format!("{place}[{at} * {count} + {i}] = {binder}[{i}]"))
+                .collect();
+            setup.push(format!("let {total}: u64 = {place}.len() / {count}"));
+            setup.push(format!("let {next}: u64 = 0"));
+            steps.push(format!("let {at}: u64 = {next}"));
+            steps.push(format!("{next} = {next} + 1"));
+            steps.push(format!(
+                "let {binder}: {array_ty} = [{}]",
+                elements.join(", ")
+            ));
+            steps.push(format!("defer {}", block(&stores)));
+            self.bindings.insert(loop_key, binder.clone());
+            steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+            setup.push(format!("while {next} < {total} {}", block(&steps)));
             return Ok(block(&setup));
         }
         if let E::MethodCall(_, range, args, _) = source.kind

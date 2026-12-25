@@ -332,6 +332,19 @@ pub fn json() {
             ),
         }
     }
+    println!("}}\n@derive(Copy)\nstruct FloatError {{ matches: bool }}\nimpl BaTrait_core_error_Error for FloatError {{}}\nimpl BaTrait_core_fmt_Display for FloatError {{}}\nimpl BaTrait_serde_de_Error for FloatError {{ fn custom__str(arg0: str) -> Self {{ FloatError {{ matches: arg0 == \"not a JSON number\" }} }} }}");
+    println!("test \"JSON float visitor\" {{");
+    for bits in [0u64, 1 << 63, 1.5f64.to_bits(), f64::MIN_POSITIVE.to_bits(), f64::MAX.to_bits(), f64::NAN.to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits()] {
+        let input: serde_core::de::value::F64Deserializer<serde_core::de::value::Error> = f64::from_bits(bits).into_deserializer();
+        let arms = match serde_json::Number::deserialize(input) {
+            Ok(v) => format!(".Ok(v) => match number__Number_as_f64(v) {{ .Some(x) => x.to_bits() == {}u64, .None => false }}, .Err(_) => false", v.as_f64().unwrap().to_bits()),
+            Err(e) => {
+                assert_eq!(e.to_string(), "not a JSON number");
+                ".Ok(_) => false, .Err(e) => e.matches".to_owned()
+            }
+        };
+        println!("    assert match _number__Number_as_serde__Deserialize__de____deserialize__NumberVisitor_visit_f64<FloatError>(NumberVisitor {{ }}, f64.from_bits({bits}u64)) {{ {arms} }}");
+    }
     println!("}}\ntest \"JSON witness sequences\" {{");
     for (left, fail) in [(0, 99), (3, 99), (3, 1), (2, 2)] {
         let call = format!(
@@ -512,6 +525,47 @@ fn outcome<T>(call: String, got: image::ImageResult<T>, same: impl Fn(T) -> Stri
 
 pub fn image() {
     println!("{IMAGE}");
+    println!("test \"image chunk swizzles and color conversion\" {{");
+    // `reverse_encoding_in_output` is private: the goldens use its two calls.
+    let swizzle = |pixels: &mut [u8], width: usize| {
+        for pixel in pixels.chunks_exact_mut(width) {
+            pixel.swap(0, 2);
+        }
+    };
+    for len in [0usize, 1, 3, 4, 7, 8, 12, 13] {
+        let pixels: Vec<u8> = (0..len).map(|i| (i * 37 + 200) as u8).collect();
+        let list = pixels.iter().map(|b| format!("{b}u8")).collect::<Vec<_>>().join(", ");
+        let mut four = pixels.clone();
+        swizzle(&mut four, 4);
+        println!("    let sw{len}: Vec<u8> = [{list}]\n    u8_swizzle_rgba_bgra(mut sw{len})\n    assert sw{len} == {four:?}");
+        for (color, width) in [("Rgb8", 3), ("Rgba8", 4), ("L8", 0)] {
+            let mut golden = pixels.clone();
+            if width > 0 {
+                swizzle(&mut golden, width);
+            }
+            println!("    let h{color}{len} = Header {{ id_length: 0, map_type: 0, image_type: 2, map_origin: 0, map_length: 0, map_entry_size: 0, x_origin: 0, y_origin: 0, image_width: 0, image_height: 0, pixel_depth: 24, image_desc: 0 }}");
+            println!("    let d{color}{len} = TgaDecoder<u8> {{ r: 0, width: 1, height: 1, raw_bytes_per_pixel: 3, image_type: ImageType_2.RawTrueColor, color_type: ColorType.{color}, original_color_type: Option<ExtendedColorType>.None, header: h{color}{len}, color_map: Option<ColorMap>.None }}");
+            println!("    let p{color}{len}: Vec<u8> = [{list}]\n    codecs__tga__decoder__TgaDecoder_R__reverse_encoding_in_output<u8>(mut d{color}{len}, mut p{color}{len})\n    assert p{color}{len} == {golden:?}");
+        }
+    }
+    {
+        use image::{ColorType, ExtendedColorType as E};
+        for color in [
+            E::A8, E::L1, E::La1, E::Rgb1, E::Rgba1, E::L2, E::La2, E::Rgb2, E::Rgba2, E::L4,
+            E::La4, E::Rgb4, E::Rgba4, E::Rgb5x1, E::L8, E::La8, E::Rgb8, E::Rgba8, E::L16,
+            E::La16, E::Rgb16, E::Rgba16, E::Bgr8, E::Bgra8, E::L32F, E::La32F, E::Rgb32F,
+            E::Rgba32F, E::Cmyk8, E::Cmyk16, E::YCbCr8,
+        ] {
+            let arms = match ColorType::try_from(color) {
+                Ok(c) => format!(".Ok(c) => c is .{c:?}, .Err(_) => false"),
+                Err(_) => format!(".Ok(_) => false, .Err(e) => e.value.was is .{color:?}"),
+            };
+            println!("    assert match (try color__ColorType_try_from(.{color:?})) {{ {arms} }}");
+        }
+        assert!(ColorType::try_from(E::Unknown(7)).is_err());
+        println!("    assert match (try color__ColorType_try_from(.Unknown {{ field0: 7u8 }})) {{ .Ok(_) => false, .Err(e) => match e.value.was {{ .Unknown {{ field0: b }} => b == 7u8, _ => false }} }}");
+    }
+    println!("}}");
     println!("test \"image witness writers\" {{");
     let mut n = 0;
     for (name, high) in [("raw", 0u8), ("rle_encoded", 0x80)] {

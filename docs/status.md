@@ -19,7 +19,7 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 50.64% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,305 bodies (49.36%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 50.70% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,301 bodies (49.30%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
@@ -32,10 +32,10 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | ryu | 40 | 28 | 12 | 70.00% |
 | regex | 311 | 29 | 282 | 9.32% |
 | log | 81 | 34 | 47 | 41.98% |
-| json | 1,009 | 465 | 544 | 46.09% |
-| image | 1,441 | 515 | 926 | 35.74% |
+| json | 1,009 | 466 | 543 | 46.18% |
+| image | 1,441 | 518 | 923 | 35.95% |
 | libm | 1,033 | 1,018 | 15 | 98.55% |
-| **Total** | **6,696** | **3,391** | **3,305** | **50.64%** |
+| **Total** | **6,696** | **3,395** | **3,301** | **50.70%** |
 
 The report lists 765 local specializations under `instances`. The driver emitted 268 of them and recorded a TODO for 497. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
