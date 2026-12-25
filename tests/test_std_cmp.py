@@ -110,6 +110,10 @@ CASES = {
         ["dt_probe", "dt_probe_empty", "dt_probe_single_class", "dt_probe_direct"],
         "decision_tree fit, split search and prediction",
     ),
+    "heap_probe.rs": (
+        ["heap_probe_min", "heap_probe_max", "heap_probe_pop_order", "heap_probe_strings", "heap_probe_from_vec", "heap_probe_indices"],
+        "heap with fn-pointer comparators: add, pop order, non-copy elements, from_vec",
+    ),
     "multiunit_probe.rs": (["multiunzip_unit_probe"], "multiunzip unit tuple bindings"),
     "indexed_new_bodies.rs": (
         [

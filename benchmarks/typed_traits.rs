@@ -1648,7 +1648,7 @@ pub fn image_direct_generic_blend() {
         println!("    fn clamp_nearest_from_T(move x: f32) -> {ty} {{ {ty}_clamp_nearest_from(x) }}");
         println!("    fn nearest_from_T(move x: f32) -> {ty} {{ {ty}_nearest_from(x) }}");
         println!("}}");
-        println!("impl BaTrait_num_traits_Zero for {ty} {{\n    fn is_zero(x: {ty}) -> bool {{ x == 0{ty} }}\n}}");
+        println!("impl BaTrait_num_traits_Zero for {ty} {{\n    fn is_zero(x: {ty}) -> bool {{ x == 0{ty} }}\n    fn zero() -> {ty} {{ 0{ty} }}\n}}");
     }
     println!("test \"direct generic image blend\" {{");
     for (case, bgv, fgv) in [

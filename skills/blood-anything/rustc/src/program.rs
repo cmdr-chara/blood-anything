@@ -1084,6 +1084,30 @@ fn uses_trait_projection<'tcx>(
     visit(tcx, ty, owner, param_index, &mut HashSet::new())
 }
 
+// Convert a propagated requirement argument structurally for parameters
+// and their projections: the projection registry in Types is scoped to the
+// signature being built and cannot be trusted after lowering.
+fn propagation_type_string<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    types: &Types<'tcx>,
+    arg_ty: Ty<'tcx>,
+) -> Result<String, ()> {
+    match arg_ty.kind() {
+        ty::Param(param) => Ok(type_param_name(param.name, param.index)),
+        ty::Alias(_, alias)
+            if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                && let ty::Param(owner_param) = alias.args.type_at(0).kind() =>
+        {
+            Ok(projection_name(
+                tcx,
+                projection_owner_name(owner_param.name, owner_param.index),
+                assoc,
+            ))
+        }
+        _ => types.signature_type(arg_ty).map_err(|_| ()),
+    }
+}
+
 fn ensure_generic_bound(generics: &mut Vec<String>, name: &str, bound: &str) {
     for declaration in generics.iter_mut() {
         let head = declaration.split(':').next().unwrap_or("").trim();
@@ -1310,7 +1334,15 @@ fn loan_projection<'tcx>(
     let PatKind::Binding(_, root, _, None) = param.pat.kind else {
         return None;
     };
-    if !optional && payload == owner {
+    // A whole loan views the input borrow itself as one contiguous element:
+    // sound only while the owner is storage a Blood view can share (slice,
+    // vector, array). A scalar owner would be copied in and the view would
+    // detach, silently losing every write through it.
+    let owner_contiguous = matches!(owner.kind(), ty::Slice(_) | ty::Array(..))
+        || owner
+            .ty_adt_def()
+            .is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()));
+    if !optional && payload == owner && owner_contiguous {
         let hir::ExprKind::Block(block, _) = body.value.kind else {
             return None;
         };
@@ -1724,7 +1756,11 @@ impl<'tcx> Function<'tcx> {
                 // mode is exact for affine parameters and is still a copy for
                 // every Copy instantiation, so parameter-dependent inputs use
                 // it even when the generic bound proves Copy.
-                if !callable_input && (!copy || ty.has_non_region_param()) {
+                // Function-pointer values are immutable code references in
+                // blood: they pass by the default read convention and a move
+                // mode would make passing a named function impossible.
+                let fn_value = matches!(ty.kind(), ty::FnPtr(..));
+                if !callable_input && !fn_value && (!copy || ty.has_non_region_param()) {
                     self.owned.insert(index);
                 }
             }
@@ -3148,6 +3184,8 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     // independent lengths that can specialize the same function.
     let mut depths = vec![0usize; ids.len()];
     let mut cursor = 0;
+    let mut seed_map: HashMap<Key, Vec<ty::TraitRef<'_>>> = HashMap::new();
+    let mut edge_list: Vec<(Key, Key, ty::GenericArgsRef<'_>)> = Vec::new();
     while cursor < ids.len() {
         let id = ids[cursor];
         if program.functions[&id].todo.is_some() {
@@ -3232,6 +3270,13 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             .iter()
             .copied()
             .collect();
+        let propagated_refs: Vec<ty::TraitRef<'_>> = lower.propagated_refs.borrow().clone();
+        let propagation_edges: Vec<(DefId, ty::GenericArgsRef<'_>)> =
+            lower.propagation_edges.borrow().clone();
+        seed_map.entry(id).or_default().extend(propagated_refs);
+        for (target, args) in propagation_edges {
+            edge_list.push((id, Key::original(target), args));
+        }
         let (effects, calls, operations) = (lower.effects, lower.calls, lower.operations);
         let f = program.functions.get_mut(&id).unwrap();
         for name in storable {
@@ -3294,6 +3339,186 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         f.calls = calls;
         cursor += 1;
     }
+
+    // Propagated trait requirements must be visible in every caller's
+    // signature: Blood resolves witnesses textually, so a requirement the
+    // solver proves inside one body has to be re-declared at every level of
+    // the call chain. Seeds are recorded during lowering in terms of each
+    // function's own generics; propagate them along the recorded call edges,
+    // substituting the call-site arguments, until a fixpoint (recursion and
+    // SCCs included). The proofs compose because rustc typechecked the whole
+    // crate: every caller satisfies the callee's Rust-level bounds, so any
+    // fact provable in the callee stays provable in the caller.
+    let mut requirements: HashMap<Key, Vec<ty::TraitRef<'_>>> = HashMap::new();
+    for (key, refs) in seed_map {
+        let entry = requirements.entry(key).or_default();
+        for reference in refs {
+            if !entry.contains(&reference) {
+                entry.push(reference);
+            }
+        }
+    }
+    let mut unconverged = false;
+    for round in 0..64 {
+        let mut changed = false;
+        for (caller, callee, args) in &edge_list {
+            let Some(callee_requirements) = requirements.get(callee).cloned() else {
+                continue;
+            };
+            for requirement in callee_requirements {
+                let instantiated = ty::EarlyBinder::bind(tcx, requirement)
+                    .instantiate(tcx, args)
+                    .skip_normalization();
+                if !instantiated.self_ty().has_non_region_param() {
+                    continue;
+                }
+                let entry = requirements.entry(*caller).or_default();
+                if !entry.contains(&instantiated) {
+                    entry.push(instantiated);
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+        unconverged = round == 63;
+    }
+
+    // Write the final requirements into the signatures. A requirement is
+    // writable only when its self type is a type parameter of the function —
+    // directly or through a projection already abstracted as a synthetic
+    // parameter — and every trait argument converts. Anything else is a
+    // hard TODO: emitting the body without the bound would produce code
+    // Blood rejects.
+    let mut writes: Vec<(Key, String, String)> = Vec::new();
+    let mut unwritable: HashSet<Key> = HashSet::new();
+    for (key, refs) in &requirements {
+        if program.functions[key].todo.is_some() {
+            continue;
+        }
+        let heads: Vec<String> = program.functions[key]
+            .generics
+            .iter()
+            .map(|declaration| {
+                declaration
+                    .split(':')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .to_string()
+            })
+            .collect();
+        for requirement in refs {
+            let self_ty = requirement.self_ty();
+            // A concrete self type needs no propagation: the witness is
+            // resolved against the concrete implementations of the program.
+            if !self_ty.has_non_region_param() {
+                continue;
+            }
+            let owner = match self_ty.kind() {
+                ty::Param(param) => Some(type_param_name(param.name, param.index)),
+                ty::Alias(_, alias)
+                    if let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                        && let ty::Param(owner_param) = alias.args.type_at(0).kind() =>
+                {
+                    Some(projection_name(
+                        tcx,
+                        projection_owner_name(owner_param.name, owner_param.index),
+                        assoc,
+                    ))
+                }
+                _ => None,
+            };
+            let tr = requirement.def_id;
+            let mut writable = owner
+                .as_ref()
+                .is_some_and(|name| heads.iter().any(|head| head == name));
+            let mut bound = trait_name(tcx, tr);
+            if writable && encodes_trait_type_parameters(tcx, tr) {
+                let mut arguments = Vec::new();
+                for arg in requirement.args.iter().skip(1) {
+                    if arg.as_region().is_some() {
+                        continue;
+                    }
+                    let Some(arg_ty) = arg.as_type() else {
+                        writable = false;
+                        break;
+                    };
+                    match propagation_type_string(tcx, &program.types, arg_ty) {
+                        Ok(text) => {
+                            // A parameter or projection argument is meaningful
+                            // only if the synthetic parameter exists in this
+                            // signature.
+                            if (matches!(arg_ty.kind(), ty::Param(_) | ty::Alias(..))
+                                && arg_ty.has_non_region_param())
+                                && !heads.iter().any(|head| head == &text)
+                            {
+                                writable = false;
+                                break;
+                            }
+                            arguments.push(text);
+                        }
+                        Err(_) => {
+                            writable = false;
+                            break;
+                        }
+                    }
+                }
+                if writable && !arguments.is_empty() {
+                    bound = format!("{bound}<{}>", arguments.join(", "));
+                }
+            }
+            if writable {
+                writes.push((*key, owner.unwrap(), bound));
+            } else {
+                unwritable.insert(*key);
+            }
+        }
+    }
+    // Blood has one implementation of a trait per type: a parameter cannot
+    // carry two instances of the same parameterized trait.
+    for (at, (key, owner, bound)) in writes.iter().enumerate() {
+        let Some((base, _)) = bound.split_once('<') else {
+            continue;
+        };
+        let clashes = |other: &str| other.split_once('<').is_some_and(|(b, _)| b == base) && other != bound;
+        let declared = program.functions[key].generics.iter().any(|declaration| {
+            declaration.split_once(':').is_some_and(|(head, bounds)| {
+                head.trim() == owner.as_str() && bounds.split(" + ").any(|other| clashes(other.trim()))
+            })
+        });
+        if declared
+            || writes[..at]
+                .iter()
+                .any(|(k, o, other)| k == key && o == owner && clashes(other))
+        {
+            unwritable.insert(*key);
+        }
+    }
+    if unconverged {
+        for (caller, _, _) in &edge_list {
+            if requirements.contains_key(caller) {
+                unwritable.insert(*caller);
+            }
+        }
+    }
+    for key in &unwritable {
+        if let Some(f) = program.functions.get_mut(key)
+            && f.todo.is_none()
+        {
+            f.todo = Some("propagated trait requirement not writable in signature".into());
+        }
+    }
+    for (key, owner, bound) in writes {
+        if unwritable.contains(&key) {
+            continue;
+        }
+        if let Some(f) = program.functions.get_mut(&key) {
+            ensure_generic_bound(&mut f.generics, &owner, &bound);
+        }
+    }
+
     for (ty, name) in &errors {
         definitions.push(format!("pub struct {name} {{ value: {ty} }}"));
     }

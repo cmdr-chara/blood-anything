@@ -501,6 +501,69 @@ impl<'tcx> Lower<'_, 'tcx> {
         infcx.predicate_must_hold_modulo_regions(&obligation)
     }
 
+
+    // Full solver proof for a callee trait requirement, including traits
+    // with type parameters: recover the complete trait reference from the
+    // callee predicates, instantiate it with the call-site arguments and
+    // evaluate it in the caller param environment. When rustc proves the
+    // bound there, it holds for every valid instantiation of the caller,
+    // so requiring it in Blood constrains nothing.
+    fn trait_bound_proven_full(
+        &self,
+        target: DefId,
+        tr: DefId,
+        index: u32,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        if self.tcx.generics_of(tr).count() == 1 {
+            return false;
+        }
+        for clause in self.tcx.param_env(target).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else {
+                continue;
+            };
+            let bound = bound.skip_binder();
+            if bound.def_id() != tr {
+                continue;
+            }
+            let ty::Param(param) = bound.self_ty().kind() else {
+                continue;
+            };
+            if param.index != index {
+                continue;
+            }
+            let trait_ref = ty::EarlyBinder::bind(self.tcx, bound.trait_ref)
+                .instantiate(self.tcx, args)
+                .skip_normalization();
+            let infcx = self.tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+            let obligation = Obligation::new(
+                self.tcx,
+                ObligationCause::dummy(),
+                self.tcx.param_env(self.id),
+                trait_ref,
+            );
+            let proven = infcx.predicate_must_hold_modulo_regions(&obligation);
+            if proven {
+                // Blood needs the bound in the caller signature: the witness
+                // has to be available when the caller is itself instantiated.
+                // The proof in the caller environment guarantees the bound
+                // never rejects a valid instantiation. Record the instantiated
+                // trait reference in caller terms: program.rs propagates it
+                // along the call graph to a fixpoint and writes it into the
+                // signatures, blocking any function whose requirement cannot
+                // be written.
+                self.propagated_refs.borrow_mut().push(trait_ref);
+            }
+            return proven;
+        }
+        false
+    }
+
     fn caller_param_has_trait(&self, index: u32, tr: DefId) -> bool {
         self.tcx.param_env(self.id).caller_bounds().any(|clause| {
             let Some(bound) = clause.as_trait_clause() else {
@@ -545,6 +608,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(function) = self.program.functions.get(&Key::original(target)) else {
             return Ok(());
         };
+        self.propagation_edges.borrow_mut().push((target, args));
         for &(tr, index) in &function.traits {
             let arg = args.get(index as usize).and_then(|a| a.as_type());
             let forwarded = arg.is_some_and(|arg| {
@@ -553,7 +617,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || projection_has_trait(self.tcx, arg, tr)
                     || !arg.has_non_region_param()
                     || (matches!(arg.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
-                        && self.trait_bound_proven(tr, arg))
+                        && (self.trait_bound_proven(tr, arg)
+                            || self.trait_bound_proven_full(target, tr, index, args)))
                     || structural_trait_implementation(self.tcx, tr, arg)
                     || self.structural_fuse_forwarded(tr, arg)
                     || matches!(arg.kind(), ty::Param(param)
@@ -718,6 +783,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut value = arg;
         while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
             value = inner;
+        }
+        // A variable already holding a function-pointer value passes through
+        // unchanged: blood fn values are first-class once bound.
+        if matches!(self.check.expr_ty(value).kind(), ty::FnPtr(..)) {
+            return self.expr(value);
         }
         if matches!(value.kind, E::Closure(_)) {
             return self.closure_literal(value, expected_moves);
@@ -1043,13 +1113,33 @@ impl<'tcx> Lower<'_, 'tcx> {
                 values.push(self.stream_argument(arg, key.id, index, item)?);
                 continue;
             }
+            let fn_pointer_param = matches!(
+                declared.get(index).map(|ty| ty.peel_refs().kind()),
+                Some(ty::FnPtr(..))
+            );
             let callable_param = match declared.get(index).map(|ty| ty.peel_refs().kind()) {
                 Some(ty::Param(param)) if function.callables.contains_key(&param.index) => {
                     Some(param.index)
                 }
                 _ => None,
             };
-            let callable = callable_param.is_some();
+            let callable = callable_param.is_some()
+                || (fn_pointer_param && {
+                    // Blood closures are second-class: a closure literal typed
+                    // by an outer generic parameter is refused outright.
+                    let mut value = arg;
+                    while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
+                        value = inner;
+                    }
+                    if let E::Closure(closure) = value.kind {
+                        let body = self.tcx.hir_body(closure.body);
+                        body.params
+                            .iter()
+                            .all(|param| !self.check.pat_ty(param.pat).has_non_region_param())
+                    } else {
+                        true
+                    }
+                });
             let mut value = if index == 0
                 && let Some(overridden) = receiver_override
             {
@@ -1081,7 +1171,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             if function.effects.mutable.contains(&index) {
                 value = format!("mut {value}");
-            } else if function.owned.contains(&index) && !matches!(arg.kind, E::Index(..)) {
+            } else if function.owned.contains(&index)
+                && !matches!(arg.kind, E::Index(..))
+                && !matches!(arg.kind, E::Closure(_))
+                && !matches!(
+                    self.check.expr_ty(arg).kind(),
+                    ty::FnPtr(..) | ty::FnDef(..)
+                )
+            {
+                // A closure literal or a function value is already a fresh
+                // value: blood refuses a redundant move prefix on it.
                 if matches!(arg.kind, E::Path(_) | E::Field(..))
                     && matches!(self.check.expr_ty_adjusted(arg).kind(), ty::Ref(_, inner, hir::Mutability::Not)
                         if inner.has_non_region_param() && !self.program.types.is_copy(*inner))
@@ -1602,6 +1701,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             fun = body.expr.ok_or("missing callee")?;
         }
         if !matches!(fun.kind, E::Path(_)) {
+            // Function-pointer values are bound and called by fn_pointer_call,
+            // which already evaluates the callee before the arguments.
+            if matches!(self.check.expr_ty(fun).kind(), ty::FnPtr(..)) && lines.is_empty() {
+                return emit(self);
+            }
             return Err("computed callee".into());
         }
         let call = emit(self)?;
@@ -1609,6 +1713,121 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(call);
         }
         lines.push(call);
+        Ok(block(&lines))
+    }
+
+    // Pure reads and arithmetic on them have no side effects and can inline
+    // into a call: evaluation order against the other arguments is unobservable.
+    fn pure_projection(expr: &Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Path(_) | E::Lit(_) => true,
+            E::Field(base, _) => Self::pure_projection(base),
+            E::Index(base, index, _) => Self::pure_projection(base) && Self::pure_projection(index),
+            E::Binary(_, left, right) => {
+                Self::pure_projection(left) && Self::pure_projection(right)
+            }
+            E::Unary(_, inner) => Self::pure_projection(inner),
+            E::Use(inner, _) | E::DropTemps(inner) => Self::pure_projection(inner),
+            _ => false,
+        }
+    }
+
+    // A call through a function-pointer value binds the callee first (Rust
+    // evaluates it before the arguments). Reference arguments become owned
+    // snapshot copies, which matches the read-only use a non-capturing callee
+    // can make of them.
+    pub(super) fn fn_pointer_call(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        fun: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let callee_ty = self.check.expr_ty(fun);
+        let ty::FnPtr(..) = callee_ty.kind() else {
+            return Err("fn pointer callee".into());
+        };
+        let n = e.hir_id.local_id.as_u32();
+        let callee = self.unique_local(format!("baCallee{n}"));
+        let mut lines = vec![format!(
+            "let {callee}: {} = {}",
+            self.ty(callee_ty)?,
+            self.expr(fun)?
+        )];
+        // Inlined locals are read at the call, after every bound argument has
+        // run: a bound argument could have changed them by then.
+        let by_value = |arg: &Expr<'tcx>| !self.check.expr_ty(arg).is_ref();
+        if args.iter().any(|arg| by_value(arg) && matches!(arg.kind, E::Path(_)))
+            && args.iter().any(|arg| by_value(arg) && !Self::pure_projection(arg))
+        {
+            return Err("fn pointer argument order".into());
+        }
+        let mut names = Vec::new();
+        let mut immediate = Vec::new();
+        for (index, arg) in args.iter().enumerate() {
+            let arg_ty = self.check.expr_ty(arg);
+            let mut place = arg;
+            let mut referent = None;
+            if let ty::Ref(_, inner, _) = arg_ty.kind() {
+                referent = Some(*inner);
+                while let E::AddrOf(_, _, inner_expr) = place.kind {
+                    place = inner_expr;
+                }
+            }
+            if referent.is_some() {
+                // Reference arguments pass as read borrows of the place, which
+                // is exact for the read-only use a non-capturing callee makes
+                // of them. Only pure projections can inline into the call: an
+                // effectful referent would need a copying temporary.
+                let pure = Self::pure_projection(place);
+                if !self.check.expr_ty(place).is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id)) {
+                    return Err("fn pointer to shared mutable state".into());
+                }
+                if !pure || place.hir_id == arg.hir_id {
+                    return Err("fn pointer reference argument".into());
+                }
+                immediate.push(self.expr(place)?);
+            } else if Self::pure_projection(arg) && matches!(arg.kind, E::Path(_)) {
+                // Only plain local reads inline: a projection into a mutably
+                // borrowed owner (a field or an element of self) would hold a
+                // read borrow of it across the call and clash with the owner's
+                // mutation in the same body.
+                immediate.push(self.expr(arg)?);
+            } else {
+                let mut cursor = arg;
+                while let E::Use(inner, _) | E::DropTemps(inner) = cursor.kind {
+                    cursor = inner;
+                }
+                if matches!(cursor.kind, E::Field(..) | E::Index(..)) {
+                    // A projection temporary would borrow its owner across the
+                    // call and clash with the owner's mutation in the same body.
+                    return Err("fn pointer projection argument".into());
+                }
+                immediate.push(String::new());
+                let text = self.expr(arg)?;
+                let name = self.unique_local(format!("baFpArg{n}_{index}"));
+                lines.push(format!(
+                    "let {name}: {} = {text}",
+                    self.ty(self.check.expr_ty_adjusted(arg))?
+                ));
+                names.push((index, name));
+            }
+        }
+        let final_args: Vec<String> = immediate
+            .iter()
+            .enumerate()
+            .map(|(index, imm)| {
+                if imm.is_empty() {
+                    names
+                        .iter()
+                        .find(|(i, _)| *i == index)
+                        .map(|(_, n)| n.clone())
+                        .unwrap_or_default()
+                } else {
+                    imm.clone()
+                }
+            })
+            .collect();
+        lines.push(format!("{callee}({})", final_args.join(", ")));
         Ok(block(&lines))
     }
 
@@ -1668,6 +1887,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 })
                 .collect::<Result<Vec<_>, _>>()?;
             return Ok(format!("{}({})", self.expr(fun)?, args.join(", ")));
+        }
+        if matches!(self.check.expr_ty(fun).kind(), ty::FnPtr(..)) {
+            return self.fn_pointer_call(e, fun, args);
         }
         let ty::FnDef(id, generic_args) = *self.check.expr_ty(fun).kind() else {
             return Err("indirect call".into());
@@ -7136,6 +7358,40 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.expr(second)?
             ));
             lines.push("()".into());
+            return Ok(block(&lines));
+        }
+        // Vec::swap_remove(i) moves the last element into position i and
+        // returns the original element: a swap with the end followed by pop,
+        // which moves values only and needs no copy at any element type. Rust
+        // panics when the index is out of bounds; Blood's swap traps the same
+        // way, and the bounds check keeps the pop unreachable-error branch
+        // dead.
+        if name == "swap_remove"
+            && let [index] = args
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+            && self
+                .check
+                .expr_ty(receiver)
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|d| tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did()))
+        {
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("swap_remove of a non-place".into());
+            };
+            let n = e.hir_id.local_id.as_u32();
+            let len = self.unique_local(format!("baLen{n}"));
+            let at = self.unique_local(format!("baAt{n}"));
+            lines.push(format!("let {len}: u64 = {place}.len()"));
+            lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+            lines.push(format!("if !({at} < {len}) {{ assert false }}"));
+            lines.push(format!("{place}.swap({at}, {len} - 1)"));
+            lines.push(format!(
+                "match (try {place}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+            ));
             return Ok(block(&lines));
         }
         if name == "sort_by_key"

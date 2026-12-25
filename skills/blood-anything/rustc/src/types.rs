@@ -1683,6 +1683,34 @@ impl<'tcx> Types<'tcx> {
                 }
                 Err(format!("unsupported type {ty}"))
             }
+            // Non-capturing function pointers map to blood `fn` values: shared
+            // reference parameters become owned snapshot copies, which matches
+            // the read-only use a non-capturing callee can make of them.
+            // Mutable reference parameters are rejected: writes would go to a
+            // detached copy.
+            ty::FnPtr(sig_tys, _) => {
+                let sig = sig_tys.skip_binder();
+                let mut params = Vec::new();
+                for input in sig.inputs() {
+                    let inner = match input.kind() {
+                        ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+                        ty::Ref(..) => return Err("mutable fn pointer parameter".into()),
+                        _ => *input,
+                    };
+                    params.push(self.blood(inner)?);
+                }
+                let output = match sig.output().kind() {
+                    ty::Ref(_, inner, hir::Mutability::Not) => self.blood(*inner)?,
+                    ty::Ref(..) => return Err("fn pointer returning reference".into()),
+                    ty::Tuple(fields) if fields.is_empty() => "".into(),
+                    _ => self.blood(sig.output())?,
+                };
+                if output.is_empty() {
+                    Ok(format!("fn({})", params.join(", ")))
+                } else {
+                    Ok(format!("fn({}) -> {output}", params.join(", ")))
+                }
+            }
             _ => Err(format!("unsupported type {ty}")),
         }
     }

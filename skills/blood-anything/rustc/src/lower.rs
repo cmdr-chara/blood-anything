@@ -164,6 +164,8 @@ pub struct Lower<'a, 'tcx> {
     pub fatal: bool,
     pub storable: std::collections::BTreeSet<String>,
     pub fused_iterator_params: RefCell<BTreeSet<u32>>,
+    pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
+    pub propagation_edges: RefCell<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
     pub blocked: Option<String>,
     prologues: Vec<String>,
     pattern_guards: RefCell<Vec<String>>,
@@ -451,6 +453,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             fatal: false,
             storable: Default::default(),
             fused_iterator_params: RefCell::new(BTreeSet::new()),
+            propagated_refs: RefCell::new(Vec::new()),
+            propagation_edges: RefCell::new(Vec::new()),
             blocked: None,
             prologues,
             pattern_guards: RefCell::new(Vec::new()),
@@ -1564,17 +1568,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let E::Let(local) = cond.kind else {
             return Ok(None);
         };
-        let E::MethodCall(_, receiver, [index], _) = local.init.kind else {
+        let E::MethodCall(_, receiver, call_args, _) = local.init.kind else {
             return Ok(None);
         };
         let Some(method) = self.check.type_dependent_def_id(local.init.hir_id) else {
             return Ok(None);
         };
+        let method_name = self.tcx.item_name(method);
         if self.tcx.crate_name(method.krate).as_str() != "core"
-            || self.tcx.item_name(method).as_str() != "get_mut"
+            || !matches!(method_name.as_str(), "get_mut" | "first_mut" | "last_mut")
         {
             return Ok(None);
         }
+        let index = match (method_name.as_str(), call_args) {
+            ("get_mut", [index]) => Some(index),
+            ("first_mut" | "last_mut", []) => None,
+            _ => return Ok(None),
+        };
         let PatKind::TupleStruct(ref path, [inner], dots) = local.pat.kind else {
             return Ok(None);
         };
@@ -1621,8 +1631,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let n = local.init.hir_id.local_id.as_u32();
         let at = self.unique_local(format!("baGetMutAt{n}"));
-        let mut lines = vec![format!("let {at}: u64 = {}", self.expr(index)?)];
-        let access = format!("{owner}[{at}]");
+        let mut lines = Vec::new();
+        let access = match (method_name.as_str(), index) {
+            ("first_mut", None) => format!("{owner}[0]"),
+            ("last_mut", None) => format!("{owner}[{owner}.len() - 1]"),
+            (_, Some(index)) => {
+                lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+                format!("{owner}[{at}]")
+            }
+            _ => unreachable!(),
+        };
         let old = self.bindings.insert(key, access);
         let lowered_yes = self.expr(yes);
         if let Some(old) = old {
@@ -1640,7 +1658,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         } else {
             format!("{{ {no} }}")
         };
-        lines.push(format!("if {at} < {owner}.len() {yes} else {no}"));
+        let guard = if index.is_some() {
+            format!("{at} < {owner}.len()")
+        } else {
+            format!("{owner}.len() > 0")
+        };
+        lines.push(format!("if {guard} {yes} else {no}"));
         Ok(Some(block(&lines)))
     }
 

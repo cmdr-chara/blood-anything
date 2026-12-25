@@ -2167,6 +2167,48 @@ fn print_color_conversion_tests() {
     conversion_case!(10, Rgba, u16, "u16", "_3", LumaA, u8, "u8", [17, 29], false);
     conversion_case!(11, Rgba, u8, "u8", "_4", Luma, u16, "u16", [4112], false);
     println!("}}");
+
+    // Reflexive conversions through the generic `to_*` bodies. The witness
+    // for `T: FromPrimitive<T>` is the handwritten identity impl below,
+    // matching the crate's reflexive blanket implementation.
+    println!("impl BaTrait_color_FromPrimitive<u32> for u32 {{");
+    println!("    fn from_primitive_Component(move arg0: u32) -> u32 {{ arg0 }}");
+    println!("}}");
+    println!("test \"missing image reflexive color conversions\" {{");
+    use image::Pixel;
+    macro_rules! emit_reflexive {
+        ($case:expr, $source:ident, $target:ident, $method:ident, $input:expr, $ty:ty, $tb:literal) => {{
+            let input = image::$source::<$ty>($input);
+            let expected: image::$target<$ty> = input.$method();
+            let input_values = format!("{:?}", input.0);
+            println!(
+                "    let rc{} = color__{}_T__{}<{}>({}<{}> {{ field0: {} }});",
+                $case,
+                stringify!($source),
+                stringify!($method),
+                $tb,
+                stringify!($source),
+                $tb,
+                input_values
+            );
+            for (index, value) in expected.0.iter().enumerate() {
+                println!("    assert rc{}.field0[{}] == {}{}", $case, index, value, $tb);
+            }
+        }};
+    }
+    emit_reflexive!(0, Luma, Rgb, to_rgb, [29], u32, "u32");
+    emit_reflexive!(1, Luma, Rgba, to_rgba, [29], u32, "u32");
+    emit_reflexive!(2, Luma, Luma, to_luma, [29], u32, "u32");
+    emit_reflexive!(3, Luma, LumaA, to_luma_alpha, [29], u32, "u32");
+    emit_reflexive!(4, LumaA, Rgb, to_rgb, [29, 41], u32, "u32");
+    emit_reflexive!(5, LumaA, Rgba, to_rgba, [29, 41], u32, "u32");
+    emit_reflexive!(6, LumaA, Luma, to_luma, [29, 41], u32, "u32");
+    emit_reflexive!(7, LumaA, LumaA, to_luma_alpha, [29, 41], u32, "u32");
+    emit_reflexive!(8, Rgb, Rgb, to_rgb, [29, 41, 53], u32, "u32");
+    emit_reflexive!(9, Rgb, Rgba, to_rgba, [29, 41, 53], u32, "u32");
+    emit_reflexive!(10, Rgba, Rgb, to_rgb, [29, 41, 53, 67], u32, "u32");
+    emit_reflexive!(11, Rgba, Rgba, to_rgba, [29, 41, 53, 67], u32, "u32");
+    println!("}}");
 }
 
 pub fn image() {
@@ -2204,7 +2246,9 @@ pub fn image() {
         println!("    fn from_i32(move arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
         println!("}}");
         if ty != "u8" && ty != "u16" {
-            println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0{ty} }} }}");
+            println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0{ty} }}");
+            println!("    fn zero() -> {ty} {{ 0{ty} }}");
+            println!("}}");
         }
     }
     for ty in ["f32", "f64"] {
@@ -2216,7 +2260,9 @@ pub fn image() {
         }
         println!("    fn from_i32(move arg0: i32) -> Option<{ty}> {{ Option<{ty}>.Some(arg0.to_{ty}()) }}");
         println!("}}");
-        println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0.0{ty} }} }}");
+        println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0.0{ty} }}");
+        println!("    fn zero() -> {ty} {{ 0.0{ty} }}");
+        println!("}}");
     }
     for (pixel, subpixel, count, has_alpha, max, zero) in [
         ("Luma<u8>", "u8", 1, false, "255u8", "0u8"),
