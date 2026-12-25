@@ -1041,6 +1041,7 @@ pub fn itertools() {
     println!("    fn count(move arg0: Self) -> u64 {{ if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }} }}");
     println!("    fn item_clone(arg0: u32) -> u32 {{ arg0 }}");
     println!("    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<u32> {{ if arg0.at >= 2 {{ [] }} else if arg0.at == 1 {{ [arg0.values[1]] }} else {{ [arg0.values[0], arg0.values[1]] }} }}");
+    println!("    fn last(move arg0: Self) -> Option<u32> {{ if arg0.at >= 2 {{ .None }} else {{ .Some(arg0.values[1]) }} }}");
     println!("    fn next(mut arg0: Self) -> Option<u32> {{");
     println!("        if arg0.at >= 2 {{ Option<u32>.None }} else {{ let i = arg0.at\n        arg0.at += 1\n        Option<u32>.Some(arg0.values[i]) }}");
     println!("    }}");

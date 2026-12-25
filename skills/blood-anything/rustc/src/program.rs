@@ -2656,9 +2656,21 @@ fn fuse_iterator_implementation(
             .into(),
             "item_collect_Vec_Self_Item_" => format!(
                 "fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<I_Item> {{
+    let out: Vec<I_Item> = []
+    while true {{
+        match {name}.next(mut arg0) {{
+            .Some(v) => out.push(v),
+            .None => break,
+        }}
+    }}
+    out
+}}"
+            ),
+            "last" => format!(
+                "fn last(move arg0: Self) -> Option<I_Item> {{
     match move arg0.iter {{
-        .Some(inner) => {name}.item_collect_Vec_Self_Item_(move inner),
-        .None => [],
+        .Some(inner) => {name}.last(move inner),
+        .None => .None,
     }}
 }}"
             ),
@@ -3935,5 +3947,14 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         definitions.insert(0, crate::case_tables::CASE_HELPERS.trim().to_owned());
     }
     definitions.extend(program.types.external_declarations(&used_external));
-    json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics})
+    let mut output = json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics});
+    if output.to_string().contains("BaTuple1")
+        && let Some(definitions) = output["definitions"].as_array_mut()
+    {
+        definitions.insert(
+            0,
+            json!("@derive(Copy, Eq)\npub struct BaTuple1<T> { field0: T }"),
+        );
+    }
+    output
 }

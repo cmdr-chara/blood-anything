@@ -683,13 +683,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     base_ty.is_adt() || matches!(base_ty.kind(), ty::Tuple(..))
                 } =>
             {
-                let tuple = matches!(self.check.expr_ty(base).peel_refs().kind(), ty::Tuple(..));
+                let base_kind = self.check.expr_ty(base).peel_refs().kind();
+                let tuple = matches!(base_kind, ty::Tuple(..));
+                let unary = matches!(base_kind, ty::Tuple(fields) if fields.len() == 1);
                 let Some(base) = self.exclusive_place(base, lines)? else {
                     return Ok(None);
                 };
                 let name = field.as_str();
                 Ok(Some(if name.starts_with(|c: char| c.is_ascii_digit()) {
-                    if tuple {
+                    if unary {
+                        format!("{base}.field{name}")
+                    } else if tuple {
                         format!("{base}.{name}")
                     } else {
                         format!("{base}.field{name}")
@@ -1351,6 +1355,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             // A tuple Default is exact: std implements it for tuples whose
             // members all implement Default, field by field, recursively.
+            ty::Tuple(fields) if fields.len() == 1 => {
+                let part = self.derived_default(fields[0])?;
+                Some(format!("(BaTuple1 {{ field0: {part} }})"))
+            }
             ty::Tuple(fields) if !fields.is_empty() && fields.len() <= 12 => {
                 let parts = fields
                     .iter()
@@ -3527,10 +3535,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let ty::Tuple(fields) = ty.kind() {
             let mut tests = Vec::new();
             for (index, field) in fields.iter().enumerate() {
+                let name = if fields.len() == 1 {
+                    "field0".to_owned()
+                } else {
+                    index.to_string()
+                };
                 tests.extend(self.structural_equality(
-                    &format!("({left}).{index}"),
+                    &format!("({left}).{name}"),
                     field,
-                    &format!("({right}).{index}"),
+                    &format!("({right}).{name}"),
                 )?);
             }
             return Ok(tests);
@@ -3589,6 +3602,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Err("non-scalar tuple binding".into());
         }
         match pat.kind {
+            PatKind::Tuple([field], rest) if rest.as_opt_usize().is_none() => Ok(format!(
+                "BaTuple1 {{ field0: {} }}",
+                self.tuple_binding(field)?
+            )),
             PatKind::Tuple(fields, rest) if fields.len() >= 2 && rest.as_opt_usize().is_none() => {
                 let fields = fields
                     .iter()
@@ -3642,11 +3659,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 };
                 let mut out = Vec::new();
                 for (index, field) in fields.iter().enumerate() {
-                    out.extend(self.tuple_reference_binding_map(
-                        field,
-                        &format!("{access}.{index}"),
-                        types[index],
-                    )?);
+                    let access = if types.len() == 1 && index == 0 {
+                        format!("{access}.field0")
+                    } else {
+                        format!("{access}.{index}")
+                    };
+                    out.extend(self.tuple_reference_binding_map(field, &access, types[index])?);
                 }
                 Some(out)
             }
@@ -4087,6 +4105,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                 }
                 Ok(name)
+            }
+            PatKind::Tuple([field], rest) if rest.as_opt_usize().is_none() => {
+                Ok(format!("BaTuple1 {{ field0: {} }}", self.pattern(field)?))
             }
             PatKind::Tuple(fields, rest) if fields.len() >= 2 && rest.as_opt_usize().is_none() => {
                 let fields = fields
@@ -4758,10 +4779,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         }
                         && fields.iter().all(|field| match field.kind {
                             PatKind::Binding(mode, key, _, None) => {
-                                mode == hir::BindingMode::REF_MUT
+                                matches!(mode, hir::BindingMode::REF | hir::BindingMode::REF_MUT)
                                     || matches!(
                                         self.check.instantiate(self.check.node_type(key)).kind(),
-                                        ty::Ref(_, _, hir::Mutability::Mut)
+                                        ty::Ref(..)
                                     )
                             }
                             _ => false,
@@ -4772,15 +4793,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 ty::Ref(_, inner, hir::Mutability::Mut)
                                     if matches!(inner.kind(), ty::Tuple(..))
                             ))
+                        && (matches!(self.check.expr_ty(init).kind(), ty::Ref(..))
+                            || fields.iter().any(|field| match field.kind {
+                                PatKind::Binding(mode, ..) => {
+                                    matches!(
+                                        mode,
+                                        hir::BindingMode::REF | hir::BindingMode::REF_MUT
+                                    )
+                                }
+                                _ => false,
+                            }))
                     {
                         let Some(place) = self.exclusive_place(init, &mut lines)? else {
                             return Err("mutable tuple pattern place".into());
                         };
+                        let unary = fields.len() == 1;
                         for (index, field) in fields.iter().enumerate() {
                             let PatKind::Binding(_, key, _, None) = field.kind else {
                                 unreachable!()
                             };
-                            self.bindings.insert(key, format!("{place}.{index}"));
+                            let access = if unary && index == 0 {
+                                format!("{place}.field0")
+                            } else {
+                                format!("{place}.{index}")
+                            };
+                            self.bindings.insert(key, access);
                             if let Some(root) = self.place_root(init) {
                                 self.aliases.insert(key, root);
                             }
@@ -5493,6 +5530,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 let value = self.plain_default(*inner)?;
                 Some(format!("[{}]", vec![value; count as usize].join(", ")))
+            }
+            ty::Tuple(fields) if fields.len() == 1 => {
+                let part = self.plain_default(fields[0])?;
+                Some(format!("(BaTuple1 {{ field0: {part} }})"))
             }
             ty::Tuple(fields) if !fields.is_empty() => {
                 let parts = fields
@@ -6659,6 +6700,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(block(&lines))
             }
             E::Field(x, field) => {
+                let unary_tuple = matches!(
+                    self.check.expr_ty_adjusted(x).peel_refs().kind(),
+                    ty::Tuple(fields) if fields.len() == 1
+                ) || matches!(
+                    self.check.expr_ty(x).peel_refs().kind(),
+                    ty::Tuple(fields) if fields.len() == 1
+                );
                 if let Some((base, width, element)) = self.direct_array_chunks_rest_parts(e) {
                     let n = e.hir_id.local_id.as_u32();
                     let source = self.unique_local(format!("baDirectRest{n}"));
@@ -6677,7 +6725,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     self.check.expr_ty_adjusted(x).peel_refs().kind(),
                     ty::Tuple(_)
                 ) {
-                    field.to_string()
+                    if unary_tuple {
+                        format!("field{field}")
+                    } else {
+                        field.to_string()
+                    }
                 } else if self
                     .program
                     .types
@@ -6969,6 +7021,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     .join(", ");
                 if matches!(e.kind, E::Array(_)) {
                     Ok(format!("[{values}]"))
+                } else if xs.len() == 1 {
+                    Ok(format!("(BaTuple1 {{ field0: {values} }})"))
                 } else {
                     Ok(format!("({values})"))
                 }

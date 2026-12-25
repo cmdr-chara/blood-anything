@@ -61,6 +61,29 @@ pub fn p_twice(s: u8) -> u64 { let mut n = 1u8; let r = twice(|x| { n = n.wrappi
 pub fn p_cfg(s: u8) -> u64 { let c = CFG; let n = NEG; (if s % 2 == 0 { c.x as u64 } else { c.i.n as i64 as u64 }).wrapping_add(c.f.to_bits() as u64).wrapping_add(c.c as u64).wrapping_add((c.w >> 80) as u64).wrapping_add(c.i.k as u64 * 3).wrapping_add(c.k as u64).wrapping_add(n.n as i64 as u64).wrapping_add(n.k as u64) }
 '''
 
+# One-element tuples, `Option` combinators over payloads that cannot be copied
+# and `move` captures.
+OWNED = r'''#[derive(Debug, PartialEq)]
+pub struct N { v: Vec<u8>, t: u8 }
+pub struct W<T>(T);
+fn sum(v: &[u8]) -> u64 { let mut h = 7u64; for x in v { h = h.wrapping_mul(31).wrapping_add(*x as u64); } h }
+fn on(s: u8) -> Option<N> { if s % 3 == 0 { None } else { Some(N { v: vec![s, 1], t: s }) } }
+fn hn(o: &Option<N>) -> u64 { match o { Some(n) => sum(&n.v) + n.t as u64, None => 3 } }
+fn side(c: &mut u8, s: u8) -> Option<N> { *c += 1; on(s) }
+pub fn t1v(s: u8) -> u64 { let a = (vec![s, 2],); let b = a.clone(); let (mut x,) = a; x.push(4); sum(&x) + sum(&b.0) }
+pub fn t1n(s: u8) -> u64 { let a = ((s, 2u8),); let ((p, q),) = a; let w = W((s,)); p as u64 * 9 + q as u64 + w.0.0 as u64 }
+pub fn t1m(s: u8) -> u64 { let mut v = vec![(s,), (3,)]; for (x,) in v.iter_mut() { *x = x.wrapping_add(5); } v.iter().map(|(x,)| *x as u64).sum() }
+pub fn o_or(s: u8) -> u64 { let mut c = 0; let r = on(s).or(side(&mut c, s / 2)); hn(&r) * 10 + c as u64 }
+pub fn o_ore(s: u8) -> u64 { let mut c = 0; let r = on(s).or_else(|| { c += 1; on(s.wrapping_add(1)) }); hn(&r) * 10 + c as u64 }
+pub fn o_fil(s: u8) -> u64 { let r = on(s).filter(|n| n.t % 2 == 0); hn(&r) }
+pub fn o_and(s: u8) -> u64 { let r = on(s).and_then(|mut n| { n.v.push(9); if n.t > 100 { None } else { Some(n) } }); hn(&r) }
+pub fn o_uoe(s: u8) -> u64 { let r = on(s).unwrap_or_else(|| N { v: vec![], t: 1 }); sum(&r.v) + r.t as u64 }
+pub fn o_map(s: u8) -> u64 { let k = on(s).map(|n| n.v); match k { Some(v) => sum(&v), None => 0 } }
+pub fn cap2(s: u8) -> u64 { let t = vec![s, 1]; (0..3u64).map(move |i| i + t.len() as u64 + t[0] as u64).sum() }
+pub fn cap4(s: u8) -> u64 { let mut t = [s, 1u8]; let r: u64 = (0..3u64).map(move |i| { t[0] = t[0].wrapping_add(1); i + t[0] as u64 }).sum(); r * 1000 + t[0] as u64 }
+pub fn cap5(s: u8) -> u64 { let mut t = vec![s]; let r: u64 = (0..3u64).map(move |i| { t.push(1); i + t.len() as u64 }).sum(); t = vec![2]; r * 10 + t.len() as u64 }
+'''
+
 
 class MutableWindowsTest(unittest.TestCase):
     def verify(self, source):
@@ -80,6 +103,9 @@ class MutableWindowsTest(unittest.TestCase):
 
     def test_owner_places_write_through(self):
         self.verify(OWNERS)
+
+    def test_owned_values_move_like_rust(self):
+        self.verify(OWNED)
 
 
 if __name__ == "__main__":

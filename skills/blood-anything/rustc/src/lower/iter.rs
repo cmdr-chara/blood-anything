@@ -75,7 +75,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 };
                 for (position, part) in parts.iter().enumerate() {
-                    self.bind_pattern(part, &format!("{base}.{}", index(position)), locals)?;
+                    let access = if fields.len() == 1 && position == 0 {
+                        format!("{base}.field0")
+                    } else {
+                        format!("{base}.{}", index(position))
+                    };
+                    self.bind_pattern(part, &access, locals)?;
                 }
                 Ok(())
             }
@@ -152,18 +157,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             if capture.is_by_ref() {
                 continue;
             }
-            let ty = capture.place.base_ty;
-            if !capture.place.projections.is_empty() || !ty.is_primitive() {
-                return Err("non-scalar iterator capture by value".into());
+            if !capture.place.projections.is_empty() {
+                return Err("projected iterator capture by value".into());
             }
             let key = capture.get_root_variable();
             let source = outer
                 .get(&key)
                 .cloned()
                 .unwrap_or_else(|| self.local_name(key));
-            let name = format!("baCapture{}_{i}", expr.hir_id.local_id.as_u32());
-            setup.push(format!("let {name}: {} = {source}", self.ty(ty)?));
-            self.bindings.insert(key, name);
+            let ty = capture.place.base_ty;
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if self.tcx.type_is_copy_modulo_regions(env, ty) {
+                let name =
+                    self.unique_local(format!("baCapture{}_{i}", expr.hir_id.local_id.as_u32()));
+                setup.push(format!("let {name}: {} = {source}", self.ty(ty)?));
+                self.bindings.insert(key, name);
+            } else {
+                self.bindings.insert(key, source);
+            }
         }
         let mut locals = Vec::new();
         for (param, name) in body.params.iter().zip(names) {

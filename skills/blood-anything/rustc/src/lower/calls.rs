@@ -3615,17 +3615,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(block(&lines));
         }
-        if !self.program.types.cloneable_data(ty)
-            || !self.program.types.cloneable_data(output)
-            || (self.program.types.borrowed(ty)
-                && !self.program.types.snapshot_output(ty)
-                && !self.program.types.owned_text(ty))
+        if (self.program.types.borrowed(ty)
+            && !self.program.types.snapshot_output(ty)
+            && !self.program.types.owned_text(ty))
             || (self.program.types.borrowed(output)
                 && !self.program.types.snapshot_output(output)
                 && !self.program.types.owned_text(output))
         {
-            return Err("non-cloneable or borrowed Option callback".into());
+            return Err("borrowed Option callback".into());
         }
+        let copyable = |t: Ty<'tcx>| {
+            self.program.types.cloneable_data(t)
+                || t.is_primitive()
+                || t.is_str()
+                || self.program.types.snapshot_output(t)
+                || self.program.types.owned_text(t)
+        };
+        let affine = !(copyable(ty) && copyable(output));
         let n = e.hir_id.local_id.as_u32();
         let subject = self.unique_local(format!("baOption{n}"));
         let payload = self.unique_local(format!("baPayload{n}"));
@@ -3654,20 +3660,38 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.ty(ty)?,
                 self.expr(arg)?
             ));
-            (subject.clone(), fallback)
+            (
+                if affine {
+                    format!("{}.Some({payload})", self.ty(ty)?)
+                } else {
+                    subject.clone()
+                },
+                fallback,
+            )
         } else if matches!(name, "or_else" | "unwrap_or_else") {
             let body = self.closure(arg, &[], &mut lines)?;
             let some = if name == "or_else" {
-                &subject
+                if affine {
+                    format!("{}.Some({payload})", self.ty(ty)?)
+                } else {
+                    subject.clone()
+                }
             } else {
-                &payload
+                payload.clone()
             };
-            (some.clone(), body)
+            (some, body)
         } else {
             let body = self.closure(arg, &[&payload], &mut lines)?;
             match name {
                 "filter" => (
-                    format!("(if {body} {{ {subject} }} else {{ .None }})"),
+                    if affine {
+                        format!(
+                            "(if {body} {{ {}.Some(move {payload}) }} else {{ .None }})",
+                            self.ty(ty)?
+                        )
+                    } else {
+                        format!("(if {body} {{ {subject} }} else {{ .None }})")
+                    },
                     ".None".into(),
                 ),
                 "is_none_or" => (body, "true".into()),
@@ -3678,8 +3702,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let result = self.unique_local(format!("baResult{n}"));
         lines.push(format!(
-            "let {result}: {} = match {subject} {{ .Some({payload}) => {some}, .None => {none} }}",
-            self.ty(output)?
+            "let {result}: {} = match {move}{subject} {{ .Some({payload}) => {some}, .None => {none} }}",
+            self.ty(output)?,
+            move = if affine { "move " } else { "" },
         ));
         lines.push(result);
         Ok(block(&lines))

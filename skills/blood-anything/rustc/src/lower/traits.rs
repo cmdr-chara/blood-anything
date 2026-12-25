@@ -613,6 +613,48 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
         }
         match method_name.as_str() {
+            "count" | "last" => {
+                let is_count = method_name.as_str() == "count";
+                let (declaration, result, none) = if is_count {
+                    ("fn count(move arg0: Self) -> u64", "u64", "0u64")
+                } else {
+                    (
+                        "fn last(move arg0: Self) -> Option<Self_Item>",
+                        "Option<Self_Item>",
+                        ".None",
+                    )
+                };
+                let call = if let Some((key, name, mutable)) = &concrete {
+                    if *mutable {
+                        return None;
+                    }
+                    self.calls.push(Call {
+                        target: *key,
+                        handles_error: false,
+                        origins: vec![None],
+                    });
+                    format!("{name}(move {{value}})")
+                } else {
+                    self.operations.push(Operation {
+                        owner: tr,
+                        method,
+                        name: method_name.as_str().into(),
+                        declaration: declaration.into(),
+                        result: result.into(),
+                        arg_count: 1,
+                        fallible: false,
+                        error_value: false,
+                        constant: false,
+                        projection: None,
+                        concrete_witness: false,
+                    });
+                    format!("{owner_name}.{}(move {{value}})", method_name.as_str())
+                };
+                let call = call.replace("{value}", &inner);
+                Some(Ok(format!(
+                    "match move {place}.iter {{ .None => {none}, .Some({inner}) => {call} }}"
+                )))
+            }
             "next" => {
                 let call = if let Some((key, name, mutable)) = &concrete {
                     if !mutable {

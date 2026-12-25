@@ -1291,7 +1291,10 @@ impl<'tcx> Types<'tcx> {
                 let n = array_len(tcx, size).ok_or("unevaluated array length")?;
                 Ok(format!("[{}; {n}]", self.blood(inner)?))
             }
-            ty::Tuple(fields) if fields.len() != 1 => {
+            ty::Tuple(fields) if fields.len() == 1 => {
+                Ok(format!("BaTuple1<{}>", self.blood(fields[0])?))
+            }
+            ty::Tuple(fields) => {
                 let fields = fields
                     .iter()
                     .map(|t| self.blood(t))
@@ -1604,32 +1607,71 @@ impl<'tcx> Types<'tcx> {
     // projection of an owned type parameter becomes an extra type parameter
     // of the aggregate; every use recomputes and passes the same projection.
     fn adt_projection_fields(&self, id: DefId) -> Vec<Ty<'tcx>> {
+        self.adt_projection_fields_at(id, 0)
+    }
+
+    fn adt_projection_fields_at(&self, id: DefId, depth: u32) -> Vec<Ty<'tcx>> {
         let tcx = self.tcx;
         let def = tcx.adt_def(id);
         let mut result: Vec<Ty<'tcx>> = Vec::new();
+        let collect = |part: Ty<'tcx>, result: &mut Vec<Ty<'tcx>>| {
+            let mut part = part;
+            while let ty::Alias(_, alias) = part.kind()
+                && let ty::AliasTyKind::Projection {
+                    def_id: projection_item,
+                } = alias.kind
+                && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, projection_item)
+                && let ty::Adt(adapter_def, adapter_args) = alias.args.type_at(0).kind()
+                && tcx.crate_name(adapter_def.did().krate).as_str() == "core"
+                && matches!(
+                    tcx.def_path_str(adapter_def.did()).as_str(),
+                    "std::iter::Cycle"
+                        | "std::iter::Fuse"
+                        | "std::iter::Rev"
+                        | "std::iter::Skip"
+                        | "std::iter::Take"
+                )
+            {
+                let inner = adapter_args.type_at(0);
+                part = Ty::new_projection(tcx, ty::IsRigid::No, projection_item, [inner]);
+            }
+            let ty::Alias(_, alias) = part.kind() else {
+                return;
+            };
+            let ty::AliasTyKind::Projection { .. } = alias.kind else {
+                return;
+            };
+            let ty::Param(param) = alias.args.type_at(0).kind() else {
+                return;
+            };
+            if !tcx.generics_of(id).own_params.iter().any(|generic| {
+                matches!(generic.kind, ty::GenericParamDefKind::Type { .. })
+                    && generic.index == param.index
+            }) {
+                return;
+            }
+            if !result.iter().any(|existing| *existing == part) {
+                result.push(part);
+            }
+        };
         for field in def.all_fields() {
             let ty = tcx
                 .type_of(field.did)
                 .instantiate_identity()
                 .skip_normalization();
             for part in ty.walk().filter_map(|arg| arg.as_type()) {
-                let ty::Alias(_, alias) = part.kind() else {
-                    continue;
-                };
-                let ty::AliasTyKind::Projection { .. } = alias.kind else {
-                    continue;
-                };
-                let ty::Param(param) = alias.args.type_at(0).kind() else {
-                    continue;
-                };
-                if !tcx.generics_of(id).own_params.iter().any(|generic| {
-                    matches!(generic.kind, ty::GenericParamDefKind::Type { .. })
-                        && generic.index == param.index
-                }) {
-                    continue;
-                }
-                if !result.iter().any(|existing| *existing == part) {
-                    result.push(part);
+                collect(part, &mut result);
+                if depth < 8
+                    && let ty::Adt(inner_def, args) = part.kind()
+                    && inner_def.did() != id
+                    && inner_def.did().is_local()
+                {
+                    for projection in self.adt_projection_fields_at(inner_def.did(), depth + 1) {
+                        let instantiated = ty::EarlyBinder::bind(tcx, projection)
+                            .instantiate(tcx, args)
+                            .skip_normalization();
+                        collect(instantiated, &mut result);
+                    }
                 }
             }
         }

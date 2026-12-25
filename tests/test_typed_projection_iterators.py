@@ -170,10 +170,7 @@ pub fn unary_tuple<I: Iterator>(mut iter: I) -> Option<(I::Item,)> {
                 self.assertIsNone(functions[generic]["todo"], generic)
             self.assertCountEqual(report["verified_symbols"], positive)
             self.assertEqual(report["verified_samples"], 10 * len(positive))
-            self.assertEqual(
-                functions["unary_tuple"]["todo"],
-                "unsupported type (<I as std::iter::Iterator>::Item,)",
-            )
+            self.assertIsNone(functions["unary_tuple"]["todo"])
             check = subprocess.run(
                 ["blood", "check"], cwd=port, capture_output=True, text=True
             )

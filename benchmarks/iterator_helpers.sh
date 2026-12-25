@@ -48,6 +48,12 @@ mod collect_private_probe {
 
     #[test]
     fn collect_private_probe_order() {
+        assert_eq!(<(i32,) as TupleCollect>::collect_from_iter_no_buf(RangeProbe::new()), Some((10,)));
+        assert_eq!(<(i32,) as TupleCollect>::collect_from_iter_no_buf(RangeProbe { at: 10, limit: 10 }), None);
+        assert_eq!(<(i32,) as TupleCollect>::collect_from_iter(RangeProbe::new(), &mut []), Some((10,)));
+        let mut unary = (7,);
+        <(i32,) as TupleCollect>::left_shift_push(&mut unary, 9);
+        assert_eq!(unary, (9,));
         assert_eq!(<(i32, i32) as TupleCollect>::collect_from_iter_no_buf(RangeProbe::new()), Some((10, 11)));
         assert_eq!(<(i32, i32, i32) as TupleCollect>::collect_from_iter_no_buf(RangeProbe::new()), Some((10, 11, 12)));
         assert_eq!(<(i32, i32, i32, i32) as TupleCollect>::collect_from_iter_no_buf(RangeProbe::new()), Some((10, 11, 12, 13)));
@@ -236,6 +242,14 @@ mod headtail_private_probe {
         assert_eq!(with_item.head.cloned, 0);
         assert_eq!(copied.tail.cloned, 1);
         assert_eq!(with_item.tail.cloned, 0);
+    }
+
+    #[test]
+    fn headtail_private_probe_new() {
+        let ht = HeadTail::new(10..12).unwrap();
+        assert_eq!(ht.head, 10);
+        assert_eq!(ht.tail.clone().next(), Some(11));
+        assert!(HeadTail::new(10..10).is_none());
     }
 }
 RS
@@ -661,6 +675,55 @@ mod fused_constructor_private_probe {
     }
 }
 RS
+
+cat >> "$probe/itertools-private-src/lazy_buffer.rs" <<'RS'
+
+#[cfg(test)]
+mod lazy_private_probe {
+    use super::LazyBuffer;
+
+    #[test]
+    fn lazy_private_probe_count() {
+        assert_eq!(LazyBuffer::new(10..13).count(), 3);
+        let mut prefilled = LazyBuffer::new(10..12);
+        prefilled.buffer.push(8);
+        prefilled.buffer.push(9);
+        assert_eq!(prefilled.count(), 4);
+    }
+}
+RS
+cat >> "$probe/itertools-private-src/combinations.rs" <<'RS'
+
+#[cfg(test)]
+mod combinations_private_probe {
+    use super::CombinationsGeneric;
+
+    #[test]
+    fn combinations_private_probe_new() {
+        let c = CombinationsGeneric::new(10..13, vec![0usize, 2]);
+        assert!(c.first);
+        assert_eq!(c.indices, vec![0, 2]);
+        assert_eq!(c.pool.len(), 0);
+        assert_eq!(c.n(), 0);
+    }
+}
+RS
+cat >> "$probe/itertools-private-src/combinations_with_replacement.rs" <<'RS'
+
+#[cfg(test)]
+mod replacement_private_probe {
+    use super::CombinationsWithReplacementGeneric;
+
+    #[test]
+    fn replacement_private_probe_new() {
+        let c = CombinationsWithReplacementGeneric::new(10..13, vec![0usize, 2]);
+        assert!(c.first);
+        assert_eq!(c.indices, vec![0, 2]);
+        assert_eq!(c.pool.len(), 0);
+    }
+}
+RS
+
 either_rlib=$(find "$probe/target/debug" -name 'libeither-*.rlib' | head -n 1)
 rustc --edition 2021 --test "$probe/itertools-private-src/lib.rs" \
     --extern either="$either_rlib" \

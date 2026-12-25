@@ -2,6 +2,16 @@
 pub struct ScalarProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for ScalarProbe {
+    fn last(move arg0: Self) -> Option<i32> {
+        let out: Option<i32> = Option<i32>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<i32>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn count(move arg0: Self) -> u64 {
         4u64 - arg0.at.to_u64()
     }
@@ -70,6 +80,16 @@ fn scalar_probe(first: i32) -> ScalarProbe {
 pub struct OptionProbe { v0: Option<i32>, v1: Option<i32>, v2: Option<i32>, v3: Option<i32>, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<Option<i32>> for OptionProbe {
+    fn last(move arg0: Self) -> Option<Option<i32>> {
+        let out: Option<Option<i32>> = Option<Option<i32>>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<Option<i32>>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn count(move arg0: Self) -> u64 {
         4u64 - arg0.at.to_u64()
     }
@@ -127,6 +147,16 @@ impl baport.BaTrait_std_iter_Iterator<Option<i32>> for OptionProbe {
 pub struct ResultProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<std.Result<i32, bool>> for ResultProbe {
+    fn last(move arg0: Self) -> Option<std.Result<i32, bool>> {
+        let out: Option<std.Result<i32, bool>> = Option<std.Result<i32, bool>>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<std.Result<i32, bool>>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn count(move arg0: Self) -> u64 {
         4u64 - arg0.at.to_u64()
     }
@@ -189,6 +219,16 @@ impl baport.BaTrait_std_iter_Iterator<std.Result<i32, bool>> for ResultProbe {
 pub struct InexactProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for InexactProbe {
+    fn last(move arg0: Self) -> Option<i32> {
+        let out: Option<i32> = Option<i32>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<i32>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn count(move arg0: Self) -> u64 {
         4u64 - arg0.at.to_u64()
     }
@@ -367,7 +407,7 @@ test "iterator core method comparisons" {
     assert baport.BaTrait_std_iter_Iterator.next(mut dd) == Option<i32>.Some(13)
     assert baport.BaTrait_std_iter_Iterator.next(mut dd) == Option<i32>.None
     assert (baport.try_len<i32, ScalarProbe>(scalar_probe(10))?) == 4u64
-    let failed_len = try { baport.try_len<i32, InexactProbe>(inexact_probe(1))? } catch { baport.BaError0 { .. } => 99u64 }
+    let failed_len = try { baport.try_len<i32, InexactProbe>(inexact_probe(1))? } catch { baport.BaError1 { .. } => 99u64 }
     assert failed_len == 99u64
 }
 
@@ -547,6 +587,16 @@ fn range_min_from(mut p: RangeProbe, best: i32) -> i32 {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for RangeProbe {
+    fn last(move arg0: Self) -> Option<i32> {
+        let out: Option<i32> = Option<i32>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<i32>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn count(move arg0: Self) -> u64 {
         (arg0.limit - arg0.at).to_u64()
     }
@@ -643,6 +693,16 @@ fn clone_probe(first: i32, limit: i32) -> CloneProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for CloneProbe {
+    fn last(move arg0: Self) -> Option<i32> {
+        let out: Option<i32> = Option<i32>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<i32>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn count(move arg0: Self) -> u64 {
         (arg0.limit - arg0.at).to_u64()
     }
@@ -745,6 +805,16 @@ impl baport.BaTrait_std_clone_Clone for ItemProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<ItemCloneProbe> for ItemProbe {
+    fn last(move arg0: Self) -> Option<ItemCloneProbe> {
+        let out: Option<ItemCloneProbe> = Option<ItemCloneProbe>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<ItemCloneProbe>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn count(move arg0: Self) -> u64 { (2 - arg0.at).to_u64() }
     fn item_clone(arg0: ItemCloneProbe) -> ItemCloneProbe {
         baport.BaTrait_std_clone_Clone.clone_op(arg0)
@@ -931,6 +1001,16 @@ test "tuple collect no buffer consumes in order" {
 pub struct EmptyNestedResultProbe {  }
 
 impl baport.BaTrait_std_iter_Iterator<std.Result<ScalarProbe, bool>> for EmptyNestedResultProbe {
+    fn last(move arg0: Self) -> Option<std.Result<ScalarProbe, bool>> {
+        let out: Option<std.Result<ScalarProbe, bool>> = Option<std.Result<ScalarProbe, bool>>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<std.Result<ScalarProbe, bool>>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn count(move arg0: Self) -> u64 { 0u64 }
     fn item_clone(arg0: std.Result<ScalarProbe, bool>) -> std.Result<ScalarProbe, bool> { arg0 }
     fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<std.Result<ScalarProbe, bool>> {
@@ -1047,6 +1127,16 @@ fn zip_probe_len(base: i32, len: u32) -> ZipProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for ZipProbe {
+    fn last(move arg0: Self) -> Option<i32> {
+        let out: Option<i32> = Option<i32>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<i32>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn item_clone(arg0: i32) -> i32 { arg0 }
     fn count(move arg0: Self) -> u64 {
         (arg0.back - arg0.front).to_u64()
@@ -1113,6 +1203,16 @@ fn once_empty_probe(base: i32) -> OnceEmptyProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for OnceEmptyProbe {
+    fn last(move arg0: Self) -> Option<i32> {
+        let out: Option<i32> = Option<i32>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<i32>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn item_clone(arg0: i32) -> i32 { arg0 }
     fn count(move arg0: Self) -> u64 {
         if arg0.state == 1u32 {
@@ -1439,6 +1539,16 @@ fn unfused_probe() -> UnfusedProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for UnfusedProbe {
+    fn last(move arg0: Self) -> Option<i32> {
+        let out: Option<i32> = Option<i32>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<i32>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn count(move arg0: Self) -> u64 { 0 }
     fn item_clone(arg0: i32) -> i32 { arg0 }
     fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> {
@@ -1536,6 +1646,16 @@ impl baport.BaTrait_std_iter_IntoIterator<i32, UnfusedProbe> for UnfusedProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<std.Result<ScalarProbe, bool>> for NestedResultProbe {
+    fn last(move arg0: Self) -> Option<std.Result<ScalarProbe, bool>> {
+        let out: Option<std.Result<ScalarProbe, bool>> = Option<std.Result<ScalarProbe, bool>>.None
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) {
+                .Some(v) => out = Option<std.Result<ScalarProbe, bool>>.Some(v),
+                .None => break,
+            }
+        }
+        out
+    }
     fn count(move arg0: Self) -> u64 { 0 }
     fn item_clone(arg0: std.Result<ScalarProbe, bool>) -> std.Result<ScalarProbe, bool> { arg0 }
     fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<std.Result<ScalarProbe, bool>> {
@@ -1787,4 +1907,410 @@ test "mutable closure sift and tree inner bodies" {
         .Ok(v) => assert v == 34,
         .Err(_) => assert false
     }
+}
+
+test "unary tuple collect and shift match rust" {
+    match baport._A___collect_from_iter<i32, RangeProbe, RangeProbe>(move range_probe(10, 12), mut []) {
+        .Some(v) => assert v.field0 == 10,
+        .None => assert false,
+    }
+    match baport._A___collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 12)) {
+        .Some(v) => assert v.field0 == 10,
+        .None => assert false,
+    }
+    match baport._A___collect_from_iter_no_buf<i32, RangeProbe, RangeProbe>(move range_probe(10, 10)) {
+        .Some(_) => assert false,
+        .None => assert true,
+    }
+    let shifted = baport.BaTuple1<i32> { field0: 7 }
+    baport._A___left_shift_push<i32>(mut shifted, move 9)
+    assert shifted.field0 == 9
+}
+
+test "putback last prefers the underlying iterator tail" {
+    let pb = baport.PutBack<RangeProbe, i32> { top: Option<i32>.Some(99), iter: range_probe(10, 12) }
+    assert baport.adaptors__PutBack_I__last<i32, RangeProbe>(move pb) == Option<i32>.Some(11)
+    let only_top = baport.PutBack<RangeProbe, i32> { top: Option<i32>.Some(99), iter: range_probe(10, 10) }
+    assert baport.adaptors__PutBack_I__last<i32, RangeProbe>(move only_top) == Option<i32>.Some(99)
+    let empty = baport.PutBack<RangeProbe, i32> { top: Option<i32>.None, iter: range_probe(10, 10) }
+    assert baport.adaptors__PutBack_I__last<i32, RangeProbe>(move empty) == Option<i32>.None
+}
+
+test "multipeek peeknth and putbackn next consume in order" {
+    let mp = baport.multipeek<i32, RangeProbe, RangeProbe>(move range_probe(10, 12))
+    assert baport.multipeek_impl__MultiPeek_I__next<i32, RangeProbe>(mut mp) == Option<i32>.Some(10)
+    assert baport.multipeek_impl__MultiPeek_I__next<i32, RangeProbe>(mut mp) == Option<i32>.Some(11)
+    assert baport.multipeek_impl__MultiPeek_I__next<i32, RangeProbe>(mut mp) == Option<i32>.None
+    let pn = baport.peek_nth<i32, RangeProbe, RangeProbe>(move range_probe(20, 22))
+    assert baport.peek_nth__PeekNth_I__next<i32, RangeProbe>(mut pn) == Option<i32>.Some(20)
+    assert baport.peek_nth__PeekNth_I__next<i32, RangeProbe>(mut pn) == Option<i32>.Some(21)
+    assert baport.peek_nth__PeekNth_I__next<i32, RangeProbe>(mut pn) == Option<i32>.None
+    let pbn = baport.put_back_n<i32, RangeProbe, RangeProbe>(move range_probe(30, 31))
+    baport.put_back_n_impl__PutBackN_I__put_back<i32, RangeProbe>(mut pbn, move 28)
+    baport.put_back_n_impl__PutBackN_I__put_back<i32, RangeProbe>(mut pbn, move 29)
+    assert baport.put_back_n_impl__PutBackN_I__next<i32, RangeProbe>(mut pbn) == Option<i32>.Some(29)
+    assert baport.put_back_n_impl__PutBackN_I__next<i32, RangeProbe>(mut pbn) == Option<i32>.Some(28)
+    assert baport.put_back_n_impl__PutBackN_I__next<i32, RangeProbe>(mut pbn) == Option<i32>.Some(30)
+    assert baport.put_back_n_impl__PutBackN_I__next<i32, RangeProbe>(mut pbn) == Option<i32>.None
+}
+
+test "lazy buffer count and headtail constructor preserve state" {
+    let fresh = baport.lazy_buffer__LazyBuffer_I__new<i32, RangeProbe>(move range_probe(10, 13))
+    assert baport.lazy_buffer__LazyBuffer_I__count<i32, RangeProbe>(move fresh) == 3u64
+    let prefilled = baport.lazy_buffer__LazyBuffer_I__new<i32, RangeProbe>(move range_probe(10, 12))
+    prefilled.buffer.push(8)
+    prefilled.buffer.push(9)
+    assert baport.lazy_buffer__LazyBuffer_I__count<i32, RangeProbe>(move prefilled) == 4u64
+    match baport.kmerge_impl__HeadTail_I__new<i32, RangeProbe>(move range_probe(10, 12)) {
+        .Some(ht) => {
+            assert ht.head == 10
+            assert ht.tail.at == 11
+        },
+        .None => assert false,
+    }
+    assert baport.kmerge_impl__HeadTail_I__new<i32, RangeProbe>(move range_probe(10, 10)).is_none()
+}
+
+test "generic combination constructors and n preserve initial state" {
+    let c = baport.combinations__CombinationsGeneric_I__Idx__new<i32, RangeProbe, Vec<u64>>(move range_probe(10, 13), move [0u64, 2u64])
+    assert c.first && c.indices.len() == 2u64 && c.pool.buffer.len() == 0u64
+    assert baport.combinations__CombinationsGeneric_I__Idx__n<i32, RangeProbe, Vec<u64>>(c) == 0u64
+    let r = baport.combinations_with_replacement__CombinationsWithReplacementGeneric_I__Idx__new<i32, RangeProbe, Vec<u64>>(move range_probe(10, 13), move [0u64, 2u64])
+    assert r.first && r.indices.len() == 2u64 && r.pool.buffer.len() == 0u64
+}
+
+test "unary zip conversion next back and size hint" {
+    let input = baport.BaTuple1<RangeProbe> { field0: range_probe(10, 13) }
+    let z = baport.ziptuple__Zip___A_as_std__iter__IntoIterator___IntoIter____from<i32, RangeProbe, RangeProbe>(move input)
+    assert baport.ziptuple__Zip__A____size_hint<i32, RangeProbe>(z) == (3u64, Option<u64>.Some(3u64))
+    match baport.ziptuple__Zip__A____next<i32, RangeProbe>(mut z) {
+        .Some(v) => assert v.field0 == 10,
+        .None => assert false,
+    }
+    match baport.ziptuple__Zip__A____next<i32, RangeProbe>(mut z) {
+        .Some(v) => assert v.field0 == 11,
+        .None => assert false,
+    }
+    let zd = baport.Zip<baport.BaTuple1<ZipProbe>> { t: baport.BaTuple1<ZipProbe> { field0: zip_probe_len(20, 3u32) } }
+    match baport.ziptuple__Zip__A____next_back<i32, ZipProbe>(mut zd) {
+        .Some(v) => assert v.field0 == 22,
+        .None => assert false,
+    }
+    match baport.ziptuple__Zip__A____next_back<i32, ZipProbe>(mut zd) {
+        .Some(v) => assert v.field0 == 21,
+        .None => assert false,
+    }
+}
+
+test "tuple combination next yields lexicographic prefixes" {
+    let tc1 = baport.adaptors__Tuple1Combination_I__from<RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple1Combination_I__next<i32, RangeProbe>(mut tc1) {
+        .Some(v) => {
+            assert v.field0 == 0
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple1Combination_I__next<i32, RangeProbe>(mut tc1) {
+        .Some(v) => {
+            assert v.field0 == 1
+        },
+        .None => assert false,
+    }
+    let tc2 = baport.adaptors__Tuple2Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple2Combination_I__next<RangeProbe, i32>(mut tc2) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple2Combination_I__next<RangeProbe, i32>(mut tc2) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 2
+        },
+        .None => assert false,
+    }
+    let tc3 = baport.adaptors__Tuple3Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple3Combination_I__next<RangeProbe, i32>(mut tc3) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple3Combination_I__next<RangeProbe, i32>(mut tc3) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 3
+        },
+        .None => assert false,
+    }
+    let tc4 = baport.adaptors__Tuple4Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple4Combination_I__next<RangeProbe, i32>(mut tc4) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple4Combination_I__next<RangeProbe, i32>(mut tc4) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 4
+        },
+        .None => assert false,
+    }
+    let tc5 = baport.adaptors__Tuple5Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple5Combination_I__next<RangeProbe, i32>(mut tc5) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple5Combination_I__next<RangeProbe, i32>(mut tc5) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 5
+        },
+        .None => assert false,
+    }
+    let tc6 = baport.adaptors__Tuple6Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple6Combination_I__next<RangeProbe, i32>(mut tc6) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple6Combination_I__next<RangeProbe, i32>(mut tc6) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 6
+        },
+        .None => assert false,
+    }
+    let tc7 = baport.adaptors__Tuple7Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple7Combination_I__next<RangeProbe, i32>(mut tc7) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple7Combination_I__next<RangeProbe, i32>(mut tc7) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 7
+        },
+        .None => assert false,
+    }
+    let tc8 = baport.adaptors__Tuple8Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple8Combination_I__next<RangeProbe, i32>(mut tc8) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+            assert v.7 == 7
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple8Combination_I__next<RangeProbe, i32>(mut tc8) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+            assert v.7 == 8
+        },
+        .None => assert false,
+    }
+    let tc9 = baport.adaptors__Tuple9Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple9Combination_I__next<RangeProbe, i32>(mut tc9) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+            assert v.7 == 7
+            assert v.8 == 8
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple9Combination_I__next<RangeProbe, i32>(mut tc9) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+            assert v.7 == 7
+            assert v.8 == 9
+        },
+        .None => assert false,
+    }
+    let tc10 = baport.adaptors__Tuple10Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple10Combination_I__next<RangeProbe, i32>(mut tc10) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+            assert v.7 == 7
+            assert v.8 == 8
+            assert v.9 == 9
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple10Combination_I__next<RangeProbe, i32>(mut tc10) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+            assert v.7 == 7
+            assert v.8 == 8
+            assert v.9 == 10
+        },
+        .None => assert false,
+    }
+    let tc11 = baport.adaptors__Tuple11Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple11Combination_I__next<RangeProbe, i32>(mut tc11) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+            assert v.7 == 7
+            assert v.8 == 8
+            assert v.9 == 9
+            assert v.10 == 10
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple11Combination_I__next<RangeProbe, i32>(mut tc11) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+            assert v.7 == 7
+            assert v.8 == 8
+            assert v.9 == 9
+            assert v.10 == 11
+        },
+        .None => assert false,
+    }
+    let tc12 = baport.adaptors__Tuple12Combination_I__from<i32, RangeProbe>(move range_probe(0, 15))
+    match baport.adaptors__Tuple12Combination_I__next<RangeProbe, i32>(mut tc12) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+            assert v.7 == 7
+            assert v.8 == 8
+            assert v.9 == 9
+            assert v.10 == 10
+            assert v.11 == 11
+        },
+        .None => assert false,
+    }
+    match baport.adaptors__Tuple12Combination_I__next<RangeProbe, i32>(mut tc12) {
+        .Some(v) => {
+            assert v.0 == 0
+            assert v.1 == 1
+            assert v.2 == 2
+            assert v.3 == 3
+            assert v.4 == 4
+            assert v.5 == 5
+            assert v.6 == 6
+            assert v.7 == 7
+            assert v.8 == 8
+            assert v.9 == 9
+            assert v.10 == 10
+            assert v.11 == 12
+        },
+        .None => assert false,
+    }
+}
+
+
+@derive(Copy)
+pub struct CollectOverrideProbe { done: bool }
+impl baport.BaTrait_std_iter_Iterator<i32> for CollectOverrideProbe {
+    fn count(move arg0: Self) -> u64 { 0u64 }
+    fn item_clone(arg0: i32) -> i32 { arg0 }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> { [99] }
+    fn last(move arg0: Self) -> Option<i32> { Option<i32>.None }
+    fn next(mut arg0: Self) -> Option<i32> {
+        if arg0.done { return Option<i32>.None }
+        arg0.done = true
+        Option<i32>.None
+    }
+    fn nth(mut arg0: Self, arg1: u64) -> Option<i32> { Option<i32>.None }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) { (0u64, Option<u64>.Some(0u64)) }
+}
+
+test "fuse collect does not use an underlying collect override" {
+    let fused = baport.Ext_std__iter__Fuse<CollectOverrideProbe> { iter: .Some(CollectOverrideProbe { done: false }) }
+    assert baport.BaTrait_std_iter_Iterator.item_collect_Vec_Self_Item_<baport.Ext_std__iter__Fuse<CollectOverrideProbe>>(move fused).len() == 0u64
 }
