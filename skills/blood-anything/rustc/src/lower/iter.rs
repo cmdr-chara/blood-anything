@@ -95,6 +95,47 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    fn iterator_callback(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        names: &[&str],
+        setup: &mut Vec<String>,
+    ) -> Code {
+        let ty::FnDef(id, _) = *self.check.expr_ty(expr).kind() else {
+            return self.closure(expr, names, setup);
+        };
+        // A block returning a function item may have effects even on an
+        // empty iterator. Only a path can be replaced by its resolved item.
+        if !matches!(expr.kind, E::Path(_)) {
+            return Err("iterator callback is not a closure".into());
+        }
+        let tcx = self.tcx;
+        if let [item] = names
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+            && let Some(imp) = tcx.impl_of_assoc(id)
+        {
+            let owner = tcx.type_of(imp).skip_binder();
+            let name = tcx.item_name(id);
+            if (owner.is_char() || owner == tcx.types.u8)
+                && let Some(predicate) = calls::ascii_predicate(name.as_str())
+            {
+                return Ok(calls::ascii_ranges(item, predicate));
+            }
+            if owner.is_char()
+                && let Some(helper) = match name.as_str() {
+                    "len_utf8" => Some("baCharWidth"),
+                    _ => crate::helpers::char_predicate(name.as_str()).map(|(helper, _)| helper),
+                }
+            {
+                self.helper(helper);
+                return Ok(format!("{helper}({item})"));
+            }
+        }
+        self.closure(expr, names, setup)
+    }
+
     pub(super) fn closure(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -395,7 +436,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let n = e.hir_id.local_id.as_u32();
         let [size, base, half, mid] = ["baSize", "baBase", "baHalf", "baMid"]
             .map(|name| self.unique_local(format!("{name}{n}")));
-        let test = self.closure(predicate, &[&format!("{source}[{mid}]")], &mut lines)?;
+        let test = self.iterator_callback(predicate, &[&format!("{source}[{mid}]")], &mut lines)?;
         lines.push(format!("let {size}: u64 = {source}.len()"));
         lines.push(format!("let {base}: u64 = 0"));
         lines.push(format!(
@@ -429,7 +470,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let n = e.hir_id.local_id.as_u32();
         let found = self.unique_local(format!("baFound{n}"));
         let item = self.unique_local(format!("baItem{n}"));
-        let test = self.closure(predicate, &[&item], &mut lines)?;
+        let test = self.iterator_callback(predicate, &[&item], &mut lines)?;
         lines.push(format!(
             "let {found}: {} = .None",
             self.ty(self.check.expr_ty(e))?
@@ -1459,7 +1500,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         {
                             self.unwrap_option(params.skip_binder().type_at(0), item)?
                         } else {
-                            self.closure(f, &[item], setup)?
+                            self.iterator_callback(f, &[item], setup)?
                         };
                         *item = format!("baMapped{}", x.hir_id.local_id.as_u32());
                         steps.push(format!("let {item} = {mapped}"));
@@ -1476,7 +1517,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let kept =
                             self.unique_local(format!("baKept{}", x.hir_id.local_id.as_u32()));
                         let some = self.unique_local(format!("{kept}Some"));
-                        let result = self.closure(f, &[item], setup)?;
+                        let result = self.iterator_callback(f, &[item], setup)?;
                         let ty = self.ty(found)?;
                         steps.push(format!("let {kept}Option: {ty} = {result}"));
                         steps.push(format!(
@@ -1507,7 +1548,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.seal_positions(&source, steps);
                         steps.push(format!(
                             "if !({}) {{ continue }}",
-                            self.closure(f, &[item], setup)?
+                            self.iterator_callback(f, &[item], setup)?
                         ));
                     }
                     ("scan", [init, f]) => {
@@ -1534,7 +1575,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                             self.ty(self.check.expr_ty(init))?,
                             self.expr(init)?
                         ));
-                        let mapped = self.closure(f, &[&state, item], setup)?;
+                        let mapped = self.iterator_callback(f, &[&state, item], setup)?;
                         let result = self.unique_local(format!("baScan{n}"));
                         let value = self.unique_local(format!("baScanValue{n}"));
                         steps.push(format!("let {result} = {mapped}"));
@@ -1861,7 +1902,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 let raw = format!("baZipRightRaw{n}");
                                 let mut lines =
                                     vec![format!("let {raw} = ({right_source}[{item}]).clone()")];
-                                let mapped = self.closure(f, &[&raw], setup)?;
+                                let mapped = self.iterator_callback(f, &[&raw], setup)?;
                                 lines.push(format!("let {right_item} = {mapped}"));
                                 adapted = Some((right_source, lines));
                             }
@@ -2435,7 +2476,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.call_operation_with_site(e, iterator, next, &[recv], false, Some(site))?;
             let payload = self.unique_local(format!("baForEachPayload{n}"));
             let current = self.unique_local(format!("baForEachItem{n}"));
-            let body = self.closure(callback, &[&current], &mut setup)?;
+            let body = self.iterator_callback(callback, &[&current], &mut setup)?;
             setup.push(format!(
                 "loop {}",
                 block(&[
@@ -2490,7 +2531,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     at: binder.clone(),
                 },
             );
-            let lowered = self.closure(callback, &[&binder], &mut setup);
+            let lowered = self.iterator_callback(callback, &[&binder], &mut setup);
             self.mutable_array_chunks.remove(&key);
             steps.push(lowered?);
             let len = self.unique_local(format!("baMutChunksLen{n}"));
@@ -2541,7 +2582,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if name == "rposition" && indexable && steps.is_empty() {
                 item = format!("{source}[{index}]");
             }
-            let test = self.closure(f, &[&item], &mut setup)?;
+            let test = self.iterator_callback(f, &[&item], &mut setup)?;
             let found = format!("if {test} {{\n    {acc} = .Some({index})\n    break\n}}");
             setup.push(format!("let {acc}: Option<u64> = .None"));
             if name == "rposition" {
@@ -2565,7 +2606,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&setup));
         }
         if let ("for_each", [callback]) = (name, args) {
-            steps.push(self.closure(callback, &[&item], &mut setup)?);
+            steps.push(self.iterator_callback(callback, &[&item], &mut setup)?);
             setup.push(format!("for {binder} in {source} {}", block(&steps)));
             return Ok(block(&setup));
         }
@@ -2653,7 +2694,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut captures = Vec::new();
             let previous = self.tail_option_closure;
             self.tail_option_closure = uses_try;
-            let lowered = self.closure(f, &[&acc, &item], &mut captures);
+            let lowered = self.iterator_callback(f, &[&acc, &item], &mut captures);
             self.tail_option_closure = previous;
             let lowered = lowered?;
             let acc_blood = self.ty(acc_ty)?;
@@ -2688,12 +2729,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.expr(init)?,
                 format!(
                     "{acc} = {}",
-                    self.closure(f, &[&acc, &item], &mut captures)?
+                    self.iterator_callback(f, &[&acc, &item], &mut captures)?
                 ),
             ),
             ("any" | "all", [f]) => {
                 let flag = name == "all";
-                let test = self.closure(f, &[&item], &mut captures)?;
+                let test = self.iterator_callback(f, &[&item], &mut captures)?;
                 (
                     flag.to_string(),
                     format!(
@@ -2724,7 +2765,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 {
                     return Err("find item".into());
                 }
-                let test = self.closure(f, &[&item], &mut captures)?;
+                let test = self.iterator_callback(f, &[&item], &mut captures)?;
                 let value = if snapshot {
                     format!("({item}).clone()")
                 } else {
