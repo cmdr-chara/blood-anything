@@ -256,6 +256,7 @@ pub struct Lower<'a, 'tcx> {
     loan_claimed: bool,
     suppress_box_copy: bool,
     in_closure: bool,
+    option_snapshot: bool,
     tail_option_closure: bool,
     closure_result_value: bool,
     loop_depth: usize,
@@ -573,6 +574,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             pattern_guards: RefCell::new(Vec::new()),
             or_pattern_depth: std::cell::Cell::new(0),
             in_closure: false,
+            option_snapshot: false,
             tail_option_closure: false,
             closure_result_value: false,
             loop_depth: 0,
@@ -6158,20 +6160,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
-    // Rust copies a place containing static strings, but the Blood aggregate
-    // owns its text. Clone only at value boundaries, never on a write target.
-    fn needs_text_copy(&self, expr: &'tcx Expr<'tcx>) -> bool {
+    fn reads_storage(&self, expr: &'tcx Expr<'tcx>) -> bool {
         // Unit constructors such as None are paths too, but already
         // produce a fresh value. Only clone reads from existing storage.
-        let place = match expr.kind {
+        match expr.kind {
             E::Path(ref path) => matches!(
                 self.check.qpath_res(path, expr.hir_id),
                 Res::Local(_) | Res::Def(hir::def::DefKind::Static { .. }, _)
             ),
             E::Field(..) | E::Index(..) | E::Unary(UnOp::Deref, _) => true,
             _ => false,
-        };
-        place
+        }
+    }
+
+    // Rust copies a place containing static strings, but the Blood aggregate
+    // owns its text. Clone only at value boundaries, never on a write target.
+    fn needs_text_copy(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        self.reads_storage(expr)
             && self
                 .program
                 .types
@@ -7916,7 +7921,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         // So does a snapshot returned to the caller.
                         Ok(
                             if crate::types::shared_str(self.check.expr_ty(x))
-                                || self.program.functions[&self.key].snapshot_text
+                                || (self.program.functions[&self.key].snapshot_text
+                                    || self.option_snapshot)
                                     && self
                                         .program
                                         .types

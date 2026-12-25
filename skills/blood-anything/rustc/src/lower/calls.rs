@@ -2899,8 +2899,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Ok(format!("fail {wrapper} {{ value: {value} }}"));
                 }
                 if tcx.is_lang_item(parent, LangItem::OptionSome) {
-                    let option = self.constructor_ty(self.check.expr_ty(e))?;
-                    return Ok(format!("{option}.Some({})", self.value(arg)?));
+                    let ty = self.check.expr_ty(e);
+                    let option = self.constructor_ty(ty)?;
+                    let snapshot = self.composite_option_snapshot(ty).unwrap_or(false);
+                    let value = self.with_option_snapshot(snapshot, |lower| {
+                        let value = lower.value(arg)?;
+                        Ok(lower.copy_option_place(arg, value))
+                    })?;
+                    return Ok(format!("{option}.Some({value})"));
                 }
             }
             let name = self.constructor_ty(self.check.expr_ty(e))?;
@@ -4378,6 +4384,59 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // A mixed tuple or nested Option can contain shared references if the
+    // owned snapshot has the same layout. Slices would require conversion.
+    fn composite_option_snapshot(&self, ty: Ty<'tcx>) -> Result<bool, String> {
+        let types = &self.program.types;
+        if !types.borrowed(ty) || types.snapshot_output(ty) || types.owned_text(ty) {
+            return Ok(false);
+        }
+        if !types.snapshot_borrowed_output(ty)
+            || !types.cloneable_data(ty)
+            || types.snapshot_type(ty)? != self.ty(ty)?
+        {
+            return Err("borrowed Option callback".into());
+        }
+        Ok(true)
+    }
+
+    // Snapshot tuple fields before constructing the tuple. Cloning the
+    // completed Option would already have moved the original record.
+    fn with_option_snapshot(
+        &mut self,
+        snapshot: bool,
+        lower: impl FnOnce(&mut Self) -> Code,
+    ) -> Code {
+        let previous = self.option_snapshot;
+        self.option_snapshot |= snapshot;
+        let result = lower(self);
+        self.option_snapshot = previous;
+        result
+    }
+
+    // A Rust Copy place may own non-Copy fields in its Blood representation.
+    fn copy_option_place(&self, expr: &'tcx Expr<'tcx>, code: String) -> String {
+        if !self.option_snapshot {
+            return code;
+        }
+        let mut expr = match expr.kind {
+            E::Closure(closure) => self.tcx.hir_body(closure.body).value,
+            _ => expr,
+        };
+        while let E::Block(block, _) = expr.kind
+            && let Some(tail) = block.expr
+        {
+            expr = tail;
+        }
+        let ty = self.check.expr_ty_adjusted(expr);
+        let types = &self.program.types;
+        if self.reads_storage(expr) && types.borrowed(ty) && types.is_copy(ty) {
+            format!("({code}).clone()")
+        } else {
+            code
+        }
+    }
+
     fn option_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -4412,15 +4471,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(block(&lines));
         }
-        if (self.program.types.borrowed(ty)
-            && !self.program.types.snapshot_output(ty)
-            && !self.program.types.owned_text(ty))
-            || (self.program.types.borrowed(output)
-                && !self.program.types.snapshot_output(output)
-                && !self.program.types.owned_text(output))
-        {
-            return Err("borrowed Option callback".into());
-        }
+        let input_snapshot = self.composite_option_snapshot(ty)?;
+        let output_snapshot = self.composite_option_snapshot(output)?;
+        self.with_option_snapshot(input_snapshot || output_snapshot, |lower| {
+            lower.option_callback(e, receiver, name, arg, default)
+        })
+    }
+
+    fn option_callback(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        arg: &'tcx Expr<'tcx>,
+        default: Option<&'tcx Expr<'tcx>>,
+    ) -> Code {
+        let ty = self.check.expr_ty(receiver).peel_refs();
+        let output = self.check.expr_ty(e);
         let copyable = |t: Ty<'tcx>| {
             self.program.types.cloneable_data(t)
                 || t.is_primitive()
@@ -4432,18 +4499,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         let n = e.hir_id.local_id.as_u32();
         let subject = self.unique_local(format!("baOption{n}"));
         let payload = self.unique_local(format!("baPayload{n}"));
-        let mut lines = vec![format!(
-            "let {subject}: {} = {}",
-            self.ty(ty)?,
-            self.expr(receiver)?
-        )];
+        let source = self.expr(receiver)?;
+        let source = self.copy_option_place(receiver, source);
+        let mut lines = vec![format!("let {subject}: {} = {source}", self.ty(ty)?)];
         let default = match default {
             Some(value) => {
                 let name = self.unique_local(format!("baDefault{n}"));
+                let code = self.expr(value)?;
                 lines.push(format!(
                     "let {name}: {} = {}",
                     self.ty(output)?,
-                    self.expr(value)?
+                    self.copy_option_place(value, code)
                 ));
                 name
             }
@@ -4452,10 +4518,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Rust evaluates or even for Some. Callback bodies run only inside the Some arm.
         let (some, none) = if name == "or" {
             let fallback = self.unique_local(format!("baFallback{n}"));
+            let code = self.expr(arg)?;
             lines.push(format!(
                 "let {fallback}: {} = {}",
                 self.ty(ty)?,
-                self.expr(arg)?
+                self.copy_option_place(arg, code)
             ));
             (
                 if affine {
@@ -4476,7 +4543,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 payload.clone()
             };
-            (some, body)
+            (some, self.copy_option_place(arg, body))
         } else {
             let body = self.closure(arg, &[&payload], &mut lines)?;
             match name {
@@ -4503,12 +4570,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     {
                         format!("({body}).clone()")
                     } else {
-                        body
+                        self.copy_option_place(arg, body)
                     };
                     (format!("{}.Some({body})", self.ty(output)?), ".None".into())
                 }
-                "and_then" => (body, ".None".into()),
-                _ => (body, default),
+                "and_then" => (self.copy_option_place(arg, body), ".None".into()),
+                _ => (self.copy_option_place(arg, body), default),
             }
         };
         let result = self.unique_local(format!("baResult{n}"));
