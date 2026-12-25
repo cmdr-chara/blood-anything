@@ -28,14 +28,18 @@ pub mod geom {
     impl Counter {
         pub fn add(&mut self, n: i32) { self.count += n; }
     }
+    pub struct Board { pub counter: Box<Counter> }
+    pub fn current(b: &Board) -> i32 { b.counter.count }
     pub fn unhandled() -> usize { std::process::id() as usize }
 }
 """
 
 MID = """
 use renamed::geom::*;
-pub use renamed::geom::Counter;
+pub use renamed::geom::{Board, Counter};
 pub fn bump(c: &mut Counter) -> i32 { c.add(2); c.count }
+pub fn nested(b: &mut Board) -> i32 { b.counter.add(3); current(b) }
+pub fn nested_hidden(b: &Board) -> i32 { *b.counter.hidden }
 pub fn hidden(c: &Counter) -> i32 { *c.hidden }
 pub fn consume(c: Counter) -> i32 { c.count }
 pub fn answer(x: i32) -> i32 {
@@ -50,6 +54,7 @@ pub fn wrong() -> usize { unhandled() }
 
 TOP = """
 pub fn again(c: &mut mid::Counter) -> i32 { mid::bump(c) + c.count }
+pub use mid::nested;
 pub fn double(x: i32) -> i32 { mid::answer(x) + mid::point(x).x }
 pub fn forward(x: i32) -> Result<i32, u32> { mid::called(x) }
 pub fn blocked() -> usize { mid::wrong() }
@@ -69,6 +74,12 @@ fn main() {
             Err(e) => println!("    assert (match (try ba_top.forward({x})) {{ .Ok(_) => false, .Err(e) => e.value == {e} }})"),
         }
     }
+    let mut b = mid::Board {
+        counter: Box::new(mid::Counter { count: 1, hidden: std::rc::Rc::new(8) }),
+    };
+    println!("    let b = ba_low.BoardView {{ counter: ba_low.CounterView {{ count: 1 }} }}");
+    println!("    assert ba_mid.nested(mut b) == {}", top::nested(&mut b));
+    println!("    assert b.counter.count == {}", b.counter.count);
     println!("    assert ba_low.ident<i32>(move 10) == 10\n}}");
 }
 '''
@@ -111,8 +122,9 @@ class WorkspaceTranslation(unittest.TestCase):
             self.assertIn("ba_mid.answer", functions["ba_top.double"]["calls"])
             self.assertIn("ba_mid.bump", functions["ba_top.again"]["calls"])
             self.assertIn("ba_low.geom__Counter_add", functions["ba_mid.bump"]["calls"])
+            self.assertIn("ba_low.geom__Counter_add", functions["ba_mid.nested"]["calls"])
             for name in ("ba_low.unhandled", "ba_mid.wrong", "ba_top.blocked",
-                         "ba_mid.hidden", "ba_mid.consume"):
+                         "ba_mid.hidden", "ba_mid.consume", "ba_mid.nested_hidden"):
                 self.assertTrue(functions[name]["todo"])
                 self.assertNotIn(name, report["symbols"])
             self.assertIn("ba_low.Point", (port / "mid/mod.blood").read_text())
