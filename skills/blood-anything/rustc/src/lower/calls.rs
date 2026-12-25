@@ -2178,6 +2178,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(value);
         }
+        if let [iter] = args
+            && matches!(fun.kind, E::Path(_))
+            && tcx.item_name(id).as_str() == "collect"
+            && let Some(value) = self.split_terminal(e, id, iter, &[])?
+        {
+            return Ok(value);
+        }
         // Hash container constructors lower to the native Blood ones. The
         // Default::default() on a hash container is the empty map/set: the
         // standard impl is structural, and no user impl can exist for a
@@ -5358,6 +5365,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if !self.char_cursors.is_empty()
+            && args.is_empty()
+            && let Some(code) = self.char_cursor_read(receiver, id, name)?
+        {
+            return Ok(code);
+        }
         if let Some(witness) = self.param_deref_witness(e, receiver)? {
             // The method resolved on the deref target of a bounded parameter.
             // Reads through the witness view are exact; the slice identity
@@ -6152,7 +6165,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             && !id.is_local()
             && tcx.crate_name(id.krate).as_str() == "core"
             && tcx.trait_of_assoc(id).is_none()
-            && let Some((helper, _)) = crate::helpers::char_predicate(name)
+            && let Some(helper) = match name {
+                "len_utf8" => Some("baCharWidth"),
+                _ => crate::helpers::char_predicate(name).map(|(helper, _)| helper),
+            }
         {
             self.helper(helper);
             return Ok(format!("{helper}({})", self.expr(receiver)?));
@@ -7290,7 +7306,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("pop of a non-place".into());
             };
             let target = self.check.expr_ty(e);
-            if self.program.types.borrowed(target) {
+            // A Vec<&str> stores owned copies of immutable text in Blood.
+            // Popping transfers that copy into the Option.
+            if self.program.types.borrowed(target) && !self.shared_text_vec(ty) {
                 return Err("pop of a borrowed element".into());
             }
             lines.push(format!("(try {place}.pop()).ok()"));

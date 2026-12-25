@@ -225,6 +225,8 @@ pub struct Lower<'a, 'tcx> {
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    char_cursors: HashMap<hir::HirId, text::CharCursor>,
+    text_splits: HashSet<hir::HirId>,
     pipeline_positions: HashMap<String, PipelinePosition>,
     // Set while a reduce() terminal consumes an iterator chain: hash
     // container iteration is only exact when the consuming terminal is
@@ -538,6 +540,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             lazy_iterators: HashMap::new(),
+            char_cursors: HashMap::new(),
+            text_splits: HashSet::new(),
             pipeline_positions: HashMap::new(),
             hash_reduce: 0,
             sealed_positions: HashMap::new(),
@@ -5141,6 +5145,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             match stmt.kind {
                 StmtKind::Let(local) => {
                     let ty = self.check.pat_ty(local.pat);
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && let PatKind::Binding(mode, key, _, None) = local.pat.kind
+                        && self.text_iterator(mode, key, init, &mut lines)?
+                    {
+                        continue;
+                    }
                     // The long-record derive binds the field names and
                     // values arrays before the finish call. The elements are
                     // literals and borrow-of-place chains without effects,
@@ -6069,6 +6080,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         match self.check.qpath_res(path, e.hir_id) {
             Res::Local(id) if self.local_closures.contains_key(&id) => {
                 Err("escaping closure".into())
+            }
+            Res::Local(id) if self.char_cursors.contains_key(&id) => {
+                Err("escaping peekable char indices".into())
+            }
+            Res::Local(id) if self.text_splits.contains(&id) => {
+                Err("escaping split iterator".into())
             }
             Res::Local(id) if self.array_chunks.contains_key(&id) => {
                 self.materialize_array_chunks(id, e.hir_id)

@@ -2,6 +2,11 @@ use super::*;
 use crate::helpers::char_predicate;
 use calls::{ascii_predicate, ascii_ranges};
 
+pub(super) struct CharCursor {
+    text: String,
+    index: String,
+}
+
 // The suffix scan and eager split may visit additional scalars, in a different
 // order. Keep the accepted language total, including short-circuited operands.
 // In particular, checking only the return type or the Fn bound is insufficient.
@@ -49,6 +54,115 @@ fn pure_test<'tcx>(tcx: TyCtxt<'tcx>, check: &TypeckResults<'tcx>, e: &Expr<'tcx
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn shared_text_vec(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Adt(def, params)
+            if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                && crate::types::shared_str(params.type_at(0)))
+    }
+
+    fn str_method(&self, id: DefId, name: &str) -> bool {
+        let tcx = self.tcx;
+        tcx.item_name(id).as_str() == name
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx
+                .impl_of_assoc(id)
+                .is_some_and(|imp| tcx.type_of(imp).skip_binder().is_str())
+    }
+
+    pub(super) fn text_iterator(
+        &mut self,
+        mode: hir::BindingMode,
+        key: hir::HirId,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let tcx = self.tcx;
+        let E::MethodCall(_, receiver, args, _) = init.kind else {
+            return Ok(false);
+        };
+        let Some(id) = self.check.type_dependent_def_id(init.hir_id) else {
+            return Ok(false);
+        };
+        // A char pattern has no callbacks. Evaluate both operands here, even
+        // if collect follows other reads or assignments to those operands.
+        if mode == hir::BindingMode::NONE
+            && let [pat] = args
+            && self.check.expr_ty(pat).is_char()
+            && self.str_method(id, "split")
+            && let Some(value) = self.split_parts(receiver, "split", args)?
+        {
+            lines.push(format!("let {}: Vec<str> = {value}", self.local_name(key)));
+            self.text_splits.insert(key);
+            return Ok(true);
+        }
+        if mode != hir::BindingMode::MUT
+            || !args.is_empty()
+            || tcx.item_name(id).as_str() != "peekable"
+            || !tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator))
+        {
+            return Ok(false);
+        }
+        let E::MethodCall(_, text, [], _) = receiver.kind else {
+            return Ok(false);
+        };
+        if !self
+            .check
+            .type_dependent_def_id(receiver.hir_id)
+            .is_some_and(|id| self.str_method(id, "char_indices"))
+        {
+            return Ok(false);
+        }
+        let n = key.local_id.as_u32();
+        // Rebinding the input must not affect an existing cursor.
+        let input = self.expr(text)?;
+        let text = self.unique_local(format!("baCursorText{n}"));
+        let index = self.unique_local(format!("baCursor{n}"));
+        // A whole-range slice copies as str even when the input is view str.
+        lines.push(format!("let {text}: str = ({input})[0..].clone()"));
+        lines.push(format!("let {index}: u64 = 0"));
+        self.char_cursors.insert(key, CharCursor { text, index });
+        Ok(true)
+    }
+
+    pub(super) fn char_cursor_read(
+        &self,
+        receiver: &Expr<'tcx>,
+        id: DefId,
+        name: &str,
+    ) -> Result<Option<String>, String> {
+        let E::Path(ref path) = receiver.kind else {
+            return Ok(None);
+        };
+        let Res::Local(key) = self.check.qpath_res(path, receiver.hir_id) else {
+            return Ok(None);
+        };
+        let Some(CharCursor { text, index }) = self.char_cursors.get(&key) else {
+            return Ok(None);
+        };
+        let tcx = self.tcx;
+        let advance = match name {
+            "peek"
+                if tcx.crate_name(id.krate).as_str() == "core"
+                    && tcx.trait_of_assoc(id).is_none() =>
+            {
+                false
+            }
+            "next"
+                if tcx
+                    .trait_of_assoc(id)
+                    .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator)) =>
+            {
+                true
+            }
+            _ => return Err("unsupported peekable char indices operation".into()),
+        };
+        self.helper("baReadChar");
+        Ok(Some(format!("baReadChar({text}, mut {index}, {advance})")))
+    }
+
     fn scalar_test(&mut self, pat: &'tcx Expr<'tcx>, c: &str, setup: &mut Vec<String>) -> Code {
         let ty = self.check.expr_ty(pat);
         let name = self.unique_local(format!("baPattern{}", pat.hir_id.local_id.as_u32()));
@@ -145,7 +259,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(call(&text));
         }
         let input = self.unique_local(format!("baInput{n}"));
-        setup.insert(0, format!("let {input}: str = ({text}).clone()"));
+        setup.insert(0, format!("let {input}: str = ({text})[0..].clone()"));
         setup.push(call(&input));
         Ok(block(&setup))
     }
@@ -211,8 +325,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             .map(Some)
     }
 
-    // Only a fresh, directly consumed split can be materialized here. An
-    // iterator stored in a variable has observable cursor state.
+    // Stored splits are only available to collect, which consumes the entire
+    // iterator. All other operations require observable cursor state.
     pub(super) fn split_terminal(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -221,6 +335,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let tcx = self.tcx;
+        let op = tcx.item_name(id);
+        let op = op.as_str();
+        if !tcx.trait_of_assoc(id).is_some_and(|tr| {
+            tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                || (tcx.crate_name(tr.krate).as_str() == "core"
+                    && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
+        }) {
+            return Ok(None);
+        }
+        match op {
+            "count" | "next" | "next_back" | "last" | "nth" | "nth_back" => (),
+            "collect" if self.shared_text_vec(self.check.expr_ty(e)) => {
+                if let E::Path(ref path) = iter.kind
+                    && let Res::Local(key) = self.check.qpath_res(path, iter.hir_id)
+                    && self.text_splits.contains(&key)
+                {
+                    return Ok(Some(self.local_name(key)));
+                }
+            }
+            _ => return Ok(None),
+        }
         let (source, receiver, split_args) = match iter.kind {
             E::MethodCall(_, receiver, args, _)
                 if let Some(id) = self.check.type_dependent_def_id(iter.hir_id) =>
@@ -238,26 +373,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.check.expr_ty_adjusted(receiver).peel_refs().is_str()
             || tcx.crate_name(source.krate).as_str() != "core"
             || tcx.trait_of_assoc(source).is_some()
-            || !tcx.trait_of_assoc(id).is_some_and(|tr| {
-                tcx.is_lang_item(tr, crate::LangItem::Iterator)
-                    || (tcx.crate_name(tr.krate).as_str() == "core"
-                        && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
-            })
         {
             return Ok(None);
-        }
-        let op = tcx.item_name(id);
-        let op = op.as_str();
-        match op {
-            "count" | "next" | "next_back" | "last" | "nth" | "nth_back" => (),
-            "collect"
-                if let ty::Adt(def, params) = self.check.expr_ty(e).kind()
-                    && tcx.is_diagnostic_item(sym::Vec, def.did())
-                    && crate::types::shared_str(params.type_at(0)) =>
-            {
-                ()
-            }
-            _ => return Ok(None),
         }
         let n = e.hir_id.local_id.as_u32();
         let method = tcx.item_name(source);
