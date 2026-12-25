@@ -476,7 +476,10 @@ fn print_field_impls() {
         println!("pub struct {name}Elements {{  }}");
         println!("impl BaTrait_std_iter_Iterator<{name}> for {name}Elements {{  }}");
         println!("impl BaTrait_math_field_Field<{name}Elements> for {name} {{");
+        println!("    fn CHARACTERISTIC() -> u64 {{ {modulus} }}");
         println!("    fn ONE() -> Self {{ {name} {{ a: 1 }} }}");
+        println!("    fn ZERO() -> Self {{ {name} {{ a: 0 }} }}");
+        println!("    fn from_integer(move arg0: i64) -> Self {{ from_integer<{name}Elements, {name}>(arg0) }}");
         println!("    fn integer_mul(move arg0: Self, move arg1: i64) -> Self {{");
         println!("        let acc = {name} {{ a: 0 }}");
         println!("        let x = arg0");

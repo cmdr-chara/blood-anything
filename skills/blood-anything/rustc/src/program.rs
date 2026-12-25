@@ -1636,7 +1636,11 @@ impl<'tcx> Function<'tcx> {
                 // A specialized instance has every const argument resolved;
                 // nothing generic survives into the concrete Blood body.
                 ty::GenericParamDefKind::Const { .. } if key.args.is_some() => (),
-                _ => return Err("const generic".into()),
+                ty::GenericParamDefKind::Const { .. } => {
+                    let bound = types.const_param_bound(param.def_id)?;
+                    let name = type_param_name(param.name, param.index);
+                    self.generics.push(format!("{name}: {bound}"));
+                }
             }
         }
         for clause in tcx.param_env(id).caller_bounds() {
@@ -1778,6 +1782,35 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             let mapped = match ty.peel_refs().kind() {
+                // A symbolic array can be viewed as a slice on entry. An
+                // immutable Copy input can share that view too: Rust cannot
+                // write its private copy. Keep storage and returned arrays
+                // on the fixed-length specialization path.
+                ty::Array(element, size) if matches!(size.kind(), ty::ConstKind::Param(_)) => {
+                    let can_borrow = match ty.kind() {
+                        ty::Ref(_, inner, _) => !inner.is_ref(),
+                        _ => {
+                            !matches!(param.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
+                                && tcx.type_is_copy_modulo_regions(
+                                    ty::TypingEnv::post_analysis(tcx, id),
+                                    ty,
+                                )
+                        }
+                    };
+                    if !can_borrow
+                        || element
+                            .walk()
+                            .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
+                    {
+                        return Err("unevaluated array length".into());
+                    }
+                    if ty.is_mutable_ptr() {
+                        self.effects.mutable.insert(index);
+                    }
+                    self.params
+                        .push((name, types.blood(Ty::new_slice(tcx, *element))?));
+                    continue;
+                }
                 ty::Param(p) if self.text_queries.contains(&p.index) => "str".into(),
                 ty::Param(p) if let Some(callable) = self.callables.get(&p.index) => {
                     callable.text.clone()
@@ -3176,6 +3209,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         views: HashMap::new(),
         names: HashMap::new(),
         helpers: Default::default(),
+        const_declarations: Default::default(),
         opaque_fields: Default::default(),
         io_error_used: false.into(),
         cow_str_used: false.into(),
@@ -3285,8 +3319,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         } else {
             base
         };
-        // Reserve names used by nominal Result error wrappers.
-        let base = if ["BaError", "BaOpaque", "BaTrait_"]
+        // Reserve the prefixes used by generated declarations.
+        let base = if ["BaError", "BaOpaque", "BaTrait_", "BaConst_"]
             .iter()
             .any(|prefix| base.starts_with(prefix))
         {
@@ -4646,6 +4680,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             0,
             "extern service BaFfi {\n    fn sin(x: f64) -> f64 = \"sin\"\n    fn cos(x: f64) -> f64 = \"cos\"\n    fn tan(x: f64) -> f64 = \"tan\"\n    fn asin(x: f64) -> f64 = \"asin\"\n    fn acos(x: f64) -> f64 = \"acos\"\n    fn atan(x: f64) -> f64 = \"atan\"\n    fn sinh(x: f64) -> f64 = \"sinh\"\n    fn cosh(x: f64) -> f64 = \"cosh\"\n    fn tanh(x: f64) -> f64 = \"tanh\"\n    fn exp(x: f64) -> f64 = \"exp\"\n    fn exp2(x: f64) -> f64 = \"exp2\"\n    fn log(x: f64) -> f64 = \"log\"\n    fn log2(x: f64) -> f64 = \"log2\"\n    fn log10(x: f64) -> f64 = \"log10\"\n    fn atan2(y: f64, x: f64) -> f64 = \"atan2\"\n    fn sinf(x: f32) -> f32 = \"sinf\"\n    fn cosf(x: f32) -> f32 = \"cosf\"\n    fn tanf(x: f32) -> f32 = \"tanf\"\n    fn asinf(x: f32) -> f32 = \"asinf\"\n    fn acosf(x: f32) -> f32 = \"acosf\"\n    fn atanf(x: f32) -> f32 = \"atanf\"\n    fn sinhf(x: f32) -> f32 = \"sinhf\"\n    fn coshf(x: f32) -> f32 = \"coshf\"\n    fn tanhf(x: f32) -> f32 = \"tanhf\"\n    fn expf(x: f32) -> f32 = \"expf\"\n    fn exp2f(x: f32) -> f32 = \"exp2f\"\n    fn logf(x: f32) -> f32 = \"logf\"\n    fn log2f(x: f32) -> f32 = \"log2f\"\n    fn log10f(x: f32) -> f32 = \"log10f\"\n    fn atan2f(y: f32, x: f32) -> f32 = \"atan2f\"\n}".to_owned(),
         );
+    }
+    for (name, declaration) in program.types.const_declarations.borrow().iter() {
+        if used_external.contains(name) {
+            definitions.push(declaration.clone());
+        }
     }
     if used_external.contains("baToUppercase(") || used_external.contains("baToLowercase(") {
         // Unicode case tables, emitted only in packages that case text.

@@ -1455,8 +1455,9 @@ pub fn caller(n: u32) -> u32 { relay([n, 2, 3]) }
         report, items = self.translate(source, port, "--verify", "--edges")
         self.assertCountEqual(report["verified_symbols"], ["lengths", "flags"])
         self.assertEqual(report["verified_samples"], 64)
-        self.assertEqual(report["translated"], 2)
-        self.assertEqual(items["outer"]["todo"], "const generic")
+        self.assertEqual(report["translated"], 5)
+        for name in ("outer", "last", "choose"):
+            self.assertIsNone(items[name]["todo"])
         instances = {f["name"]: f for f in report["instances"]}
         self.assertEqual(len(instances), 8)
         definitions = "\n".join(p.read_text() for p in port.glob("*.blood") if p.is_file())
@@ -1466,6 +1467,99 @@ pub fn caller(n: u32) -> u32 { relay([n, 2, 3]) }
             self.assertIn(f"outer__{size}(a: [u32; {size}])", definitions)
         self.assertEqual(instances["relay__3"]["todo"], "blocked by blocked__3")
         self.assertEqual(items["caller"]["todo"], "blocked by relay__3")
+        (port / "generic_test.blood").write_text("""namespace baport
+struct Two {}
+impl BaConst_usize for Two { fn value() -> u64 { 2 } }
+struct Yes {}
+impl BaConst_bool for Yes { fn value() -> bool { true } }
+struct Neg {}
+impl BaConst_i16 for Neg { fn value() -> i16 { -7 } }
+test "generic and specialized calls agree" {
+    assert last<u32, Two>([12, 15]) == 15
+    assert outer<Two>([1, 2]) == outer__2([1, 2])
+    assert choose<Yes, Neg>(5) == 4294967294
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
+    def test_const_witnesses(self):
+        source = self.root / "witnesses.rs"
+        source.write_text("""
+#[derive(Clone, Copy)]
+pub struct Tag<const OFFSET: i16, T, const FLAG: bool> { value: T }
+impl<const OFFSET: i16, const FLAG: bool> Tag<OFFSET, u32, FLAG> {
+    pub fn amount(&self) -> u32 {
+        if FLAG { self.value.wrapping_add(OFFSET as u32) } else { self.value }
+    }
+    pub fn new(value: u32) -> Self { Self { value } }
+}
+pub fn forward<const X: bool, const Y: i16>(x: u32) -> u32 {
+    Tag::<Y, u32, X>::new(x).amount() ^ Tag::<{-1}, u32, X>::new(x).amount()
+}
+pub fn code<const C: char>() -> u32 { C as u32 }
+pub fn checked<const K: u64>() -> i64 { K.try_into().expect("overflow") }
+pub fn select<T: Copy, const COUNT: usize, const C: char>(x: T, y: T) -> T {
+    if COUNT == 2 && code::<C>() == 955 { x } else { y }
+}
+pub fn relay<T: Copy>(x: T, y: T) -> T { select::<T, {1 + 1}, 'λ'>(x, y) }
+pub fn concrete(x: u32) -> u32 {
+    let mut calls = 0;
+    let z = forward::<true, {-5}>({ calls += 1; x });
+    relay(z, x) ^ code::<'λ'>() ^ checked::<7>() as u32 ^ calls
+}
+pub fn write<const N: usize>(x: &mut [u32; N], v: u32) { x[N - 1] = v; }
+pub fn read<const N: usize>(x: &[u32; N]) -> u32 { x[N - 1] ^ x.len() as u32 }
+pub fn pass<const M: usize>(x: &mut [u32; M], v: u32) -> u32 { write(x, v); read(x) }
+pub fn storage<const M: usize>() -> [u32; M] { [4; M] }
+pub fn mutate<const M: usize>(mut a: [u32; M]) -> u32 { a[0] = 9; a[0] }
+pub fn array_probe(n: u32) -> u32 {
+    let mut a = storage::<3>();
+    pass(&mut a, n).rotate_left(3) ^ a[2] ^ mutate(a)
+}
+pub fn wide<const N: u128>() -> u128 { N }
+pub fn external(_: std::slice::ArrayWindows<'_, u8, 2>) {}
+pub fn effect<const N: u64>(out: &mut u32) -> i64 {
+    N.try_into().expect({ *out = 4; "over" })
+}
+pub fn affine<const N: usize>(a: [String; N]) -> usize { a[0].len() }
+pub fn refs<const N: usize>(a: [&u32; N]) -> u32 { *a[0] }
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["concrete", "array_probe"])
+        self.assertEqual(report["verified_samples"], 64)
+        for name in ("storage", "mutate", "affine", "refs"):
+            self.assertEqual(items[name]["todo"], "unevaluated array length")
+        self.assertIn("unsupported const parameter type", items["wide"]["todo"])
+        self.assertIn("external const generic", items["external"]["todo"])
+        self.assertIn("expect", items["effect"]["todo"])
+        self.assertEqual(items["pass"]["mut_params"], [0])
+        (port / "generic_test.blood").write_text("""namespace baport
+struct Off {}
+impl BaConst_bool for Off { fn value() -> bool { false } }
+struct High {}
+impl BaConst_u64 for High { fn value() -> u64 { 9223372036854775807 } }
+test "mixed const parameters" {
+    assert forward<BaConst_bool_true, BaConst_i16_neg5>(1) == 4294967292
+    assert forward<Off, BaConst_i16_neg5>(1) == 0
+    assert checked<High>() == 9223372036854775807
+    assert code<BaConst_char_955>() == 955
+    assert select<u32, BaConst_usize_2, BaConst_char_955>(move 5, move 6) == 5
+    assert relay<u32>(move 8, move 9) == 8
+    let input: [u32; 2] = [3, 4]
+    assert pass<BaConst_usize_2>(mut input, 6) == 4
+    assert input[1] == 6
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+        (port / "generic_test.blood").write_text("""namespace baport
+struct TooLarge {}
+impl BaConst_u64 for TooLarge { fn value() -> u64 { 9223372036854775808 } }
+test "checked conversion overflows" { let ignored = checked<TooLarge>() }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=0 failed=1", result.stdout + result.stderr)
 
     def test_specialized_defaults_propagate_mutation(self):
         source = self.root / "defaults.rs"
@@ -5236,12 +5330,15 @@ pub fn mixed(n: u32) -> u32 {
         self.assertCountEqual(
             report["verified_symbols"], ["safe", "scalar", "projected", "local", "side_effect"]
         )
-        for name in ["generic", "mutable", "mixed"]:
+        self.assertIsNone(items["generic"]["todo"])
+        for name in ["mutable", "mixed"]:
             self.assertTrue(items[name]["todo"])
         self.assertIsNone(items["at"]["todo"])
         # Only Blood runs the invalid index. Rust requires an in-bounds read.
         (port / "bounds.blood").write_text('''namespace baport
-test "last entry" { assert at(3) == 44 }
+struct One {}
+impl BaConst_usize for One { fn value() -> u64 { 1 } }
+test "last entry" { assert at(3) == 44 && generic<One>([7]) == 7 }
 test "past end" { let ignored = at(4) }
 ''')
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
