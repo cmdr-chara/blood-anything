@@ -3881,6 +3881,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    // A field reached through user DerefMut can select a different vector
+    // or run arbitrary code. Only project directly from local storage.
+    fn vector_edit_place(&mut self, receiver: &'tcx Expr<'tcx>, lines: &mut Vec<String>) -> Code {
+        if matches!(receiver.kind, E::Path(_)) {
+            return self.expr(receiver);
+        }
+        let mut base = receiver;
+        loop {
+            match base.kind {
+                E::Field(parent, _) => {
+                    if self.check.expr_adjustments(parent).iter().any(|adj| {
+                        matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Overloaded(_)))
+                    }) {
+                        return Err("vector edit through overloaded dereference".into());
+                    }
+                    base = parent;
+                }
+                E::Index(parent, ..)
+                | E::Unary(UnOp::Deref, parent)
+                | E::AddrOf(hir::BorrowKind::Ref, _, parent) => base = parent,
+                E::Path(_) => break,
+                _ => return Err("vector edit receiver".into()),
+            }
+        }
+        self.exclusive_place(receiver, lines)?
+            .ok_or_else(|| "vector edit receiver".into())
+    }
+
     // Rust repairs the unvisited suffix on unwind. Only inline predicates
     // whose operations cannot panic or propagate a Blood failure.
     fn retain_value(&self, e: &'tcx Expr<'tcx>) -> bool {
@@ -7344,14 +7372,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let ty::Adt(_, params) = ty.kind()
         {
             let element = params.type_at(0);
-            if !self.plain_copy_data(element)
-                || self.program.types.borrowed(element)
-                || !matches!(receiver.kind, E::Path(_))
-            {
-                return Err("vector edit requires a direct receiver and scalar data".into());
+            if !self.plain_copy_data(element) || self.program.types.borrowed(element) {
+                return Err("vector edit requires owned plain data".into());
             }
-            let recv = self.expr(receiver)?;
             let mut lines = Vec::new();
+            let recv = self.vector_edit_place(receiver, &mut lines)?;
             let mut values = Vec::new();
             for arg in args {
                 let var = self.unique_local(format!("baArg{}", arg.hir_id.local_id.as_u32()));
