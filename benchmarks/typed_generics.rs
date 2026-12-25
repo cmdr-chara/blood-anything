@@ -5900,6 +5900,83 @@ fn regex_cow_snapshots() {
     println!("    let sr = 0u8");
     println!("    assert match no_expansion_3<u8>(mut sr) {{ .Some(_) => false, .None => true }}");
     println!("}}");
+
+    // Direct calls to the concrete no_expansion bodies: NoExpand always
+    // yields the Borrowed variant with the inner content.
+    {
+        use regex::NoExpand as StrNoExpand;
+        let mut ne = StrNoExpand("abc");
+        let got = regex::Replacer::no_expansion(&mut ne).expect("NoExpand expands to a borrow");
+        assert_eq!(&*got, "abc");
+        assert!(matches!(got, std::borrow::Cow::Borrowed(_)));
+        println!("test \"regex string NoExpand direct borrow\" {{");
+        println!("    let ne = NoExpand_2 {{ field0: \"abc\" }}");
+        println!("    assert match regex__string__NoExpand__s__no_expansion(mut ne) {{ .Some(c) => baCowStrRead((c).clone()) == \"abc\" && baCowStrIsBorrowed((c).clone()), .None => false }}");
+        println!("}}");
+    }
+    {
+        use regex::bytes::NoExpand as BytesNoExpand;
+        let mut ne = BytesNoExpand(b"xy");
+        let got = regex::bytes::Replacer::no_expansion(&mut ne).expect("NoExpand expands to a borrow");
+        assert_eq!(&*got, b"xy");
+        println!("test \"regex bytes NoExpand direct borrow\" {{");
+        println!("    let ne = NoExpand {{ field0: [120u8, 121u8] }}");
+        println!("    assert match regex__bytes__NoExpand__s__no_expansion(mut ne) {{ .Some(c) => baCowBytesRead((c).clone()).len() == 2, .None => false }}");
+        println!("}}");
+    }
+    {
+        let mut v: Vec<u8> = vec![65u8, 66];
+        let got = regex::bytes::Replacer::no_expansion(&mut v).expect("Vec expansion");
+        assert_eq!(&*got, b"AB");
+        println!("test \"regex Vec u8 no_expansion direct\" {{");
+        println!("    let vv = Vec<u8>.with_capacity(0)");
+        println!("    vv.push(65u8)");
+        println!("    vv.push(66u8)");
+        println!("    assert match alloc__vec__Vec_u8__no_expansion(mut vv) {{ .Some(c) => baCowBytesRead((c).clone()).len() == 2, .None => false }}");
+        println!("}}");
+    }
+}
+
+
+fn json_visitor_coverage() {
+    // Every deserialization below necessarily ends in one specific visitor
+    // body: the serde_core value deserializers call exactly the visitor
+    // method matching their scalar. The oracle verifies the produced values
+    // through real serde deserialization; the Blood side drives the crate's
+    // own Deserialize entry points through a handwritten witness
+    // implementation, so the same visitor bodies are exercised inside the
+    // genuine dispatch chain `Deserialize::deserialize -> deserialize_any ->
+    // visit_*`. KeyClassifier and the map Visitor are crate-private, so their
+    // expectations are structural (visit_str/visit_string build
+    // KeyClass::Map(text); visit_unit builds an empty map).
+    use serde_core::de::value::{
+        BoolDeserializer, I64Deserializer, StrDeserializer, StringDeserializer, U64Deserializer,
+        UnitDeserializer,
+    };
+    use serde_core::de::value::Error as ValueError;
+    type Vd<E> = Result<serde_json::Value, E>;
+    let boolean: Vd<_> = serde_core::de::Deserialize::deserialize(BoolDeserializer::<ValueError>::new(true));
+    assert_eq!(boolean.unwrap(), serde_json::Value::Bool(true));
+    let unsigned: Vd<_> = serde_core::de::Deserialize::deserialize(U64Deserializer::<ValueError>::new(42u64));
+    assert_eq!(unsigned.unwrap().as_u64(), Some(42));
+    let unsigned_max: Vd<_> = serde_core::de::Deserialize::deserialize(U64Deserializer::<ValueError>::new(u64::MAX));
+    assert_eq!(unsigned_max.unwrap().as_u64(), Some(u64::MAX));
+    let signed: Vd<_> = serde_core::de::Deserialize::deserialize(I64Deserializer::<ValueError>::new(-7i64));
+    assert_eq!(signed.unwrap().as_i64(), Some(-7));
+    let unit: Vd<_> = serde_core::de::Deserialize::deserialize(UnitDeserializer::<ValueError>::new());
+    assert_eq!(unit.unwrap(), serde_json::Value::Null);
+    let borrowed: Vd<_> = serde_core::de::Deserialize::deserialize(StrDeserializer::<ValueError>::new("abc"));
+    assert_eq!(borrowed.unwrap().as_str(), Some("abc"));
+    let owned: Vd<_> = serde_core::de::Deserialize::deserialize(StringDeserializer::<ValueError>::new("owned text".to_owned()));
+    assert_eq!(owned.unwrap().as_str(), Some("owned text"));
+    let number_unsigned: serde_json::Number = serde_core::de::Deserialize::deserialize(U64Deserializer::<ValueError>::new(99u64)).unwrap();
+    assert_eq!(number_unsigned.as_u64(), Some(99));
+    let number_signed: serde_json::Number = serde_core::de::Deserialize::deserialize(I64Deserializer::<ValueError>::new(-99i64)).unwrap();
+    assert_eq!(number_signed.as_i64(), Some(-99));
+    let unit_map: serde_json::Map<String, serde_json::Value> =
+        serde_core::de::Deserialize::deserialize(UnitDeserializer::<ValueError>::new()).unwrap();
+    assert!(unit_map.is_empty());
+    println!("{}", include_str!("typed_json_coverage.blood"));
 }
 
 fn json_cow_snapshots() {
@@ -5909,8 +5986,10 @@ fn json_cow_snapshots() {
         let owned = cow_json_original::content_after_new(std::borrow::Cow::Owned((*input).to_owned()));
         assert_eq!(borrowed, *input);
         assert_eq!(owned, *input);
-        println!("    let de{case} = value__de__BorrowedCowStrDeserializer__de__new({input:?})");
-        println!("    assert de{case}.value == {input:?}");
+        for (variant, ctor) in [("borrowed", "Borrowed"), ("owned", "Owned")] {
+            println!("    let de{case}{variant} = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.{ctor} {{ field0: {input:?} }})");
+            println!("    assert baCowStrRead((de{case}{variant}.value).clone()) == {input:?}");
+        }
         for variant in ["borrowed", "owned"] {
             let value = if variant == "borrowed" {
                 serde_json::Value::from(std::borrow::Cow::Borrowed(*input))
@@ -6106,6 +6185,7 @@ fn main() {
             typed_patterns::image();
             typed_external::image();
             typed_missing::image();
+            println!("{}", include_str!("typed_image_coverage.blood"));
         }
         Some("regex") => {
             typed_fmt::forward_regex();
@@ -6251,6 +6331,7 @@ fn main() {
             json_reader_snapshots();
             json_digit_first();
             json_cow_snapshots();
+            json_visitor_coverage();
             typed_missing::json();
             for shift in [0, 4] {
                 println!("test \"hex table shift {shift}\" {{");

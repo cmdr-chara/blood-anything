@@ -695,7 +695,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .in_trait(tr, |types| types.signature_type(ty))
             }
         };
-        let mut wrapper = None;
+        let mut channel_error = false;
         let mut error_value = false;
         let result = if let Some((value, error)) = result_parts(tcx, sig.output()) {
             let own = normalized_signature(tcx, self.key)?;
@@ -724,11 +724,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 error_value = true;
                 ty
             } else {
-                let name = self.program.functions[&self.key].error.clone();
-                let name = name.filter(|_| same).ok_or("trait operation error type")?;
-                let ty = format!("std.Result<{}, {name}>", output(value)?);
-                wrapper = Some(name);
-                ty
+            // The operation yields the raw error value like every other
+            // std.Result in the program: the wrapper only exists on the
+            // channel, and the dispatch unwraps it exactly once.
+            if self.program.functions[&self.key].error.is_none() || !same {
+                return Err("trait operation error type".into());
+            }
+            channel_error = true;
+            let ty = format!("std.Result<{}, {}>", output(value)?, output(error)?);
+            ty
             }
         } else {
             if self.program.types.borrowed(sig.output()) {
@@ -790,7 +794,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             result: result.clone(),
             name: name.clone(),
             arg_count: args.len(),
-            fallible: wrapper.is_some() || error_value,
+            fallible: channel_error || error_value,
             error_value,
             constant: false,
             projection,
@@ -846,12 +850,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             call = format!("{{ let {local}: {annotated} = {call}; {local} }}");
         }
         if capture {
-            wrapper.ok_or("non-Result call")?;
+            // A witnessed operation already yields the normalized std.Result
+            // value with the raw error payload; capturing is a passthrough.
             return Ok(call);
         }
-        if wrapper.is_some() {
+        if channel_error {
+            let channel = self.program.functions[&self.key]
+                .error
+                .clone()
+                .ok_or("trait operation error type")?;
             return Ok(format!(
-                "(match {call} {{ .Ok(baOk) => baOk, .Err(baErr) => {{ fail baErr }} }})"
+                "(match {call} {{ .Ok(baOk) => baOk, .Err(baErr) => {{ fail {channel} {{ value: baErr }} }} }})"
             ));
         }
         Ok(call)

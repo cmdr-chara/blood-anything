@@ -216,6 +216,17 @@ fn literal(lit: &hir::Lit) -> Code {
         LitKind::Char(c) => Ok((c as u32).to_string()),
         LitKind::Bool(b) => Ok(b.to_string()),
         LitKind::Str(s, _) => string_literal(s.as_str()),
+        LitKind::ByteStr(bytes, _) => {
+            // b".." is &'static [u8; N] in Rust; array literals coerce to
+            // slices at typed positions in Blood.
+            let inner = bytes
+                .as_byte_str()
+                .iter()
+                .map(|b| format!("{b}u8"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(format!("[{inner}]"))
+        }
         _ => Err("literal".into()),
     }
 }
@@ -3399,7 +3410,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if crate::types::cow_str(self.tcx, self.check.pat_ty(pat))
                     || crate::types::cow_byte_slice(self.tcx, self.check.pat_ty(pat))
                 {
-                    return Err("observable Cow variant".into());
+                    self.program.functions[&self.key].cow_observed.set(true);
+                    let ctor = self
+                        .check
+                        .qpath_res(path, pat.hir_id)
+                        .opt_def_id()
+                        .ok_or("pattern constructor")?;
+                    let cow_variant = self.tcx.item_name(self.tcx.parent(ctor));
+                    if dots.as_opt_usize().is_some() || parts.len() != 1 {
+                        return Err("cow pattern arity".into());
+                    }
+                    return Ok(format!(
+                        ".{} {{ field0: {} }}",
+                        ident(cow_variant),
+                        self.pattern(&parts[0])?
+                    ));
                 }
                 let id = self
                     .check
@@ -3831,6 +3856,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     if ty.ty_adt_def().is_some_and(|def| {
                         self.tcx.def_path_str(def.did()) == "core::panicking::AssertKind"
                     }) {
+                        continue;
+                    }
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && let PatKind::Binding(
+                            hir::BindingMode::NONE | hir::BindingMode::MUT,
+                            key,
+                            _,
+                            None,
+                        ) = local.pat.kind
+                        && result_parts(self.tcx, self.check.expr_ty(init)).is_some()
+                        && matches!(init.kind, E::Call(..) | E::MethodCall(..))
+                    {
+                        // Storing the outcome of a channel-mode call keeps the
+                        // whole Result as a value: capture the channel and
+                        // normalize the payload instead of propagating.
+                        let captured = self.capture_result(init)?;
+                        let local_ty = self.ty(self.check.expr_ty(init))?;
+                        lines.push(format!(
+                            "let {}: {local_ty} = {captured}",
+                            self.local_name(key)
+                        ));
                         continue;
                     }
                     if let Some(init) = local.init
@@ -4325,6 +4372,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let Some(result) = self.mutable_unit_return(expr)? {
             return Ok(result);
         }
+        // A channel-mode function returning a stored Result value re-raises
+        // the failure on its own channel: the representation bridge in the
+        // value-to-channel direction.
+        if let Some((_, error)) = result_parts(self.tcx, self.check.expr_ty(expr))
+            && self.channel_error_ty() == Some(self.tcx.erase_and_anonymize_regions(error))
+            && let Some(wrapper) = self.program.functions[&self.key].error.clone()
+            && matches!(expr.kind, E::Path(ref path)
+                if matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)))
+        {
+            let stored = self.direct_value(expr)?;
+            let subject = self.unique_local("baRet".into());
+            let payload = self.unique_local("baRetOk".into());
+            let failed = self.unique_local("baRetErr".into());
+            return Ok(block(&[
+                format!("let {subject} = {stored}"),
+                format!(
+                    "match {subject} {{ .Ok({payload}) => {payload}, .Err({failed}) => fail {wrapper} {{ value: {failed} }} }}"
+                ),
+            ]));
+        }
         let result = self.direct_value(expr)?;
         let option_none = if let E::Path(ref path) = expr.kind {
             matches!(
@@ -4787,7 +4854,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Lit(ref lit) if ty.is_floating_point() => {
                 Ok(format!("{}{}", literal(lit)?, self.ty(ty)?))
             }
-            E::Lit(ref lit) => literal(lit),
+            E::Lit(ref lit) => {
+                let code = literal(lit)?;
+                // Byte strings are &'static [u8; N] in Rust. Where typeck
+                // records a pointer coercion (the unsize to &[u8] Rust also
+                // propagates into if/match branches), annotate the slice
+                // type once so length-indexed arrays cannot mismatch.
+                if matches!(lit.node, LitKind::ByteStr(..))
+                    && self
+                        .check
+                        .expr_adjustments(e)
+                        .iter()
+                        .any(|adjustment| matches!(adjustment.kind, Adjust::Pointer(_)))
+                {
+                    Ok(format!("{{ let baByteStr: [u8] = {code}; baByteStr }}"))
+                } else {
+                    Ok(code)
+                }
+            }
             E::Path(ref path) => self.path(e, path),
             E::DropTemps(x) | E::AddrOf(_, _, x) | E::Use(x, _)
                 if wide_int(self.check.expr_ty(x)) =>
@@ -4808,6 +4892,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     Ok(value)
                 }
+            }
+            E::Unary(UnOp::Deref, x)
+                if crate::types::cow_str(self.tcx, self.check.expr_ty(x).peel_refs()) =>
+            {
+                let value = self.expr(x)?;
+                Ok(format!("baCowStrRead(({value}).clone())"))
+            }
+            E::Unary(UnOp::Deref, x)
+                if crate::types::cow_byte_slice(self.tcx, self.check.expr_ty(x).peel_refs()) =>
+            {
+                let value = self.expr(x)?;
+                Ok(format!("baCowBytesRead(({value}).clone())"))
             }
             E::Unary(UnOp::Deref, _) => Err("overloaded dereference".into()),
             E::Unary(op, x) => {
@@ -4921,6 +5017,38 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         })
                 };
                 let both_textual = textual(left) && textual(self.check.expr_ty(y));
+                if matches!(op.node.as_str(), "==" | "!=")
+                    && (crate::types::cow_str(self.tcx, left.peel_refs())
+                        || crate::types::cow_str(self.tcx, self.check.expr_ty(y).peel_refs()))
+                    && both_textual
+                {
+                    // Cow equality in Rust compares contents across variants;
+                    // a mixed Cow/str comparison reads the Cow payload.
+                    let lhs = self.expr(x)?;
+                    let rhs = self.expr(y)?;
+                    let l = if crate::types::cow_str(self.tcx, left.peel_refs()) {
+                        format!("baCowStrRead(({lhs}).clone())")
+                    } else {
+                        lhs
+                    };
+                    let r = if crate::types::cow_str(self.tcx, self.check.expr_ty(y).peel_refs()) {
+                        format!("baCowStrRead(({rhs}).clone())")
+                    } else {
+                        rhs
+                    };
+                    return Ok(format!("({l} {} {r})", op.node.as_str()));
+                }
+                if matches!(op.node.as_str(), "==" | "!=")
+                    && crate::types::cow_byte_slice(self.tcx, left.peel_refs())
+                    && crate::types::cow_byte_slice(self.tcx, self.check.expr_ty(y).peel_refs())
+                {
+                    let lhs = self.expr(x)?;
+                    let rhs = self.expr(y)?;
+                    return Ok(format!(
+                        "(baCowBytesRead(({lhs}).clone()) {} baCowBytesRead(({rhs}).clone()))",
+                        op.node.as_str()
+                    ));
+                }
                 if let Some(id) = self.check.type_dependent_def_id(e.hir_id)
                     && !left.peel_refs().is_primitive()
                     && !both_textual
@@ -5475,6 +5603,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 Ok(element)
             }
+            E::Cast(x, _)
+                if ty.peel_refs().is_slice()
+                    && matches!(self.check.expr_ty(x).peel_refs().kind(), ty::Array(..)) =>
+            {
+                // b".." as &[u8]: the array value becomes a slice view; the
+                // annotated binding performs the coercion once.
+                let ty::Array(item, _) = *self.check.expr_ty(x).peel_refs().kind() else {
+                    return Err("array cast source".into());
+                };
+                let value = self.expr(x)?;
+                Ok(format!(
+                    "{{ let baSliceCast: {} = {value}; baSliceCast }}",
+                    self.ty(ty.peel_refs())?
+                ))
+            }
             E::Cast(x, _) if ty.is_integral() && self.check.expr_ty(x).is_enum() => {
                 self.enum_cast(x, ty)
             }
@@ -5580,6 +5723,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 let mut entries = Vec::new();
                 for field in fields {
+                    let field_ty = self.check.expr_ty(field.expr).peel_refs();
+                    if crate::types::cow_str(self.tcx, field_ty)
+                        || crate::types::cow_byte_slice(self.tcx, field_ty)
+                    {
+                        self.program.functions[&self.key].cow_observed.set(true);
+                    }
                     let value = if wide_int(self.check.expr_ty(field.expr)) {
                         self.direct_value(field.expr)?
                     } else if self.constructor_param_slice(ty, field)
@@ -5672,11 +5821,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             // exactly the error value Rust propagates.
                             self.capture_result(value)?
                         };
-                        let propagated = if operand_value {
-                            format!("move {failed}")
-                        } else {
-                            format!("{failed}.value")
-                        };
+                        // Captures are normalized at production, so the
+                        // failure payload is the raw error value in both
+                        // worlds.
+                        let propagated = format!("move {failed}");
                         return Ok(block(&[
                             format!("let {subject} = {operand}"),
                             format!(
@@ -5693,11 +5841,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     } else {
                         self.capture_result(value)?
                     };
-                    let payload_expr = if operand_value {
-                        failed.clone()
-                    } else {
-                        format!("{failed}.value")
-                    };
+                    let payload_expr = failed.clone();
                     return Ok(block(&[
                         format!("let {subject} = {operand}"),
                         format!(
@@ -5771,12 +5915,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 || self.program.functions[&self.key].error_value;
                             match inner.kind {
                                 PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
-                                    if value_world {
-                                        self.bindings.insert(key, self.local_name(key));
-                                    } else {
-                                        self.bindings
-                                            .insert(key, format!("{}.value", self.local_name(key)));
-                                    }
+                                    // Captures are normalized at production,
+                                    // so the payload is the raw error value.
+                                    let _ = value_world;
+                                    self.bindings
+                                        .insert(key, self.local_name(key));
                                 }
                                 PatKind::Wild => (),
                                 PatKind::TupleStruct(_, [field], _)
@@ -5793,7 +5936,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                     match field.kind {
                                         PatKind::Binding(hir::BindingMode::NONE, key, _, None) => {
                                             self.bindings
-                                                .insert(key, format!("{outer}.value.field0"));
+                                                .insert(key, format!("{outer}.field0"));
                                         }
                                         PatKind::Wild => (),
                                         _ => return Err("destructured error".into()),

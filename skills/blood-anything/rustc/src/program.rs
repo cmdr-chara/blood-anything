@@ -97,6 +97,7 @@ pub struct Function<'tcx> {
     // Relaxed affine parameters first; on a lowering failure the legacy
     // Copy-restricted signature is a strictly smaller correct subset.
     pub copy_relaxed: bool,
+    pub cow_observed: std::cell::Cell<bool>,
     pub legacy_copy: bool,
 }
 
@@ -866,9 +867,7 @@ impl<'tcx> Function<'tcx> {
         types.projections.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
         let check = tcx.typeck(body.id().hir_id.owner.def_id);
-        if cow_output(tcx, sig.output()) && !none_output(tcx, check, body.value) {
-            return Err("observable Cow variant".into());
-        }
+
         let generics = tcx.generics_of(id);
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_trait_clause() else {
@@ -1399,7 +1398,7 @@ impl<'tcx> Function<'tcx> {
         bounds
     }
 
-    fn code(&self, body: &str, public: bool) -> String {
+    fn code(&self, body: &str, public: bool, called_in_crate: bool) -> String {
         let vis = if public { "pub" } else { "priv" };
         let mut head = format!("{vis} fn {}", self.name);
         if !self.generics.is_empty() {
@@ -1437,8 +1436,116 @@ impl<'tcx> Function<'tcx> {
                 ));
             }
         }
+        // Cow parameters whose only uses are variant-insensitive extractions
+        // keep the erased signature (plain str / Vec<u8>) and are wrapped as
+        // Owned at entry: the variant is unobservable in either world, so the
+        // conversion is exact. Any other use (pattern match, is_borrowed,
+        // struct storage, passthrough into another call, return) keeps the
+        // variant-preserving BaCowStr/BaCowBytes signature.
+        // Erasure only applies when nothing inside the crate calls the
+        // function: callers would construct BaCow values whose type no
+        // longer matches the erased parameter. Crate-internal callers keep
+        // the variant-preserving signature consistently.
+        if !self.cow_observed.get() && !self.output.contains("BaCow") && !called_in_crate {
+            let mut rewrites = Vec::new();
+            for (_, (param, ty)) in self.params.iter().enumerate() {
+                let erased = match ty.as_str() {
+                    "BaCowStr" => "str",
+                    "BaCowBytes" => "Vec<u8>",
+                    _ => continue,
+                };
+                let mut residue = body.to_owned();
+                for pat in [
+                    format!("baCowStrIntoOwned(move {param})"),
+                    format!("baCowStrRead(({param}).clone())"),
+                    format!("baCowBytesIntoOwned(move {param})"),
+                    format!("baCowBytesRead(({param}).clone())"),
+                ] {
+                    residue = residue.replace(&pat, "");
+                }
+                let bare = regex_lite_word_present(&residue, param);
+                if !bare {
+                    rewrites.push((param.clone(), ty.clone(), erased.to_owned()));
+                }
+            }
+            if !rewrites.is_empty() {
+                let mut args2 = String::new();
+                for (i, (param, ty)) in self.params.iter().enumerate() {
+                    if self.fmt_param == Some(i) {
+                        continue;
+                    }
+                    let mode = if self.effects.mutable.contains(&i) {
+                        "mut "
+                    } else if self.owned.contains(&i) {
+                        "move "
+                    } else {
+                        ""
+                    };
+                    let ty2 = rewrites
+                        .iter()
+                        .find(|(p, _, _)| p == param)
+                        .map(|(_, _, e)| e.clone())
+                        .unwrap_or_else(|| ty.clone());
+                    if !args2.is_empty() {
+                        args2.push_str(", ");
+                    }
+                    args2.push_str(&format!("{mode}{param}: {ty2}"));
+                }
+                let mut head2 = format!("{vis} fn {}", self.name);
+                if !self.generics.is_empty() {
+                    head2.push_str(&format!("<{}>", self.generics.join(", ")));
+                }
+                head2.push_str(&format!("({args2})"));
+                if self.output != "()" {
+                    head2.push_str(&format!(" -> {}", self.output));
+                }
+                for (kind, effects) in [
+                    ("needs", &self.effects.needs),
+                    ("fails", &self.effects.fails),
+                ] {
+                    if !effects.is_empty() {
+                        head2.push_str(&format!(
+                            " {kind} {{ {} }}",
+                            effects.iter().cloned().collect::<Vec<_>>().join(", ")
+                        ));
+                    }
+                }
+                let mut wraps = Vec::new();
+                for (param, ty, _) in &rewrites {
+                    let ctor = if ty == "BaCowStr" { "BaCowStr" } else { "BaCowBytes" };
+                    wraps.push(format!(
+                        "let {param} = {ctor}.Owned {{ field0: ({param}).clone() }}"
+                    ));
+                }
+                let body2 = if let Some(rest) = body.strip_prefix("{") {
+                    format!("{{\n    {}\n{rest}", wraps.join("\n    "))
+                } else {
+                    body.to_owned()
+                };
+                return format!("{head2} {body2}");
+            }
+        }
         format!("{head} {body}")
     }
+}
+
+fn regex_lite_word_present(text: &str, word: &str) -> bool {
+    let bytes = text.as_bytes();
+    let w = word.as_bytes();
+    if w.is_empty() {
+        return false;
+    }
+    let ident = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+    for start in 0..bytes.len().saturating_sub(w.len().saturating_sub(1)) {
+        if &bytes[start..start + w.len()] == w {
+            let before = start == 0 || !ident(bytes[start - 1]);
+            let after = start + w.len() >= bytes.len() || !ident(bytes[start + w.len()]);
+            if before && after {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub struct Program<'tcx> {
@@ -1849,6 +1956,8 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         helpers: Default::default(),
         opaque_fields: Default::default(),
         io_error_used: false.into(),
+        cow_str_used: false.into(),
+        cow_bytes_used: false.into(),
         projections: Default::default(),
         projection_types: Default::default(),
         projection_substitutions: Default::default(),
@@ -2124,6 +2233,20 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     for (ty, name) in &errors {
         definitions.push(format!("pub struct {name} {{ value: {ty} }}"));
     }
+    if program.types.cow_str_used.get() {
+        definitions.push("pub enum BaCowStr { Borrowed { field0: str }, Owned { field0: str } }".to_owned());
+        definitions.push("fn baCowStrIntoOwned(move cow: BaCowStr) -> str { match cow { .Borrowed { field0: x } => move x, .Owned { field0: x } => move x } }".to_owned());
+        definitions.push("fn baCowStrRead(cow: BaCowStr) -> str { match cow { .Borrowed { field0: x } => (x).clone(), .Owned { field0: x } => (x).clone() } }".to_owned());
+        definitions.push("fn baCowStrClone(cow: BaCowStr) -> BaCowStr { match cow { .Borrowed { field0: x } => BaCowStr.Borrowed { field0: (x).clone() }, .Owned { field0: x } => BaCowStr.Owned { field0: (x).clone() } } }".to_owned());
+        definitions.push("fn baCowStrIsBorrowed(cow: BaCowStr) -> bool { match cow { .Borrowed { field0: x } => true, .Owned { field0: x } => false } }".to_owned());
+        definitions.push("fn baCowStrIsOwned(cow: BaCowStr) -> bool { match cow { .Borrowed { field0: x } => false, .Owned { field0: x } => true } }".to_owned());
+    }
+    if program.types.cow_bytes_used.get() {
+        definitions.push("pub enum BaCowBytes { Borrowed { field0: Vec<u8> }, Owned { field0: Vec<u8> } }".to_owned());
+        definitions.push("fn baCowBytesIntoOwned(move cow: BaCowBytes) -> Vec<u8> { match cow { .Borrowed { field0: x } => move x, .Owned { field0: x } => move x } }".to_owned());
+        definitions.push("fn baCowBytesRead(cow: BaCowBytes) -> Vec<u8> { match cow { .Borrowed { field0: x } => (x).clone(), .Owned { field0: x } => (x).clone() } }".to_owned());
+        definitions.push("fn baCowBytesClone(cow: BaCowBytes) -> BaCowBytes { match cow { .Borrowed { field0: x } => BaCowBytes.Borrowed { field0: (x).clone() }, .Owned { field0: x } => BaCowBytes.Owned { field0: (x).clone() } } }".to_owned());
+    }
     if program.types.io_error_used.get() {
         definitions.push("@derive(Copy, Eq)\npub enum BaIoErrorKind { NotFound, PermissionDenied, ConnectionRefused, ConnectionReset, HostUnreachable, NetworkUnreachable, ConnectionAborted, NotConnected, AddrInUse, AddrNotAvailable, NetworkDown, BrokenPipe, AlreadyExists, WouldBlock, NotADirectory, IsADirectory, DirectoryNotEmpty, ReadOnlyFilesystem, FilesystemLoop, StaleNetworkFileHandle, InvalidInput, InvalidData, TimedOut, WriteZero, StorageFull, NotSeekable, QuotaExceeded, FileTooLarge, ResourceBusy, ExecutableFileBusy, Deadlock, CrossesDevices, TooManyLinks, InvalidFilename, ArgumentListTooLong, Interrupted, Unsupported, UnexpectedEof, OutOfMemory, InProgress, TooManyOpenFiles, InputOutputError, Other, Uncategorized }".to_owned());
         definitions.push("pub struct BaIoError { kind: BaIoErrorKind, message: str }".to_owned());
@@ -2179,7 +2302,14 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             .span_to_diagnostic_string(tcx.def_span(id.id).source_callsite());
         let code = match &f.todo {
             Some(reason) => format!("// TODO {path} at {loc}: {reason}").replace(['\n', '\r'], " "),
-            None => f.code(&bodies[&id], tcx.visibility(id.id).is_public()),
+            None => f.code(
+                &bodies[&id],
+                tcx.visibility(id.id).is_public(),
+                program
+                    .functions
+                    .values()
+                    .any(|g| g.calls.iter().any(|c| c.target == id)),
+            ),
         };
         let calls: Vec<_> = f
             .calls
@@ -2749,11 +2879,16 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                         ),
                     )
                 } else if operation.fallible {
-                    let error = function.error.as_ref().unwrap();
                     (
-                        format!("std.Result<{value}, {error}>"),
+                        concrete_operation_type(
+                            &operation.result,
+                            tcx,
+                            &associated,
+                            &arguments,
+                            &implementor,
+                        ),
                         format!(
-                            "match (try {}{}({})) {{ .Ok(baOk) => .Ok(baOk), .Err(baErr) => .Err(baErr) }}",
+                            "match (try {}{}({})) {{ .Ok(baOk) => .Ok(baOk), .Err(baErr) => .Err(baErr.value) }}",
                             function.name,
                             instantiation,
                             forward.join(", ")

@@ -173,23 +173,19 @@ pub fn cow_str<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     let ty::Adt(def, args) = ty.kind() else {
         return false;
     };
-    matches!(
-        tcx.def_path_str(def.did()).as_str(),
-        "alloc::borrow::Cow" | "std::borrow::Cow"
-    ) && args.types().next().is_some_and(|inner| inner.is_str())
+    tcx.is_diagnostic_item(sym::Cow, def.did())
+        && args.types().next().is_some_and(|inner| inner.is_str())
 }
 
 pub fn cow_byte_slice<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
     let ty::Adt(def, args) = ty.kind() else {
         return false;
     };
-    matches!(
-        tcx.def_path_str(def.did()).as_str(),
-        "alloc::borrow::Cow" | "std::borrow::Cow"
-    ) && args
-        .types()
-        .next()
-        .is_some_and(|inner| matches!(inner.kind(), ty::Slice(element) if *element == tcx.types.u8))
+    tcx.is_diagnostic_item(sym::Cow, def.did())
+        && args
+            .types()
+            .next()
+            .is_some_and(|inner| matches!(inner.kind(), ty::Slice(element) if *element == tcx.types.u8))
 }
 
 // Valid Rust executions only construct nonzero values of these transparent
@@ -272,6 +268,8 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 pub struct Types<'tcx> {
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub io_error_used: std::cell::Cell<bool>,
+    pub cow_str_used: std::cell::Cell<bool>,
+    pub cow_bytes_used: std::cell::Cell<bool>,
     pub ordering_used: std::cell::Cell<bool>,
     pub helpers: RefCell<BTreeSet<&'static str>>,
     // Associated types declared as parameters of the current function.
@@ -938,13 +936,13 @@ impl<'tcx> Types<'tcx> {
         if wide_int(ty) {
             return Ok("(u64, u64)".into());
         }
-        // A Result whose error type leaves the concrete world is Blood's own
-        // std.Result value; the fail-channel representation only exists for
-        // concrete errors in return position.
+        // A stored Result is always Blood's own std.Result value, whatever
+        // the error type: every producer (a value-mode callee, a channel
+        // capture or a value constructor) yields that shape, so a uniform
+        // representation keeps locals, fields and parameters consistent
+        // across specializations. The fail-channel representation only
+        // exists for concrete errors in return position and never stores.
         if let Some((value, error)) = result_parts(tcx, ty) {
-            if !self.error_needs_value(error) {
-                return Err("stored Result".into());
-            }
             return Ok(format!(
                 "std.Result<{}, {}>",
                 self.blood(value)?,
@@ -955,10 +953,12 @@ impl<'tcx> Types<'tcx> {
             return self.blood(inner);
         }
         if cow_str(tcx, ty) {
-            return Ok("str".into());
+            self.cow_str_used.set(true);
+            return Ok("BaCowStr".into());
         }
         if cow_byte_slice(tcx, ty) {
-            return Ok("Vec<u8>".into());
+            self.cow_bytes_used.set(true);
+            return Ok("BaCowBytes".into());
         }
         match *ty.kind() {
             ty::Bool => Ok("bool".into()),

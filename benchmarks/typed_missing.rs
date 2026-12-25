@@ -1571,13 +1571,13 @@ fn json_plain_error_is(e: Error, code: u8, line: u64, column: u64) -> bool {
     }
     line_ok && column_ok && code_ok
 }
-fn json_result_error(position: Position, code: u8) -> BaError0 {
+fn json_result_error(position: Position, code: u8) -> Error {
     if code == 0 {
-        BaError0 { value: error__Error_syntax(ErrorCode.EofWhileParsingString, position.line, position.column) }
+        error__Error_syntax(ErrorCode.EofWhileParsingString, position.line, position.column)
     } else if code == 1 {
-        BaError0 { value: error__Error_syntax(ErrorCode.InvalidEscape, position.line, position.column) }
+        error__Error_syntax(ErrorCode.InvalidEscape, position.line, position.column)
     } else {
-        BaError0 { value: error__Error_syntax(ErrorCode.ControlCharacterWhileParsingString, position.line, position.column) }
+        error__Error_syntax(ErrorCode.ControlCharacterWhileParsingString, position.line, position.column)
     }
 }
 fn json_hex_value(ch: u8) -> u16 {
@@ -1586,7 +1586,7 @@ fn json_hex_value(ch: u8) -> u16 {
     else if ch >= 97 && ch <= 102 { ((ch - 97) + 10).to_u16() }
     else { 65535u16 }
 }
-fn json_slice_decode_hex(mut arg0: MissingSliceRead) -> std.Result<u16, BaError0> {
+fn json_slice_decode_hex(mut arg0: MissingSliceRead) -> std.Result<u16, Error> {
     if (arg0.index + 4) <= arg0.len {
         let a = arg0.data[arg0.index]
         let b = arg0.data[arg0.index + 1]
@@ -1598,72 +1598,72 @@ fn json_slice_decode_hex(mut arg0: MissingSliceRead) -> std.Result<u16, BaError0
         let cv = json_hex_value(c)
         let dv = json_hex_value(d)
         if av == 65535u16 || bv == 65535u16 || cv == 65535u16 || dv == 65535u16 {
-            std.Result<u16, BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 1))
+            std.Result<u16, Error>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 1))
         } else {
-            std.Result<u16, BaError0>.Ok((((av * 16) + bv) * 256) + ((cv * 16) + dv))
+            std.Result<u16, Error>.Ok((((av * 16) + bv) * 256) + ((cv * 16) + dv))
         }
     } else {
         arg0.index = arg0.len
-        std.Result<u16, BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 0))
+        std.Result<u16, Error>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 0))
     }
 }
-fn json_slice_ignore_escape(mut arg0: MissingSliceRead) -> std.Result<(), BaError0> {
+fn json_slice_ignore_escape(mut arg0: MissingSliceRead) -> std.Result<(), Error> {
     if arg0.index >= arg0.len {
-        return std.Result<(), BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 0))
+        return std.Result<(), Error>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 0))
     }
     let ch = arg0.data[arg0.index]
     arg0.index = arg0.index + 1
     if ch == 34 || ch == 92 || ch == 47 || ch == 98 || ch == 102 || ch == 110 || ch == 114 || ch == 116 {
-        std.Result<(), BaError0>.Ok(())
+        std.Result<(), Error>.Ok(())
     } else if ch == 117 {
         match json_slice_decode_hex(mut arg0) {
-            .Ok(_) => std.Result<(), BaError0>.Ok(()),
-            .Err(e) => std.Result<(), BaError0>.Err(e),
+            .Ok(_) => std.Result<(), Error>.Ok(()),
+            .Err(e) => std.Result<(), Error>.Err(e),
         }
     } else {
-        std.Result<(), BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 1))
+        std.Result<(), Error>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 1))
     }
 }
-fn json_slice_ignore_str(mut arg0: MissingSliceRead) -> std.Result<(), BaError0> {
+fn json_slice_ignore_str(mut arg0: MissingSliceRead) -> std.Result<(), Error> {
     while true {
         while arg0.index < arg0.len {
             let ch = arg0.data[arg0.index]
             if ch == 34 {
                 arg0.index = arg0.index + 1
-                return std.Result<(), BaError0>.Ok(())
+                return std.Result<(), Error>.Ok(())
             }
             if ch == 92 {
                 arg0.index = arg0.index + 1
                 match json_slice_ignore_escape(mut arg0) {
                     .Ok(_) => (),
-                    .Err(e) => return std.Result<(), BaError0>.Err(e),
+                    .Err(e) => return std.Result<(), Error>.Err(e),
                 }
             } else if ch < 32 {
-                return std.Result<(), BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 2))
+                return std.Result<(), Error>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 2))
             } else {
                 arg0.index = arg0.index + 1
             }
         }
-        return std.Result<(), BaError0>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 0))
+        return std.Result<(), Error>.Err(json_result_error(json_position(arg0.data, arg0.len, arg0.index), 0))
     }
-    std.Result<(), BaError0>.Ok(())
+    std.Result<(), Error>.Ok(())
 }
 impl BaTrait_read_Read for MissingSliceRead {
     fn byte_offset(arg0: Self) -> u64 { arg0.index }
-    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, BaError0> { json_slice_decode_hex(mut arg0) }
+    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> { json_slice_decode_hex(mut arg0) }
     fn discard(mut arg0: Self) -> () { arg0.index = arg0.index + 1 }
-    fn ignore_str(mut arg0: Self) -> std.Result<(), BaError0> { json_slice_ignore_str(mut arg0) }
-    fn next(mut arg0: Self) -> std.Result<Option<u8>, BaError0> { if arg0.index < arg0.len {
+    fn ignore_str(mut arg0: Self) -> std.Result<(), Error> { json_slice_ignore_str(mut arg0) }
+    fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> { if arg0.index < arg0.len {
             let ch = arg0.data[arg0.index]
             arg0.index = arg0.index + 1
-            std.Result<Option<u8>, BaError0>.Ok(Option<u8>.Some(ch))
+            std.Result<Option<u8>, Error>.Ok(Option<u8>.Some(ch))
         } else {
-            std.Result<Option<u8>, BaError0>.Ok(Option<u8>.None)
+            std.Result<Option<u8>, Error>.Ok(Option<u8>.None)
         } }
-    fn peek(mut arg0: Self) -> std.Result<Option<u8>, BaError0> { if arg0.index < arg0.len {
-            std.Result<Option<u8>, BaError0>.Ok(Option<u8>.Some(arg0.data[arg0.index]))
+    fn peek(mut arg0: Self) -> std.Result<Option<u8>, Error> { if arg0.index < arg0.len {
+            std.Result<Option<u8>, Error>.Ok(Option<u8>.Some(arg0.data[arg0.index]))
         } else {
-            std.Result<Option<u8>, BaError0>.Ok(Option<u8>.None)
+            std.Result<Option<u8>, Error>.Ok(Option<u8>.None)
         } }
     fn peek_position(arg0: Self) -> Position {
         let index: u64 = if (arg0.index + 1) < arg0.len { arg0.index + 1 } else { arg0.len }
@@ -1676,17 +1676,17 @@ impl BaTrait_read_Read for MissingSliceRead {
 }
 impl BaTrait_read_Read for MissingStrRead {
     fn byte_offset(arg0: Self) -> u64 { arg0.delegate.index }
-    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, BaError0> {
+    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {
         let result = json_slice_decode_hex(mut arg0.delegate)
         match result {
-            .Ok(v) => std.Result<u16, BaError0>.Ok(v),
-            .Err(e) => std.Result<u16, BaError0>.Err(e),
+            .Ok(v) => std.Result<u16, Error>.Ok(v),
+            .Err(e) => std.Result<u16, Error>.Err(e),
         }
     }
     fn discard(mut arg0: Self) -> () { arg0.delegate.index = arg0.delegate.index + 1 }
-    fn ignore_str(mut arg0: Self) -> std.Result<(), BaError0> { json_slice_ignore_str(mut arg0.delegate) }
-    fn next(mut arg0: Self) -> std.Result<Option<u8>, BaError0> { BaTrait_read_Read.next(mut arg0.delegate) }
-    fn peek(mut arg0: Self) -> std.Result<Option<u8>, BaError0> { BaTrait_read_Read.peek(mut arg0.delegate) }
+    fn ignore_str(mut arg0: Self) -> std.Result<(), Error> { json_slice_ignore_str(mut arg0.delegate) }
+    fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> { BaTrait_read_Read.next(mut arg0.delegate) }
+    fn peek(mut arg0: Self) -> std.Result<Option<u8>, Error> { BaTrait_read_Read.peek(mut arg0.delegate) }
     fn peek_position(arg0: Self) -> Position {
         let index: u64 = if (arg0.delegate.index + 1) < arg0.delegate.len { arg0.delegate.index + 1 } else { arg0.delegate.len }
         json_position(arg0.delegate.data, arg0.delegate.len, index)

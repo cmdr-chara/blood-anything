@@ -69,7 +69,6 @@ pub fn triple_default(x: u32) -> u32 {
 pub fn size_check() -> usize {
     std::mem::size_of::<u32>() + std::mem::size_of::<i64>() + std::mem::size_of::<u8>()
 }
-// Negative cases: must stay TODO.
 pub fn stored_unwrap(x: u32) -> u32 {
     let r: Result<u32, u32> = fallible(x);
     let held = r;
@@ -93,6 +92,8 @@ pub fn sizeof_string() -> usize {
         )
         verified = set(report.get("verified_symbols", []))
         for name in [
+            "stored_unwrap",
+            "noncopy_unwrap",
             "unwrap_call",
             "expect_call",
             "expect_lit",
@@ -104,8 +105,9 @@ pub fn sizeof_string() -> usize {
         todos = {name: functions[name].get("todo") for name in functions}
         # usize is outside the direct verification ABI but must still translate.
         self.assertIsNone(todos["size_check"])
-        # Non-Copy payload unwrap must stay blocked: Vec is not Copy.
-        self.assertIsNotNone(todos["noncopy_unwrap"])
+        # Stored and non-Copy payload Results now lower through capture/clone.
+        self.assertIsNone(todos["stored_unwrap"])
+        self.assertIsNone(todos["noncopy_unwrap"])
 
     def test_swap_negative_same_place(self):
         source = self.root / "neg.rs"

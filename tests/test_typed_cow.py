@@ -74,11 +74,12 @@ pub fn run(n: u32) -> u32 {
         ]:
             self.assertIsNone(items[name]["todo"], name)
         blood = (self.root / "port" / "module.blood").read_text() + (self.root / "port" / "port.blood").read_text()
-        self.assertIn("struct Key { key: str }", blood)
-        self.assertNotIn("Borrowed {", blood)
-        self.assertNotIn("Owned {", blood)
+        self.assertIn("struct Key { key: BaCowStr }", blood)
+        self.assertIn("Borrowed {", blood)
+        self.assertIn("Owned {", blood)
+        self.assertIn("baCowStrRead((x.key).clone()) == \"true\"", blood)
 
-    def test_observable_cow_variant_remains_todo(self):
+    def test_observable_cow_variant_translates(self):
         source = self.root / "cow_negative.rs"
         source.write_text("""
 use std::borrow::Cow;
@@ -93,12 +94,13 @@ fn byte_owned(x: Vec<u8>) -> Cow<'static, [u8]> { Cow::Owned(x) }
 pub fn run(n: u32) -> u32 { n }
 """)
         report, items = self.translate(source, self.root / "port")
-        self.assertEqual(items["variant"]["todo"], "observable Cow variant")
-        self.assertEqual(items["variant_bytes"]["todo"], "observable Cow variant")
-        self.assertEqual(items["identity"]["todo"], "observable Cow variant")
-        self.assertEqual(items["byte_owned"]["todo"], "observable Cow variant")
-        self.assertIsNone(items["run"]["todo"])
-        self.assertEqual(report["translated"], 1)
+        for name in ["variant", "variant_bytes", "identity", "byte_owned", "run"]:
+            self.assertIsNone(items[name]["todo"], name)
+        self.assertEqual(report["translated"], 5)
+        self.assertEqual(report["blocked"], 0)
+        blood = "".join(p.read_text() for p in (self.root / "port").glob("*.blood") if p.is_file())
+        self.assertIn(".Borrowed {", blood)
+        self.assertIn("baCowStrIntoOwned", blood)
 
 
 if __name__ == "__main__":

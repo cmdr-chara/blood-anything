@@ -1152,11 +1152,11 @@ macro_rules! deserialize {
 pub fn json() {
     println!("@derive(Copy)\npub struct Trace {{ reject: bool }}");
     println!("@derive(Copy)\npub struct Seen {{ kind: u8, bits: u64 }}");
-    println!("fn traced(t: Trace, kind: u8, bits: u64) -> std.Result<Seen, BaError0> {{");
+    println!("fn traced(t: Trace, kind: u8, bits: u64) -> std.Result<Seen, Error> {{");
     println!(
-        "    if t.reject {{ std.Result<Seen, BaError0>.Err(BaError0 {{ value: error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2) }}) }}"
+        "    if t.reject {{ std.Result<Seen, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 7, 2)) }}"
     );
-    println!("    else {{ std.Result<Seen, BaError0>.Ok(Seen {{ kind: kind, bits: bits }}) }}\n}}");
+    println!("    else {{ std.Result<Seen, Error>.Ok(Seen {{ kind: kind, bits: bits }}) }}\n}}");
     println!("impl BaTrait_serde_de_Visitor<Seen> for Trace {{");
     for (name, arg, kind, bits) in [
         ("f64", ", arg1: f64", 3, "arg1.to_bits()"),
@@ -1168,9 +1168,11 @@ pub fn json() {
         ),
         ("u64", ", arg1: u64", 1, "arg1"),
         ("unit", "", 4, "0"),
+        ("borrowed_str", ", arg1: str", 5, "arg1.len()"),
+        ("string", ", move arg1: str", 6, "arg1.len()"),
     ] {
         println!(
-            "    fn visit_{name}_error__Error(move arg0: Self{arg}) -> std.Result<Seen, BaError0> {{ traced(arg0, {kind}, {bits}) }}"
+            "    fn visit_{name}_error__Error(move arg0: Self{arg}) -> std.Result<Seen, Error> {{ traced(arg0, {kind}, {bits}) }}"
         );
     }
     println!("}}");

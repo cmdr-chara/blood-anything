@@ -235,8 +235,28 @@ CASES = {
         "error effects and literals",
     ),
     "vresult_probe.rs": (
-        ["observe_rl2", "observe_direct", "observe_rl2_fx", "observe_chain", "observe_chain_fx"],
+        ["observe_transpose", "observe_rl2", "observe_direct", "observe_rl2_fx", "observe_chain", "observe_chain_fx"],
         "Result as value: parameter and associated error types, witness dispatch",
+    ),
+    "vmethod_probe.rs": (
+        ["probe_isok", "probe_iserr", "probe_ok", "probe_err", "probe_unwrap", "stored_concrete"],
+        "Result methods is_ok/is_err/ok/err/unwrap on value-world results through instances",
+    ),
+    "cow_probe.rs": (
+        ["probe_match", "probe_is_borrowed", "probe_into_owned", "probe_deref", "probe_eq", "probe_clone", "probe_from", "probe_fx"],
+        "variant-preserving Cow: match/is_borrowed/into_owned/deref/eq/clone/From",
+    ),
+    "bytestr_probe.rs": (
+        ["probe_direct", "probe_branches", "probe_nonutf8", "probe_empty", "probe_cast", "probe_local", "probe_fx"],
+        "byte-string literals: direct/branching lengths/non-UTF8/empty/cast/local/effects",
+    ),
+    "stored_result_probe.rs": (
+        ["probe_store_rewrap", "probe_store_pass", "probe_store_return", "probe_effectful"],
+        "concrete Result stored in locals: rewrap/pass/return across the worlds",
+    ),
+    "bytestr_negprobe.rs": (
+        ["probe_user_as_slice", "probe_index_panic"],
+        "user inherent as_slice not intercepted; byte-string indexing in range",
     ),
     "chain_probe.rs": (
         ["observe", "observe_mixed", "chained_literal", "observe_fx", "observe_lit", "observe_try", "observe_try_lit"],
@@ -375,8 +395,9 @@ test "veb insert out of range" {
 
     def test_vresult_negative_probes_stay_todo(self):
         # A trait type parameter as the error type cannot thread through the
-        # witness machinery (associated types only); a concrete-error Result
-        # stored in a local has no value representation in channel world.
+        # witness machinery (associated types only). Concrete-error stored
+        # Results are values under the uniform representation and verify in
+        # the positive probes.
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         output = Path(tmp.name) / "neg"
@@ -388,7 +409,7 @@ test "veb insert out of range" {
         self.assertEqual(result.returncode, 0, result.stderr[-400:])
         report = json.loads((output / "translation.json").read_text())
         by_name = {f["name"]: f for f in report["functions"]}
-        for name in ("chain_param", "stored_concrete"):
+        for name in ("chain_param",):
             self.assertIn(name, by_name)
             self.assertTrue(by_name[name].get("todo"), f"{name} must stay TODO")
 

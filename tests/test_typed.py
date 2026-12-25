@@ -1013,15 +1013,15 @@ pub struct Sum { base: u64 }
 pub struct Name { tag: i32 }
 impl BaTrait_Visit<u64> for Sum {
     fn plain(arg0: Self, arg1: i32) -> i32 { arg1 * 2 }
-    fn small_Fault(move arg0: Self, arg1: u64) -> std.Result<u64, BaError0> {
-        if arg1 == 3 { std.Result<u64, BaError0>.Err(BaError0 { value: Fault { code: 3 } }) } else { std.Result<u64, BaError0>.Ok(arg0.base + arg1) }
+    fn small_Fault(move arg0: Self, arg1: u64) -> std.Result<u64, Fault> {
+        if arg1 == 3 { std.Result<u64, Fault>.Err(Fault { code: 3 }) } else { std.Result<u64, Fault>.Ok(arg0.base + arg1) }
     }
-    fn text_Fault(move arg0: Self, arg1: str) -> std.Result<u64, BaError0> { std.Result<u64, BaError0>.Ok(arg1.len()) }
+    fn text_Fault(move arg0: Self, arg1: str) -> std.Result<u64, Fault> { std.Result<u64, Fault>.Ok(arg1.len()) }
 }
 impl BaTrait_Visit<str> for Name {
     fn plain(arg0: Self, arg1: i32) -> i32 { arg0.tag }
-    fn small_Fault(move arg0: Self, arg1: u64) -> std.Result<str, BaError0> { std.Result<str, BaError0>.Ok("n") }
-    fn text_Fault(move arg0: Self, arg1: str) -> std.Result<str, BaError0> { std.Result<str, BaError0>.Ok(arg1.clone()) }
+    fn small_Fault(move arg0: Self, arg1: u64) -> std.Result<str, Fault> { std.Result<str, Fault>.Ok("n") }
+    fn text_Fault(move arg0: Self, arg1: str) -> std.Result<str, Fault> { std.Result<str, Fault>.Ok(arg1.clone()) }
 }
 fn number(r: std.Result<u64, BaError0>) -> i32 { match r { .Ok(v) => v.to_i32(), .Err(e) => 0 - e.value.code } }
 test "associated types" {

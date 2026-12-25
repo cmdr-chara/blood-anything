@@ -1123,6 +1123,14 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // A Result whose error type depends on type parameters or borrows is a
     // real Blood std.Result value, not a fail-channel capture.
+    // The channel error type of the enclosing function, region-erased for
+    // comparison with constructed error types.
+    pub(super) fn channel_error_ty(&self) -> Option<Ty<'tcx>> {
+        let output = normalized_signature(self.tcx, self.key).ok()?.output();
+        let (_, error) = result_parts(self.tcx, output)?;
+        Some(self.tcx.erase_and_anonymize_regions(error))
+    }
+
     pub(super) fn value_result_ty(&self, ty: Ty<'tcx>) -> bool {
         let Some((_, error)) = result_parts(self.tcx, ty) else {
             return false;
@@ -1196,14 +1204,38 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.expr(expr);
         }
         if !matches!(expr.kind, E::Call(..) | E::MethodCall(..)) {
-            if self.program.functions[&self.key].error_value {
-                return self.expr(expr);
-            }
-            return Err("stored Result".into());
+            // Every stored Result is std.Result-shaped regardless of the
+            // error type or the enclosing mode: the representation is
+            // uniform, so locals, parameters, fields and bindings all pass
+            // through as the values they already are.
+            return self.expr(expr);
         }
         let start = self.calls.len();
         let code = self.expr(expr)?;
-        self.capture_invocation(start, code)
+        let captured = self.capture_invocation(start, code)?;
+        if !captured.starts_with("(try ") {
+            return Ok(captured);
+        }
+        // Normalize the capture into a plain std.Result value: the channel
+        // payload rides inside the nominal wrapper, while every value-world
+        // producer yields the raw error. Unwrapping here makes the two
+        // representations indistinguishable downstream, so observers never
+        // need to know which world produced the value. The typed local pins
+        // the constructor owner for the checker.
+        let result_ty = self.ty(self.check.expr_ty(expr))?;
+        self.normalize_capture(captured, result_ty)
+    }
+
+    fn normalize_capture(&mut self, captured: String, result_ty: String) -> Code {
+        let held = self.unique_local("baCap".into());
+        let ok = self.unique_local("baCapOk".into());
+        let err = self.unique_local("baCapErr".into());
+        Ok(block(&[
+            format!(
+                "let {held}: {result_ty} = (match {captured} {{ .Ok({ok}) => .Ok({ok}), .Err({err}) => .Err({err}.value) }})"
+            ),
+            held,
+        ]))
     }
 
     fn capture_invocation(&mut self, start: usize, code: String) -> Code {
@@ -1260,6 +1292,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             // the arguments still propagate to the enclosing function.
             if capture {
                 call = self.capture_invocation(start, call)?;
+                if call.starts_with("(try ") {
+                    let output = normalized_signature(self.tcx, Key::original(target))?.output();
+                    let result_ty = self.ty(output)?;
+                    call = self.normalize_capture(call, result_ty)?;
+                }
             }
             let effects = &self.program.functions[&Key::original(target)].effects;
             if mutable {
@@ -1391,6 +1428,53 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Display text of a custom error is exactly its payload's text, so
         // string payloads are exact; other error payloads stay TODO until
         // their own Display is translated.
+        if !id.is_local() {
+            let id = if tcx.trait_of_assoc(id).is_some() {
+                self.resolved(id, generic_args.skip_binder()).0
+            } else {
+                id
+            };
+            let sig_output = tcx
+                .fn_sig(id)
+                .skip_binder()
+                .output()
+                .skip_binder()
+                .peel_refs();
+            let cow_output = tcx
+                .impl_of_assoc(id)
+                .map(|imp| tcx.type_of(imp).skip_binder().peel_refs())
+                .filter(|self_ty| crate::types::cow_str(tcx, *self_ty) || crate::types::cow_byte_slice(tcx, *self_ty))
+                .unwrap_or(sig_output);
+            if tcx.item_name(id).as_str() == "from"
+                && args.len() == 1
+                && tcx.def_kind(id) == crate::hir::def::DefKind::AssocFn
+                && crate::types::cow_str(tcx, cow_output)
+            {
+                let arg_ty = self.check.expr_ty(&args[0]).peel_refs();
+                let variant = if arg_ty.is_str() {
+                    "Borrowed"
+                } else if arg_ty
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
+                {
+                    "Owned"
+                } else {
+                    return Err("cow conversion source".into());
+                };
+                let value = self.expr(&args[0])?;
+                return Ok(format!("BaCowStr.{variant} {{ field0: ({value}).clone() }}"));
+            }
+            if tcx.item_name(id).as_str() == "from"
+                && args.len() == 1
+                && tcx.def_kind(id) == crate::hir::def::DefKind::AssocFn
+                && crate::types::cow_byte_slice(tcx, cow_output)
+            {
+                let arg_ty = self.check.expr_ty(&args[0]);
+                let variant = if arg_ty.is_ref() { "Borrowed" } else { "Owned" };
+                let value = self.expr(&args[0])?;
+                return Ok(format!("BaCowBytes.{variant} {{ field0: ({value}).clone() }}"));
+            }
+        }
         if !id.is_local() {
             let io_impl = tcx.def_kind(id) == crate::hir::def::DefKind::AssocFn
                 && tcx
@@ -1921,14 +2005,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             let parent = tcx.parent(id);
             if let [arg] = args {
                 if crate::types::cow_str(tcx, self.check.expr_ty(e)) {
-                    return self.value(arg);
+                    let variant = tcx.item_name(parent);
+                    let value = self.expr(arg)?;
+                    return Ok(format!("BaCowStr.{variant} {{ field0: ({value}).clone() }}"));
                 }
                 if crate::types::cow_byte_slice(tcx, self.check.expr_ty(e)) {
+                    let variant = tcx.item_name(parent);
                     let value = self.value(arg)?;
-                    return if tcx.item_name(parent).as_str() == "Borrowed" {
-                        Ok(format!("(({value})[..]).to_vec()"))
+                    return if variant.as_str() == "Borrowed" {
+                        Ok(format!("BaCowBytes.Borrowed {{ field0: (({value})[..]).to_vec() }}"))
                     } else {
-                        Ok(value)
+                        Ok(format!("BaCowBytes.Owned {{ field0: {value} }}"))
                     };
                 }
                 if tcx.is_lang_item(parent, LangItem::ResultOk) {
@@ -1939,7 +2026,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                         || self.program.functions[&self.key].error_value
                     {
                         let mut value = self.expr(arg)?;
-                        if self.program.types.text_snapshot(self.check.expr_ty(arg)) {
+                        if self.program.types.text_snapshot(self.check.expr_ty(arg))
+                            || (!self.check.expr_ty(arg).has_param()
+                                && !self.program.types.is_copy(self.check.expr_ty(arg)))
+                        {
+                            value = format!("({value}).clone()");
+                        }
+                        return Ok(format!(".Ok({value})"));
+                    }
+                    // A constructed Result whose error type is not the
+                    // function's own channel error can only be a value: Rust
+                    // would reject it in return position. The representation
+                    // is uniform, so build the std.Result constructor.
+                    let constructed = result_parts(tcx, self.check.expr_ty(e))
+                        .map(|pair| tcx.erase_and_anonymize_regions(pair.1));
+                    let own = self.channel_error_ty();
+                    if constructed.is_some() && constructed != own {
+                        let mut value = self.expr(arg)?;
+                        if self.program.types.text_snapshot(self.check.expr_ty(arg))
+                            || (!self.check.expr_ty(arg).has_param()
+                                && !self.program.types.is_copy(self.check.expr_ty(arg)))
+                        {
                             value = format!("({value}).clone()");
                         }
                         return Ok(format!(".Ok({value})"));
@@ -1948,12 +2055,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if tcx.is_lang_item(parent, LangItem::ResultErr) {
                     let mut value = self.expr(arg)?;
-                    if self.program.types.text_snapshot(self.check.expr_ty(arg)) {
+                    if self.program.types.text_snapshot(self.check.expr_ty(arg))
+                        || (!self.check.expr_ty(arg).has_param()
+                            && !self.program.types.is_copy(self.check.expr_ty(arg)))
+                    {
                         value = format!("({value}).clone()");
                     }
                     if self.value_result_ty(self.check.expr_ty(e))
                         || self.program.functions[&self.key].error_value
                     {
+                        return Ok(format!(".Err({value})"));
+                    }
+                    let constructed = result_parts(tcx, self.check.expr_ty(e))
+                        .map(|pair| tcx.erase_and_anonymize_regions(pair.1));
+                    let own = self.channel_error_ty();
+                    // When the enclosing function has no error channel at
+                    // all, every constructed Err is necessarily a value.
+                    if constructed.is_some() && (own.is_none() || constructed != own) {
                         return Ok(format!(".Err({value})"));
                     }
                     let wrapper = self.program.functions[&self.key]
@@ -3173,7 +3291,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             handles_error: false,
             origins: vec![None],
         });
-        let conversion = format!("{name}({failed}.value)");
+        let conversion = format!("{name}({failed})");
         Ok(Some(crate::lower::block(&[
             format!("let {cap} = {captured}"),
             format!(
@@ -3430,7 +3548,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // failure arm: binding each result to its own local keeps effects
         // single and ordered even when a closure reads the payload twice.
         let mut arm_lines: Vec<String> = Vec::new();
-        let mut operand = format!("{failed}.value");
+        let mut operand = failed.clone();
         let mut last = operand.clone();
         let mut inline: Option<String> = None;
         for (depth, (conversion, converted_ty)) in conversions.iter().enumerate() {
@@ -3502,6 +3620,54 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        // <[T; N]>::as_slice views the array as a slice: the annotated
+        // binding performs blood's array-to-slice coercion once.
+        if name == "as_slice"
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                matches!(
+                    tcx.type_of(imp).skip_binder().peel_refs().kind(),
+                    ty::Array(..)
+                )
+            })
+        {
+            let recv = self.expr(receiver)?;
+            let view = self.ty(self.check.expr_ty(e).peel_refs())?;
+            return Ok(format!("{{ let baAsSlice: {view} = {recv}; baAsSlice }}"));
+        }
+        // Methods of str/String reached through Cow auto-deref read the
+        // payload out of the variant-preserving representation.
+        if !matches!(name, "into_owned" | "len" | "is_empty" | "is_borrowed" | "is_owned" | "to_mut" | "clone") {
+            let recv_ty = self.check.expr_ty(receiver).peel_refs();
+            let cow = if crate::types::cow_str(tcx, recv_ty) {
+                Some("baCowStrRead")
+            } else if crate::types::cow_byte_slice(tcx, recv_ty) {
+                Some("baCowBytesRead")
+            } else {
+                None
+            };
+            if let Some(reader) = cow {
+                let on_text = tcx.impl_of_assoc(id).is_some_and(|imp| {
+                    let self_ty = tcx.type_of(imp).skip_binder().peel_refs();
+                    self_ty.is_str()
+                        || self_ty
+                            .ty_adt_def()
+                            .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
+                }) || tcx.trait_of_assoc(id).is_some_and(|tr| {
+                    tcx.item_name(tr).as_str().is_empty()
+                });
+                if on_text {
+                    let recv = self.expr(receiver)?;
+                    let mut passed = Vec::new();
+                    for arg in args {
+                        passed.push(self.expr(arg)?);
+                    }
+                    return Ok(format!(
+                        "{reader}(({recv}).clone()).{name}({})",
+                        passed.join(", ")
+                    ));
+                }
+            }
+        }
         if name == "to_vec"
             && args.is_empty()
             && let Some((key, _)) = self.array_chunks_local(receiver)
@@ -3588,14 +3754,37 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if args.is_empty()
-            && (crate::types::cow_str(tcx, self.check.expr_ty(receiver).peel_refs())
-                || crate::types::cow_byte_slice(tcx, self.check.expr_ty(receiver).peel_refs()))
+            && crate::types::cow_str(tcx, self.check.expr_ty(receiver).peel_refs())
         {
             if name == "into_owned" {
-                return self.value(receiver);
+                let recv = self.expr(receiver)?;
+                return Ok(format!("baCowStrIntoOwned(move {recv})"));
             }
             if name == "len" {
-                return Ok(format!("({}).len()", self.expr(receiver)?));
+                let recv = self.expr(receiver)?;
+                return Ok(format!("baCowStrRead(({recv}).clone()).len()"));
+            }
+            if name == "is_borrowed" {
+                self.program.functions[&self.key].cow_observed.set(true);
+                let recv = self.expr(receiver)?;
+                return Ok(format!("baCowStrIsBorrowed(({recv}).clone())"));
+            }
+            if name == "is_owned" {
+                self.program.functions[&self.key].cow_observed.set(true);
+                let recv = self.expr(receiver)?;
+                return Ok(format!("baCowStrIsOwned(({recv}).clone())"));
+            }
+        }
+        if args.is_empty()
+            && crate::types::cow_byte_slice(tcx, self.check.expr_ty(receiver).peel_refs())
+        {
+            if name == "into_owned" {
+                let recv = self.expr(receiver)?;
+                return Ok(format!("baCowBytesIntoOwned(move {recv})"));
+            }
+            if name == "len" {
+                let recv = self.expr(receiver)?;
+                return Ok(format!("baCowBytesRead(({recv}).clone()).len()"));
             }
         }
         if let Some(buf) = self.fmt_buffer()
@@ -4022,7 +4211,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let value = self.unique_local(format!("baValue{suffix}"));
             let failed = self.unique_local(format!("baError{suffix}"));
             let mut lines = vec![format!("let {subject} = {captured}")];
-            let body = self.closure(callback, &[&format!("{failed}.value")], &mut lines)?;
+            let body = self.closure(callback, &[&failed], &mut lines)?;
             lines.push(format!(
                 "match {subject} {{ .Ok({value}) => {value}, .Err({failed}) => {body} }}"
             ));
@@ -4201,11 +4390,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "err" && args.is_empty() && result_parts(tcx, ty).is_some() {
             let captured = self.capture_result(receiver)?;
             let option = self.ty(self.check.expr_ty(e))?;
-            let payload = if self.expr_is_value_result(receiver) {
-                "baErr"
-            } else {
-                "baErr.value"
-            };
+            // Captures are normalized at production: the payload is the
+            // raw error value in both worlds.
+            let payload = "baErr";
             return Ok(format!(
                 "(match {captured} {{ .Ok(_) => {option}.None, .Err(baErr) => {option}.Some({payload}) }})"
             ));

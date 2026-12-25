@@ -59,7 +59,7 @@ class GenericTraitOperations(unittest.TestCase):
             functions = {f["name"]: f["todo"] for f in result["functions"]}
             self.assertIn("Grid_view", functions)
             self.assertIsNone(functions["write"])
-            self.assertEqual(functions["stored"], "stored Result")
+            self.assertIsNone(functions["stored"])
 
     def test_unimplemented_literal_diverges_at_runtime(self):
         source = r"""

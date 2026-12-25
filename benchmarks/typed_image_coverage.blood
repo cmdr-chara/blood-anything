@@ -1,0 +1,16 @@
+test "pnm magic constants per subtype" {
+    let m1 = codecs__pnm__header__PnmSubtype_magic_constant(PnmSubtype.Bitmap { field0: SampleEncoding.Ascii })
+    assert m1[0] == 80 && m1[1] == 49
+    let m2 = codecs__pnm__header__PnmSubtype_magic_constant(PnmSubtype.Graymap { field0: SampleEncoding.Ascii })
+    assert m2[0] == 80 && m2[1] == 50
+    let m3 = codecs__pnm__header__PnmSubtype_magic_constant(PnmSubtype.Pixmap { field0: SampleEncoding.Ascii })
+    assert m3[0] == 80 && m3[1] == 51
+    let m4 = codecs__pnm__header__PnmSubtype_magic_constant(PnmSubtype.Bitmap { field0: SampleEncoding.Binary })
+    assert m4[0] == 80 && m4[1] == 52
+    let m5 = codecs__pnm__header__PnmSubtype_magic_constant(PnmSubtype.Graymap { field0: SampleEncoding.Binary })
+    assert m5[0] == 80 && m5[1] == 53
+    let m6 = codecs__pnm__header__PnmSubtype_magic_constant(PnmSubtype.Pixmap { field0: SampleEncoding.Binary })
+    assert m6[0] == 80 && m6[1] == 54
+    let m7 = codecs__pnm__header__PnmSubtype_magic_constant(PnmSubtype.ArbitraryMap)
+    assert m7[0] == 80 && m7[1] == 55
+}

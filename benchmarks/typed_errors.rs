@@ -516,7 +516,7 @@ pub mod image_errors {
 // fail on a chosen call observes the bytes, the call count and the error.
 mod writers {
     use image::error::{ImageError, ImageResult};
-    use serde_json::ser::{CharEscape, CompactFormatter, Formatter};
+    use serde_json::ser::{CharEscape, CompactFormatter, Formatter, PrettyFormatter};
     use std::io::{self, Read, Seek, SeekFrom, Write};
 
     #[derive(Clone, Copy)]
@@ -585,7 +585,7 @@ mod writers {
         let step = |wrapper: &str| {
             println!("        s.calls += 1");
             println!(
-                "        if s.calls == s.fail_at {{ return .Err({wrapper} {{ value: BaIoError {{ kind: .BrokenPipe, message: \"stop\" }} }}) }}"
+                "        if s.calls == s.fail_at {{ return .Err(BaIoError {{ kind: .BrokenPipe, message: \"stop\" }}) }}"
             );
         };
         if let Some((tr, wrapper)) = write {
@@ -653,11 +653,21 @@ mod writers {
     }
 
     pub fn json() {
-        blood_sink(Some(("BaTrait_core_io_Write", "BaError1")), None);
+        blood_sink(Some(("BaTrait_core_io_Write", "BaIoError")), None);
         println!("@derive(Copy)\nstruct Plain {{}}\nimpl BaTrait_ser_Formatter for Plain {{}}");
         println!("test \"JSON formatter writers\" {{\n    let fmt = Plain {{}}");
         let mut n = 0;
-        let mut emit = |fail: u64, call: String, run: &dyn Fn(&mut Sink) -> io::Result<()>| {
+        let mut chunk = 0;
+        let mut emit = |pre: &str, fail: u64, call: String, run: &dyn Fn(&mut Sink) -> io::Result<()>| {
+            // blood's resolver depth grows with every `let` in a block, so a
+            // single test cannot hold all the cases: chunk them.
+            if n > 0 && n % 12 == 0 {
+                chunk += 1;
+                println!("}}\ntest \"JSON formatter writers {chunk}\" {{\n    let fmt = Plain {{}}");
+            }
+            if !pre.is_empty() {
+                println!("{pre}");
+            }
             let mut sink = Sink::new(fail);
             let result = run(&mut sink).map(|()| 1).map_err(|e| text(&e));
             case(n, fail, &call, "1u64", "e.value.message", sink, result);
@@ -665,15 +675,17 @@ mod writers {
         };
         for fail in [0, 1] {
             for t in ["", "12.5e3", "h\u{e9}llo"] {
-                emit(fail, format!("write_number_str(mut fmt, $, {t:?})"), &|w| {
+                emit("", fail, format!("write_number_str(mut fmt, $, {t:?})"), &|w| {
                     CompactFormatter.write_number_str(w, t)
                 });
                 emit(
+                    "",
                     fail,
                     format!("write_raw_fragment(mut fmt, $, {t:?})"),
                     &|w| CompactFormatter.write_raw_fragment(w, t),
                 );
                 emit(
+                    "",
                     fail,
                     format!("write_string_fragment(mut fmt, $, {t:?})"),
                     &|w| CompactFormatter.write_string_fragment(w, t),
@@ -690,6 +702,7 @@ mod writers {
                 ("Tab", || CharEscape::Tab),
             ] {
                 emit(
+                    "",
                     fail,
                     format!("write_char_escape(mut fmt, $, CharEscape.{name})"),
                     &|w| CompactFormatter.write_char_escape(w, make()),
@@ -697,6 +710,7 @@ mod writers {
             }
             for b in [0u8, 9, 31, 127, 171, 255] {
                 emit(
+                    "",
                     fail,
                     format!(
                         "write_char_escape(mut fmt, $, CharEscape.AsciiControl {{ field0: {b} }})"
@@ -704,19 +718,85 @@ mod writers {
                     &|w| CompactFormatter.write_char_escape(w, CharEscape::AsciiControl(b)),
                 );
             }
-            emit(fail, "end_array_value(mut fmt, $)".into(), &|w| {
+            for first in [true, false] {
+                emit("", fail, format!("begin_array_value(mut fmt, $, {first})"), &|w| {
+                    CompactFormatter.begin_array_value(w, first)
+                });
+                emit("", fail, format!("begin_object_key(mut fmt, $, {first})"), &|w| {
+                    CompactFormatter.begin_object_key(w, first)
+                });
+            }
+            emit("", fail, "begin_object_value(mut fmt, $)".into(), &|w| {
+                CompactFormatter.begin_object_value(w)
+            });
+            emit("", fail, "end_array_value(mut fmt, $)".into(), &|w| {
                 CompactFormatter.end_array_value(w)
             });
-            emit(fail, "end_object_key(mut fmt, $)".into(), &|w| {
+            emit("", fail, "end_object_key(mut fmt, $)".into(), &|w| {
                 CompactFormatter.end_object_key(w)
             });
-            emit(fail, "end_object_value(mut fmt, $)".into(), &|w| {
+            emit("", fail, "end_object_value(mut fmt, $)".into(), &|w| {
                 CompactFormatter.end_object_value(w)
             });
+            emit("", fail, "write_null(mut fmt, $)".into(), &|w| {
+                CompactFormatter.write_null(w)
+            });
+            emit("", fail, "write_bool(mut fmt, $, true)".into(), &|w| {
+                CompactFormatter.write_bool(w, true)
+            });
+            emit("", fail, "write_bool(mut fmt, $, false)".into(), &|w| {
+                CompactFormatter.write_bool(w, false)
+            });
+            emit("", fail, "begin_string(mut fmt, $)".into(), &|w| {
+                CompactFormatter.begin_string(w)
+            });
+            emit("", fail, "end_string(mut fmt, $)".into(), &|w| {
+                CompactFormatter.end_string(w)
+            });
+            emit("", fail, "begin_array(mut fmt, $)".into(), &|w| {
+                CompactFormatter.begin_array(w)
+            });
+            emit("", fail, "end_array(mut fmt, $)".into(), &|w| {
+                CompactFormatter.end_array(w)
+            });
+            emit("", fail, "begin_object(mut fmt, $)".into(), &|w| {
+                CompactFormatter.begin_object(w)
+            });
+            emit("", fail, "end_object(mut fmt, $)".into(), &|w| {
+                CompactFormatter.end_object(w)
+            });
+        }
+        // PrettyFormatter bodies unlocked by byte-string literals: the
+        // oracle runs the same method on a fresh formatter per case.
+        for fail in [0, 1] {
+            let pretty_cases: Vec<(&str, String, Box<dyn Fn(&mut Sink) -> io::Result<()>>)> = vec![
+                ("begin_array", "".into(), Box::new(|w| PrettyFormatter::new().begin_array(w))),
+                ("begin_object", "".into(), Box::new(|w| PrettyFormatter::new().begin_object(w))),
+                ("begin_array_value", ", true".into(), Box::new(|w| PrettyFormatter::new().begin_array_value(w, true))),
+                ("begin_array_value", ", false".into(), Box::new(|w| PrettyFormatter::new().begin_array_value(w, false))),
+                ("begin_object_key", ", true".into(), Box::new(|w| PrettyFormatter::new().begin_object_key(w, true))),
+                ("begin_object_key", ", false".into(), Box::new(|w| PrettyFormatter::new().begin_object_key(w, false))),
+                ("begin_object_value", "".into(), Box::new(|w| PrettyFormatter::new().begin_object_value(w))),
+            ];
+            for (ctor, ctorname) in [("ser__PrettyFormatter__a__new()", "new"), ("ser__PrettyFormatter__a__default()", "default")] {
+                for (seq, (leaf, args, oracle)) in pretty_cases.iter().enumerate() {
+                    // try only covers the outermost call, so the formatter
+                    // is constructed in a local ahead of the case lines. The
+                    // slot is unique per case: shadowed names deepen blood's
+                    // resolution chain past its limit.
+                    let slot = format!("pf_{leaf}_{ctorname}_{fail}_{seq}");
+                    emit(
+                        &format!("    let {slot} = {ctor}"),
+                        fail,
+                        format!("ser__PrettyFormatter__a__{leaf}(mut {slot}, ${args})"),
+                        oracle.as_ref(),
+                    );
+                }
+            }
         }
         for fail in [0, 1, 3] {
             for (count, unit) in [(0usize, "  "), (1, ""), (4, "\t ")] {
-                emit(fail, format!("indent($, {count}, {unit:?})"), &|w| {
+                emit("", fail, format!("indent($, {count}, {unit:?})"), &|w| {
                     indent(w, count, unit.as_bytes())
                 });
             }
@@ -774,8 +854,8 @@ mod writers {
 
     pub fn image() {
         blood_sink(
-            Some(("BaTrait_std_io_Write", "BaError4")),
-            Some(("BaTrait_std_io_Seek", "BaError4")),
+            Some(("BaTrait_std_io_Write", "BaIoError")),
+            Some(("BaTrait_std_io_Seek", "BaIoError")),
         );
         println!("test \"Image generic writers\" {{");
         let mut n = 0;
