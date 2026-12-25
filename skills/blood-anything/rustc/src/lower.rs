@@ -5586,7 +5586,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         return Err("reassignable reference".into());
                     }
                     let value = if let Some(init) = local.init {
-                        self.expr(init)?
+                        self.text_copy_value(init)?
                     } else {
                         if !matches!(local.pat.kind, PatKind::Binding(_, _, _, None)) {
                             return Err("uninitialized local".into());
@@ -6114,6 +6114,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // Rust copies a place containing static strings, but the Blood aggregate
+    // owns its text. Clone only at value boundaries, never on a write target.
+    fn needs_text_copy(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        matches!(
+            expr.kind,
+            E::Path(_) | E::Field(..) | E::Index(..) | E::Unary(UnOp::Deref, _)
+        ) && self
+            .program
+            .types
+            .copies_static_text(self.check.expr_ty_adjusted(expr))
+    }
+
+    fn text_copy_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        let code = self.expr(expr)?;
+        if self.needs_text_copy(expr) {
+            return Ok(format!("({code}).clone()"));
+        }
+        Ok(code)
+    }
+
     // A read parameter in Blood is a view. Explicitly copy generic
     // aggregates before storing them or taking ownership of a match payload.
     fn value(&mut self, e: &'tcx Expr<'tcx>) -> Code {
@@ -6125,6 +6145,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .program
             .types
             .snapshot_ref(self.check.expr_ty_adjusted(e))
+            || self.needs_text_copy(e)
         {
             return Ok(format!("({code}).clone()"));
         }
@@ -7794,6 +7815,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 // still evaluates the operand once for a zero-length array.
                 let array = if len == 0 {
                     "[]".into()
+                } else if self.program.types.contains_static_text(item) {
+                    // Blood repeat syntax requires Copy. As in plain_default,
+                    // bound the number of explicit array elements we generate.
+                    if len > 64 {
+                        return Err("large text array repeat".into());
+                    }
+                    let copies = vec![format!("{name}.clone()"); len as usize];
+                    format!("[{}]", copies.join(", "))
                 } else {
                     format!("[{name}; {len}]")
                 };

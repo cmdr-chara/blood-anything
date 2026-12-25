@@ -35,6 +35,83 @@ class TypedBorrowTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_static_text_fields_copy_by_value(self):
+        source = self.root / "static_text.rs"
+        source.write_text(r'''
+#[derive(Clone, Copy)]
+pub struct Key(pub &'static str);
+pub struct Entry<T> { pub key: Key, pub rank: T }
+impl<T> Entry<T> {
+    pub const fn new(name: &'static str, rank: T) -> Self {
+        Entry { key: Key(name), rank }
+    }
+    pub fn key(&self) -> Key { self.key }
+}
+#[derive(Clone, Copy)]
+pub struct Labels { pub names: [&'static str; 2] }
+#[derive(Clone, Copy)]
+pub struct Catalog { pub labels: Labels, pub metadata: (Key, u8) }
+#[derive(Clone, Copy)]
+pub struct Codes { pub values: [u8; 2] }
+
+pub fn make(names: [&'static str; 2]) -> Labels { Labels { names } }
+pub fn pair(k: Key, labels: Labels) -> Catalog { Catalog { labels, metadata: (k, 5) } }
+pub fn rename(labels: &mut Labels, name: &'static str) { labels.names[0] = name; }
+pub fn twice(labels: Labels) -> [Labels; 2] { [labels; 2] }
+pub fn accept(labels: Labels) -> Result<Labels, u8> { Ok(labels) }
+fn pick(n: &mut u8) -> &'static str { *n += 1; if *n == 1 { "é" } else { "" } }
+pub fn probe(rank: u8) -> u64 {
+    let mut n = 0;
+    let item = Entry::new(pick(&mut n), rank);
+    let labels = make([item.key().0, pick(&mut n)]);
+    let table = pair(item.key(), labels);
+    let mut copy = table.labels;
+    rename(&mut copy, "abc");
+    (copy.names[0].len() + labels.names[0].len() + table.labels.names[0].len()
+        + table.labels.names[1].len() + table.metadata.0.0.len()) as u64
+        + item.rank as u64 + n as u64
+}
+''')
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 40)
+        module = port / "module.blood"
+        blood = module.read_text()
+        self.assertIn("@derive(Copy)\npub struct Codes", blood)
+        (port / "behavior.blood").write_text('''namespace baport
+
+test "generic constructor and borrowed getter own the text" {
+    let item = Entry_T__new<u8>("雪", 4)
+    assert Entry_T__key<u8>(item).field0 == "雪"
+    assert item.key.field0 == "雪" && item.rank == 4
+}
+
+test "copies have independent array storage" {
+    let table = make(["red", "blue"])
+    let copies = twice(table)
+    rename(mut copies[0], "")
+    assert copies[0].names[0] == "" && copies[1].names[0] == "red"
+    let accepted = match (try accept(table)) {
+        .Ok(got) => got.names[1] == "blue",
+        .Err(_) => false,
+    }
+    assert accepted
+    assert table.names[0] == "red"
+}
+''')
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
+        # Restore the two original errors and require both diagnostics.
+        broken = blood.replace("field0: (name).clone()", "field0: name")
+        module.write_text(broken.replace("pub struct Labels", "@derive(Copy)\npub struct Labels"))
+        for command in ("check", "test"):
+            result = subprocess.run(["blood", command], cwd=port, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            for error in ("moved_read_param", "invalid_copy"):
+                self.assertIn(error, result.stdout + result.stderr)
+
     def test_match_string_and_bytes_views(self):
         source = self.root / "match_views.rs"
         source.write_text(r'''

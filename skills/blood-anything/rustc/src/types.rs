@@ -1810,10 +1810,47 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
+    // Follow stored fields, not arbitrary type arguments (e.g. PhantomData).
+    // Stop at indirection: only by-value fields inherit the text's ownership.
+    pub fn contains_static_text(&self, ty: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        match *ty.kind() {
+            // The declaration retains 'static, while typeck erases regions
+            // on expressions such as a parameter of type [&'static str; N].
+            ty::Ref(region, ..) => {
+                (region == tcx.lifetimes.re_static || region == tcx.lifetimes.re_erased)
+                    && shared_str(ty)
+            }
+            ty::Array(element, _) => self.contains_static_text(element),
+            ty::Tuple(fields) => fields.iter().any(|field| self.contains_static_text(field)),
+            ty::Adt(def, args)
+                if def.did().is_local()
+                    || tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    || tcx.is_diagnostic_item(sym::Result, def.did()) =>
+            {
+                def.all_fields().any(|field| {
+                    let field_ty = tcx
+                        .type_of(field.did)
+                        .instantiate(tcx, args)
+                        .skip_normalization();
+                    self.contains_static_text(field_ty)
+                })
+            }
+            _ => false,
+        }
+    }
+
+    pub fn copies_static_text(&self, ty: Ty<'tcx>) -> bool {
+        !ty.is_ref() && self.contains_static_text(ty) && self.is_copy(ty)
+    }
+
     // A local struct snapshotting Rust `&'static str` as owned Blood text
     // cannot be moved out of a match binding. Cloning it preserves ownership
     // and the exact message bytes.
     pub fn text_snapshot(&self, ty: Ty<'tcx>) -> bool {
+        if self.copies_static_text(ty) {
+            return true;
+        }
         let ty::Adt(def, _) = ty.peel_refs().kind() else {
             return false;
         };
@@ -2232,13 +2269,9 @@ impl<'tcx> Types<'tcx> {
                     .skip_normalization(),
             )
         });
-        let derive = if self.is_copy(tcx.type_of(id).instantiate_identity().skip_normalization())
-            && !text_snapshot
-        {
-            "@derive(Copy)\n"
-        } else {
-            ""
-        };
+        let declared = tcx.type_of(id).instantiate_identity().skip_normalization();
+        let copy = self.is_copy(declared) && !text_snapshot && !self.contains_static_text(declared);
+        let derive = if copy { "@derive(Copy)\n" } else { "" };
         let mut variants = Vec::new();
         for variant in def.variants() {
             let mut fields = Vec::new();
