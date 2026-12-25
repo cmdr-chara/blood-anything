@@ -914,6 +914,7 @@ rx="$src/regex"
 {
   echo 'use std::cmp::Ordering;'
   echo 'use std::num::NonZeroU32;'
+  sed -n '228,309p' "$src/image/src/animation.rs" | sed 's/^    fn closest_bounded_fraction/pub fn closest_bounded_fraction/'
   sed -n '331,392p' "$src/image/src/animation.rs" | sed 's/^struct Ratio/pub struct Ratio/; s/^    fn new/    pub fn new/; s/^    const fn from_whole/    pub const fn from_whole/'
   echo 'impl Ratio {'
   echo '    pub fn parts(&self) -> (u32, u32) { (self.numer, self.denom.get()) }'

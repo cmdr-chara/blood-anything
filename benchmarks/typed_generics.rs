@@ -4803,6 +4803,22 @@ fn animation_nonzero_snapshots() {
     }
     println!("}}");
 
+    println!("test \"animation closest bounded fractions\" {{");
+    for (denom_bound, nom, denom) in [
+        (100u32, 1u32, 3u32),
+        (10, 22, 100),
+        (1000, 355, 1000),
+        (8, 5, 7),
+        (20, 1, 2),
+    ] {
+        let (out_numer, out_denom) =
+            animation_original::closest_bounded_fraction(denom_bound, nom, denom);
+        println!(
+            "    assert animation__Delay_closest_bounded_fraction({denom_bound}u32, {nom}u32, {denom}u32) == ({out_numer}u32, {out_denom}u32)"
+        );
+    }
+    println!("}}");
+
     println!("test \"animation frames\" {{");
     let buffer = RgbaImage::from_raw(2, 1, vec![1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
     let delay = Delay::from_numer_denom_ms(100, 10);

@@ -193,7 +193,6 @@ fn callable<'tcx>(
             && !ty.has_escaping_bound_vars()
             && !inner.has_escaping_bound_vars()
             && !matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
-            && (!ty.is_ref() || types.cloneable_data(inner))
     };
     // A Result crosses calls on Blood's fail channel, which a function value
     // cannot declare.
@@ -211,13 +210,25 @@ fn callable<'tcx>(
         .iter()
         .map(|ty| !ty.is_ref() && !types.is_copy(ty.peel_refs()))
         .collect();
+    let callable_type = |ty: ty::Ty<'tcx>| {
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && let ty::Alias(_, alias) = inner.kind()
+            && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && let ty::Param(owner) = alias.args.type_at(0).kind()
+        {
+            return Ok(projection_name(
+                tcx,
+                projection_owner_name(owner.name, owner.index),
+                def_id,
+            ));
+        }
+        types.blood(ty)
+    };
     let inputs = inputs
         .iter()
         .zip(&moves)
         .map(|(ty, consume)| {
-            types
-                .blood(*ty)
-                .map(|ty| if *consume { format!("move {ty}") } else { ty })
+            callable_type(*ty).map(|ty| if *consume { format!("move {ty}") } else { ty })
         })
         .collect::<Result<Vec<_>, _>>();
     let output = types.blood(output);
@@ -245,11 +256,31 @@ fn invokes_param<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> bool 
     }
     impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
         fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-            if let hir::ExprKind::Call(fun, _) = expr.kind
-                && let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
-                && param.index == self.index
-            {
-                self.found = true;
+            if let hir::ExprKind::Call(fun, args) = expr.kind {
+                if let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
+                    && param.index == self.index
+                {
+                    self.found = true;
+                }
+                let constructor = matches!(
+                    self.check.expr_ty(fun).kind(),
+                    ty::FnDef(callee, _) if matches!(self.tcx.def_kind(*callee), DefKind::Ctor(..))
+                );
+                self.found |= !constructor
+                    && args.iter().any(|arg| {
+                        matches!(
+                            self.check.expr_ty_adjusted(arg).peel_refs().kind(),
+                            ty::Param(param) if param.index == self.index
+                        )
+                    });
+            }
+            if let hir::ExprKind::MethodCall(_, _, args, _) = expr.kind {
+                self.found |= args.iter().any(|arg| {
+                    matches!(
+                        self.check.expr_ty_adjusted(arg).peel_refs().kind(),
+                        ty::Param(param) if param.index == self.index
+                    )
+                });
             }
             if let hir::ExprKind::Closure(closure) = expr.kind {
                 let body = self.tcx.hir_body(closure.body);
@@ -770,6 +801,12 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 }
             }
             hir::ExprKind::Path(ref path) => {
+                if let ty::FnDef(method, args) = *self.check.expr_ty(expr).kind()
+                    && let Some(tr) = self.tcx.trait_of_assoc(method)
+                    && let Some(self_ty) = args.skip_binder().iter().find_map(|arg| arg.as_type())
+                {
+                    self.record(self_ty, tr);
+                }
                 if let Res::Def(DefKind::AssocConst, id) = self.check.qpath_res(path, expr.hir_id)
                     && let Some(tr) = self.tcx.trait_of_assoc(id)
                     && let Some(self_ty) = self
@@ -1470,6 +1507,9 @@ impl<'tcx> Function<'tcx> {
                 ty::GenericParamDefKind::Type { .. } if key.args.is_some() => (),
                 ty::GenericParamDefKind::Type { .. }
                     if invokes_param(tcx, body, param.index)
+                        && !sig.output().walk().filter_map(|arg| arg.as_type()).any(
+                            |ty| matches!(ty.kind(), ty::Param(part) if part.index == param.index),
+                        )
                         && let Some(callable) = callable(types, id, param)? =>
                 {
                     self.callables.insert(param.index, callable);
@@ -2869,6 +2909,16 @@ fn fuse_iterator_implementation(
     BaTrait_std_clone_Clone.clone_op(arg0)
 }"
             .into(),
+            "item_cmp" => format!(
+                "fn item_cmp(arg0: I_Item, arg1: I_Item) -> Ext_std__cmp__Ordering {{
+    {name}.item_cmp<I>(arg0, arg1)
+}}"
+            ),
+            "item_lt" => format!(
+                "fn item_lt(arg0: I_Item, arg1: I_Item) -> bool {{
+    {name}.item_lt<I>(arg0, arg1)
+}}"
+            ),
             "item_collect_Vec_Self_Item_" => format!(
                 "fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<I_Item> {{
     let out: Vec<I_Item> = []

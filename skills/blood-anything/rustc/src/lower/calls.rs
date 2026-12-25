@@ -719,7 +719,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     self.program.types.cloneable_data(capture.place.base_ty)
                 }
                 ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable) => {
-                    capture.place.base_ty.is_primitive() && !wide_int(capture.place.base_ty)
+                    (capture.place.base_ty.is_primitive() && !wide_int(capture.place.base_ty))
+                        || matches!(capture.place.base_ty.kind(), ty::Param(param)
+                            if self.program.functions[&self.key]
+                                .callables
+                                .contains_key(&param.index))
                 }
                 _ => false,
             };
@@ -737,23 +741,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut prologue = Vec::new();
         for (param_index, param) in body.params.iter().enumerate() {
             let ty = self.check.pat_ty(param.pat);
-            let PatKind::Binding(mode, key, _, None) = param.pat.kind else {
-                self.bindings = outer;
-                return Err("destructuring closure parameter".into());
-            };
-            let name = self.local_name(key);
             let mapped = self.ty(ty)?;
             let consume = expected_moves
                 .and_then(|moves| moves.get(param_index).copied())
                 .unwrap_or(!ty.is_ref() && !self.program.types.is_copy(ty));
-            let (parameter, local) = if mode == hir::BindingMode::MUT {
-                let parameter = format!("{name}_input");
-                prologue.push(format!("let {name}: {mapped} = {parameter}"));
-                (parameter, name)
+            let parameter = if let PatKind::Binding(mode, key, _, None) = param.pat.kind {
+                let name = self.local_name(key);
+                let (parameter, local) = if mode == hir::BindingMode::MUT {
+                    let parameter = format!("{name}_input");
+                    prologue.push(format!("let {name}: {mapped} = {parameter}"));
+                    (parameter, name)
+                } else {
+                    (name.clone(), name)
+                };
+                self.bindings.insert(key, local);
+                parameter
             } else {
-                (name.clone(), name)
+                let parameter = format!(
+                    "baClosureParam{}_{}",
+                    param_index,
+                    expr.hir_id.local_id.as_u32()
+                );
+                if let Err(error) = self.bind_pattern(param.pat, &parameter, &mut prologue) {
+                    self.bindings = outer;
+                    return Err(error);
+                }
+                parameter
             };
-            self.bindings.insert(key, local);
             let consume = if consume { "move " } else { "" };
             parameters.push(format!("{consume}{parameter}: {mapped}"));
         }
@@ -798,6 +812,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.closure_literal(closure, expected_moves);
         }
+        if let ty::Param(param) = self.check.expr_ty(value).peel_refs().kind()
+            && matches!(value.kind, E::Path(_))
+            && self.program.functions[&self.key]
+                .callables
+                .contains_key(&param.index)
+        {
+            return self.expr(value);
+        }
         if let ty::FnDef(id, generic_args) = *self.check.expr_ty(value).kind() {
             if matches!(self.tcx.def_kind(id), DefKind::Ctor(..))
                 && self
@@ -817,6 +839,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ));
                 }
                 return Err("unsupported function callback".into());
+            }
+            if self.tcx.item_name(id).as_str() == "cmp"
+                && self
+                    .tcx
+                    .trait_of_assoc(id)
+                    .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::Ord, tr))
+            {
+                let sig = self
+                    .tcx
+                    .fn_sig(id)
+                    .instantiate(self.tcx, generic_args.skip_binder())
+                    .skip_binder();
+                let [left_ty, right_ty] = sig.inputs() else {
+                    return Err("unsupported function callback".into());
+                };
+                let (left, right, output) = (
+                    self.ty(*left_ty)?,
+                    self.ty(*right_ty)?,
+                    self.ty(sig.output())?,
+                );
+                return Ok(format!(
+                    "{{ (baCallback0: {left}, baCallback1: {right}) -> {output} => if baCallback0 < baCallback1 {{ {output}.Less }} else if baCallback0 > baCallback1 {{ {output}.Greater }} else {{ {output}.Equal }} }}"
+                ));
             }
             let key = Key::original(id);
             let function = self
@@ -1265,15 +1310,64 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if type_index < rust_names.len() && name == rust_names[type_index] {
                         mapped.push(self.ty(types[type_index])?);
                         type_index += 1;
-                    } else if caller.iter().any(|generic| base(generic) == name) {
+                    } else if caller.iter().any(|generic| base(generic) == name)
+                        && (!function.projection_sources.contains_key(name) || {
+                            let same_projection = function
+                                .projection_sources
+                                .get(name)
+                                .is_some_and(|&(owner, owner_index, item)| {
+                                    actual_types.get(&owner_index).is_some_and(|implementor| {
+                                        let ty::Param(actual) = implementor.kind() else {
+                                            return false;
+                                        };
+                                        self.program.functions[&self.key]
+                                            .projection_sources
+                                            .get(name)
+                                            .is_some_and(
+                                                |&(caller_owner, caller_index, caller_item)| {
+                                                    caller_owner == owner
+                                                        && caller_index == actual.index
+                                                        && caller_item == item
+                                                },
+                                            )
+                                    })
+                                });
+                            same_projection
+                        })
+                    {
                         mapped.push(name.to_owned());
                     } else if let Some(&(owner, owner_index, item)) =
                         function.projection_sources.get(name)
                         && self.tcx.is_lang_item(owner, crate::LangItem::Iterator)
                         && let Some(&implementor) = actual_types.get(&owner_index)
                     {
-                        let projection =
-                            Ty::new_projection(self.tcx, ty::IsRigid::No, item, [implementor]);
+                        let projection = if let ty::Alias(_, alias) = implementor.kind()
+                            && let ty::AliasTyKind::Projection { def_id: into_iter } = alias.kind
+                            && self.tcx.item_name(into_iter).as_str() == "IntoIter"
+                            && self
+                                .tcx
+                                .is_diagnostic_item(sym::IntoIterator, self.tcx.parent(into_iter))
+                            && let Some(item_assoc) = self
+                                .tcx
+                                .associated_items(self.tcx.parent(into_iter))
+                                .in_definition_order()
+                                .find(|assoc| assoc.name().as_str() == "Item")
+                        {
+                            // `<J::IntoIter as Iterator>::Item` is exactly
+                            // `<J as IntoIterator>::Item` by the associated-type
+                            // bound on IntoIterator. rustc's type-level
+                            // normalizer does not unfold that bound inside a
+                            // generic caller, but the equality is part of the
+                            // trait contract.
+                            Ty::new_projection_from_args(
+                                self.tcx,
+                                ty::IsRigid::No,
+                                item_assoc.def_id,
+                                alias.args,
+                            )
+                        } else {
+                            Ty::new_projection(self.tcx, ty::IsRigid::No, item, [implementor])
+                        };
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let normalized = self
                             .tcx
@@ -1831,6 +1925,135 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // A one-argument constructor whose body is only an adaptor struct with
+    // `None` fields and `argument.into_iter()` fields can be specialized at a
+    // call site whose input is already an Iterator. Rust's blanket
+    // `IntoIterator for Iterator` implementation is the identity, so this is
+    // not a narrower rewrite of the generic function: it is the exact instance
+    // selected at that call site, and avoids a witness Blood cannot express.
+    fn iterator_identity_constructor(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        id: DefId,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if !id.is_local() || args.len() != 1 {
+            return Ok(None);
+        }
+        let input_ty = self.check.expr_ty_adjusted(&args[0]).peel_refs();
+        let Some(iterator) = self.tcx.lang_items().iterator_trait() else {
+            return Ok(None);
+        };
+        let iterator_input = match input_ty.kind() {
+            ty::Param(param) => self.program.functions[&self.key]
+                .traits
+                .contains(&(iterator, param.index)),
+            ty::Alias(_, alias) if let ty::AliasTyKind::Projection { def_id } = alias.kind => {
+                self.tcx.item_name(def_id).as_str() == "IntoIter"
+                    && self
+                        .tcx
+                        .is_diagnostic_item(sym::IntoIterator, self.tcx.parent(def_id))
+            }
+            _ => false,
+        };
+        if !iterator_input {
+            return Ok(None);
+        }
+        let Some(body) = self.tcx.hir_maybe_body_owned_by(id.expect_local()) else {
+            return Ok(None);
+        };
+        if body.params.len() != 1 {
+            return Ok(None);
+        }
+        let hir::PatKind::Binding(
+            hir::BindingMode::NONE | hir::BindingMode::MUT,
+            input_key,
+            _,
+            None,
+        ) = body.params[0].pat.kind
+        else {
+            return Ok(None);
+        };
+        let mut tail = body.value;
+        while let E::DropTemps(inner) | E::Use(inner, _) = tail.kind {
+            tail = inner;
+        }
+        if let E::Block(block, None) = tail.kind {
+            if !block.stmts.is_empty() {
+                return Ok(None);
+            }
+            let Some(expr) = block.expr else {
+                return Ok(None);
+            };
+            tail = expr;
+            while let E::DropTemps(inner) | E::Use(inner, _) = tail.kind {
+                tail = inner;
+            }
+        }
+        let E::Struct(_, fields, hir::StructTailExpr::None) = tail.kind else {
+            return Ok(None);
+        };
+        let callee_check = self.tcx.typeck_body(body.id());
+        let mut has_into_iter = false;
+        for field in fields {
+            let mut value = field.expr;
+            while let E::DropTemps(inner) | E::Use(inner, _) = value.kind {
+                value = inner;
+            }
+            if let E::Path(ref path) = value.kind
+                && let Some(ctor) = callee_check.qpath_res(path, value.hir_id).opt_def_id()
+                && self
+                    .tcx
+                    .is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone)
+            {
+                continue;
+            }
+            if let E::MethodCall(_, receiver, [], _) = value.kind
+                && let Some(method) = callee_check.type_dependent_def_id(value.hir_id)
+                && self
+                    .tcx
+                    .trait_of_assoc(method)
+                    .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::IntoIterator, tr))
+            {
+                let mut receiver = receiver;
+                while let E::DropTemps(inner) | E::Use(inner, _) = receiver.kind {
+                    receiver = inner;
+                }
+                if let E::Path(hir::QPath::Resolved(_, path)) = receiver.kind
+                    && matches!(path.res, Res::Local(key) if key == input_key)
+                {
+                    has_into_iter = true;
+                    continue;
+                }
+            }
+            return Ok(None);
+        }
+        if !has_into_iter {
+            return Ok(None);
+        }
+        let output = self.ty(self.check.expr_ty(e))?;
+        let serial = e.hir_id.local_id.as_u32();
+        let input = self.unique_local(format!("baAdapterInput{serial}"));
+        let input_value = self.value(&args[0])?;
+        let mut values = Vec::new();
+        for field in fields {
+            let mut value = field.expr;
+            while let E::DropTemps(inner) | E::Use(inner, _) = value.kind {
+                value = inner;
+            }
+            let value = if matches!(value.kind, E::MethodCall(..)) {
+                format!("move {input}")
+            } else {
+                ".None".to_owned()
+            };
+            values.push(format!("{}: {value}", field.ident.name.as_str()));
+        }
+        return Ok(Some(block(&[
+            format!("let {input} = {input_value}"),
+            format!("{output} {{ {} }}", values.join(", ")),
+        ])));
+    }
+
     pub(super) fn call(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -1895,6 +2118,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        if let Some(code) = self.iterator_identity_constructor(e, id, args)? {
+            return Ok(code);
+        }
         // `f64::midpoint(a, b)` is the static spelling of the inherent
         // method: same definition, same bits.
         if tcx.item_name(id).as_str() == "midpoint"
@@ -5462,6 +5688,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(tr) = dynamic(ty) {
             return self.dispatch(tr, id, &all, false);
         }
+        if name == "for_each"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
+        {
+            let local_impl = self
+                .resolved(id, self.check.node_args(e.hir_id))
+                .0
+                .is_local();
+            if !local_impl {
+                return self.reduce(e, receiver, name, args);
+            }
+        }
         if let Some(code) = self.trait_operation(e, false) {
             return code;
         }
@@ -6165,27 +6404,68 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(format!("{}.len()", self.expr(receiver)?));
         }
-        if option && core && name == "take" && args.is_empty() {
-            let ty = self.check.expr_ty(receiver).peel_refs();
+        if option
+            && core
+            && name == "replace"
+            && let [replacement] = args
+            && tcx.trait_of_assoc(id).is_none()
+            && {
+                let mut place = receiver;
+                while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+                    place = inner;
+                }
+                let mut simple = matches!(place.kind, E::Path(_) | E::Unary(UnOp::Deref, _));
+                while let E::Field(base, _) = place.kind {
+                    place = base;
+                    while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+                        place = inner;
+                    }
+                    simple = matches!(place.kind, E::Path(_) | E::Unary(UnOp::Deref, _));
+                }
+                simple
+            }
+        {
+            let serial = e.hir_id.local_id.as_u32();
+            let value = self.unique_local(format!("baReplacement{serial}"));
+            let old = self.unique_local(format!("baReplaced{serial}"));
+            let payload = self.unique_local(format!("baReplacePayload{serial}"));
+            let replacement = self.value(replacement)?;
+            let place = self.expr(receiver)?;
+            let option_ty = self.ty(ty)?;
+            return Ok(block(&[
+                format!("let {value} = {replacement}"),
+                format!(
+                    "let {old}: {option_ty} = match move {place} {{ .Some({payload}) => {option_ty}.Some({payload}), .None => {option_ty}.None }}"
+                ),
+                format!("{place} = {option_ty}.Some({value})"),
+                old,
+            ]));
+        }
+        if option && core && name == "take" && args.is_empty() && {
             let mut place = receiver;
+            while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+                place = inner;
+            }
+            let mut simple = matches!(place.kind, E::Path(_) | E::Unary(UnOp::Deref, _));
             while let E::Field(base, _) = place.kind {
                 place = base;
+                while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+                    place = inner;
+                }
+                simple = matches!(place.kind, E::Path(_) | E::Unary(UnOp::Deref, _));
             }
-            let owned = !self.program.types.is_copy(ty)
-                && !ty.has_non_region_param()
-                && self.program.types.cloneable_data(ty);
-            if !matches!(place.kind, E::Path(_)) || !(owned || self.plain_copy_data(ty)) {
-                return Err("Option::take on a computed place or owned payload".into());
-            }
-            let taken = self.unique_local(format!("baTaken{}", e.hir_id.local_id.as_u32()));
+            simple
+        } {
+            let serial = e.hir_id.local_id.as_u32();
+            let taken = self.unique_local(format!("baTaken{serial}"));
+            let payload = self.unique_local(format!("baTakePayload{serial}"));
             let place = self.expr(receiver)?;
-            let ty = self.ty(ty)?;
-            if owned {
-                return Ok(format!("std.mem.replace(mut {place}, {ty}.None)"));
-            }
+            let option_ty = self.ty(ty)?;
             return Ok(block(&[
-                format!("let {taken}: {ty} = {place}"),
-                format!("{place} = {ty}.None"),
+                format!(
+                    "let {taken}: {option_ty} = match move {place} {{ .Some({payload}) => {option_ty}.Some({payload}), .None => {option_ty}.None }}"
+                ),
+                format!("{place} = {option_ty}.None"),
                 taken,
             ]));
         }

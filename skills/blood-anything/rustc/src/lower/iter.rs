@@ -2066,6 +2066,41 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut steps = Vec::new();
         let mut setup = Vec::new();
         if let ("for_each", [callback]) = (name, args)
+            && matches!(recv.kind, E::Path(_))
+            && let ty::Param(param) = self.check.expr_ty(recv).peel_refs().kind()
+            && let Some(iterator) = self.tcx.lang_items().iterator_trait()
+            && self.program.functions[&self.key]
+                .traits
+                .contains(&(iterator, param.index))
+        {
+            let Some(next) = self
+                .tcx
+                .associated_items(iterator)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == "next")
+                .map(|item| item.def_id)
+            else {
+                return Err("iterator next operation".into());
+            };
+            let self_ty = self.check.expr_ty(recv).peel_refs();
+            let site = self.tcx.mk_args(&[self_ty.into()]);
+            let next =
+                self.call_operation_with_site(e, iterator, next, &[recv], false, Some(site))?;
+            let payload = self.unique_local(format!("baForEachPayload{n}"));
+            let current = self.unique_local(format!("baForEachItem{n}"));
+            let body = self.closure(callback, &[&current], &mut setup)?;
+            setup.push(format!(
+                "loop {}",
+                block(&[
+                    format!(
+                        "let {current} = match move {next} {{ .None => break, .Some({payload}) => {payload} }}"
+                    ),
+                    body,
+                ])
+            ));
+            return Ok(block(&setup));
+        }
+        if let ("for_each", [callback]) = (name, args)
             && let Some((base, width, _)) = self.direct_mutable_array_chunks_parts(recv)
         {
             let mut place_setup = Vec::new();

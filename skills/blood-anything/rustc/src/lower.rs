@@ -5136,8 +5136,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                     if let Some(init) = local.init
                         && let E::Closure(closure) = init.kind
-                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
-                            local.pat.kind
+                        && let PatKind::Binding(mode, key, _, None) = local.pat.kind
+                        && (mode == hir::BindingMode::NONE
+                            || mode == hir::BindingMode::MUT && !self.local_reassigned(b, key))
                         && self.check.expr_ty(init) == ty
                         && self
                             .tcx
@@ -7925,6 +7926,81 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if let Some(assertion) = self.assert_macro_comparison(head, arms)? {
                     return Ok(assertion);
                 }
+                // A whole-value `ref mut` binding in the fallback arm of an
+                // Option match is an alias of the scrutinee place, not a copy.
+                // When the arm only invokes mutable methods through that alias
+                // or assigns through its dereference, lower the two arms as a
+                // discriminant test and keep the alias pointed at the original
+                // place. Unlike copy/writeback this preserves the state even
+                // when a later iterator call panics or fails.
+                if let [none_arm, alias_arm] = arms
+                    && none_arm.guard.is_none()
+                    && alias_arm.guard.is_none()
+                    && let PatKind::Expr(none_pat) = none_arm.pat.kind
+                    && let PatExprKind::Path(ref none_path) = none_pat.kind
+                    && let Some(none_ctor) = self
+                        .check
+                        .qpath_res(none_path, none_pat.hir_id)
+                        .opt_def_id()
+                    && self
+                        .tcx
+                        .is_lang_item(self.tcx.parent(none_ctor), crate::LangItem::OptionNone)
+                    && let PatKind::Binding(hir::BindingMode::REF_MUT, key, _, None) =
+                        alias_arm.pat.kind
+                    && {
+                        let mut scan = OptionRefMutAliasScan {
+                            key,
+                            violation: false,
+                        };
+                        <OptionRefMutAliasScan as intravisit::Visitor>::visit_expr(
+                            &mut scan,
+                            alias_arm.body,
+                        );
+                        !scan.violation
+                    }
+                    && {
+                        let mut place = head;
+                        while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+                            place = inner;
+                        }
+                        let mut simple =
+                            matches!(place.kind, E::Path(_) | E::Unary(UnOp::Deref, _));
+                        while let E::Field(base, _) = place.kind {
+                            place = base;
+                            while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+                                place = inner;
+                            }
+                            simple = matches!(place.kind, E::Path(_) | E::Unary(UnOp::Deref, _));
+                        }
+                        simple
+                            && matches!(self.check.expr_ty(head).peel_refs().kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
+                    }
+                {
+                    let place = self.expr(head)?;
+                    let serial = alias_arm.pat.hir_id.local_id.as_u32();
+                    let present = self.unique_local(format!("baSlotPresent{serial}"));
+                    let saved = self.bindings.insert(key, place.clone());
+                    let lowered = (|| {
+                        let some = self.direct_value(alias_arm.body)?;
+                        let none = self.direct_value(none_arm.body)?;
+                        Ok::<_, String>((some, none))
+                    })();
+                    match saved {
+                        Some(previous) => {
+                            self.bindings.insert(key, previous);
+                        }
+                        None => {
+                            self.bindings.remove(&key);
+                        }
+                    }
+                    let (some, none) = lowered?;
+                    return Ok(block(&[
+                        format!(
+                            "let {present}: bool = match {place} {{ .Some(_) => true, .None => false }}"
+                        ),
+                        format!("if {present} {{ {some} }} else {{ {none} }}"),
+                    ]));
+                }
                 if arms.iter().any(|arm| match arm.pat.kind {
                     PatKind::Range(..) => true,
                     PatKind::Or(parts) => {
@@ -8421,6 +8497,54 @@ impl<'tcx> intravisit::Visitor<'tcx> for OptionAsMutScan<'_, 'tcx> {
                 _ => (),
             },
             _ => (),
+        }
+        intravisit::walk_expr(self, e);
+    }
+}
+
+struct OptionRefMutAliasScan {
+    key: hir::HirId,
+    violation: bool,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for OptionRefMutAliasScan {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        let is_key = |expr: &'tcx Expr<'tcx>| {
+            let E::Path(hir::QPath::Resolved(_, path)) = expr.kind else {
+                return false;
+            };
+            matches!(path.res, Res::Local(id) if id == self.key)
+        };
+        if let E::MethodCall(_, receiver, args, _) = e.kind {
+            let mut receiver = receiver;
+            while let E::DropTemps(inner)
+            | E::Use(inner, _)
+            | E::Unary(UnOp::Deref, inner)
+            | E::AddrOf(_, _, inner) = receiver.kind
+            {
+                receiver = inner;
+            }
+            if is_key(receiver) {
+                for arg in args {
+                    self.visit_expr(arg);
+                }
+                return;
+            }
+        }
+        if let E::Assign(place, value, _) = e.kind {
+            let mut target = place;
+            while let E::DropTemps(inner) | E::Use(inner, _) | E::Unary(UnOp::Deref, inner) =
+                target.kind
+            {
+                target = inner;
+            }
+            if is_key(target) {
+                self.visit_expr(value);
+                return;
+            }
+        }
+        if is_key(e) {
+            self.violation = true;
         }
         intravisit::walk_expr(self, e);
     }

@@ -2,6 +2,14 @@
 pub struct ScalarProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for ScalarProbe {
+    fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
+        if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_lt(arg0: i32, arg1: i32) -> bool {
+        arg0 < arg1
+    }
+
+
     fn last(move arg0: Self) -> Option<i32> {
         let out: Option<i32> = Option<i32>.None
         while true {
@@ -80,6 +88,14 @@ fn scalar_probe(first: i32) -> ScalarProbe {
 pub struct OptionProbe { v0: Option<i32>, v1: Option<i32>, v2: Option<i32>, v3: Option<i32>, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<Option<i32>> for OptionProbe {
+    fn item_cmp(arg0: Option<i32>, arg1: Option<i32>) -> baport.Ext_std__cmp__Ordering {
+        baport.Ext_std__cmp__Ordering.Equal
+    }
+    fn item_lt(arg0: Option<i32>, arg1: Option<i32>) -> bool {
+        false
+    }
+
+
     fn last(move arg0: Self) -> Option<Option<i32>> {
         let out: Option<Option<i32>> = Option<Option<i32>>.None
         while true {
@@ -147,6 +163,14 @@ impl baport.BaTrait_std_iter_Iterator<Option<i32>> for OptionProbe {
 pub struct ResultProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<std.Result<i32, bool>> for ResultProbe {
+    fn item_cmp(arg0: std.Result<i32, bool>, arg1: std.Result<i32, bool>) -> baport.Ext_std__cmp__Ordering {
+        baport.Ext_std__cmp__Ordering.Equal
+    }
+    fn item_lt(arg0: std.Result<i32, bool>, arg1: std.Result<i32, bool>) -> bool {
+        false
+    }
+
+
     fn last(move arg0: Self) -> Option<std.Result<i32, bool>> {
         let out: Option<std.Result<i32, bool>> = Option<std.Result<i32, bool>>.None
         while true {
@@ -219,6 +243,14 @@ impl baport.BaTrait_std_iter_Iterator<std.Result<i32, bool>> for ResultProbe {
 pub struct InexactProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for InexactProbe {
+    fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
+        if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_lt(arg0: i32, arg1: i32) -> bool {
+        arg0 < arg1
+    }
+
+
     fn last(move arg0: Self) -> Option<i32> {
         let out: Option<i32> = Option<i32>.None
         while true {
@@ -587,6 +619,14 @@ fn range_min_from(mut p: RangeProbe, best: i32) -> i32 {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for RangeProbe {
+    fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
+        if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_lt(arg0: i32, arg1: i32) -> bool {
+        arg0 < arg1
+    }
+
+
     fn last(move arg0: Self) -> Option<i32> {
         let out: Option<i32> = Option<i32>.None
         while true {
@@ -693,6 +733,14 @@ fn clone_probe(first: i32, limit: i32) -> CloneProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for CloneProbe {
+    fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
+        if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_lt(arg0: i32, arg1: i32) -> bool {
+        arg0 < arg1
+    }
+
+
     fn last(move arg0: Self) -> Option<i32> {
         let out: Option<i32> = Option<i32>.None
         while true {
@@ -805,6 +853,14 @@ impl baport.BaTrait_std_clone_Clone for ItemProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<ItemCloneProbe> for ItemProbe {
+    fn item_cmp(arg0: ItemCloneProbe, arg1: ItemCloneProbe) -> baport.Ext_std__cmp__Ordering {
+        baport.Ext_std__cmp__Ordering.Equal
+    }
+    fn item_lt(arg0: ItemCloneProbe, arg1: ItemCloneProbe) -> bool {
+        false
+    }
+
+
     fn last(move arg0: Self) -> Option<ItemCloneProbe> {
         let out: Option<ItemCloneProbe> = Option<ItemCloneProbe>.None
         while true {
@@ -1001,6 +1057,14 @@ test "tuple collect no buffer consumes in order" {
 pub struct EmptyNestedResultProbe {  }
 
 impl baport.BaTrait_std_iter_Iterator<std.Result<ScalarProbe, bool>> for EmptyNestedResultProbe {
+    fn item_cmp(arg0: std.Result<ScalarProbe, bool>, arg1: std.Result<ScalarProbe, bool>) -> baport.Ext_std__cmp__Ordering {
+        baport.Ext_std__cmp__Ordering.Equal
+    }
+    fn item_lt(arg0: std.Result<ScalarProbe, bool>, arg1: std.Result<ScalarProbe, bool>) -> bool {
+        false
+    }
+
+
     fn last(move arg0: Self) -> Option<std.Result<ScalarProbe, bool>> {
         let out: Option<std.Result<ScalarProbe, bool>> = Option<std.Result<ScalarProbe, bool>>.None
         while true {
@@ -1127,6 +1191,14 @@ fn zip_probe_len(base: i32, len: u32) -> ZipProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for ZipProbe {
+    fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
+        if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_lt(arg0: i32, arg1: i32) -> bool {
+        arg0 < arg1
+    }
+
+
     fn last(move arg0: Self) -> Option<i32> {
         let out: Option<i32> = Option<i32>.None
         while true {
@@ -1203,6 +1275,14 @@ fn once_empty_probe(base: i32) -> OnceEmptyProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for OnceEmptyProbe {
+    fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
+        if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_lt(arg0: i32, arg1: i32) -> bool {
+        arg0 < arg1
+    }
+
+
     fn last(move arg0: Self) -> Option<i32> {
         let out: Option<i32> = Option<i32>.None
         while true {
@@ -1539,6 +1619,14 @@ fn unfused_probe() -> UnfusedProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for UnfusedProbe {
+    fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
+        if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_lt(arg0: i32, arg1: i32) -> bool {
+        arg0 < arg1
+    }
+
+
     fn last(move arg0: Self) -> Option<i32> {
         let out: Option<i32> = Option<i32>.None
         while true {
@@ -1646,6 +1734,14 @@ impl baport.BaTrait_std_iter_IntoIterator<i32, UnfusedProbe> for UnfusedProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<std.Result<ScalarProbe, bool>> for NestedResultProbe {
+    fn item_cmp(arg0: std.Result<ScalarProbe, bool>, arg1: std.Result<ScalarProbe, bool>) -> baport.Ext_std__cmp__Ordering {
+        baport.Ext_std__cmp__Ordering.Equal
+    }
+    fn item_lt(arg0: std.Result<ScalarProbe, bool>, arg1: std.Result<ScalarProbe, bool>) -> bool {
+        false
+    }
+
+
     fn last(move arg0: Self) -> Option<std.Result<ScalarProbe, bool>> {
         let out: Option<std.Result<ScalarProbe, bool>> = Option<std.Result<ScalarProbe, bool>>.None
         while true {
@@ -2297,6 +2393,14 @@ test "tuple combination next yields lexicographic prefixes" {
 @derive(Copy)
 pub struct CollectOverrideProbe { done: bool }
 impl baport.BaTrait_std_iter_Iterator<i32> for CollectOverrideProbe {
+    fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
+        if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_lt(arg0: i32, arg1: i32) -> bool {
+        arg0 < arg1
+    }
+
+
     fn count(move arg0: Self) -> u64 { 0u64 }
     fn item_clone(arg0: i32) -> i32 { arg0 }
     fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> { [99] }
@@ -2469,4 +2573,161 @@ test "tuple combination next direct generic bodies" {
     let c42 = baport.adaptors__Tuple4Combination_I__next<ScalarProbe, i32>(mut tc4)
     assert c42 == Option<(i32, i32, i32, i32)>.None
 
+}
+
+fn ordering_i32(a: i32, b: i32) -> baport.Ext_std__cmp__Ordering {
+    if a < b { baport.Ext_std__cmp__Ordering.Less } else if a == b { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+}
+
+test "put back exact mutation and iteration" {
+    let pb0 = baport.PutBack<ScalarProbe, i32> { top: Option<i32>.None, iter: scalar_probe(10) }
+    assert baport.adaptors__PutBack_I__put_back<i32, ScalarProbe>(mut pb0, move 9) == Option<i32>.None
+    assert pb0.top == Option<i32>.Some(9)
+    assert baport.adaptors__PutBack_I__put_back<i32, ScalarProbe>(mut pb0, move 8) == Option<i32>.Some(9)
+    assert pb0.top == Option<i32>.Some(8)
+    assert baport.adaptors__PutBack_I__next<i32, ScalarProbe>(mut pb0) == Option<i32>.Some(8)
+    assert pb0.top == Option<i32>.None
+    assert baport.adaptors__PutBack_I__next<i32, ScalarProbe>(mut pb0) == Option<i32>.Some(10)
+
+    let pbv = baport.adaptors__PutBack_I__with_value<i32, ScalarProbe>(move baport.PutBack<ScalarProbe, i32> { top: Option<i32>.None, iter: scalar_probe(20) }, move 7)
+    assert pbv.top == Option<i32>.Some(7)
+    assert pbv.iter.at == 0
+    assert baport.adaptors__PutBack_I__next<i32, ScalarProbe>(mut pbv) == Option<i32>.Some(7)
+    assert baport.adaptors__PutBack_I__next<i32, ScalarProbe>(mut pbv) == Option<i32>.Some(20)
+
+    let pn0 = baport.PutBack<ScalarProbe, i32> { top: Option<i32>.Some(30), iter: scalar_probe(40) }
+    assert baport.adaptors__PutBack_I__nth<i32, ScalarProbe>(mut pn0, 0u64) == Option<i32>.Some(30)
+    assert pn0.top == Option<i32>.None && pn0.iter.at == 0
+    let pn2 = baport.PutBack<ScalarProbe, i32> { top: Option<i32>.Some(30), iter: scalar_probe(40) }
+    assert baport.adaptors__PutBack_I__nth<i32, ScalarProbe>(mut pn2, 2u64) == Option<i32>.Some(41)
+    assert pn2.top == Option<i32>.None && pn2.iter.at == 2
+    let pnone = baport.PutBack<ScalarProbe, i32> { top: Option<i32>.None, iter: scalar_probe(50) }
+    assert baport.adaptors__PutBack_I__nth<i32, ScalarProbe>(mut pnone, 2u64) == Option<i32>.Some(52)
+    assert pnone.iter.at == 3
+}
+
+test "peeking next restores refused values" {
+    let pb = baport.PutBack<ScalarProbe, i32> { top: Option<i32>.Some(7), iter: scalar_probe(10) }
+    assert baport.adaptors__PutBack_I__peeking_next<i32, ScalarProbe>(mut pb, { (x) -> bool => x > 8 }) == Option<i32>.None
+    assert pb.top == Option<i32>.Some(7)
+    assert baport.adaptors__PutBack_I__peeking_next<i32, ScalarProbe>(mut pb, { (x) -> bool => x < 8 }) == Option<i32>.Some(7)
+    assert pb.top == Option<i32>.None
+    assert baport.adaptors__PutBack_I__peeking_next<i32, ScalarProbe>(mut pb, { (x) -> bool => x < 11 }) == Option<i32>.Some(10)
+
+    let pbn = baport.PutBackN<ScalarProbe, i32> { top: [8], iter: scalar_probe(10) }
+    assert baport.put_back_n_impl__PutBackN_I__peeking_next<i32, ScalarProbe>(mut pbn, { (x) -> bool => x > 9 }) == Option<i32>.None
+    assert pbn.top.len() == 1 && pbn.top[0] == 8
+    assert baport.put_back_n_impl__PutBackN_I__peeking_next<i32, ScalarProbe>(mut pbn, { (x) -> bool => x < 9 }) == Option<i32>.Some(8)
+    assert pbn.top.len() == 0
+}
+
+test "minmax implementations match rust" {
+    let direct = baport.minmax_impl<i32, ScalarProbe, i32>(move ScalarProbe { v0: 4, v1: 2, v2: 9, v3: 1, at: 0 }, { (x) -> i32 => x }, { (a, b, ka, kb) -> bool => ka < kb })
+    match move direct {
+        .MinMax { field0: min, field1: max } => assert min == 1 && max == 9,
+        _ => assert false,
+    }
+    let one = baport.minmax_impl<i32, ScalarProbe, i32>(move ScalarProbe { v0: 4, v1: 2, v2: 9, v3: 1, at: 3 }, { (x) -> i32 => x }, { (a, b, ka, kb) -> bool => ka < kb })
+    match move one {
+        .OneElement { field0: x } => assert x == 1,
+        _ => assert false,
+    }
+    let empty = baport.minmax_impl<i32, ScalarProbe, i32>(move ScalarProbe { v0: 4, v1: 2, v2: 9, v3: 1, at: 4 }, { (x) -> i32 => x }, { (a, b, ka, kb) -> bool => ka < kb })
+    assert match move empty { .NoElements => true, _ => false }
+
+    assert match move baport.minmax<i32, ScalarProbe>(move scalar_probe(10)) { .MinMax { field0: min, field1: max } => min == 10 && max == 13, _ => false }
+    assert match move baport.minmax_by_key<i32, ScalarProbe, i32>(move scalar_probe(10), { (x) -> i32 => 0 - x }) { .MinMax { field0: min, field1: max } => min == 13 && max == 10, _ => false }
+    assert match move baport.minmax_by<i32, ScalarProbe>(move scalar_probe(10), { (a, b) -> baport.Ext_std__cmp__Ordering => ordering_i32(b, a) }) { .MinMax { field0: min, field1: max } => min == 13 && max == 10, _ => false }
+}
+
+test "min and max set implementations match rust" {
+    let seq = ScalarProbe { v0: 3, v1: 1, v2: 1, v3: 2, at: 0 }
+    let direct_min = baport.min_set_impl<i32, ScalarProbe, i32>(move seq, { (x) -> i32 => x }, { (a, b, ka, kb) -> baport.Ext_std__cmp__Ordering => ordering_i32(ka, kb) })
+    assert direct_min.len() == 2 && direct_min[0] == 1 && direct_min[1] == 1
+    let direct_max = baport.max_set_impl<i32, ScalarProbe, i32>(move ScalarProbe { v0: 3, v1: 1, v2: 3, v3: 2, at: 0 }, { (x) -> i32 => x }, { (a, b, ka, kb) -> baport.Ext_std__cmp__Ordering => ordering_i32(ka, kb) })
+    assert direct_max.len() == 2 && direct_max[0] == 3 && direct_max[1] == 3
+
+    let ms = baport.min_set<i32, ScalarProbe>(move ScalarProbe { v0: 3, v1: 1, v2: 1, v3: 2, at: 0 })
+    assert ms.len() == 2 && ms[0] == 1 && ms[1] == 1
+    let msb = baport.min_set_by<i32, ScalarProbe>(move ScalarProbe { v0: 3, v1: 1, v2: 1, v3: 2, at: 0 }, { (a, b) -> baport.Ext_std__cmp__Ordering => ordering_i32(b, a) })
+    assert msb.len() == 1 && msb[0] == 3
+    let msk = baport.min_set_by_key<i32, ScalarProbe, i32>(move ScalarProbe { v0: 3, v1: 1, v2: 1, v3: 2, at: 0 }, { (x) -> i32 => 0 - x })
+    assert msk.len() == 1 && msk[0] == 3
+    let xs = baport.max_set<i32, ScalarProbe>(move ScalarProbe { v0: 3, v1: 1, v2: 3, v3: 2, at: 0 })
+    assert xs.len() == 2 && xs[0] == 3 && xs[1] == 3
+    let xsb = baport.max_set_by<i32, ScalarProbe>(move ScalarProbe { v0: 3, v1: 1, v2: 3, v3: 2, at: 0 }, { (a, b) -> baport.Ext_std__cmp__Ordering => ordering_i32(b, a) })
+    assert xsb.len() == 1 && xsb[0] == 1
+    let xsk = baport.max_set_by_key<i32, ScalarProbe, i32>(move ScalarProbe { v0: 3, v1: 1, v2: 3, v3: 2, at: 0 }, { (x) -> i32 => 0 - x })
+    assert xsk.len() == 1 && xsk[0] == 1
+}
+
+fn first_mismatch_i_summary(move diff: baport.Diff<ScalarProbe, ScalarProbe, i32, i32>) -> bool {
+    match move diff {
+        .FirstMismatch { field0: idx, field1: ri, field2: _ } => {
+            let parts = baport.adaptors__PutBack_I__into_parts<i32, ScalarProbe>(move ri)
+            idx == 1u64 && parts.0 == Option<i32>.Some(11) && parts.1.at == 2
+        },
+        _ => false,
+    }
+}
+
+fn first_mismatch_j_summary(move diff: baport.Diff<ScalarProbe, ScalarProbe, i32, i32>) -> bool {
+    match move diff {
+        .FirstMismatch { field0: idx, field1: _, field2: rj } => {
+            let parts = baport.adaptors__PutBack_I__into_parts<i32, ScalarProbe>(move rj)
+            idx == 1u64 && parts.0 == Option<i32>.Some(99) && parts.1.at == 2
+        },
+        _ => false,
+    }
+}
+
+fn shorter_summary(move diff: baport.Diff<ScalarProbe, ScalarProbe, i32, i32>) -> bool {
+    match move diff {
+        .Shorter { field0: idx, field1: ri } => {
+            let parts = baport.adaptors__PutBack_I__into_parts<i32, ScalarProbe>(move ri)
+            idx == 0u64 && parts.0 == Option<i32>.Some(10) && parts.1.at == 1
+        },
+        _ => false,
+    }
+}
+
+fn longer_summary(move diff: baport.Diff<ScalarProbe, ScalarProbe, i32, i32>) -> bool {
+    match move diff {
+        .Longer { field0: idx, field1: rj } => {
+            let parts = baport.adaptors__PutBack_I__into_parts<i32, ScalarProbe>(move rj)
+            idx == 0u64 && parts.0 == Option<i32>.Some(20) && parts.1.at == 1
+        },
+        _ => false,
+    }
+}
+
+
+test "diff with preserves mismatching heads and tails" {
+    let equal = baport.diff_with<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move scalar_probe(10), move scalar_probe(10), { (a, b) -> bool => a == b })
+    assert equal.is_none()
+
+    let mismatch = baport.diff_with<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move scalar_probe(10), move ScalarProbe { v0: 10, v1: 99, v2: 21, v3: 22, at: 0 }, { (a, b) -> bool => a == b })
+    assert match move mismatch { .Some(diff) => first_mismatch_i_summary(move diff), .None => false }
+    let mismatch_j = baport.diff_with<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move scalar_probe(10), move ScalarProbe { v0: 10, v1: 99, v2: 21, v3: 22, at: 0 }, { (a, b) -> bool => a == b })
+    assert match move mismatch_j { .Some(diff) => first_mismatch_j_summary(move diff), .None => false }
+
+    let shorter = baport.diff_with<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move scalar_probe(10), move ScalarProbe { v0: 0, v1: 0, v2: 0, v3: 0, at: 4 }, { (a, b) -> bool => a == b })
+    assert match move shorter { .Some(diff) => shorter_summary(move diff), .None => false }
+
+    let longer = baport.diff_with<i32, ScalarProbe, ScalarProbe, i32, ScalarProbe, ScalarProbe>(move ScalarProbe { v0: 0, v1: 0, v2: 0, v3: 0, at: 4 }, move scalar_probe(20), { (a, b) -> bool => a == b })
+    assert match move longer { .Some(diff) => longer_summary(move diff), .None => false }
+}
+
+test "indirect callback capture state matches rust ordering" {
+    let key_calls: u32 = 0
+    let keyed = baport.minmax_impl<i32, ScalarProbe, i32>(move scalar_probe(10), { (x) -> i32 => { key_calls += 1; x } }, { (a, b, ka, kb) -> bool => ka < kb })
+    assert match move keyed { .MinMax { field0: min, field1: max } => min == 10 && max == 13, _ => false }
+    assert key_calls == 4u32
+
+    let set_key_calls: u32 = 0
+    let compare_calls: u32 = 0
+    let set = baport.min_set_impl<i32, ScalarProbe, i32>(move scalar_probe(10), { (x) -> i32 => { set_key_calls += 1; x } }, { (a, b, ka, kb) -> baport.Ext_std__cmp__Ordering => { compare_calls += 1; ordering_i32(ka, kb) } })
+    assert set.len() == 1 && set[0] == 10
+    assert set_key_calls == 4u32
+    assert compare_calls == 3u32
 }

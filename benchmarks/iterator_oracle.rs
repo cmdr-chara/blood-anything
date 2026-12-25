@@ -207,6 +207,113 @@ impl Iterator for CollectOverrideProbe {
     }
 }
 
+// Exact copies of the private itertools implementation bodies under test.
+fn minmax_impl<I, K, F, L>(mut it: I, mut key_for: F, mut lt: L) -> itertools::MinMaxResult<I::Item>
+where
+    I: Iterator,
+    F: FnMut(&I::Item) -> K,
+    L: FnMut(&I::Item, &I::Item, &K, &K) -> bool,
+{
+    let (mut min, mut max, mut min_key, mut max_key) = match it.next() {
+        None => return itertools::MinMaxResult::NoElements,
+        Some(x) => match it.next() {
+            None => return itertools::MinMaxResult::OneElement(x),
+            Some(y) => {
+                let xk = key_for(&x);
+                let yk = key_for(&y);
+                if !lt(&y, &x, &yk, &xk) {
+                    (x, y, xk, yk)
+                } else {
+                    (y, x, yk, xk)
+                }
+            }
+        },
+    };
+
+    loop {
+        let first = match it.next() {
+            None => break,
+            Some(x) => x,
+        };
+        let second = match it.next() {
+            None => {
+                let first_key = key_for(&first);
+                if lt(&first, &min, &first_key, &min_key) {
+                    min = first;
+                } else if !lt(&first, &max, &first_key, &max_key) {
+                    max = first;
+                }
+                break;
+            }
+            Some(x) => x,
+        };
+        let first_key = key_for(&first);
+        let second_key = key_for(&second);
+        if !lt(&second, &first, &second_key, &first_key) {
+            if lt(&first, &min, &first_key, &min_key) {
+                min = first;
+                min_key = first_key;
+            }
+            if !lt(&second, &max, &second_key, &max_key) {
+                max = second;
+                max_key = second_key;
+            }
+        } else {
+            if lt(&second, &min, &second_key, &min_key) {
+                min = second;
+                min_key = second_key;
+            }
+            if !lt(&first, &max, &first_key, &max_key) {
+                max = first;
+                max_key = first_key;
+            }
+        }
+    }
+
+    itertools::MinMaxResult::MinMax(min, max)
+}
+
+fn min_set_impl<I, K, F, Compare>(mut it: I, mut key_for: F, mut compare: Compare) -> Vec<I::Item>
+where
+    I: Iterator,
+    F: FnMut(&I::Item) -> K,
+    Compare: FnMut(&I::Item, &I::Item, &K, &K) -> std::cmp::Ordering,
+{
+    match it.next() {
+        None => Vec::new(),
+        Some(element) => {
+            let mut current_key = key_for(&element);
+            let mut result = vec![element];
+            it.for_each(|element| {
+                let key = key_for(&element);
+                match compare(&element, &result[0], &key, &current_key) {
+                    std::cmp::Ordering::Less => {
+                        result.clear();
+                        result.push(element);
+                        current_key = key;
+                    }
+                    std::cmp::Ordering::Equal => {
+                        result.push(element);
+                    }
+                    std::cmp::Ordering::Greater => {}
+                }
+            });
+            result
+        }
+    }
+}
+
+fn max_set_impl<I, K, F, Compare>(it: I, key_for: F, mut compare: Compare) -> Vec<I::Item>
+where
+    I: Iterator,
+    F: FnMut(&I::Item) -> K,
+    Compare: FnMut(&I::Item, &I::Item, &K, &K) -> std::cmp::Ordering,
+{
+    min_set_impl(it, key_for, |it1, it2, key1, key2| {
+        compare(it2, it1, key2, key1)
+    })
+}
+
 fn main() {
     assert_eq!(
         ScalarProbe::new(10).map_into::<i64>().size_hint(),
@@ -713,4 +820,120 @@ fn main() {
     );
     let fused_collect: Vec<_> = CollectOverrideProbe.fuse().collect();
     assert!(fused_collect.is_empty());
+
+    // PutBack mutation, iteration, nth and peeking-next oracle.
+    let mut pb_exact = itertools::put_back(10..14);
+    assert_eq!(pb_exact.put_back(9), None);
+    assert_eq!(pb_exact.put_back(8), Some(9));
+    assert_eq!(pb_exact.next(), Some(8));
+    assert_eq!(pb_exact.next(), Some(10));
+    let pb_builder = itertools::put_back(20..24).with_value(7);
+    assert_eq!(pb_builder.into_parts().0, Some(7));
+    let mut pb_nth = itertools::put_back(40..44).with_value(30);
+    assert_eq!(pb_nth.nth(0), Some(30));
+    let mut pb_nth_two = itertools::put_back(40..44).with_value(30);
+    assert_eq!(pb_nth_two.nth(2), Some(41));
+    let mut pb_peek = itertools::put_back(10..14).with_value(7);
+    use itertools::PeekingNext;
+    assert_eq!(pb_peek.peeking_next(|x| *x > 8), None);
+    assert_eq!(pb_peek.peeking_next(|x| *x < 8), Some(7));
+    assert_eq!(pb_peek.peeking_next(|x| *x < 11), Some(10));
+    let mut pbn_peek = itertools::put_back_n(10..14);
+    pbn_peek.put_back(8);
+    assert_eq!(pbn_peek.peeking_next(|x| *x > 9), None);
+    assert_eq!(pbn_peek.peeking_next(|x| *x < 9), Some(8));
+
+    // diff_with oracle, including preservation of mismatching heads.
+    assert!(itertools::diff_with(10..14, 10..14, |a, b| a == b).is_none());
+    let mismatch = itertools::diff_with(10..14, [10, 99, 21, 22], |a, b| a == b).unwrap();
+    match mismatch {
+        itertools::Diff::FirstMismatch(idx, mut ri, mut rj) => {
+            assert_eq!(idx, 1);
+            assert_eq!(ri.next(), Some(11));
+            assert_eq!(ri.next(), Some(12));
+            assert_eq!(ri.next(), Some(13));
+            assert_eq!(ri.next(), None);
+            assert_eq!(rj.next(), Some(99));
+            assert_eq!(rj.next(), Some(21));
+            assert_eq!(rj.next(), Some(22));
+            assert_eq!(rj.next(), None);
+        }
+        _ => panic!("unexpected diff"),
+    }
+    assert!(matches!(
+        itertools::diff_with(10..14, std::iter::empty::<i32>(), |a, b| a == b),
+        Some(itertools::Diff::Shorter(0, _))
+    ));
+    assert!(matches!(
+        itertools::diff_with(std::iter::empty::<i32>(), 20..24, |a, b| a == b),
+        Some(itertools::Diff::Longer(0, _))
+    ));
+
+    // Exact private implementation copies and their public wrappers.
+    let direct_minmax = minmax_impl([4, 2, 9, 1].into_iter(), |x| *x, |_, _, ka, kb| ka < kb);
+    assert!(matches!(
+        direct_minmax,
+        itertools::MinMaxResult::MinMax(1, 9)
+    ));
+    let direct_one = minmax_impl([1].into_iter(), |x| *x, |_, _, ka, kb| ka < kb);
+    assert!(matches!(direct_one, itertools::MinMaxResult::OneElement(1)));
+    let direct_empty = minmax_impl(std::iter::empty::<i32>(), |x| *x, |_, _, ka, kb| ka < kb);
+    assert!(matches!(direct_empty, itertools::MinMaxResult::NoElements));
+    let mut key_calls = 0usize;
+    let keyed = minmax_impl(
+        10..14,
+        |x| {
+            key_calls += 1;
+            *x
+        },
+        |_, _, ka, kb| ka < kb,
+    );
+    assert!(matches!(keyed, itertools::MinMaxResult::MinMax(10, 13)));
+    assert_eq!(key_calls, 4);
+
+    let direct_min = min_set_impl([3, 1, 1, 2].into_iter(), |x| *x, |_, _, ka, kb| ka.cmp(kb));
+    assert_eq!(direct_min, vec![1, 1]);
+    let direct_max = max_set_impl([3, 1, 3, 2].into_iter(), |x| *x, |_, _, ka, kb| ka.cmp(kb));
+    assert_eq!(direct_max, vec![3, 3]);
+    let mut set_key_calls = 0usize;
+    let mut compare_calls = 0usize;
+    let set_copy = min_set_impl(
+        10..14,
+        |x| {
+            set_key_calls += 1;
+            *x
+        },
+        |_, _, ka, kb| {
+            compare_calls += 1;
+            ka.cmp(kb)
+        },
+    );
+    assert_eq!(set_copy, vec![10]);
+    assert_eq!(set_key_calls, 4);
+    assert_eq!(compare_calls, 3);
+
+    assert_eq!([3, 1, 1, 2].into_iter().min_set(), vec![1, 1]);
+    assert_eq!(
+        [3, 1, 1, 2].into_iter().min_set_by(|a, b| b.cmp(a)),
+        vec![3]
+    );
+    assert_eq!([3, 1, 1, 2].into_iter().min_set_by_key(|x| -x), vec![3]);
+    assert_eq!([3, 1, 3, 2].into_iter().max_set(), vec![3, 3]);
+    assert_eq!(
+        [3, 1, 3, 2].into_iter().max_set_by(|a, b| b.cmp(a)),
+        vec![1]
+    );
+    assert_eq!([3, 1, 3, 2].into_iter().max_set_by_key(|x| -x), vec![1]);
+    assert!(matches!(
+        (10..14).minmax(),
+        itertools::MinMaxResult::MinMax(10, 13)
+    ));
+    assert!(matches!(
+        (10..14).minmax_by_key(|x| -x),
+        itertools::MinMaxResult::MinMax(13, 10)
+    ));
+    assert!(matches!(
+        (10..14).minmax_by(|a, b| b.cmp(a)),
+        itertools::MinMaxResult::MinMax(13, 10)
+    ));
 }

@@ -8,7 +8,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn enum_cast(&mut self, value: &'tcx Expr<'tcx>, target: Ty<'tcx>) -> Code {
         let source = self.check.expr_ty(value);
         let def = source.ty_adt_def().ok_or("enum cast")?;
-        if !def.did().is_local() || def.variants().is_empty() || def.all_fields().next().is_some() {
+        if def.variants().is_empty() || def.all_fields().next().is_some() {
             return Err(format!("unsupported enum cast from {source}"));
         }
         self.ty(source)?;
