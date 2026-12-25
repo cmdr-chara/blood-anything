@@ -1758,6 +1758,20 @@ impl<'tcx> Function<'tcx> {
                 }
                 _ => return Err("destructuring parameter".into()),
             };
+            // Both Rust `self` and an explicit `this` map to Blood `this`.
+            // Keep the first spelling and reserve later parameters as well
+            // so a suffix never displaces a user-supplied `this_2`.
+            let name = if self.params.iter().any(|(used, _)| *used == name) {
+                let mut reserved: HashSet<_> = self.params.iter().map(|(n, _)| n.clone()).collect();
+                for param in body.params {
+                    if let PatKind::Binding(_, _, other, None) = param.pat.kind {
+                        reserved.insert(ident(other));
+                    }
+                }
+                unique_name(name, &mut reserved)
+            } else {
+                name
+            };
             if display_fmt && index == 1 {
                 self.fmt_param = Some(index);
                 self.params.push((name, "str".into()));
@@ -2442,6 +2456,7 @@ fn regex_lite_word_present(text: &str, word: &str) -> bool {
 pub struct Program<'tcx> {
     pub types: Types<'tcx>,
     pub functions: HashMap<Key<'tcx>, Function<'tcx>>,
+    pub global_names: HashSet<String>,
     // Concrete standard implementors (Vec/array/slice) that need a synthesized
     // Deref impl because a generic body is instantiated on them:
     // (trait, implementor, target, body).
@@ -3316,6 +3331,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         functions,
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
+        global_names: used,
     };
     for &key in &ids {
         let mut f = Function {
@@ -3397,7 +3413,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let suffix = suffix.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
             let stem = format!("{}__{suffix}", program.types.names[&key.id]);
             let mut f = Function {
-                name: unique_name(stem, &mut used),
+                name: unique_name(stem, &mut program.global_names),
                 ..Function::default()
             };
             let depth = depths[cursor] + 1;
