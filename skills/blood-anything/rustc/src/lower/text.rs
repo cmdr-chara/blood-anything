@@ -70,6 +70,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|imp| tcx.type_of(imp).skip_binder().is_str())
     }
 
+    pub(super) fn is_strip_suffix(&self, expr: &Expr<'tcx>) -> bool {
+        let id = match expr.kind {
+            E::MethodCall(..) => self.check.type_dependent_def_id(expr.hir_id),
+            E::Call(fun, _) if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() => Some(id),
+            _ => None,
+        };
+        id.is_some_and(|id| {
+            self.tcx.def_kind(id) == hir::def::DefKind::AssocFn
+                && self.str_method(id, "strip_suffix")
+        })
+    }
+
     pub(super) fn text_iterator(
         &mut self,
         mode: hir::BindingMode,
@@ -191,6 +203,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // Blood cannot infer the element type through a slice of an array
+    // literal. Pass the whole array directly for &['a', 'b'][..].
+    fn char_set_expr(&self, pat: &'tcx Expr<'tcx>) -> &'tcx Expr<'tcx> {
+        if let E::AddrOf(_, _, index) = pat.kind
+            && let E::Index(array, range, _) = index.kind
+            && matches!(array.kind, E::Array(_))
+            && self.range_full(range)
+        {
+            return array;
+        }
+        pat
+    }
+
     fn scalar_test(&mut self, pat: &'tcx Expr<'tcx>, c: &str, setup: &mut Vec<String>) -> Code {
         let ty = self.check.expr_ty(pat);
         let name = self.unique_local(format!("baPattern{}", pat.hir_id.local_id.as_u32()));
@@ -201,17 +226,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if matches!(ty.peel_refs().kind(), ty::Array(element, _) | ty::Slice(element) if element.is_char())
         {
             self.helper("baCharIn");
-            // Give the literal in &['a', 'b'][..] a fixed array slot. Blood
-            // cannot infer the element type through a slice expression.
-            let set = if let E::AddrOf(_, _, index) = pat.kind
-                && let E::Index(array, range, _) = index.kind
-                && matches!(array.kind, E::Array(_))
-                && self.range_full(range)
-            {
-                array
-            } else {
-                pat
-            };
+            let set = self.char_set_expr(pat);
             setup.push(format!(
                 "let {name}: {} = {}",
                 self.ty(self.check.expr_ty(set))?,
@@ -370,6 +385,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    fn reverse_text(
+        &mut self,
+        method: &str,
+        receiver: &'tcx Expr<'tcx>,
+        pattern: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let mut input = self.expr(receiver)?;
+        // Evaluating the pattern can rebind a Rust &str. Blood would then
+        // read the replacement through the first argument's view.
+        let simple = |e: &Expr<'_>| matches!(e.kind, E::Lit(_) | E::Path(_));
+        if !simple(pattern) && !matches!(pattern.kind, E::Array(items) if items.iter().all(simple))
+        {
+            input = format!("({input})[0..].clone()");
+        }
+        let pat = self.check.expr_ty(pattern).peel_refs();
+        if matches!(pat.kind(), ty::Array(c, _) | ty::Slice(c) if c.is_char()) {
+            let helper = if method == "rfind" {
+                "baRfindChars"
+            } else {
+                "baStripSuffixChars"
+            };
+            let set = self.char_set_expr(pattern);
+            self.helper(helper);
+            return Ok(format!("{helper}({input}, {})", self.expr(set)?));
+        }
+        let by = if pat.is_char() {
+            format!("std.text.from_scalar({})", self.expr(pattern)?)
+        } else if pat.is_str()
+            || pat
+                .ty_adt_def()
+                .is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String))
+        {
+            self.expr(pattern)?
+        } else {
+            return Err(format!("{method} pattern"));
+        };
+        if method == "rfind" {
+            return Ok(format!("(try std.text.rfind({input}, {by})).ok()"));
+        }
+        self.helper("baStripSuffix");
+        Ok(format!("baStripSuffix({input}, {by})"))
+    }
+
     pub(super) fn text_matches(
         &mut self,
         method: &str,
@@ -377,6 +435,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let options = match method {
+            "strip_suffix" | "rfind" if let [pattern] = args => {
+                return self.reverse_text(method, receiver, pattern).map(Some);
+            }
             "trim" | "trim_start" | "trim_end" => {
                 self.helper("baTrim");
                 let text = self.expr(receiver)?;
