@@ -1788,7 +1788,9 @@ impl<'tcx> Function<'tcx> {
                 // on the fixed-length specialization path.
                 ty::Array(element, size) if matches!(size.kind(), ty::ConstKind::Param(_)) => {
                     let can_borrow = match ty.kind() {
-                        ty::Ref(_, inner, _) => !inner.is_ref(),
+                        ty::Ref(_, inner, _) => {
+                            !inner.is_ref() || crate::types::nested_array_view(tcx, body, index, ty)
+                        }
                         _ => {
                             !matches!(param.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
                                 && tcx.type_is_copy_modulo_regions(
