@@ -380,15 +380,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!("while {y} > 0 {{\n    if ({y} & 1) == 1 {{ {power} = {power} * {x} }}\n    {y} = {y} >> 1\n    if {y} > 0 {{ {x} = {x} * {x} }}\n}}"));
                 power
             }
-            ("rem_euclid", [_]) => {
-                let rem = self.unique_local(format!("baRemEuclid{suffix}"));
-                lines.push(format!("let {rem}: {ty} = {x} % {y}"));
-                if integer.is_signed() {
-                    format!(
-                        "if {rem} < 0 {{ if {y} < 0 {{ {rem} - {y} }} else {{ {rem} + {y} }} }} else {{ {rem} }}"
-                    )
+            ("div_euclid" | "rem_euclid", [_]) => {
+                lines.push(format!("assert {y} != 0"));
+                if !integer.is_signed() {
+                    let op = if name == "div_euclid" { "/" } else { "%" };
+                    format!("({x} {op} {y})")
                 } else {
-                    rem
+                    // Both methods panic on MIN / -1 even with overflow checks off.
+                    let min = integer.int_size_and_signed(self.tcx).0.signed_int_min();
+                    lines.push(format!("assert !({x} == {min} && {y} == -1)"));
+                    let rem = self.unique_local(format!("baRemEuclid{suffix}"));
+                    lines.push(format!("let {rem}: {ty} = {x} % {y}"));
+                    // Correct a negative truncated remainder without negating MIN.
+                    if name == "div_euclid" {
+                        let div = self.unique_local(format!("baDivEuclid{suffix}"));
+                        lines.push(format!("let {div}: {ty} = {x} / {y}"));
+                        format!(
+                            "if {rem} < 0 {{ if {y} < 0 {{ {div} + 1 }} else {{ {div} - 1 }} }} else {{ {div} }}"
+                        )
+                    } else {
+                        format!(
+                            "if {rem} < 0 {{ if {y} < 0 {{ {rem} - {y} }} else {{ {rem} + {y} }} }} else {{ {rem} }}"
+                        )
+                    }
                 }
             }
             ("saturating_sub", [_]) => {
