@@ -5889,6 +5889,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(tr) = dynamic(ty) {
             return self.dispatch(tr, id, &all, false);
         }
+        let extend = name == "extend"
+            && tcx.trait_of_assoc(id).is_some_and(|tr| {
+                tcx.item_name(tr).as_str() == "Extend"
+                    && tcx.crate_name(tr.krate).as_str() == "core"
+            });
+        if extend
+            && let [source] = args
+            && let ty::Adt(def, params) = ty.kind()
+            && tcx.is_diagnostic_item(sym::Vec, def.did())
+            && let Some(code) = self.extend_from_fuse(source, params.type_at(0), receiver)?
+        {
+            return Ok(code);
+        }
         if name == "for_each"
             && tcx
                 .trait_of_assoc(id)
@@ -5915,13 +5928,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // and immutable strings, and cloneable data is cloned per element,
         // which matches extend exactly for data elements. The receiver must
         // be an exclusive place so the pushes land on the original vector.
-        if name == "extend"
-            && let [source_arg] = args
-            && tcx.trait_of_assoc(id).is_some_and(|tr| {
-                tcx.item_name(tr).as_str() == "Extend"
-                    && tcx.crate_name(tr.krate).as_str() == "core"
-            })
-        {
+        if extend && let [source_arg] = args {
             let recv_ty = ty.peel_refs();
             let element = match recv_ty.kind() {
                 ty::Adt(def, args2) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {

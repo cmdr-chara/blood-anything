@@ -519,6 +519,10 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baReplace" => &[REPLACE],
         "baStripPrefix" => &[STRIP_PREFIX],
         "baStripSuffix" => &[STRIP_SUFFIX],
+        "baCharWidth" => &[CHAR_WIDTH],
+        "baChunkMut" => &["fn baChunkMut<T>(mut source: [T], start: u64, end: u64) -> [T] from { source } {
+    source[start..end]
+}"],
         "baSplit" => &[SPLIT],
         "baAsciiCase" => &[ASCII_CASE],
         "baUtf16" => &[UTF16],

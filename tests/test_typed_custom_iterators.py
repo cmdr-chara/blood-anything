@@ -198,5 +198,210 @@ pub fn borrowed_loop_n(left: u64) -> u64 {
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
 
+    def test_iterator_sources_differentially(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "sources.rs"
+            source.write_text(r"""
+use std::ops::{Deref, DerefMut};
+
+pub struct Buffer<T> { pub data: Vec<T> }
+impl<T> Deref for Buffer<T> {
+    type Target = [T];
+    fn deref(&self) -> &[T] { &self.data }
+}
+impl<T> DerefMut for Buffer<T> {
+    fn deref_mut(&mut self) -> &mut [T] { &mut self.data }
+}
+pub fn edit(xs: &mut Buffer<u32>) {
+    for x in xs.iter_mut() { *x = x.wrapping_add(1); }
+}
+pub fn read(xs: &Buffer<u32>) -> u32 {
+    let mut acc = 0u32;
+    for &x in xs.iter() { acc = acc.wrapping_mul(33).wrapping_add(x); }
+    acc
+}
+pub fn wrapped(n: u32) -> u32 {
+    let mut xs = Buffer { data: vec![n; (n % 8) as usize] };
+    edit(&mut xs);
+    read(&xs)
+}
+pub fn change(xs: &mut [u32]) { xs[0] = xs[0].wrapping_add(xs.len() as u32); }
+pub fn chunk(xs: &mut [u32], width: usize, limit: usize) {
+    let mut calls = 0;
+    for (i, part) in xs.chunks_mut({ calls += 1; width }).take({ calls *= 2; limit }).enumerate() {
+        change(part);
+        if i == 1 { continue; }
+        part[part.len() - 1] = 9;
+        if i == 2 && width == 1 { break; }
+        if i == 3 { return; }
+    }
+    if !xs.is_empty() { xs[0] ^= calls; }
+}
+pub fn chunks(n: u32) -> u32 {
+    let mut xs = vec![n; (n % 25) as usize];
+    chunk(&mut xs, (n % 6 + 1) as usize, (n % 7) as usize);
+    let mut acc = 0u32;
+    for x in xs { acc = acc.wrapping_mul(31).wrapping_add(x); }
+    acc
+}
+pub fn repeated(n: u32) -> u32 {
+    let mut calls = 0u32;
+    let mut acc = 0u32;
+    for x in std::iter::repeat_n({ calls += 1; n }, { calls *= 2; (n % 6) as usize }) {
+        acc = acc.wrapping_add(x);
+    }
+    acc ^ calls
+}
+pub fn optional(n: u32) -> u32 {
+    let mut item = if n % 2 == 0 { Some(n) } else { None };
+    let mut xs = vec![7u32];
+    xs.extend(item.take());
+    xs.extend(item.take());
+    let mut acc = 0u32;
+    for x in xs { acc = acc.wrapping_mul(31).wrapping_add(x); }
+    acc
+}
+pub fn offsets(n: u32) -> u32 {
+    let mut acc = n;
+    for (i, c) in "aé中𐍈z".char_indices() {
+        if c == 'é' { continue; }
+        acc = acc.wrapping_mul(31).wrapping_add(i as u32).wrapping_add(c as u32);
+    }
+    acc
+}
+""")
+            port = root / "port"
+            result = subprocess.run(
+                [*CLI, source, port, "--verify", "--edges", "--count", "40"],
+                capture_output=True, text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertCountEqual(
+                report["verified_symbols"], ["wrapped", "chunks", "repeated", "optional", "offsets"]
+            )
+            self.assertEqual(report["verified_samples"], 200)
+
+    def test_chunks_mut_zero_width_panics_before_take(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "zero.rs"
+            source.write_text("""
+pub fn zero_width() {
+    let mut xs = [1u8, 2];
+    for part in xs.chunks_mut(0).take(0) { part[0] = 3; }
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], capture_output=True, check=True)
+            (port / "panic_test.blood").write_text("""namespace baport
+test "zero chunk width" { zero_width() }
+""")
+            blood = subprocess.run(
+                ["blood", "test", "--engine", "vm"], cwd=port, capture_output=True, text=True
+            )
+            self.assertNotEqual(blood.returncode, 0)
+            self.assertIn("failed=1", blood.stdout + blood.stderr)
+            source.write_text(source.read_text() + "\nfn main() { zero_width(); }\n")
+            binary = root / "oracle"
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition", "2024", source, "-o", binary],
+                check=True, capture_output=True,
+            )
+            rust = subprocess.run([binary], capture_output=True, text=True)
+            self.assertNotEqual(rust.returncode, 0)
+            self.assertIn("panicked", rust.stderr)
+
+    def test_generic_iterator_sources_and_rejected_views(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "generic.rs"
+            source.write_text(r"""
+use std::ops::{Deref, DerefMut};
+pub struct Lazy<I: Iterator> { pub it: std::iter::Fuse<I>, pub buf: Vec<I::Item> }
+impl<I: Iterator> Lazy<I> {
+    pub fn fill(&mut self, n: usize) { self.buf.extend(self.it.by_ref().take(n)); }
+}
+pub fn sum<I: IntoIterator<Item = u32>>(source: I) -> u32 {
+    let mut total = 0;
+    for item in source {
+        if item == 2 { continue; }
+        total += item;
+    }
+    total
+}
+
+pub struct View { data: Vec<u32>, calls: u32 }
+impl Deref for View {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] { &self.data[1..] }
+}
+impl DerefMut for View {
+    fn deref_mut(&mut self) -> &mut [u32] {
+        self.calls += 1;
+        &mut self.data
+    }
+}
+pub fn subslice(v: &View) -> u32 { v.iter().copied().sum() }
+pub fn side_effect(v: &mut View) { for x in v.iter_mut() { *x = 5; } }
+pub fn rebound(xs: &mut [u32]) {
+    for mut part in xs.chunks_mut(2) {
+        part = &mut part[1..];
+        part.fill(0);
+    }
+}
+#[derive(Clone)]
+pub struct NotCopy { pub data: Vec<u32> }
+pub fn repeat_owned(value: NotCopy) -> usize { std::iter::repeat_n(value, 3).count() }
+""")
+            port = root / "port"
+            result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in report["functions"]}
+            for name in ["subslice", "side_effect", "rebound", "repeat_owned"]:
+                self.assertTrue(functions[name]["todo"], name)
+            with (port / "port.blood").open("a") as out:
+                out.write(r"""
+struct Stream { index: u32 }
+impl BaTrait_std_iter_Iterator<u32> for Stream {
+    fn next(mut arg0: Self) -> Option<u32> {
+        arg0.index += 1
+        if arg0.index == 4 { .None } else { .Some(arg0.index) }
+    }
+}
+struct Source { start: u32 }
+impl BaTrait_std_iter_IntoIterator<u32, Stream> for Source {
+    fn into_iter(move arg0: Self) -> Stream { Stream { index: arg0.start } }
+    fn into_iter_next(mut arg0: Stream) -> Option<u32> {
+        BaTrait_std_iter_Iterator.next(mut arg0)
+    }
+}
+test "generic into_iter and bounded Fuse reborrow" {
+    assert sum<Stream, Source>(Source { start: 0 }) == 4
+    assert sum<Stream, Source>(Source { start: 3 }) == 0
+    let it: Ext_std__iter__Fuse<Stream> = Ext_std__iter__Fuse { iter: .Some(Stream { index: 0 }) }
+    let state: Lazy<Stream, u32> = Lazy { it: it, buf: [] }
+    Lazy_I__fill<u32, Stream>(mut state, 0)
+    assert state.buf.len() == 0
+    Lazy_I__fill<u32, Stream>(mut state, 2)
+    assert state.buf.len() == 2
+    assert state.buf[1] == 2
+    Lazy_I__fill<u32, Stream>(mut state, 4)
+    assert state.buf.len() == 3
+    assert state.buf[2] == 3
+    assert state.it.iter.is_none()
+    Lazy_I__fill<u32, Stream>(mut state, 1)
+    assert state.buf.len() == 3
+}
+""")
+            runtime = subprocess.run(
+                ["blood", "test", "--engine", "vm"], cwd=port, capture_output=True, text=True
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
+            self.assertIn("passed=1", runtime.stdout + runtime.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()
