@@ -5171,22 +5171,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("computed mutable loan owner".into());
         }
         let loan_name = self.unique_local(format!("baLoan{}", receiver.hir_id.local_id.as_u32()));
-        let payload = format!("({loan_name}[0]).clone()");
         let direct_place = matches!(loan.kind, crate::program::LoanProjectionKind::Whole)
             .then(|| owner_place.clone());
-        let writeback = match &loan.kind {
-            crate::program::LoanProjectionKind::Whole => String::new(),
-            crate::program::LoanProjectionKind::Field(fields) => {
-                let mut place = owner_place;
-                for field in fields {
-                    place.push('.');
-                    place.push_str(field.as_str());
-                }
-                format!("{place} = {payload}")
-            }
-            crate::program::LoanProjectionKind::EnumVariant(variant) => {
-                format!("{owner_place} = .{variant}({payload})")
-            }
+        let writeback = if direct_place.is_some() {
+            String::new()
+        } else {
+            self.loan_writeback_place(&owner_place, &loan, &loan_name)
         };
         Ok(Some((loan_name, extraction_code, writeback, direct_place)))
     }

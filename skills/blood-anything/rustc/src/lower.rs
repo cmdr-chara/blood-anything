@@ -252,6 +252,7 @@ pub struct Lower<'a, 'tcx> {
     own_text_views: bool,
     writebacks: Vec<ActiveWriteback>,
     loan_receivers: HashMap<hir::HirId, String>,
+    indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
     loan_claimed: bool,
     suppress_box_copy: bool,
@@ -557,6 +558,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             own_text_views: false,
             writebacks: Vec::new(),
             loan_receivers: HashMap::new(),
+            indexed_loan_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
             loan_claimed: false,
             suppress_box_copy: false,
@@ -3574,6 +3576,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     ) -> String {
         let payload = format!("({loan_name}[0]).clone()");
         match &loan.kind {
+            crate::program::LoanProjectionKind::Indexed(_) => String::new(),
             crate::program::LoanProjectionKind::Whole => {
                 format!("{owner_place} = {payload}")
             }
@@ -5869,7 +5872,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let owner = function.params[loan.input].0.clone();
         let payload_ty = self.ty(loan.payload)?;
         match &loan.kind {
-            crate::program::LoanProjectionKind::Whole => Err("mutable loan whole body".into()),
+            crate::program::LoanProjectionKind::Whole
+            | crate::program::LoanProjectionKind::Indexed(_) => Err("expected copy-out loan".into()),
             crate::program::LoanProjectionKind::Field(fields) => {
                 let mut place = owner;
                 for field in fields {
@@ -6055,7 +6059,126 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ])))
     }
 
+    fn indexed_loan_return(&mut self, expr: &'tcx Expr<'tcx>, root: hir::HirId) -> Code {
+        match expr.kind {
+            E::Match(_, arms, MatchSource::Normal) => {
+                // Keep the ordinary match lowering for the discriminant,
+                // patterns and guards. Only replace the returned places.
+                self.indexed_loan_arms
+                    .extend(arms.iter().map(|arm| arm.body.hir_id));
+                self.expr(expr)
+            }
+            E::Path(ref path)
+                if let Res::Def(hir::def::DefKind::Ctor(..), ctor) =
+                    self.check.qpath_res(path, expr.hir_id)
+                    && self
+                        .tcx
+                        .is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone) =>
+            {
+                Ok(".None".into())
+            }
+            E::Call(fun, [arg])
+                if let E::Path(ref path) = fun.kind
+                    && let Res::Def(hir::def::DefKind::Ctor(..), ctor) =
+                        self.check.qpath_res(path, fun.hir_id)
+                    && self
+                        .tcx
+                        .is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome) =>
+            {
+                Ok(format!(".Some({})", self.indexed_loan_return(arg, root)?))
+            }
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place)
+                if let E::Index(base, index, _) = place.kind
+                    && let ty::Adt(def, args) = self.check.expr_ty(base).peel_refs().kind()
+                    && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    && self.program.types.global_allocator(args)
+                    && self.place_root(base) == Some(root)
+                    && matches!(
+                        self.check.expr_ty(index).kind(),
+                        ty::Uint(ty::UintTy::Usize)
+                    ) =>
+            {
+                let mut setup = Vec::new();
+                let owner = self
+                    .exclusive_place(base, &mut setup)?
+                    .ok_or("mutable vector owner")?;
+                if !setup.is_empty() {
+                    return Err("computed mutable vector owner".into());
+                }
+                let at = self.unique_local(format!("baIndex{}", place.hir_id.local_id.as_u32()));
+                let value = self.slice_bound(index)?;
+                Ok(block(&[
+                    format!("let {at}: u64 = {value}"),
+                    format!("{owner}[{at}..{at} + 1]"),
+                ]))
+            }
+            E::MethodCall(segment, source, [fallback], _)
+                if segment.ident.name.as_str() == "unwrap_or_else"
+                    && let ty::Adt(option, _) = self.check.expr_ty(source).kind()
+                    && self.tcx.is_lang_item(option.did(), crate::LangItem::Option) =>
+            {
+                self.unwrap_indexed_loan(source, fallback, root)
+            }
+            _ => Err("mutable loan projection".into()),
+        }
+    }
+
+    // Only a diverging fallback keeps the source of the returned view unique.
+    fn unwrap_indexed_loan(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        fallback: &'tcx Expr<'tcx>,
+        root: hir::HirId,
+    ) -> Code {
+        let E::MethodCall(_, owner, _, _) = source.kind else {
+            return Err("expected mutable lookup".into());
+        };
+        let loan = self
+            .check
+            .type_dependent_def_id(source.hir_id)
+            .and_then(|id| self.program.functions.get(&Key::original(id)))
+            .and_then(|f| f.loan_projection.as_ref());
+        if self.place_root(owner) != Some(root)
+            || !matches!(
+                loan,
+                Some(crate::program::LoanProjection {
+                    input: 0,
+                    kind: crate::program::LoanProjectionKind::Indexed(_),
+                    ..
+                })
+            )
+        {
+            return Err("mutable lookup source".into());
+        }
+        let E::Closure(closure) = fallback.kind else {
+            return Err("mutable lookup fallback".into());
+        };
+        if !self
+            .check
+            .expr_ty(self.tcx.hir_body(closure.body).value)
+            .is_never()
+        {
+            return Err("mutable lookup fallback loan".into());
+        }
+        self.loan_claimed = true;
+        let option = self.expr(source)?;
+        let mut setup = Vec::new();
+        let missing = self.closure(fallback, &[], &mut setup)?;
+        if !setup.is_empty() {
+            return Err("mutable loan fallback captures".into());
+        }
+        let found = self.unique_local("baFound".into());
+        Ok(format!(
+            "match {option} {{ .Some({found}) => {found}, .None => {missing} }}"
+        ))
+    }
+
     fn return_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(loan) = &self.program.functions[&self.key].loan_projection
+            && let crate::program::LoanProjectionKind::Indexed(root) = loan.kind
+        {
+            return self.indexed_loan_return(expr, root);
+        }
         if let Some(result) = self.mutable_loan_whole_return(expr)? {
             return Ok(result);
         }
@@ -6527,6 +6650,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if self.indexed_loan_arms.remove(&e.hir_id) {
+            return self.return_value(e);
+        }
         if let Some(place) = self.loan_receivers.get(&e.hir_id) {
             return Ok(place.clone());
         }
@@ -8401,7 +8527,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 key,
                                 violation: false,
                             };
-                            intravisit::walk_expr(&mut scan, arm.body);
+                            intravisit::Visitor::visit_expr(&mut scan, arm.body);
                             if scan.violation {
                                 return Err("mutable loan binding escape".into());
                             }
@@ -8418,10 +8544,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             }
                             let body = lowered?;
                             let writeback = self.loan_writeback_place(owner_place, loan, &binding);
-                            cases.push(format!(
-                                ".Some({binding}) => {}",
+                            let body = if writeback.is_empty() {
+                                body
+                            } else {
                                 block(&[format!("defer {writeback}"), body])
-                            ));
+                            };
+                            cases.push(format!(".Some({binding}) => {body}"));
                             continue;
                         }
                     }

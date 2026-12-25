@@ -35,6 +35,73 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_indexed_mutable_loans(self):
+        source = self.root / "indexed.rs"
+        source.write_text("""
+use std::collections::HashMap;
+pub struct Entry { value: i32, name: String }
+impl Entry { pub fn put(&mut self, v: i32) { self.value = v; } }
+pub struct Store {
+    entries: Vec<Entry>, other: Vec<Entry>,
+    names: HashMap<String, usize>, alternatives: HashMap<String, usize>,
+}
+impl Store {
+    pub fn lookup(&mut self, key: &str) -> Option<&mut Entry> {
+        if let Some(&i) = self.names.get(key) {
+            return Some(&mut self.entries[i]);
+        }
+        match self.alternatives.get(key) {
+            Some(&i) => Some(&mut self.other[i]),
+            None => None,
+        }
+    }
+    pub fn required(&mut self, key: &str) -> &mut Entry {
+        self.lookup(key).unwrap_or_else(|| panic!("missing {key}"))
+    }
+    pub fn change(&mut self, key: &str, v: i32) {
+        self.required(key).put(v)
+    }
+    pub fn at(&mut self, i: usize) -> &mut Entry { &mut self.entries[i] }
+    pub fn change_at(&mut self, i: usize, v: i32) { self.at(i).put(v); }
+}
+
+pub fn exercise(v: i32) -> i32 {
+    let mut s = Store {
+        entries: vec![Entry { value: 1, name: String::new() }, Entry { value: 2, name: String::new() }],
+        other: vec![Entry { value: 3, name: String::new() }],
+        names: HashMap::new(), alternatives: HashMap::new(),
+    };
+    s.names.insert(String::from("b"), 1);
+    s.alternatives.insert(String::from("b"), 0);
+    s.alternatives.insert(String::from("c"), 0);
+    s.change("b", v);
+    if s.other[0].value != 3 { return 0; }
+    match s.lookup("missing") {
+        Some(_entry) => return 1,
+        None => (),
+    }
+    s.change("c", 5);
+    match s.lookup("c") {
+        Some(entry) => entry.put(7),
+        None => return 2,
+    }
+    s.change_at(0, 9);
+    s.entries[1].value ^ s.entries[0].value ^ s.other[0].value
+}
+fn two<'a>(x: &'a mut Vec<Entry>, y: &'a mut Vec<Entry>, n: usize) -> &'a mut Entry {
+    if n == 0 { return &mut x[n]; }
+    &mut y[n]
+}
+fn mixed(s: &mut Store, i: usize) -> &mut Entry {
+    if i == 0 { return s.other.first_mut().unwrap(); }
+    &mut s.entries[i]
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["exercise"])
+        self.assertTrue(items["two"]["todo"])
+        self.assertTrue(items["mixed"]["todo"])
+
     def test_refmut_writeback_field_of_enum_payload(self):
         source = self.root / "field_writeback.rs"
         source.write_text("""

@@ -2096,7 +2096,7 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
-    fn global_allocator(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
+    pub(crate) fn global_allocator(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
         args.types()
             .last()
             .and_then(|t| t.ty_adt_def())

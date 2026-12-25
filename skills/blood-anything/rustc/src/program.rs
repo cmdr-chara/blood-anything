@@ -55,6 +55,9 @@ pub enum LoanProjectionKind {
     Whole,
     Field(Vec<String>),
     EnumVariant(String),
+    // A one-element slice into the owner's vector. The caller writes
+    // through it directly, even when several vectors can supply the loan.
+    Indexed(hir::HirId),
 }
 
 #[derive(Clone)]
@@ -1322,6 +1325,19 @@ fn loan_some_binding<'tcx>(
     Some((ident(tcx.item_name(variant_did)), key))
 }
 
+fn indexed_loan_tail(tail: &hir::Expr<'_>) -> bool {
+    use hir::ExprKind as E;
+    match tail.kind {
+        E::Match(_, arms, hir::MatchSource::Normal) => {
+            arms.iter().any(|arm| indexed_loan_tail(arm.body))
+        }
+        E::Call(_, [arg]) => indexed_loan_tail(arg),
+        E::AddrOf(_, hir::Mutability::Mut, place) => matches!(place.kind, E::Index(..)),
+        E::MethodCall(segment, _, [_], _) => segment.ident.name.as_str() == "unwrap_or_else",
+        _ => false,
+    }
+}
+
 fn loan_projection<'tcx>(
     tcx: TyCtxt<'tcx>,
     types: &Types<'tcx>,
@@ -1390,6 +1406,21 @@ fn loan_projection<'tcx>(
                 kind: LoanProjectionKind::Whole,
             });
         }
+    }
+    // Preserve the normal statement and branch lowering for lookups with
+    // early returns. Lower checks the source of each returned slice.
+    if let hir::ExprKind::Block(block, _) = body.value.kind
+        && let Some(tail) = block.expr
+        && let ty::Adt(def, _) = payload.kind()
+        && def.is_struct()
+        && def.did().is_local()
+        && indexed_loan_tail(tail)
+    {
+        return Some(LoanProjection {
+            input: input_index,
+            payload,
+            kind: LoanProjectionKind::Indexed(root),
+        });
     }
     let tail = loan_tail(body.value)?;
     if !optional {
@@ -1950,6 +1981,18 @@ impl<'tcx> Function<'tcx> {
             result
         } else if let Some(snapshot) = snapshot_borrow_type {
             snapshot
+        } else if let Some(LoanProjection {
+            kind: LoanProjectionKind::Indexed(_),
+            payload,
+            ..
+        }) = &self.loan_projection
+        {
+            let view = format!("[{}]", types.blood(*payload)?);
+            if output.is_ref() {
+                view
+            } else {
+                format!("Option<{view}>")
+            }
         } else if self.loan_projection.is_some() {
             types.mutable_loan_type(output)?
         } else if types.mutable_view_output(output) {
@@ -2360,6 +2403,14 @@ impl<'tcx> Function<'tcx> {
         if self.output != "()" {
             head.push_str(&format!(" -> {}", self.output));
         }
+        if let Some(LoanProjection {
+            kind: LoanProjectionKind::Indexed(_),
+            input,
+            ..
+        }) = &self.loan_projection
+        {
+            head.push_str(&format!(" from {{ {} }}", self.params[*input].0));
+        }
         for (kind, effects) in [
             ("needs", &self.effects.needs),
             ("fails", &self.effects.fails),
@@ -2381,7 +2432,11 @@ impl<'tcx> Function<'tcx> {
         // function: callers would construct BaCow values whose type no
         // longer matches the erased parameter. Crate-internal callers keep
         // the variant-preserving signature consistently.
-        if !self.cow_observed.get() && !self.output.contains("BaCow") && !called_in_crate {
+        if self.loan_projection.is_none()
+            && !self.cow_observed.get()
+            && !self.output.contains("BaCow")
+            && !called_in_crate
+        {
             let mut rewrites = Vec::new();
             for (_, (param, ty)) in self.params.iter().enumerate() {
                 let erased = match ty.as_str() {
@@ -2624,7 +2679,12 @@ impl<'tcx> Program<'tcx> {
         } else if self.functions[&key]
             .loan_projection
             .as_ref()
-            .is_some_and(|loan| !matches!(loan.kind, LoanProjectionKind::Whole))
+            .is_some_and(|loan| {
+                matches!(
+                    loan.kind,
+                    LoanProjectionKind::Field(_) | LoanProjectionKind::EnumVariant(_)
+                )
+            })
         {
             lower.mutable_loan_body()
         } else if self.functions[&key].loan_projection.is_none()
