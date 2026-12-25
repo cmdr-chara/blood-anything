@@ -12,7 +12,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if wide_int(self.check.expr_ty(expr)) {
             self.wide_value(expr)
         } else {
-            self.expr(expr)
+            self.text_copy_value(expr)
         }
     }
 

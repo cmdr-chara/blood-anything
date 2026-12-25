@@ -2814,7 +2814,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         }
                         return Ok(format!(".Ok({value})"));
                     }
-                    return self.expr(arg);
+                    return self.text_copy_value(arg);
                 }
                 if tcx.is_lang_item(parent, LangItem::ResultErr) {
                     let mut value = self.expr(arg)?;
@@ -2850,11 +2850,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let name = self.constructor_ty(self.check.expr_ty(e))?;
             let mut fields = Vec::new();
+            let signature = tcx.fn_sig(id).instantiate_identity().skip_binder();
             for (i, arg) in args.iter().enumerate() {
-                let value = if self.program.functions[&self.key].snapshot_borrows {
+                // Static text fields own their bytes. A literal is already owned.
+                let field = signature.inputs()[i];
+                let value = if self.program.functions[&self.key].snapshot_borrows
+                    || (crate::types::shared_str(field)
+                        && !self.program.types.borrowed(field)
+                        && !matches!(arg.kind, E::Lit(_)))
+                {
                     self.value(arg)?
                 } else {
-                    self.expr(arg)?
+                    self.text_copy_value(arg)?
                 };
                 fields.push(format!("field{i}: {value}"));
             }
