@@ -157,7 +157,7 @@ cp benchmarks/typed_json_coverage.blood benchmarks/typed_image_coverage.blood "$
 cp benchmarks/typed_values.rs "$probe/src/"
 cp benchmarks/typed_traits.rs "$probe/src/"
 cp benchmarks/typed_missing.rs "$probe/src/"
-cp benchmarks/typed_merged.rs "$probe/src/"
+cp benchmarks/typed_merged.rs benchmarks/typed_witness.rs "$probe/src/"
 cp benchmarks/typed_floats.rs benchmarks/typed_kernels.rs "$probe/src/"
 {
   echo 'pub mod pnm_header_original {'

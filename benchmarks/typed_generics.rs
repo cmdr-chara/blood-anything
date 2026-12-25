@@ -34,6 +34,7 @@ mod hexparse;
 mod hill_extract;
 mod typed_external;
 mod typed_merged;
+mod typed_witness;
 mod typed_missing;
 mod missing_image_thumbnail;
 mod size_hint;
@@ -6138,7 +6139,7 @@ fn image_cow_snapshots() {
         let (left, top, width, height, dispose, millis) = gif_frame_original::parts_from_frame(&frame);
         assert_eq!(dispose, gif::DisposalMethod::Background);
         let rendered = byte_vec(buffer);
-        println!("    let gf{case} = Ext_gif__Frame {{ delay: {}u16, dispose: Ext_gif__DisposalMethod.Background, transparent: Option<u8>.None, needs_user_input: false, top: {}u16, left: {}u16, width: {}u16, height: {}u16, interlaced: false, palette: Option<Vec<u8>>.None, buffer: {rendered} }}", frame.delay, frame.top, frame.left, frame.width, frame.height);
+        println!("    let gf{case} = Ext_gif__Frame {{ delay: {}u16, dispose: Ext_gif__DisposalMethod.Background, transparent: Option<u8>.None, needs_user_input: false, top: {}u16, left: {}u16, width: {}u16, height: {}u16, interlaced: false, palette: Option<Vec<u8>>.None, buffer: BaCowBytes.{} {{ field0: {rendered} }} }}", frame.delay, frame.top, frame.left, frame.width, frame.height, if borrowed { "Borrowed" } else { "Owned" });
         println!("    let fi{case} = codecs__gif__FrameInfo_new_from_frame(gf{case})");
         println!("    assert fi{case}.left == {left} && fi{case}.top == {top} && fi{case}.width == {width} && fi{case}.height == {height}");
         println!("    assert match fi{case}.disposal_method {{ .Background => true, _ => false }}");
@@ -6255,6 +6256,7 @@ fn main() {
         }
         Some("image") => {
             typed_merged::image();
+            typed_witness::image();
             typed_fmt::forward_image_ico();
             typed_fmt::debug_image_errors();
             typed_fmt::image();
@@ -6417,6 +6419,7 @@ fn main() {
         }
         Some("json") => {
             typed_merged::json();
+            typed_witness::json();
             typed_fmt::json();
             typed_fmt::debug_json();
             json_numbers();
