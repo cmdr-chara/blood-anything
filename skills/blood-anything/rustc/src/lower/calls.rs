@@ -6620,6 +6620,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.result_method(e, receiver, name, args);
         }
         let option = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::Option));
+        // strip_suffix returns owned text in Blood, so unwrap_or also
+        // needs an owned fallback even when Rust reuses the original &str.
+        if name == "unwrap_or"
+            && self.is_option_method(id)
+            && let [fallback] = args
+            && self.is_strip_suffix(receiver)
+        {
+            let suffix = self.expr(receiver)?;
+            let mut default = self.expr(fallback)?;
+            if !matches!(fallback.kind, E::Lit(_)) {
+                default = format!("({default})[0..].clone()");
+            }
+            return Ok(format!("{suffix}.unwrap_or({default})"));
+        }
         if option
             && matches!(
                 name,
@@ -7278,16 +7292,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
         }
         if inherent
+            && name == "strip_prefix"
             && let [pattern] = args
-            && let Some(helper) = match name {
-                "strip_prefix" => Some("baStripPrefix"),
-                "strip_suffix" => Some("baStripSuffix"),
-                _ => None,
-            }
             && let Some(pattern) = self.text_pattern(pattern)?
         {
-            self.helper(helper);
-            return Ok(format!("{helper}({}, {pattern})", self.expr(receiver)?));
+            self.helper("baStripPrefix");
+            return Ok(format!(
+                "baStripPrefix({}, {pattern})",
+                self.expr(receiver)?
+            ));
         }
         if text
             && args.is_empty()
