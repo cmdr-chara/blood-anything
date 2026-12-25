@@ -69,6 +69,7 @@ pub struct Function<'tcx> {
     pub name: String,
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
+    pub copied_callback: Option<DefId>,
     pub generics: Vec<String>,
     pub ordered: BTreeSet<u32>,
     // Type parameters for which the generated Blood signature requires Copy.
@@ -1485,6 +1486,12 @@ impl<'tcx> Function<'tcx> {
             return Err("unsafe or variadic function".into());
         }
         let body = tcx.hir_body_owned_by(id.expect_local());
+        if key.args.is_none() {
+            self.copied_callback = crate::lower::copied_callback(types, id, body);
+            if self.copied_callback.is_some() {
+                self.owned.insert(0);
+            }
+        }
         types.projections.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
         let generics = tcx.generics_of(id);
@@ -1620,6 +1627,10 @@ impl<'tcx> Function<'tcx> {
                                     .insert(name.clone(), (owner, param.index, item));
                             }
                             self.projections.extend(names);
+                        }
+                        if self.copied_callback.is_some() {
+                            // Later FnMut parameters already mention Self::Item.
+                            types.projections.replace(self.projections.clone());
                         }
                     }
                     let name = type_param_name(param.name, param.index);
