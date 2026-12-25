@@ -4833,9 +4833,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         return Err("constant pattern".into());
                     }
                     let value = self.constant(self.resolve(id, p.hir_id))?;
+                    let ty = self.check.pat_ty(pat);
+                    // These constants lower to Blood literal patterns (a pair
+                    // of u64 literals for wide integers). A fresh guard binding
+                    // here would be absent from the sibling alternatives.
+                    if self.or_pattern_depth.get() != 0
+                        && (ty.is_integral() || ty.is_char() || ty.is_bool())
+                    {
+                        return Ok(value);
+                    }
                     let name =
                         self.unique_local(format!("baConst{}", pat.hir_id.local_id.as_u32()));
-                    let tests = self.structural_equality(&name, self.check.pat_ty(pat), &value)?;
+                    let tests = self.structural_equality(&name, ty, &value)?;
                     self.pattern_guards.borrow_mut().extend(tests);
                     Ok(name)
                 }
