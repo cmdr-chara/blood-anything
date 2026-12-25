@@ -642,7 +642,7 @@ impl<'tcx> Types<'tcx> {
             // Blood generic declarations constrain type parameters to Copy
             // unless the container owns them, so a parameter is cloneable in
             // exactly the same generic subset is_copy admits.
-            ty::Param(_) => self
+            ty::Param(_) | ty::Alias(..) => self
                 .typing_env
                 .borrow()
                 .map(|env| tcx_type_is_copy(self.tcx, env, ty))

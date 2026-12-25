@@ -516,8 +516,10 @@ pub mod image_errors {
 // fail on a chosen call observes the bytes, the call count and the error.
 mod writers {
     use image::error::{ImageError, ImageResult};
+    use image::ExtendedColorType;
     use serde_json::ser::{CharEscape, CompactFormatter, Formatter, PrettyFormatter};
     use std::io::{self, Read, Seek, SeekFrom, Write};
+    use byteorder_lite::{LittleEndian, WriteBytesExt};
 
     #[derive(Clone, Copy)]
     struct Sink {
@@ -852,11 +854,209 @@ mod writers {
         Ok(())
     }
 
+
+    fn blood_byteorder_sink() {
+        println!("impl BaTrait_byteorder_lite_WriteBytesExt for Sink {{");
+        println!("    fn write_u8(mut s: Self, byte: u8) -> std.Result<(), BaIoError> {{");
+        println!("        s.calls += 1");
+        println!("        if s.calls == s.fail_at {{ return .Err(BaIoError {{ kind: .BrokenPipe, message: \"stop\" }}) }}");
+        println!("        s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(byte.to_u64() + 1)");
+        println!("        .Ok(())\n    }}");
+        println!("    fn write_u16_byteorder_lite__LittleEndian(mut s: Self, value: u16) -> std.Result<(), BaIoError> {{");
+        println!("        s.calls += 1");
+        println!("        if s.calls == s.fail_at {{ return .Err(BaIoError {{ kind: .BrokenPipe, message: \"stop\" }}) }}");
+        println!("        for byte in [(value % 256u16).to_u8(), (value / 256u16).to_u8()] {{ s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(byte.to_u64() + 1) }}");
+        println!("        .Ok(())\n    }}");
+        println!("    fn write_u32_byteorder_lite__LittleEndian(mut s: Self, value: u32) -> std.Result<(), BaIoError> {{");
+        println!("        s.calls += 1");
+        println!("        if s.calls == s.fail_at {{ return .Err(BaIoError {{ kind: .BrokenPipe, message: \"stop\" }}) }}");
+        println!("        for byte in [(value % 256u32).to_u8(), ((value / 256u32) % 256u32).to_u8(), ((value / 65536u32) % 256u32).to_u8(), (value / 16777216u32).to_u8()] {{ s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(byte.to_u64() + 1) }}");
+        println!("        .Ok(())\n    }}\n}}");
+    }
+
+    fn write_icondir_original<W: Write>(w: &mut W, num_images: u16) -> io::Result<()> {
+        w.write_u16::<LittleEndian>(0)?;
+        w.write_u16::<LittleEndian>(1)?;
+        w.write_u16::<LittleEndian>(num_images)?;
+        Ok(())
+    }
+
+    fn write_direntry_original<W: Write>(
+        w: &mut W,
+        width: u8,
+        height: u8,
+        color: ExtendedColorType,
+        data_start: u32,
+        data_size: u32,
+    ) -> io::Result<()> {
+        w.write_u8(width)?;
+        w.write_u8(height)?;
+        w.write_u8(0)?;
+        w.write_u8(0)?;
+        w.write_u16::<LittleEndian>(1)?;
+        w.write_u16::<LittleEndian>(color.bits_per_pixel())?;
+        w.write_u32::<LittleEndian>(data_size)?;
+        w.write_u32::<LittleEndian>(data_start)?;
+        Ok(())
+    }
+
+    struct BmpProbe<W> {
+        writer: W,
+    }
+
+    impl<W: Write> BmpProbe<W> {
+        fn encode_rgb(
+            &mut self,
+            image: &[u8],
+            width: u32,
+            height: u32,
+            row_padding: u32,
+            bytes_per_pixel: u32,
+        ) -> io::Result<()> {
+            let width = width as usize;
+            let height = height as usize;
+            let x_stride = bytes_per_pixel as usize;
+            let y_stride = width * x_stride;
+            for row in (0..height).rev() {
+                let row_start = row * y_stride;
+                for px in image[row_start..][..y_stride].chunks_exact(x_stride) {
+                    let r = px[0];
+                    let g = px[1];
+                    let b = px[2];
+                    self.writer.write_all(&[b, g, r])?;
+                }
+                self.write_row_pad(row_padding)?;
+            }
+            Ok(())
+        }
+
+        fn encode_rgba(
+            &mut self,
+            image: &[u8],
+            width: u32,
+            height: u32,
+            row_padding: u32,
+            bytes_per_pixel: u32,
+        ) -> io::Result<()> {
+            let width = width as usize;
+            let height = height as usize;
+            let x_stride = bytes_per_pixel as usize;
+            let y_stride = width * x_stride;
+            for row in (0..height).rev() {
+                let row_start = row * y_stride;
+                for px in image[row_start..][..y_stride].chunks_exact(x_stride) {
+                    let r = px[0];
+                    let g = px[1];
+                    let b = px[2];
+                    let a = px[3];
+                    self.writer.write_all(&[b, g, r, a])?;
+                }
+                self.write_row_pad(row_padding)?;
+            }
+            Ok(())
+        }
+
+        fn encode_gray(
+            &mut self,
+            image: &[u8],
+            width: u32,
+            height: u32,
+            row_padding: u32,
+            bytes_per_pixel: u32,
+            palette: Option<&[[u8; 3]]>,
+        ) -> io::Result<()> {
+            if let Some(palette) = palette {
+                for item in palette {
+                    self.writer.write_all(&[item[2], item[1], item[0], 0])?;
+                }
+            } else {
+                for val in 0u8..=255 {
+                    self.writer.write_all(&[val, val, val, 0])?;
+                }
+            }
+            let x_stride = bytes_per_pixel;
+            let y_stride = width * x_stride;
+            for row in (0..height).rev() {
+                let row_start = row * y_stride;
+                if x_stride == 1 {
+                    self.writer.write_all(&image[row_start as usize..][..y_stride as usize])?;
+                } else {
+                    for col in 0..width {
+                        let pixel_start = (row_start + (col * x_stride)) as usize;
+                        self.writer.write_u8(image[pixel_start])?;
+                    }
+                }
+                self.write_row_pad(row_padding)?;
+            }
+            Ok(())
+        }
+
+        fn encode_1bit_palette(
+            &mut self,
+            image: &[u8],
+            width: u32,
+            _height: u32,
+            row_padding: u32,
+            palette: Option<&[[u8; 3]]>,
+        ) -> io::Result<()> {
+            if let Some(palette) = palette {
+                for item in palette.iter().take(2) {
+                    self.writer.write_all(&[item[2], item[1], item[0], 0])?;
+                }
+                for _ in palette.len()..2 {
+                    self.writer.write_all(&[0, 0, 0, 0])?;
+                }
+            } else {
+                self.writer.write_all(&[0, 0, 0, 0])?;
+                self.writer.write_all(&[255, 255, 255, 0])?;
+            }
+            let bytes_per_row = width.div_ceil(8) as usize;
+            for row in image.chunks_exact(bytes_per_row).rev() {
+                self.writer.write_all(row)?;
+                self.write_row_pad(row_padding)?;
+            }
+            Ok(())
+        }
+
+        fn write_row_pad(&mut self, row_pad_size: u32) -> io::Result<()> {
+            for _ in 0..row_pad_size {
+                self.writer.write_u8(0)?;
+            }
+            Ok(())
+        }
+    }
+
+    fn encoder_case(
+        n: usize,
+        fail_at: u64,
+        call: &str,
+        after: &BmpProbe<Sink>,
+        outcome: Result<u64, String>,
+    ) {
+        println!("    let e{n} = BmpEncoder<Sink> {{ writer: Sink {{ hash: 7, calls: 0, fail_at: {fail_at} }} }}");
+        let expected = match &outcome {
+            Ok(v) => v.to_string(),
+            Err(_) => "0".into(),
+        };
+        let failed = outcome.as_ref().err().cloned().unwrap_or_default();
+        println!(
+            "    let er{n} = match (try {call}) {{ .Ok(_) => (1u64, \"\"), .Err(e) => (0u64, e.value.message) }}",
+            call = call.replace("$", &format!("mut e{n}"))
+        );
+        println!("    assert er{n}.0 == {expected}");
+        println!("    assert er{n}.1 == {failed:?}");
+        println!(
+            "    assert e{n}.writer.hash == {} && e{n}.writer.calls == {}",
+            after.writer.hash, after.writer.calls
+        );
+    }
+
     pub fn image() {
         blood_sink(
             Some(("BaTrait_std_io_Write", "BaIoError")),
             Some(("BaTrait_std_io_Seek", "BaIoError")),
         );
+        blood_byteorder_sink();
         println!("test \"Image generic writers\" {{");
         let mut n = 0;
         for fail in [0, 1] {
@@ -917,6 +1117,90 @@ mod writers {
                 );
                 n += 1;
             }
+        }
+
+        for fail in [0, 2] {
+            let mut sink = Sink::new(fail);
+            let result = write_icondir_original(&mut sink, 3)
+                .map(|()| 1)
+                .map_err(|e| text(&e));
+            case(
+                n,
+                fail,
+                "write_icondir<Sink>($, 3)",
+                "1u64",
+                "e.value.message",
+                sink,
+                result,
+            );
+            n += 1;
+            let mut sink = Sink::new(fail);
+            let result = write_direntry_original(
+                &mut sink,
+                255,
+                254,
+                ExtendedColorType::Rgb8,
+                123456,
+                789,
+            )
+            .map(|()| 1)
+            .map_err(|e| text(&e));
+            case(
+                n,
+                fail,
+                "write_direntry<Sink>($, 255, 254, ExtendedColorType.Rgb8, 123456, 789)",
+                "1u64",
+                "e.value.message",
+                sink,
+                result,
+            );
+            n += 1;
+        }
+
+        println!("    let rgb_image: [u8] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]");
+        println!("    let rgba_image: [u8] = [1, 2, 3, 4, 5, 6, 7, 8]");
+        println!("    let gray_image: [u8] = [9, 10]");
+        println!("    let packed_image: [u8] = [169, 66, 24, 129]");
+        let mut emit_encoder = |fail: u64, call: String, run: &dyn Fn(&mut BmpProbe<Sink>) -> io::Result<()>| {
+            let mut encoder = BmpProbe { writer: Sink::new(fail) };
+            let result = run(&mut encoder).map(|()| 1).map_err(|e| text(&e));
+            encoder_case(n, fail, &call, &encoder, result);
+            n += 1;
+        };
+        for fail in [0, 1] {
+            emit_encoder(
+                fail,
+                "codecs__bmp__encoder__BmpEncoder_W__write_row_pad<Sink>($, 3)".into(),
+                &|encoder| encoder.write_row_pad(3),
+            );
+        }
+        for fail in [0, 5] {
+            emit_encoder(
+                fail,
+                "codecs__bmp__encoder__BmpEncoder_W__encode_rgb<Sink>($, rgb_image, 2, 2, 2, 3)".into(),
+                &|encoder| encoder.encode_rgb(&[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12], 2, 2, 2, 3),
+            );
+        }
+        for fail in [0, 2] {
+            emit_encoder(
+                fail,
+                "codecs__bmp__encoder__BmpEncoder_W__encode_rgba<Sink>($, rgba_image, 1, 2, 0, 4)".into(),
+                &|encoder| encoder.encode_rgba(&[1, 2, 3, 4, 5, 6, 7, 8], 1, 2, 0, 4),
+            );
+        }
+        for fail in [0, 258] {
+            emit_encoder(
+                fail,
+                "codecs__bmp__encoder__BmpEncoder_W__encode_gray<Sink>($, gray_image, 2, 1, 2, 1, Option<[[u8; 3]]>.None)".into(),
+                &|encoder| encoder.encode_gray(&[9, 10], 2, 1, 2, 1, None),
+            );
+        }
+        for fail in [0, 6] {
+            emit_encoder(
+                fail,
+                "codecs__bmp__encoder__BmpEncoder_W__encode_1bit_palette<Sink>($, packed_image, 9, 2, 2, Option<[[u8; 3]]>.None)".into(),
+                &|encoder| encoder.encode_1bit_palette(&[169, 66, 24, 129], 9, 2, 2, None),
+            );
         }
         println!("}}");
     }

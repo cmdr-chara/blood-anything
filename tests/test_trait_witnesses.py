@@ -139,7 +139,7 @@ impl<T: Primitive> Get for Wrap<T> {
                 "duplicate_projection",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
-            self.assertEqual(functions["uses_blanket"]["todo"], "unresolved trait argument")
+            self.assertIsNone(functions["uses_blanket"]["todo"])
             self.assertCountEqual(
                 report["verified_symbols"], ["use_outer", "use_pixel", "use_norm"]
             )

@@ -1,0 +1,4 @@
+ImageTemplate::<'a>::new	ImageTemplate__a__new
+<ImageTemplate<'_> as OutputDims>::output_dims	ImageTemplate_____output_dims
+ImageTemplateMask::<'a>::new	ImageTemplateMask__a__new
+<ImageTemplateMask<'_> as OutputDims>::output_dims	ImageTemplateMask_____output_dims

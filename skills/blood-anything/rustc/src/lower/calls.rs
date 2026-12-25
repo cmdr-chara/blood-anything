@@ -438,6 +438,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{name}.As{concrete}({value})"))
     }
 
+    fn trait_bound_proven(&self, tr: DefId, actual: Ty<'tcx>) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        if self.tcx.generics_of(tr).count() != 1 {
+            return false;
+        }
+        let infcx = self.tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let obligation = Obligation::new(
+            self.tcx,
+            ObligationCause::dummy(),
+            self.tcx.param_env(self.id),
+            ty::TraitRef::new(self.tcx, tr, [actual]),
+        );
+        infcx.predicate_must_hold_modulo_regions(&obligation)
+    }
+
     // A custom Rust Ord implementation can reverse the natural ordering.
     // Only forward parameters with the same bound or use built-in scalar order.
     fn check_ordering(&self, target: DefId, args: ty::GenericArgsRef<'tcx>) -> Result<(), String> {
@@ -451,6 +470,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.program.functions[&self.key].traits.contains(&(tr, p.index)))
                     || projection_has_trait(self.tcx, arg, tr)
                     || !arg.has_non_region_param()
+                    || (matches!(arg.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
+                        && self.trait_bound_proven(tr, arg))
             });
             if !forwarded {
                 return Err("unresolved trait argument".into());
@@ -899,6 +920,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else if function.owned.contains(&index)
                 && matches!(arg.kind, E::Path(_) | E::Field(..))
             {
+                if matches!(self.check.expr_ty_adjusted(arg).kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                    if inner.has_non_region_param() && !self.program.types.is_copy(*inner))
+                {
+                    self.fatal = true;
+                    return Err("generic argument that moves".into());
+                }
                 value = format!("move {value}");
             } else if function.owned.contains(&index)
                 && matches!(arg.kind, E::Match(..))
@@ -2360,11 +2387,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             // vec![expr; n] evaluates expr once, before n, even for n == 0.
             // User-defined Clone implementations may have observable effects.
             let element = types.type_at(0);
-            let container = matches!(element.kind(), ty::Adt(inner, args)
-                if (tcx.is_diagnostic_item(sym::Vec, inner.did())
-                    || tcx.is_lang_item(inner.did(), LangItem::Option))
-                    && args.type_at(0).is_primitive());
-            if !element.is_primitive() && !container {
+            let cloneable =
+                self.program.types.cloneable_data(element) && !self.handwritten_clone(element);
+            if !element.is_primitive() && !cloneable {
                 return Err(format!("vector repetition requires Clone for {element}"));
             }
             let ty = self.ty(element)?;
@@ -2372,7 +2397,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             let item = format!("baElement{suffix}");
             let length = format!("baLength{suffix}");
             let output = format!("baVector{suffix}");
-            let copy = if container { ".clone()" } else { "" };
+            let copy = if element.is_primitive() {
+                ""
+            } else {
+                ".clone()"
+            };
             return Ok(block(&[
                 format!("let {item}: {ty} = {}", self.expr(value)?),
                 format!("let {length}: u64 = {}", self.expr(count)?),
@@ -2411,6 +2440,74 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || tcx.is_diagnostic_item(sym::default_fn, id))
         {
             return Ok("[]".into());
+        }
+        // Widening integer try_from always succeeds, so only `.Ok` is built.
+        if let [value] = args
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryFrom, tr))
+            && let Some((dest, error)) = result_parts(tcx, self.check.expr_ty(e))
+        {
+            let source = self.check.expr_ty(value);
+            if source.is_integral()
+                && dest.is_integral()
+                && !crate::types::wide_int(source)
+                && !crate::types::wide_int(dest)
+            {
+                let bounds = |ty: Ty<'tcx>| {
+                    let (size, signed) = ty.int_size_and_signed(tcx);
+                    if signed {
+                        (size.signed_int_min(), size.signed_int_max())
+                    } else {
+                        (0, size.unsigned_int_max() as i128)
+                    }
+                };
+                let (min, max) = bounds(source);
+                let (lower, upper) = bounds(dest);
+                if min >= lower && max <= upper {
+                    let source_name = self.ty(source)?;
+                    let target = self.ty(dest)?;
+                    let temp = self.unique_local(format!("baTfVal{}", e.hir_id.local_id.as_u32()));
+                    let converted = if target == source_name {
+                        temp.clone()
+                    } else {
+                        format!("{temp}.to_{target}()")
+                    };
+                    // `From` conversions have an uninhabited error, which any
+                    // Blood type can stand in for.
+                    let result = if error.is_never() {
+                        format!("std.Result<{target}, ()>")
+                    } else {
+                        self.ty(self.check.expr_ty(e))?
+                    };
+                    self.std_results.insert(e.hir_id);
+                    return Ok(block(&[
+                        format!("let {temp}: {source_name} = {}", self.expr(value)?),
+                        format!("{result}.Ok({converted})"),
+                    ]));
+                }
+            }
+        }
+        // std::mem::take replaces the place with the type default and
+        // returns the old value: exactly blood's std.mem.replace. Only
+        // derived/builtin defaults are exact; a handwritten Default stays
+        // out because invoking it is user code the gate cannot see here.
+        if let [dest] = args
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "core::mem::take" | "std::mem::take"
+            )
+        {
+            let inner = self.check.expr_ty(dest).peel_refs();
+            let Some(default) = self.derived_default(inner) else {
+                return Err("mem::take default".into());
+            };
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(dest, &mut lines)? else {
+                return Err("mem::take place".into());
+            };
+            lines.push(format!("std.mem.replace(mut {place}, {default})"));
+            return Ok(block(&lines));
         }
         if args.is_empty()
             && tcx.is_diagnostic_item(sym::default_fn, id)
@@ -2510,7 +2607,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .traits
                         .contains(&(outer, param.index))
                 });
-            if direct || projected {
+            let proven = generic_args
+                .skip_binder()
+                .iter()
+                .find_map(|arg| arg.as_type())
+                .is_some_and(|ty| {
+                    matches!(ty.peel_refs().kind(), ty::Param(_))
+                        && self.trait_bound_proven(owner, ty)
+                });
+            if direct || projected || proven {
                 return self.call_operation_with_site(
                     e,
                     owner,
@@ -2522,6 +2627,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let (target, types) = self.resolved(id, generic_args.skip_binder());
+        if !target.is_local()
+            && let Some(code) =
+                self.external_mir_call(target, types, e, &args.iter().collect::<Vec<_>>())?
+        {
+            return Ok(code);
+        }
         self.invoke_instantiated(
             self.call_key(target, types)?,
             &args.iter().collect::<Vec<_>>(),
@@ -3726,6 +3837,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if matches!(name, "push" | "push_back" | "push_front" | "insert")
+            && !id.is_local()
+            && args.iter().any(|arg| {
+                matches!(
+                    self.check.expr_ty_adjusted(arg).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                )
+            })
+        {
+            return Err("stored mutable borrow".into());
+        }
         // <[T; N]>::as_slice views the array as a slice: the annotated
         // binding performs blood's array-to-slice coercion once.
         if name == "as_slice"
@@ -4431,6 +4553,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         }
         if name == "ok" && args.is_empty() && result_parts(tcx, ty).is_some() {
+            // An integer try_from/try_into feeding .ok() drops the error: the
+            // conversion lowers directly to the Option with exact semantics.
+            if let Some((dest, _)) = result_parts(tcx, ty)
+                && dest.is_integral()
+            {
+                let output = self.check.expr_ty(e);
+                if let E::Call(fun, [value]) = receiver.kind
+                    && self.check.expr_ty(value).is_integral()
+                    && let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind()
+                    && tcx
+                        .trait_of_assoc(callee)
+                        .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryFrom, tr))
+                {
+                    return self
+                        .with_callee(fun, |lower| lower.integer_try_from_ok(value, dest, output));
+                }
+                if let E::MethodCall(conv, value, [], _) = receiver.kind
+                    && conv.ident.name.as_str() == "try_into"
+                    && self.check.expr_ty(value).is_integral()
+                    && self
+                        .check
+                        .type_dependent_def_id(receiver.hir_id)
+                        .and_then(|callee| tcx.trait_of_assoc(callee))
+                        .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryInto, tr))
+                {
+                    return self.integer_try_from_ok(value, dest, output);
+                }
+            }
             if let Some(code) = self.parse_integer(receiver)? {
                 return Ok(code);
             }
@@ -4804,6 +4954,99 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let inherent =
             text && tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
+        // str::contains with a string pattern: blood carries the same
+        // substring test. Char and closure patterns stay out.
+        if inherent
+            && name == "contains"
+            && let [pat] = args
+        {
+            let pat_ty = self.check.expr_ty(pat).peel_refs();
+            let pattern = if pat_ty.is_str() {
+                self.expr(pat)?
+            } else if pat_ty.is_char() {
+                format!("std.text.from_scalar({})", self.expr(pat)?)
+            } else {
+                return Err("contains pattern".into());
+            };
+            return Ok(format!("({}).contains({})", self.expr(receiver)?, pattern));
+        }
+        // <[T]>::join concatenates text items with the separator between
+        // them: empty input is empty text, a single item has no separator.
+        // Receiver and separator evaluate once each, receiver first. The
+        // loop copies bytes exactly like alloc's implementation.
+        if name == "join"
+            && let [sep] = args
+            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc" | "std")
+        {
+            let recv_ty = self.check.expr_ty(receiver).peel_refs();
+            let element = match recv_ty.kind() {
+                ty::Slice(inner) => *inner,
+                ty::Array(inner, _) => *inner,
+                ty::Adt(def, params) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                    params.type_at(0)
+                }
+                _ => return Err("join receiver".into()),
+            };
+            let element = element.peel_refs();
+            let textish = element.is_str()
+                || element
+                    .ty_adt_def()
+                    .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String));
+            if !textish {
+                return Err("join element".into());
+            }
+            let sep_ty = self.check.expr_ty(sep).peel_refs();
+            let n = e.hir_id.local_id.as_u32();
+            let items = self.unique_local(format!("baJoinItems{n}"));
+            let glue = self.unique_local(format!("baJoinSep{n}"));
+            let out = self.unique_local(format!("baJoin{n}"));
+            let first = self.unique_local(format!("baJoinFirst{n}"));
+            let at = self.unique_local(format!("baJoinAt{n}"));
+            let mut lines = Vec::new();
+            let recv_code = self.expr(receiver)?;
+            let sep_code = self.expr(sep)?;
+            let sep_code = if sep_ty.is_char() {
+                format!("std.text.from_scalar({sep_code})")
+            } else if sep_ty.is_str()
+                || sep_ty
+                    .ty_adt_def()
+                    .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
+            {
+                sep_code
+            } else {
+                return Err("join separator".into());
+            };
+            lines.push(format!("let {items} = {recv_code}"));
+            lines.push(format!("let {glue}: str = {sep_code}"));
+            lines.push(format!("let {out}: str = \"\""));
+            lines.push(format!("let {first}: bool = true"));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {items}.len() {{ if !{first} {{ std.text.push(mut {out}, {glue}) }}; std.text.push(mut {out}, {items}[{at}]); {first} = false; {at} = {at} + 1 }}"
+            ));
+            lines.push(out);
+            return Ok(block(&lines));
+        }
+        // str::find returns the byte index as an Option; blood's find is a
+        // fail-channel substring search over byte offsets, exact for both.
+        if inherent
+            && name == "find"
+            && let [pat] = args
+        {
+            let pat_ty = self.check.expr_ty(pat).peel_refs();
+            let pattern = if pat_ty.is_str() {
+                self.expr(pat)?
+            } else if pat_ty.is_char() {
+                format!("std.text.from_scalar({})", self.expr(pat)?)
+            } else {
+                return Err("find pattern".into());
+            };
+            return Ok(format!(
+                "(try ({}).find({})).ok()",
+                self.expr(receiver)?,
+                pattern
+            ));
+        }
         if inherent && args.is_empty() && matches!(name, "trim" | "trim_start" | "trim_end") {
             self.program.types.helpers.borrow_mut().insert("baTrim");
             let text = self.expr(receiver)?;
@@ -4889,6 +5132,60 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id).is_none()
         {
             return self.expr(receiver);
+        }
+        // Vec::resize(new_len, value): truncate or extend with clones. The
+        // blood pop/push loops are exact for Copy element data; generic or
+        // handwritten-Clone elements stay out because clone provenance is not
+        // provable. Both arguments evaluate once, before any mutation.
+        if vector
+            && name == "resize"
+            && let [length, fill] = args
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let element = match self.check.expr_ty(receiver).peel_refs().kind() {
+                ty::Adt(_, params) => params.type_at(0),
+                _ => return Err("resize element".into()),
+            };
+            let param_copy = match element.kind() {
+                ty::Param(param) => {
+                    let name = if param.name == rustc_span::kw::SelfUpper {
+                        "BaSelf".to_owned()
+                    } else {
+                        ident(param.name)
+                    };
+                    self.program.functions[&self.key]
+                        .generics
+                        .iter()
+                        .any(|generic| generic.starts_with(&format!("{name}: Copy")))
+                }
+                _ => false,
+            };
+            if !param_copy
+                && (matches!(element.kind(), ty::Param(_))
+                    || !self.program.types.cloneable_data(element)
+                    || self.handwritten_clone(element))
+            {
+                return Err("resize element".into());
+            }
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("resized place".into());
+            };
+            let n = e.hir_id.local_id.as_u32();
+            let target = self.unique_local(format!("baRszLen{n}"));
+            let value = self.unique_local(format!("baRszVal{n}"));
+            let gone = self.unique_local(format!("baRszGone{n}"));
+            lines.push(format!("let {target}: u64 = {}", self.expr(length)?));
+            let elem_ty = self.ty(element)?;
+            lines.push(format!("let {value}: {elem_ty} = {}", self.expr(fill)?));
+            lines.push(format!(
+                "while {place}.len() > {target} {{ let {gone}: bool = (try {place}.pop()).is_ok() }}"
+            ));
+            lines.push(format!(
+                "while {place}.len() < {target} {{ {place}.push(({value}).clone()) }}"
+            ));
+            return Ok(block(&lines));
         }
         if vector
             && name == "truncate"
@@ -5608,6 +5905,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         None,
                     );
                 }
+            }
+            if !target.is_local()
+                && let Some(code) = self.external_mir_call(target, types, e, &all)?
+            {
+                return Ok(code);
             }
             return Err(format!("method {}", tcx.def_path_str(id)));
         }

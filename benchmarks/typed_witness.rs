@@ -467,6 +467,15 @@ impl BaTrait_std_io_Read for WitnessTape {
 }
 impl BaTrait_codecs_pnm_decoder_HeaderReader for WitnessTape {
     fn read_next_u32(mut arg0: Self) -> std.Result<u32, ImageError> { .Ok(0) }
+    fn read_bitmap_header(mut arg0: Self, encoding: SampleEncoding) -> std.Result<BitmapHeader, ImageError> {
+        match BaTrait_codecs_pnm_decoder_HeaderReader.read_next_u32(mut arg0) {
+            .Err(e) => .Err(e),
+            .Ok(width) => match BaTrait_codecs_pnm_decoder_HeaderReader.read_next_u32(mut arg0) {
+                .Err(e) => .Err(e),
+                .Ok(height) => .Ok(BitmapHeader { encoding: encoding, height: height, width: width })
+            }
+        }
+    }
 }
 fn tape_message(e: BaError0) -> str { match e.value { .IoError { field0: io } => io.message.clone(), _ => "other" } }"#;
 

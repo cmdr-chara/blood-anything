@@ -37,8 +37,15 @@ def analyze(source, stage, edition):
     if source.name == "Cargo.toml":
         # A unique extra argument invalidates Cargo's cached target even on repeated runs.
         marker = "--cfg=ba_translate_" + secrets.token_hex(8)
+        # Small dependency bodies are read from MIR. The variable would replace
+        # the flags in the crate's Cargo configuration, so only extend it.
+        config = []
+        if "RUSTFLAGS" in env:
+            env["RUSTFLAGS"] += " -Zalways-encode-mir"
+        elif "CARGO_ENCODED_RUSTFLAGS" not in env:
+            config = ["--config", 'build.rustflags=["-Zalways-encode-mir"]']
         env.update(RUSTC_WORKSPACE_WRAPPER=str(driver), BA_CARGO=marker)
-        cmd = [*rustup, "cargo", "rustc", "--quiet", "--lib", "--manifest-path",
+        cmd = [*rustup, "cargo", *config, "rustc", "--quiet", "--lib", "--manifest-path",
                source, "--profile", "check", "--", marker]
     else:
         cmd = [driver, source, "--crate-type=lib", "--crate-name=ba_input",

@@ -40,6 +40,58 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // `try_from`/`try_into` feeding `.ok()` drops the error entirely, so the
+    // conversion can lower straight to an Option: no error representation is
+    // ever materialized. The input is evaluated exactly once, before the
+    // range test, matching Rust's order.
+    pub(super) fn integer_try_from_ok(
+        &mut self,
+        value: &'tcx Expr<'tcx>,
+        dest: Ty<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Code {
+        let source = self.check.expr_ty(value);
+        if wide_int(source) || wide_int(dest) || !source.is_integral() || !dest.is_integral() {
+            return Err("unsupported integer conversion".into());
+        }
+        let source_name = self.ty(source)?;
+        let target = self.ty(dest)?;
+        let bounds = |ty: Ty<'tcx>| {
+            let (size, signed) = ty.int_size_and_signed(self.tcx);
+            if signed {
+                (size.signed_int_min(), size.signed_int_max())
+            } else {
+                (0, size.unsigned_int_max() as i128)
+            }
+        };
+        let (min, max) = bounds(source);
+        let (lower, upper) = bounds(dest);
+        let temp = self.unique_local(format!("baConvertOk{}", value.hir_id.local_id.as_u32()));
+        let mut lines = vec![format!("let {temp}: {source_name} = {}", self.expr(value)?)];
+        let mut checks = Vec::new();
+        if min < lower {
+            checks.push(format!("{temp} >= {lower}"));
+        }
+        if max > upper {
+            checks.push(format!("{temp} <= {upper}"));
+        }
+        let fits = if checks.is_empty() {
+            "true".to_owned()
+        } else {
+            checks.join(" && ")
+        };
+        let converted = if target == source_name {
+            temp
+        } else {
+            format!("{temp}.to_{target}()")
+        };
+        let option = self.ty(output)?;
+        lines.push(format!(
+            "if {fits} {{ {option}.Some({converted}) }} else {{ {option}.None }}"
+        ));
+        Ok(block(&lines))
+    }
+
     // `TryFrom` integer conversion followed by `unwrap`. The range assert is
     // the unwrap trap; conversion methods are exact after that assert.
     pub(super) fn integer_try_from_unwrap(

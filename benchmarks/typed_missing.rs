@@ -130,8 +130,10 @@ trait CopiedEnlargeable: Sized + num::Bounded + num::NumCast {
         num::NumCast::from(self).unwrap()
     }
 }
+impl CopiedEnlargeable for u8 { type Larger = u32; }
 impl CopiedEnlargeable for u16 { type Larger = u32; }
 impl CopiedEnlargeable for u32 { type Larger = u64; }
+
 
 trait CopiedRgbToLuma: Copy + Sized + CopiedEnlargeable {
     // Exact default body copied from the pinned private RgbToLuma trait.
@@ -236,6 +238,8 @@ fn print_rust_missing_impls() {
     println!("impl BaTrait_math_binomial_coefficient_num_traits_One for i32 {{ fn one() -> i32 {{ 1 }} }}");
     println!("impl BaTrait_math_binomial_coefficient_num_traits_One for u32 {{ fn one() -> u32 {{ 1u32 }} }}");
     println!("impl BaTrait_math_binomial_coefficient_num_traits_One for f64 {{ fn one() -> f64 {{ 1.0 }} }}");
+    println!("impl BaTrait_math_binomial_coefficient_num_traits_FromPrimitive for i32 {{ fn from_usize(arg0: u64) -> Option<i32> {{ if arg0 <= 2147483647 {{ Option<i32>.Some(arg0.to_i32()) }} else {{ Option<i32>.None }} }} }}");
+    println!("impl BaTrait_math_binomial_coefficient_num_traits_FromPrimitive for f64 {{ fn from_usize(arg0: u64) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }} }}");
 }
 
 fn print_field_impls() {
@@ -660,6 +664,249 @@ pub fn rust() {
     print_dinic_case("i64", "i64", 3, 0i64);
     print_dinic_case("i64", "i64", 4, i64::MAX);
     println!("}}");
+
+    println!("test \"missing mean direct generic\" {{");
+    println!("    assert match mean<i32>([]) {{ .Some(_) => false, .None => true }}");
+    for values in [
+        vec![2023.1112f64],
+        vec![0.0, 1.0, 2.0, 3.0, 4.0],
+        vec![-7.0, 4.0, 53.0, 2.0, 1.0, -9.0, 0.0, 2.0, 3.0, -6.0],
+    ] {
+        let oracle = the_algorithms_rust::math::mean(values.clone()).unwrap();
+        let rendered = values.iter().map(|x| f64_expr(*x)).collect::<Vec<_>>().join(", ");
+        println!("    assert match mean<f64>([{rendered}]) {{ .Some(v) => v.to_bits() == {}, .None => false }}", oracle.to_bits());
+    }
+    println!("    assert match mean<f64>([]) {{ .Some(_) => false, .None => true }}");
+    println!("    assert match mean<i32>([1, 2]) {{ .Some(v) => v == 1, .None => false }}");
+    println!("}}");
+    rust_stdmethod_bodies();
+}
+
+pub fn rust_stdmethod_bodies() {
+    use the_algorithms_rust::ciphers::another_rot13 as another_rot13_real;
+    use the_algorithms_rust::conversions::{convert_pressure as cp_real, convert_weight as cw_real, PressureUnit, WeightUnit};
+    use the_algorithms_rust::graph::solve_two_satisfiability as ts_real;
+    use the_algorithms_rust::math::LinearSieve;
+
+    println!("test \"stdmethods another_rot13\" {{");
+    for text in ["", "ABCzyx", "The quick brown fox jumps over the lazy dog", "hello123WORLD!", "héllo wörld 99"] {
+        println!("    assert another_rot13({text:?}) == {:?}", another_rot13_real(text));
+    }
+    println!("}}");
+
+    println!("test \"stdmethods graph colorings\" {{");
+    let gc_cases: Vec<(Vec<Vec<bool>>, usize)> = vec![
+        (
+            vec![
+                vec![false, true, true, true],
+                vec![true, false, true, false],
+                vec![true, true, false, true],
+                vec![true, false, true, false],
+            ],
+            3usize,
+        ),
+        (
+            vec![
+                vec![false, true, false, false],
+                vec![true, false, true, false],
+                vec![false, true, false, true],
+                vec![false, false, true, false],
+            ],
+            2usize,
+        ),
+        (vec![vec![false]], 1usize),
+    ];
+    for (case, entry) in gc_cases.iter().enumerate() {
+        let matrix = &entry.0;
+        let num_colors = entry.1;
+        let golden = gc_original::generate_colorings(matrix.clone(), num_colors);
+        let mb = blood_debug_matrix(matrix);
+        println!("    let gm{case}: Vec<Vec<bool>> = {mb}");
+        match golden {
+            Ok(Some(solutions)) => {
+                let sb = blood_debug_nested(&solutions);
+                println!("    assert match (try generate_colorings(gm{case}, {num_colors})) {{ .Ok(s) => match s {{ .Some(v) => v == {sb}, .None => false }}, .Err(_) => false }}");
+                println!("    let gm{case}b: Vec<Vec<bool>> = {mb}");
+                println!("    let gc{case} = try backtracking__graph_coloring__GraphColoring_new(gm{case}b)");
+                println!("    assert match gc{case} {{ .Ok(g) => match backtracking__graph_coloring__GraphColoring_find_solutions(mut g, {num_colors}) {{ .Some(v) => v == {sb}, .None => false }}, .Err(_) => false }}");
+            }
+            Ok(None) => {
+                println!("    assert match (try generate_colorings(gm{case}, {num_colors})) {{ .Ok(s) => match s {{ .Some(_) => false, .None => true }}, .Err(_) => false }}");
+            }
+            Err(e) => {
+                let variant = format!("{e:?}").replace("EmptyAdjacencyMatrix", ".EmptyAdjacencyMatrix").replace("ImproperAdjacencyMatrix", ".ImproperAdjacencyMatrix");
+                println!("    assert match (try generate_colorings(gm{case}, {num_colors})) {{ .Ok(_) => false, .Err(e) => match e.value {{ {variant} => true, _ => false }} }}");
+            }
+        }
+    }
+    for (case, matrix) in [
+        Vec::<Vec<bool>>::new(),
+        vec![vec![false, true], vec![true]],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let golden = gc_original::generate_colorings(matrix.clone(), 3);
+        let mb = blood_debug_matrix(&matrix);
+        println!("    let ge{case}: Vec<Vec<bool>> = {mb}");
+        if let Err(e) = golden {
+            let variant = if matches!(e, gc_original::GraphColoringError::EmptyAdjacencyMatrix) { ".EmptyAdjacencyMatrix" } else { ".ImproperAdjacencyMatrix" };
+            println!("    assert match (try generate_colorings(ge{case}, 3)) {{ .Ok(_) => false, .Err(e) => match e.value {{ {variant} => true, _ => false }} }}");
+        }
+    }
+    println!("}}");
+
+    println!("test \"stdmethods hill cipher encrypt decrypt\" {{");
+    for (case, (key, texts)) in [
+        (vec![vec![1i32, 2], vec![3, 5]], vec!["ABC", "HELLO", "A", "ABC123xyz", "", "HELLO WORLD!"]),
+        (vec![vec![1i32, 2, 3], vec![0, 1, 4], vec![0, 0, 1]], vec!["HELLO", "ABC", "TEST99"]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let cipher = crate::hill_extract::HillCipher::new(key.clone()).unwrap();
+        let n = key.len();
+        println!("    let hk{case}: Vec<Vec<i32>> = {key:?}");
+        println!("    let hc{case} = HillCipher {{ encrypt_key: hk{case}, break_key: {n} }}");
+        for (ti, text) in texts.iter().enumerate() {
+            let enc = cipher.encrypt(text);
+            let dec = cipher.decrypt(&enc);
+            let proc_g = cipher.process_text(text);
+            println!("    assert ciphers__hill_cipher__HillCipher_process_text(hc{case}, {text:?}) == {proc_g:?}");
+            println!("    assert ciphers__hill_cipher__HillCipher_encrypt(hc{case}, {text:?}) == {enc:?}");
+            println!("    assert ciphers__hill_cipher__HillCipher_decrypt(hc{case}, {enc:?}) == {dec:?}");
+            let _ = ti;
+        }
+    }
+    println!("}}");
+
+    let p_units = [
+        (PressureUnit::Pascal, "PressureUnit.Pascal", "p_pa"),
+        (PressureUnit::Kilopascal, "PressureUnit.Kilopascal", "p_kpa"),
+        (PressureUnit::Bar, "PressureUnit.Bar", "p_bar"),
+        (PressureUnit::Atmosphere, "PressureUnit.Atmosphere", "p_atm"),
+        (PressureUnit::Psi, "PressureUnit.Psi", "p_psi"),
+    ];
+    let p_values = [0.0f64, -0.0, 1.0, -273.15, 1e6, f64::MAX / 1e10, 1e-300];
+    for (value, vi) in p_values.iter().zip(0..) {
+        println!("test \"stdmethods pressure bit exact v{vi}\" {{");
+        for (fi, (funit, fblood, _)) in p_units.iter().enumerate() {
+            for (ti, (tunit, tblood, _)) in p_units.iter().enumerate() {
+                if fi == 4 && ti == 4 { continue; }
+                if let Ok(expected) = cp_real(*value, *funit, *tunit) {
+                    println!("    let pv{vi}_{fi}_{ti}: f64 = {}", f64_expr(*value));
+                    println!("    let pr{vi}_{fi}_{ti} = try convert_pressure(pv{vi}_{fi}_{ti}, {fblood}, {tblood})");
+                    println!("    assert match pr{vi}_{fi}_{ti} {{ .Ok(v) => v.to_bits() == {}, .Err(_) => false }}", expected.to_bits());
+                }
+            }
+        }
+        println!("}}");
+    }
+
+    let w_units = [
+        (WeightUnit::Kilogram, "WeightUnit.Kilogram"),
+        (WeightUnit::Gram, "WeightUnit.Gram"),
+        (WeightUnit::Pound, "WeightUnit.Pound"),
+        (WeightUnit::Ounce, "WeightUnit.Ounce"),
+        (WeightUnit::MetricTon, "WeightUnit.MetricTon"),
+    ];
+    let w_values = [0.0f64, 1.0, -5.5, 1e3, f64::MAX / 1e12, 1e-300];
+    for (value, vi) in w_values.iter().zip(0..) {
+        println!("test \"stdmethods weight bit exact v{vi}\" {{");
+        for (fi, (funit, fblood)) in w_units.iter().enumerate() {
+            for (ti, (tunit, tblood)) in w_units.iter().enumerate() {
+                if fi == 4 && ti == 4 { continue; }
+                if let Ok(expected) = cw_real(*value, *funit, *tunit) {
+                    println!("    let wv{vi}_{fi}_{ti}: f64 = {}", f64_expr(*value));
+                    println!("    let wr{vi}_{fi}_{ti} = try convert_weight(wv{vi}_{fi}_{ti}, {fblood}, {tblood})");
+                    println!("    assert match wr{vi}_{fi}_{ti} {{ .Ok(v) => v.to_bits() == {}, .Err(_) => false }}", expected.to_bits());
+                }
+            }
+        }
+        println!("}}");
+    }
+
+    println!("test \"stdmethods linear sieve prepare\" {{");
+    for (case, max_number) in [1usize, 2, 10, 30, 100].into_iter().enumerate() {
+        let mut oracle = LinearSieve::new();
+        let outcome = oracle.prepare(max_number);
+        println!("    let ls{case} = math__linear_sieve__LinearSieve_new()");
+        match outcome {
+            Ok(()) => {
+                println!("    let lr{case} = try math__linear_sieve__LinearSieve_prepare(mut ls{case}, {max_number})");
+                println!("    assert lr{case}.is_ok()");
+                println!("    assert ls{case}.primes == {:?}", oracle.primes);
+                println!("    assert ls{case}.minimum_prime_factor == {:?}", oracle.minimum_prime_factor);
+                let mut oracle2 = oracle;
+                let second = oracle2.prepare(max_number + 1);
+                println!("    let lsx{case} = math__linear_sieve__LinearSieve_new()");
+                println!("    let lrx{case} = try math__linear_sieve__LinearSieve_prepare(mut lsx{case}, {max_number})");
+                println!("    assert lrx{case}.is_ok()");
+                assert!(second.is_err());
+                println!("    assert match (try math__linear_sieve__LinearSieve_prepare(mut lsx{case}, {})) {{ .Ok(_) => false, .Err(e) => e.value == {:?} }}", max_number + 1, second.unwrap_err());
+            }
+            Err(text) => {
+                println!("    assert match (try math__linear_sieve__LinearSieve_prepare(mut ls{case}, {max_number})) {{ .Ok(_) => false, .Err(e) => e.value == {text:?} }}");
+            }
+        }
+    }
+    println!("}}");
+
+    println!("test \"stdmethods trifid prepare\" {{");
+    for (case, (message, alphabet)) in [
+        ("HELLO", "ABCDEFGHIJKLMNOPQRSTUVWXYZ+"),
+        ("hello world", "abcdefghij klmnopqrstuvwxyz+"),
+        ("", "ABCDEFGHIJKLMNOPQRSTUVWXYZ+"),
+        ("HELLO", "SHORT"),
+        ("HELLO?", "ABCDEFGHIJKLMNOPQRSTUVWXYZ+"),
+        ("XYZ", "ABCDEFGHIJKLMNOPQRSTUVWXYZAB"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let golden = trifid_original::prepare(message, alphabet);
+        match golden {
+            Ok((msg, alpha, c2n, n2c)) => {
+                println!("    assert match (try prepare({message:?}, {alphabet:?})) {{ .Ok(t) => t.0 == {msg:?} && t.1 == {alpha:?} && t.2.len() == {}u64 && t.3.len() == {}u64, .Err(_) => false }}", c2n.len(), n2c.len());
+            }
+            Err(text) => {
+                println!("    assert match (try prepare({message:?}, {alphabet:?})) {{ .Ok(_) => false, .Err(e) => e.value == {text:?} }}");
+            }
+        }
+    }
+    println!("}}");
+
+    println!("test \"stdmethods two satisfiability\" {{");
+    for (case, (expression, num_variables)) in [
+        (vec![(1i64, 2i64), (-1, 2), (1, -2)], 2usize),
+        (vec![(1i64, 1i64), (-1, -1)], 1usize),
+        (vec![(1i64, 2i64), (-1, 2), (-2, 3), (1, 3)], 3usize),
+        (vec![], 1usize),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let golden = ts_real(&expression, num_variables);
+        let eb = format!("{expression:?}");
+        println!("    let ts{case}: [(i64, i64); {}] = {eb}", expression.len());
+        match golden {
+            Ok(solution) => {
+                println!("    assert match (try solve_two_satisfiability(ts{case}, {num_variables})) {{ .Ok(v) => v == {solution:?}, .Err(_) => false }}");
+            }
+            Err(code) => {
+                println!("    assert match (try solve_two_satisfiability(ts{case}, {num_variables})) {{ .Ok(_) => false, .Err(e) => e.value == {code} }}");
+            }
+        }
+    }
+    println!("}}");
+}
+
+fn blood_debug_matrix(matrix: &[Vec<bool>]) -> String {
+    format!("{matrix:?}")
+}
+
+fn blood_debug_nested(values: &[Vec<usize>]) -> String {
+    format!("{values:?}")
 }
 
 pub fn itertools() {
@@ -761,6 +1008,99 @@ pub fn itertools() {
     println!("    assert tb3.cur == {}", oracle3.cur);
     println!("    assert match tb3.buf[0] {{ .Some(v) => v == 7u16, .None => false }}");
     println!("    assert match tb3.buf[1] {{ .Some(_) => false, .None => true }}");
+    println!("}}");
+
+    #[derive(Clone, Debug)]
+    struct PairIter {
+        values: [u32; 2],
+        at: usize,
+    }
+    impl Iterator for PairIter {
+        type Item = u32;
+        fn next(&mut self) -> Option<Self::Item> {
+            let value = *self.values.get(self.at)?;
+            self.at += 1;
+            Some(value)
+        }
+    }
+    println!("@derive(Copy)");
+    println!("pub struct PairIter {{ values: [u32; 2], at: u64 }}");
+    println!("impl BaTrait_std_clone_Clone for PairIter {{ fn clone_op(arg0: Self) -> Self {{ arg0 }} }}");
+    println!("impl BaTrait_std_iter_IntoIterator<u32, PairIter> for PairIter {{");
+    println!("    fn into_iter(move arg0: Self) -> PairIter {{ arg0 }}");
+    println!("    fn into_iter_enumerate(move arg0: PairIter) -> Ext_std__iter__Enumerate<PairIter> {{ Ext_std__iter__Enumerate<PairIter> {{ iter: arg0, count: 0 }} }}");
+    println!("    fn into_iter_fuse(move arg0: PairIter) -> Ext_std__iter__Fuse<PairIter> {{ Ext_std__iter__Fuse<PairIter> {{ iter: Option<PairIter>.Some(arg0) }} }}");
+    println!("    fn into_iter_intersperse(move arg0: PairIter, move arg1: u32) -> IntersperseWith<PairIter, IntersperseElementSimple<u32>, u32> {{ IntersperseWith<PairIter, IntersperseElementSimple<u32>, u32> {{ peek: Option<Option<u32>>.None, iter: Ext_std__iter__Fuse<PairIter> {{ iter: Option<PairIter>.Some(arg0) }}, element: IntersperseElementSimple<u32> {{ field0: arg1 }} }} }}");
+    println!("{}", "    fn into_iter_max(move arg0: PairIter) -> Option<u32> { if arg0.at >= 2 { .None } else if arg0.at == 1 { .Some(arg0.values[1]) } else { .Some(if arg0.values[0] >= arg0.values[1] { arg0.values[0] } else { arg0.values[1] }) } }");
+    println!("{}", "    fn into_iter_min(move arg0: PairIter) -> Option<u32> { if arg0.at >= 2 { .None } else if arg0.at == 1 { .Some(arg0.values[1]) } else { .Some(if arg0.values[0] <= arg0.values[1] { arg0.values[0] } else { arg0.values[1] }) } }");
+    println!("    fn into_iter_next(mut arg0: PairIter) -> Option<u32> {{");
+    println!("        if arg0.at >= 2 {{ Option<u32>.None }} else {{ let i = arg0.at\n        arg0.at += 1\n        Option<u32>.Some(arg0.values[i]) }}");
+    println!("    }}");
+    println!("    fn into_iter_rev(move arg0: PairIter) -> Ext_std__iter__Rev<PairIter> {{ Ext_std__iter__Rev<PairIter> {{ iter: arg0 }} }}");
+    println!("}}");
+    println!("impl BaTrait_std_iter_Iterator<u32> for PairIter {{");
+    println!("    fn count(move arg0: Self) -> u64 {{ if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }} }}");
+    println!("    fn cycle(move arg0: Self) -> Ext_std__iter__Cycle<Self> {{ Ext_std__iter__Cycle<PairIter> {{ orig: arg0, iter: arg0 }} }}");
+    println!("    fn enumerate(move arg0: Self) -> Ext_std__iter__Enumerate<Self> {{ Ext_std__iter__Enumerate<PairIter> {{ iter: arg0, count: 0 }} }}");
+    println!("    fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<Self> {{ Ext_std__iter__Fuse<PairIter> {{ iter: Option<PairIter>.Some(arg0) }} }}");
+    println!("    fn item_clone(arg0: u32) -> u32 {{ arg0 }}");
+    println!("    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<u32> {{ if arg0.at >= 2 {{ [] }} else if arg0.at == 1 {{ [arg0.values[1]] }} else {{ [arg0.values[0], arg0.values[1]] }} }}");
+    println!("    fn next(mut arg0: Self) -> Option<u32> {{");
+    println!("        if arg0.at >= 2 {{ Option<u32>.None }} else {{ let i = arg0.at\n        arg0.at += 1\n        Option<u32>.Some(arg0.values[i]) }}");
+    println!("    }}");
+    println!("    fn nth(mut arg0: Self, arg1: u64) -> Option<u32> {{");
+    println!("        if arg0.at >= 2 {{ Option<u32>.None }} else if arg1 >= 2 - arg0.at {{ arg0.at = 2\n        Option<u32>.None }} else {{ arg0.at += arg1\n        let i = arg0.at\n        arg0.at += 1\n        Option<u32>.Some(arg0.values[i]) }}");
+    println!("    }}");
+    println!("    fn size_hint(arg0: Self) -> (u64, Option<u64>) {{ let remaining = if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }}\n        (remaining, Option<u64>.Some(remaining)) }}");
+    println!("    fn skip(move arg0: Self, arg1: u64) -> Ext_std__iter__Skip<Self> {{ Ext_std__iter__Skip<PairIter> {{ iter: arg0, n: arg1 }} }}");
+    println!("    fn take(move arg0: Self, arg1: u64) -> Ext_std__iter__Take<Self> {{ Ext_std__iter__Take<PairIter> {{ iter: arg0, n: arg1 }} }}");
+    println!("}}");
+    println!("impl BaTrait_Itertools<u32> for PairIter {{  }}");
+    println!("test \"interleave and zip_eq constructors\" {{");
+    use itertools::Itertools as _;
+    for case in 0..2 {
+        let left = PairIter { values: [10 + case, 20 + case], at: 0 };
+        let right = PairIter { values: [30 + case, 40 + case], at: 0 };
+        let oracle = left.clone().interleave(right.clone());
+        let debug = format!("{oracle:?}");
+        assert!(debug.contains("next_coming_from_j: false"));
+        println!("    let il{case}a = PairIter {{ values: [{}u32, {}u32], at: 0 }}", left.values[0], left.values[1]);
+        println!("    let il{case}b = PairIter {{ values: [{}u32, {}u32], at: 0 }}", right.values[0], right.values[1]);
+        println!("    let il{case} = interleave_2<u32, PairIter, PairIter, PairIter>(move il{case}a, move il{case}b)");
+        println!("    assert il{case}.next_coming_from_j == false");
+        println!("    assert match il{case}.i.iter {{ .Some(v) => v.at == 0 && v.values == [{}u32, {}u32], .None => false }}", left.values[0], left.values[1]);
+        println!("    assert match il{case}.j.iter {{ .Some(v) => v.at == 0 && v.values == [{}u32, {}u32], .None => false }}", right.values[0], right.values[1]);
+        let oracle_zip = left.clone().zip_eq(right.clone());
+        let zip_debug = format!("{oracle_zip:?}");
+        assert!(zip_debug.contains("PairIter"));
+        println!("    let zq{case}a = PairIter {{ values: [{}u32, {}u32], at: 0 }}", left.values[0], left.values[1]);
+        println!("    let zq{case}b = PairIter {{ values: [{}u32, {}u32], at: 0 }}", right.values[0], right.values[1]);
+        println!("    let zq{case} = zip_eq_2<u32, PairIter, u32, PairIter, PairIter>(move zq{case}a, move zq{case}b)");
+        println!("    assert zq{case}.a.at == 0 && zq{case}.a.values == [{}u32, {}u32]", left.values[0], left.values[1]);
+        println!("    assert zq{case}.b.at == 0 && zq{case}.b.values == [{}u32, {}u32]", right.values[0], right.values[1]);
+        let oracle_product = left.clone().cartesian_product(right.clone());
+        let product_debug = format!("{oracle_product:?}");
+        assert!(product_debug.contains("a_cur: None"));
+        println!("    let cp{case}a = PairIter {{ values: [{}u32, {}u32], at: 0 }}", left.values[0], left.values[1]);
+        println!("    let cp{case}b = PairIter {{ values: [{}u32, {}u32], at: 0 }}", right.values[0], right.values[1]);
+        println!("    let cp{case} = cartesian_product_2<u32, PairIter, u32, PairIter, PairIter>(move cp{case}a, move cp{case}b)");
+        println!("    assert match cp{case}.a_cur {{ .Some(_) => false, .None => true }}");
+        println!("    assert cp{case}.a.at == 0 && cp{case}.a.values == [{}u32, {}u32]", left.values[0], left.values[1]);
+        println!("    assert cp{case}.b.at == 0 && cp{case}.b.values == [{}u32, {}u32]", right.values[0], right.values[1]);
+        println!("    assert cp{case}.b_orig.at == 0 && cp{case}.b_orig.values == [{}u32, {}u32]", right.values[0], right.values[1]);
+    }
+    println!("}}");
+
+    println!("test \"collect_vec constructor\" {{");
+    for case in 0..2 {
+        let left = PairIter { values: [10 + case, 20 + case], at: 0 };
+        let collected = left.clone().collect_vec();
+        println!("    let cv{case} = collect_vec<u32, PairIter>(move PairIter {{ values: [{}u32, {}u32], at: 0 }})", left.values[0], left.values[1]);
+        println!("    assert cv{case}.len() == {}", collected.len());
+        for (index, value) in collected.iter().enumerate() {
+            println!("    assert cv{case}[{index}] == {value}u32");
+        }
+    }
     println!("}}");
 
     println!("test \"missing tuples into buffer\" {{");
@@ -1051,6 +1391,85 @@ pub fn imageproc() {
         }
     }
     println!("}}");
+
+    println!("test \"stdmethods hogspec from_options\" {{");
+    use crate::typed_floats::original::{HogSpec as OsHogSpec, HogOptions as OsHogOptions};
+    let hog_cases: Vec<(u32, u32, (usize, bool, usize, usize, usize))> = vec![
+        (8, 8, (8, true, 2, 2, 1)),
+        (16, 8, (8, false, 4, 2, 2)),
+        (12, 12, (9, true, 3, 3, 1)),
+        (8, 8, (8, true, 3, 2, 1)),
+        (8, 7, (8, true, 2, 2, 1)),
+        (6, 9, (8, true, 2, 2, 1)),
+        (16, 16, (8, true, 2, 4, 3)),
+    ];
+    for (case, (width, height, (orientations, signed, cell_side, block_side, block_stride))) in hog_cases.iter().enumerate() {
+        let options = OsHogOptions { orientations: *orientations, signed: *signed, cell_side: *cell_side, block_side: *block_side, block_stride: *block_stride };
+        let golden = OsHogSpec::from_options(*width, *height, options);
+        println!("    let ho{case} = hog__HogOptions_new({orientations}, {signed}, {cell_side}, {block_side}, {block_stride})");
+        match golden {
+            Ok(spec) => {
+                println!("    assert match (try hog__HogSpec_from_options({width}u32, {height}u32, ho{case})) {{ .Ok(s) => s.cells_wide == {} && s.cells_high == {} && s.blocks_wide == {} && s.blocks_high == {}, .Err(_) => false }}", spec.cells_wide, spec.cells_high, spec.blocks_wide, spec.blocks_high);
+            }
+            Err(text) => {
+                println!("    assert match (try hog__HogSpec_from_options({width}u32, {height}u32, ho{case})) {{ .Ok(_) => false, .Err(e) => e.value == {text:?} }}");
+            }
+        }
+    }
+    println!("}}");
+
+    println!("test \"stdmethods hogspec checked dimensions\" {{");
+    let cell_cases: Vec<(usize, usize, (usize, bool, usize, usize, usize))> = vec![
+        (8, 8, (8, true, 2, 2, 1)),
+        (8, 7, (8, true, 2, 2, 1)),
+        (7, 9, (8, true, 2, 2, 1)),
+        (6, 9, (8, false, 3, 2, 1)),
+    ];
+    for (case, (width, height, (orientations, signed, cell_side, block_side, block_stride))) in cell_cases.iter().enumerate() {
+        let options = OsHogOptions { orientations: *orientations, signed: *signed, cell_side: *cell_side, block_side: *block_side, block_stride: *block_stride };
+        let golden = OsHogSpec::checked_cell_dimensions(*width, *height, options);
+        println!("    let co{case} = hog__HogOptions_new({orientations}, {signed}, {cell_side}, {block_side}, {block_stride})");
+        match golden {
+            Ok((w, h)) => {
+                println!("    assert match (try hog__HogSpec_checked_cell_dimensions({width}, {height}, co{case})) {{ .Ok(t) => t.0 == {w} && t.1 == {h}, .Err(_) => false }}");
+            }
+            Err(text) => {
+                println!("    assert match (try hog__HogSpec_checked_cell_dimensions({width}, {height}, co{case})) {{ .Ok(_) => false, .Err(e) => e.value == {text:?} }}");
+            }
+        }
+    }
+    let block_cases: Vec<(usize, usize, (usize, bool, usize, usize, usize))> = vec![
+        (4, 4, (8, true, 2, 2, 1)),
+        (4, 4, (8, true, 2, 2, 2)),
+        (5, 3, (8, true, 2, 3, 2)),
+        (6, 6, (8, true, 2, 4, 2)),
+    ];
+    for (case, (cells_wide, cells_high, (orientations, signed, cell_side, block_side, block_stride))) in block_cases.iter().enumerate() {
+        let options = OsHogOptions { orientations: *orientations, signed: *signed, cell_side: *cell_side, block_side: *block_side, block_stride: *block_stride };
+        let golden = OsHogSpec::checked_block_dimensions(*cells_wide, *cells_high, options);
+        println!("    let bo{case} = hog__HogOptions_new({orientations}, {signed}, {cell_side}, {block_side}, {block_stride})");
+        match golden {
+            Ok((w, h)) => {
+                println!("    assert match (try hog__HogSpec_checked_block_dimensions({cells_wide}, {cells_high}, bo{case})) {{ .Ok(t) => t.0 == {w} && t.1 == {h}, .Err(_) => false }}");
+            }
+            Err(text) => {
+                println!("    assert match (try hog__HogSpec_checked_block_dimensions({cells_wide}, {cells_high}, bo{case})) {{ .Ok(_) => false, .Err(e) => e.value == {text:?} }}");
+            }
+        }
+    }
+    for (case, errors) in [
+        vec!["one error".to_string()],
+        vec!["first".to_string(), "second".to_string()],
+        vec!["a".to_string(), "b".to_string(), "c".to_string()],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let golden = OsHogSpec::invalid_options_message(&errors);
+        let eb: Vec<String> = errors.iter().map(|e| format!("{e:?}")).collect();
+        println!("    assert hog__HogSpec_invalid_options_message([{}]) == {:?}", eb.join(", "), golden);
+    }
+    println!("}}");
 }
 
 pub fn image() {
@@ -1069,6 +1488,31 @@ pub fn image() {
     println!("impl BaTrait_num_traits_ToPrimitive for f64 {{");
     println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
     println!("}}");
+    println!("impl BaTrait_num_traits_ToPrimitive for f32 {{");
+    println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0) }}");
+    println!("}}");
+    for (ty, max, min) in [("u8", "255u8", "0u8"), ("u16", "65535u16", "0u16"), ("u32", "4294967295u32", "0u32"), ("u64", "18446744073709551615u64", "0u64")] {
+        println!("impl BaTrait_num_traits_Bounded for {ty} {{");
+        println!("    fn max_value() -> {ty} {{ {max} }}");
+        println!("    fn min_value() -> {ty} {{ {min} }}");
+        println!("}}");
+        println!("impl BaTrait_num_traits_NumCast for {ty} {{");
+        println!("    fn from_f64(arg0: f64) -> Option<{ty}> {{ if arg0 < 0.0f64 {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
+        println!("}}");
+        if ty != "u8" && ty != "u16" {
+            println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0{ty} }} }}");
+        }
+    }
+    for ty in ["f32", "f64"] {
+        println!("impl BaTrait_num_traits_NumCast for {ty} {{");
+        if ty == "f64" {
+            println!("    fn from_f64(arg0: f64) -> Option<f64> {{ Option<f64>.Some(arg0) }}");
+        } else {
+            println!("    fn from_f64(arg0: f64) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+        }
+        println!("}}");
+        println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0.0{ty} }} }}");
+    }
     for (pixel, subpixel, count, has_alpha, max) in [
         ("Luma<u8>", "u8", 1, false, "255u8"),
         ("LumaA<u8>", "u8", 2, true, "255u8"),
@@ -1089,7 +1533,7 @@ pub fn image() {
 
     println!("test \"missing image invert colors\" {{");
     macro_rules! invert_case {
-        ($case:expr, $color:ident, $ty:ty, $blood:literal, $suffix:literal, $max:expr, $values:expr) => {{
+        ($case:expr, $color:ident, $ty:ty, $blood:literal, $larger:literal, $blur:literal, $suffix:literal, $max:expr, $values:expr) => {{
             let input = image::$color::<$ty>($values);
             let mut oracle = input;
             invert_original::Invert::invert(&mut oracle);
@@ -1106,15 +1550,15 @@ pub fn image() {
             }
         }};
     }
-    invert_case!(0, Luma, u8, "u8", "u8", u8::MAX, [0u8]);
-    invert_case!(1, Luma, u8, "u8", "u8", u8::MAX, [255u8]);
-    invert_case!(2, LumaA, u8, "u8", "u8", u8::MAX, [0u8, 77]);
-    invert_case!(3, Rgb, u8, "u8", "u8", u8::MAX, [0, 128, 255]);
-    invert_case!(4, Rgba, u8, "u8", "u8", u8::MAX, [0, 128, 255, 66]);
-    invert_case!(5, Luma, u16, "u16", "u16", u16::MAX, [0u16]);
-    invert_case!(6, LumaA, u16, "u16", "u16", u16::MAX, [65535, 77]);
-    invert_case!(7, Rgb, u16, "u16", "u16", u16::MAX, [0, 32768, 65535]);
-    invert_case!(8, Rgba, u16, "u16", "u16", u16::MAX, [0, 32768, 65535, 66]);
+    invert_case!(0, Luma, u8, "u8", "u32", "u32", "u8", u8::MAX, [0u8]);
+    invert_case!(1, Luma, u8, "u8", "u32", "u32", "u8", u8::MAX, [255u8]);
+    invert_case!(2, LumaA, u8, "u8", "u32", "u32", "u8", u8::MAX, [0u8, 77]);
+    invert_case!(3, Rgb, u8, "u8", "u32", "u32", "u8", u8::MAX, [0, 128, 255]);
+    invert_case!(4, Rgba, u8, "u8", "u32", "u32", "u8", u8::MAX, [0, 128, 255, 66]);
+    invert_case!(5, Luma, u16, "u16", "u32", "f32", "u16", u16::MAX, [0u16]);
+    invert_case!(6, LumaA, u16, "u16", "u32", "f32", "u16", u16::MAX, [65535, 77]);
+    invert_case!(7, Rgb, u16, "u16", "u32", "f32", "u16", u16::MAX, [0, 32768, 65535]);
+    invert_case!(8, Rgba, u16, "u16", "u32", "f32", "u16", u16::MAX, [0, 32768, 65535, 66]);
     println!("}}");
 
     println!("test \"missing image broadcast colors\" {{");
@@ -1142,29 +1586,63 @@ pub fn image() {
         println!("    fn clamp_from(move arg0: u32) -> {ty} {{ if arg0 > {max} {{ {max}.to_{ty}() }} else {{ arg0.to_{ty}() }} }}");
         println!("    fn larger_add(move arg0: u32, move arg1: u32) -> u32 {{ arg0 + arg1 }}");
         println!("    fn larger_div(move arg0: u32, move arg1: u32) -> u32 {{ arg0 / arg1 }}");
+        println!("    fn larger_from_Self(move arg0: {ty}) -> Option<u32> {{ Option<u32>.Some(arg0.to_u32()) }}");
+        println!("    fn larger_from_Self_Larger(move arg0: u32) -> Option<{ty}> {{ if arg0 <= {max} {{ Option<{ty}>.Some(arg0.to_{ty}()) }} else {{ Option<{ty}>.None }} }}");
         println!("    fn larger_from_u32(arg0: u32) -> Option<u32> {{ Option<u32>.Some(arg0) }}");
+        println!("    fn larger_gt(arg0: u32, arg1: u32) -> bool {{ arg0 > arg1 }}");
+        println!("    fn larger_lt(arg0: u32, arg1: u32) -> bool {{ arg0 < arg1 }}");
         println!("    fn larger_mul(move arg0: u32, move arg1: u32) -> u32 {{ arg0 * arg1 }}");
         println!("    fn larger_zero() -> u32 {{ 0u32 }}");
         println!("    fn to_larger(arg0: {ty}) -> u32 {{ arg0.to_u32() }}");
         println!("}}");
-        println!("impl BaTrait_num_traits_NumCast for {ty} {{  }}");
-        println!("impl BaTrait_num_traits_Bounded for {ty} {{  }}");
     }
     println!("impl BaTrait_traits_Enlargeable<u64> for u32 {{");
     println!("    fn clamp_from(move arg0: u64) -> u32 {{ if arg0 > 4294967295u64 {{ 4294967295u32 }} else {{ arg0.to_u32() }} }}");
     println!("    fn larger_add(move arg0: u64, move arg1: u64) -> u64 {{ arg0 + arg1 }}");
     println!("    fn larger_div(move arg0: u64, move arg1: u64) -> u64 {{ arg0 / arg1 }}");
+    println!("    fn larger_from_Self(move arg0: u32) -> Option<u64> {{ Option<u64>.Some(arg0.to_u64()) }}");
+    println!("    fn larger_from_Self_Larger(move arg0: u64) -> Option<u32> {{ if arg0 <= 4294967295u64 {{ Option<u32>.Some(arg0.to_u32()) }} else {{ Option<u32>.None }} }}");
     println!(
         "    fn larger_from_u32(arg0: u32) -> Option<u64> {{ Option<u64>.Some(arg0.to_u64()) }}"
     );
+    println!("    fn larger_gt(arg0: u64, arg1: u64) -> bool {{ arg0 > arg1 }}");
+    println!("    fn larger_lt(arg0: u64, arg1: u64) -> bool {{ arg0 < arg1 }}");
     println!("    fn larger_mul(move arg0: u64, move arg1: u64) -> u64 {{ arg0 * arg1 }}");
     println!("    fn larger_zero() -> u64 {{ 0u64 }}");
     println!("    fn to_larger(arg0: u32) -> u64 {{ arg0.to_u64() }}");
     println!("}}");
-    println!("impl BaTrait_num_traits_NumCast for u32 {{  }}");
-    println!("impl BaTrait_num_traits_Bounded for u32 {{  }}");
-    println!("impl BaTrait_num_traits_NumCast for u64 {{  }}");
-    println!("impl BaTrait_num_traits_Bounded for u64 {{  }}");
+
+    println!("test \"missing image enlargeable defaults\" {{");
+    for n in [0u32, 17, 255, 256, u32::MAX] {
+        println!("    assert clamp_from<u32, u8>(move {n}u32) == {}u8", <u8 as CopiedEnlargeable>::clamp_from(n));
+    }
+    for n in [0u32, 300, 65535, 65536, u32::MAX] {
+        println!("    assert clamp_from<u32, u16>(move {n}u32) == {}u16", <u16 as CopiedEnlargeable>::clamp_from(n));
+    }
+    for n in [0u64, 300, u32::MAX as u64, u32::MAX as u64 + 1, u64::MAX] {
+        println!("    assert clamp_from<u64, u32>(move {n}u64) == {}u32", <u32 as CopiedEnlargeable>::clamp_from(n));
+    }
+    for x in [0u16, 17, u16::MAX] {
+        println!("    assert to_larger<u32, u16>(move {x}u16) == {}u32", <u16 as CopiedEnlargeable>::to_larger(x));
+    }
+    for x in [0u32, 17, u32::MAX] {
+        println!("    assert to_larger<u64, u32>(move {x}u32) == {}u64", <u32 as CopiedEnlargeable>::to_larger(x));
+    }
+    for x in [0u16, 17, u16::MAX] {
+        println!("    assert imageops__sample__ThumbnailSum_S__sample_val<u32, u16>(move {x}u16) == {}u32", <u32 as num::NumCast>::from(x).unwrap());
+    }
+    println!("}}");
+
+    println!("test \"missing image is integer\" {{");
+    fn integer_probe<T: num::NumCast + num::Zero>() -> bool {
+        <T as num::NumCast>::from(0.5).unwrap().is_zero()
+    }
+    println!("    assert is_integer<u8>() == {}", integer_probe::<u8>());
+    println!("    assert is_integer<u32>() == {}", integer_probe::<u32>());
+    println!("    assert is_integer<f32>() == {}", integer_probe::<f32>());
+    println!("    assert is_integer<f64>() == {}", integer_probe::<f64>());
+    println!("}}");
+
     println!("test \"missing image thumbnail zeroed\" {{");
     let z8 = crate::missing_image_thumbnail::thumbnail_original::ThumbnailSum::<u8>::zeroed();
     println!("    let z8 = imageops__sample__ThumbnailSum_S__zeroed<u32, u8>()");
@@ -1376,6 +1854,148 @@ pub fn image() {
         match expected {
             Some(range) => println!("    assert match images__buffer__ImageBuffer_P__Container__pixel_indices<u8, Luma<u8>, [u8]>(ib{case}, {x}u32, {y}u32) {{ .Some(v) => v.0 == {} && v.1 == {}, .None => false }}", range.start, range.end),
             None => println!("    assert match images__buffer__ImageBuffer_P__Container__pixel_indices<u8, Luma<u8>, [u8]>(ib{case}, {x}u32, {y}u32) {{ .Some(_) => false, .None => true }}"),
+        }
+    }
+    println!("}}");
+
+    println!("test \"stdmethods limits reserve free usize\" {{");
+    for (case, (initial_max, ops)) in [
+        (None, vec![(100u64, true), (50, false), (u64::MAX, true)]),
+        (Some(1000u64), vec![(400, true), (600, true), (1, true)]),
+        (Some(1000u64), vec![(1001, true)]),
+        (Some(1000u64), vec![(1000, true), (0, true), (1, true)]),
+        (Some(500u64), vec![(200, true), (100, false), (250, true), (50, false), (51, true)]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut oracle = image::Limits::no_limits();
+        oracle.max_alloc = initial_max;
+        let init_b = match initial_max {
+            Some(v) => format!("Option<u64>.Some({v})"),
+            None => "Option<u64>.None".to_string(),
+        };
+        println!("    let lm{case}: Limits = Limits {{ max_image_width: Option<u32>.None, max_image_height: Option<u32>.None, max_alloc: {init_b} }}");
+        let mut opcount = 0usize;
+        for (amount, is_reserve) in ops {
+            let outcome = if is_reserve {
+                oracle.reserve_usize(amount as usize).map_err(|_| ())
+            } else {
+                oracle.free_usize(amount as usize);
+                Ok(())
+            };
+            let blood_call = if is_reserve {
+                format!("io__limits__Limits_reserve_usize(mut lm{case}, {amount})")
+            } else {
+                format!("io__limits__Limits_free_usize(mut lm{case}, {amount})")
+            };
+            if is_reserve {
+                match outcome {
+                    Ok(()) => {
+                        println!("    let lo{case}_{opcount} = try {blood_call}");
+                        println!("    assert lo{case}_{opcount}.is_ok()");
+                    }
+                    Err(()) => {
+                        println!("    assert match (try {blood_call}) {{ .Ok(_) => false, .Err(_) => true }}");
+                    }
+                }
+            } else {
+                println!("    {blood_call}");
+            }
+            opcount += 1;
+        }
+        match oracle.max_alloc {
+            Some(v) => println!("    assert match lm{case}.max_alloc {{ .Some(v) => v == {v}, .None => false }}"),
+            None => println!("    assert lm{case}.max_alloc.is_none()"),
+        }
+    }
+    println!("}}");
+
+    println!("test \"stdmethods gif inner dimensions\" {{");
+    for (width, height) in [(100u32, 100u32), (65535, 65535), (65536, 100), (u32::MAX, 1), (0, 0), (1, 65536)] {
+        let golden = gif_inner_original::inner_dimensions(width, height);
+        match golden {
+            Some((w, h)) => {
+                println!("    assert match inner_dimensions({width}u32, {height}u32) {{ .Some(t) => t.0 == {w}u16 && t.1 == {h}u16, .None => false }}");
+            }
+            None => {
+                println!("    assert inner_dimensions({width}u32, {height}u32).is_none()");
+            }
+        }
+    }
+    println!("}}");
+
+    println!("test \"stdmethods cicp create output\" {{");
+    for (case, (type_name, fill, pixels, layout, layout_b)) in [
+        ("u8", 0u8 as u64, 4usize, cicp_original::LayoutWithColor::Rgb, ".Rgb"),
+        ("u8", 0, 0, cicp_original::LayoutWithColor::Rgba, ".Rgba"),
+        ("u8", 0, 7, cicp_original::LayoutWithColor::Luma, ".Luma"),
+        ("u8", 0, 3, cicp_original::LayoutWithColor::LumaAlpha, ".LumaAlpha"),
+        ("u16", 0, 5, cicp_original::LayoutWithColor::Rgb, ".Rgb"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _ = fill;
+        let mut oracle_u8: Vec<u8> = vec![99; 2];
+        let mut oracle_u16: Vec<u16> = vec![99; 2];
+        let channels = match layout {
+            cicp_original::LayoutWithColor::Rgb => 3,
+            cicp_original::LayoutWithColor::Rgba => 4,
+            cicp_original::LayoutWithColor::Luma => 1,
+            cicp_original::LayoutWithColor::LumaAlpha => 2,
+        };
+        let expected_len = pixels * channels;
+        if type_name == "u8" {
+            cicp_original::CicpRgbCopy::create_output(&mut oracle_u8, pixels, layout);
+            println!("    let co{case}: Vec<u8> = [99u8, 99u8]");
+            println!("    metadata__cicp__CicpRgb_create_output<u8>(mut co{case}, {pixels}, LayoutWithColor{layout_b})");
+        } else {
+            cicp_original::CicpRgbCopy::create_output(&mut oracle_u16, pixels, layout);
+            println!("    let co{case}: Vec<u16> = [99u16, 99u16]");
+            println!("    metadata__cicp__CicpRgb_create_output<u16>(mut co{case}, {pixels}, LayoutWithColor{layout_b})");
+        }
+        println!("    assert co{case}.len() == {}u64", if type_name == "u8" { oracle_u8.len() } else { oracle_u16.len() } );
+        let (vals, is8) = if type_name == "u8" {
+            (oracle_u8.iter().map(|v| format!("{v}u8")).collect::<Vec<_>>(), true)
+        } else {
+            (oracle_u16.iter().map(|v| format!("{v}u16")).collect::<Vec<_>>(), false)
+        };
+        let _ = is8;
+        for (i, v) in vals.iter().enumerate().take(12) {
+            println!("    assert co{case}[{i}] == {v}");
+        }
+        let _ = expected_len;
+    }
+    println!("}}");
+
+    println!("test \"stdmethods pixels size hint\" {{");
+    {
+        use image::GenericImageView;
+        #[derive(Clone, Copy)]
+        struct SizeView { w: u32, h: u32 }
+        impl image::GenericImageView for SizeView {
+            type Pixel = image::Rgba<u8>;
+            fn dimensions(&self) -> (u32, u32) { (self.w, self.h) }
+            fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel { image::Rgba([x as u8, y as u8, 0, 255]) }
+        }
+        for (case, (w, h, consume)) in [(2u32, 2u32, 0usize), (2, 2, 1), (2, 2, 4), (0, 4, 0), (3, 1, 2), (1, 1, 1)]
+            .into_iter().enumerate()
+        {
+            let view = SizeView { w, h };
+            let mut oracle = view.pixels();
+            for _ in 0..consume { oracle.next(); }
+            let (low, high) = oracle.size_hint();
+            println!("    let shv{case} = TestView {{ w: {w}, h: {h} }}");
+            println!("    let shi{case} = pixels<Rgba<u8>, TestView>(shv{case})");
+            for step in 0..consume {
+                println!("    let shn{case}_{step} = images__generic_image__Pixels_____I__next<Rgba<u8>, TestView>(mut shi{case})");
+            }
+            println!("    let shr{case} = images__generic_image__Pixels_____I__size_hint<TestView>(shi{case})");
+            match high {
+                Some(hi) => println!("    assert shr{case}.0 == {low} && match shr{case}.1 {{ .Some(v) => v == {hi}, .None => false }}"),
+                None => println!("    assert shr{case}.0 == {low} && shr{case}.1.is_none()"),
+            }
         }
     }
     println!("}}");
@@ -2765,6 +3385,22 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
     println!("    let kept = error__Error_fix_position(move positioned, {{ (move code: ErrorCode) -> Error => {{ assert false }} }})");
     println!("    assert kept.err.line == {} && kept.err.column == {}", oracle_kept.line(), oracle_kept.column());
     println!("    assert match kept.err.code {{ .TrailingCharacters => true, _ => false }}");
+    println!("}}");
+
+    println!("impl BaTrait_serde_Deserialize for bool {{");
+    println!("    fn deserialize_value__Value(move arg0: Value) -> std.Result<bool, Error> {{");
+    println!("        match arg0 {{");
+    println!("            .Bool {{ field0: b }} => std.Result<bool, Error>.Ok(b),");
+    let bool_error = serde_json::from_value::<bool>(serde_json::Value::Null).unwrap_err();
+    println!("            .Null => std.Result<bool, Error>.Err(error__Error_syntax(ErrorCode.Message {{ field0: {:?} }}, {}, {})),", bool_error.to_string(), bool_error.line(), bool_error.column());
+    println!("            _ => std.Result<bool, Error>.Err(error__Error_syntax(ErrorCode.ExpectedSomeValue, 0, 0))");
+    println!("        }}");
+    println!("    }}");
+    println!("}}");
+    println!("test \"missing json from value direct generic\" {{");
+    println!("    assert match (try from_value<bool>(move Value.Bool {{ field0: true }})) {{ .Ok(v) => v, .Err(_) => false }}");
+    println!("    assert match (try from_value<bool>(move Value.Bool {{ field0: false }})) {{ .Ok(v) => v == false, .Err(_) => false }}");
+    println!("    assert match (try from_value<bool>(move Value.Null)) {{ .Ok(_) => false, .Err(e) => json_error_line(e) == {} && json_error_column(e) == {} && match e.value.err.code {{ .Message {{ field0: m }} => m == {:?}, _ => false }} }}", bool_error.line(), bool_error.column(), bool_error.to_string());
     println!("}}");
 
 }

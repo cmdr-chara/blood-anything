@@ -2,6 +2,7 @@ mod calls;
 mod constants;
 mod integer;
 mod iter;
+mod mir_inline;
 mod traits;
 mod wide;
 
@@ -129,6 +130,7 @@ pub struct Lower<'a, 'tcx> {
     pub calls: Vec<Call<'tcx>>,
     pub operations: Vec<Operation>,
     pub request: Option<Key<'tcx>>,
+    pub fatal: bool,
     pub storable: std::collections::BTreeSet<String>,
     prologues: Vec<String>,
     pattern_guards: RefCell<Vec<String>>,
@@ -157,6 +159,8 @@ pub struct Lower<'a, 'tcx> {
     raw_results: HashSet<hir::HirId>,
     // Hoisted match subject for `binding @ structural` desugaring, with the
     // prologue lines each arm needs before its body.
+    // Non-local calls lowered to a std.Result value instead of a fail channel.
+    std_results: HashSet<hir::HirId>,
     at_subject: RefCell<Option<(String, bool)>>,
     at_prologues: RefCell<Vec<String>>,
 }
@@ -376,6 +380,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             calls: Vec::new(),
             operations: Vec::new(),
             request: None,
+            fatal: false,
             storable: Default::default(),
             prologues,
             pattern_guards: RefCell::new(Vec::new()),
@@ -387,6 +392,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             terminated_blocks: HashSet::new(),
             result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
             raw_results: HashSet::new(),
+            std_results: HashSet::new(),
             at_subject: RefCell::new(None),
             at_prologues: RefCell::new(Vec::new()),
         }
@@ -3121,6 +3127,52 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // Collect place substitutions for a simultaneous borrow of disjoint
+    // tuple fields. The original places are exact: Rust's borrow checker has
+    // already ruled out whole-tuple use while those borrows are live.
+    fn tuple_reference_binding_map(
+        &self,
+        pat: &'tcx Pat<'tcx>,
+        access: &str,
+        tuple_ty: Ty<'tcx>,
+    ) -> Option<Vec<(hir::HirId, String)>> {
+        match pat.kind {
+            PatKind::Wild => Some(Vec::new()),
+            // A stored tuple of mutable borrows holds copies, not places.
+            _ if tuple_ty.is_ref() => None,
+            PatKind::Binding(mode, key, _, None)
+                if matches!(
+                    mode,
+                    hir::BindingMode::NONE | hir::BindingMode::MUT | hir::BindingMode::REF_MUT
+                ) && matches!(
+                    self.check.instantiate(self.check.node_type(key)).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) =>
+            {
+                Some(vec![(key, access.to_owned())])
+            }
+            PatKind::Ref(inner, ..) => self.tuple_reference_binding_map(inner, access, tuple_ty),
+            PatKind::Tuple(fields, rest)
+                if rest.as_opt_usize().is_none()
+                    && matches!(tuple_ty.kind(), ty::Tuple(types) if types.len() == fields.len()) =>
+            {
+                let ty::Tuple(types) = tuple_ty.kind() else {
+                    return None;
+                };
+                let mut out = Vec::new();
+                for (index, field) in fields.iter().enumerate() {
+                    out.extend(self.tuple_reference_binding_map(
+                        field,
+                        &format!("{access}.{index}"),
+                        types[index],
+                    )?);
+                }
+                Some(out)
+            }
+            _ => None,
+        }
+    }
+
     // Read each part of an irrefutable pattern from one evaluated value.
     fn bind_parts(
         &mut self,
@@ -4102,6 +4154,34 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         ));
                         continue;
                     }
+                    if local.els.is_none()
+                        && let Some(init) = local.init
+                        && matches!(local.pat.kind, PatKind::Tuple(..))
+                    {
+                        let init_ty = self.check.expr_ty(init);
+                        let tuple_ty = match init_ty.kind() {
+                            ty::Tuple(_) => Some(init_ty),
+                            ty::Ref(_, inner, hir::Mutability::Mut)
+                                if matches!(inner.kind(), ty::Tuple(..)) =>
+                            {
+                                Some(*inner)
+                            }
+                            _ => None,
+                        };
+                        if let Some(tuple_ty) = tuple_ty
+                            && let Some(place) = self.exclusive_place(init, &mut lines)?
+                            && let Some(bindings) =
+                                self.tuple_reference_binding_map(local.pat, &place, tuple_ty)
+                        {
+                            for (key, access) in bindings {
+                                self.bindings.insert(key, access);
+                                if let Some(root) = self.place_root(init) {
+                                    self.aliases.insert(key, root);
+                                }
+                            }
+                            continue;
+                        }
+                    }
                     // Destructuring disjoint mutable tuple fields creates
                     // independent aliases to those fields. Keeping each alias
                     // as the field place is exact; there is no temporary copy
@@ -4989,10 +5069,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return self.capture_result(e);
                 }
                 let code = self.expr_unadjusted(e)?;
-                let value = self.calls[start..]
-                    .last()
-                    .is_some_and(|call| self.program.functions[&call.target].error_value)
-                    && self.expr_is_value_result(e);
+                let value = self.std_results.contains(&e.hir_id)
+                    || self.calls[start..]
+                        .last()
+                        .is_some_and(|call| self.program.functions[&call.target].error_value)
+                        && self.expr_is_value_result(e);
                 match wrapper {
                     Some(wrapper) if value => Ok(self.raise_stored(code, &wrapper)),
                     _ => Ok(code),
@@ -5948,6 +6029,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(block(&[init, array]))
             }
             E::Array(xs) | E::Tup(xs) => {
+                // Storing an exclusive borrow would copy its referent and lose
+                // every later write through it.
+                if xs.iter().any(|x| {
+                    matches!(
+                        self.check.expr_ty_adjusted(x).kind(),
+                        ty::Ref(_, _, hir::Mutability::Mut)
+                    )
+                }) {
+                    return Err("stored mutable borrow".into());
+                }
                 let values = xs
                     .iter()
                     .map(|x| {
@@ -6165,9 +6256,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 {
                     return self.map_err_block(value, receiver, conversion);
                 }
-                self.expr(value)
+                let code = self.expr(value)?;
+                if self.std_results.contains(&value.hir_id) {
+                    let wrapper = self.program.functions[&self.key]
+                        .error
+                        .clone()
+                        .ok_or("error value bridge outside Result function")?;
+                    return Ok(self.raise_stored(code, &wrapper));
+                }
+                Ok(code)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                if arms.is_empty() {
+                    return Err("match without arms".into());
+                }
                 if let Some(assertion) = self.assert_macro_comparison(head, arms)? {
                     return Ok(assertion);
                 }

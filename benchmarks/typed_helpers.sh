@@ -133,6 +133,21 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo 'use image::{Luma, LumaA, Primitive, Rgb, Rgba};'
   sed -n '949,997p' "$src/image/src/color.rs"
   echo '}'
+  echo 'pub mod gif_inner_original {'
+  sed -n '/^        fn inner_dimensions(/,/^        }/p' "$src/image/src/codecs/gif.rs" | sed 's/^        fn/    pub fn/; s/^    }/}/'
+  echo '}'
+  echo 'pub mod cicp_original {'
+  echo 'use image::Primitive;'
+  echo '#[derive(Clone, Copy, Debug)]'
+  echo 'pub enum LayoutWithColor { Rgb, Rgba, Luma, LumaAlpha }'
+  echo 'impl LayoutWithColor {'
+  sed -n '/^        pub(crate) fn channels(/,/^        }/p' "$src/image/src/traits.rs" | sed 's/^        pub(crate) fn/    pub fn/; s/^    }/}/'
+  echo '}'
+  echo 'pub struct CicpRgbCopy;'
+  echo 'impl CicpRgbCopy {'
+  sed -n '/^    fn create_output</,/^    }/p' "$src/image/src/metadata/cicp.rs" | sed 's/^    fn/    pub fn/'
+  echo '}'
+  echo '}'
 } > "$probe/src/missing_image.rs"
 } > "$probe/src/missing_imageproc.rs"
 {
@@ -149,6 +164,14 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo '}'
   echo 'pub mod z_original {'
   sed -n '15,140p' "$src/Rust/src/string/z_algorithm.rs" | sed 's/^fn/pub fn/'
+  echo '}'
+  echo 'pub mod gc_original {'
+  sed '/#\[cfg(test)\]/,$d' "$src/Rust/src/backtracking/graph_coloring.rs" | sed 's/^fn /pub fn /; s/^    fn /    pub fn /; s/^struct GraphColoring/pub struct GraphColoring/; s/^\/\/!/\/\//'
+  echo '}'
+  echo 'pub mod trifid_original {'
+  echo 'use std::collections::HashMap;'
+  sed -n '9,23p' "$src/Rust/src/ciphers/trifid.rs" | sed 's/^type /pub type /'
+  sed -n '/^fn prepare(/,/^}/p' "$src/Rust/src/ciphers/trifid.rs" | sed 's/^fn /pub fn /'
   echo '}'
 } > "$probe/src/missing_rust.rs"
 cp benchmarks/typed_vectors.rs "$probe/src/"
@@ -232,11 +255,14 @@ done
   sed -n '/^    fn map_projective(/,/^    }/p; /^    fn map_affine(/,/^    }/p; /^    fn map_translation(/,/^    }/p' "$src"/imageproc/src/geometric_transformations.rs
   echo '}'
   sed -n '/^impl Mul<(f32, f32)> for Projection/,/^}/p' "$src"/imageproc/src/geometric_transformations.rs
+  echo '#[derive(Debug, Copy, Clone, PartialEq, Eq)]'
   sed -n '/^pub struct HogSpec {/,/^}/p' "$src"/imageproc/src/hog.rs | sed 's/^    \([a-z_]*: .*,\)$/    pub \1/'
+  echo '#[derive(Debug, Copy, Clone, PartialEq, Eq)]'
   sed -n '/^pub struct HogOptions {/,/^}/p' "$src"/imageproc/src/hog.rs
   echo 'impl HogSpec {'
-  sed -n '/^    pub fn descriptor_length(/,/^    }/p; /^    fn block_descriptor_length(/,/^    }/p; /^    fn block_grid_lengths(/,/^    }/p' "$src"/imageproc/src/hog.rs | sed 's/^    fn/    pub fn/'
+  sed -n '/^    pub fn descriptor_length(/,/^    }/p; /^    fn block_descriptor_length(/,/^    }/p; /^    fn block_grid_lengths(/,/^    }/p; /^    pub fn from_options(/,/^    }/p; /^    fn invalid_options_message(/,/^    }/p; /^    fn checked_cell_dimensions(/,/^    }/p; /^    fn checked_block_dimensions(/,/^    }/p' "$src"/imageproc/src/hog.rs | sed 's/^    fn/    pub fn/'
   echo '}'
+  sed -n '/^fn num_blocks(/,/^}/p' "$src"/imageproc/src/hog.rs | sed 's/^fn/pub fn/'
   sed -n '/^pub fn checked_binomial(/,/^}/p' "$src"/itertools/src/adaptors/mod.rs
   sed -n '/^impl PartialEq for N {/,/^}/p' "$src"/json/src/number.rs
   alg="$src"/Rust/src
@@ -326,7 +352,7 @@ sed -n '/^fn starts_with_digit(/,/^}/p' "$src/json/src/error.rs" >> "$probe/src/
   echo 'use log_kvs_extract::KVs;'
 } >> "$probe/src/main.rs"
 sed -n '/^fn mod_inverse(/,/^}/p' "$alg/math/field.rs" >> "$probe/src/main.rs"
-sed 's/^    fn make_decrypt_key/    pub fn make_decrypt_key/; s/^    encrypt_key: Vec/    pub encrypt_key: Vec/; s/^    break_key: usize,/    pub break_key: usize,/' "$alg/ciphers/hill_cipher.rs" > "$probe/src/hill_cipher.rs"
+sed 's/^    fn make_decrypt_key/    pub fn make_decrypt_key/; s/^    fn process_text/    pub fn process_text/; s/^    encrypt_key: Vec/    pub encrypt_key: Vec/; s/^    break_key: usize,/    pub break_key: usize,/' "$alg/ciphers/hill_cipher.rs" > "$probe/src/hill_cipher.rs"
 {
   sed -n '/^pub struct Item {/,/^}/p; /^pub struct KnapsackSolution {/,/^}/p; /^pub fn knapsack(/,/^}/p; /^fn generate_knapsack_matrix(/,/^}/p' "$alg/dynamic_programming/knapsack.rs"
   sed -n '/^pub struct YinResult {/,/^}/p; /^impl YinResult {/,/^}/p; /^fn parabolic_interpolation(/,/^}/p' "$alg/signal_analysis/yin.rs"

@@ -1,3 +1,5 @@
+impl baport.BaTrait_std_clone_Clone for i32 { fn clone_op(arg0: Self) -> Self { arg0 } }
+
 @derive(Copy)
 pub struct ScalarProbe { v0: i32, v1: i32, v2: i32, v3: i32, at: u32 }
 
@@ -21,6 +23,13 @@ impl baport.BaTrait_std_iter_Iterator<i32> for ScalarProbe {
         4u64 - arg0.at.to_u64()
     }
     fn item_clone(arg0: i32) -> i32 { arg0 }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> {
+        let out: Vec<i32> = []
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => out.push(v), .None => break }
+        }
+        out
+    }
     fn next(mut arg0: Self) -> Option<i32> {
         if arg0.at == 0 {
             arg0.at = 1
@@ -91,6 +100,13 @@ impl baport.BaTrait_std_iter_Iterator<Option<i32>> for OptionProbe {
         4u64 - arg0.at.to_u64()
     }
     fn item_clone(arg0: Option<i32>) -> Option<i32> { arg0 }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<Option<i32>> {
+        let out: Vec<Option<i32>> = []
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => out.push(v), .None => break }
+        }
+        out
+    }
     fn next(mut arg0: Self) -> Option<Option<i32>> {
         if arg0.at == 0 {
             arg0.at = 1
@@ -161,6 +177,13 @@ impl baport.BaTrait_std_iter_Iterator<std.Result<i32, bool>> for ResultProbe {
             .Err(e) => std.Result<i32, bool>.Err(e),
         }
     }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<std.Result<i32, bool>> {
+        let out: Vec<std.Result<i32, bool>> = []
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => out.push(v), .None => break }
+        }
+        out
+    }
     fn next(mut arg0: Self) -> Option<std.Result<i32, bool>> {
         if arg0.at == 0 {
             arg0.at = 1
@@ -226,6 +249,13 @@ impl baport.BaTrait_std_iter_Iterator<i32> for InexactProbe {
         4u64 - arg0.at.to_u64()
     }
     fn item_clone(arg0: i32) -> i32 { arg0 }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> {
+        let out: Vec<i32> = []
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => out.push(v), .None => break }
+        }
+        out
+    }
     fn next(mut arg0: Self) -> Option<i32> {
         if arg0.at == 0 {
             arg0.at = 1
@@ -565,6 +595,13 @@ impl baport.BaTrait_std_iter_Iterator<i32> for RangeProbe {
         (arg0.limit - arg0.at).to_u64()
     }
     fn item_clone(arg0: i32) -> i32 { arg0 }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> {
+        let out: Vec<i32> = []
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => out.push(v), .None => break }
+        }
+        out
+    }
     fn next(mut arg0: Self) -> Option<i32> {
         if arg0.at < arg0.limit {
             let out = arg0.at
@@ -654,6 +691,13 @@ impl baport.BaTrait_std_iter_Iterator<i32> for CloneProbe {
         (arg0.limit - arg0.at).to_u64()
     }
     fn item_clone(arg0: i32) -> i32 { arg0 }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> {
+        let out: Vec<i32> = []
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => out.push(v), .None => break }
+        }
+        out
+    }
     fn next(mut arg0: Self) -> Option<i32> {
         if arg0.at < arg0.limit {
             let out = arg0.at
@@ -758,6 +802,13 @@ impl baport.BaTrait_std_iter_Iterator<ItemCloneProbe> for ItemProbe {
     fn count(move arg0: Self) -> u64 { (2 - arg0.at).to_u64() }
     fn item_clone(arg0: ItemCloneProbe) -> ItemCloneProbe {
         baport.BaTrait_std_clone_Clone.clone_op(arg0)
+    }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<ItemCloneProbe> {
+        let out: Vec<ItemCloneProbe> = []
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => out.push(v), .None => break }
+        }
+        out
     }
     fn next(mut arg0: Self) -> Option<ItemCloneProbe> {
         if arg0.at < 2 {
@@ -951,6 +1002,13 @@ impl baport.BaTrait_std_iter_Iterator<std.Result<ScalarProbe, bool>> for EmptyNe
     }
     fn count(move arg0: Self) -> u64 { 0u64 }
     fn item_clone(arg0: std.Result<ScalarProbe, bool>) -> std.Result<ScalarProbe, bool> { arg0 }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<std.Result<ScalarProbe, bool>> {
+        let out: Vec<std.Result<ScalarProbe, bool>> = []
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => out.push(v), .None => break }
+        }
+        out
+    }
     fn next(mut arg0: Self) -> Option<std.Result<ScalarProbe, bool>> { Option<std.Result<ScalarProbe, bool>>.None }
     fn nth(mut arg0: Self, arg1: u64) -> Option<std.Result<ScalarProbe, bool>> { Option<std.Result<ScalarProbe, bool>>.None }
     fn size_hint(arg0: Self) -> (u64, Option<u64>) { (0u64, Option<u64>.Some(0u64)) }
@@ -1006,6 +1064,13 @@ impl baport.BaTrait_std_iter_Iterator<i32> for ZipProbe {
     }
     fn count(move arg0: Self) -> u64 {
         (arg0.back - arg0.front).to_u64()
+    }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> {
+        let out: Vec<i32> = []
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => out.push(v), .None => break }
+        }
+        out
     }
     fn next(mut arg0: Self) -> Option<i32> {
         if arg0.front >= arg0.back {
@@ -1086,6 +1151,13 @@ impl baport.BaTrait_std_iter_Iterator<i32> for OnceEmptyProbe {
         } else {
             0u64
         }
+    }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> {
+        let out: Vec<i32> = []
+        while true {
+            match baport.BaTrait_std_iter_Iterator.next(mut arg0) { .Some(v) => out.push(v), .None => break }
+        }
+        out
     }
     fn next(mut arg0: Self) -> Option<i32> {
         if arg0.state == 0u32 {

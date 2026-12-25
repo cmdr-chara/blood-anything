@@ -44,6 +44,120 @@ impl GenericImageView for TestView {
     }
 }
 
+
+#[derive(Clone, Copy)]
+struct MutableImageProbe {
+    data: [u8; 16],
+    width: u32,
+    height: u32,
+}
+
+impl MutableImageProbe {
+    fn new() -> Self {
+        Self {
+            data: core::array::from_fn(|i| i as u8 + 1),
+            width: 4,
+            height: 4,
+        }
+    }
+}
+
+impl GenericImageView for MutableImageProbe {
+    type Pixel = image::Luma<u8>;
+
+    fn dimensions(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    fn get_pixel(&self, x: u32, y: u32) -> Self::Pixel {
+        image::Luma([self.data[(y * self.width + x) as usize]])
+    }
+}
+
+impl image::GenericImage for MutableImageProbe {
+    fn put_pixel(&mut self, x: u32, y: u32, pixel: Self::Pixel) {
+        self.data[(y * self.width + x) as usize] = pixel.0[0];
+    }
+}
+
+fn print_mutable_image_probe() {
+    println!("@derive(Copy)
+pub struct MutableImageProbe {{ data: [u8; 16], width: u32, height: u32 }}");
+    println!("impl BaTrait_images_generic_image_GenericImage<Luma<u8>> for MutableImageProbe {{");
+    println!("    fn put_pixel(mut arg0: Self, x: u32, y: u32, move pixel: Luma<u8>) -> () {{");
+    println!("        arg0.data[((y * arg0.width) + x).to_u64()] = pixel.field0[0]
+    }}
+}}");
+    println!("impl BaTrait_images_generic_image_GenericImageView<Luma<u8>> for MutableImageProbe {{");
+    println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
+    println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
+    println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
+    println!("    fn get_pixel(arg0: Self, x: u32, y: u32) -> Luma<u8> {{ Luma<u8> {{ field0: [arg0.data[((y * arg0.width) + x).to_u64()]] }} }}");
+    println!("    fn pixel_invert(mut arg0: Luma<u8>) -> () {{ arg0.field0[0] = 255u8 - arg0.field0[0] }}");
+    println!("    fn pixel_blend(mut arg0: Luma<u8>, other: Luma<u8>) -> () {{ arg0.field0[0] = other.field0[0] }}
+}}");
+}
+
+pub fn image_generic_mutation() {
+    print_mutable_image_probe();
+    println!("test \"image generic in-place operations\" {{");
+    let initial = MutableImageProbe::new().data;
+    let unary: [(&str, fn(&mut MutableImageProbe)); 4] = [
+        ("invert", |p| image::imageops::invert(p)),
+        ("flip_horizontal_in_place", |p| image::imageops::flip_horizontal_in_place(p)),
+        ("flip_vertical_in_place", |p| image::imageops::flip_vertical_in_place(p)),
+        ("rotate180_in_place", |p| image::imageops::rotate180_in_place(p)),
+    ];
+    for (name, operation) in unary {
+        let mut probe = MutableImageProbe::new();
+        operation(&mut probe);
+        println!("    let p_{name} = MutableImageProbe {{ data: {initial:?}, width: 4, height: 4 }}");
+        println!("    {name}<Luma<u8>, MutableImageProbe>(mut p_{name})");
+        println!("    assert p_{name}.data == {:?}", probe.data);
+    }
+    for (name, x, y) in [("replace", -1i64, 1i64), ("overlay", 1, -1)] {
+        let mut bottom = MutableImageProbe::new();
+        let mut top = MutableImageProbe::new();
+        top.width = 2;
+        top.height = 2;
+        top.data = core::array::from_fn(|i| 200u8.wrapping_add(i as u8));
+        match name {
+            "replace" => image::imageops::replace(&mut bottom, &top, x, y),
+            _ => image::imageops::overlay(&mut bottom, &top, x, y),
+        }
+        println!("    let bottom_{name} = MutableImageProbe {{ data: {initial:?}, width: 4, height: 4 }}");
+        println!("    let top_{name} = MutableImageProbe {{ data: {:?}, width: 2, height: 2 }}", top.data);
+        println!("    {name}<Luma<u8>, MutableImageProbe, MutableImageProbe>(mut bottom_{name}, top_{name}, {x}, {y})");
+        println!("    assert bottom_{name}.data == {:?}", bottom.data);
+    }
+    let mut tiled = MutableImageProbe::new();
+    let mut tile = MutableImageProbe::new();
+    tile.width = 2;
+    tile.height = 2;
+    tile.data = core::array::from_fn(|i| 100u8.wrapping_add(i as u8));
+    image::imageops::tile(&mut tiled, &tile);
+    println!("    let bottom_tile = MutableImageProbe {{ data: {initial:?}, width: 4, height: 4 }}");
+    println!("    let top_tile = MutableImageProbe {{ data: {:?}, width: 2, height: 2 }}", tile.data);
+    println!("    tile<Luma<u8>, MutableImageProbe, MutableImageProbe>(mut bottom_tile, top_tile)");
+    println!("    assert bottom_tile.data == {:?}", tiled.data);
+    for (case, source, x, y) in [
+        (0, image::math::Rect { x: 0, y: 0, width: 2, height: 2 }, 1u32, 1u32),
+        (1, image::math::Rect { x: 1, y: 0, width: 2, height: 2 }, 0, 1),
+        (2, image::math::Rect { x: 0, y: 0, width: 3, height: 4 }, 2, 0),
+    ] {
+        let mut probe = MutableImageProbe::new();
+        let expected = image::GenericImage::copy_within(&mut probe, source, x, y);
+        println!("    let cp{case} = MutableImageProbe {{ data: {initial:?}, width: 4, height: 4 }}");
+        println!(
+            "    assert copy_within_2<Luma<u8>, MutableImageProbe>(mut cp{case}, Rect {{ x: {}, y: {}, width: {}, height: {} }}, {x}, {y}) == {expected}",
+            source.x, source.y, source.width, source.height
+        );
+        println!("    assert cp{case}.data == {:?}", probe.data);
+    }
+    println!("}}");
+}
+
+
 #[derive(Clone, Copy)]
 struct TestMap;
 
@@ -533,11 +647,11 @@ pub fn libm_trait_defaults() {
         println!("    fn int_bitor(move x: {int}, move y: {int}) -> {int} {{ (x | y) }}");
         println!("    fn int_bitor_assign(mut x: {int}, move y: {int}) -> () {{ x |= y }}");
         if int == "u32" {
-            println!("    fn int_cast_from__Self_as_math__support__float_traits__Float___Int(move x: u32) -> u32 {{ x }}");
+            println!("    fn int_cast_from_Self_Int(move x: u32) -> u32 {{ x }}");
             println!("    fn int_cast_from_i32(x: i32) -> u32 {{ assert x >= 0; x.to_u32() }}");
             println!("    fn int_cast_from_u32(x: u32) -> u32 {{ x }}");
         } else {
-            println!("    fn int_cast_from__Self_as_math__support__float_traits__Float___Int(move x: u64) -> u32 {{ assert x <= 4294967295u64; x.to_u32() }}");
+            println!("    fn int_cast_from_Self_Int(move x: u64) -> u32 {{ assert x <= 4294967295u64; x.to_u32() }}");
             println!("    fn int_cast_from_i32(x: i32) -> u64 {{ assert x >= 0; x.to_u64() }}");
             println!("    fn int_cast_from_u32(x: u32) -> u64 {{ x.to_u64() }}");
         }
@@ -1077,8 +1191,16 @@ pub fn image_trait_defaults() {
     println!("        std.Result<u32, ImageError>.Ok(this.values[i])\n    }}\n}}");
     println!("impl BaTrait_codecs_pnm_decoder_HeaderReader for HeaderValues {{");
     println!(
-        "    fn read_next_u32(mut arg0: Self) -> std.Result<u32, ImageError> {{ next_header_value(mut arg0) }}\n}}"
+        "    fn read_next_u32(mut arg0: Self) -> std.Result<u32, ImageError> {{ next_header_value(mut arg0) }}"
     );
+    println!("    fn read_bitmap_header(mut arg0: Self, encoding: SampleEncoding) -> std.Result<BitmapHeader, ImageError> {{");
+    println!("        match next_header_value(mut arg0) {{");
+    println!("            .Err(e) => .Err(e),");
+    println!("            .Ok(width) => match next_header_value(mut arg0) {{");
+    println!("                .Err(e) => .Err(e),");
+    println!("                .Ok(height) => .Ok(BitmapHeader {{ encoding: encoding, height: height, width: width }})");
+    println!("            }}");
+    println!("        }}\n    }}\n}}");
     println!("test \"pnm header default methods\" {{");
     for (case, encoding) in [(0, SampleEncoding::Binary), (1, SampleEncoding::Ascii)] {
         let mut input = HeaderValues {
@@ -1125,6 +1247,45 @@ pub fn image_trait_defaults() {
         println!(
             "    assert match (try read_pixmap_header<HeaderValues>(mut hf{fail_at}, SampleEncoding.Ascii)) {{ .Ok(_) => {}, .Err(_) => hf{fail_at}.at == {} }}",
             !expected, input.at
+        );
+    }
+    println!("}}");
+
+    println!("test \"pnm decoder bitmap constructor\" {{");
+    for (case, encoding) in [(0, SampleEncoding::Binary), (1, SampleEncoding::Ascii)] {
+        let mut input = HeaderValues {
+            values: [7, 5, 255],
+            at: 0,
+            fail_at: 99,
+        };
+        let header = input.read_bitmap_header(encoding).unwrap();
+        println!("    let pdin{case} = HeaderValues {{ values: [7, 5, 255], at: 0, fail_at: 99 }}");
+        println!(
+            "    let pd{case} = codecs__pnm__decoder__PnmDecoder_R__read_bitmap_header<HeaderValues>(move pdin{case}, SampleEncoding.{encoding:?})?"
+        );
+        println!(
+            "    assert pd{case}.reader.at == {} && pd{case}.tuple is .PbmBit",
+            input.at
+        );
+        println!(
+            "    assert match pd{case}.header.decoded {{ .Bitmap {{ field0: h }} => h.width == {} && h.height == {} && h.encoding is .{:?}, _ => false }}",
+            header.width, header.height, header.encoding
+        );
+        println!("    assert pd{case}.header.encoded.is_none()");
+    }
+    for fail_at in [0, 1] {
+        let mut input = HeaderValues {
+            values: [7, 5, 255],
+            at: 0,
+            fail_at,
+        };
+        let expected = input.read_bitmap_header(SampleEncoding::Ascii).is_err();
+        println!(
+            "    let pdf{fail_at} = HeaderValues {{ values: [7, 5, 255], at: 0, fail_at: {fail_at} }}"
+        );
+        println!(
+            "    assert match (try codecs__pnm__decoder__PnmDecoder_R__read_bitmap_header<HeaderValues>(move pdf{fail_at}, SampleEncoding.Ascii)) {{ .Ok(_) => {}, .Err(_) => {} }}",
+            !expected, expected
         );
     }
     println!("}}");
@@ -1190,6 +1351,37 @@ macro_rules! deserialize {
             (|n, v| n.$method(v)) as fn(&Number, Trace) -> Result<(u8, u64)>,
         )),*]
     };
+}
+
+
+struct DisplayProbe;
+
+impl std::fmt::Display for DisplayProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("display probe 水")
+    }
+}
+
+// Exact private body: serde_json's map-key collect_str is `Ok(value.to_string())`.
+fn copied_map_key_collect_str<T: std::fmt::Display + ?Sized>(value: &T) -> Result<String> {
+    Ok(value.to_string())
+}
+
+pub fn json_collect_str() {
+    println!("pub struct DisplayProbe {{  }}");
+    println!("impl BaTrait_alloc_string_ToString for DisplayProbe {{");
+    println!("    fn to_string(arg0: Self) -> str {{ \"display probe 水\" }}\n}}");
+    println!("test \"json collect_str direct generic\" {{");
+    let probe = DisplayProbe;
+    let expected_value = serde_core::Serializer::collect_str(serde_json::value::Serializer, &probe).unwrap();
+    let expected_text = match expected_value {
+        Value::String(text) => text,
+        _ => unreachable!(),
+    };
+    println!("    assert match (try value__ser__Serializer_collect_str<DisplayProbe>(move Serializer_2 {{}}, DisplayProbe {{}})) {{ .Ok(v) => match v {{ .String {{ field0: x }} => x == {expected_text:?}, _ => false }}, .Err(_) => false }}");
+    let expected_key = copied_map_key_collect_str(&probe).unwrap();
+    println!("    assert match (try value__ser__MapKeySerializer_collect_str<DisplayProbe>(move MapKeySerializer_2 {{}}, DisplayProbe {{}})) {{ .Ok(v) => v == {expected_key:?}, .Err(_) => false }}");
+    println!("}}");
 }
 
 pub fn json() {

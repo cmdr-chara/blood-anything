@@ -137,6 +137,8 @@ impl imageproc::image::GenericImage for CanvasProbe {
 
 fn print_canvas_probe() {
     println!("@derive(Copy)\npub struct CanvasProbe {{ data: [u8; 16] }}");
+    println!("impl BaTrait_definitions_HasBlack for u8 {{  }}");
+    println!("impl BaTrait_definitions_HasWhite for u8 {{  }}");
     println!("impl BaTrait_image_GenericImageView<u8> for CanvasProbe {{");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
@@ -203,16 +205,116 @@ fn canvas_projection_snapshots() {
         println!("    assert bp{case}.field0.data[{at}] == {}", blend_mut.0.data[at]);
         println!("}}");
     }
-    let feature = imageproc::haar::enumerate_haar_features(4, 4)[0];
-    let data = core::array::from_fn(|i| (i * 7 + 3) as u8);
+
+
+    println!("test \"canvas draw_pixel generic operations\" {{");
+    for (case, (x, y, color)) in [(0u32, 1u32, 250u8), (3, 2, 17), (2, 3, 0)].into_iter().enumerate() {
+        let data = core::array::from_fn(|i| (i * 11 + 3) as u8);
+        let mut direct = CanvasProbe { data };
+        Canvas::draw_pixel(&mut direct, x, y, imageproc::image::Luma([color]));
+        println!("    let dp{case} = CanvasProbe {{ data: {data:?} }}");
+        println!("    I_draw_pixel<u8, CanvasProbe>(mut dp{case}, {x}, {y}, {color})");
+        println!("    assert dp{case}.data == {:?}", direct.data);
+        let mut wrapped = Blend(CanvasProbe { data });
+        Canvas::draw_pixel(&mut wrapped, x, y, imageproc::image::Luma([color]));
+        println!("    let bp{case} = CanvasProbe {{ data: {data:?} }}");
+        println!("    let bb{case} = Blend<CanvasProbe> {{ field0: bp{case} }}");
+        println!("    drawing__canvas__Blend_I__draw_pixel<u8, CanvasProbe>(mut bb{case}, {x}, {y}, {color})");
+        println!("    assert bb{case}.field0.data == {:?}", wrapped.0.data);
+    }
+    println!("}}");
+
+    println!("test \"haar draw feature mut direct generic\" {{");
+    let data = core::array::from_fn(|i| (i * 5 + 1) as u8);
     let mut probe = CanvasProbe { data };
+    let feature = imageproc::haar::enumerate_haar_features(4, 4).remove(0);
     imageproc::haar::draw_haar_feature_mut(&mut probe, feature);
-    println!("test \"haar feature draw mut\" {{");
     println!("    let hp = CanvasProbe {{ data: {data:?} }}");
-    println!("    let hf = HaarFeature {{ sign: Sign.Positive, feature_type: HaarFeatureType.TwoRegionHorizontal, block_size: Size<Pixels> {{ width: 1u8, height: 1u8, units: () }}, left: 0u8, top: 0u8 }}");
+    println!("    let hb = haar__Size_T__new<Pixels>(1, 1)");
+    println!("    let hf = HaarFeature {{ sign: .Positive, feature_type: HaarFeatureType.TwoRegionHorizontal, block_size: hb, left: 0, top: 0 }}");
     println!("    draw_haar_feature_mut<u8, CanvasProbe>(mut hp, hf)");
-    for (index, value) in probe.data.iter().enumerate() {
-        println!("    assert hp.data[{index}] == {value}");
+    println!("    assert hp.data == {:?}", probe.data);
+    println!("}}");
+
+    fn draw_ray_original<I>(image: &mut I, theta: f32, color: I::Pixel)
+    where
+        I: imageproc::image::GenericImage,
+    {
+        use std::cmp;
+
+        let (width, height) = image.dimensions();
+        let scale = cmp::max(width, height) as f32 / 2f32;
+        let start_x = (width / 2) as f32;
+        let start_y = (height / 2) as f32;
+        let start = (start_x, start_y);
+        let x_step = -scale * theta.sin();
+        let y_step = scale * theta.cos();
+        let end = (start_x + x_step, start_y + y_step);
+
+        imageproc::drawing::draw_line_segment_mut(image, start, end, color);
+    }
+
+    fn draw_star_original<I>(image: &mut I, hist: &[f32], signed: bool)
+    where
+        I: imageproc::image::GenericImage<Pixel = imageproc::image::Luma<u8>>,
+    {
+        use imageproc::definitions::Clamp;
+
+        let orientations = hist.len() as f32;
+        for bucket in 0..hist.len() {
+            if signed {
+                let dir = (2f32 * std::f32::consts::PI * bucket as f32) / orientations;
+                let intensity = Clamp::clamp(hist[bucket]);
+                draw_ray_original(image, dir, imageproc::image::Luma([intensity]));
+            } else {
+                let dir = (std::f32::consts::PI * bucket as f32) / orientations;
+                let intensity = Clamp::clamp(hist[bucket]);
+                draw_ray_original(image, dir, imageproc::image::Luma([intensity]));
+                draw_ray_original(image, dir + std::f32::consts::PI, imageproc::image::Luma([intensity]));
+            }
+        }
+    }
+
+    let f32lit = |x: f32| format!("{:?}f32", x);
+    println!("test \"hog draw ray mut direct generic\" {{");
+    for (case, theta, color) in [(0usize, 0.0f32, 250u8), (1, 0.7853982, 17), (2, -1.2, 0)] {
+        let data = [0u8; 16];
+        let mut oracle = CanvasProbe { data };
+        draw_ray_original(&mut oracle, theta, imageproc::image::Luma([color]));
+        println!("    let rp{case} = CanvasProbe {{ data: {data:?} }}");
+        println!("    provide {{ BaFfi }} {{ draw_ray_mut<u8, CanvasProbe>(mut rp{case}, {}, {color}) }}", f32lit(theta));
+        println!("    assert rp{case}.data == {:?}", oracle.data);
+    }
+    println!("}}");
+
+    println!("@derive(Copy)\npub struct StarProbe {{ data: [u8; 16] }}");
+    println!("impl BaTrait_image_GenericImageView<Ext_image__Luma<u8>> for StarProbe {{");
+    println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
+    println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
+    println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
+    println!("    fn get_pixel(arg0: Self, x: u32, y: u32) -> Ext_image__Luma<u8> {{ let at: u64 = ((y * 4) + x).to_u64()\n        Ext_image__Luma<u8> {{ field0: [arg0.data[at]] }} }}");
+    println!("    fn pixel_black() -> Ext_image__Luma<u8> {{ Ext_image__Luma<u8> {{ field0: [0u8] }} }}");
+    println!("    fn pixel_white() -> Ext_image__Luma<u8> {{ Ext_image__Luma<u8> {{ field0: [255u8] }} }}");
+    println!("    fn pixel_blend(mut arg0: Ext_image__Luma<u8>, other: Ext_image__Luma<u8>) -> () {{ arg0 = other }}");
+    println!("}}");
+    println!("impl BaTrait_drawing_canvas_Canvas<Ext_image__Luma<u8>> for StarProbe {{");
+    println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
+    println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
+    println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
+    println!("    fn draw_pixel(mut arg0: Self, x: u32, y: u32, move pixel: Ext_image__Luma<u8>) -> () {{ let at: u64 = ((y * 4) + x).to_u64()\n        arg0.data[at] = pixel.field0[0] }}");
+    println!("}}");
+    println!("test \"hog draw star mut direct generic\" {{");
+    for (case, hist, signed) in [
+        (0usize, [0.0f32, 0.5, 1.0, 0.75], true),
+        (1, [1.0, -1.0, 2.0, 0.25], false),
+    ] {
+        let data = [0u8; 16];
+        let mut oracle = CanvasProbe { data };
+        draw_star_original(&mut oracle, &hist, signed);
+        let hist_text = hist.iter().map(|x| f32lit(*x)).collect::<Vec<_>>().join(", ");
+        println!("    let sp{case} = StarProbe {{ data: {data:?} }}");
+        println!("    provide {{ BaFfi }} {{ draw_star_mut<StarProbe>(mut sp{case}, [{hist_text}], {signed}) }}");
+        println!("    assert sp{case}.data == {:?}", oracle.data);
     }
     println!("}}");
 }
@@ -6310,6 +6412,7 @@ fn main() {
             typed_traits::image();
             typed_traits::image_direct_generic_blend();
             typed_traits::image_trait_defaults();
+            typed_traits::image_generic_mutation();
             animation_nonzero_snapshots();
             image_cow_snapshots();
             typed_floats::image();
@@ -6459,6 +6562,7 @@ fn main() {
             typed_errors::json_errors::compare();
             typed_values::compare();
             typed_traits::json();
+            typed_traits::json_collect_str();
             typed_traits::json_direct_generic_option_from();
             typed_floats::json();
             typed_kernels::json();

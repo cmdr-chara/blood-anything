@@ -354,7 +354,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             .ok_or_else(|| format!("aggregate constant {}", tcx.def_path_str(id)))
     }
 
-    fn scalar_width(&self, ty: Ty<'tcx>) -> Option<u64> {
+    pub(super) fn scalar_width(&self, ty: Ty<'tcx>) -> Option<u64> {
         if let Some(inner) = crate::types::nonzero_primitive(self.tcx, ty) {
             return self.scalar_width(inner);
         }
@@ -445,7 +445,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_slice()
     }
 
-    fn decode(&self, raw: &[u8]) -> u128 {
+    pub(super) fn decode(&self, raw: &[u8]) -> u128 {
         let stride = raw.len();
         let mut wide = [0u8; 16];
         if self.tcx.data_layout.endian == Endian::Little {
@@ -457,7 +457,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn render_scalar(&self, ty: Ty<'tcx>, bits: u128, width: u64, suffix: &str) -> Code {
+    pub(super) fn render_scalar(&self, ty: Ty<'tcx>, bits: u128, width: u64, suffix: &str) -> Code {
         if let Some(inner) = crate::types::nonzero_primitive(self.tcx, ty) {
             return self.render_scalar(inner, bits, width, suffix);
         }

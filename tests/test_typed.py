@@ -3925,9 +3925,8 @@ pub fn write(n: i32) -> i32 {
 }
 """)
         report, items = self.translate(source, self.root / "port", "--verify")
-        self.assertEqual(report["verified_symbols"], ["once", "borrowed", "eager"])
-        for name in ("alias", "write"):
-            self.assertIn("tuple binding", items[name]["todo"])
+        self.assertEqual(report["verified_symbols"], ["once", "borrowed", "eager", "write"])
+        self.assertIn("tuple binding", items["alias"]["todo"])
 
     def test_option_constructor_type_before_method_call(self):
         source = self.root / "option_method.rs"

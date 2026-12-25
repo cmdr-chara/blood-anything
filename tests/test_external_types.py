@@ -55,6 +55,27 @@ pub fn bound_value(n: u32) -> u32 {
             self.assertEqual(report["verified_samples"], 64)
             subprocess.run(["blood", "check"], cwd=port, check=True)
 
+    def test_erased_container_len_is_not_an_external_field(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "holder.rs"
+            port = root / "port"
+            source.write_text(r"""
+use std::collections::BTreeMap;
+pub struct Holder {
+    pub map: BTreeMap<u64, u64>,
+}
+pub fn count(x: &Holder) -> usize {
+    x.map.len()
+}
+""")
+            result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            blood = (port / "port.blood").read_text()
+            self.assertIn("x.map.len()", blood)
+            self.assertNotIn(".length", blood)
+            subprocess.run(["blood", "check"], cwd=port, check=True)
+
     def test_noncopy_and_rejected_external_types(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -71,6 +92,28 @@ pub struct Owned<T> {
 pub struct Pair<T> {
     pub first: T,
     pub second: T,
+}
+impl<T: Copy> Pair<T> {
+    pub fn first(&self) -> T {
+        self.first
+    }
+    pub fn both(&self) -> (T, T) {
+        (self.first, self.second)
+    }
+    pub fn second_ref(&self) -> &T {
+        &self.second
+    }
+    pub fn consuming(self) -> T {
+        self.first
+    }
+    pub fn mutable(&mut self) -> T {
+        self.first
+    }
+}
+impl Pair<u32> {
+    pub fn computed(&self) -> u32 {
+        self.first.wrapping_add(1)
+    }
 }
 pub struct WithDrop<T> {
     pub value: T,
@@ -91,6 +134,13 @@ pub mod a {
 pub struct a__B {
     pub x: u32,
 }
+pub fn ratio(a: f64, b: f64) -> f64 {
+    a / b
+}
+pub fn drop_temp(n: u32) -> u32 {
+    let _d = WithDrop { value: n };
+    n.wrapping_add(1)
+}
 """)
             app = root / "app"
             (app / "src").mkdir(parents=True)
@@ -110,6 +160,49 @@ pub fn read(x: &dep::Owned<u32>) -> u32 {
 }
 pub fn swap<T: Copy>(x: dep::Pair<T>) -> dep::Pair<T> {
     dep::Pair { first: x.second, second: x.first }
+}
+pub fn access_pair(n: u32) -> u32 {
+    let pair = dep::Pair { first: n, second: n.wrapping_mul(3) };
+    pair.first().wrapping_add(pair.both().1)
+}
+pub fn access_ref(n: u32) -> u32 {
+    let pair = dep::Pair { first: n, second: n.wrapping_mul(3) };
+    pair.first().wrapping_add(*pair.second_ref())
+}
+pub fn access_consuming(n: u32) -> u32 {
+    let pair = dep::Pair { first: n, second: n.wrapping_mul(3) };
+    pair.consuming()
+}
+pub fn access_mutable(n: u32) -> u32 {
+    let mut pair = dep::Pair { first: n, second: n.wrapping_mul(3) };
+    pair.mutable()
+}
+pub fn access_computed(n: u32) -> u32 {
+    let pair = dep::Pair { first: n, second: n.wrapping_mul(3) };
+    pair.computed()
+}
+pub struct Slots(dep::Pair<u32>);
+impl std::ops::Index<usize> for Slots {
+    type Output = dep::Pair<u32>;
+    fn index(&self, _: usize) -> &Self::Output {
+        &self.0
+    }
+}
+pub fn access_overloaded(n: u32) -> u32 {
+    let slots = Slots(dep::Pair { first: n, second: n.wrapping_mul(3) });
+    let (a, b) = slots[0].both();
+    a.wrapping_add(b)
+}
+fn nextf(x: &mut f64) -> f64 {
+    *x += 1.0;
+    *x
+}
+pub fn access_order(n: u32) -> u64 {
+    let mut x = n as f64;
+    dep::ratio(nextf(&mut x), nextf(&mut x)).to_bits()
+}
+pub fn access_drop_temp(n: u32) -> u32 {
+    dep::drop_temp(n)
 }
 pub fn pass_vec(x: dep::Owned<Vec<u8>>) -> dep::Owned<Vec<u8>> {
     x
@@ -138,6 +231,13 @@ pub fn nonprimitive_cell(n: u32) -> u32 {
     n
 }
 """)
+            (app / "src/main.rs").write_text(
+                'fn main() {\n'
+                '    for n in [0u32, 7, u32::MAX] {\n'
+                '        println!("{} {} {} {} {}", n, app::access_pair(n), app::access_ref(n), app::access_order(n), app::access_computed(n));\n'
+                '    }\n'
+                '}\n'
+            )
             port = root / "port"
             result = subprocess.run(
                 [*CLI, app / "Cargo.toml", port], capture_output=True, text=True
@@ -146,8 +246,10 @@ pub fn nonprimitive_cell(n: u32) -> u32 {
             subprocess.run(["blood", "check"], cwd=port, check=True)
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
-            for name in ["make", "pass", "read", "swap", "pass_vec", "swap_vec"]:
+            for name in ["make", "pass", "read", "swap", "pass_vec", "swap_vec", "access_pair", "access_ref", "access_order", "access_computed"]:
                 self.assertFalse(functions[name].get("todo"), functions[name])
+            for name in ["access_consuming", "access_mutable", "access_overloaded", "access_drop_temp"]:
+                self.assertTrue(functions[name].get("todo"), functions[name])
             self.assertIn("custom Drop", functions["pass_drop"]["todo"])
             self.assertIn("union", functions["pass_union"]["todo"])
             self.assertIn("empty enum", functions["pass_never"]["todo"])
@@ -162,6 +264,15 @@ pub fn nonprimitive_cell(n: u32) -> u32 {
                 collision,
             )
             self.assertEqual(sum(todo is None for todo in collision), 1, collision)
+            oracle_out = subprocess.check_output(
+                ["cargo", "run", "--quiet", "--manifest-path", str(app / "Cargo.toml")],
+                text=True,
+            )
+            oracle = {
+                int(line.split()[0]): (int(line.split()[1]), int(line.split()[2]), int(line.split()[3]), int(line.split()[4]))
+                for line in oracle_out.splitlines()
+                if line.strip()
+            }
             blood = (port / "port.blood").read_text()
             self.assertIn("pub fn pass(move x: Ext_dep__Owned<u32>)", blood)
             self.assertIn("pub fn swap<T: Copy>(move x: Ext_dep__Pair<T>)", blood)
@@ -182,4 +293,14 @@ test "noncopy external values move" {
     assert qv.first[1] == 4 && qv.second[0] == 1
 }
 """)
+            with (port / "external_test.blood").open("a") as tests:
+                tests.write('\ntest "external dependency accessors equal rust" {\n')
+                for value in [0, 7, 4294967295]:
+                    tests.write(
+                        f"    assert access_pair({value}u32) == {oracle[value][0]}u32\n"
+                        + f"    assert access_ref({value}u32) == {oracle[value][1]}u32\n"
+                        + f"    assert access_order({value}u32) == {oracle[value][2]}u64\n"
+                        + f"    assert access_computed({value}u32) == {oracle[value][3]}u32\n"
+                    )
+                tests.write('}\n')
             subprocess.run(["blood", "test"], cwd=port, check=True)

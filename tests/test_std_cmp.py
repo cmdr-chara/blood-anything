@@ -83,6 +83,30 @@ CASES = {
         ["tuple_variant_check", "struct_variant_check"],
         "serialize_tuple_variant/serialize_struct_variant",
     ),
+    "mir_inline_probe.rs": (
+        [
+            "bearing",
+            "bearing_probe",
+            "polar_probe",
+            "huffman_order_probe",
+            "gaussian_probe",
+            "gaussian_pdf_probe",
+            "gaussian_kernel_probe",
+            "pixels_size_hint_probe",
+            "limits_probe",
+        ],
+        "dependency MIR conversions/reversal, Gaussian chains, Pixels size_hint and Limits usize wrappers",
+    ),
+    "vecrep_probe.rs": (
+        ["fenwick_with_capacity_probe", "histset_new_probe", "array3d_new_probe"],
+        "structural Clone repetition chains",
+    ),
+    "qoi_prepare_probe.rs": (["qoi_prepare_probe"], "QoiDecoder::prepare_image"),
+    "ziptuple_probe.rs": (
+        ["zip2_probe", "zip3_probe", "zip4_probe", "zip5_probe", "zip6_probe", "zip7_probe", "zip8_probe", "zip9_probe", "zip10_probe", "zip11_probe", "zip12_probe"],
+        "ziptuple size_hint tuple bindings",
+    ),
+    "multiunit_probe.rs": (["multiunzip_unit_probe"], "multiunzip unit tuple bindings"),
     "indexed_new_bodies.rs": (
         [
             "blake_g_probe",
@@ -361,6 +385,81 @@ class StdCmp(unittest.TestCase):
                     '}\n',
                     ROOT / "benchmarks/body_coverage/borrow_snapshots_expected.tsv",
                 ),
+                "mir_inline_probe.rs": (
+                    "mir_inline_coverage_test.blood",
+                    "namespace baport\n"
+                    'test "direct generic mir inline bodies" {\n'
+                    '    let image = DummyImage {  }\n'
+                    '    let pix = Pixels<DummyImage> { image: image, x: 0u32, y: 0u32, width: 2u32, height: 3u32 }\n'
+                    '    let hint = Pixels_____I__size_hint<DummyImage>(pix)\n'
+                    '    assert hint.0 == 6u64\n'
+                    '}\n'
+                    'test "mir inline wrappers" {\n'
+                    '    assert bearing_probe(3) >= 0\n'
+                    '    assert polar_probe(4) >= 0\n'
+                    '    assert huffman_order_probe(5) >= 0\n'
+                    '    assert gaussian_probe(6) >= 0\n'
+                    '    assert gaussian_pdf_probe(7) >= 0\n'
+                    '    assert gaussian_kernel_probe(8) >= 0\n'
+                    '    assert pixels_size_hint_probe(9) >= 0\n'
+                    '    assert limits_probe(10) >= 0\n'
+                    '}\n',
+                    ROOT / "benchmarks/body_coverage/mir_inline_expected.tsv",
+                ),
+                "vecrep_probe.rs": (
+                    "vecrep_coverage_test.blood",
+                    "namespace baport\n"
+                    'impl BaTrait_std_default_Default for u64 {\n'
+                    '    fn default() -> u64 { 0u64 }\n'
+                    '}\n'
+                    'test "direct generic vector repetition bodies" {\n'
+                    '    let fw = FenwickTree_T__with_capacity<u64>(2u64)\n'
+                    '    let a3 = Array3d_T__new<u32>([1u64, 1u64, 1u64])\n'
+                    '    assert fw.data.len() == 3u64 && a3.data.len() == 1u64\n'
+                    '}\n'
+                    'test "vector repetition wrappers" {\n'
+                    '    assert fenwick_with_capacity_probe(3) >= 0\n'
+                    '    assert histset_new_probe(5) >= 0\n'
+                    '    assert array3d_new_probe(6) >= 0\n'
+                    '}\n',
+                    ROOT / "benchmarks/body_coverage/vecrep_expected.tsv",
+                ),
+                "qoi_prepare_probe.rs": (
+                    "qoi_prepare_coverage_test.blood",
+                    "namespace baport\n"
+                    'test "direct generic qoi prepare" {\n'
+                    '    let dec = QoiDecoder<Empty> { decoder: Decoder<Empty> { header: Header { channels: Channels.Rgb, width: 2u32, height: 3u32 }, marker: () } }\n'
+                    '    let result = (try QoiDecoder_R__prepare_image<Empty>(mut dec)).is_ok()\n'
+                    '    assert result\n'
+                    '}\n'
+                    'test "qoi prepare wrapper" { assert qoi_prepare_probe(3) >= 0 }\n',
+                    ROOT / "benchmarks/body_coverage/qoi_prepare_expected.tsv",
+                ),
+                "ziptuple_probe.rs": (
+                    "ziptuple_coverage_test.blood",
+                    "namespace baport\n"
+                    'test "ziptuple wrappers" {\n'
+                    '    assert zip2_probe(2) >= 0\n    assert zip3_probe(3) >= 0\n'
+                    '    assert zip4_probe(4) >= 0\n    assert zip5_probe(5) >= 0\n'
+                    '    assert zip6_probe(6) >= 0\n    assert zip7_probe(7) >= 0\n'
+                    '    assert zip8_probe(8) >= 0\n    assert zip9_probe(9) >= 0\n'
+                    '    assert zip10_probe(10) >= 0\n    assert zip11_probe(11) >= 0\n'
+                    '    assert zip12_probe(12) >= 0\n'
+                    '}\n',
+                    ROOT / "benchmarks/body_coverage/ziptuple_expected.tsv",
+                ),
+                "multiunit_probe.rs": (
+                    "multiunit_coverage_test.blood",
+                    "namespace baport\n"
+                    'test "multiunzip wrapper" { assert multiunzip_unit_probe(3) >= 0 }\n',
+                    ROOT / "benchmarks/body_coverage/multiunit_expected.tsv",
+                ),
+                "lca_probe.rs": (
+                    "lca_coverage_test.blood",
+                    "namespace baport\n"
+                    'test "lca wrappers" { assert lca_offline_check(3) >= 0 }\n',
+                    ROOT / "benchmarks/body_coverage/lca_offline_new_expected.tsv",
+                ),
             }.get(probe)
             if coverage:
                 test_name, test_text, expected = coverage
@@ -548,7 +647,8 @@ test "veb insert out of range" {
         self.assertTrue(todos["contains_handwritten"])
         self.assertTrue(todos["reverse_struct"])
         self.assertTrue(todos["reverse_wide"])
-        self.assertTrue(todos["find_char"])
+        # find_char translates now: a char pattern is exactly its UTF-8 substring search.
+        self.assertFalse(todos["find_char"])
         self.assertTrue(todos["split_at_slice"])
 
     def test_missing_map_index_traps(self):

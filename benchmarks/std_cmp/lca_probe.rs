@@ -288,19 +288,7 @@ pub fn lca_online_check(seed: u64) -> u64 {
 }
 
 fn make_offline(num_vertices: usize) -> LowestCommonAncestorOffline {
-    let mut queries = Vec::new();
-    for _ in 0..=num_vertices {
-        queries.push(Vec::new());
-    }
-    let mut dsu_parent = Vec::new();
-    for _ in 0..=num_vertices {
-        dsu_parent.push(0u64);
-    }
-    LowestCommonAncestorOffline {
-        queries,
-        dsu: DisjointSetUnion::new(num_vertices),
-        dsu_parent,
-    }
+    LowestCommonAncestorOffline::new(num_vertices)
 }
 
 pub fn lca_offline_check(seed: u64) -> u64 {
