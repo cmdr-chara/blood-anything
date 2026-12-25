@@ -5,8 +5,13 @@ use rustc_apfloat::{
     ieee::{Double, Single},
 };
 use rustc_middle::mir::ConstValue;
-use rustc_middle::mir::interpret::{GlobalAlloc, alloc_range};
+use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, alloc_range};
 use rustc_middle::ty::consts::ConstExt;
+
+fn text_table(ty: Ty<'_>) -> bool {
+    matches!(*ty.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+        if matches!(*inner.kind(), ty::Slice(element) if crate::types::shared_str(element)))
+}
 
 impl<'tcx> Lower<'_, 'tcx> {
     // rustc folds literal divisions before code generation. A runtime
@@ -102,7 +107,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Preserve the concrete type arguments of e.g. Wrapper::<u16>::TABLE.
         // Ordinary non-scalar constants use the same path as free constants.
         let ty = self.check.expr_ty(expr);
-        let instantiated = matches!(ty.kind(), ty::Adt(..) | ty::Tuple(..) | ty::Array(..))
+        let instantiated = (matches!(ty.kind(), ty::Adt(..) | ty::Tuple(..) | ty::Array(..))
+            || crate::types::shared_str(ty)
+            || text_table(ty))
             && args.types().next().is_some()
             && args.consts().next().is_none();
         if !ty.is_primitive() && !instantiated {
@@ -152,6 +159,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or_else(unsupported)?;
             return self.render_scalar(ty, bits, width, &self.ty(ty)?);
         }
+        if crate::types::shared_str(ty) {
+            return self.text_literal(value);
+        }
+        if text_table(ty) {
+            let (alloc_id, start, count) = self.text_slice(value)?;
+            let count = usize::try_from(count).map_err(|_| "constant array too large")?;
+            *remaining = remaining
+                .checked_sub(count)
+                .ok_or("constant array too large")?;
+            if count == 0 {
+                // A view of a block-local empty array cannot escape the block.
+                return Ok("Vec<str>.new()".into());
+            }
+            let stride = self.tcx.data_layout.pointer_size() * 2;
+            let mut entries = Vec::with_capacity(count);
+            for index in 0..count {
+                let offset = start + stride * index as u64;
+                entries.push(self.text_literal(ConstValue::Indirect { alloc_id, offset })?);
+            }
+            return Ok(format!("[{}]", entries.join(", ")));
+        }
         match *ty.kind() {
             ty::Array(_, len) => {
                 let count = len.try_to_target_usize(self.tcx).ok_or_else(unsupported)?;
@@ -197,6 +225,71 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => Err(unsupported()),
         }
+    }
+
+    fn text_memory(&self, id: AllocId) -> Result<&'tcx Allocation, String> {
+        match self.tcx.global_alloc(id) {
+            GlobalAlloc::Memory(allocation) => Ok(allocation.inner()),
+            GlobalAlloc::Static(def)
+                if !self.tcx.is_foreign_item(def) && !self.tcx.is_mutable_static(def) =>
+            {
+                self.tcx
+                    .eval_static_initializer(def)
+                    .map(|allocation| allocation.inner())
+                    .map_err(|_| "unevaluated text storage".into())
+            }
+            _ => Err("unsupported text storage".into()),
+        }
+    }
+
+    // A projected &str or &[&str] stores a wide pointer at the field offset.
+    // Follow exactly one reference, preserving the offset of subslices. The
+    // length counts bytes for str and wide pointers for the outer slice.
+    fn text_slice(&self, value: ConstValue) -> Result<(AllocId, Size, u64), String> {
+        let (alloc_id, offset) = match value {
+            ConstValue::Slice { alloc_id, meta } => return Ok((alloc_id, Size::ZERO, meta)),
+            ConstValue::Indirect { alloc_id, offset } => (alloc_id, offset),
+            _ => return Err("invalid text constant".into()),
+        };
+        let allocation = self.text_memory(alloc_id)?;
+        let word = self.tcx.data_layout.pointer_size();
+        if offset + word * 2 > allocation.size() {
+            return Err("truncated text pointer".into());
+        }
+        let len = allocation
+            .read_scalar(&self.tcx, alloc_range(offset + word, word), false)
+            .map_err(|_| "unreadable text length")?
+            .to_target_usize(&self.tcx)
+            .discard_err()
+            .ok_or("invalid text length")?;
+        // Empty slices can have a dangling pointer without provenance.
+        if len == 0 {
+            return Ok((alloc_id, offset, 0));
+        }
+        let (provenance, start) = allocation
+            .read_scalar(&self.tcx, alloc_range(offset, word), true)
+            .map_err(|_| "unreadable text pointer")?
+            .to_pointer(&self.tcx)
+            .into_pointer_or_addr()
+            .map_err(|_| "missing text storage")?
+            .prov_and_relative_offset();
+        Ok((provenance.alloc_id(), start, len))
+    }
+
+    fn text_literal(&self, value: ConstValue) -> Code {
+        let (id, start, len) = self.text_slice(value)?;
+        if len == 0 {
+            return string_literal("");
+        }
+        let memory = self.text_memory(id)?;
+        let size = Size::from_bytes(len);
+        if start + size > memory.size() {
+            return Err("truncated string constant".into());
+        }
+        let bytes = memory
+            .get_bytes_strip_provenance(&self.tcx, alloc_range(start, size))
+            .map_err(|_| "unreadable string constant")?;
+        string_literal(std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8")?)
     }
 
     fn constant_adt(
@@ -321,22 +414,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 values.push(literal(&lit)?);
             }
             return Ok(format!("[{}]", values.join(", ")));
-        }
-        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
-            && inner.is_str()
-            && !matches!(tcx.def_kind(id), hir::def::DefKind::Static { .. })
-        {
-            let Ok(ConstValue::Slice { alloc_id, meta }) = tcx.const_eval_poly(id) else {
-                return Err("indirect string constant".into());
-            };
-            let GlobalAlloc::Memory(memory) = tcx.global_alloc(alloc_id) else {
-                return Err("non-memory string constant".into());
-            };
-            let bytes = memory
-                .inner()
-                .get_bytes_strip_provenance(&tcx, alloc_range(Size::ZERO, Size::from_bytes(meta)))
-                .map_err(|_| "unreadable string constant")?;
-            return string_literal(std::str::from_utf8(bytes).map_err(|_| "invalid UTF-8")?);
         }
         if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
             && let ty::Slice(element) = inner.kind()
