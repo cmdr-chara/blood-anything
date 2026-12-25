@@ -726,6 +726,162 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
+            // Hash map and set iteration. Blood hash containers iterate their
+            // key view directly; values are copied out through a lookup that
+            // cannot fail because the key comes from the same map. Rust does
+            // not specify hash iteration order, so order-independent shapes
+            // only are exact: keys and values are Copy scalars and the body
+            // must not mutate the container, which blood enforces statically.
+            let into_iter_owned = op.as_str() == "into_iter"
+                && self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                    self.tcx.def_path_str(tr).ends_with("IntoIterator")
+                })
+                && !matches!(self.check.expr_ty(recv).kind(), ty::Ref(..));
+            if args.is_empty()
+                && (matches!(op.as_str(), "keys" | "values" | "iter")
+                    && self.tcx.trait_of_assoc(id).is_none()
+                    || into_iter_owned)
+                && !id.is_local()
+                && matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
+                && (self.program.types.hash_map(ty) || self.program.types.hash_set(ty))
+            {
+                if self.hash_reduce == 0 {
+                    return Err("hash iteration order".into());
+                }
+                // Order-independence also constrains what the terminal may
+                // observe: sums and products are only exact on unsigned
+                // integers (signed overflow and float rounding both depend
+                // on order), and min/max only on totally ordered scalars of
+                // one component, never on pairs.
+                if self.hash_reduce != 1 && op.as_str() == "iter" && matches!(self.hash_reduce, 2 | 3) {
+                    return Err("hash reduce item".into());
+                }
+                fn scalar_zero<'a>(text: Option<String>, boolean: bool, numeric: bool) -> Option<String> {
+                    if boolean {
+                        Some("false".into())
+                    } else if numeric {
+                        text.map(|text| format!("0{text}"))
+                    } else {
+                        None
+                    }
+                }
+                let is_map = self.program.types.hash_map(ty);
+                let ty::Adt(_, cargs) = ty.kind() else {
+                    return Err("hash iterator shape".into());
+                };
+                let key_ty = cargs.type_at(0);
+                if matches!(op.as_str(), "keys" | "values") && !is_map {
+                    return Err("hash set keys".into());
+                }
+                let key_copy = self.program.types.is_copy(key_ty);
+                if !key_copy && !self.program.types.cloneable_data(key_ty) {
+                    return Err("hash iterator key".into());
+                }
+                let n = x.hir_id.local_id.as_u32();
+                // The map expression is shared-read in the view and in every
+                // lookup, so a plain local receiver can be named inline. An
+                // effectful or temporary receiver would be evaluated twice.
+                let mut inner = recv;
+                while let E::AddrOf(_, hir::Mutability::Not, next) = inner.kind {
+                    inner = next;
+                }
+                let mut place = inner;
+                loop {
+                    match place.kind {
+                        E::Path(_) => break,
+                        E::Field(next, _) => place = next,
+                        _ => return Err("hash iterator receiver".into()),
+                    }
+                }
+                let base = self.expr(recv)?;
+                let view = if is_map { "keys_view" } else { "items_view" };
+                let source = format!("{base}.{view}()");
+                let component_early = if op.as_str() == "keys" || !is_map {
+                    key_ty
+                } else {
+                    cargs.type_at(1)
+                };
+                if self.hash_reduce == 2 && !matches!(component_early.kind(), ty::Uint(_)) {
+                    return Err("hash reduce item".into());
+                }
+                if self.hash_reduce == 3
+                    && !matches!(
+                        component_early.kind(),
+                        ty::Int(_) | ty::Uint(_) | ty::Char | ty::Bool
+                    )
+                {
+                    return Err("hash reduce item".into());
+                }
+                match op.as_str() {
+                    "keys" if key_copy => return Ok((source, false)),
+                    "iter" | "into_iter" if !is_map && key_copy => return Ok((source, false)),
+                    _ => {}
+                }
+                let component_ty = if op.as_str() == "keys" || !is_map {
+                    key_ty
+                } else {
+                    cargs.type_at(1)
+                };
+                if self.hash_reduce == 2 && !matches!(component_ty.kind(), ty::Uint(_)) {
+                    return Err("hash reduce item".into());
+                }
+                if self.hash_reduce == 3
+                    && !matches!(
+                        component_ty.kind(),
+                        ty::Int(_) | ty::Uint(_) | ty::Char | ty::Bool
+                    )
+                {
+                    return Err("hash reduce item".into());
+                }
+                let value_ty = if is_map { cargs.type_at(1) } else { key_ty };
+                // The value copied out of the lookup is observable exactly as
+                // the shared reference Rust yields: any cloneable value type
+                // is exact, because reading a copy cannot be told apart from
+                // reading the original inside a frozen map.
+                if !self.program.types.is_copy(value_ty)
+                    && !self.program.types.cloneable_data(value_ty)
+                {
+                    return Err("hash iterator value".into());
+                }
+                let key = self.unique_local(format!("baHashKey{n}"));
+                if key_copy {
+                    steps.push(format!("let {key} = {item}"));
+                } else {
+                    // A cloned key is indistinguishable from the shared key
+                    // Rust yields: the map is frozen for the whole iteration.
+                    steps.push(format!("let {key} = ({item}).clone()"));
+                }
+                if !is_map || op.as_str() == "keys" {
+                    *item = key;
+                    return Ok((source, false));
+                }
+                let zero_value = if let Some(z) = scalar_zero(self.ty(value_ty).ok(), value_ty.is_bool(), value_ty.is_numeric()) {
+                    z
+                } else if matches!(value_ty.kind(), ty::Char) {
+                    "0u32".to_owned()
+                } else if matches!(value_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String)) {
+                    "\"\"".to_owned()
+                } else if matches!(value_ty.kind(), ty::Adt(def, _) if self.tcx.is_diagnostic_item(sym::Vec, def.did())) {
+                    "[]".to_owned()
+                } else if matches!(value_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)) {
+                    format!("{}.None", self.ty(value_ty)?)
+                } else {
+                    return Err("hash iterator value".into())
+                };
+                let value = self.unique_local(format!("baHashValue{n}"));
+                steps.push(format!(
+                    "let {value}: {} = ({base}.lookup({key})).unwrap_or({zero_value})",
+                    self.ty(value_ty)?
+                ));
+                if op.as_str() == "values" {
+                    *item = value;
+                } else {
+                    let pair = self.unique_local(format!("baHashPair{n}"));
+                    steps.push(format!("let {pair} = ({key}, {value})"));
+                    *item = pair;
+                }
+                return Ok((source, false));
+            }
             if matches!(op.as_str(), "chunks" | "chunks_exact" | "windows")
                 && let [width] = args
                 && !id.is_local()
@@ -1597,6 +1753,100 @@ impl<'tcx> Lower<'_, 'tcx> {
             let source = self.collection(x, before_args, setup)?;
             return Ok((format!("{mode}{source}"), mode.is_empty()));
         }
+        // `for pair in &map` and `for key in &set` iterate the container
+        // through the shared IntoIterator impl without naming a method.
+        if self.program.types.hash_map(ty) || self.program.types.hash_set(ty) {
+            if self.hash_reduce == 0 {
+                return Err("hash iteration order".into());
+            }
+            let is_map = self.program.types.hash_map(ty);
+            let ty::Adt(_, cargs) = ty.kind() else {
+                return Err("hash iterator shape".into());
+            };
+            let key_ty = cargs.type_at(0);
+            let numeric_zero = |ty: ty::Ty<'tcx>| ty.is_bool() || ty.is_numeric();
+            if !self.program.types.is_copy(key_ty)
+                && !self.program.types.cloneable_data(key_ty)
+            {
+                return Err("hash iterator key".into());
+            }
+            if matches!(self.hash_reduce, 2 | 3) {
+                // A direct map iteration yields pairs, which the admitted
+                // terminals never accept; sets yield their only component.
+                if is_map {
+                    return Err("hash reduce item".into());
+                }
+                if self.hash_reduce == 2 && !matches!(key_ty.kind(), ty::Uint(_)) {
+                    return Err("hash reduce item".into());
+                }
+                if self.hash_reduce == 3
+                    && !matches!(key_ty.kind(), ty::Int(_) | ty::Uint(_) | ty::Char | ty::Bool)
+                {
+                    return Err("hash reduce item".into());
+                }
+            }
+            let mut inner = x;
+            while let E::AddrOf(_, hir::Mutability::Not, next) = inner.kind {
+                inner = next;
+            }
+            let mut place = inner;
+            loop {
+                match place.kind {
+                    E::Path(_) => break,
+                    E::Field(next, _) => place = next,
+                    _ => return Err("hash iterator receiver".into()),
+                }
+            }
+            let base = self.expr(inner)?;
+            let n = x.hir_id.local_id.as_u32();
+            let view = if is_map { "keys_view" } else { "items_view" };
+            let source = format!("{base}.{view}()");
+            if !is_map {
+                return Ok((source, false));
+            }
+            let value_ty = cargs.type_at(1);
+            let value_default = if numeric_zero(value_ty) {
+                true
+            } else {
+                matches!(value_ty.kind(), ty::Char)
+                    || matches!(value_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+                    || matches!(value_ty.kind(), ty::Adt(def, _) if self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+                    || matches!(value_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
+            };
+            if !self.program.types.is_copy(value_ty)
+                && !(self.program.types.cloneable_data(value_ty) && value_default)
+            {
+                return Err("hash iterator value".into());
+            }
+            let key = self.unique_local(format!("baHashKey{n}"));
+            if self.program.types.is_copy(key_ty) {
+                steps.push(format!("let {key} = {item}"));
+            } else {
+                steps.push(format!("let {key} = ({item}).clone()"));
+            }
+            let zero_value = if value_ty.is_bool() {
+                "false".to_owned()
+            } else if value_ty.is_numeric() {
+                format!("0{}", self.ty(value_ty)?)
+            } else if matches!(value_ty.kind(), ty::Char) {
+                "0u32".to_owned()
+            } else if matches!(value_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String)) {
+                "\"\"".to_owned()
+            } else if matches!(value_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)) {
+                format!("{}.None", self.ty(value_ty)?)
+            } else {
+                "[]".to_owned()
+            };
+            let value = self.unique_local(format!("baHashValue{n}"));
+            steps.push(format!(
+                "let {value}: {} = ({base}.lookup({key})).unwrap_or({zero_value})",
+                self.ty(value_ty)?
+            ));
+            let pair = self.unique_local(format!("baHashPair{n}"));
+            steps.push(format!("let {pair} = ({key}, {value})"));
+            *item = pair;
+            return Ok((source, false));
+        }
         Err(format!("iterator source {ty}"))
     }
 
@@ -1712,6 +1962,93 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(None)
     }
 
+    // Conservative scan for predicates that are pure and total on every
+    // input: no calls of any kind, no mutation, no arithmetic that can
+    // overflow or trap, no panicking forms. Only literals, place reads,
+    // comparisons, boolean logic and struct/enum-less expressions pass, so
+    // the result cannot depend on how many times or in which order the
+    // predicate runs. This deliberately rejects benign arithmetic: it is a
+    // one-sided gate.
+    pub(super) fn pure_total_predicate(&mut self, arg: &'tcx Expr<'tcx>) -> bool {
+        fn scan(check: &ty::TypeckResults<'_>, e: &Expr<'_>, depth: u32) -> bool {
+            let scalar = |e: &Expr<'_>| {
+                let ty = check.expr_ty(e).peel_refs();
+                ty.is_bool() || ty.is_char() || ty.is_numeric() || ty.is_str()
+            };
+            if depth > 24 {
+                return false;
+            }
+            match e.kind {
+                E::Lit(_) | E::Path(_) => true,
+                E::Unary(op, inner) => {
+                    matches!(op, UnOp::Not | UnOp::Deref)
+                        && !check.is_method_call(e)
+                        && scan(check, inner, depth + 1)
+                }
+                E::Binary(op, left, right) => {
+                    matches!(
+                        op.node,
+                        hir::BinOpKind::Eq
+                            | hir::BinOpKind::Ne
+                            | hir::BinOpKind::Lt
+                            | hir::BinOpKind::Le
+                            | hir::BinOpKind::Gt
+                            | hir::BinOpKind::Ge
+                            | hir::BinOpKind::And
+                            | hir::BinOpKind::Or
+                    ) && scalar(left)
+                        && scalar(right)
+                        && scan(check, left, depth + 1)
+                        && scan(check, right, depth + 1)
+                }
+                E::Cast(inner, _) => scalar(inner) && scalar(e) && scan(check, inner, depth + 1),
+                E::Tup(parts) => parts.iter().all(|part| scan(check, part, depth + 1)),
+                E::If(cond, yes, no) => {
+                    scan(check, cond, depth + 1)
+                        && scan(check, yes, depth + 1)
+                        && no.is_some_and(|no| scan(check, no, depth + 1))
+                }
+                E::Block(block, _) => {
+                    block.stmts.is_empty()
+                        && block.expr.is_some_and(|inner| scan(check, inner, depth + 1))
+                }
+                E::DropTemps(inner) | E::Use(inner, _) => scan(check, inner, depth + 1),
+                _ => false,
+            }
+        }
+        let callback_expr = match arg.kind {
+            E::Path(ref path)
+                if let Res::Local(path_key) = self.check.qpath_res(path, arg.hir_id)
+                    && let Some(&local) = self.local_closures.get(&path_key) =>
+            {
+                local
+            }
+            _ => arg,
+        };
+        let E::Closure(closure) = callback_expr.kind else {
+            return false;
+        };
+        let body = self.tcx.hir_body(closure.body);
+        scan(&self.check, body.value, 0)
+    }
+
+    // Between a hash container and an order-free terminal only per-item pure
+    // adaptors keep the result independent of the order; `take`, `skip`,
+    // `scan` and the like select items by position.
+    fn order_free_chain(&mut self, recv: &'tcx Expr<'tcx>) -> bool {
+        let mut cursor = recv;
+        while let E::MethodCall(segment, next, args, _) = cursor.kind {
+            match (segment.ident.as_str(), args) {
+                ("keys" | "values" | "iter" | "into_iter", []) => return true,
+                ("copied" | "cloned", []) => {}
+                ("map" | "filter", [callback]) if self.pure_total_predicate(callback) => {}
+                _ => return false,
+            }
+            cursor = next;
+        }
+        true
+    }
+
     pub(super) fn reduce(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -1781,8 +2118,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let before_args =
             matches!(name, "fold" | "rposition" | "nth") || self.captures_by_value(args);
-        let (source, indexable) =
-            self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)?;
+        // Hash container iteration is only exact when the consuming terminal
+        // cannot depend on iteration order. The rule number is checked inside
+        // the hash iteration emission against the iterated types.
+        let out = self.check.expr_ty(e);
+        let hash_rule = match name {
+            "count" => 1,
+            "sum" | "product" if matches!(out.kind(), ty::Uint(_)) => 2,
+            "min" | "max"
+                if matches!(out.kind(), ty::Adt(_, args)
+                    if matches!(args.type_at(0).peel_refs().kind(),
+                        ty::Int(_) | ty::Uint(_) | ty::Char | ty::Bool)) =>
+            {
+                3
+            }
+            "any" | "all"
+                if args.iter().all(|arg| self.pure_total_predicate(arg)) =>
+            {
+                4
+            }
+            _ => 0,
+        };
+        let hash_rule = if self.order_free_chain(recv) { hash_rule } else { 0 };
+        self.hash_reduce = hash_rule;
+        let pipelined = self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item);
+        self.hash_reduce = 0;
+        let (source, indexable) = pipelined?;
         self.seal_positions(&source, &mut steps);
         if let ("position" | "rposition", [f]) = (name, args) {
             let E::Closure(closure) = f.kind else {

@@ -332,6 +332,29 @@ pub fn json() {
             ),
         }
     }
+    println!("}}\nfn key_error_exact(e: BaError0) -> bool {{ match e.value.err.code {{ .KeyMustBeAString => e.value.err.line == 0 && e.value.err.column == 0, _ => false }} }}");
+    println!("test \"JSON map key compound errors\" {{");
+    // Every compound key shape fails with the same constant error in real
+    // serde_json; the oracle calls below pin that message against reality.
+    let seq_key = HashMap::from([(vec![1i32, 2], 0i32)]);
+    let tuple_key = HashMap::from([((1i32, 2i32), 0i32)]);
+    let seq_err = serde_json::to_value(&seq_key).unwrap_err().to_string();
+    let tuple_err = serde_json::to_value(&tuple_key).unwrap_err().to_string();
+    assert_eq!(seq_err, "key must be a string");
+    assert_eq!(tuple_err, "key must be a string");
+    for call in [
+        "value__ser__MapKeySerializer_serialize_seq(MapKeySerializer_2 { }, Option<u64>.None)",
+        "value__ser__MapKeySerializer_serialize_tuple(MapKeySerializer_2 { }, 2)",
+        "value__ser__MapKeySerializer_serialize_tuple_struct(MapKeySerializer_2 { }, \"S\", 2)",
+        "value__ser__MapKeySerializer_serialize_tuple_variant(MapKeySerializer_2 { }, \"S\", 0, \"V\", 2)",
+        "value__ser__MapKeySerializer_serialize_map(MapKeySerializer_2 { }, Option<u64>.None)",
+        "value__ser__MapKeySerializer_serialize_struct(MapKeySerializer_2 { }, \"S\", 2)",
+        "value__ser__MapKeySerializer_serialize_struct_variant(MapKeySerializer_2 { }, \"S\", 0, \"V\", 2)",
+    ] {
+        println!(
+            "    assert match (try {call}) {{ .Ok(_) => false, .Err(e) => key_error_exact(e) }}"
+        );
+    }
     println!("}}\n@derive(Copy)\nstruct FloatError {{ matches: bool }}\nimpl BaTrait_core_error_Error for FloatError {{}}\nimpl BaTrait_core_fmt_Display for FloatError {{}}\nimpl BaTrait_serde_de_Error for FloatError {{ fn custom__str(arg0: str) -> Self {{ FloatError {{ matches: arg0 == \"not a JSON number\" }} }} }}");
     println!("test \"JSON float visitor\" {{");
     for bits in [0u64, 1 << 63, 1.5f64.to_bits(), f64::MIN_POSITIVE.to_bits(), f64::MAX.to_bits(), f64::NAN.to_bits(), f64::INFINITY.to_bits(), f64::NEG_INFINITY.to_bits()] {

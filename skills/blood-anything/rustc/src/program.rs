@@ -1705,7 +1705,12 @@ impl<'tcx> Function<'tcx> {
                 ty::Ref(_, inner, hir::Mutability::Mut)
                     if matches!(inner.kind(), ty::Param(param) if self.callables.contains_key(&param.index))
             );
-            if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) && !callable_mut_ref {
+            // A transparent loan wrapper parameter carries the borrow onward,
+            // so it uses the same mutable writeback discipline as the plain
+            // reference it wraps.
+            if (matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) && !callable_mut_ref)
+                || crate::types::loan_wrapper_inner(tcx, ty).is_some()
+            {
                 self.effects.mutable.insert(index);
             } else if !ty.is_ref() {
                 let callable_input = matches!(ty.kind(), ty::Param(param) if self.callables.contains_key(&param.index));
@@ -1790,6 +1795,18 @@ impl<'tcx> Function<'tcx> {
         } else {
             None
         };
+        if crate::types::repeated_parameterized_bound(tcx, id) {
+            return Err("two instances of one parameterized trait".into());
+        }
+        // A loan wrapper inside the return type cannot be represented: the
+        // writeback discipline ends at the function boundary, so a wrapper
+        // escaping as a value would sever the mutation chain.
+        if output.walk().any(|arg| {
+            arg.as_type()
+                .is_some_and(|t| crate::types::loan_wrapper_inner(tcx, t).is_some())
+        }) {
+            return Err("loan wrapper return".into());
+        }
         self.output = if let Some(result) = value_result {
             result
         } else if let Some(snapshot) = snapshot_borrow_type {
@@ -2949,6 +2966,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         opaque_fields: Default::default(),
         io_error_used: false.into(),
         cow_str_used: false.into(),
+        fmt_radix_used: false.into(),
         cow_bytes_used: false.into(),
         projections: Default::default(),
         projection_types: Default::default(),
@@ -3087,7 +3105,10 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         definitions.push(format!("pub struct {name} {{ handle: u64 }}"));
     }
     for id in data {
-        definitions.push(types.declaration(id).unwrap());
+        let text = types.declaration(id).unwrap();
+        if !text.is_empty() {
+            definitions.push(text);
+        }
     }
     let mut errors = BTreeMap::new();
     let needed_trait_map = needed_trait_uses(tcx, &ids, &types.all_trait_impls);
@@ -3275,6 +3296,28 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     }
     for (ty, name) in &errors {
         definitions.push(format!("pub struct {name} {{ value: {ty} }}"));
+    }
+    if program.types.fmt_radix_used.get() {
+        // Rust prints the two's complement digits of the bit pattern for
+        // binary/octal/hex integer holes; callers widen the same-width
+        // unsigned bit cast, so extraction here is plain unsigned division.
+        // Zero prints as "0" because the first frame emits its own digit.
+        definitions.push(
+            "fn baFmtRadix(mut buf: str, v: u64, radix: u64, upper: bool) {\n\
+             if v >= radix {\n\
+             baFmtRadix(mut buf, v / radix, radix, upper)\n\
+             }\n\
+             let d = v % radix\n\
+             if d < 10 {\n\
+             std.text.push_char(mut buf, std.text.Char((48 + d).to_u32()))\n\
+             } else if upper {\n\
+             std.text.push_char(mut buf, std.text.Char((55 + d).to_u32()))\n\
+             } else {\n\
+             std.text.push_char(mut buf, std.text.Char((87 + d).to_u32()))\n\
+             }\n\
+             }"
+            .replace("\\n", "\n"),
+        );
     }
     if program.types.cow_str_used.get() {
         definitions.push(
@@ -3828,6 +3871,14 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         let mut implementation_count = HashMap::<_, usize>::new();
         for &imp in &local_impls {
             let implementor_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            // A generic implementor never yields a concrete witness row, and
+            // counting its erased name would collide with the concrete impls
+            // the erase-detection is meant to protect.
+            if implementor_ty.has_non_region_param()
+                || crate::types::uninhabited_ty(tcx, implementor_ty, 0)
+            {
+                continue;
+            }
             if !wide_int(implementor_ty)
                 && let Ok(implementor) = program.types.blood(implementor_ty)
             {
@@ -3836,7 +3887,10 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         }
         for imp in local_impls {
             let implementor_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
-            if wide_int(implementor_ty) {
+            if implementor_ty.has_non_region_param()
+                || wide_int(implementor_ty)
+                || crate::types::uninhabited_ty(tcx, implementor_ty, 0)
+            {
                 continue;
             }
             let implementor = match program.types.blood(implementor_ty) {

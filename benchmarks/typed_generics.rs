@@ -6108,10 +6108,12 @@ fn regex_cow_snapshots() {
         fn replace_append(&mut self, _: &regex::Captures<'_>, _: &mut String) {}
     }
 
-    println!("impl BaTrait_regex_bytes_Replacer for u8 {{
-}}");
-    println!("impl BaTrait_regex_string_Replacer for u8 {{
-}}");
+    println!("impl BaTrait_regex_bytes_Replacer for u8 {{");
+    println!("    fn no_expansion(mut arg0: u8) -> Option<BaCowBytes> {{ Option<BaCowBytes>.None }}");
+    println!("}}");
+    println!("impl BaTrait_regex_string_Replacer for u8 {{");
+    println!("    fn no_expansion(mut arg0: u8) -> Option<BaCowStr> {{ Option<BaCowStr>.None }}");
+    println!("}}");
     let mut byte_default = ByteDefault;
     assert!(BytesReplacer::no_expansion(&mut byte_default).is_none());
     println!("test \"regex bytes Cow replacer default\" {{");

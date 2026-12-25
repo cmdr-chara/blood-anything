@@ -694,7 +694,7 @@ pub fn run_q(n: i32) -> i32 { let w = W { x: vec![n, 2] }; useq(idq(makeq(&w))) 
         self.assertEqual(report["verified_symbols"], ["run_q"])
         for name in ["makeq", "idq", "useq", "useqr", "localq"]:
             self.assertIsNone(items[name]["todo"])
-        self.assertEqual(items["mutq"]["todo"], "unsupported item QM")
+        self.assertEqual(items["mutq"]["todo"], "loan wrapper return")
         self.assertEqual(items["cellq"]["todo"], "unsupported item QC")
         self.assertEqual(items["copyq"]["todo"], "unsupported item CopyQ")
         blood = (self.root / "port/port.blood").read_text()

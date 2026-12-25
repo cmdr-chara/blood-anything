@@ -252,7 +252,11 @@ pub fn nonprimitive_cell(n: u32) -> u32 {
                 self.assertTrue(functions[name].get("todo"), functions[name])
             self.assertIn("custom Drop", functions["pass_drop"]["todo"])
             self.assertIn("union", functions["pass_union"]["todo"])
-            self.assertIn("empty enum", functions["pass_never"]["todo"])
+            # An empty enum is uninhabited: no value can ever exist, so the
+            # unit mapping is exact and pass_never translates since the
+            # uninhabited-type support landed. A body matching on it stays
+            # TODO because Blood cannot express an empty match.
+            self.assertIsNone(functions["pass_never"].get("todo"), functions["pass_never"])
             self.assertTrue(functions["nonprimitive_cell"].get("todo"))
             collision = [
                 functions[name].get("todo")

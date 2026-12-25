@@ -28,6 +28,10 @@ pub enum FmtCtor {
     Display,
     Debug,
     Usize,
+    Binary,
+    Octal,
+    LowerHex,
+    UpperHex,
 }
 
 pub enum FmtToken {
@@ -163,12 +167,18 @@ pub struct Lower<'a, 'tcx> {
     pub blocked: Option<String>,
     prologues: Vec<String>,
     pattern_guards: RefCell<Vec<String>>,
+    or_pattern_depth: std::cell::Cell<u32>,
     bindings: HashMap<hir::HirId, String>,
     origins: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     pipeline_positions: HashMap<String, PipelinePosition>,
+    // Set while a reduce() terminal consumes an iterator chain: hash
+    // container iteration is only exact when the consuming terminal is
+    // provably independent of iteration order. The for-loop path never sets
+    // this, so `for` over hash containers stays rejected.
+    hash_reduce: u32,
     sealed_positions: HashMap<String, SealedPosition>,
     array_chunks: HashMap<hir::HirId, ArrayChunks>,
     mutable_array_chunks: HashMap<hir::HirId, MutableArrayChunk>,
@@ -188,6 +198,7 @@ pub struct Lower<'a, 'tcx> {
     own_text_views: bool,
     writebacks: Vec<ActiveWriteback>,
     loan_receivers: HashMap<hir::HirId, String>,
+    wrapper_aliases: HashMap<hir::HirId, String>,
     loan_claimed: bool,
     suppress_box_copy: bool,
     in_closure: bool,
@@ -417,6 +428,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             local_closures: HashMap::new(),
             lazy_iterators: HashMap::new(),
             pipeline_positions: HashMap::new(),
+            hash_reduce: 0,
             sealed_positions: HashMap::new(),
             array_chunks: HashMap::new(),
             mutable_array_chunks: HashMap::new(),
@@ -430,6 +442,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             own_text_views: false,
             writebacks: Vec::new(),
             loan_receivers: HashMap::new(),
+            wrapper_aliases: HashMap::new(),
             loan_claimed: false,
             suppress_box_copy: false,
             calls: Vec::new(),
@@ -441,6 +454,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             blocked: None,
             prologues,
             pattern_guards: RefCell::new(Vec::new()),
+            or_pattern_depth: std::cell::Cell::new(0),
             in_closure: false,
             tail_option_closure: false,
             closure_result_value: false,
@@ -1191,6 +1205,48 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     pub(super) fn mutable_tail_view(&self, expr: &Expr<'tcx>) -> Option<MutableChunkedView> {
         let root = self.place_root(expr)?;
         self.mutable_tail_views.get(&root).cloned()
+    }
+
+    // `*map.entry(key).or_insert(default)` as a mutation place: blood never
+    // hands out references into its maps, but the entry temporary is
+    // statement-scoped and exclusively borrowed, so reinserting the mutated
+    // value is indistinguishable. Only the eager `or_insert` is exact here:
+    // its default is evaluated even when the key is present.
+    fn entry_or_insert_place(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let E::Unary(UnOp::Deref, call) = expr.kind else {
+            return None;
+        };
+        let E::MethodCall(or_seg, entry_call, [default], _) = call.kind else {
+            return None;
+        };
+        if or_seg.ident.as_str() != "or_insert" {
+            return None;
+        }
+        let E::MethodCall(entry_seg, map_receiver, [key], _) = entry_call.kind else {
+            return None;
+        };
+        if entry_seg.ident.as_str() != "entry" {
+            return None;
+        }
+        for (hir_id, segment) in [(call.hir_id, or_seg), (entry_call.hir_id, entry_seg)] {
+            let _ = segment;
+            let Some(id) = self.check.type_dependent_def_id(hir_id) else {
+                return None;
+            };
+            if !matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc")
+                || self.tcx.trait_of_assoc(id).is_some()
+            {
+                return None;
+            }
+        }
+        let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+        if !self.program.types.hash_map(map_ty) {
+            return None;
+        }
+        Some((map_receiver, key, default))
     }
 
     pub(super) fn mutable_range_alias(&self, expr: &Expr<'tcx>) -> Option<MutableRangeAlias> {
@@ -2219,6 +2275,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                     "new_display" => FmtCtor::Display,
                                     "new_debug" => FmtCtor::Debug,
                                     "from_usize" => FmtCtor::Usize,
+                                    "new_binary" => FmtCtor::Binary,
+                                    "new_octal" => FmtCtor::Octal,
+                                    "new_lower_hex" => FmtCtor::LowerHex,
+                                    "new_upper_hex" => FmtCtor::UpperHex,
                                     _ => {
                                         self.bad = true;
                                         return;
@@ -2358,14 +2418,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 FmtToken::Hole { position, spec } => {
                     let at = *position as usize;
                     let (ty, text, arg) = bound.get(at).ok_or("fmt hole count")?;
-                    let debug = ctors.get(at) == Some(&FmtCtor::Debug);
+                    let ctor = ctors.get(at).copied().unwrap_or(FmtCtor::Display);
                     self.fmt_push_typed(
                         buf,
                         *ty,
                         text.clone(),
                         arg,
                         spec.as_ref(),
-                        debug,
+                        ctor,
                         &ctors,
                         &bound,
                         lines,
@@ -2413,11 +2473,48 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         value: String,
         arg: &'tcx Expr<'tcx>,
         spec: Option<&FmtSpec>,
-        debug: bool,
+        ctor: FmtCtor,
         ctors: &[FmtCtor],
         bound: &[(ty::Ty<'tcx>, String, &'tcx Expr<'tcx>)],
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
+        let radix = match ctor {
+            FmtCtor::Binary => Some((2, false)),
+            FmtCtor::Octal => Some((8, false)),
+            FmtCtor::LowerHex => Some((16, false)),
+            FmtCtor::UpperHex => Some((16, true)),
+            _ => None,
+        };
+        if let Some((radix, upper)) = radix {
+            // Rust prints binary/octal/hex of a signed integer as the digits
+            // of its two's complement bit pattern, without any sign: exactly
+            // the unsigned widening of the same-width bit cast.
+            if spec.is_some() {
+                return Err("fmt radix spec".into());
+            }
+            let conv = match ty.kind() {
+                ty::Uint(k) if !matches!(k, rustc_middle::ty::UintTy::U128) => {
+                    if matches!(k, rustc_middle::ty::UintTy::U64 | rustc_middle::ty::UintTy::Usize) {
+                        value.clone()
+                    } else {
+                        format!("({value}).to_u64()")
+                    }
+                }
+                ty::Int(k) if !matches!(k, rustc_middle::ty::IntTy::I128) => match k {
+                    rustc_middle::ty::IntTy::I8 => format!("({value}).to_u8().to_u64()"),
+                    rustc_middle::ty::IntTy::I16 => format!("({value}).to_u16().to_u64()"),
+                    rustc_middle::ty::IntTy::I32 => format!("({value}).to_u32().to_u64()"),
+                    _ => format!("({value}).to_u64()"),
+                },
+                _ => return Err("fmt radix type".into()),
+            };
+            self.program.types.fmt_radix_used.set(true);
+            lines.push(format!(
+                "baFmtRadix(mut {buf}, {conv}, {radix}u64, {upper})"
+            ));
+            return Ok(());
+        }
+        let debug = ctor == FmtCtor::Debug;
         if let Some(spec) = spec {
             return self.fmt_push_spec(buf, ty, value, arg, spec, debug, ctors, bound, lines);
         }
@@ -3552,6 +3649,197 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // The handwritten propagation shape of serde's tri! macro:
+    // `match e { Ok(v) => v, Err(err) => return Err(err) }` with no
+    // conversion and no payload use beyond the identity arm.
+    fn plain_propagation_match(&self, arms: &[hir::Arm<'tcx>]) -> bool {
+        let binding_variant = |pat: &hir::Pat<'tcx>, want: &str| -> Option<rustc_span::symbol::Ident> {
+            let names = match pat.kind {
+                PatKind::TupleStruct(_, [inner], _) => {
+                    if let PatKind::Binding(hir::BindingMode::NONE, _, name, None) = inner.kind {
+                        vec![name]
+                    } else {
+                        return None;
+                    }
+                }
+                PatKind::Struct(_, fields, _) if fields.len() == 1 => {
+                    if let PatKind::Binding(hir::BindingMode::NONE, _, name, None) = fields[0].pat.kind {
+                        vec![name]
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return None,
+            };
+            let variant = match pat.kind {
+                PatKind::TupleStruct(ref path, _, _) | PatKind::Struct(ref path, ..) => {
+                    match self.check.qpath_res(path, pat.hir_id) {
+                        Res::Def(_, id) => self.tcx.item_name(id).as_str().to_owned(),
+                        _ => return None,
+                    }
+                }
+                _ => return None,
+            };
+            if variant == want { names.into_iter().next() } else { None }
+        };
+        let bare_path = |expr: &hir::Expr<'tcx>, name: rustc_span::symbol::Ident| -> bool {
+            let mut cursor = expr;
+            while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+                cursor = inner;
+            }
+            if let E::Path(ref path) = cursor.kind
+                && let Res::Local(_) = self.check.qpath_res(path, cursor.hir_id)
+            {
+                if let hir::QPath::Resolved(None, p) = path {
+                    return p.segments.len() == 1 && p.segments[0].ident == name;
+                }
+            }
+            false
+        };
+        let (ok_arm, err_arm) = (&arms[0], &arms[1]);
+        let Some(ok_binding) = binding_variant(ok_arm.pat, "Ok") else {
+            return false;
+        };
+        if !bare_path(ok_arm.body, ok_binding) {
+            return false;
+        }
+        let Some(err_binding) = binding_variant(err_arm.pat, "Err") else {
+            return false;
+        };
+        // The error arm must be exactly `return Err(err)` with the bare binding
+        // as the constructor payload.
+        let mut cursor = err_arm.body;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        let E::Ret(Some(ret)) = cursor.kind else {
+            return false;
+        };
+        let mut cursor = ret;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        if let E::Call(fun, [payload]) = cursor.kind
+            && let E::Path(ref path) = fun.kind
+            && let Res::Def(_, id) = self.check.qpath_res(path, fun.hir_id)
+            && self.tcx.item_name(id).as_str() == "Err"
+        {
+            return bare_path(payload, err_binding);
+        }
+        false
+    }
+
+    // A loan wrapper may only flow into a loan position: a direct call
+    // argument, a method receiver or a reference erasure on the way there.
+    // Stored, duplicated or returned copies would freeze the borrow, so every
+    // other parent is a hard error.
+    fn loan_wrapper_position_allowed(&self, hir_id: hir::HirId) -> bool {
+        let mut child = hir_id;
+        let mut node = self.tcx.hir_parent_iter(hir_id);
+        let mut hops = 0;
+        while hops < 3 {
+            let Some((_, parent)) = node.next() else { break };
+            match parent {
+                hir::Node::Expr(parent_expr) => match parent_expr.kind {
+                    // Only the receiver of a method call is an exact loan
+                    // position: a consuming-self method passes the referent
+                    // through Blood's writeback parameter. Other call
+                    // arguments could be stored or duplicated inside the
+                    // callee — `vec.push(Wrap { .. })` freezes the borrow in a
+                    // container — so they stay a todo like any other escape.
+                    E::MethodCall(_, receiver, ..) if receiver.hir_id == child => return true,
+                    E::Unary(hir::UnOp::Deref, inner) | E::AddrOf(_, _, inner) | E::DropTemps(inner) | E::Use(inner, _)
+                        if inner.hir_id == child =>
+                    {
+                        child = parent_expr.hir_id;
+                        hops += 1;
+                        continue;
+                    }
+                    _ => break,
+                },
+                hir::Node::LetStmt(_) => return true,
+                _ => break,
+            }
+        }
+        false
+    }
+
+    // Uses of a loan wrapper alias are only exact where the borrow keeps
+    // moving as a value: method receivers (the writeback parameter passes it
+    // through), direct arguments of local functions whose parameter is itself
+    // a wrapper, field accesses that are not reassigned, and re-aliasing
+    // `let` bindings. Everything else — tuples, enums, containers, returns,
+    // assignments to the wrapper or its field — freezes or duplicates the
+    // borrow, so it is a todo.
+    fn loan_wrapper_use_allowed(&self, hir_id: hir::HirId) -> bool {
+        let mut child = hir_id;
+        let mut nodes = self.tcx.hir_parent_iter(hir_id);
+        let mut hops = 0;
+        while hops < 3 {
+            let Some((_, parent)) = nodes.next() else { break };
+            match parent {
+                hir::Node::Expr(parent_expr) => match parent_expr.kind {
+                    E::MethodCall(_, receiver, ..) if receiver.hir_id == child => return true,
+                    E::Field(base, _) if base.hir_id == child => {
+                        // `*w.r = value` writes through the loan, which is the
+                        // wrapper's purpose; `w.r = place` instead reseats the
+                        // borrow, which the transparent representation cannot
+                        // follow.
+                        let mut grands = self.tcx.hir_parent_iter(parent_expr.hir_id);
+                        if let Some((_, grand)) = grands.next()
+                            && let hir::Node::Expr(grand_expr) = grand
+                            && let E::Assign(lhs, ..) = grand_expr.kind
+                            && lhs.hir_id == parent_expr.hir_id
+                        {
+                            return false;
+                        }
+                        // `Some(w.r)` stores the loan like `Some(w)` does.
+                        if let Some((_, hir::Node::Expr(grand_expr))) =
+                            self.tcx.hir_parent_iter(parent_expr.hir_id).next()
+                        {
+                            return match grand_expr.kind {
+                                E::Tup(_) | E::Array(_) | E::Struct(..) | E::Closure(_) => false,
+                                E::Call(fun, _) => !matches!(fun.kind, E::Path(ref path)
+                                    if matches!(self.check.qpath_res(path, fun.hir_id),
+                                        Res::Def(hir::def::DefKind::Ctor(..), _))),
+                                _ => true,
+                            };
+                        }
+                        return true;
+                    }
+                    E::Call(fun, args) if args.iter().any(|arg| arg.hir_id == child) => {
+                        let index = args.iter().position(|arg| arg.hir_id == child).unwrap_or(0);
+                        if let E::Path(ref path) = fun.kind
+                            && let Res::Def(_, def) = self.check.qpath_res(path, fun.hir_id)
+                            && def.is_local()
+                        {
+                            let sig = self.tcx.fn_sig(def).instantiate_identity().skip_binder();
+                            if let Some(input) = sig.inputs().get(index)
+                                && crate::types::loan_wrapper_inner(self.tcx, *input).is_some()
+                            {
+                                return true;
+                            }
+                        }
+                        return false;
+                    }
+                    E::Unary(hir::UnOp::Deref, inner) | E::DropTemps(inner) | E::Use(inner, _)
+                        if inner.hir_id == child =>
+                    {
+                        child = parent_expr.hir_id;
+                        hops += 1;
+                        continue;
+                    }
+                    _ => break,
+                },
+                hir::Node::LetStmt(local) => {
+                    return local.init.is_some_and(|init| init.hir_id == child);
+                }
+                _ => break,
+            }
+        }
+        false
+    }
+
     fn take_pattern_guards(&self) -> Vec<String> {
         std::mem::take(&mut *self.pattern_guards.borrow_mut())
     }
@@ -3942,6 +4230,48 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 || matches!(sub.kind, PatKind::Or(parts) if parts.iter().any(structural)))
     }
 
+    // Guard test for a name bound against literal or inclusive/exclusive
+    // range alternatives. Exactness matches the arm-level range lowering:
+    // comparisons on the already evaluated subject, unsigned or signed as
+    // the pattern type dictates, inclusive upper bound never incremented.
+    fn range_alternative_tests(&self, name: &str, parts: &[&hir::Pat<'tcx>]) -> Result<String, String> {
+        let bound = |bound: &hir::PatExpr<'_>| {
+            let PatExprKind::Lit { ref lit, negated } = bound.kind else {
+                return Err("non-literal range pattern".to_string());
+            };
+            Ok(format!(
+                "{}{}",
+                if negated { "-" } else { "" },
+                literal(lit)?
+            ))
+        };
+        let mut choices = Vec::new();
+        for part in parts {
+            choices.push(match part.kind {
+                PatKind::Expr(value) => format!("{name} == {}", bound(value)?),
+                PatKind::Range(lo, hi, end) => {
+                    let upper = match end {
+                        hir::RangeEnd::Included => "<=",
+                        hir::RangeEnd::Excluded => "<",
+                    };
+                    let mut tests = Vec::new();
+                    for (limit, op) in [(lo, ">="), (hi, upper)] {
+                        if let Some(limit) = limit {
+                            tests.push(format!("{name} {op} {}", bound(limit)?));
+                        }
+                    }
+                    tests.join(" && ")
+                }
+                _ => return Err("range alternative".into()),
+            });
+        }
+        Ok(if let [only] = &choices[..] {
+            only.clone()
+        } else {
+            format!("(({}))", choices.join(") || ("))
+        })
+    }
+
     fn arm_pattern(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
         // `binding @ range-or-literal` — Blood guards bind the subject, so the
         // user binding itself can carry the guard: exactness is unchanged
@@ -4186,6 +4516,42 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("({})", fields.join(", ")))
             }
+            PatKind::Range(..) if self.or_pattern_depth.get() == 0 => {
+                // Nested positions (inside constructors, tuples, structs)
+                // cannot carry Blood pattern ranges either, but a binding in
+                // the pattern is visible to the arm guard: bind fresh and
+                // push the range test through the implicit-guard channel.
+                // Inside an or-pattern alternative this is unsound: sibling
+                // alternatives would not bind the fresh name, and Blood
+                // rejects the mismatch — so the whole pattern stays a todo.
+                let ty = self.check.pat_ty(pat);
+                if !ty.is_integral() && !ty.is_char() {
+                    return Err("non-integral range pattern".into());
+                }
+                let name = self.unique_local(format!("baRange{}", pat.hir_id.local_id.as_u32()));
+                let test = self.range_alternative_tests(&name, &[pat])?;
+                self.pattern_guards.borrow_mut().push(test);
+                Ok(name)
+            }
+            PatKind::Or(alternatives)
+                if self.or_pattern_depth.get() == 0
+                    && alternatives.iter().any(|part| matches!(part.kind, PatKind::Range(..)))
+                    && alternatives.iter().all(|part| {
+                        matches!(part.kind, PatKind::Range(..))
+                            || matches!(part.kind, PatKind::Expr(p) if matches!(p.kind, PatExprKind::Lit { .. }))
+                    }) =>
+            {
+                // Every alternative tests the same nested value, so a single
+                // fresh binding plus one disjunctive guard is exact.
+                let ty = self.check.pat_ty(pat);
+                if !ty.is_integral() && !ty.is_char() {
+                    return Err("non-integral range pattern".into());
+                }
+                let name = self.unique_local(format!("baRange{}", pat.hir_id.local_id.as_u32()));
+                let test = self.range_alternative_tests(&name, alternatives.iter().collect::<Vec<_>>().as_slice())?;
+                self.pattern_guards.borrow_mut().push(test);
+                Ok(name)
+            }
             PatKind::Or(alternatives) => {
                 let guards = self.pattern_guards.borrow().len();
                 let mut arrays = false;
@@ -4210,10 +4576,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if arrays {
                     return Err("pattern".into());
                 }
+                self.or_pattern_depth.set(self.or_pattern_depth.get() + 1);
                 let patterns = alternatives
                     .iter()
                     .map(|part| self.pattern(part))
-                    .collect::<Result<Vec<_>, _>>()?;
+                    .collect::<Result<Vec<_>, _>>();
+                self.or_pattern_depth.set(self.or_pattern_depth.get() - 1);
+                let patterns = patterns?;
                 if self.pattern_guards.borrow().len() != guards {
                     return Err("constant alternative pattern".into());
                 }
@@ -4685,6 +5054,53 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         {
                             self.fmt_lets.insert(id, init);
                             continue;
+                        }
+                    }
+                    // Moving a loan wrapper binding re-aliases the new local
+                    // to the same borrowed place instead of copying it.
+                    if let Some(init) = local.init
+                        && let E::Path(ref path) = init.kind
+                        && let Res::Local(src) = self.check.qpath_res(path, init.hir_id)
+                        && self.wrapper_aliases.contains_key(&src)
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                        && local.els.is_none()
+                    {
+                        let place = self.wrapper_aliases[&src].clone();
+                        self.wrapper_aliases.insert(key, place);
+                        continue;
+                    }
+                    // A transparent loan wrapper binding does not materialize:
+                    // the local is an alias of the borrowed place, exact because
+                    // Rust forbids using the owner while the wrapper is alive.
+                    if let Some(init) = local.init
+                        && crate::types::loan_wrapper_inner(self.tcx, self.check.expr_ty(init)).is_some()
+                        && let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None) = local.pat.kind
+                        && local.els.is_none()
+                    {
+                        let field_expr = match init.kind {
+                            E::Struct(_, fields, hir::StructTailExpr::None) if fields.len() == 1 => {
+                                Some(fields[0].expr)
+                            }
+                            E::Call(fun, [arg])
+                                if matches!(fun.kind, E::Path(ref path)
+                                    if matches!(self.check.qpath_res(path, fun.hir_id), Res::Def(hir::def::DefKind::Ctor(..), _))) =>
+                            {
+                                Some(arg)
+                            }
+                            _ => None,
+                        };
+                        if let Some(field_expr) = field_expr {
+                        let mut cursor = field_expr;
+                        while let E::Unary(hir::UnOp::Deref, next) | E::AddrOf(_, _, next) | E::DropTemps(next) | E::Use(next, _) = cursor.kind {
+                            cursor = next;
+                        }
+                        if let E::Path(_) = cursor.kind
+                            && let Ok(place) = self.expr(cursor)
+                        {
+                            self.wrapper_aliases.insert(key, place);
+                            continue;
+                        }
+                        return Err("loan wrapper binding of a computed borrow".into());
                         }
                     }
                     // assert_eq!/assert_ne! construct a panic-only AssertKind
@@ -5885,6 +6301,45 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let Some(place) = self.loan_receivers.get(&e.hir_id) {
             return Ok(place.clone());
         }
+        // A transparent loan wrapper field access is the borrow itself: the
+        // struct only exists in Rust to move the loan onward.
+        if let E::Field(base, _) = e.kind
+            && crate::types::loan_wrapper_inner(self.tcx, self.check.expr_ty(base).peel_refs()).is_some()
+        {
+            return self.expr(base);
+        }
+        if let E::Path(ref path) = e.kind
+            && let Res::Local(id) = self.check.qpath_res(path, e.hir_id)
+            && let Some(place) = self.wrapper_aliases.get(&id)
+        {
+            if !self.loan_wrapper_use_allowed(e.hir_id) {
+                return Err("stored loan wrapper".into());
+            }
+            let place = place.clone();
+            return Ok(place);
+        }
+        // Parameters and `self` carry the same loan as an alias does.
+        if let E::Path(ref path) = e.kind
+            && matches!(self.check.qpath_res(path, e.hir_id), Res::Local(_))
+            && crate::types::loan_wrapper_inner(self.tcx, self.check.expr_ty(e).peel_refs()).is_some()
+            && !self.loan_wrapper_use_allowed(e.hir_id)
+        {
+            return Err("stored loan wrapper".into());
+        }
+        // Tuple struct constructor syntax for a transparent loan wrapper is
+        // the same construction as the braced literal: pass the single
+        // argument onward, but only into a loan position.
+        if let E::Call(fun, [arg]) = e.kind
+            && let E::Path(ref path) = fun.kind
+            && let Res::Def(hir::def::DefKind::Ctor(..), ctor) = self.check.qpath_res(path, fun.hir_id)
+        {
+            if crate::types::loan_wrapper_inner(self.tcx, self.check.expr_ty(e)).is_some() {
+                if !self.loan_wrapper_position_allowed(e.hir_id) {
+                    return Err("stored loan wrapper".into());
+                }
+                return self.expr(arg);
+            }
+        }
         let box_copy = !self.suppress_box_copy && self.box_copy_adjustment(e);
         if box_copy
             && matches!(
@@ -6538,6 +6993,44 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::AssignOp(op, x, y) => {
                 if self.box_write_place(x) {
                     return Err("mutable Box dereference".into());
+                }
+                if let Some((map_receiver, key, default)) = self.entry_or_insert_place(x) {
+                    let value_ty = self.check.expr_ty(x);
+                    let key_ty = self.check.expr_ty(key).peel_refs();
+                    let overloaded = self.check.type_dependent_def_id(e.hir_id).is_some();
+                    if overloaded
+                        || !value_ty.is_numeric()
+                        || !self.program.types.is_copy(value_ty)
+                        || !self.program.types.is_copy(key_ty)
+                    {
+                        return Err("entry mutation shape".into());
+                    }
+                    let shift = matches!(op.node.as_str(), "<<=" | ">>=");
+                    if !(value_ty == self.check.expr_ty(y)
+                        || shift && self.check.expr_ty(y).is_integral())
+                    {
+                        return Err("entry mutation operand".into());
+                    }
+                    let n = e.hir_id.local_id.as_u32();
+                    let rhs = self.unique_local(format!("baEntryOperand{n}"));
+                    let k = self.unique_local(format!("baEntryKey{n}"));
+                    let d = self.unique_local(format!("baEntryDefault{n}"));
+                    let cur = self.unique_local(format!("baEntryCurrent{n}"));
+                    let vt = self.ty(value_ty)?;
+                    let kt = self.ty(key_ty)?;
+                    // Rust evaluates the right side first, then the receiver
+                    // place chain, then the entry key and the eager default.
+                    let mut lines = vec![format!("let {rhs}: {vt} = {}", self.expr(y)?)];
+                    let Some(map) = self.exclusive_place(map_receiver, &mut lines)? else {
+                        return Err("entry mutation receiver".into());
+                    };
+                    lines.push(format!("let {k}: {kt} = {}", self.expr(key)?));
+                    lines.push(format!("let {d}: {vt} = {}", self.expr(default)?));
+                    lines.push(format!("let {cur}: {vt} = ({map}.lookup({k})).unwrap_or({d})"));
+                    let plain = &op.node.as_str()[..op.node.as_str().len() - 1];
+                    lines.push(format!("{map}.insert({k}, {cur} {plain} {rhs})"));
+                    lines.push("()".into());
+                    return Ok(block(&lines));
                 }
                 // A generic operator on a plain numeric local becomes a
                 // primitive operation after specialization. Keep computed
@@ -7208,6 +7701,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     self.value(end.expr)?
                 ))
             }
+            E::Struct(path, fields, hir::StructTailExpr::None)
+                if crate::types::loan_wrapper_inner(self.tcx, ty).is_some() && fields.len() == 1 =>
+            {
+                if !self.loan_wrapper_position_allowed(e.hir_id) {
+                    return Err("stored loan wrapper".into());
+                }
+                self.value(fields[0].expr)
+            }
             E::Struct(path, fields, hir::StructTailExpr::None) => {
                 let mut name = self.constructor_ty(ty)?;
                 if let Res::Def(hir::def::DefKind::Variant, id) =
@@ -7380,6 +7881,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return Ok(self.raise_stored(code, &wrapper));
                 }
                 Ok(code)
+            }
+            E::Match(head, arms, MatchSource::Normal)
+                if arms.len() == 2
+                    && result_parts(self.tcx, self.check.expr_ty(head)).is_some()
+                    && self.plain_propagation_match(arms)
+                    && let E::MethodCall(segment, receiver, [conversion], _) = head.kind
+                    && segment.ident.name.as_str() == "map_err"
+                    && result_parts(self.tcx, self.check.expr_ty(receiver)).is_some() =>
+            {
+                // serde's tri!(x.map_err(f)): the manual match propagates the
+                // converted error unchanged, which is exactly map_err in a
+                // propagation position.
+                self.map_err_block(head, receiver, conversion)
             }
             E::Match(head, arms, MatchSource::Normal) => {
                 if arms.is_empty() {

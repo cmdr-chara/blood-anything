@@ -1686,6 +1686,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         // Hash container constructors lower to the native Blood ones. The
+        // Default::default() on a hash container is the empty map/set: the
+        // standard impl is structural, and no user impl can exist for a
+        // standard type.
+        if tcx.is_diagnostic_item(sym::default_fn, id) {
+            let out = self.check.expr_ty(e);
+            if self.program.types.hash_map(out) || self.program.types.hash_set(out) {
+                self.ty(out)?;
+                let container = if self.program.types.hash_map(out) {
+                    "Map"
+                } else {
+                    "Set"
+                };
+                return Ok(format!("{container}.new()"));
+            }
+        }
         // hasher is never spelled out in a new/with_capacity call, so the
         // receiver type alone decides.
         if tcx.crate_name(id.krate).as_str() == "std"
@@ -4443,6 +4458,57 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if self
+            .check
+            .type_dependent_def_id(e.hir_id)
+            .is_some_and(|mid| self.tcx.item_name(mid).as_str() == "push")
+            && let [item] = args
+            && let Some((map_receiver, key)) = self.entry_vec_push_place(receiver)?
+        {
+            // `map.entry(key).or_insert_with(Vec::new).push(item)` and the
+            // `or_default()` form on a Vec value: blood never hands out a
+            // mutable reference into a map, but the entry temporary is
+            // statement-scoped and exclusive, so copying the vector out,
+            // pushing and reinserting is indistinguishable. Both default
+            // forms build an empty vector lazily, which the lookup fallback
+            // reproduces exactly.
+            let elem_ty = match self.check.expr_ty(receiver).peel_refs().kind() {
+                ty::Adt(def, vargs) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                    vargs.type_at(0)
+                }
+                _ => return Err("entry push element".into()),
+            };
+            let key_ty = self.check.expr_ty(key).peel_refs();
+            if !self.program.types.is_copy(elem_ty) || !self.program.types.is_copy(key_ty) {
+                return Err("entry push copy".into());
+            }
+            let mut lines = Vec::new();
+            let Some(map) = self.exclusive_place(map_receiver, &mut lines)? else {
+                return Err("entry push receiver".into());
+            };
+            let n = e.hir_id.local_id.as_u32();
+            let k = self.unique_local(format!("baEntryKey{n}"));
+            let v = self.unique_local(format!("baEntryValue{n}"));
+            let cur = self.unique_local(format!("baEntryCurrent{n}"));
+            let kt = self.ty(key_ty)?;
+            let et = self.ty(elem_ty)?;
+            lines.push(format!("let {k}: {kt} = {}", self.expr(key)?));
+            // Rust inserts the empty vector the moment or_default/or_insert_with
+            // runs, before the pushed value is evaluated. When the value
+            // expression exits early (`?`, break, return) the empty vector
+            // stays in the map, so the insertion must happen first here too.
+            lines.push(format!("let {cur}: Vec<{et}> = ({map}.lookup({k})).unwrap_or([])"));
+            lines.push(format!("{map}.insert({k}, {cur})"));
+            lines.push(format!("let {v}: {et} = {}", self.expr(item)?));
+            let after = self.unique_local(format!("baEntryAfter{n}"));
+            lines.push(format!(
+                "let {after}: Vec<{et}> = ({map}.lookup({k})).unwrap_or([])"
+            ));
+            lines.push(format!("{after}.push({v})"));
+            lines.push(format!("{map}.insert({k}, {after})"));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
         if let Some((loan_name, extraction, writeback, direct_place)) =
             self.mutable_loan_receiver(receiver, args)?
         {
@@ -7514,6 +7580,81 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     // Methods that expose iteration order stay TODOs.
+    // The receiver of `.push(..)` built as `map.entry(key).or_default()` or
+    // `map.entry(key).or_insert_with(Vec::new)`: entry temporaries are
+    // statement-scoped, so the chain is exact as copy-out/push/reinsert.
+    // `or_insert_with` is accepted only when its closure is plainly
+    // `Vec::new` or `Default::default`, whose lazy evaluation the lookup
+    // fallback reproduces; any user code inside would run at a different
+    // time.
+    fn entry_vec_push_place(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)>, String> {
+        let E::MethodCall(or_seg, entry_call, or_args, _) = receiver.kind else {
+            return Ok(None);
+        };
+        let lazy_empty = match (or_seg.ident.as_str(), or_args) {
+            ("or_default", []) => true,
+            ("or_insert_with", [source]) => {
+                let empty_constructor = |callee: &'tcx Expr<'tcx>| {
+                    matches!(callee.kind, E::Path(ref qpath)
+                        if self.check.qpath_res(qpath, callee.hir_id)
+                            .opt_def_id()
+                            .is_some_and(|id| {
+                                let path = self.tcx.def_path_str(id);
+                                path.starts_with("std::vec::Vec::")
+                                    && path.ends_with("::new")
+                                    || path.starts_with("alloc::vec::Vec::")
+                                        && path.ends_with("::new")
+                                    || self.tcx.is_diagnostic_item(sym::default_fn, id)
+                            }))
+                };
+                match source.kind {
+                    // `or_insert_with(Vec::new)` hands the constructor over
+                    // directly, without a closure wrapper.
+                    E::Path(_) => empty_constructor(source),
+                    E::Closure(closure) => {
+                        let value = self.tcx.hir_body(closure.body).value;
+                        matches!(value.kind, E::Call(callee, []) if empty_constructor(callee))
+                    }
+                    _ => false,
+                }
+            }
+            _ => false,
+        };
+        if !lazy_empty {
+            return Ok(None);
+        }
+        let Some(or_id) = self.check.type_dependent_def_id(receiver.hir_id) else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.crate_name(or_id.krate).as_str(), "std" | "alloc")
+            || self.tcx.trait_of_assoc(or_id).is_some()
+        {
+            return Ok(None);
+        }
+        let E::MethodCall(entry_seg, map_receiver, [key], _) = entry_call.kind else {
+            return Ok(None);
+        };
+        if entry_seg.ident.as_str() != "entry" {
+            return Ok(None);
+        }
+        let Some(entry_id) = self.check.type_dependent_def_id(entry_call.hir_id) else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.crate_name(entry_id.krate).as_str(), "std" | "alloc")
+            || self.tcx.trait_of_assoc(entry_id).is_some()
+        {
+            return Ok(None);
+        }
+        let map_ty = self.check.expr_ty(map_receiver).peel_refs();
+        if !self.program.types.hash_map(map_ty) {
+            return Ok(None);
+        }
+        Ok(Some((map_receiver, key)))
+    }
+
     fn hash_container_method(
         &mut self,
         e: &'tcx Expr<'tcx>,

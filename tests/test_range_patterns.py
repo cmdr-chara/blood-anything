@@ -162,6 +162,72 @@ test "structural bindings" {
             result = subprocess.run(["blood", "test"], cwd=out, capture_output=True, text=True)
             self.assertIn("passed=1 failed=0 skipped=0 refused=0", result.stdout + result.stderr)
 
+    def test_nested_constructor_and_field_ranges(self):
+        with tempfile.TemporaryDirectory() as root:
+            src = Path(root) / "lib.rs"
+            src.write_text('''
+pub struct Pair { pub a: u8, pub b: u8 }
+fn digit2(b: Option<u8>) -> i32 {
+    match b {
+        Some(b'0'..=b'9' | b'-') => 1,
+        _ => 0,
+    }
+}
+pub fn probe_digit(n: u8) -> i32 { digit2(Some(n)) }
+pub fn structfield(p: Pair) -> i32 {
+    match p {
+        Pair { a: 1..=9, b } => b as i32,
+        _ => -1,
+    }
+}
+pub fn tuple_nested(t: (u8, u8)) -> i32 {
+    match t {
+        (1..=3, x) => x as i32,
+        _ => -1,
+    }
+}
+pub fn neg_or(b: Option<u8>) -> i32 {
+    match b {
+        Some(b'0'..=b'9') | None => 1,
+        _ => 0,
+    }
+}
+''')
+            out = Path(root) / "out"
+            subprocess.run(
+                [sys.executable, "skills/blood-anything/scripts/ba.py", "translate",
+                 "--rustc", str(src), str(out)], cwd=ROOT, capture_output=True)
+            data = json.loads((out / "translation.json").read_text())
+            items = {f["name"]: f for f in data["functions"]}
+            for want in ("probe_digit", "structfield", "tuple_nested"):
+                self.assertIsNone(items[want]["todo"], items[want]["todo"])
+            # A range inside one alternative of an or-pattern cannot bind the
+            # fresh name in the sibling alternatives, so it stays a todo
+            # rather than emitting Blood the checker would reject.
+            self.assertEqual(items["neg_or"]["todo"], "pattern")
+            (out / "port_test.blood").write_text('''namespace baport
+test "nested constructor and field ranges" {
+    assert probe_digit(53) == 1
+    assert probe_digit(45) == 1
+    assert probe_digit(48) == 1
+    assert probe_digit(57) == 1
+    assert probe_digit(47) == 0
+    assert probe_digit(58) == 0
+    assert probe_digit(0) == 0
+    assert structfield(Pair { a: 5, b: 7 }) == 7
+    assert structfield(Pair { a: 1, b: 2 }) == 2
+    assert structfield(Pair { a: 9, b: 3 }) == 3
+    assert structfield(Pair { a: 0, b: 4 }) == -1
+    assert structfield(Pair { a: 10, b: 4 }) == -1
+    assert tuple_nested((2, 40)) == 40
+    assert tuple_nested((3, 41)) == 41
+    assert tuple_nested((4, 42)) == -1
+    assert tuple_nested((0, 43)) == -1
+}
+''')
+            result = subprocess.run(["blood", "test"], cwd=out, capture_output=True, text=True)
+            self.assertIn("passed=1 failed=0 skipped=0 refused=0", result.stdout + result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

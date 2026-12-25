@@ -37,6 +37,41 @@ pub fn wide_int(ty: Ty<'_>) -> bool {
     )
 }
 
+
+// A type no value of can ever exist: the never type, an empty enum, an enum
+// whose every variant carries an uninhabited field, or a struct/tuple with at
+// least one uninhabited field. Safe Rust can neither construct nor match such
+// a value, so mapping it to unit in Blood is exact: every position it appears
+// in is unreachable, and any body that would produce it always diverges or
+// fails before that point. The depth bound keeps recursive types finite; a
+// cut-off search is conservative and only ever loses the optimization.
+pub fn uninhabited_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, depth: usize) -> bool {
+    if depth > 16 {
+        return false;
+    }
+    match ty.kind() {
+        ty::Never => true,
+        ty::Tuple(elems) => elems.iter().any(|e| uninhabited_ty(tcx, e, depth + 1)),
+        ty::Adt(def, args) => {
+            let field_uninhabited = |variant: &ty::VariantDef| {
+                variant.fields.iter().any(|f| {
+                    let ft = tcx.type_of(f.did).instantiate(tcx, args).skip_normalization();
+                    uninhabited_ty(tcx, ft, depth + 1)
+                })
+            };
+            if def.is_enum() {
+                !def.variants().is_empty() && def.variants().iter().all(field_uninhabited)
+                    || def.variants().is_empty()
+            } else if def.is_struct() {
+                field_uninhabited(def.non_enum_variant())
+            } else {
+                false
+            }
+        }
+        _ => false,
+    }
+}
+
 pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
     let def = ty.ty_adt_def()?;
     if !matches!(tcx.crate_name(def.did().krate).as_str(), "core" | "std") {
@@ -215,10 +250,178 @@ pub fn trait_name(tcx: TyCtxt<'_>, id: DefId) -> String {
     format!("BaTrait_{path}")
 }
 
+// usize/isize erase to u64/i64 and char to u32, so trait type arguments and
+// implementors are compared after token erasure.
+fn erased_tokens(ty: Ty<'_>) -> String {
+    let raw = ty.to_string();
+    let mut out = String::with_capacity(raw.len());
+    let mut word = String::new();
+    let mut flush = |word: &mut String, out: &mut String| {
+        if word.is_empty() {
+            return;
+        }
+        out.push_str(match word.as_str() {
+            "usize" => "u64",
+            "isize" => "i64",
+            "char" => "u32",
+            other => other,
+        });
+        word.clear();
+    };
+    for c in raw.chars() {
+        if c.is_ascii_alphanumeric() {
+            word.push(c);
+        } else {
+            flush(&mut word, &mut out);
+            out.push(c);
+        }
+    }
+    flush(&mut word, &mut out);
+    out
+}
+
+// Blood admits at most one impl of a trait for each Self type, whatever the
+// trait type arguments. Witness shapes of a trait in the crate:
+// - collision: two concrete local impls share the erased implementor with
+//   distinct type arguments, so both cannot materialize in Blood;
+// - multi-instance: one type parameter requires the trait at two distinct
+//   type argument tuples, which no single Blood implementor can satisfy;
+// - parametric: a required type argument is itself a type parameter, which
+//   the per-instance method shape cannot declare.
+// The parameterized form is dropped only for traits that need the per
+// instance shape and give up nothing parametric for it.
+fn trait_has_impl_collision(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+    let mut implementors: HashMap<String, HashSet<Vec<String>>> = HashMap::new();
+    for imp in tcx.all_impls(tr) {
+        if !imp.is_local() {
+            continue;
+        }
+        let tr_ref = tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        let self_ty = tr_ref.self_ty();
+        if self_ty.has_non_region_param() {
+            continue;
+        }
+        let arguments: Vec<String> = tr_ref
+            .args
+            .iter()
+            .skip(1)
+            .map(|arg| arg.as_type().map(erased_tokens).unwrap_or_default())
+            .collect();
+        implementors
+            .entry(erased_tokens(self_ty))
+            .or_default()
+            .insert(arguments);
+    }
+    implementors.values().any(|set| set.len() > 1)
+}
+
+// Blood accepts one implementation of a trait per type, so a parameter bound
+// by `Tr<A> + Tr<B>` has no witness while the trait keeps its parameters.
+pub fn repeated_parameterized_bound(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    let mut bounds: Vec<(u32, DefId, Vec<String>)> = Vec::new();
+    let mut current = Some(id);
+    while let Some(item) = current {
+        let explicit = tcx.explicit_clauses_of(item);
+        for (clause, _) in explicit.clauses {
+            if let Some(bound) = clause.as_trait_clause().map(|bound| bound.skip_binder())
+                && let ty::Param(param) = bound.self_ty().kind()
+                && encodes_trait_type_parameters(tcx, bound.def_id())
+            {
+                let arguments = bound
+                    .trait_ref
+                    .args
+                    .types()
+                    .skip(1)
+                    .map(erased_tokens)
+                    .collect();
+                bounds.push((param.index, bound.def_id(), arguments));
+            }
+        }
+        current = explicit.parent;
+    }
+    bounds.iter().enumerate().any(|(at, (param, tr, arguments))| {
+        bounds[at + 1..]
+            .iter()
+            .any(|(other, other_tr, others)| param == other && tr == other_tr && arguments != others)
+    })
+}
+
+fn trait_requirement_shapes(tcx: TyCtxt<'_>, tr: DefId) -> (bool, bool) {
+    let mut multi_instance = trait_has_impl_collision(tcx, tr);
+    let mut parametric = false;
+    for owner in tcx.hir_body_owners() {
+        let owner = owner.to_def_id();
+        // Method clauses live on the surrounding impl or trait: walk the
+        // parent chain so `impl<T, U: CastInto<T>>` counts as a parametric
+        // use of the trait.
+        let mut clauses = Vec::new();
+        let mut current = Some(owner);
+        while let Some(item) = current {
+            let explicit = tcx.explicit_clauses_of(item);
+            clauses.extend(explicit.clauses.iter().map(|(clause, _)| *clause));
+            current = explicit.parent;
+        }
+        let bounds: Vec<_> = clauses
+            .iter()
+            .filter_map(|clause| clause.as_trait_clause())
+            .map(|bound| bound.skip_binder())
+            .filter(|bound| bound.def_id() == tr)
+            .collect();
+        for bound in &bounds {
+            let ty::Param(param) = bound.self_ty().kind() else {
+                continue;
+            };
+            let arguments: Vec<String> = bound
+                .trait_ref
+                .args
+                .iter()
+                .skip(1)
+                .map(|arg| arg.as_type().map(erased_tokens).unwrap_or_default())
+                .collect();
+            if bound
+                .trait_ref
+                .args
+                .iter()
+                .skip(1)
+                .filter_map(|arg| arg.as_type())
+                .any(|ty| ty.has_non_region_param())
+            {
+                parametric = true;
+            }
+            for other in &bounds {
+                let ty::Param(other_param) = other.self_ty().kind() else {
+                    continue;
+                };
+                if other_param.index != param.index {
+                    continue;
+                }
+                let other_arguments: Vec<String> = other
+                    .trait_ref
+                    .args
+                    .iter()
+                    .skip(1)
+                    .map(|arg| arg.as_type().map(erased_tokens).unwrap_or_default())
+                    .collect();
+                if arguments != other_arguments {
+                    multi_instance = true;
+                }
+            }
+        }
+    }
+    (multi_instance, parametric)
+}
+
 pub fn encodes_trait_type_parameters(tcx: TyCtxt<'_>, tr: DefId) -> bool {
-    tr.is_local()
+    (tr.is_local()
         || tcx.is_diagnostic_item(rustc_span::sym::From, tr)
-        || tcx.is_diagnostic_item(rustc_span::sym::Into, tr)
+        || tcx.is_diagnostic_item(rustc_span::sym::Into, tr))
+        && {
+        let (multi_instance, parametric) = trait_requirement_shapes(tcx, tr);
+        !multi_instance || parametric
+    }
 }
 
 pub fn associated_types(tcx: TyCtxt<'_>, tr: DefId) -> Vec<DefId> {
@@ -440,6 +643,7 @@ pub struct Types<'tcx> {
     pub io_error_used: std::cell::Cell<bool>,
     pub cow_str_used: std::cell::Cell<bool>,
     pub cow_bytes_used: std::cell::Cell<bool>,
+    pub fmt_radix_used: std::cell::Cell<bool>,
     pub ordering_used: std::cell::Cell<bool>,
     pub helpers: RefCell<BTreeSet<String>>,
     // Associated types declared as parameters of the current function.
@@ -1065,6 +1269,9 @@ impl<'tcx> Types<'tcx> {
         if wide_int(ty) {
             return Ok("(u64, u64)".into());
         }
+        if uninhabited_ty(self.tcx, ty, 0) {
+            return Ok("()".into());
+        }
         if let ty::Tuple(fields) = ty.kind()
             && fields.len() >= 2
             && fields.iter().any(wide_int)
@@ -1216,8 +1423,14 @@ impl<'tcx> Types<'tcx> {
 
     fn blood_inner(&self, ty: Ty<'tcx>) -> Code {
         let tcx = self.tcx;
+        if let Some(inner) = loan_wrapper_inner(tcx, ty) {
+            return self.blood(inner);
+        }
         if wide_int(ty) {
             return Ok("(u64, u64)".into());
+        }
+        if uninhabited_ty(tcx, ty, 0) {
+            return Ok("()".into());
         }
         // A stored Result is always Blood's own std.Result value, whatever
         // the error type: every producer (a value-mode callee, a channel
@@ -1814,14 +2027,36 @@ impl<'tcx> Types<'tcx> {
                             .instantiate_identity()
                             .skip_normalization(),
                     )?;
-                    Ok(format!("As{ty} {{ value: {ty} }}"))
+                    Ok((ty.clone(), format!("As{ty} {{ value: {ty} }}")))
                 })
                 .collect::<Result<Vec<_>, String>>()?;
+            let mut variants = variants;
+            // An uninhabited implementor maps to unit and can never be the
+            // receiver of a real dispatch, so its variant is dropped exactly.
+            // Two implementors collapsing onto the same Blood type instead
+            // make the dispatch ambiguous: the witness is a todo.
+            variants.retain(|(ty, _)| ty != "()");
+            let mut seen = std::collections::HashSet::new();
+            if !variants.iter().all(|(ty, _)| seen.insert(ty.clone())) {
+                return Err(format!("colliding witness implementors for {name}"));
+            }
+            let variants: Vec<_> = variants.into_iter().map(|(_, v)| v).collect();
+            if variants.is_empty() {
+                // Every implementor is uninhabited, so no value of this
+                // witness can ever be constructed or named by a reachable
+                // body.
+                return Ok(String::new());
+            }
             return Ok(format!("pub enum {name} {{ {} }}", variants.join(", ")));
         }
         let def = tcx.adt_def(id);
         if def.is_union() {
             return Err(format!("union {name}"));
+        }
+        if def.is_struct()
+            && loan_wrapper_inner(tcx, tcx.type_of(id).instantiate_identity().skip_normalization()).is_some()
+        {
+            return Ok(String::new());
         }
         if def.is_enum() && def.variants().is_empty() {
             return Err(format!("empty enum {name}"));
@@ -1926,6 +2161,38 @@ impl<'tcx> Types<'tcx> {
             variants.join(", ")
         ))
     }
+}
+
+
+// A local struct that exists only to carry a single mutable borrow onward
+// (serde_json's MapKey/MapKeySerializer shape). Blood has no stored loans,
+// so these types are represented transparently as the referent itself:
+// construction is the identity of the borrow and field access is the place.
+// Only structs with exactly one field, a plain mutable reference, no Drop
+// and no manual trait surface qualify; anything else keeps the diagnostic.
+pub fn loan_wrapper_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Adt(def, args) = ty.kind() else {
+        return None;
+    };
+    if !def.did().is_local() || !def.is_struct() || def.has_dtor(tcx) {
+        return None;
+    }
+    let variant = def.non_enum_variant();
+    if variant.fields.len() != 1 {
+        return None;
+    }
+    let field = variant.fields.iter().next().unwrap();
+    let field_ty = tcx.type_of(field.did).instantiate(tcx, args).skip_normalization();
+    let ty::Ref(_, inner, hir::Mutability::Mut) = field_ty.kind() else {
+        return None;
+    };
+    // The referent must be a plain sized value: a slice or text borrow has
+    // no single owned representation to pass onward, and nested references
+    // would reborrow through the wrapper in ways Blood cannot write back.
+    if inner.is_ref() || inner.is_slice() || inner.is_str() || matches!(inner.kind(), ty::Dynamic(..)) {
+        return None;
+    }
+    Some(*inner)
 }
 
 fn in_std_io(tcx: TyCtxt<'_>, id: DefId, name: &str) -> bool {

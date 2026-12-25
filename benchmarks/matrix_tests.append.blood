@@ -5,9 +5,6 @@ impl BaTrait_std_convert_Into<str> for JobNameProbe {
         if arg0.n == 5u64 { "job" } else { "other" }
     }
 }
-impl BaTrait_std_convert_Into<u64> for JobNameProbe {
-    fn into_T(move arg0: Self) -> u64 { arg0.n }
-}
 
 fn assert_matrix_i16(m: Matrix<i16>, a: i16, b: i16, c: i16, d: i16) {
     assert m.data[0] == a && m.data[1] == b && m.data[2] == c && m.data[3] == d
