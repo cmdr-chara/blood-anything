@@ -6124,13 +6124,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // Rust copies a place containing static strings, but the Blood aggregate
     // owns its text. Clone only at value boundaries, never on a write target.
     fn needs_text_copy(&self, expr: &'tcx Expr<'tcx>) -> bool {
-        matches!(
-            expr.kind,
-            E::Path(_) | E::Field(..) | E::Index(..) | E::Unary(UnOp::Deref, _)
-        ) && self
-            .program
-            .types
-            .copies_static_text(self.check.expr_ty_adjusted(expr))
+        // Unit constructors such as None are paths too, but already
+        // produce a fresh value. Only clone reads from existing storage.
+        let place = match expr.kind {
+            E::Path(ref path) => matches!(
+                self.check.qpath_res(path, expr.hir_id),
+                Res::Local(_) | Res::Def(hir::def::DefKind::Static { .. }, _)
+            ),
+            E::Field(..) | E::Index(..) | E::Unary(UnOp::Deref, _) => true,
+            _ => false,
+        };
+        place
+            && self
+                .program
+                .types
+                .copies_static_text(self.check.expr_ty_adjusted(expr))
     }
 
     fn text_copy_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {

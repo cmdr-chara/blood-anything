@@ -54,6 +54,10 @@ pub struct Catalog { pub labels: Labels, pub metadata: (Key, u8) }
 #[derive(Clone, Copy)]
 pub struct Codes { pub values: [u8; 2] }
 
+pub fn maybe(s: &str) -> Option<&str> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
 pub fn make(names: [&'static str; 2]) -> Labels { Labels { names } }
 pub fn pair(k: Key, labels: Labels) -> Catalog { Catalog { labels, metadata: (k, 5) } }
 pub fn rename(labels: &mut Labels, name: &'static str) { labels.names[0] = name; }
@@ -81,6 +85,11 @@ pub fn probe(rank: u8) -> u64 {
         blood = module.read_text()
         self.assertIn("@derive(Copy)\npub struct Codes", blood)
         (port / "behavior.blood").write_text('''namespace baport
+
+test "empty text returns a fresh None" {
+    assert maybe("").is_none()
+    assert maybe("ok").is_some()
+}
 
 test "generic constructor and borrowed getter own the text" {
     let item = Entry_T__new<u8>("雪", 4)
