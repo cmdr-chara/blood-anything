@@ -254,6 +254,182 @@ pub fn label_len(n: i32) -> i32 {
         self.assertIn("pub struct CopyLabel { text: str }", blood)
         self.assertIn("text: (text).clone()", blood)
 
+    def test_option_deref_and_defaults(self):
+        source = self.root / "options.rs"
+        source.write_text("""
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+fn borrowed<T>(src: &Option<Vec<T>>) -> Option<&[T]> { src.as_deref() }
+fn count<T>(src: &Option<Vec<T>>) -> usize { src.as_deref().unwrap_or_default().len() }
+fn text(src: &Option<String>) -> Option<&str> { Option::as_deref(src) }
+fn text_or_empty(src: &Option<String>) -> &str { src.as_deref().unwrap_or_default() }
+fn values<T>(src: Option<Vec<T>>) -> Vec<T> { src.unwrap_or_default() }
+fn inner<T>(src: Option<Option<T>>) -> Option<T> { src.unwrap_or_default() }
+
+pub fn strings(n: u32) -> u32 {
+    let owner = if n & 1 == 0 { Some(String::from("éñ")) } else { None };
+    let seen = text(&owner);
+    let size = text_or_empty(&owner).len();
+    let tag = if seen.unwrap_or_default() == "éñ" { 1 } else { 2 };
+    let mut moved = owner.unwrap_or_default();
+    moved.push_str("xyz");
+    size as u32 * 100 + moved.len() as u32 * 10 + tag
+}
+
+pub fn slices(n: u32) -> u32 {
+    let owner: Option<Vec<u16>> = if n & 1 == 0 { Some(vec![3, 900]) } else { None };
+    let part = borrowed(&owner);
+    let first = match part { Some(s) => s[0], None => 0 };
+    let data = owner.as_deref().unwrap_or_default();
+    let last = if data.is_empty() { 7 } else { data[1] };
+    let len = count(&owner);
+    let mut moved = owner.unwrap_or_default();
+    moved.push(11);
+    first as u32 * 1000 + last as u32 * 10 + moved.len() as u32 + len as u32
+}
+
+fn names(s: &Option<Vec<String>>) -> Option<&[String]> { s.as_deref() }
+pub fn words(n: u32) -> u32 {
+    let mut owner = if n & 1 == 0 { Some(vec![String::from("abc"), String::from("é")]) } else { None };
+    let size = match names(&owner) { Some(x) => x[1].len(), None => 9 };
+    let length = owner.as_deref().unwrap_or_default().len();
+    let moved = owner.take().unwrap_or_default();
+    size as u32 + length as u32 * 10 + moved.len() as u32 * 100
+}
+
+fn next(calls: &mut usize) -> usize { *calls += 1; 0 }
+fn choose(calls: &mut usize, n: u32) -> Option<u16> {
+    *calls += 1;
+    if n & 1 == 0 { Some(301) } else { None }
+}
+pub fn effects(n: u32) -> u32 {
+    let mut calls = 0;
+    let fields = [Some(String::from("é"))];
+    let size = fields[next(&mut calls)].as_deref().unwrap_or_default().len();
+    let got = choose(&mut calls, n).unwrap_or_default();
+    let literal = Some(vec![1, 2, 3]).as_deref().unwrap_or_default().len();
+    calls as u32 * 1000 + size as u32 * 10 + got as u32 + literal as u32
+}
+pub fn ordered(n: u32) -> u32 {
+    let mut order = 0;
+    let source = Some(vec![11, 900]);
+    let items = ({ order += 1; Option::as_deref })({ order *= 3; &source });
+    let fallback = ({ order += 1; Option::unwrap_or_default })({ order *= 2; Some(70000) });
+    order + fallback + items.unwrap_or_default()[1] + (n & 3)
+}
+
+#[derive(Default)]
+struct Params { scale: u16, flag: bool }
+pub fn defaults(n: u32) -> u32 {
+    let item = if n & 1 == 0 { Some(Params { scale: 19, flag: true }) } else { None };
+    let got = item.unwrap_or_default();
+    let pair = Option::<(u16, bool)>::None.unwrap_or_default();
+    let array = Option::<[u32; 2]>::None.unwrap_or_default();
+    let nested = Option::unwrap_or_default(Some(Some(37)));
+    got.scale as u32 + got.flag as u32 + pair.0 as u32 + pair.1 as u32
+        + array[0] + nested.unwrap_or_default()
+}
+
+pub fn containers(n: u32) -> u32 {
+    let mut map = HashMap::new();
+    map.insert(9u32, n);
+    let mut set = HashSet::new();
+    set.insert(9u32);
+    let got = (if n & 1 == 0 { Some(map) } else { None }).unwrap_or_default();
+    let seen = (if n & 2 == 0 { Some(set) } else { None }).unwrap_or_default();
+    let keys = Option::<BTreeMap<u32, u32>>::None.unwrap_or_default();
+    (got.len() + seen.len() * 2 + keys.len() * 4) as u32
+}
+
+fn boxed(s: &Option<Box<[u32]>>) -> Option<&[u32]> { s.as_deref() }
+fn number(s: &Option<Box<u32>>) -> Option<&u32> { s.as_deref() }
+fn reference(s: Option<&str>) -> usize { s.as_deref().unwrap_or_default().len() }
+pub fn extras(n: u32) -> u32 {
+    let vector = if n & 1 == 0 { Some(vec![7, 9].into_boxed_slice()) } else { None };
+    let size = boxed(&vector).unwrap_or_default().len();
+    let v = Some(Box::new(3));
+    let first = match number(&v) { Some(x) => *x, None => 9 };
+    size as u32 + first + reference(Some("é")) as u32
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        symbols = [
+            "strings", "slices", "words", "effects", "ordered", "defaults", "containers", "extras",
+        ]
+        self.assertCountEqual(report["verified_symbols"], symbols)
+        self.assertEqual(report["verified_samples"], len(symbols) * 32)
+        for path in port.glob("?*.blood"):
+            self.assertNotIn("assert false", path.read_text())
+        # Exercise the generic declarations even when the Rust caller uses a specialization.
+        with (port / "module.blood").open("a") as module:
+            module.write("""
+test "generic option methods" {
+    let xs: Option<Vec<u16>> = .Some([3, 900])
+    let missing: Option<Vec<u16>> = .None
+    let empty: Option<Vec<u16>> = .Some([])
+    assert match borrowed(xs) { .Some(items) => items[1] == 900, .None => false }
+    assert borrowed(missing).is_none()
+    assert borrowed(empty).is_some()
+    assert count(xs) == 2
+    assert count(missing) == 0
+    assert values(move xs).len() == 2
+    assert values(move missing).len() == 0
+    let texts: Option<Vec<str>> = .Some(["a", "b"])
+    let words = values(move texts)
+    assert words[1] == "b"
+    let nested: Option<Option<str>> = .Some(.Some("hello"))
+    let absent: Option<Option<str>> = .None
+    assert inner(move nested).unwrap_or("no") == "hello"
+    assert inner(move absent).is_none()
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_option_deref_and_default_reject_unproven_behavior(self):
+        source = self.root / "unsafe_options.rs"
+        source.write_text("""
+#![feature(default_field_values)]
+use std::cell::Cell;
+struct Custom(String);
+impl std::ops::Deref for Custom {
+    type Target = str;
+    fn deref(&self) -> &str { "other" }
+}
+impl Default for Custom { fn default() -> Self { Custom(String::from("handwritten")) } }
+#[derive(Default)]
+struct Nested { item: Custom }
+#[derive(Default)]
+struct Explicit { data: u32 = 19 }
+struct Fake { data: u32 }
+#[automatically_derived]
+impl Default for Fake { fn default() -> Self { Fake { data: 77 } } }
+
+fn manual(x: Option<Custom>) -> Custom { x.unwrap_or_default() }
+fn nested(x: Option<Nested>) -> Nested { x.unwrap_or_default() }
+fn fake(x: Option<Fake>) -> u32 { x.unwrap_or_default().data }
+fn explicit(x: Option<Explicit>) -> u32 { x.unwrap_or_default().data }
+fn generic_default<T: Default>(x: Option<T>) -> T { x.unwrap_or_default() }
+fn manual_deref(x: &Option<Custom>) -> usize { x.as_deref().unwrap_or_default().len() }
+fn manual_static(x: &Option<Custom>) -> usize { Option::as_deref(x).unwrap_or_default().len() }
+fn interior(x: &Option<Vec<Cell<u32>>>) -> bool { x.as_deref().is_some() }
+fn mutable(x: Option<&mut [u32]>) -> usize { x.unwrap_or_default().len() }
+fn escaping(x: Option<&[u32]>) -> &[u32] { x.unwrap_or_default() }
+fn store<'a>(slot: &mut Option<&'a [u32]>, x: Option<&'a [u32]>) {
+    *slot = Some(x.unwrap_or_default());
+}
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["blocked"], 11)
+        for name in [
+            "manual", "nested", "fake", "explicit", "generic_default", "mutable", "escaping", "store",
+        ]:
+            self.assertIn("Option::unwrap_or_default", items[name]["todo"], name)
+        for name in ["manual_deref", "manual_static", "interior"]:
+            self.assertIn("Option::as_deref", items[name]["todo"], name)
+
     def test_option_snapshots_and_slice_accessors(self):
         source = self.root / "option_snapshots.rs"
         source.write_text(r'''

@@ -2149,6 +2149,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.iterator_identity_constructor(e, id, args)? {
             return Ok(code);
         }
+        if let [receiver] = args
+            && matches!(tcx.item_name(id).as_str(), "as_deref" | "unwrap_or_default")
+            && self.is_option_method(id)
+        {
+            return self.option_projection(e, receiver, tcx.item_name(id).as_str());
+        }
         // `f64::midpoint(a, b)` is the static spelling of the inherent
         // method: same definition, same bits.
         if tcx.item_name(id).as_str() == "midpoint"
@@ -3943,9 +3949,12 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn is_option_unwrap(&self, id: DefId) -> bool {
+        self.tcx.item_name(id).as_str() == "unwrap" && self.is_option_method(id)
+    }
+
+    fn is_option_method(&self, id: DefId) -> bool {
         let tcx = self.tcx;
-        !id.is_local()
-            && tcx.item_name(id).as_str() == "unwrap"
+        tcx.crate_name(id.krate).as_str() == "core"
             && tcx.trait_of_assoc(id).is_none()
             && tcx.impl_of_assoc(id).is_some_and(|imp| {
                 tcx.type_of(imp)
@@ -3954,6 +3963,120 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .ty_adt_def()
                     .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::Option))
             })
+    }
+
+    fn option_projection(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+    ) -> Code {
+        let ty::Adt(def, args) = self.check.expr_ty(receiver).peel_refs().kind() else {
+            return Err(format!("Option::{name} receiver"));
+        };
+        if !self.tcx.is_lang_item(def.did(), LangItem::Option) {
+            return Err(format!("Option::{name} receiver"));
+        }
+        let payload = args.type_at(0);
+        if name == "unwrap_or_default" {
+            return self.option_default(e, receiver, payload);
+        }
+        // The output type alone cannot identify a built-in Deref. A user
+        // implementation returning str or [T] can have observable effects.
+        let element = match payload.kind() {
+            ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), LangItem::String) => None,
+            ty::Ref(_, _, hir::Mutability::Not)
+                if self.program.types.snapshot_borrowed_data(payload) =>
+            {
+                None
+            }
+            ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                Some(params.type_at(0))
+            }
+            ty::Adt(def, params) if def.is_box() => {
+                let target = params.type_at(0);
+                match target.kind() {
+                    ty::Slice(element) => Some(*element),
+                    _ if self.ty(payload)? == self.ty(target)?
+                        && self.program.types.cloneable_data(target) =>
+                    {
+                        None
+                    }
+                    _ => return Err("Option::as_deref box representation".into()),
+                }
+            }
+            _ => return Err("Option::as_deref payload".into()),
+        };
+        if let Some(element) = element {
+            if !self.program.types.cloneable_data(element) {
+                return Err("Option::as_deref slice element".into());
+            }
+            // A read parameter ties the slice to the original option.
+            // A local copy of the scrutinee would lend a temporary.
+            self.helper("baOptionSlice");
+            return Ok(format!("baOptionSlice({})", self.expr(receiver)?));
+        }
+        // String and &str both lower to str. Shared references and erased
+        // boxes also have the same representation as their deref targets.
+        Ok(format!("({}).clone()", self.expr(receiver)?))
+    }
+
+    fn option_default(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        payload: Ty<'tcx>,
+    ) -> Code {
+        let types = &self.program.types;
+        let slice = crate::types::shared_slice(payload);
+        if !slice && types.borrowed(payload) && !types.owned_text(payload) {
+            return Err("Option::unwrap_or_default borrowed payload".into());
+        }
+        let default = if crate::types::shared_str(payload) {
+            "\"\"".into()
+        } else if slice {
+            // [] borrows local storage in Blood. Neither returning it nor
+            // storing it through a mutable parameter can extend its lifetime.
+            let sig = normalized_signature(self.tcx, self.key)?;
+            let can_hold_view = |ty: Ty<'tcx>| {
+                ty.walk().any(|arg| {
+                    arg.as_region().is_some() || arg.as_type().is_some_and(|t| t.is_ref())
+                })
+            };
+            let can_store = sig.inputs().iter().any(|t| {
+                matches!(t.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if can_hold_view(*inner))
+            });
+            if can_hold_view(sig.output()) || can_store || !types.snapshot_ref(payload) {
+                return Err("Option::unwrap_or_default slice borrow".into());
+            }
+            "[]".into()
+        } else if payload.is_unit() {
+            "()".into()
+        } else if types.hash_map(payload) {
+            "Map.new()".into()
+        } else if types.hash_set(payload) {
+            "Set.new()".into()
+        } else if types.tree_map(payload) {
+            "[]".into()
+        } else {
+            self.derived_default(payload)
+                .ok_or("Option::unwrap_or_default custom Default")?
+        };
+        // Evaluate the receiver once. Only an owned non-Copy option can
+        // surrender its payload. The typed binding also fixes literal widths
+        // and disambiguates [] between Vec, slice and array.
+        let mode = if types.is_copy(payload) { "" } else { "move " };
+        let n = e.hir_id.local_id.as_u32();
+        let result = self.unique_local(format!("baUnwrapped{n}"));
+        let value = self.unique_local(format!("baValue{n}"));
+        let ty = self.ty(payload)?;
+        let source = self.expr(receiver)?;
+        Ok(block(&[
+            format!(
+                "let {result}: {ty} = match {mode}{source} {{ .Some({value}) => {value}, .None => {default} }}"
+            ),
+            result,
+        ]))
     }
 
     fn snapshot_unwrap_receiver(&self, e: &Expr<'tcx>) -> bool {
@@ -6427,6 +6550,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&lines));
         }
         let core = tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
+        if option && core && matches!(name, "as_deref" | "unwrap_or_default") && args.is_empty() {
+            return self.option_projection(e, receiver, name);
+        }
         if option && core && name == "as_ref" && args.is_empty() {
             let ty::Adt(_, option_args) = ty.kind() else {
                 return Err("Option::as_ref receiver".into());
