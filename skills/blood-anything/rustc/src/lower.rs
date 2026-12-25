@@ -300,6 +300,47 @@ fn result_exits<'tcx>(body: &'tcx Expr<'tcx>) -> HashSet<hir::HirId> {
     exits.0
 }
 
+// Elision ties a method's output to &self even when it only returns promoted
+// arrays. Rust has already checked that these borrows can leave the function.
+// Require static storage on every exit, including explicit early returns.
+pub(super) fn returns_static_slice<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &hir::Body<'tcx>,
+    output: Ty<'tcx>,
+) -> bool {
+    use hir::def::DefKind;
+    if !matches!(output.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()) {
+        return false;
+    }
+    let check = tcx.typeck(body.id().hir_id.owner.def_id);
+    let mut found = false;
+    for id in result_exits(body.value) {
+        let expr = tcx.hir_expect_expr(id);
+        // result_exits includes both the control flow and its individual tails.
+        match expr.kind {
+            E::Block(_, None) | E::If(..) | E::DropTemps(_) | E::Use(..) | E::Ret(_) => continue,
+            E::Match(_, _, source) if !matches!(source, MatchSource::TryDesugar(_)) => continue,
+            _ if check.expr_ty(expr).is_never() => continue,
+            _ => (),
+        }
+        let source = expr.peel_borrows();
+        let is_static = match source.kind {
+            E::Array(_) | E::Repeat(..) => true,
+            E::Lit(lit) => matches!(lit.node, LitKind::ByteStr(..)),
+            E::Path(ref path) => matches!(
+                check.qpath_res(path, source.hir_id),
+                Res::Def(DefKind::Const | DefKind::Static { .. }, id) if !tcx.is_mutable_static(id)
+            ),
+            _ => false,
+        };
+        if !is_static {
+            return false;
+        }
+        found = true;
+    }
+    found
+}
+
 fn block(lines: &[String]) -> String {
     format!("{{\n    {}\n}}", lines.join("\n").replace('\n', "\n    "))
 }
@@ -5938,10 +5979,25 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         } else {
             false
         };
-        if self.program.functions[&self.key].snapshot_text
-            && !self.check.expr_ty(expr).is_never()
-            && !option_none
-        {
+        let function = &self.program.functions[&self.key];
+        if function.snapshot_text && !self.check.expr_ty(expr).is_never() && !option_none {
+            if function.snapshot_borrows
+                && let ty::Ref(_, inner, hir::Mutability::Not) =
+                    self.check.expr_ty_adjusted(expr).kind()
+                && let ty::Slice(element) = inner.kind()
+            {
+                // A literal can initialize the owned Vec directly. Cloning a
+                // typed slice, however, only clones the view in Blood.
+                if matches!(expr.peel_borrows().kind, E::Array(_)) {
+                    return Ok(result);
+                }
+                let name = self.unique_local(format!("baSlice{}", expr.hir_id.local_id.as_u32()));
+                let item = self.program.types.snapshot_type(*element)?;
+                return Ok(block(&[
+                    format!("let {name}: [{item}] = {result}"),
+                    format!("{name}.to_vec()"),
+                ]));
+            }
             return Ok(format!("({result}).clone()"));
         }
         Ok(result)
