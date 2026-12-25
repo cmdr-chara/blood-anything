@@ -62,7 +62,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, id) =
                     self.check.qpath_res(path, expr.hir_id) =>
             {
-                self.associated_scalar(id, expr)
+                self.associated_constant(id, expr)
             }
             E::Lit(lit) if let LitKind::Int(n, _) = lit.node => {
                 let n = n.get();

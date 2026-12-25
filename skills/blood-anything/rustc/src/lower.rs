@@ -5497,7 +5497,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         }
                         match scalar_default(ty) {
                             Some(value) => value.into(),
-                            None => match self.scalar_struct(ty, None) {
+                            None => match self.scalar_struct(ty) {
                                 Ok(value) => value,
                                 Err(error) => match self.plain_default(ty) {
                                     // rustc definite-initialization analysis
@@ -5994,15 +5994,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     Ok(format!("{name} {{}}"))
                 }
             }
-            Res::Def(hir::def::DefKind::AssocConst, id)
-                if self.check.node_args(e.hir_id).has_non_region_param()
-                    || self.check.expr_ty(e).is_primitive() =>
-            {
-                self.associated_scalar(id, e)
-            }
-            Res::Def(hir::def::DefKind::Const | hir::def::DefKind::AssocConst, id) => {
-                self.constant(self.resolve(id, e.hir_id))
-            }
+            Res::Def(hir::def::DefKind::AssocConst, id) => self.associated_constant(id, e),
+            Res::Def(hir::def::DefKind::Const, id) => self.constant(id),
             Res::Def(hir::def::DefKind::Static { .. }, id) => self.constant(id),
             Res::Def(hir::def::DefKind::ConstParam, id) => self.const_param(id),
             Res::Def(_, id) => Err(format!("value {}", self.tcx.def_path_str(id))),
