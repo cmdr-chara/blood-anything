@@ -7,3 +7,8 @@ image::imageops::replace	replace
 image::imageops::tile	tile
 image::images::generic_image::GenericImage::copy_within	copy_within_2
 image::codecs::png::PngDecoder::<R>::color_type_info	codecs__png__PngDecoder_R__color_type_info
+image::imageops::sample::sample_nearest	sample_nearest
+image::imageops::sample::interpolate_nearest	interpolate_nearest
+image::math::rect::Rect::from_image_at	math__rect__Rect_from_image_at
+image::math::rect::Rect::shrink_to_bounds_of	math__rect__Rect_shrink_to_bounds_of
+traits::Lerp::lerp	lerp

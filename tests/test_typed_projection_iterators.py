@@ -179,6 +179,77 @@ pub fn unary_tuple<I: Iterator>(mut iter: I) -> Option<(I::Item,)> {
             )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
 
+
+    def test_std_fuse_wraps_and_forwards_iterator_state_differentially(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "fuse.rs"
+            source.write_text(r"""
+use std::iter::Fuse;
+
+#[derive(Clone, Copy)]
+pub struct Counter { pub left: usize, pub value: u64 }
+impl Counter {
+    pub fn new(left: usize) -> Self { Self { left, value: 10 } }
+}
+impl Iterator for Counter {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.left == 0 {
+            None
+        } else {
+            self.left -= 1;
+            self.value += 1;
+            Some(self.value)
+        }
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (self.left, Some(self.left))
+    }
+}
+
+pub struct FuseWrap<I: Iterator> { pub iter: Fuse<I> }
+impl<I: Iterator> Iterator for FuseWrap<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<Self::Item> { self.iter.next() }
+    fn size_hint(&self) -> (usize, Option<usize>) { self.iter.size_hint() }
+}
+
+pub fn fuse_new<I: Iterator>(iter: I) -> FuseWrap<I> {
+    FuseWrap { iter: iter.fuse() }
+}
+
+pub fn fuse_values_n(left: u64) -> u64 {
+    let mut f = fuse_new(Counter::new((left % 3 + 1) as usize));
+    let a = f.next().unwrap_or(0);
+    let hint = f.size_hint().0 as u64;
+    let b = f.next().unwrap_or(0);
+    a * 100 + b * 10 + hint
+}
+""")
+            port = root / "port"
+            result = subprocess.run(
+                [*CLI, source, port, "--verify", "--edges", "--count", "10"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in report["functions"]}
+            for name in [
+                "FuseWrap_I__next",
+                "FuseWrap_I__size_hint",
+                "fuse_new",
+                "fuse_values_n",
+            ]:
+                self.assertIsNone(functions[name]["todo"], name)
+            self.assertEqual(report["verified_symbols"], ["fuse_values_n"])
+            self.assertEqual(report["verified_samples"], 10)
+            check = subprocess.run(
+                ["blood", "check"], cwd=port, capture_output=True, text=True
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+
     def test_user_std_clone_path_is_not_the_lang_clone_trait(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

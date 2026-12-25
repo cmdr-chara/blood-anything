@@ -245,7 +245,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let n = recv.hir_id.local_id.as_u32();
                 let parts = self.unique_local(format!("baParts{n}"));
                 let by = self.text_pattern(by)?.ok_or("split pattern")?;
-                self.program.types.helpers.borrow_mut().insert("baSplit");
+                self.program
+                    .types
+                    .helpers
+                    .borrow_mut()
+                    .insert("baSplit".to_owned());
                 let mut text = self.expr(recv)?;
                 if !self.steady_text(recv) {
                     let copy = self.unique_local(format!("baPartsText{n}"));
@@ -278,7 +282,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             None => format!("{helper}({text})"),
         };
-        self.program.types.helpers.borrow_mut().insert(helper);
+        self.program
+            .types
+            .helpers
+            .borrow_mut()
+            .insert(helper.to_owned());
         setup.push(format!("let {parts} = {call}"));
         Ok(Some(parts))
     }

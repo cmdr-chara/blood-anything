@@ -1,0 +1,29 @@
+@derive(Copy)
+struct IoReadSink { hash: u64, calls: u64 }
+
+impl BaTrait_alloc_io_Read for IoReadSink {
+    fn bytes(move arg0: Self) -> Ext_alloc__io__Bytes<Self> {
+        Ext_alloc__io__Bytes<Self> { inner: arg0 }
+    }
+}
+
+test "JSON IoRead constructors preserve initial state" {
+    let reader = IoReadSink { hash: 7, calls: 3 }
+    let io = read__IoRead_R__new<IoReadSink>(move reader)
+    assert io.ch.is_none()
+    assert io.iter.line == 1
+    assert io.iter.col == 0
+    assert io.iter.start_of_line == 0
+    assert io.iter.iter.inner.hash == 7
+    assert io.iter.iter.inner.calls == 3
+
+    let reader2 = IoReadSink { hash: 9, calls: 4 }
+    let de = de__Deserializer_read__IoRead_R___from_reader<IoReadSink>(move reader2)
+    assert de.read.ch.is_none()
+    assert de.read.iter.line == 1
+    assert de.read.iter.col == 0
+    assert de.read.iter.iter.inner.hash == 9
+    assert de.read.iter.iter.inner.calls == 4
+    assert de.scratch.len() == 0
+    assert de.remaining_depth == 128
+}

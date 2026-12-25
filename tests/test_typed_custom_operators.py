@@ -113,12 +113,20 @@ impl std::ops::Index<usize> for Pair {
         if index == 0 { &self.0 } else { &self.1 }
     }
 }
+pub fn read_wrapped(n: i32) -> i32 {
+    let small = ((n % 50) + 50) % 50;
+    let pair = Pair(small, small + 1);
+    read(&pair, small % 2)
+}
 """)
         output = self.root / "index_port"
-        subprocess.run([*CLI, source, output], check=True)
+        subprocess.run([*CLI, source, output, "--verify", "--edges"], check=True)
         report = json.loads((output / "translation.json").read_text())
         items = {item["name"]: item for item in report["functions"]}
-        self.assertEqual(items["read"]["todo"], "overloaded index")
+        self.assertIsNone(items["read"]["todo"])
+        self.assertIsNone(items["Pair_index"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["read_wrapped"])
+        self.assertEqual(report["verified_samples"], 32)
 
 
 if __name__ == "__main__":

@@ -19,9 +19,13 @@ def main():
     args = parser.parse_args()
 
     data = json.loads(args.translation.read_text())
-    functions = data["functions"] + data.get("instances", [])
+    entries = [
+        entry
+        for section in ("functions", "instances", "derived")
+        for entry in data.get(section, [])
+    ]
     calls = {}
-    for entry in functions:
+    for entry in entries:
         calls.setdefault(entry["name"], [])
         for callee in entry.get("calls", []):
             if callee not in calls[entry["name"]]:

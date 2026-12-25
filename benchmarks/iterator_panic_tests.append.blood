@@ -5,23 +5,12 @@ impl baport.BaTrait_std_clone_Clone for HugeCountProbe {
 }
 
 impl baport.BaTrait_std_iter_Iterator<i32> for HugeCountProbe {
-    fn cycle(move arg0: Self) -> Ext_std__iter__Cycle<HugeCountProbe> {
-        Ext_std__iter__Cycle<HugeCountProbe> { orig: arg0, iter: arg0 }
-    }
-    fn enumerate(move arg0: Self) -> Ext_std__iter__Enumerate<HugeCountProbe> {
-        Ext_std__iter__Enumerate<HugeCountProbe> { iter: move arg0, count: 0u64 }
-    }
-    fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<HugeCountProbe> {
-        Ext_std__iter__Fuse<HugeCountProbe> { iter: Option<HugeCountProbe>.Some(move arg0) }
-    }
-    fn skip(move arg0: Self, arg1: u64) -> Ext_std__iter__Skip<HugeCountProbe> {
-        Ext_std__iter__Skip<HugeCountProbe> { iter: move arg0, n: arg1 }
-    }
-    fn take(move arg0: Self, arg1: u64) -> Ext_std__iter__Take<HugeCountProbe> {
-        Ext_std__iter__Take<HugeCountProbe> { iter: move arg0, n: arg1 }
-    }
     fn count(move arg0: Self) -> u64 { 18446744073709551615u64 }
     fn item_clone(arg0: i32) -> i32 { arg0 }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> {
+        let out: Vec<i32> = []
+        out
+    }
     fn next(mut arg0: Self) -> Option<i32> { Option<i32>.None }
     fn nth(mut arg0: Self, arg1: u64) -> Option<i32> { Option<i32>.None }
     fn size_hint(arg0: Self) -> (u64, Option<u64>) {
@@ -32,4 +21,9 @@ impl baport.BaTrait_std_iter_Iterator<i32> for HugeCountProbe {
 test "tuple count overflow" {
     let tc = baport.adaptors__Tuple2Combination_I__from<i32, HugeCountProbe>(move HugeCountProbe {  })
     assert baport.adaptors__Tuple2Combination_I__count<HugeCountProbe, i32>(move tc) == 0u64
+}
+
+test "inclusive range index start zero end max panics" {
+    let indexed = baport.std__ops__RangeInclusive_usize__index<i32, HugeCountProbe>(baport.Ext_std__ops__RangeInclusive<u64> { start: 0, end: 18446744073709551615u64, exhausted: false }, move HugeCountProbe {  })
+    assert indexed.n == 0
 }

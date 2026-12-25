@@ -273,7 +273,11 @@ mod free_constructor_private_probe {
     impl Probe { fn new() -> Self { Self { at: 0 } } }
     impl Iterator for Probe {
         type Item = i32;
-        fn next(&mut self) -> Option<i32> { None }
+        fn next(&mut self) -> Option<i32> {
+            if self.at >= 2 { return None; }
+            self.at += 1;
+            Some(self.at)
+        }
     }
 
     #[test]
@@ -281,6 +285,14 @@ mod free_constructor_private_probe {
         let pb = put_back(Probe::new());
         assert!(pb.top.is_none());
         assert_eq!(pb.iter.at, 0);
+
+        let mut pb = put_back(Probe::new());
+        assert_eq!(pb.put_back(9), None);
+        let (top, mut iter) = pb.into_parts();
+        assert_eq!(top, Some(9));
+        assert_eq!(iter.next(), Some(1));
+        assert_eq!(iter.next(), Some(2));
+        assert_eq!(iter.next(), None);
     }
 }
 RS
@@ -305,6 +317,149 @@ mod put_back_n_constructor_private_probe {
     }
 }
 RS
+
+cat >> "$probe/itertools-private-src/tuple_impl.rs" <<'RS'
+
+#[cfg(test)]
+mod cycle_clone_private_probe {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static CLONES: AtomicUsize = AtomicUsize::new(0);
+
+    #[derive(Debug)]
+    struct CloneProbe { at: i32 }
+    impl CloneProbe { fn new() -> Self { Self { at: 0 } } }
+    impl Clone for CloneProbe {
+        fn clone(&self) -> Self {
+            CLONES.fetch_add(1, Ordering::SeqCst);
+            Self { at: self.at }
+        }
+    }
+    impl Iterator for CloneProbe {
+        type Item = i32;
+        fn next(&mut self) -> Option<i32> {
+            if self.at < 4 {
+                let out = self.at;
+                self.at += 1;
+                Some(out)
+            } else {
+                None
+            }
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            let left = (4 - self.at) as usize;
+            (left, Some(left))
+        }
+    }
+    impl ExactSizeIterator for CloneProbe {}
+
+    #[test]
+    fn cycle_clones_exactly_once_and_moves_the_original() {
+        let circular = crate::tuple_impl::circular_tuple_windows::<_, (i32, i32)>(CloneProbe::new());
+        assert_eq!(CLONES.load(Ordering::SeqCst), 1);
+        drop(circular);
+    }
+}
+RS
+
+cat >> "$probe/itertools-private-src/exactly_one_err.rs" <<'RS'
+
+#[cfg(test)]
+mod exactly_one_error_private_probe {
+    use super::ExactlyOneError;
+    use either::Either;
+
+    #[test]
+    fn manual_state_lengths_and_count() {
+        let left = ExactlyOneError::new(Some(Either::Left([10, 11])), 0..4);
+        assert_eq!(left.additional_len(), 2);
+        assert_eq!(left.size_hint(), (6, Some(6)));
+        assert_eq!(left.count(), 6);
+
+        let right = ExactlyOneError::new(Some(Either::Right(10)), 0..4);
+        assert_eq!(right.additional_len(), 1);
+        assert_eq!(right.count(), 5);
+
+        let empty = ExactlyOneError::new(None, 0..4);
+        assert_eq!(empty.additional_len(), 0);
+        assert_eq!(empty.count(), 4);
+    }
+}
+RS
+
+cat >> "$probe/itertools-private-src/groupbylazy.rs" <<'RS'
+
+#[cfg(test)]
+mod group_inner_private_probe {
+    use super::GroupInner;
+
+    struct Probe { at: i32 }
+    impl Probe { fn new() -> Self { Self { at: 0 } } }
+    impl Iterator for Probe {
+        type Item = i32;
+        fn next(&mut self) -> Option<i32> {
+            if self.at >= 2 { return None; }
+            self.at += 1;
+            Some(self.at)
+        }
+    }
+
+    fn key(x: &i32) -> i32 { *x }
+
+    fn make() -> GroupInner<i32, Probe, fn(&i32) -> i32> {
+        GroupInner {
+            key,
+            iter: Probe::new(),
+            current_key: None::<i32>,
+            current_elt: None::<i32>,
+            done: false,
+            top_group: 0,
+            oldest_buffered_group: 0,
+            bottom_group: 0,
+            buffer: Vec::new(),
+            dropped_group: usize::MAX,
+        }
+    }
+
+    #[test]
+    fn next_element_sets_done() {
+        let mut inner = make();
+        assert_eq!(inner.next_element(), Some(1));
+        assert!(!inner.done);
+        assert_eq!(inner.next_element(), Some(2));
+        assert!(!inner.done);
+        assert_eq!(inner.next_element(), None);
+        assert!(inner.done);
+    }
+
+    #[test]
+    fn push_next_group_fills_gaps() {
+        let mut inner = make();
+        inner.push_next_group(vec![1, 2]);
+        assert_eq!(inner.buffer.len(), 1);
+        assert_eq!(inner.bottom_group, 0);
+        assert_eq!(inner.oldest_buffered_group, 0);
+        assert_eq!(inner.buffer[0].as_slice(), &[1, 2]);
+
+        let mut gaps = make();
+        gaps.top_group = 2;
+        gaps.push_next_group(vec![3]);
+        assert_eq!(gaps.buffer.len(), 1);
+        assert_eq!(gaps.bottom_group, 2);
+        assert_eq!(gaps.oldest_buffered_group, 2);
+        assert_eq!(gaps.buffer[0].as_slice(), &[3]);
+
+        let mut nonempty = make();
+        nonempty.top_group = 2;
+        nonempty.buffer.push(vec![9].into_iter());
+        nonempty.push_next_group(vec![4]);
+        assert_eq!(nonempty.buffer.len(), 3);
+        assert_eq!(nonempty.buffer[0].as_slice(), &[9]);
+        assert_eq!(nonempty.buffer[1].as_slice(), &[]);
+        assert_eq!(nonempty.buffer[2].as_slice(), &[4]);
+    }
+}
+RS
+
 cat >> "$probe/itertools-private-src/intersperse.rs" <<'RS'
 
 #[cfg(test)]
@@ -354,6 +509,158 @@ mod flatten_ok_constructor_private_probe {
     }
 }
 RS
+cat >> "$probe/itertools-private-src/groupbylazy.rs" <<'RS'
+
+#[cfg(test)]
+mod drop_group_private_probe {
+    use super::GroupInner;
+
+    #[test]
+    fn drop_group_private_probe_keeps_maximum() {
+        let mut inner = GroupInner {
+            key: |_x: &i32| 0i32,
+            iter: 0i32..0i32,
+            current_key: None::<i32>,
+            current_elt: None::<i32>,
+            done: false,
+            top_group: 0,
+            oldest_buffered_group: 0,
+            bottom_group: 0,
+            buffer: Vec::new(),
+            dropped_group: !0,
+        };
+        inner.drop_group(3);
+        assert_eq!(inner.dropped_group, 3);
+        inner.drop_group(2);
+        assert_eq!(inner.dropped_group, 3);
+        inner.drop_group(5);
+        assert_eq!(inner.dropped_group, 5);
+    }
+}
+RS
+cat >> "$probe/itertools-private-src/lazy_buffer.rs" <<'RS'
+
+#[cfg(test)]
+mod fuse_private_probe {
+    use super::LazyBuffer;
+
+    #[derive(Clone, Copy, Debug)]
+    struct UnfusedProbe { calls: usize }
+    impl Iterator for UnfusedProbe {
+        type Item = i32;
+        fn next(&mut self) -> Option<Self::Item> {
+            self.calls += 1;
+            if self.calls == 1 { None } else if self.calls <= 5 { Some(70 + self.calls as i32) } else { None }
+        }
+    }
+
+    #[test]
+    fn fuse_private_probe_keeps_inner_exhausted() {
+        let mut lazy = LazyBuffer::new(UnfusedProbe { calls: 0 });
+        assert_eq!(lazy.len(), 0);
+        assert!(!lazy.get_next());
+        assert!(!lazy.get_next());
+        assert_eq!(lazy.len(), 0);
+    }
+
+    #[test]
+    fn lazy_buffer_private_probe_len_and_size_hint() {
+        let mut lazy = LazyBuffer::new(0..4);
+        assert_eq!(lazy.len(), 0);
+        assert_eq!(lazy.size_hint(), (4, Some(4)));
+        assert!(lazy.get_next());
+        assert_eq!(lazy.len(), 1);
+        assert_eq!(lazy.size_hint(), (4, Some(4)));
+    }
+}
+RS
+cat >> "$probe/itertools-private-src/lib.rs" <<'RS'
+
+#[cfg(test)]
+mod nested_constructor_private_probe {
+    use crate::Itertools;
+    use crate::adaptors::positions;
+    use crate::flatten_ok::flatten_ok;
+    use crate::pad_tail::pad_using;
+    use crate::tuple_impl::{circular_tuple_windows, tuples};
+    use crate::zip_longest::zip_longest;
+
+    #[test]
+    fn nested_constructor_private_probe_states_and_iteration() {
+        let pos = positions(0..4, |x| x % 2 == 0);
+        assert_eq!(pos.collect::<Vec<_>>(), vec![0, 2]);
+
+        let flat = flatten_ok(std::iter::once(Ok::<_, bool>(vec![1, 2])));
+        assert_eq!(flat.collect::<Vec<_>>(), vec![Ok(1), Ok(2)]);
+
+        let padded = pad_using(0..2, 4, |i| i as i32 + 10);
+        assert_eq!(padded.collect::<Vec<_>>(), vec![0, 1, 12, 13]);
+
+        let longest = zip_longest(0..2, 10..14);
+        assert_eq!(
+            longest.collect::<Vec<_>>(),
+            vec![
+                crate::EitherOrBoth::Both(0, 10),
+                crate::EitherOrBoth::Both(1, 11),
+                crate::EitherOrBoth::Right(12),
+                crate::EitherOrBoth::Right(13),
+            ]
+        );
+
+        let tuple_source = tuples::<_, (i32, i32)>(0..4);
+        assert_eq!(tuple_source.collect::<Vec<_>>(), vec![(0, 1), (2, 3)]);
+        let circular = circular_tuple_windows::<_, (i32, i32)>(0..4);
+        assert_eq!(circular.collect::<Vec<_>>(), vec![(0, 1), (1, 2), (2, 3), (3, 0)]);
+    }
+}
+RS
+cat >> "$probe/itertools-private-src/adaptors/mod.rs" <<'RS'
+
+#[cfg(test)]
+mod fused_constructor_private_probe {
+    use super::{Tuple2Combination, Tuple3Combination, Tuple4Combination, Tuple5Combination, Tuple6Combination, Tuple7Combination, Tuple8Combination, Tuple9Combination, Tuple10Combination, Tuple11Combination, Tuple12Combination};
+    use std::iter::Fuse;
+
+    #[derive(Clone, Copy, Debug)]
+    struct ConstructorProbe { at: i32, limit: i32 }
+    impl ConstructorProbe { fn new() -> Self { Self { at: 0, limit: 4 } } }
+    impl Iterator for ConstructorProbe {
+        type Item = i32;
+        fn next(&mut self) -> Option<i32> {
+            if self.at >= self.limit { return None; }
+            self.at += 1;
+            Some(self.at)
+        }
+        fn count(self) -> usize { (self.limit - self.at) as usize }
+    }
+
+    #[test]
+    fn fused_constructor_private_probe_counts() {
+        let combo2 = <Tuple2Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo2.count(), 6);
+        let combo3 = <Tuple3Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo3.count(), 4);
+        let combo4 = <Tuple4Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo4.count(), 1);
+        let combo5 = <Tuple5Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo5.count(), 0);
+        let combo6 = <Tuple6Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo6.count(), 0);
+        let combo7 = <Tuple7Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo7.count(), 0);
+        let combo8 = <Tuple8Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo8.count(), 0);
+        let combo9 = <Tuple9Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo9.count(), 0);
+        let combo10 = <Tuple10Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo10.count(), 0);
+        let combo11 = <Tuple11Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo11.count(), 0);
+        let combo12 = <Tuple12Combination<Fuse<ConstructorProbe>> as From<ConstructorProbe>>::from(ConstructorProbe::new());
+        assert_eq!(combo12.count(), 0);
+    }
+}
+RS
 either_rlib=$(find "$probe/target/debug" -name 'libeither-*.rlib' | head -n 1)
 rustc --edition 2021 --test "$probe/itertools-private-src/lib.rs" \
     --extern either="$either_rlib" \
@@ -372,12 +679,15 @@ mkdir -p "$probe/panicpackage"
 cp "$package/port.blood" "$probe/panicpackage/port.blood"
 cp "$package/package.blood" "$probe/panicpackage/package.blood"
 cat benchmarks/iterator_panic_tests.append.blood >> "$probe/panicpackage/port.blood"
-set +e
-(cd "$probe/panicpackage" && blood test 'tuple count overflow' --engine native) > "$probe/tuple-panic.out" 2>&1
-panic_status=$?
-set -e
-if [ "$panic_status" -eq 0 ]; then
-    echo "tuple count overflow did not trap" >&2
-    exit 1
-fi
-grep -q 'blood trap:' "$probe/tuple-panic.out"
+for panic_test in 'tuple count overflow' 'inclusive range index start zero end max panics'; do
+    panic_log="$probe/panic-$(printf '%s' "$panic_test" | tr ' ' '-').out"
+    set +e
+    (cd "$probe/panicpackage" && blood test "$panic_test" --engine native) > "$panic_log" 2>&1
+    panic_status=$?
+    set -e
+    if [ "$panic_status" -eq 0 ]; then
+        echo "$panic_test did not trap" >&2
+        exit 1
+    fi
+    grep -q 'blood trap:' "$panic_log"
+done

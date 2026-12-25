@@ -29,3 +29,10 @@ put_back_n_impl::put_back_n	put_back_n
 free::intersperse	intersperse
 flatten_ok::flatten_ok	flatten_ok
 Itertools::flatten_ok	flatten_ok_2
+Itertools::cartesian_product	cartesian_product_2
+adaptors::PutBack::<I>::into_parts	adaptors__PutBack_I__into_parts
+either_or_both::EitherOrBoth::<A, B>::left_and_right	either_or_both__EitherOrBoth_A__B__left_and_right
+free::sorted	sorted
+free::sorted_unstable	sorted_unstable
+groupbylazy::GroupInner::<K, I, F>::next_element	groupbylazy__GroupInner_K__I__F__next_element
+groupbylazy::GroupInner::<K, I, F>::push_next_group	groupbylazy__GroupInner_K__I__F__push_next_group

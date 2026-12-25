@@ -680,6 +680,8 @@ pub fn rust() {
     println!("    assert match mean<i32>([1, 2]) {{ .Some(v) => v == 1, .None => false }}");
     println!("}}");
     rust_stdmethod_bodies();
+    rust_deque_sort_bodies();
+    rust_private_order_bodies();
 }
 
 pub fn rust_stdmethod_bodies() {
@@ -910,9 +912,6 @@ fn blood_debug_nested(values: &[Vec<usize>]) -> String {
 }
 
 pub fn itertools() {
-    for ty in ["u8", "u16", "u32", "u64", "i32"] {
-        println!("impl BaTrait_std_clone_Clone for {ty} {{ fn clone_op(arg0: Self) -> Self {{ arg0 }} }}");
-    }
     use crate::typed_external::merge_original::{MergeLte, OrderingOrBool};
     println!("test \"missing merge lte ordering\" {{");
     for (case, (left, right)) in [(-3i32, -3i32), (-4, 7), (9, -2), (i32::MIN, i32::MAX)].into_iter().enumerate() {
@@ -1028,8 +1027,6 @@ pub fn itertools() {
     println!("impl BaTrait_std_clone_Clone for PairIter {{ fn clone_op(arg0: Self) -> Self {{ arg0 }} }}");
     println!("impl BaTrait_std_iter_IntoIterator<u32, PairIter> for PairIter {{");
     println!("    fn into_iter(move arg0: Self) -> PairIter {{ arg0 }}");
-    println!("    fn into_iter_enumerate(move arg0: PairIter) -> Ext_std__iter__Enumerate<PairIter> {{ Ext_std__iter__Enumerate<PairIter> {{ iter: arg0, count: 0 }} }}");
-    println!("    fn into_iter_fuse(move arg0: PairIter) -> Ext_std__iter__Fuse<PairIter> {{ Ext_std__iter__Fuse<PairIter> {{ iter: Option<PairIter>.Some(arg0) }} }}");
     println!("    fn into_iter_intersperse(move arg0: PairIter, move arg1: u32) -> IntersperseWith<PairIter, IntersperseElementSimple<u32>, u32> {{ IntersperseWith<PairIter, IntersperseElementSimple<u32>, u32> {{ peek: Option<Option<u32>>.None, iter: Ext_std__iter__Fuse<PairIter> {{ iter: Option<PairIter>.Some(arg0) }}, element: IntersperseElementSimple<u32> {{ field0: arg1 }} }} }}");
     println!("{}", "    fn into_iter_max(move arg0: PairIter) -> Option<u32> { if arg0.at >= 2 { .None } else if arg0.at == 1 { .Some(arg0.values[1]) } else { .Some(if arg0.values[0] >= arg0.values[1] { arg0.values[0] } else { arg0.values[1] }) } }");
     println!("{}", "    fn into_iter_min(move arg0: PairIter) -> Option<u32> { if arg0.at >= 2 { .None } else if arg0.at == 1 { .Some(arg0.values[1]) } else { .Some(if arg0.values[0] <= arg0.values[1] { arg0.values[0] } else { arg0.values[1] }) } }");
@@ -1037,12 +1034,11 @@ pub fn itertools() {
     println!("        if arg0.at >= 2 {{ Option<u32>.None }} else {{ let i = arg0.at\n        arg0.at += 1\n        Option<u32>.Some(arg0.values[i]) }}");
     println!("    }}");
     println!("    fn into_iter_rev(move arg0: PairIter) -> Ext_std__iter__Rev<PairIter> {{ Ext_std__iter__Rev<PairIter> {{ iter: arg0 }} }}");
+    println!("{}", "    fn into_iter_sorted(move arg0: PairIter) -> Vec<u32> { if arg0.at >= 2 { [] } else if arg0.at == 1 { [arg0.values[1]] } else if arg0.values[0] <= arg0.values[1] { [arg0.values[0], arg0.values[1]] } else { [arg0.values[1], arg0.values[0]] } }");
+    println!("{}", "    fn into_iter_sorted_unstable(move arg0: PairIter) -> Vec<u32> { if arg0.at >= 2 { [] } else if arg0.at == 1 { [arg0.values[1]] } else if arg0.values[0] <= arg0.values[1] { [arg0.values[0], arg0.values[1]] } else { [arg0.values[1], arg0.values[0]] } }");
     println!("}}");
     println!("impl BaTrait_std_iter_Iterator<u32> for PairIter {{");
     println!("    fn count(move arg0: Self) -> u64 {{ if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }} }}");
-    println!("    fn cycle(move arg0: Self) -> Ext_std__iter__Cycle<Self> {{ Ext_std__iter__Cycle<PairIter> {{ orig: arg0, iter: arg0 }} }}");
-    println!("    fn enumerate(move arg0: Self) -> Ext_std__iter__Enumerate<Self> {{ Ext_std__iter__Enumerate<PairIter> {{ iter: arg0, count: 0 }} }}");
-    println!("    fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<Self> {{ Ext_std__iter__Fuse<PairIter> {{ iter: Option<PairIter>.Some(arg0) }} }}");
     println!("    fn item_clone(arg0: u32) -> u32 {{ arg0 }}");
     println!("    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<u32> {{ if arg0.at >= 2 {{ [] }} else if arg0.at == 1 {{ [arg0.values[1]] }} else {{ [arg0.values[0], arg0.values[1]] }} }}");
     println!("    fn next(mut arg0: Self) -> Option<u32> {{");
@@ -1052,8 +1048,6 @@ pub fn itertools() {
     println!("        if arg0.at >= 2 {{ Option<u32>.None }} else if arg1 >= 2 - arg0.at {{ arg0.at = 2\n        Option<u32>.None }} else {{ arg0.at += arg1\n        let i = arg0.at\n        arg0.at += 1\n        Option<u32>.Some(arg0.values[i]) }}");
     println!("    }}");
     println!("    fn size_hint(arg0: Self) -> (u64, Option<u64>) {{ let remaining = if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }}\n        (remaining, Option<u64>.Some(remaining)) }}");
-    println!("    fn skip(move arg0: Self, arg1: u64) -> Ext_std__iter__Skip<Self> {{ Ext_std__iter__Skip<PairIter> {{ iter: arg0, n: arg1 }} }}");
-    println!("    fn take(move arg0: Self, arg1: u64) -> Ext_std__iter__Take<Self> {{ Ext_std__iter__Take<PairIter> {{ iter: arg0, n: arg1 }} }}");
     println!("}}");
     println!("impl BaTrait_Itertools<u32> for PairIter {{  }}");
     println!("test \"interleave and zip_eq constructors\" {{");
@@ -1491,13 +1485,19 @@ pub fn image() {
     println!("impl BaTrait_num_traits_ToPrimitive for f32 {{");
     println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0) }}");
     println!("}}");
-    for (ty, max, min) in [("u8", "255u8", "0u8"), ("u16", "65535u16", "0u16"), ("u32", "4294967295u32", "0u32"), ("u64", "18446744073709551615u64", "0u64")] {
+    for (ty, max, min, max_i32) in [
+        ("u8", "255u8", "0u8", 255i32),
+        ("u16", "65535u16", "0u16", 65535i32),
+        ("u32", "4294967295u32", "0u32", 2147483647i32),
+        ("u64", "18446744073709551615u64", "0u64", 2147483647i32),
+    ] {
         println!("impl BaTrait_num_traits_Bounded for {ty} {{");
         println!("    fn max_value() -> {ty} {{ {max} }}");
         println!("    fn min_value() -> {ty} {{ {min} }}");
         println!("}}");
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
         println!("    fn from_f64(arg0: f64) -> Option<{ty}> {{ if arg0 < 0.0f64 {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
+        println!("    fn from_i32(arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
         println!("}}");
         if ty != "u8" && ty != "u16" {
             println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0{ty} }} }}");
@@ -1510,6 +1510,7 @@ pub fn image() {
         } else {
             println!("    fn from_f64(arg0: f64) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
         }
+        println!("    fn from_i32(arg0: i32) -> Option<{ty}> {{ Option<{ty}>.Some(arg0.to_{ty}()) }}");
         println!("}}");
         println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0.0{ty} }} }}");
     }
@@ -3403,4 +3404,348 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
     println!("    assert match (try from_value<bool>(move Value.Null)) {{ .Ok(_) => false, .Err(e) => json_error_line(e) == {} && json_error_column(e) == {} && match e.value.err.code {{ .Message {{ field0: m }} => m == {:?}, _ => false }} }}", bool_error.line(), bool_error.column(), bool_error.to_string());
     println!("}}");
 
+}
+
+
+fn blood_f64(v: f64) -> String {
+    let s = format!("{v:?}");
+    if s.contains('.') || !s.chars().any(|c| c == 'e' || c == 'E') {
+        return s;
+    }
+    match s.find('e').or_else(|| s.find('E')) {
+        Some(pos) => format!("{}.0{}", &s[..pos], &s[pos..]),
+        None => s,
+    }
+}
+
+pub fn rust_deque_sort_bodies() {
+    use the_algorithms_rust::graph::{ford_fulkerson as ff_real, lee as lee_real};
+        use the_algorithms_rust::math::trapezoidal_integral as ti_real;
+    use the_algorithms_rust::string::generate_suffix_array_manber_myers as sa_real;
+
+    // lee: the crate's own three cases cover reachable, unreachable and
+    // source-equals-destination, plus the invalid-input -1 branches.
+    println!("test \"stdmethods lee bfs deque\" {{");
+    let mat_a: Vec<Vec<i32>> = vec![
+        vec![1, 0, 1, 1, 1],
+        vec![1, 0, 1, 0, 1],
+        vec![1, 1, 1, 0, 1],
+        vec![0, 0, 0, 0, 1],
+        vec![1, 1, 1, 0, 1],
+    ];
+    for (case, (mat, source, dest)) in [
+        (mat_a.clone(), (0usize, 0usize), (2usize, 1usize)),
+        (mat_a.clone(), (0usize, 0usize), (3usize, 4usize)),
+        (mat_a.clone(), (0usize, 0usize), (0usize, 0usize)),
+        (vec![vec![0i32, 1], vec![1, 1]], (0usize, 0usize), (1usize, 1usize)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let golden = lee_real(mat.clone(), source, dest);
+        let rows: Vec<String> = mat
+            .iter()
+            .map(|row| format!("[{}]", row.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")))
+            .collect();
+        println!(
+            "    assert lee([{}], ({}u64, {}u64), ({}u64, {}u64)) == {}i64",
+            rows.join(", "),
+            source.0,
+            source.1,
+            dest.0,
+            dest.1,
+            golden
+        );
+    }
+    println!("}}");
+
+    // ford_fulkerson: CLRS classic flow network plus the crate's small cases.
+    println!("test \"stdmethods ford fulkerson\" {{");
+    let clrs: Vec<Vec<usize>> = vec![
+        vec![0, 16, 13, 0, 0, 0],
+        vec![0, 0, 10, 12, 0, 0],
+        vec![0, 4, 0, 0, 14, 0],
+        vec![0, 0, 9, 0, 0, 20],
+        vec![0, 0, 0, 7, 0, 4],
+        vec![0, 0, 0, 0, 0, 0],
+    ];
+    for (case, (graph, source, sink)) in [
+        (clrs.clone(), 0usize, 5usize),
+        (
+            vec![
+                vec![0usize, 3, 0, 3, 0, 0],
+                vec![0, 0, 4, 0, 0, 0],
+                vec![0, 0, 0, 2, 8, 0],
+                vec![0, 0, 1, 0, 0, 3],
+                vec![0, 0, 0, 0, 0, 2],
+                vec![0, 0, 0, 0, 0, 0],
+            ],
+            0usize,
+            5usize,
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let golden = ff_real(&graph, source, sink);
+        let rows: Vec<String> = graph
+            .iter()
+            .map(|row| format!("[{}]", row.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")))
+            .collect();
+        println!("    let ff{case}: Vec<Vec<u64>> = [{}]", rows.join(", "));
+        match golden {
+            Ok(flow) => println!(
+                "    assert ford_fulkerson(ff{case}, {source}u64, {sink}u64)? == {flow}u64"
+            ),
+            Err(_) => println!(
+                "    assert match (try ford_fulkerson(ff{case}, {source}u64, {sink}u64)) {{ .Ok(_) => false, .Err(_) => true }}"
+            ),
+        }
+    }
+    println!("}}");
+
+    // find_median / interquartile_range: odd/even lengths, duplicates,
+    // negatives and the unordered NaN-adjacent inputs; the equality is exact
+    // because the comparison chains are pure arithmetic on copies.
+    println!("test \"stdmethods find median interquartile\" {{");
+    for (case, numbers) in [
+        vec![1.0f64, 2.0, 3.0, 4.0, 5.0],
+        vec![4.0f64, 1.0, 3.0, 2.0],
+        vec![2.0f64, 2.0, 2.0, 2.0],
+        vec![-1.5f64, 0.0, 1.5, 1e308, -1e308],
+        vec![7.0f64],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let lit = format!(
+            "[{}]",
+            numbers.iter().map(|v| blood_f64(*v)).collect::<Vec<_>>().join(", ")
+        );
+        if let Ok(golden) = std::panic::catch_unwind(|| iqr_original::find_median(&numbers).to_bits()) {
+            println!("    assert find_median({lit}).to_bits() == {golden}u64");
+        }
+        if let Ok(golden) = std::panic::catch_unwind(|| iqr_original::interquartile_range(&numbers).to_bits()) {
+            println!("    assert interquartile_range({lit}).to_bits() == {golden}u64");
+        }
+        let _ = case;
+    }
+    println!("}}");
+
+    // trapezoidal_integral: pure float arithmetic; compare bit for bit on
+    // several integrands and precision values.
+    println!("test \"stdmethods trapezoidal integral\" {{");
+    for (a, b, precision) in [(0.0f64, 1.0f64, 100u32), (0.0, 3.5, 1000), (-2.0, 2.0, 50)] {
+        for (label, f) in [
+            ("sq", (|x: f64| x * x) as fn(f64) -> f64),
+            ("id", (|x: f64| x) as fn(f64) -> f64),
+        ] {
+            let golden = ti_real(a, b, f, precision);
+            println!(
+                "    assert trapezoidal_integral({a:?}f64, {b:?}f64, {{ (x: f64) -> f64 => {} }}, {precision}u32).to_bits() == {}u64",
+                if label == "sq" { "x * x" } else { "x" },
+                golden.to_bits()
+            );
+        }
+    }
+    println!("}}");
+
+    // generate_suffix_array (manber-myers): repetitive, empty-ish and
+    // reverse-sorted inputs.
+    println!("test \"stdmethods suffix array\" {{");
+    for input in ["banana", "abracadabra", "aaaa", "dcba"] {
+        let golden = sa_real(input);
+        println!(
+            "    assert generate_suffix_array({input:?}) == [{}]",
+            golden.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")
+        );
+    }
+    println!("}}");
+
+    // Queue chain: the crate's own test sequence drives enqueue/dequeue/
+    // peek_front/peek_back/len/is_empty/drain/new/default through the public
+    // API. `move value` is copied at the call, so ints are exact.
+    println!("test \"stdmethods queue chain\" {{");
+    println!("    let q: Queue<u64> = data_structures__queue__Queue_T__new()");
+    println!("    assert data_structures__queue__Queue_T__is_empty(q)");
+    println!("    data_structures__queue__Queue_T__enqueue(mut q, 8u64)");
+    println!("    data_structures__queue__Queue_T__enqueue(mut q, 16u64)");
+    println!("    assert !data_structures__queue__Queue_T__is_empty(q)");
+    println!("    assert data_structures__queue__Queue_T__len(q) == 2u64");
+    println!("    assert match data_structures__queue__Queue_T__peek_front(q) {{ .Some(v) => v == 8u64, .None => false }}");
+    println!("    assert match data_structures__queue__Queue_T__peek_back(q) {{ .Some(v) => v == 16u64, .None => false }}");
+    println!("    assert match data_structures__queue__Queue_T__dequeue(mut q) {{ .Some(v) => v == 8u64, .None => false }}");
+    println!("    assert match data_structures__queue__Queue_T__dequeue(mut q) {{ .Some(v) => v == 16u64, .None => false }}");
+    println!("    assert match data_structures__queue__Queue_T__dequeue(mut q) {{ .Some(_) => false, .None => true }}");
+    println!("    data_structures__queue__Queue_T__enqueue(mut q, 1u64)");
+    println!("    data_structures__queue__Queue_T__drain(mut q)");
+    println!("    assert data_structures__queue__Queue_T__len(q) == 0u64");
+    println!("    let qd: Queue<u64> = data_structures__queue__Queue_T__default()");
+    println!("    assert data_structures__queue__Queue_T__is_empty(qd)");
+    println!("}}");
+
+    // Eulerian path solver: constructor plus degree initialization and the
+    // start-node/has-path predicates. The methods are private in the crate,
+    // so goldens come from the literal extraction in ep_original. Blood
+    // sequencing mirrors Rust: new, initialize_degrees (mutates in place),
+    // then the read-only predicates.
+    println!("test \"stdmethods eulerian solver\" {{");
+    for (case, adjacency) in [
+        vec![
+            vec![1usize, 2],
+            vec![0, 2],
+            vec![0, 1, 3],
+            vec![2, 4],
+            vec![3],
+        ],
+        vec![vec![1usize], vec![0, 2], vec![1, 3], vec![2]],
+        vec![vec![1usize, 2, 3], vec![0], vec![0], vec![0]],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows: Vec<String> = adjacency
+            .iter()
+            .map(|row| format!("[{}]", row.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(", ")))
+            .collect();
+        let lit = format!("[{}]", rows.join(", "));
+        let mut solver = ep_original::EulerianPathSolver::new(adjacency.clone());
+        solver.initialize_degrees();
+        let has_path = solver.has_eulerian_path();
+        let start_node = solver.get_start_node();
+        println!("    let ep{case}: EulerianPathSolver = graph__eulerian_path__EulerianPathSolver_new({lit})");
+        println!("    graph__eulerian_path__EulerianPathSolver_initialize_degrees(mut ep{case})");
+        println!("    assert graph__eulerian_path__EulerianPathSolver_has_eulerian_path(ep{case}) == {has_path}");
+        if has_path {
+            println!("    assert graph__eulerian_path__EulerianPathSolver_get_start_node(ep{case}) == {start_node}u64");
+        }
+    }
+    println!("}}");
+}
+
+type Partners = std::collections::HashMap<String, Option<String>>;
+
+fn blood_partner(value: &Option<String>) -> String {
+    match value {
+        Some(name) => format!("Option<str>.Some({name:?})"),
+        None => "Option<str>.None".into(),
+    }
+}
+
+fn blood_partner_checks(map: &str, golden: &Partners) {
+    let mut keys: Vec<_> = golden.keys().collect();
+    keys.sort();
+    println!("    assert {map}.len() == {}u64", golden.len());
+    for key in keys {
+        println!("    assert (try {map}.get({key:?})).ok() == Option<Option<str>>.Some({})", blood_partner(&golden[key]));
+    }
+}
+
+/// Bodies that only `sort_by`, a deque or a private caller reaches.
+pub fn rust_private_order_bodies() {
+    use self::{point_order_original as order, stable_matching_original as stable};
+    use std::collections::{HashMap, VecDeque};
+
+    println!("test \"private point orders\" {{");
+    let values = [-1.5f64, -0.0, 0.0, 2.0, 1e308];
+    for a in values {
+        for b in values {
+            println!("    assert f64_cmp({}, {}) is .{:?}", blood_f64(a), blood_f64(b), order::f64_cmp(&a, &b));
+            for c in values {
+                let (p, q) = (order::Point { x: a, y: b }, order::Point { x: b, y: c });
+                let args = format!(
+                    "Point {{ x: {}, y: {} }}, Point {{ x: {}, y: {} }}",
+                    blood_f64(a), blood_f64(b), blood_f64(b), blood_f64(c)
+                );
+                println!("    assert cmp_x({args}) is .{:?}", order::cmp_x(&p, &q));
+                println!("    assert point_min({args}) is .{:?}", order::point_min(&&p, &&q));
+            }
+        }
+    }
+    println!("}}");
+
+    println!("test \"private hash table constructors\" {{");
+    for name in ["new", "default"] {
+        struct Key;
+        impl PartialEq for Key { fn eq(&self, _: &Self) -> bool { true } }
+        impl hash_table_original::Hashable for Key { fn hash(&self) -> usize { 0 } }
+        let golden: hash_table_original::HashTable<Key, i32> = if name == "new" {
+            hash_table_original::HashTable::new()
+        } else {
+            Default::default()
+        };
+        println!("    let table_{name} = data_structures__hash_table__HashTable_K__V__{name}<i32, i32>()");
+        println!("    assert table_{name}.elements.len() == {}u64 && table_{name}.count == {}u64", golden.elements.len(), golden.count);
+        println!("    let filled_{name}: u64 = 0");
+        println!("    for bucket in table_{name}.elements {{ filled_{name} = filled_{name} + bucket.len() }}");
+        println!("    assert filled_{name} == {}u64", golden.elements.iter().map(|bucket| bucket.len()).sum::<usize>());
+    }
+    println!("}}");
+
+    println!("test \"private dinic bfs\" {{");
+    let graphs: [(usize, usize, usize, &[(usize, usize, i32)]); 4] = [
+        (1, 6, 6, &[(1, 2, 16), (1, 4, 13), (2, 3, 12), (3, 4, 9), (3, 6, 20), (4, 2, 4), (4, 5, 14), (5, 3, 7), (5, 6, 4)]),
+        (0, 3, 3, &[(0, 1, 5), (1, 2, 0), (2, 3, 7)]),
+        (0, 2, 2, &[(0, 1, 1), (1, 0, 1), (1, 2, 1)]),
+        (0, 1, 1, &[]),
+    ];
+    for (i, (source, sink, count, edges)) in graphs.into_iter().enumerate() {
+        let mut flow = dinic_original::DinicMaxFlow::<i32>::new(source, sink, count);
+        for &(a, b, capacity) in edges { flow.add_edge(a, b, capacity); }
+        // The caller marks the source before the search.
+        flow.level[source] = 1;
+        let list = |values: &[usize]| values.iter().map(|v| format!("{v}u64")).collect::<Vec<_>>().join(", ");
+        println!(
+            "    let flow{i} = DinicMaxFlow<i32> {{ level: [{}], last_edge: [{}], network_solved: false, source: {source}u64, sink: {sink}u64, num_edges: {}u64, num_vertices: {count}u64, adj: [{}], edges: [{}] }}",
+            list(&flow.level), list(&flow.last_edge), flow.num_edges,
+            flow.adj.iter().map(|row| format!("[{}]", list(row))).collect::<Vec<_>>().join(", "),
+            flow.edges.iter().map(|e| format!("FlowEdge<i32> {{ sink: {}u64, capacity: {}i32, flow: {}i32 }}", e.sink, e.capacity, e.flow)).collect::<Vec<_>>().join(", ")
+        );
+        let golden = flow.bfs();
+        println!("    assert graph__dinic_maxflow__DinicMaxFlow_T__bfs<i32>(mut flow{i}) == {golden}");
+        println!("    assert flow{i}.level == [{}]", list(&flow.level));
+    }
+    println!("}}");
+
+    let ranks = HashMap::from([("w".to_string(), HashMap::from([("a".to_string(), 0usize), ("b".to_string(), 1)]))]);
+    let preferences = HashMap::from([("a".to_string(), vec!["w".to_string()]), ("b".to_string(), vec!["w".to_string()])]);
+    println!("test \"private stable matching steps\" {{");
+    for (i, (man, partner)) in [("a", None), ("a", Some("b")), ("b", Some("a"))].into_iter().enumerate() {
+        for direct in [false, true] {
+            let id = format!("{i}{}", if direct { "e" } else { "p" });
+            let partner: Option<String> = partner.map(Into::into);
+            let mut free: VecDeque<String> = VecDeque::from(["z".to_string()]);
+            let mut current: Partners = HashMap::from([("w".to_string(), partner.clone())]);
+            let mut engaged: Partners = HashMap::from([("a".to_string(), None)]);
+            let mut next = HashMap::from([(man.to_string(), 0usize)]);
+            println!("    let free{id}: Vec<str> = [\"z\"]");
+            println!("    let current{id}: Map<str, Option<str>> = Map.new()");
+            println!("    current{id}.insert(\"w\", {})", blood_partner(&partner));
+            println!("    let engaged{id}: Map<str, Option<str>> = Map.new()");
+            println!("    engaged{id}.insert(\"a\", Option<str>.None)");
+            if direct {
+                stable::engage_man(man, "w", &mut free, &mut current, &mut engaged, partner.clone());
+                println!("    engage_man({man:?}, \"w\", mut free{id}, mut current{id}, mut engaged{id}, {})", blood_partner(&partner));
+            } else {
+                stable::process_proposal(man, &mut free, &mut current, &mut engaged, &mut next, &preferences, &ranks);
+                println!("    let next{id}: Map<str, u64> = Map.new()");
+                println!("    next{id}.insert({man:?}, 0u64)");
+                println!("    let preferences{id}: Map<str, Vec<str>> = Map.new()");
+                println!("    preferences{id}.insert(\"a\", [\"w\"])");
+                println!("    preferences{id}.insert(\"b\", [\"w\"])");
+                println!("    let rank{id}: Map<str, u64> = Map.new()");
+                println!("    rank{id}.insert(\"a\", 0u64)");
+                println!("    rank{id}.insert(\"b\", 1u64)");
+                println!("    let ranks{id}: Map<str, Map<str, u64>> = Map.new()");
+                println!("    ranks{id}.insert(\"w\", rank{id})");
+                println!("    process_proposal({man:?}, mut free{id}, mut current{id}, mut engaged{id}, mut next{id}, preferences{id}, ranks{id})");
+                println!("    assert (try next{id}.get({man:?})).ok() == Option<u64>.Some({}u64)", next[man]);
+            }
+            let names: Vec<_> = free.iter().map(|name| format!("{name:?}")).collect();
+            println!("    assert free{id} == [{}]", names.join(", "));
+            blood_partner_checks(&format!("current{id}"), &current);
+            blood_partner_checks(&format!("engaged{id}"), &engaged);
+        }
+    }
+    println!("}}");
 }

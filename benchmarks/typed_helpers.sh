@@ -173,6 +173,28 @@ cp benchmarks/typed_external.rs "$probe/src/"
   sed -n '9,23p' "$src/Rust/src/ciphers/trifid.rs" | sed 's/^type /pub type /'
   sed -n '/^fn prepare(/,/^}/p' "$src/Rust/src/ciphers/trifid.rs" | sed 's/^fn /pub fn /'
   echo '}'
+  echo 'pub mod ep_original {'
+  echo 'use std::collections::LinkedList;'
+  sed -n '28,152p' "$src/Rust/src/graph/eulerian_path.rs" | sed 's/^    fn /    pub fn /'
+  echo '}'
+  echo 'pub mod iqr_original {'
+  sed -n '1,44p' "$src/Rust/src/math/interquartile_range.rs"
+  echo '}'
+  echo 'pub mod point_order_original {'
+  echo 'use std::cmp::Ordering;'
+  echo 'pub struct Point { pub x: f64, pub y: f64 }'
+  sed -n '4,14p' "$src/Rust/src/geometry/closest_points.rs" | sed 's/^fn /pub fn /'
+  sed -n '4,11p' "$src/Rust/src/geometry/graham_scan.rs" | sed 's/^fn /pub fn /'
+  echo '}'
+  echo 'pub mod stable_matching_original {'
+  sed '/^#\[cfg(test)\]/,$d; s/^fn /pub fn /' "$src/Rust/src/greedy/stable_matching.rs"
+  echo '}'
+  echo 'pub mod hash_table_original {'
+  sed '/^#\[cfg(test)\]/,$d; s/^    elements:/    pub elements:/; s/^    count:/    pub count:/' "$src/Rust/src/data_structures/hash_table.rs"
+  echo '}'
+  echo 'pub mod dinic_original {'
+  sed '/^#\[cfg(test)\]/,$d; s/^    fn bfs/    pub fn bfs/; s/^    level:/    pub level:/' "$src/Rust/src/graph/dinic_maxflow.rs"
+  echo '}'
 } > "$probe/src/missing_rust.rs"
 cp benchmarks/typed_vectors.rs "$probe/src/"
 cp benchmarks/typed_errors.rs "$probe/src/"

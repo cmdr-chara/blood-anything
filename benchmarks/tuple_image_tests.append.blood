@@ -878,3 +878,68 @@ test "png color info Indexed Sixteen" {
         _ => assert false
     }
 }
+
+
+test "nearest sampling and rect shrinking" {
+    let img = base_image()
+    match baport.sample_nearest<Rgba<u8>, TestImage>(img, 0.25f32, 0.25f32) {
+        .Some(p) => assert p.field0[0] == 65u8 && p.field0[1] == 35u8 && p.field0[2] == 25u8,
+        .None => assert false,
+    }
+    match baport.sample_nearest<Rgba<u8>, TestImage>(img, 0.1f32, 0.9f32) {
+        .Some(p) => assert p.field0[0] == 156u8 && p.field0[1] == 84u8 && p.field0[2] == 60u8,
+        .None => assert false,
+    }
+    assert baport.sample_nearest<Rgba<u8>, TestImage>(img, (0.0f32 - 0.1f32), 0.5f32).is_none()
+    assert baport.sample_nearest<Rgba<u8>, TestImage>(img, 0.5f32, 1.1f32).is_none()
+
+    match baport.interpolate_nearest<Rgba<u8>, TestImage>(img, 1.49f32, 2.51f32) {
+        .Some(p) => assert p.field0[0] == 169u8 && p.field0[1] == 91u8 && p.field0[2] == 65u8,
+        .None => assert false,
+    }
+    match baport.interpolate_nearest<Rgba<u8>, TestImage>(img, 0.49f32, 0.49f32) {
+        .Some(p) => assert p.field0[0] == 0u8 && p.field0[1] == 0u8 && p.field0[2] == 0u8,
+        .None => assert false,
+    }
+    assert baport.interpolate_nearest<Rgba<u8>, TestImage>(img, 3.1f32, 0.0f32).is_none()
+    assert baport.interpolate_nearest<Rgba<u8>, TestImage>(img, 0.0f32, (0.0f32 - 0.1f32)).is_none()
+
+    let at = baport.math__rect__Rect_from_image_at<Rgba<u8>, TestImage>(img, 2u32, 1u32)
+    assert at.x == 2u32 && at.y == 1u32 && at.width == 4u32 && at.height == 4u32
+    let shrunk = baport.math__rect__Rect_shrink_to_bounds_of<Rgba<u8>, TestImage>(baport.Rect { x: 2u32, y: 3u32, width: 9u32, height: 8u32 }, img)
+    assert shrunk.x == 2u32 && shrunk.y == 3u32 && shrunk.width == 2u32 && shrunk.height == 1u32
+    let clamped = baport.math__rect__Rect_shrink_to_bounds_of<Rgba<u8>, TestImage>(baport.Rect { x: 9u32, y: 8u32, width: 4u32, height: 4u32 }, img)
+    assert clamped.x == 4u32 && clamped.y == 4u32 && clamped.width == 0u32 && clamped.height == 0u32
+}
+
+impl baport.BaTrait_traits_Lerp<f32> for u8 {
+    fn ratio_add(move arg0: f32, move arg1: f32) -> f32 { arg0 + arg1 }
+    fn ratio_from_Self(move arg0: u8) -> Option<f32> { Option<f32>.Some(arg0.to_f32()) }
+    fn ratio_from_Self_Ratio(move arg0: f32) -> Option<u8> {
+        if arg0 < 0.0f32 || arg0 > 255.0f32 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) }
+    }
+    fn ratio_from_i32(arg0: i32) -> Option<f32> { Option<f32>.Some(arg0.to_f32()) }
+    fn ratio_gt(arg0: f32, arg1: f32) -> bool { arg0 > arg1 }
+    fn ratio_lt(arg0: f32, arg1: f32) -> bool { arg0 < arg1 }
+    fn ratio_mul(move arg0: f32, move arg1: f32) -> f32 { arg0 * arg1 }
+    fn ratio_sub(move arg0: f32, move arg1: f32) -> f32 { arg0 - arg1 }
+}
+
+impl baport.BaTrait_num_traits_ToPrimitive for u8 {
+    fn to_f32(arg0: u8) -> Option<f32> { Option<f32>.Some(arg0.to_f32()) }
+}
+
+impl baport.BaTrait_num_traits_Bounded for u8 {
+    fn max_value() -> u8 { 255u8 }
+    fn min_value() -> u8 { 0u8 }
+}
+impl baport.BaTrait_num_traits_NumCast for u8 {
+    fn from_f64(arg0: f64) -> Option<u8> { if arg0 <= -1.0f64 || arg0 >= 256.0f64 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
+    fn from_i32(arg0: i32) -> Option<u8> { if arg0 < 0 || arg0 > 255 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
+}
+
+test "generic u8 lerp clamps like rust" {
+    assert baport.lerp<f32, u8>(10u8, 20u8, 0.5f32) == 15u8
+    assert baport.lerp<f32, u8>(10u8, 250u8, 2.0f32) == 255u8
+    assert baport.lerp<f32, u8>(20u8, 10u8, 2.0f32) == 0u8
+}

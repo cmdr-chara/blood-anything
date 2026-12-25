@@ -7,7 +7,7 @@ mod traits;
 mod wide;
 
 use crate::program::{Call, Effects, Key, Program, normalized_signature};
-use crate::types::{Code, dynamic, ident, result_parts, wide_int};
+use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
 use hir::intravisit;
 use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
@@ -20,7 +20,7 @@ use rustc_middle::ty::util::IntTypeExt;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_span::sym;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 pub use traits::Operation;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -132,6 +132,8 @@ pub struct Lower<'a, 'tcx> {
     pub request: Option<Key<'tcx>>,
     pub fatal: bool,
     pub storable: std::collections::BTreeSet<String>,
+    pub fused_iterator_params: RefCell<BTreeSet<u32>>,
+    pub blocked: Option<String>,
     prologues: Vec<String>,
     pattern_guards: RefCell<Vec<String>>,
     bindings: HashMap<hir::HirId, String>,
@@ -145,6 +147,8 @@ pub struct Lower<'a, 'tcx> {
     text_views: HashSet<String>,
     own_text_views: bool,
     writebacks: Vec<ActiveWriteback>,
+    loan_receivers: HashMap<hir::HirId, String>,
+    loan_claimed: bool,
     suppress_box_copy: bool,
     in_closure: bool,
     loop_depth: usize,
@@ -376,12 +380,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             text_views: HashSet::new(),
             own_text_views: false,
             writebacks: Vec::new(),
+            loan_receivers: HashMap::new(),
+            loan_claimed: false,
             suppress_box_copy: false,
             calls: Vec::new(),
             operations: Vec::new(),
             request: None,
             fatal: false,
             storable: Default::default(),
+            fused_iterator_params: RefCell::new(BTreeSet::new()),
+            blocked: None,
             prologues,
             pattern_guards: RefCell::new(Vec::new()),
             in_closure: false,
@@ -615,6 +623,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         expr: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<Option<String>, String> {
+        if let Some(place) = self.loan_receivers.get(&expr.hir_id) {
+            return Ok(Some(place.clone()));
+        }
         match expr.kind {
             E::Path(_) => {
                 let reference = self.check.expr_ty(expr).is_ref();
@@ -2897,6 +2908,89 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(format!("{name}({value})"))
     }
 
+    fn loan_writeback_place(
+        &self,
+        owner_place: &str,
+        loan: &crate::program::LoanProjection<'tcx>,
+        loan_name: &str,
+    ) -> String {
+        let payload = format!("({loan_name}[0]).clone()");
+        match &loan.kind {
+            crate::program::LoanProjectionKind::Whole => {
+                format!("{owner_place} = {payload}")
+            }
+            crate::program::LoanProjectionKind::Field(fields) => {
+                let mut place = owner_place.to_string();
+                for field in fields {
+                    place.push('.');
+                    place.push_str(field);
+                }
+                format!("{place} = {payload}")
+            }
+            crate::program::LoanProjectionKind::EnumVariant(variant) => {
+                format!("{owner_place} = .{variant}({payload})")
+            }
+        }
+    }
+
+    fn mutable_loan_match(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+    ) -> Result<
+        Option<(
+            crate::program::LoanProjection<'tcx>,
+            Option<hir::HirId>,
+            String,
+            String,
+        )>,
+        String,
+    > {
+        let mut extraction = head;
+        while let E::DropTemps(inner) | E::Use(inner, _) = extraction.kind {
+            extraction = inner;
+        }
+        let found = (|| match extraction.kind {
+            E::MethodCall(_, owner, _, _) => {
+                let id = self.check.type_dependent_def_id(extraction.hir_id)?;
+                let generic_args = self.check.node_args(extraction.hir_id);
+                let (target, types) = self.resolved(id, generic_args);
+                if !target.is_local() {
+                    return None;
+                }
+                let key = self.call_key(target, types).ok()?;
+                let loan = self.program.functions.get(&key)?.loan_projection.clone()?;
+                (loan.input == 0).then_some((loan, owner))
+            }
+            E::Call(fun, call_args) => {
+                let ty::FnDef(id, generic_args) = *self.check.expr_ty(fun).kind() else {
+                    return None;
+                };
+                let (target, types) = self.resolved(id, generic_args.skip_binder());
+                if !target.is_local() {
+                    return None;
+                }
+                let key = self.call_key(target, types).ok()?;
+                let loan = self.program.functions.get(&key)?.loan_projection.clone()?;
+                let owner = call_args.get(loan.input)?;
+                Some((loan, owner))
+            }
+            _ => None,
+        })();
+        let Some((loan, owner)) = found else {
+            return Ok(None);
+        };
+        self.loan_claimed = true;
+        let subject = self.value(head)?;
+        let mut setup = Vec::new();
+        let Some(owner_place) = self.exclusive_place(owner, &mut setup)? else {
+            return Err("mutable loan owner place".into());
+        };
+        if !setup.is_empty() {
+            return Err("computed mutable loan owner".into());
+        }
+        Ok(Some((loan, self.place_root(owner), owner_place, subject)))
+    }
+
     fn refmut_writeback(
         &self,
         head: &'tcx Expr<'tcx>,
@@ -3184,7 +3278,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         match pat.kind {
             PatKind::Wild => Ok(()),
             PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None)
-                if self.program.types.is_copy(ty) && !self.program.types.borrowed(ty) =>
+                if !self.program.types.borrowed(ty) =>
             {
                 let local = self.local_name(key);
                 lines.push(format!("let {local}: {} = {base}", self.ty(ty)?));
@@ -3209,6 +3303,37 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             _ => Err("destructuring binding".into()),
         }
+    }
+
+    fn pattern_moves_value(&self, pat: &'tcx Pat<'tcx>) -> bool {
+        let ty = self.check.pat_ty(pat);
+        match pat.kind {
+            PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, _, _, sub) => {
+                (!self.program.types.borrowed(ty) && !self.program.types.is_copy(ty))
+                    || sub.is_some_and(|sub| self.pattern_moves_value(sub))
+            }
+            PatKind::Struct(_, fields, _) => fields
+                .iter()
+                .any(|field| self.pattern_moves_value(field.pat)),
+            PatKind::TupleStruct(_, parts, _)
+            | PatKind::Tuple(parts, _)
+            | PatKind::Or(parts)
+            | PatKind::Slice(parts, _, _) => {
+                parts.iter().any(|part| self.pattern_moves_value(part))
+            }
+            PatKind::Ref(inner, _, _) | PatKind::Deref(inner) => self.pattern_moves_value(inner),
+            _ => false,
+        }
+    }
+
+    fn temporary_match_subject(&self, mut head: &'tcx Expr<'tcx>) -> bool {
+        while let E::DropTemps(inner) | E::Use(inner, _) = head.kind {
+            head = inner;
+        }
+        !matches!(
+            head.kind,
+            E::Path(_) | E::Field(..) | E::Index(..) | E::Unary(UnOp::Deref, _) | E::AddrOf(..)
+        )
     }
 
     fn float_literal(&self, pat: &Pat<'_>) -> bool {
@@ -4432,6 +4557,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     lines.push(line);
                 }
                 StmtKind::Expr(x) | StmtKind::Semi(x) => {
+                    // A discarded loan needs no writeback: the callee has
+                    // already changed the owner in place.
+                    let callee = match x.kind {
+                        E::MethodCall(..) => self.check.type_dependent_def_id(x.hir_id),
+                        E::Call(fun, _) => match self.check.expr_ty(fun).kind() {
+                            ty::FnDef(id, _) => Some(*id),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if callee.is_some_and(|id| {
+                        self.program
+                            .functions
+                            .get(&Key::original(id))
+                            .is_some_and(|function| function.loan_projection.is_some())
+                    }) {
+                        self.loan_claimed = true;
+                    }
                     let ty = self.check.expr_ty(x);
                     if result_parts(self.tcx, ty).is_some() {
                         return Err("discarded Result".into());
@@ -4485,6 +4628,71 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(block(&lines))
     }
 
+    fn mutable_loan_whole_return(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some(loan) = self.program.functions[&self.key].loan_projection.clone() else {
+            return Ok(None);
+        };
+        if !matches!(loan.kind, crate::program::LoanProjectionKind::Whole) {
+            return Ok(None);
+        }
+        let mut cursor = expr;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        let E::Path(ref path) = cursor.kind else {
+            return Err("mutable loan whole source".into());
+        };
+        let Res::Local(local) = self.check.qpath_res(path, cursor.hir_id) else {
+            return Err("mutable loan whole source".into());
+        };
+        let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+        let Some(param) = body.params.get(loan.input) else {
+            return Err("mutable loan whole source".into());
+        };
+        let PatKind::Binding(_, root, _, None) = param.pat.kind else {
+            return Err("mutable loan whole source".into());
+        };
+        if local != root {
+            return Err("mutable loan whole source".into());
+        }
+        let owner = self
+            .bindings
+            .get(&local)
+            .cloned()
+            .unwrap_or_else(|| self.local_name(local));
+        Ok(Some(format!("[({owner}).clone()]")))
+    }
+
+    pub fn mutable_loan_body(&mut self) -> Code {
+        let function = &self.program.functions[&self.key];
+        let loan = function
+            .loan_projection
+            .as_ref()
+            .ok_or("mutable loan projection")?;
+        let owner = function.params[loan.input].0.clone();
+        let payload_ty = self.ty(loan.payload)?;
+        match &loan.kind {
+            crate::program::LoanProjectionKind::Whole => Err("mutable loan whole body".into()),
+            crate::program::LoanProjectionKind::Field(fields) => {
+                let mut place = owner;
+                for field in fields {
+                    place.push('.');
+                    place.push_str(field);
+                }
+                Ok(block(&[format!("[({place}).clone()]")]))
+            }
+            crate::program::LoanProjectionKind::EnumVariant(variant) => {
+                let option = format!("Option<Vec<{payload_ty}>>");
+                Ok(block(&[format!(
+                    "match {owner} {{ .{variant} {{ field0: baLoanPayload }} => {option}.Some([(baLoanPayload).clone()]), _ => {option}.None }}"
+                )]))
+            }
+        }
+    }
+
     // Calls and method calls whose Rust result is a mutable unit reference
     // are represented as a one-element mutable slice. Only the call result
     // carries that representation; mutable reference parameters do not.
@@ -4529,6 +4737,49 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return None;
         };
         Some(*inner)
+    }
+
+    // An overloaded `IndexMut` place can still be exact when the translated
+    // method returns Blood's one-element mutable view. Bind the view once,
+    // then write element zero: this preserves the write-through connection.
+    fn overloaded_index_mut_place(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(String, String)>, String> {
+        let mut cursor = place;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        let E::Index(base, index, _) = cursor.kind else {
+            return Ok(None);
+        };
+        let Some(id) = self.check.type_dependent_def_id(cursor.hir_id) else {
+            return Ok(None);
+        };
+        if self.tcx.item_name(id).as_str() != "index_mut"
+            || !self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                self.tcx.crate_name(tr.krate).as_str() == "core"
+                    && matches!(
+                        self.tcx.def_path_str(tr).as_str(),
+                        "core::ops::IndexMut" | "std::ops::IndexMut"
+                    )
+            })
+        {
+            return Ok(None);
+        }
+        let (target, types) = self.resolved(id, self.check.node_args(cursor.hir_id));
+        if !target.is_local() {
+            return Ok(None);
+        }
+        let view = self.invoke_instantiated(
+            self.call_key(target, types)?,
+            &[base, index],
+            None,
+            Some(types),
+            None,
+        )?;
+        let element = self.ty(self.check.expr_ty(cursor).peel_refs())?;
+        Ok(Some((view, element)))
     }
 
     fn mutable_unit_place(
@@ -4602,6 +4853,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn return_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(result) = self.mutable_loan_whole_return(expr)? {
+            return Ok(result);
+        }
         if let Some(result) = self.mutable_unit_return(expr)? {
             return Ok(result);
         }
@@ -4700,6 +4954,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             && (def.did().is_local() || self.program.types.external_type(def.did()).is_ok())
             && args.types().next().is_some()
             && self.program.types.is_copy(ty)
+        {
+            return Ok(format!("({code}).clone()"));
+        }
+        // A view read of a Copy-bound generic element keeps the borrow in
+        // blood unless the data is copied out; cloning an owned Copy value
+        // is a no-op semantically, so consuming positions stay exact either
+        // way.
+        if matches!(self.check.expr_ty(e).peel_refs().kind(), ty::Param(_))
+            && self
+                .program
+                .types
+                .is_copy(self.check.expr_ty(e).peel_refs())
+            && matches!(e.kind, E::Index(..))
         {
             return Ok(format!("({code}).clone()"));
         }
@@ -4973,6 +5240,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if let Some(place) = self.loan_receivers.get(&e.hir_id) {
+            return Ok(place.clone());
+        }
         let box_copy = !self.suppress_box_copy && self.box_copy_adjustment(e);
         if box_copy
             && matches!(
@@ -5448,6 +5718,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let Some((unit_view, unit_ty)) = self.overloaded_index_mut_place(x)? {
+                    // Rust evaluates the right side before the destination
+                    // place. The overloaded borrow itself is evaluated after
+                    // it and exactly once.
+                    let first =
+                        self.unique_local(format!("baAssigned{}", e.hir_id.local_id.as_u32()));
+                    let view =
+                        self.unique_local(format!("baIndexAssign{}", e.hir_id.local_id.as_u32()));
+                    return Ok(block(&[
+                        format!("let {first} = {}", self.value(y)?),
+                        format!("let {view}: [{unit_ty}] = {unit_view}"),
+                        format!("{view}[0] = {first}"),
+                    ]));
+                }
                 if let Some((unit_view, unit_ty)) = self.mutable_unit_place(x)? {
                     // Rust evaluates the right side before the destination
                     // place. Keep that order and bind the returned unit view
@@ -5955,7 +6239,30 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     ]));
                 }
                 if !self.range_full(index) && !self.builtin_index(x, index) {
-                    return Err("overloaded index".into());
+                    let Some(id) = self.check.type_dependent_def_id(e.hir_id) else {
+                        return Err("overloaded index".into());
+                    };
+                    let index_trait = self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                        self.tcx.crate_name(tr.krate).as_str() == "core"
+                            && matches!(
+                                self.tcx.def_path_str(tr).as_str(),
+                                "core::ops::Index" | "std::ops::Index"
+                            )
+                    });
+                    if !index_trait || self.tcx.item_name(id).as_str() != "index" {
+                        return Err("overloaded index".into());
+                    }
+                    let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+                    if !target.is_local() {
+                        return Err("overloaded index".into());
+                    }
+                    return self.invoke_instantiated(
+                        self.call_key(target, types)?,
+                        &[x, index],
+                        None,
+                        Some(types),
+                        None,
+                    );
                 }
                 let base = if let Some(view) = self.byte_text_view(x)? {
                     view
@@ -6288,8 +6595,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return Err("range match without fallback".into());
                 }
                 let result = result_parts(self.tcx, self.check.expr_ty(head)).is_some();
+                let loan_match = if result {
+                    None
+                } else {
+                    self.mutable_loan_match(head)?
+                };
                 let subject = if result {
                     self.capture_result(head)?
+                } else if let Some((_, _, _, subject)) = &loan_match {
+                    subject.clone()
                 } else {
                     self.value(head)?
                 };
@@ -6391,6 +6705,79 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         }
                     } else if result && !matches!(arm.pat.kind, PatKind::Wild) {
                         return Err("Result pattern".into());
+                    }
+                    if let Some((loan, owner_root, owner_place, _)) = &loan_match {
+                        let loan_binding = (|| {
+                            if arm.guard.is_some() {
+                                return None;
+                            }
+                            let PatKind::TupleStruct(ref path, [inner], dots) = arm.pat.kind else {
+                                return None;
+                            };
+                            if dots.as_opt_usize().is_some() {
+                                return None;
+                            }
+                            let ctor = self.check.qpath_res(path, arm.pat.hir_id).opt_def_id()?;
+                            if !self
+                                .tcx
+                                .is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+                            {
+                                return None;
+                            }
+                            let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = inner.kind
+                            else {
+                                return None;
+                            };
+                            Some(key)
+                        })();
+                        if let Some(key) = loan_binding {
+                            if let Some(root) = owner_root {
+                                let mut scan = KeyUseScan {
+                                    check: &self.check,
+                                    key: *root,
+                                    found: false,
+                                };
+                                intravisit::walk_expr(&mut scan, arm.body);
+                                if scan.found {
+                                    return Err("mutable loan owner overlap".into());
+                                }
+                            }
+                            let match_ty = self.check.expr_ty(e);
+                            let region_escape = match_ty.walk().any(|arg| {
+                                arg.as_region()
+                                    .is_some_and(|region| region != self.tcx.lifetimes.re_static)
+                            });
+                            if self.program.types.borrowed(match_ty) || region_escape {
+                                return Err("mutable loan escape".into());
+                            }
+                            let mut scan = LoanBindingScan {
+                                check: &self.check,
+                                key,
+                                violation: false,
+                            };
+                            intravisit::walk_expr(&mut scan, arm.body);
+                            if scan.violation {
+                                return Err("mutable loan binding escape".into());
+                            }
+                            let binding = self.local_name(key);
+                            let saved = self.bindings.insert(key, format!("{binding}[0]"));
+                            let lowered = (|| self.direct_value(arm.body))();
+                            match saved {
+                                Some(previous) => {
+                                    self.bindings.insert(key, previous);
+                                }
+                                None => {
+                                    self.bindings.remove(&key);
+                                }
+                            }
+                            let body = lowered?;
+                            let writeback = self.loan_writeback_place(owner_place, loan, &binding);
+                            cases.push(format!(
+                                ".Some({binding}) => {}",
+                                block(&[format!("defer {writeback}"), body])
+                            ));
+                            continue;
+                        }
                     }
                     if let Some(writeback) = self.refmut_writeback(head, arm) {
                         let serial = arm.pat.hir_id.local_id.as_u32();
@@ -6538,11 +6925,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     };
                     cases.push(format!("{pattern} => {body}"));
                 }
+                let move_subject = arms.iter().any(|arm| self.pattern_moves_value(arm.pat))
+                    && self.temporary_match_subject(head);
+                let move_keyword = if move_subject { "move " } else { "" };
                 if let Some((name, _)) = hoisted {
-                    let matched = format!("match {name} {{ {} }}", cases.join(", "));
+                    let matched = format!("match {move_keyword}{name} {{ {} }}", cases.join(", "));
                     return Ok(block(&[format!("let {name} = {subject}"), matched]));
                 }
-                Ok(format!("match {subject} {{ {} }}", cases.join(", ")))
+                Ok(format!(
+                    "match {move_keyword}{subject} {{ {} }}",
+                    cases.join(", ")
+                ))
             }
             E::InlineAsm(asm) => self
                 .pure_float_asm(asm)?
@@ -6668,6 +7061,38 @@ impl<'tcx> intravisit::Visitor<'tcx> for OptionAsMutScan<'_, 'tcx> {
                 _ => (),
             },
             _ => (),
+        }
+        intravisit::walk_expr(self, e);
+    }
+}
+
+struct LoanBindingScan<'a, 'tcx> {
+    check: &'a Checked<'tcx>,
+    key: hir::HirId,
+    violation: bool,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        if let E::MethodCall(_, receiver, args, _) = e.kind
+            && let E::Path(ref path) = receiver.kind
+            && matches!(
+                self.check.qpath_res(path, receiver.hir_id),
+                Res::Local(id) if id == self.key
+            )
+        {
+            for arg in args {
+                self.visit_expr(arg);
+            }
+            return;
+        }
+        if let E::Path(ref path) = e.kind
+            && matches!(
+                self.check.qpath_res(path, e.hir_id),
+                Res::Local(id) if id == self.key
+            )
+        {
+            self.violation = true;
         }
         intravisit::walk_expr(self, e);
     }

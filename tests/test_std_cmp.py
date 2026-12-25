@@ -226,6 +226,10 @@ CASES = {
         ["pixel_views_probe"],
         "Pixel::channels_mut and IndexMut::index_mut for Luma/LumaA/Rgb/Rgba",
     ),
+    "loan_probe.rs": (
+        ["loan_math_probe", "loan_json_probe", "loan_image_probe", "loan_failure_probe", "loan_break_probe", "loan_return_probe", "loan_graph_probe"],
+        "extract/reinsert mutable loans: relu/sigmoid/tanh/wiggle_sort, graph tables, serde_json Value mutable views, DynamicImage as_mut and Frame::buffer_mut",
+    ),
     "unit_views_probe.rs": (
         ["unit_views_probe"],
         "Matrix::index_mut and bmp get_row_mut",
@@ -351,6 +355,17 @@ class StdCmp(unittest.TestCase):
                 )
                 continue
             coverage = {
+                "loan_probe.rs": (
+                    "loan_coverage_test.blood",
+                    "namespace baport\n"
+                    'test "loan wrappers" {\n'
+                    '    assert loan_math_probe(3) >= 0\n'
+                    '    assert loan_json_probe(4) >= 0\n'
+                    '    assert loan_image_probe(5) >= 0\n    assert loan_failure_probe(6) >= 0\n    assert loan_break_probe(7) >= 0\n    assert loan_return_probe(8) >= 0\n'
+                    '    assert loan_graph_probe(9) >= 0\n'
+                    '}\n',
+                    ROOT / "benchmarks/body_coverage/loan_expected.tsv",
+                ),
                 "borrow_snapshots_probe.rs": (
                     "borrow_snapshots_coverage_test.blood",
                     "namespace baport\n"

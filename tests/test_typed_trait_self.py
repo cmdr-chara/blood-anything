@@ -175,6 +175,7 @@ pub fn usestatic(n: i32) -> i32 {
             self.assertIsNone(functions[rust]["todo"], rust)
         port = self.root / "port"
         (port / "trait_self_test.blood").write_text("""namespace baport
+impl BaTrait_std_clone_Clone for Small { }
 test "generic trait Self bodies" {
     assert plus<Small>(Small { field0: 3, field1: 0 }, 2) == 5
     assert doubled<Small>(Small { field0: 3, field1: 0 }).field0 == 6
@@ -201,7 +202,7 @@ test "generic trait Self bodies" {
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
-    def test_nested_self_operation_stays_todo(self):
+    def test_nested_self_operation_translates_and_runs(self):
         source = self.root / "nested.rs"
         source.write_text("""
 #[derive(Copy, Clone)]
@@ -215,4 +216,15 @@ impl Maybe for Small {
 }
 """)
         _, functions = self.translate(source, self.root / "port")
-        self.assertEqual(functions["Maybe::forwarded"]["todo"], "nested Self trait operation")
+        self.assertIsNone(functions["Maybe::forwarded"]["todo"])
+        port = self.root / "port"
+        (port / "nested_self_test.blood").write_text("""namespace baport
+test "nested Self operation forwards to the implementer" {
+    assert match forwarded<Small>(Small { field0: 3 }) {
+        .Some(v) => v.field0 == 3,
+        .None => false,
+    }
+}
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)

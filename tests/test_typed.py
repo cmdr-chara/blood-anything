@@ -207,8 +207,8 @@ pub fn vector_views(n: u32) -> u64 {
 }
 """)
         _, functions = self.translate(source, self.root / "port")
-        self.assertEqual(functions["relu"]["todo"], "escaping borrow")
-        self.assertEqual(functions["optv"]["todo"], "escaping borrow")
+        self.assertIsNone(functions["relu"]["todo"])
+        self.assertEqual(functions["optv"]["todo"], "mutable loan projection")
         self.assertIsNotNone(functions["vector_views"]["todo"])
 
     def test_mutable_unit_views_write_original_elements(self):

@@ -37,6 +37,63 @@ pub fn wide_int(ty: Ty<'_>) -> bool {
     )
 }
 
+pub fn std_iter_adaptor(tcx: TyCtxt<'_>, ty: Ty<'_>) -> Option<&'static str> {
+    let def = ty.ty_adt_def()?;
+    if !matches!(tcx.crate_name(def.did().krate).as_str(), "core" | "std") {
+        return None;
+    }
+    match tcx.def_path_str(def.did()).as_str() {
+        "std::iter::Cycle" | "core::iter::Cycle" => Some("cycle"),
+        "std::iter::Fuse" | "core::iter::Fuse" => Some("fuse"),
+        "std::iter::Enumerate" | "core::iter::Enumerate" => Some("enumerate"),
+        "std::iter::Skip" | "core::iter::Skip" => Some("skip"),
+        "std::iter::Take" | "core::iter::Take" => Some("take"),
+        _ => None,
+    }
+}
+
+pub fn is_std_iter_fuse(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    std_iter_adaptor(tcx, ty) == Some("fuse")
+}
+
+// IntoIterator requires `IntoIter: Iterator<Item = Self::Item>`. Rustc keeps
+// the nested projection rigid in generic callers; reduce exactly that trait
+// equality so the existing symbolic associated-type encoding can use it.
+fn into_iterator_item_projection<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::Alias(_, outer) = ty.kind() else {
+        return None;
+    };
+    let ty::AliasTyKind::Projection { def_id: item } = outer.kind else {
+        return None;
+    };
+    if !tcx.is_lang_item(tcx.parent(item), crate::LangItem::Iterator)
+        || tcx.item_name(item).as_str() != "Item"
+    {
+        return None;
+    }
+    let ty::Alias(_, inner) = outer.args.type_at(0).kind() else {
+        return None;
+    };
+    let ty::AliasTyKind::Projection { def_id: into_iter } = inner.kind else {
+        return None;
+    };
+    let owner = tcx.parent(into_iter);
+    if !tcx.is_diagnostic_item(sym::IntoIterator, owner)
+        || tcx.item_name(into_iter).as_str() != "IntoIter"
+    {
+        return None;
+    }
+    let item = associated_types(tcx, owner)
+        .into_iter()
+        .find(|&id| tcx.item_name(id).as_str() == "Item")?;
+    Some(Ty::new_projection(
+        tcx,
+        ty::IsRigid::No,
+        item,
+        [inner.args.type_at(0)],
+    ))
+}
+
 pub fn shared_str(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
 }
@@ -120,6 +177,26 @@ pub fn ident(raw: impl ToString) -> String {
             format!("r#{name}")
         }
         _ => name,
+    }
+}
+
+pub fn type_param_name(name: impl ToString, index: u32) -> String {
+    let raw = name.to_string();
+    if raw == rustc_span::kw::SelfUpper.as_str() {
+        return "BaSelf".into();
+    }
+    if raw.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        ident(raw)
+    } else {
+        format!("BaImpl{index}")
+    }
+}
+
+pub fn projection_owner_name(name: impl ToString, index: u32) -> String {
+    if name.to_string() == rustc_span::kw::SelfUpper.as_str() {
+        "Self".into()
+    } else {
+        type_param_name(name, index)
     }
 }
 
@@ -358,7 +435,7 @@ pub struct Types<'tcx> {
     pub cow_str_used: std::cell::Cell<bool>,
     pub cow_bytes_used: std::cell::Cell<bool>,
     pub ordering_used: std::cell::Cell<bool>,
-    pub helpers: RefCell<BTreeSet<&'static str>>,
+    pub helpers: RefCell<BTreeSet<String>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
     pub projection_types: RefCell<std::collections::BTreeMap<String, String>>,
@@ -762,6 +839,49 @@ impl<'tcx> Types<'tcx> {
             && mutable_view(self.tcx, args.type_at(0))
     }
 
+    pub fn mutable_loan_payload(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Ref(_, inner, hir::Mutability::Mut) = ty.kind() else {
+            return None;
+        };
+        if mutable_slice(ty) || mutable_unit(ty) || inner.is_ref() {
+            return None;
+        }
+        if matches!(inner.kind(), ty::Slice(_) | ty::Str | ty::Dynamic(..)) {
+            return None;
+        }
+        self.cloneable_data(*inner).then_some(*inner)
+    }
+
+    // A mutable reference to cloneable non-reference data can cross a function
+    // boundary as a one-element owned vector. Generated callers mutate that
+    // element and reinsert it into the unique owner before the owner becomes
+    // observable again.
+    pub fn mutable_loan_output(&self, ty: Ty<'tcx>) -> bool {
+        if self.mutable_loan_payload(ty).is_some() {
+            return true;
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            && args.len() == 1
+            && self.mutable_loan_payload(args.type_at(0)).is_some()
+    }
+
+    pub fn mutable_loan_type(&self, ty: Ty<'tcx>) -> Code {
+        if let Some(inner) = self.mutable_loan_payload(ty) {
+            return Ok(format!("Vec<{}>", self.blood(inner)?));
+        }
+        if let ty::Adt(def, args) = ty.kind()
+            && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            && args.len() == 1
+            && let Some(inner) = self.mutable_loan_payload(args.type_at(0))
+        {
+            return Ok(format!("Option<Vec<{}>>", self.blood(inner)?));
+        }
+        Err(format!("not a mutable loan {ty}"))
+    }
+
     // Static string literals can outlive any caller. Other references,
     // including ones hidden in Option or tuples, need a lifetime contract.
     // A Result error type cannot ride the fail channel when it mentions type
@@ -1116,6 +1236,36 @@ impl<'tcx> Types<'tcx> {
             self.cow_bytes_used.set(true);
             return Ok("BaCowBytes".into());
         }
+        if let Some(projected) = into_iterator_item_projection(tcx, ty) {
+            return self.blood(projected);
+        }
+
+        // These std iterator adapters expose exactly the inner iterator's
+        // Item. Rustc keeps the nested projection rigid in a generic body,
+        // but the impl is structural; forwarding it preserves the type.
+        if let ty::Alias(_, alias) = ty.kind()
+            && let ty::AliasTyKind::Projection {
+                def_id: projection_item,
+            } = alias.kind
+            && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, projection_item)
+            && let ty::Adt(def, adapter_args) = alias.args.type_at(0).kind()
+        {
+            let id = def.did();
+            let identity_adapter = tcx.crate_name(id.krate).as_str() == "core"
+                && matches!(
+                    tcx.def_path_str(id).as_str(),
+                    "std::iter::Cycle"
+                        | "std::iter::Fuse"
+                        | "std::iter::Rev"
+                        | "std::iter::Skip"
+                        | "std::iter::Take"
+                );
+            if identity_adapter {
+                let inner = adapter_args.type_at(0);
+                let forwarded = Ty::new_projection(tcx, ty::IsRigid::No, projection_item, [inner]);
+                return self.blood(forwarded);
+            }
+        }
         if matches!(ty.kind(), ty::Alias(..))
             && ty.has_non_region_param()
             && let Some(env) = *self.typing_env.borrow()
@@ -1148,8 +1298,7 @@ impl<'tcx> Types<'tcx> {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("({})", fields.join(", ")))
             }
-            ty::Param(p) if p.name != rustc_span::kw::SelfUpper => Ok(ident(p.name)),
-            ty::Param(p) if p.name == rustc_span::kw::SelfUpper => Ok("BaSelf".into()),
+            ty::Param(p) => Ok(type_param_name(p.name, p.index)),
             // The enclosing ADT retains its generic arguments. The marker
             // itself has one possible value and carries no runtime data.
             ty::Adt(def, _) if def.is_phantom_data() => Ok("()".into()),
@@ -1177,6 +1326,9 @@ impl<'tcx> Types<'tcx> {
                 if tcx.is_diagnostic_item(sym::Cell, id) && args.type_at(0).is_primitive() {
                     return self.blood(args.type_at(0));
                 }
+                if self.vec_into_iter(ty) {
+                    return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
+                }
                 if tcx.is_diagnostic_item(sym::Vec, id)
                     || tcx.is_lang_item(id, crate::LangItem::Option)
                 {
@@ -1185,6 +1337,14 @@ impl<'tcx> Types<'tcx> {
                         tcx.item_name(id),
                         self.blood(args.type_at(0))?
                     ));
+                }
+                // VecDeque and LinkedList are emulated on Blood's Vec. The
+                // emulation is exact for every operation the driver lowers;
+                // front operations cost O(n) instead of O(1).
+                if tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), id)
+                    || tcx.is_diagnostic_item(rustc_span::Symbol::intern("LinkedList"), id)
+                {
+                    return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
                 }
                 // Shared text is immutable, so a copy is indistinguishable
                 // unless the program compares addresses or counts.
@@ -1281,6 +1441,14 @@ impl<'tcx> Types<'tcx> {
                     && let ty::Param(owner) = alias.args.type_at(0).kind()
                     && let name = projection_name(tcx, owner.name, def_id) =>
             {
+                if let Some((_, substituted)) = self
+                    .projection_substitutions
+                    .borrow()
+                    .iter()
+                    .find(|(from, _)| *from == name)
+                {
+                    return Ok(substituted.clone());
+                }
                 if let Some(concrete) = self.projection_types.borrow().get(&name) {
                     return Ok(concrete.clone());
                 }
@@ -1327,6 +1495,18 @@ impl<'tcx> Types<'tcx> {
 
     pub fn tree_map(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Adt(def,args) if self.tcx.is_diagnostic_item(sym::BTreeMap, def.did()) && self.global_allocator(args))
+    }
+
+    // `std::vec::IntoIter<T>` is represented as its backing Vec. That is
+    // exact for construction and whole-collection ownership; cursor-moving
+    // operations still need a separate index and remain TODO. The exact std
+    // type is recognized by crate and canonical path; user types with the
+    // same path in another crate do not match.
+    pub fn vec_into_iter(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Adt(def, args)
+            if self.tcx.crate_name(def.did().krate).as_str() == "alloc"
+                && self.tcx.def_path_str(def.did()).as_str() == "std::vec::IntoIter"
+                && self.global_allocator(args))
     }
 
     // Blood hashes these types with the same equality as Rust. Nominal keys
@@ -1474,7 +1654,11 @@ impl<'tcx> Types<'tcx> {
                     && let ty::AliasTyKind::Projection { def_id } = alias.kind
                     && let ty::Param(param) = alias.args.type_at(0).kind()
                 {
-                    current.insert(projection_name(self.tcx, param.name, def_id));
+                    current.insert(projection_name(
+                        self.tcx,
+                        projection_owner_name(param.name, param.index),
+                        def_id,
+                    ));
                 }
             }
         }
@@ -1601,7 +1785,9 @@ impl<'tcx> Types<'tcx> {
         for param in &tcx.generics_of(id).own_params {
             match param.kind {
                 ty::GenericParamDefKind::Lifetime => (),
-                ty::GenericParamDefKind::Type { .. } => params.push(ident(param.name)),
+                ty::GenericParamDefKind::Type { .. } => {
+                    params.push(type_param_name(param.name, param.index))
+                }
                 ty::GenericParamDefKind::Const { .. } => {
                     return Err(format!("const generic {name}"));
                 }
@@ -1617,7 +1803,7 @@ impl<'tcx> Types<'tcx> {
             let ty::Param(param) = alias.args.type_at(0).kind() else {
                 continue;
             };
-            let name = projection_name(tcx, param.name, def_id);
+            let name = projection_name(tcx, projection_owner_name(param.name, param.index), def_id);
             params.push(name);
         }
         let name = if params.is_empty() {

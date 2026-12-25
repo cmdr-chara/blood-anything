@@ -234,7 +234,7 @@ pub fn nonprimitive_cell(n: u32) -> u32 {
             (app / "src/main.rs").write_text(
                 'fn main() {\n'
                 '    for n in [0u32, 7, u32::MAX] {\n'
-                '        println!("{} {} {} {} {}", n, app::access_pair(n), app::access_ref(n), app::access_order(n), app::access_computed(n));\n'
+                '        println!("{} {} {} {} {} {}", n, app::access_pair(n), app::access_ref(n), app::access_order(n), app::access_computed(n), app::access_overloaded(n));\n'
                 '    }\n'
                 '}\n'
             )
@@ -248,7 +248,7 @@ pub fn nonprimitive_cell(n: u32) -> u32 {
             functions = {item["name"]: item for item in report["functions"]}
             for name in ["make", "pass", "read", "swap", "pass_vec", "swap_vec", "access_pair", "access_ref", "access_order", "access_computed"]:
                 self.assertFalse(functions[name].get("todo"), functions[name])
-            for name in ["access_consuming", "access_mutable", "access_overloaded", "access_drop_temp"]:
+            for name in ["access_consuming", "access_mutable", "access_drop_temp"]:
                 self.assertTrue(functions[name].get("todo"), functions[name])
             self.assertIn("custom Drop", functions["pass_drop"]["todo"])
             self.assertIn("union", functions["pass_union"]["todo"])
@@ -269,7 +269,7 @@ pub fn nonprimitive_cell(n: u32) -> u32 {
                 text=True,
             )
             oracle = {
-                int(line.split()[0]): (int(line.split()[1]), int(line.split()[2]), int(line.split()[3]), int(line.split()[4]))
+                int(line.split()[0]): (int(line.split()[1]), int(line.split()[2]), int(line.split()[3]), int(line.split()[4]), int(line.split()[5]))
                 for line in oracle_out.splitlines()
                 if line.strip()
             }
@@ -301,6 +301,7 @@ test "noncopy external values move" {
                         + f"    assert access_ref({value}u32) == {oracle[value][1]}u32\n"
                         + f"    assert access_order({value}u32) == {oracle[value][2]}u64\n"
                         + f"    assert access_computed({value}u32) == {oracle[value][3]}u32\n"
+                        + f"    assert access_overloaded({value}u32) == {oracle[value][4]}u32\n"
                     )
                 tests.write('}\n')
             subprocess.run(["blood", "test"], cwd=port, check=True)

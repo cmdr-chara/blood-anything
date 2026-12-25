@@ -1,0 +1,45 @@
+<adaptors::Interleave<I, J> as std::iter::Iterator>::next	adaptors__Interleave_I__J__next
+<adaptors::Interleave<I, J> as std::iter::Iterator>::size_hint	adaptors__Interleave_I__J__size_hint
+<intersperse::IntersperseWith<I, ElemF> as std::iter::Iterator>::size_hint	intersperse__IntersperseWith_I__ElemF__size_hint
+<pad_tail::PadUsing<I, F> as std::iter::Iterator>::size_hint	pad_tail__PadUsing_I__F__size_hint
+<std::ops::Range<usize> as iter_index::IteratorIndex<I>>::index	std__ops__Range_usize__index
+<std::ops::RangeInclusive<usize> as iter_index::IteratorIndex<I>>::index	std__ops__RangeInclusive_usize__index
+<std::ops::RangeFrom<usize> as iter_index::IteratorIndex<I>>::index	std__ops__RangeFrom_usize__index
+<std::ops::RangeTo<usize> as iter_index::IteratorIndex<I>>::index	std__ops__RangeTo_usize__index
+<std::ops::RangeToInclusive<usize> as iter_index::IteratorIndex<I>>::index	std__ops__RangeToInclusive_usize__index
+<zip_longest::ZipLongest<T, U> as std::iter::Iterator>::size_hint	zip_longest__ZipLongest_T__U__size_hint
+Itertools::flatten_ok	flatten_ok_2
+Itertools::intersperse	intersperse_3
+Itertools::intersperse_with	intersperse_with_3
+Itertools::pad_using	pad_using_2
+Itertools::positions	positions_2
+adaptors::positions	positions
+flatten_ok::flatten_ok	flatten_ok
+intersperse::intersperse	intersperse_2
+intersperse::intersperse_with	intersperse_with_2
+lazy_buffer::LazyBuffer::<I>::get_next	lazy_buffer__LazyBuffer_I__get_next
+lazy_buffer::LazyBuffer::<I>::new	lazy_buffer__LazyBuffer_I__new
+pad_tail::pad_using	pad_using
+tuple_impl::circular_tuple_windows	circular_tuple_windows
+tuple_impl::tuples	tuples
+zip_longest::zip_longest	zip_longest
+<adaptors::Tuple10Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple10Combination_std__iter__Fuse_I___from
+<adaptors::Tuple11Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple11Combination_std__iter__Fuse_I___from
+<adaptors::Tuple12Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple12Combination_std__iter__Fuse_I___from
+<adaptors::Tuple2Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple2Combination_std__iter__Fuse_I___from
+<adaptors::Tuple3Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple3Combination_std__iter__Fuse_I___from
+<adaptors::Tuple4Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple4Combination_std__iter__Fuse_I___from
+<adaptors::Tuple5Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple5Combination_std__iter__Fuse_I___from
+<adaptors::Tuple6Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple6Combination_std__iter__Fuse_I___from
+<adaptors::Tuple7Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple7Combination_std__iter__Fuse_I___from
+<adaptors::Tuple8Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple8Combination_std__iter__Fuse_I___from
+<adaptors::Tuple9Combination<std::iter::Fuse<I>> as std::convert::From<I>>::from	adaptors__Tuple9Combination_std__iter__Fuse_I___from
+<exactly_one_err::ExactlyOneError<I> as std::fmt::Display>::fmt	exactly_one_err__ExactlyOneError_I__fmt
+<exactly_one_err::ExactlyOneError<I> as std::iter::Iterator>::count	exactly_one_err__ExactlyOneError_I__count
+<exactly_one_err::ExactlyOneError<I> as std::iter::Iterator>::size_hint	exactly_one_err__ExactlyOneError_I__size_hint
+<zip_longest::ZipLongest<T, U> as std::iter::Iterator>::next	zip_longest__ZipLongest_T__U__next
+Itertools::tuples	tuples_2
+exactly_one_err::ExactlyOneError::<I>::additional_len	exactly_one_err__ExactlyOneError_I__additional_len
+groupbylazy::GroupInner::<K, I, F>::drop_group	groupbylazy__GroupInner_K__I__F__drop_group
+lazy_buffer::LazyBuffer::<I>::len	lazy_buffer__LazyBuffer_I__len
+lazy_buffer::LazyBuffer::<I>::size_hint	lazy_buffer__LazyBuffer_I__size_hint

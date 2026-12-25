@@ -1571,9 +1571,9 @@ pub fn json() {
 
 pub fn rust_generic_counting_sort() {
     println!("impl BaTrait_std_convert_From for u8 {{\n    fn from_u8(x: u8) -> u8 {{ x }}\n}}");
-    println!("impl BaTrait_std_convert_Into for u8 {{\n    fn into_u64(x: u8) -> u64 {{ x.to_u64() }}\n}}");
+    println!("impl BaTrait_std_convert_Into for u8 {{\n    fn into_std__string__String(move x: u8) -> str {{ assert false }}\n    fn into_u64(x: u8) -> u64 {{ x.to_u64() }}\n}}");
     println!("impl BaTrait_std_convert_From for u16 {{\n    fn from_u8(x: u8) -> u16 {{ x.to_u16() }}\n}}");
-    println!("impl BaTrait_std_convert_Into for u16 {{\n    fn into_u64(x: u16) -> u64 {{ x.to_u64() }}\n}}");
+    println!("impl BaTrait_std_convert_Into for u16 {{\n    fn into_std__string__String(move x: u16) -> str {{ assert false }}\n    fn into_u64(x: u16) -> u64 {{ x.to_u64() }}\n}}");
     println!("test \"direct generic counting sort\" {{");
     for (case, input, maxval) in [
         (0, vec![4u8, 1, 3, 1, 0], 4usize),
