@@ -264,6 +264,84 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&setup))
     }
 
+    pub(super) fn ascii_sequence(
+        &mut self,
+        id: DefId,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        if !matches!(
+            (tcx.item_name(id).as_str(), args),
+            ("is_ascii", []) | ("eq_ignore_ascii_case", [_])
+        ) || tcx.crate_name(id.krate).as_str() != "core"
+            || tcx.trait_of_assoc(id).is_some()
+        {
+            return Ok(None);
+        }
+        let Some(imp) = tcx.impl_of_assoc(id) else {
+            return Ok(None);
+        };
+        let text = match tcx.type_of(imp).skip_binder().kind() {
+            ty::Str => true,
+            ty::Slice(element) if *element == tcx.types.u8 => false,
+            _ => return Ok(None),
+        };
+        // A custom Deref may run user code. Only use representations that
+        // Blood can read directly as text or a byte slice.
+        for operand in std::iter::once(receiver).chain(args) {
+            let ty = self.check.expr_ty(operand).peel_refs();
+            let supported = if text {
+                ty.is_str()
+                    || self.program.types.shared_text(ty)
+                    || crate::types::cow_str(tcx, ty)
+                    || ty
+                        .ty_adt_def()
+                        .is_some_and(|d| tcx.is_lang_item(d.did(), crate::LangItem::String))
+            } else {
+                matches!(ty.kind(), ty::Slice(t) | ty::Array(t, _) if *t == tcx.types.u8)
+                    || matches!(ty.kind(), ty::Adt(def, params)
+                        if tcx.is_diagnostic_item(sym::Vec, def.did()) && params.type_at(0) == tcx.types.u8)
+            };
+            if !supported {
+                return Err("unsupported ASCII operand coercion".into());
+            }
+        }
+        let left = self.expr(receiver)?;
+        let [other] = args else {
+            self.helper("baIsAscii");
+            return Ok(Some(format!("baIsAscii({left})")));
+        };
+        let right = self.expr(other)?;
+        let compare = |input: &str| {
+            if text {
+                format!("({input}).eq_ignore_ascii_case({right})")
+            } else {
+                self.helper("baEqAsciiBytes");
+                format!("baEqAsciiBytes({input}, {right})")
+            }
+        };
+        // Rust reads the left reference before the argument can rebind it.
+        // Blood can otherwise observe the new binding at the call site.
+        let mut scan = EffectScan::new(&self.check);
+        intravisit::Visitor::visit_expr(&mut scan, other);
+        if !scan.effects {
+            return Ok(Some(compare(&left)));
+        }
+        let n = receiver.hir_id.local_id.as_u32();
+        let saved = self.unique_local(format!("baAsciiInput{n}"));
+        let copy = if text {
+            format!("({left})[0..].clone()")
+        } else {
+            let bytes = self.unique_local(format!("baAsciiBytes{n}"));
+            format!("{{ let {bytes}: [u8] = {left}; {bytes}.to_vec() }}")
+        };
+        Ok(Some(block(&[
+            format!("let {saved} = {copy}"),
+            compare(&saved),
+        ])))
+    }
+
     pub(super) fn text_matches(
         &mut self,
         method: &str,

@@ -380,6 +380,30 @@ const SPLIT: &str = "fn baSplit(s: str, by: str) -> Vec<view str> {
     parts
 }";
 
+// Blood accepts UTF-8 text as a read-only byte slice. Its high bit is set
+// exactly on the bytes belonging to non-ASCII scalars.
+const IS_ASCII: &str = "fn baIsAscii(bytes: [u8]) -> bool {
+    for b in bytes {
+        if b > 127 { return false }
+    }
+    true
+}";
+
+// Byte slices may contain invalid UTF-8. Fold only uppercase ASCII letters.
+const EQ_ASCII_BYTES: &str = "fn baEqAsciiBytes(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    while i < a.len() {
+        let x: u8 = a[i]
+        let y: u8 = b[i]
+        let left: u8 = if x >= 65 && x <= 90 { x + 32 } else { x }
+        let right: u8 = if y >= 65 && y <= 90 { y + 32 } else { y }
+        if left != right { return false }
+        i += 1
+    }
+    true
+}";
+
 const ASCII_CASE: &str = "fn baAsciiCase(s: str, upper: bool) -> str {
     let out: str = \"\"
     for c in s.chars() {
@@ -539,6 +563,8 @@ fn fixed(name: &str) -> &'static [&'static str] {
 }"],
         "baSplit" => &[SPLIT],
         "baAsciiCase" => &[ASCII_CASE],
+        "baIsAscii" => &[IS_ASCII],
+        "baEqAsciiBytes" => &[EQ_ASCII_BYTES],
         "baUtf16" => &[UTF16],
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],

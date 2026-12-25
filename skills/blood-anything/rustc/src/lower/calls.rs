@@ -2178,6 +2178,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if matches!(fun.kind, E::Path(_))
             && let [receiver, rest @ ..] = args
+            && let Some(value) = self.ascii_sequence(id, receiver, rest)?
+        {
+            return Ok(value);
+        }
+        if matches!(fun.kind, E::Path(_))
+            && let [receiver, rest @ ..] = args
             && tcx.crate_name(id.krate).as_str() == "core"
             && tcx.trait_of_assoc(id).is_none()
             && tcx
@@ -7260,6 +7266,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 pattern
             ));
         }
+        if let Some(value) = self.ascii_sequence(id, receiver, args)? {
+            return Ok(value);
+        }
         if inherent && let Some(value) = self.text_matches(name, receiver, args)? {
             return Ok(value);
         }
@@ -8144,11 +8153,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && args.len() == 2
                     && matches!(receiver.kind, E::Path(_))
                     && tcx.def_path_str(id) == "core::slice::<impl [T]>::swap"
-            }
-            "eq_ignore_ascii_case" => {
-                text && tcx.crate_name(id.krate).as_str() == "core"
-                    && tcx.trait_of_assoc(id).is_none()
-                    && matches!(args, [other] if self.check.expr_ty(other).peel_refs().is_str())
             }
             "starts_with" | "ends_with" => {
                 inherent
