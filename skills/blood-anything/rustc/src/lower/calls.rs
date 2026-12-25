@@ -3111,23 +3111,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 output,
             ]));
         }
-        if let [arg] = args
+        if let [arg, rest @ ..] = args
             && !id.is_local()
             && let Some(imp) = tcx.impl_of_assoc(id)
             && matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: false })
             && let float = tcx.type_of(imp).instantiate_identity().skip_normalization()
             && float.is_floating_point()
         {
-            match tcx.item_name(id).as_str() {
-                "from_bits" => {
+            match (tcx.item_name(id).as_str(), rest) {
+                ("mul_add", [_, _]) => {
+                    return self.float_operation(e, float, arg, "mul_add", "fma", rest);
+                }
+                ("from_bits", []) => {
                     return Ok(format!(
                         "{}.from_bits({})",
                         self.ty(float)?,
                         self.expr(arg)?
                     ));
                 }
-                "to_bits" => return Ok(format!("({}).to_bits()", self.expr(arg)?)),
-                name @ ("is_sign_negative" | "is_sign_positive") => {
+                ("to_bits", []) => return Ok(format!("({}).to_bits()", self.expr(arg)?)),
+                (name @ ("is_sign_negative" | "is_sign_positive"), []) => {
                     return self.float_sign(float, arg, name);
                 }
                 _ => (),
@@ -8280,6 +8283,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let blood = match (name, args.len()) {
             ("min" | "max", 1) | ("round" | "ceil" | "trunc", 0) => name,
             ("powf", 1) => "pow",
+            ("mul_add", 2) => "fma",
             ("rem_euclid", 1) | ("clamp", 2) => "",
             _ => return None,
         };
