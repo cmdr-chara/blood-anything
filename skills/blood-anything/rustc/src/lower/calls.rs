@@ -2150,10 +2150,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         if let [receiver] = args
-            && matches!(tcx.item_name(id).as_str(), "as_deref" | "unwrap_or_default")
+            && matches!(
+                tcx.item_name(id).as_str(),
+                "as_deref" | "unwrap_or_default" | "flatten"
+            )
             && self.is_option_method(id)
         {
             return self.option_projection(e, receiver, tcx.item_name(id).as_str());
+        }
+        if let [receiver, other] = args
+            && matches!(tcx.item_name(id).as_str(), "and" | "zip")
+            && self.is_option_method(id)
+        {
+            return self.option_pair(e, receiver, other, tcx.item_name(id).as_str());
         }
         // `f64::midpoint(a, b)` is the static spelling of the inherent
         // method: same definition, same bits.
@@ -3996,6 +4005,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err(format!("Option::{name} receiver"));
         }
         let payload = args.type_at(0);
+        if name == "flatten" {
+            // Only the outer discriminant is consumed. None introduces no
+            // new loan, and an existing shared snapshot keeps its origin.
+            let types = &self.program.types;
+            if !payload
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::Option))
+                || (types.borrowed(payload) && !types.snapshot_borrowed_output(payload))
+            {
+                return Err("Option::flatten payload".into());
+            }
+            return self.option_or_value(e, receiver, payload, ".None");
+        }
         if name == "unwrap_or_default" {
             return self.option_default(e, receiver, payload);
         }
@@ -4080,19 +4102,74 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.derived_default(payload)
                 .ok_or("Option::unwrap_or_default custom Default")?
         };
+        self.option_or_value(e, receiver, payload, &default)
+    }
+
+    fn option_or_value(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        payload: Ty<'tcx>,
+        default: &str,
+    ) -> Code {
         // Evaluate the receiver once. Only an owned non-Copy option can
         // surrender its payload. The typed binding also fixes literal widths
         // and disambiguates [] between Vec, slice and array.
-        let mode = if types.is_copy(payload) { "" } else { "move " };
+        let mode = if self.program.types.is_copy(payload) {
+            ""
+        } else {
+            "move "
+        };
         let n = e.hir_id.local_id.as_u32();
         let result = self.unique_local(format!("baUnwrapped{n}"));
         let value = self.unique_local(format!("baValue{n}"));
         let ty = self.ty(payload)?;
-        let source = self.expr(receiver)?;
+        let source = self.value(receiver)?;
         Ok(block(&[
             format!(
                 "let {result}: {ty} = match {mode}{source} {{ .Some({value}) => {value}, .None => {default} }}"
             ),
+            result,
+        ]))
+    }
+
+    fn option_pair(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        other: &'tcx Expr<'tcx>,
+        name: &str,
+    ) -> Code {
+        let left = self.check.expr_ty(receiver).peel_refs();
+        let right = self.check.expr_ty(other);
+        let types = &self.program.types;
+        // Either payload may be discarded. Exclude observable destructors
+        // and loans whose identity must be preserved.
+        if !types.owned_text(left) || !types.owned_text(right) {
+            return Err(format!("Option::{name} payload"));
+        }
+        let n = e.hir_id.local_id.as_u32();
+        let first = self.unique_local(format!("baFirst{n}"));
+        let second = self.unique_local(format!("baSecond{n}"));
+        let output = self.ty(self.check.expr_ty(e))?;
+        let result = if name == "and" {
+            format!("if {first}.is_some() {{ {second} }} else {{ {output}.None }}")
+        } else {
+            let x = self.unique_local(format!("baLeft{n}"));
+            let y = self.unique_local(format!("baRight{n}"));
+            let pair = format!("{output}.Some(({x}, {y}))");
+            let present =
+                format!("match move {second} {{ .Some({y}) => {pair}, .None => {output}.None }}");
+            format!("match move {first} {{ .Some({x}) => {present}, .None => {output}.None }}")
+        };
+        // Both methods evaluate the argument even when the receiver is None.
+        Ok(block(&[
+            format!(
+                "let {first}: {} = {}",
+                self.ty(left)?,
+                self.value(receiver)?
+            ),
+            format!("let {second}: {} = {}", self.ty(right)?, self.value(other)?),
             result,
         ]))
     }
@@ -6595,8 +6672,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&lines));
         }
         let core = tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
-        if option && core && matches!(name, "as_deref" | "unwrap_or_default") && args.is_empty() {
+        if option
+            && core
+            && matches!(name, "as_deref" | "unwrap_or_default" | "flatten")
+            && args.is_empty()
+        {
             return self.option_projection(e, receiver, name);
+        }
+        if option
+            && core
+            && matches!(name, "and" | "zip")
+            && let [other] = args
+        {
+            return self.option_pair(e, receiver, other, name);
         }
         if option && core && name == "as_ref" && args.is_empty() {
             let ty::Adt(_, option_args) = ty.kind() else {
