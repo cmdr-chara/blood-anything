@@ -250,6 +250,99 @@ impl<'tcx> Lower<'_, 'tcx> {
             })
     }
 
+    // Vec.contains uses Blood equality recursively. Only admit representations
+    // whose Rust PartialEq is known, including every leaf of a composite.
+    fn native_contains_element(&self, elem: Ty<'tcx>) -> bool {
+        match elem.kind() {
+            ty::Tuple(fields) => {
+                !fields.is_empty()
+                    && fields
+                        .iter()
+                        .all(|field| self.native_contains_element(field))
+            }
+            ty::Array(inner, _) => self.native_contains_element(*inner),
+            ty::Adt(def, args)
+                if self.tcx.is_lang_item(def.did(), LangItem::Option)
+                    || self.tcx.is_diagnostic_item(sym::Vec, def.did()) =>
+            {
+                self.native_contains_element(args.type_at(0))
+            }
+            ty::Adt(def, _) => self.tcx.is_lang_item(def.did(), LangItem::String),
+            _ => {
+                elem.is_numeric() && !wide_int(elem)
+                    || elem.is_bool()
+                    || elem.is_char()
+                    || elem.peel_refs().is_str()
+            }
+        }
+    }
+
+    fn slice_contains(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let (elem, vector) = match self.check.expr_ty(receiver).peel_refs().kind() {
+            ty::Slice(elem) | ty::Array(elem, _) => (*elem, false),
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                (args.type_at(0), true)
+            }
+            _ => return Err("contains of a non-slice".into()),
+        };
+        if self.native_contains_element(elem) {
+            // Only Vec has native contains. Copying these built-in values
+            // preserves equality without calling user code.
+            let recv = self.expr(receiver)?;
+            let needle = self.expr(value)?;
+            let copy = if vector { "" } else { ".to_vec()" };
+            return Ok(format!("{recv}{copy}.contains({needle})"));
+        }
+
+        // Local types do not automatically implement Blood Eq. Compare
+        // derived, Copy values by their fields or variant, never by identity.
+        let unsupported = "contains of a non-scalar element";
+        let ty::Adt(def, _) = elem.kind() else {
+            return Err(unsupported.into());
+        };
+        if !def.did().is_local()
+            || !elem.is_structural_eq_shallow(self.tcx)
+            || !self.program.types.is_copy(elem)
+        {
+            return Err(unsupported.into());
+        }
+        let n = e.hir_id.local_id.as_u32();
+        let [haystack, needle, item, found] = ["Values", "Needle", "Item", "Found"]
+            .map(|name| self.unique_local(format!("baContains{name}{n}")));
+        let equal = if def.is_enum() && def.all_fields().next().is_none() {
+            let mut arms = Vec::new();
+            for variant in def.variants().iter() {
+                let name = ident(variant.name);
+                arms.push(format!("(.{name}, .{name}) => true"));
+            }
+            arms.push("_ => false".into());
+            format!("(match ({item}, {needle}) {{ {} }})", arms.join(", "))
+        } else {
+            let tests = self
+                .structural_equality(&item, elem, &needle)
+                .map_err(|_| unsupported)?;
+            if tests.is_empty() {
+                "true".into()
+            } else {
+                tests.join(" && ")
+            }
+        };
+        // Bind both expressions once, in order, even when the slice is empty.
+        let ty = self.ty(elem)?;
+        Ok(block(&[
+            format!("let {haystack}: [{ty}] = {}", self.expr(receiver)?),
+            format!("let {needle}: {ty} = {}", self.expr(value)?),
+            format!("let {found} = false"),
+            format!("for {item} in {haystack} {{ if {equal} {{ {found} = true; break }} }}"),
+            found,
+        ]))
+    }
+
     pub(super) fn unchecked_slice_method(
         &self,
         expr: &'tcx Expr<'tcx>,
@@ -3132,6 +3225,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("while {output}.len() < {length} {{ {output}.push({item}{copy}) }}"),
                 output,
             ]));
+        }
+        if let [receiver, value] = args
+            && self.inherent_slice_method(id, &["contains"])
+        {
+            return self.slice_contains(e, receiver, value);
         }
         if let [arg, rest @ ..] = args
             && !id.is_local()
@@ -7639,42 +7737,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push("()".into());
             return Ok(block(&lines));
         }
-        // slice::contains on scalar elements: native equality in Blood
-        // matches the Rust PartialEq, signed zero and NaN included. Only Vec answers
-        // contains natively, so arrays and slices copy first — the copy is
-        // unobservable because the elements are plain data.
         if name == "contains"
             && let [value] = args
             && self.inherent_slice_method(id, &["contains"])
         {
-            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
-            let elem = match receiver_ty.kind() {
-                ty::Slice(elem) => Some(*elem),
-                ty::Array(elem, _) => Some(*elem),
-                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
-                    Some(params.type_at(0))
-                }
-                _ => None,
-            };
-            let Some(elem) = elem else {
-                return Err("contains of a non-slice".into());
-            };
-            let scalar = elem.is_numeric() && !wide_int(elem)
-                || elem.is_bool()
-                || elem.is_char()
-                || elem.peel_refs().is_str();
-            if !scalar {
-                return Err("contains of a non-scalar element".into());
-            }
-            let recv = self.expr(receiver)?;
-            let needle = self.expr(value)?;
-            if let ty::Adt(def, _) = receiver_ty.kind()
-                && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
-            {
-                // Vec answers contains natively in Blood.
-                return Ok(format!("{recv}.contains({needle})"));
-            }
-            return Ok(format!("{recv}.to_vec().contains({needle})"));
+            return self.slice_contains(e, receiver, value);
         }
         // str::find with a text pattern: Blood's find answers the same byte
         // index and reports a miss through NotFound, so the Option is the
