@@ -1904,6 +1904,7 @@ impl<'tcx> Function<'tcx> {
         let snapshot_borrow_type = if self.error.is_none()
             && types.snapshot_borrowed_data(output)
             && (types.static_borrowed_output(output)
+                || crate::lower::returns_static_slice(tcx, body, output)
                 || (!self.snapshot_text && types.snapshot_borrowed_output(output)))
         {
             types.snapshot_type(output).ok()

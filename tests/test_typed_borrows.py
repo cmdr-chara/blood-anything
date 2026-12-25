@@ -404,6 +404,59 @@ pub fn probe(x: u32) -> u32 {
         self.assertEqual(report["verified_samples"], 32)
         self.assertIsNone(items["probe"]["todo"])
 
+    def test_static_slice_returns_with_elided_receiver_lifetime(self):
+        source = self.root / "static_slices.rs"
+        source.write_text(r'''
+pub struct Item;
+pub trait Catalog {
+    fn labels(&self) -> &[&'static str] { &[] }
+    fn titles(&self, x: u32) -> &[&'static str] {
+        if x == 0 { return &[]; }
+        match x % 2 { 0 => &["red"], _ => &["blue", "green"] }
+    }
+}
+impl Catalog for Item {}
+static TABLE: [u8; 2] = [5, 9];
+pub fn lookup(_item: &Item) -> &[u8] { &TABLE }
+pub fn bytes(flag: bool) -> &'static [u8] { if flag { b"ab" } else { &[7; 3] } }
+pub fn fixed() -> &'static [&'static str] { &["fixed"] }
+pub fn borrowed<'a>(xs: &'a [&'static str]) -> &'a [&'static str] { xs }
+pub fn cells() -> &'static [std::cell::Cell<u8>] { &[] }
+pub fn mutable_elements() -> &'static [&'static mut u32] { &[] }
+pub fn measure(x: u32) -> u32 {
+    let item = Item;
+    let titles = item.titles(x);
+    let len = if titles.is_empty() { 0 } else { titles[0].len() };
+    (item.labels().len() + titles.len() * 10 + len + fixed()[0].len()) as u32
+        + bytes(x % 2 == 0)[1] as u32 + lookup(&item)[(x % 2) as usize] as u32
+}
+''')
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["verified_symbols"], ["measure"])
+        self.assertEqual(report["verified_samples"], 40)
+        self.assertEqual(report["blocked"], 2)
+        for name in ["cells", "mutable_elements"]:
+            self.assertEqual(items[name]["todo"], "escaping borrow")
+        self.assertIn("fn borrowed(xs: [str]) -> [str]", (port / "module.blood").read_text())
+        (port / "static_test.blood").write_text('''namespace baport
+test "static slice storage" {
+    let item = Item {}
+    let empty: Vec<str> = labels<Item>(item)
+    assert empty.len() == 0
+    assert titles<Item>(item, 0).len() == 0
+    assert titles<Item>(item, 2)[0] == "red"
+    let many: Vec<str> = titles<Item>(item, 1)
+    assert many.len() == 2 && many[0] == "blue" && many[1] == "green"
+    assert fixed()[0] == "fixed"
+    assert bytes(true)[1] == 98 && bytes(false)[2] == 7
+    assert lookup(item)[0] == 5
+    let input: [str; 2] = ["caller", "input"]
+    assert borrowed(input)[1] == "input"
+}
+''')
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_forwarded_input_slices_and_temporary_negative(self):
         source = self.root / "forwarded_slices.rs"
         source.write_text(r'''
