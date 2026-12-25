@@ -1380,6 +1380,8 @@ fn print_itertools_trait_operation_tests() {
     println!("    fn count(move arg0: Self) -> u64 {{ assert false }}");
     println!("    fn last(move arg0: Self) -> Option<(i32, i32)> {{ assert false }}");
     println!("    fn item_clone(arg0: (i32, i32)) -> (i32, i32) {{ arg0 }}");
+    println!("    fn item_cmp(arg0: (i32, i32), arg1: (i32, i32)) -> Ext_std__cmp__Ordering {{ if arg0.0 < arg1.0 || (arg0.0 == arg1.0 && arg0.1 < arg1.1) {{ Ext_std__cmp__Ordering.Less }} else if arg0.0 > arg1.0 || (arg0.0 == arg1.0 && arg0.1 > arg1.1) {{ Ext_std__cmp__Ordering.Greater }} else {{ Ext_std__cmp__Ordering.Equal }} }}");
+    println!("    fn item_lt(arg0: (i32, i32), arg1: (i32, i32)) -> bool {{ arg0.0 < arg1.0 || (arg0.0 == arg1.0 && arg0.1 < arg1.1) }}");
     println!("    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<(i32, i32)> {{ assert false }}");
     println!("    fn next(mut arg0: Self) -> Option<(i32, i32)> {{");
     println!("        if arg0.at >= 2 {{ Option<(i32, i32)>.None }} else {{ let i = arg0.at\n        arg0.at += 1\n        Option<(i32, i32)>.Some(arg0.values[i]) }}");
@@ -1542,6 +1544,8 @@ pub fn itertools() {
     println!("impl BaTrait_std_iter_Iterator<u32> for PairIter {{");
     println!("    fn count(move arg0: Self) -> u64 {{ if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }} }}");
     println!("    fn item_clone(arg0: u32) -> u32 {{ arg0 }}");
+    println!("    fn item_cmp(arg0: u32, arg1: u32) -> Ext_std__cmp__Ordering {{ if arg0 < arg1 {{ Ext_std__cmp__Ordering.Less }} else if arg0 > arg1 {{ Ext_std__cmp__Ordering.Greater }} else {{ Ext_std__cmp__Ordering.Equal }} }}");
+    println!("    fn item_lt(arg0: u32, arg1: u32) -> bool {{ arg0 < arg1 }}");
     println!("    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<u32> {{ if arg0.at >= 2 {{ [] }} else if arg0.at == 1 {{ [arg0.values[1]] }} else {{ [arg0.values[0], arg0.values[1]] }} }}");
     println!("    fn last(move arg0: Self) -> Option<u32> {{ if arg0.at >= 2 {{ .None }} else {{ .Some(arg0.values[1]) }} }}");
     println!("    fn next(mut arg0: Self) -> Option<u32> {{");

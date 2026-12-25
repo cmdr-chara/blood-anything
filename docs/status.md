@@ -19,29 +19,29 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 52.96% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,150 bodies (47.04%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 54.20% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,067 bodies (45.80%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 767 | 570 | 57.37% |
+| Rust | 1,337 | 795 | 542 | 59.46% |
 | imageproc | 504 | 198 | 306 | 39.29% |
-| itertools | 914 | 418 | 496 | 45.73% |
+| itertools | 914 | 437 | 477 | 47.81% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
-| regex | 311 | 31 | 280 | 9.97% |
+| regex | 311 | 33 | 278 | 10.61% |
 | log | 81 | 36 | 45 | 44.44% |
-| json | 1,009 | 471 | 538 | 46.68% |
-| image | 1,441 | 571 | 870 | 39.63% |
+| json | 1,009 | 492 | 517 | 48.76% |
+| image | 1,441 | 584 | 857 | 40.53% |
 | libm | 1,033 | 1,020 | 13 | 98.74% |
-| **Total** | **6,696** | **3,546** | **3,150** | **52.96%** |
+| **Total** | **6,696** | **3,629** | **3,067** | **54.20%** |
 
 The report lists 835 local specializations under `instances`. The driver emitted 339 of them and recorded a TODO for 496. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
-On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unsupported items (1,503), callers of blocked functions (395), external types (245), unsupported calls (180), escaping borrows (144) and unresolved trait arguments (120). For example, the generated code lacks a representation of the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
+On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unsupported items (813), callers of blocked functions (518), generic arguments that move (97), generic trait operations (95), const generics (91) and external types (70). For example, the generated code lacks a representation of the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
 
 Follow the [typed setup](../skills/blood-anything/references/automation.md#typed-rust-translation) and check out each pinned revision under `../clones/<basename>`. Review the crates before running Cargo. Dependency resolution, platform and active features can change the counts.
 
@@ -94,6 +94,8 @@ Chains of `step_by`, `skip`, `take`, `rev`, `enumerate` and `zip` over slices, r
 Named functions and closures that only read their captures can be passed as values. Closures that change a capture, use `?` or destructure a parameter stay TODOs. Generic functions declare only the trait bounds their body uses, so some calls take fewer type arguments than before.
 
 Generic iterator functions take the item type as a type argument, functions can return mutable slice views, and every `Result` that does not leave the function is an ordinary `std.Result` value. `Cow<str>` and `Cow<[u8]>` keep their `Borrowed` or `Owned` variant; `to_mut` stays a TODO. A mutable view of a fixed-size array and a local alias of a mutable reference stay TODOs.
+
+Plain function pointers can be passed, stored and called. A call whose arguments change a variable read by an earlier argument, a pointer that takes shared mutable state such as `Cell`, and a handwritten ordering used as a callback stay TODOs. A local struct that only wraps `&mut T` lowers to `T` while it is used in place. Returning it, storing it in a collection or rebinding it stays a TODO. `HashMap` iteration is limited to results that do not depend on order. The [function pointer oracle](../benchmarks/fn_pointer_oracle.rs) checks 13 bodies of TheAlgorithms/Rust. The [radix and map oracle](../benchmarks/radix_maps_oracle.rs) and the typed tests cover the other 15 added with them.
 
 The derived equality tests compare 54 results from the private tic-tac-toe win check on 18 boards for both players and the blank marker. The driver uses rustc structural equality for fieldless enums and preserves custom equality as a TODO.
 
