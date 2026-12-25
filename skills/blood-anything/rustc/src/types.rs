@@ -639,7 +639,6 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 }
 
 pub struct Types<'tcx> {
-    pub const_declarations: RefCell<BTreeMap<String, String>>,
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub io_error_used: std::cell::Cell<bool>,
     pub cow_str_used: std::cell::Cell<bool>,
@@ -647,6 +646,7 @@ pub struct Types<'tcx> {
     pub fmt_radix_used: std::cell::Cell<bool>,
     pub ordering_used: std::cell::Cell<bool>,
     pub helpers: RefCell<BTreeSet<String>>,
+    pub const_declarations: RefCell<BTreeMap<String, String>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
     pub projection_types: RefCell<std::collections::BTreeMap<String, String>>,
