@@ -807,7 +807,7 @@ pub struct Types<'tcx> {
     pub cow_bytes_used: std::cell::Cell<bool>,
     pub fmt_radix_used: std::cell::Cell<bool>,
     pub helpers: RefCell<BTreeSet<String>>,
-    pub const_declarations: RefCell<BTreeMap<String, String>>,
+    pub witness_declarations: RefCell<BTreeMap<String, String>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
     pub projection_types: RefCell<std::collections::BTreeMap<String, String>>,
@@ -843,7 +843,7 @@ impl<'tcx> Types<'tcx> {
         }
         let value = self.blood(ty)?;
         let name = format!("BaConst_{ty}");
-        self.const_declarations
+        self.witness_declarations
             .borrow_mut()
             .entry(name.clone())
             .or_insert_with(|| format!("pub trait {name} {{ fn value() -> {value} }}"));
@@ -878,7 +878,7 @@ impl<'tcx> Types<'tcx> {
             bits.to_string()
         };
         let name = format!("{bound}_{}", literal.replace('-', "neg"));
-        self.const_declarations
+        self.witness_declarations
             .borrow_mut()
             .entry(name.clone())
             .or_insert_with(|| {
@@ -1219,7 +1219,7 @@ impl<'tcx> Types<'tcx> {
         inner.is_primitive()
             || inner.is_str()
             || matches!(inner.kind(), ty::Adt(d, params)
-                if d.did().is_local() && params.is_empty() && !self.recursive_box(*d))
+                if d.did().is_local() && params.is_empty() && !self.recursive_declaration(*d))
     }
 
     pub fn boxed_value(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
@@ -1897,7 +1897,26 @@ impl<'tcx> Types<'tcx> {
                         if regionful || unsized_borrow {
                             return Err(format!("borrowed generic argument {arg}"));
                         }
-                        params.push(self.blood(arg)?);
+                        let value = self.blood(arg)?;
+                        if args.len() == 1
+                            && let ty::Adt(target, target_args) = *arg.kind()
+                            && target.did().is_local()
+                            && target_args.is_empty()
+                            && self.phantom_wrapper(def)
+                            && self.recursive_declaration(target)
+                        {
+                            // Blood follows type arguments when checking layout.
+                            // Id<Node> inside Node would therefore be recursive
+                            // even though its T appears only in PhantomData.
+                            let tag = format!("BaMarker_{value}");
+                            self.witness_declarations
+                                .borrow_mut()
+                                .entry(tag.clone())
+                                .or_insert_with(|| format!("@derive(Copy)\npub struct {tag} {{}}"));
+                            params.push(tag);
+                        } else {
+                            params.push(value);
+                        }
                     }
                     for projection in self.adt_projection_fields(def.did()) {
                         let mut projected = ty::EarlyBinder::bind(tcx, projection)
@@ -2267,9 +2286,28 @@ impl<'tcx> Types<'tcx> {
             })
     }
 
-    // Inlining a Box removes the indirection that gives a recursive type
-    // a finite size. Follow local declarations, including mutual recursion.
-    fn recursive_box(&self, root: ty::AdtDef<'tcx>) -> bool {
+    fn phantom_wrapper(&self, def: ty::AdtDef<'tcx>) -> bool {
+        if !def.did().is_local() || !def.is_struct() {
+            return false;
+        }
+        let mut marker = false;
+        for field in def.all_fields() {
+            let ty = self
+                .tcx
+                .type_of(field.did)
+                .instantiate_identity()
+                .skip_normalization();
+            if ty.ty_adt_def().is_some_and(|adt| adt.is_phantom_data()) {
+                marker = true;
+            } else if ty.has_non_region_param() {
+                return false;
+            }
+        }
+        marker
+    }
+
+    // Follow local declarations, including mutual recursion.
+    fn recursive_declaration(&self, root: ty::AdtDef<'tcx>) -> bool {
         let mut seen = HashSet::new();
         let mut pending = vec![root];
         while let Some(def) = pending.pop() {

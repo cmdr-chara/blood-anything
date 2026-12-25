@@ -35,6 +35,41 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_recursive_phantom_id(self):
+        source = self.root / "markers.rs"
+        output = self.root / "port"
+        source.write_text("""
+use std::marker::PhantomData;
+pub struct Id<T> { raw: u32, marker: PhantomData<fn() -> T> }
+impl<T> Copy for Id<T> {}
+impl<T> Clone for Id<T> { fn clone(&self) -> Self { *self } }
+pub struct Node { next: Id<Node>, value: u32 }
+pub struct Edge { other: Id<Edge> }
+pub struct Pair<T> { item: T, marker: PhantomData<T> }
+pub fn raw<T>(id: Id<T>) -> u32 { id.raw }
+pub fn read(n: &Node) -> u32 { n.next.raw ^ n.value }
+pub fn check(x: u32) -> u32 {
+    let n = Node { next: Id { raw: x, marker: PhantomData }, value: 3 };
+    read(&n)
+}
+pub fn pair(p: &Pair<Node>) -> u32 { p.item.value }
+""")
+        report, _ = self.translate(source, output, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["check"])
+        (output / "markers_test.blood").write_text("""
+namespace baport
+test "phantom parameters remain distinct from stored data" {
+    let id = Id<BaMarker_Node> { raw: 37, marker: () }
+    let other = Id<BaMarker_Edge> { raw: 8, marker: () }
+    assert raw<BaMarker_Node>(id) == 37
+    assert raw<BaMarker_Edge>(other) == 8
+    let n = Node { next: id, value: 6 }
+    assert pair(Pair<Node> { item: n, marker: () }) == 6
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native"], cwd=output, check=True)
+
     def test_indexed_mutable_loans(self):
         source = self.root / "indexed.rs"
         source.write_text("""

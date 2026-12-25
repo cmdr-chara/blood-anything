@@ -3273,7 +3273,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         imported_functions: HashSet::new(),
         names: HashMap::new(),
         helpers: Default::default(),
-        const_declarations: Default::default(),
+        witness_declarations: Default::default(),
         opaque_fields: Default::default(),
         io_error_used: false.into(),
         cow_str_used: false.into(),
@@ -3384,7 +3384,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             base
         };
         // Reserve the prefixes used by generated declarations.
-        let base = if ["BaError", "BaOpaque", "BaTrait_", "BaConst_"]
+        let base = if ["BaError", "BaOpaque", "BaTrait_", "BaConst_", "BaMarker_"]
             .iter()
             .any(|prefix| base.starts_with(prefix))
         {
@@ -4745,7 +4745,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             "extern service BaFfi {\n    fn sin(x: f64) -> f64 = \"sin\"\n    fn cos(x: f64) -> f64 = \"cos\"\n    fn tan(x: f64) -> f64 = \"tan\"\n    fn asin(x: f64) -> f64 = \"asin\"\n    fn acos(x: f64) -> f64 = \"acos\"\n    fn atan(x: f64) -> f64 = \"atan\"\n    fn sinh(x: f64) -> f64 = \"sinh\"\n    fn cosh(x: f64) -> f64 = \"cosh\"\n    fn tanh(x: f64) -> f64 = \"tanh\"\n    fn exp(x: f64) -> f64 = \"exp\"\n    fn exp2(x: f64) -> f64 = \"exp2\"\n    fn log(x: f64) -> f64 = \"log\"\n    fn log2(x: f64) -> f64 = \"log2\"\n    fn log10(x: f64) -> f64 = \"log10\"\n    fn atan2(y: f64, x: f64) -> f64 = \"atan2\"\n    fn sinf(x: f32) -> f32 = \"sinf\"\n    fn cosf(x: f32) -> f32 = \"cosf\"\n    fn tanf(x: f32) -> f32 = \"tanf\"\n    fn asinf(x: f32) -> f32 = \"asinf\"\n    fn acosf(x: f32) -> f32 = \"acosf\"\n    fn atanf(x: f32) -> f32 = \"atanf\"\n    fn sinhf(x: f32) -> f32 = \"sinhf\"\n    fn coshf(x: f32) -> f32 = \"coshf\"\n    fn tanhf(x: f32) -> f32 = \"tanhf\"\n    fn expf(x: f32) -> f32 = \"expf\"\n    fn exp2f(x: f32) -> f32 = \"exp2f\"\n    fn logf(x: f32) -> f32 = \"logf\"\n    fn log2f(x: f32) -> f32 = \"log2f\"\n    fn log10f(x: f32) -> f32 = \"log10f\"\n    fn atan2f(y: f32, x: f32) -> f32 = \"atan2f\"\n}".to_owned(),
         );
     }
-    for (name, declaration) in program.types.const_declarations.borrow().iter() {
+    for (name, declaration) in program.types.witness_declarations.borrow().iter() {
         if used_external.contains(name) {
             definitions.push(declaration.clone());
         }
