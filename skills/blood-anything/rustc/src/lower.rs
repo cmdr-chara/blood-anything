@@ -7746,6 +7746,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(block(&lines))
             }
             E::Field(x, field) => {
+                if let E::MethodCall(_, receiver, [], _) = x.kind
+                    && let Some((read, cell)) = self.program.types.cell_read(
+                        self.tcx.hir_body_owned_by(self.id.expect_local()),
+                    )
+                    && read == e.hir_id
+                {
+                    let owner = self.expr(receiver)?;
+                    let value = self.unique_local("baState".to_owned());
+                    return Ok(format!(
+                        "match {owner}.{} {{ .Some({value}) => {value}.{}, .None => {{ assert false }} }}",
+                        ident(cell), ident(field)
+                    ));
+                }
                 let unary_tuple = matches!(
                     self.check.expr_ty_adjusted(x).peel_refs().kind(),
                     ty::Tuple(fields) if fields.len() == 1

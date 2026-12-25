@@ -20,6 +20,9 @@ pub struct View {
     params: Vec<usize>,
     // A nested view is still partial. Only a complete field ends the check.
     fields: HashMap<Symbol, Option<DefId>>,
+    // Available only to a checked scalar read. Never expose the RefCell
+    // itself as a projected place or pass a guard across a call boundary.
+    cells: HashMap<Symbol, DefId>,
 }
 
 // Crate numbers are local to a rustc invocation. Resolve nested field types
@@ -77,6 +80,7 @@ impl View {
             params: view.params,
             declaration: String::new(),
             fields,
+            cells: HashMap::new(),
         }
     }
 }
@@ -189,7 +193,32 @@ impl<'tcx> Types<'tcx> {
                 partial = true;
             }
         }
-        if !partial || fields.is_empty() {
+        let mut cells = HashMap::new();
+        if fields.is_empty() {
+            // A host taking this snapshot passes None when try_borrow fails.
+            // Keep existing nonempty views and their construction ABI intact.
+            for field in tcx.adt_def(id).all_fields() {
+                let ty = tcx
+                    .type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization();
+                if let ty::Adt(cell, args) = *ty.kind()
+                    && tcx.is_diagnostic_item(rustc_span::sym::RefCell, cell.did())
+                    && let ty::Adt(inner, params) = *args.type_at(0).kind()
+                    && params.is_empty()
+                    && inner.did().is_local()
+                {
+                    self.prepare_view(inner.did(), pending);
+                    if let Some(state) = self.views.get(&inner.did())
+                        && !state.fields.is_empty()
+                    {
+                        rendered.push(format!("{}: Option<{}>", ident(field.name), state.name));
+                        cells.insert(field.name, inner.did());
+                    }
+                }
+            }
+        }
+        if (!partial || fields.is_empty()) && cells.is_empty() {
             return;
         }
         // A type argument used only behind an omitted field can itself be
@@ -213,6 +242,7 @@ impl<'tcx> Types<'tcx> {
                 params,
                 declaration,
                 fields,
+                cells,
             },
         );
     }
@@ -242,6 +272,69 @@ impl<'tcx> Types<'tcx> {
         Ok(applied(&self.views[&id].name, &params))
     }
 
+    // Recognize only a whole getter body, so there is no other operation
+    // between acquiring and dropping the guard. The accessor must itself
+    // be exactly `self.field.borrow()`, with no user code or custom deref.
+    pub fn cell_read(&self, body: &'tcx hir::Body<'tcx>) -> Option<(hir::HirId, Symbol)> {
+        let (binding, tail) = getter_tail(body)?;
+        let read = match tail.kind {
+            E::Cast(value, _) => value,
+            _ => tail,
+        };
+        let E::Field(guard, field) = read.kind else {
+            return None;
+        };
+        let check = self.tcx.typeck_body(body.id());
+        if !check.expr_ty(read).is_primitive() {
+            return None;
+        }
+        let E::MethodCall(_, receiver, [], _) = guard.kind else {
+            return None;
+        };
+        let ty::Ref(_, target, hir::Mutability::Not) = *check.expr_ty(receiver).kind() else {
+            return None;
+        };
+        let owner = target.ty_adt_def()?;
+        let view = self.views.get(&owner.did())?;
+        if view.cells.is_empty() || !local_path(receiver, binding) {
+            return None;
+        }
+        let id = check.type_dependent_def_id(guard.hir_id)?;
+        if self.tcx.trait_of_assoc(id).is_some() {
+            return None;
+        }
+        let accessor = self.tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+        let (this, borrow) = getter_tail(accessor)?;
+        let E::MethodCall(method, place, [], _) = borrow.kind else {
+            return None;
+        };
+        let E::Field(base, cell) = place.kind else {
+            return None;
+        };
+        let inner = *view.cells.get(&cell.name)?;
+        let types = self.tcx.typeck_body(accessor.id());
+        let borrow_id = types.type_dependent_def_id(borrow.hir_id)?;
+        if method.ident.name.as_str() != "borrow"
+            || !local_path(base, this)
+            || self.tcx.trait_of_assoc(borrow_id).is_some()
+            || !self.tcx.is_diagnostic_item(
+                rustc_span::sym::RefCell,
+                types.expr_ty(place).ty_adt_def()?.did(),
+            )
+            || types.expr_ty(base).peel_refs().ty_adt_def()?.did() != owner.did()
+            || check
+                .expr_ty_adjusted(guard)
+                .peel_refs()
+                .ty_adt_def()?
+                .did()
+                != inner
+            || self.views.get(&inner)?.fields.get(&field.name) != Some(&None)
+        {
+            return None;
+        }
+        Some((read.hir_id, cell.name))
+    }
+
     pub fn input_type(&self, body: &'tcx hir::Body<'tcx>, index: usize, ty: Ty<'tcx>) -> Code {
         let ty::Ref(_, inner, _) = *ty.kind() else {
             return self.signature_type(ty);
@@ -253,6 +346,9 @@ impl<'tcx> Types<'tcx> {
             return self.signature_type(ty);
         };
         let pat = body.params[index].pat;
+        if !self.views[&def.did()].cells.is_empty() && self.cell_read(body).is_some() {
+            return self.view_type(def.did(), inner);
+        }
         match pat.kind {
             PatKind::Binding(hir::BindingMode::NONE, binding, _, None) => {
                 let mut scan = Uses {
@@ -297,6 +393,24 @@ impl<'tcx> Types<'tcx> {
         }
         self.view_type(def.did(), inner)
     }
+}
+
+fn getter_tail<'tcx>(body: &'tcx hir::Body<'tcx>) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>)> {
+    let [param] = body.params else { return None };
+    let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
+        return None;
+    };
+    let E::Block(block, _) = body.value.kind else {
+        return None;
+    };
+    if !block.stmts.is_empty() {
+        return None;
+    }
+    Some((binding, block.expr?))
+}
+
+fn local_path(expr: &hir::Expr<'_>, binding: hir::HirId) -> bool {
+    matches!(expr.kind, E::Path(hir::QPath::Resolved(_, path)) if path.res == Res::Local(binding))
 }
 
 // Check the source HIR, including operands that a lowering shortcut might

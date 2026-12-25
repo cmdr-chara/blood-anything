@@ -35,6 +35,67 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_refcell_scalar_getter(self):
+        source = self.root / "getter.rs"
+        output = self.root / "port"
+        source.write_text("""
+use std::{cell::{Ref, RefCell}, rc::Rc};
+pub struct State { value: i32, hidden: Rc<u32> }
+pub struct Owner { state: RefCell<State> }
+impl Owner {
+    pub fn st(&self) -> Ref<'_, State> { self.state.borrow() }
+    pub fn read(&self) -> i32 { self.st().value }
+    pub fn wide(&self) -> i64 { self.st().value as i64 }
+    pub fn hidden(&self) -> u32 { *self.st().hidden }
+    pub fn write(&self) { self.state.borrow_mut().value = 5; }
+    pub fn effect(&self) -> Ref<'_, State> { self.write(); self.state.borrow() }
+    pub fn changed(&self) -> i32 { self.effect().value }
+}
+""")
+        _, items = self.translate(source, output)
+        for name in ("st", "hidden", "write", "effect", "changed"):
+            self.assertTrue(items["Owner_" + name]["todo"])
+        runner = self.root / "oracle.rs"
+        runner.write_text("""
+include!("getter.rs");
+fn main() {
+    for value in [-17, 0, i32::MAX] {
+        let o = Owner { state: RefCell::new(State { value, hidden: Rc::new(7) }) };
+        println!("test \\"read {value}\\" {{");
+        println!("    let o = OwnerView {{ state: .Some(StateView {{ value: {value} }}) }}");
+        let _shared = o.st();
+        println!("    assert Owner_read(o) == {}", o.read());
+        println!("    assert Owner_wide(o) == {}\\n}}", o.wide());
+        drop(_shared);
+        let _exclusive = o.state.borrow_mut();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.read())).is_err());
+    }
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", "+" + TOOLCHAIN, runner, "-o", binary], check=True)
+        cases = subprocess.run([binary], text=True, capture_output=True, check=True).stdout
+        (output / "getter_test.blood").write_text("namespace baport\n" + cases)
+        (output / "conflict_test.blood").write_text("""
+namespace baport
+test "conflicting borrow" {
+    let value = Owner_read(OwnerView { state: .None })
+    assert value == value
+}
+""")
+        reads = subprocess.run(
+            ["blood", "test", "getter_test.blood", "--engine", "native"],
+            cwd=output, text=True, capture_output=True,
+        )
+        self.assertEqual(reads.returncode, 0, reads.stdout + reads.stderr)
+        self.assertIn("passed=3", reads.stdout + reads.stderr)
+        trap = subprocess.run(
+            ["blood", "test", "conflicting borrow", "--engine", "native"],
+            cwd=output, capture_output=True, text=True,
+        )
+        self.assertNotEqual(trap.returncode, 0)
+        self.assertIn("blood trap:", trap.stderr + trap.stdout)
+
     def test_recursive_phantom_id(self):
         source = self.root / "markers.rs"
         output = self.root / "port"
