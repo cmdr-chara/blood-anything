@@ -2127,17 +2127,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.iterator_identity_constructor(e, id, args)? {
             return Ok(code);
         }
-        if matches!(fun.kind, E::Path(_))
-            && let [receiver, rest @ ..] = args
-            && tcx.crate_name(id.krate).as_str() == "core"
-            && tcx.trait_of_assoc(id).is_none()
-            && tcx
-                .impl_of_assoc(id)
-                .is_some_and(|imp| tcx.type_of(imp).skip_binder().is_str())
-            && let Some(value) = self.text_matches(tcx.item_name(id).as_str(), receiver, rest)?
-        {
-            return Ok(value);
-        }
         // `f64::midpoint(a, b)` is the static spelling of the inherent
         // method: same definition, same bits.
         if tcx.item_name(id).as_str() == "midpoint"
@@ -2149,6 +2138,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             if ty.is_floating_point() {
                 return self.float_midpoint(e, ty, first, second);
             }
+        }
+        if matches!(fun.kind, E::Path(_))
+            && let [receiver, rest @ ..] = args
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx
+                .impl_of_assoc(id)
+                .is_some_and(|imp| tcx.type_of(imp).skip_binder().is_str())
+            && let Some(value) = self.text_matches(tcx.item_name(id).as_str(), receiver, rest)?
+        {
+            return Ok(value);
         }
         // Hash container constructors lower to the native Blood ones. The
         // Default::default() on a hash container is the empty map/set: the
