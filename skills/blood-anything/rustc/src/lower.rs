@@ -3649,7 +3649,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         &self,
         head: &'tcx Expr<'tcx>,
         arm: &'tcx hir::Arm<'tcx>,
-    ) -> Option<Writeback> {
+    ) -> Option<Writeback<'tcx>> {
         if arm.guard.is_some() {
             return None;
         }
@@ -3678,10 +3678,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ) {
             return None;
         }
-        let E::Path(ref head_path) = head.kind else {
+        // A field of a local struct also names stable storage. Only follow
+        // built-in references, never an overloaded deref or a computed place.
+        let place = match head.kind {
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) => place,
+            _ => head,
+        };
+        let mut root = place;
+        while let E::Field(base, _) = root.kind {
+            let ty = self.check.expr_ty(base).peel_refs();
+            let def = ty.ty_adt_def()?;
+            if self.check.expr_ty_adjusted(base).peel_refs() != ty
+                || !def.is_struct()
+                || !def.did().is_local()
+                || def.has_dtor(self.tcx)
+            {
+                return None;
+            }
+            root = base;
+        }
+        let E::Path(ref head_path) = root.kind else {
             return None;
         };
-        let Res::Local(scrut) = self.check.qpath_res(head_path, head.hir_id) else {
+        let Res::Local(scrut) = self.check.qpath_res(head_path, root.hir_id) else {
             return None;
         };
         let scrut_ty = self.check.expr_ty(head);
@@ -3717,6 +3736,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         Some(Writeback {
             scrut,
+            place,
             key,
             variant,
         })
@@ -8392,11 +8412,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         let serial = arm.pat.hir_id.local_id.as_u32();
                         let source = self.unique_local(format!("baWsrc{serial}"));
                         let copy = self.unique_local(format!("baWcopy{serial}"));
-                        let outer = self
-                            .bindings
-                            .get(&writeback.scrut)
-                            .cloned()
-                            .unwrap_or_else(|| self.local_name(writeback.scrut));
+                        let outer = if matches!(writeback.place.kind, E::Path(_)) {
+                            self.bindings
+                                .get(&writeback.scrut)
+                                .cloned()
+                                .unwrap_or_else(|| self.local_name(writeback.scrut))
+                        } else {
+                            self.exclusive_place(writeback.place, &mut Vec::new())?
+                                .ok_or("unstable match owner")?
+                        };
                         let saved = self.bindings.insert(writeback.key, copy.clone());
                         let lowered = (|| {
                             let enum_ty = self.ty(self.check.expr_ty(head).peel_refs())?;
@@ -8568,8 +8592,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 }
 
-struct Writeback {
+struct Writeback<'tcx> {
     scrut: hir::HirId,
+    place: &'tcx Expr<'tcx>,
     key: hir::HirId,
     variant: String,
 }
@@ -8893,6 +8918,17 @@ impl<'tcx> intravisit::Visitor<'tcx> for PanicAssertScan<'_, 'tcx> {
 impl<'tcx> intravisit::Visitor<'tcx> for WritebackScan<'_, 'tcx> {
     fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
         match e.kind {
+            // A direct store into the copied payload is committed by defer.
+            // Keep scanning the RHS for escaping aliases and owner overlap.
+            E::Assign(lhs, _, _)
+                if let E::Field(base, _) = lhs.kind
+                    && let E::Path(ref path) = base.kind
+                    && self.check.expr_ty_adjusted(base).peel_refs()
+                        == self.check.expr_ty(base).peel_refs()
+                    && self.check.qpath_res(path, base.hir_id) == Res::Local(self.key) =>
+            {
+                self.allowed.insert(base.hir_id);
+            }
             E::AddrOf(_, _, target) => {
                 let mut nested = KeyUseScan {
                     check: self.check,

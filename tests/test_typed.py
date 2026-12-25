@@ -35,6 +35,39 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_refmut_writeback_field_of_enum_payload(self):
+        source = self.root / "field_writeback.rs"
+        source.write_text("""
+struct Flag { value: bool, default: bool }
+enum Kind { Flag(Flag), Text(String) }
+struct Setting { kind: Kind, name: String }
+impl Setting {
+    fn set(&mut self, value: bool) {
+        match &mut self.kind {
+            Kind::Flag(flag) => flag.value = value,
+            _ => panic!("wrong setting {}", self.name),
+        }
+    }
+}
+pub fn update(x: u32) -> u32 {
+    let mut s = Setting {
+        kind: Kind::Flag(Flag { value: false, default: true }),
+        name: String::new(),
+    };
+    s.set(x > 7);
+    match &s.kind {
+        Kind::Flag(flag) => (flag.value as u32) + 2 * (flag.default as u32),
+        _ => 0,
+    }
+}
+fn escape(s: &mut Setting) -> &mut bool {
+    match &mut s.kind { Kind::Flag(flag) => &mut flag.value, _ => panic!() }
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["update"])
+        self.assertTrue(items["escape"]["todo"])
+
     def test_refmut_writeback_reread_after_match(self):
         source = self.root / "writeback.rs"
         source.write_text("""
