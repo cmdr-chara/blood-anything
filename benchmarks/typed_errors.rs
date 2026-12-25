@@ -602,7 +602,7 @@ mod writers {
         }
         if let Some((tr, wrapper)) = seek {
             println!(
-                "impl {tr} for Sink {{\n    fn seek(mut s: Self, to: Ext_std__io__SeekFrom) -> std.Result<u64, {wrapper}> {{"
+                "impl {tr} for Sink {{\n    fn seek(mut s: Self, move to: Ext_std__io__SeekFrom) -> std.Result<u64, {wrapper}> {{"
             );
             step(wrapper);
             println!(
@@ -803,6 +803,42 @@ mod writers {
                 });
             }
         }
+        // serde_json `Serializer` method bodies, logic copied verbatim: bool
+        // writes through the formatter, unit/none/unit_struct write null, and
+        // an io error becomes `Error::io` with line and column zero.
+        fn ser_oracle_bool<W: Write>(w: &mut W, value: bool) -> io::Result<()> {
+            CompactFormatter.write_bool(w, value)
+        }
+        fn ser_oracle_null<W: Write>(w: &mut W) -> io::Result<()> {
+            CompactFormatter.write_null(w)
+        }
+        {
+            let mut serial = 0;
+            let mut ser_emit = |fail: u64, method: &str, args: &str, run: &dyn Fn(&mut Sink) -> io::Result<()>| {
+                let n = format!("ser{serial}");
+                serial += 1;
+                println!("    let s{n} = Sink {{ hash: 7, calls: 0, fail_at: {fail} }}");
+                println!("    let v{n} = ser__Serializer_W__F__with_formatter<Sink, Plain>(s{n}, fmt)");
+                let call = format!("__a_mut_ser__Serializer_W__F__{method}<Sink, Plain>(mut v{n}{args})");
+                println!(
+                    "    let r{n} = match (try {call}) {{ .Ok(_) => (1u64, false), .Err(e) => (0u64, match e.value.err.code {{ .Io(io) => io.message == \"stop\", _ => false }}) }}"
+                );
+                let mut sink = Sink::new(fail);
+                let result = run(&mut sink);
+                println!("    assert r{n}.0 == {}", if result.is_ok() { 1 } else { 0 });
+                println!("    assert r{n}.1 == {}", result.is_err());
+                println!("    let back{n} = ser__Serializer_W__F__into_inner<Sink, Plain>(move v{n})");
+                println!("    assert back{n}.hash == {} && back{n}.calls == {}", sink.hash, sink.calls);
+            };
+            for fail in [0, 1] {
+                for value in [true, false] {
+                    ser_emit(fail, "serialize_bool", &format!(", {value}"), &move |w| ser_oracle_bool(w, value));
+                }
+                ser_emit(fail, "serialize_unit", "", &|w| ser_oracle_null(w));
+                ser_emit(fail, "serialize_unit_struct", ", \"Unit\"", &|w| ser_oracle_null(w));
+                ser_emit(fail, "serialize_none", "", &|w| ser_oracle_null(w));
+            }
+        }
         for name in ["array", "object"] {
             println!("    let pretty_{name} = ser__PrettyFormatter__a__with_indent(\"  \")");
             println!("    let sink_{name} = Sink {{ hash: 7, calls: 0, fail_at: 0 }}");
@@ -857,17 +893,17 @@ mod writers {
 
     fn blood_byteorder_sink() {
         println!("impl BaTrait_byteorder_lite_WriteBytesExt for Sink {{");
-        println!("    fn write_u8(mut s: Self, byte: u8) -> std.Result<(), BaIoError> {{");
+        println!("    fn write_u8(mut s: Self, move byte: u8) -> std.Result<(), BaIoError> {{");
         println!("        s.calls += 1");
         println!("        if s.calls == s.fail_at {{ return .Err(BaIoError {{ kind: .BrokenPipe, message: \"stop\" }}) }}");
         println!("        s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(byte.to_u64() + 1)");
         println!("        .Ok(())\n    }}");
-        println!("    fn write_u16_byteorder_lite__LittleEndian(mut s: Self, value: u16) -> std.Result<(), BaIoError> {{");
+        println!("    fn write_u16_byteorder_lite__LittleEndian(mut s: Self, move value: u16) -> std.Result<(), BaIoError> {{");
         println!("        s.calls += 1");
         println!("        if s.calls == s.fail_at {{ return .Err(BaIoError {{ kind: .BrokenPipe, message: \"stop\" }}) }}");
         println!("        for byte in [(value % 256u16).to_u8(), (value / 256u16).to_u8()] {{ s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(byte.to_u64() + 1) }}");
         println!("        .Ok(())\n    }}");
-        println!("    fn write_u32_byteorder_lite__LittleEndian(mut s: Self, value: u32) -> std.Result<(), BaIoError> {{");
+        println!("    fn write_u32_byteorder_lite__LittleEndian(mut s: Self, move value: u32) -> std.Result<(), BaIoError> {{");
         println!("        s.calls += 1");
         println!("        if s.calls == s.fail_at {{ return .Err(BaIoError {{ kind: .BrokenPipe, message: \"stop\" }}) }}");
         println!("        for byte in [(value % 256u32).to_u8(), ((value / 256u32) % 256u32).to_u8(), ((value / 65536u32) % 256u32).to_u8(), (value / 16777216u32).to_u8()] {{ s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(byte.to_u64() + 1) }}");

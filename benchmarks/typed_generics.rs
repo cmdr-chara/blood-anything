@@ -135,7 +135,7 @@ fn print_canvas_probe() {
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
-    println!("    fn get_pixel(arg0: Self, arg1: u32, arg2: u32) -> u8 {{");
+    println!("    fn get_pixel(arg0: Self, move arg1: u32, move arg2: u32) -> u8 {{");
     println!("        let at: u64 = ((arg2 * 4) + arg1).to_u64()");
     println!("        arg0.data[at]");
     println!("    }}");
@@ -144,7 +144,7 @@ fn print_canvas_probe() {
     println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
     println!("}}");
     println!("impl BaTrait_image_GenericImage<u8> for CanvasProbe {{");
-    println!("    fn put_pixel(mut arg0: Self, x: u32, y: u32, move pixel: u8) -> () {{");
+    println!("    fn put_pixel(mut arg0: Self, move x: u32, move y: u32, move pixel: u8) -> () {{");
     println!("        let at: u64 = ((y * 4) + x).to_u64()");
     println!("        arg0.data[at] = pixel");
     println!("    }}\n}}");
@@ -152,7 +152,7 @@ fn print_canvas_probe() {
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
-    println!("    fn draw_pixel(mut arg0: Self, x: u32, y: u32, move pixel: u8) -> () {{");
+    println!("    fn draw_pixel(mut arg0: Self, move x: u32, move y: u32, move pixel: u8) -> () {{");
     println!("        let at: u64 = ((y * 4) + x).to_u64()");
     println!("        arg0.data[at] = pixel");
     println!("    }}\n}}");
@@ -284,7 +284,7 @@ fn canvas_projection_snapshots() {
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
-    println!("    fn get_pixel(arg0: Self, x: u32, y: u32) -> Ext_image__Luma<u8> {{ let at: u64 = ((y * 4) + x).to_u64()\n        Ext_image__Luma<u8> {{ field0: [arg0.data[at]] }} }}");
+    println!("    fn get_pixel(arg0: Self, move x: u32, move y: u32) -> Ext_image__Luma<u8> {{ let at: u64 = ((y * 4) + x).to_u64()\n        Ext_image__Luma<u8> {{ field0: [arg0.data[at]] }} }}");
     println!("    fn pixel_black() -> Ext_image__Luma<u8> {{ Ext_image__Luma<u8> {{ field0: [0u8] }} }}");
     println!("    fn pixel_white() -> Ext_image__Luma<u8> {{ Ext_image__Luma<u8> {{ field0: [255u8] }} }}");
     println!("    fn pixel_blend(mut arg0: Ext_image__Luma<u8>, other: Ext_image__Luma<u8>) -> () {{ arg0 = other }}");
@@ -293,7 +293,7 @@ fn canvas_projection_snapshots() {
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (4, 4) }}");
     println!("    fn width(arg0: Self) -> u32 {{ 4 }}");
     println!("    fn height(arg0: Self) -> u32 {{ 4 }}");
-    println!("    fn draw_pixel(mut arg0: Self, x: u32, y: u32, move pixel: Ext_image__Luma<u8>) -> () {{ let at: u64 = ((y * 4) + x).to_u64()\n        arg0.data[at] = pixel.field0[0] }}");
+    println!("    fn draw_pixel(mut arg0: Self, move x: u32, move y: u32, move pixel: Ext_image__Luma<u8>) -> () {{ let at: u64 = ((y * 4) + x).to_u64()\n        arg0.data[at] = pixel.field0[0] }}");
     println!("}}");
     println!("test \"hog draw star mut direct generic\" {{");
     for (case, hist, signed) in [

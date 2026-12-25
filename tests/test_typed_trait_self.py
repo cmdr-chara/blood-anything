@@ -202,6 +202,56 @@ test "generic trait Self bodies" {
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_trait_type_parameters_and_untyped_conversion_literal(self):
+        source = self.root / "trait_parameters.rs"
+        source.write_text("""
+pub trait Convert<Component> {
+    fn convert(component: Component) -> Self;
+}
+impl Convert<u8> for u16 {
+    fn convert(component: u8) -> Self { component as u16 }
+}
+pub fn convert<S, T>(x: S) -> T
+where
+    T: Convert<S>,
+{
+    T::convert(x)
+}
+pub fn zero<T: From<u8>>() -> T { T::from(0) }
+pub fn negative<T: From<i8>>() -> T { T::from(-1) }
+pub fn suffixed<T: From<u8>>() -> T { T::from(2u8) }
+pub fn direct(x: u8) -> u16 { convert::<u8, u16>(x).wrapping_add(zero::<u16>()) }
+pub fn direct_literals() -> i32 { negative::<i8>() as i32 + suffixed::<u16>() as i32 }
+""")
+        report, functions = self.translate(
+            source, self.root / "port", "--verify", "--edges"
+        )
+        self.assertEqual(report["verified_symbols"], ["direct", "direct_literals"])
+        self.assertIsNone(functions["convert"]["todo"])
+        self.assertIsNone(functions["zero"]["todo"])
+        self.assertIsNone(functions["negative"]["todo"])
+        self.assertIsNone(functions["suffixed"]["todo"])
+        port = self.root / "port"
+        (port / "trait_parameter_test.blood").write_text("""namespace baport
+impl BaTrait_Convert<u8> for u16 {
+    fn convert_Component(move arg0: u8) -> u16 { arg0.to_u16() }
+}
+impl BaTrait_std_convert_From<u8> for u16 {
+    fn from_T(move arg0: u8) -> u16 { arg0.to_u16() }
+}
+impl BaTrait_std_convert_From<i8> for i8 {
+    fn from_T(move arg0: i8) -> i8 { arg0 }
+}
+test "trait type parameter witnesses" {
+    assert convert<u8, u16>(move 7u8) == 7u16
+    assert zero<u16>() == 0u16
+    assert negative<i8>() == -1i8
+    assert suffixed<u16>() == 2u16
+}
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
     def test_nested_self_operation_translates_and_runs(self):
         source = self.root / "nested.rs"
         source.write_text("""

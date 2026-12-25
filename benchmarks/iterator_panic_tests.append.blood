@@ -13,7 +13,7 @@ impl baport.BaTrait_std_iter_Iterator<i32> for HugeCountProbe {
     }
     fn next(mut arg0: Self) -> Option<i32> { Option<i32>.None }
     fn last(move arg0: Self) -> Option<i32> { Option<i32>.None }
-    fn nth(mut arg0: Self, arg1: u64) -> Option<i32> { Option<i32>.None }
+    fn nth(mut arg0: Self, move arg1: u64) -> Option<i32> { Option<i32>.None }
     fn size_hint(arg0: Self) -> (u64, Option<u64>) {
         (18446744073709551615u64, Option<u64>.Some(18446744073709551615u64))
     }

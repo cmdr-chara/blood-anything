@@ -19,25 +19,25 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 52.15% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,204 bodies (47.85%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 52.96% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,150 bodies (47.04%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 761 | 576 | 56.92% |
+| Rust | 1,337 | 767 | 570 | 57.37% |
 | imageproc | 504 | 198 | 306 | 39.29% |
-| itertools | 914 | 393 | 521 | 43.00% |
+| itertools | 914 | 418 | 496 | 45.73% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
-| regex | 311 | 29 | 282 | 9.32% |
+| regex | 311 | 31 | 280 | 9.97% |
 | log | 81 | 36 | 45 | 44.44% |
-| json | 1,009 | 467 | 542 | 46.28% |
-| image | 1,441 | 556 | 885 | 38.58% |
-| libm | 1,033 | 1,018 | 15 | 98.55% |
-| **Total** | **6,696** | **3,492** | **3,204** | **52.15%** |
+| json | 1,009 | 471 | 538 | 46.68% |
+| image | 1,441 | 571 | 870 | 39.63% |
+| libm | 1,033 | 1,020 | 13 | 98.74% |
+| **Total** | **6,696** | **3,546** | **3,150** | **52.96%** |
 
-The report lists 765 local specializations under `instances`. The driver emitted 268 of them and recorded a TODO for 497. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The report lists 835 local specializations under `instances`. The driver emitted 339 of them and recorded a TODO for 496. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 

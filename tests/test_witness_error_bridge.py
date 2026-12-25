@@ -144,7 +144,7 @@ class WitnessErrorBridge(unittest.TestCase):
 namespace baport
 pub struct U64Vis { tag: u32 }
 impl BaTrait_serdecore_Visitor<u64> for U64Vis {
-    fn visit_bool_Err1(move arg0: Self, arg1: bool) -> std.Result<u64, Err1> { std.Result<u64, Err1>.Ok(if arg1 { 11 } else { 10 }) }
+    fn visit_bool_Err1(move arg0: Self, move arg1: bool) -> std.Result<u64, Err1> { std.Result<u64, Err1>.Ok(if arg1 { 11 } else { 10 }) }
     fn visit_none_Err1(move arg0: Self) -> std.Result<u64, Err1> { std.Result<u64, Err1>.Ok(20) }
     fn visit_some_ValDe(move arg0: Self, move arg1: ValDe) -> std.Result<u64, Err1> {
         std.Result<u64, Err1>.Ok(match arg1.v { .Bool { field0: b } => if b { 31 } else { 30 }, .Null => 39 })

@@ -22,7 +22,7 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class GenericTraitArgs(unittest.TestCase):
-    def test_concrete_trait_argument_resolves_and_generic_argument_stays_todo(self):
+    def test_concrete_and_generic_trait_arguments_resolve(self):
         import tempfile
 
         with tempfile.TemporaryDirectory() as temporary:
@@ -40,7 +40,7 @@ pub fn generic2<T, S>(x: S) -> T where T: FP<S>, S: Copy { <T as FP<S>>::from_pr
             functions = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(functions["direct"]["todo"])
             self.assertIsNone(functions["generic"]["todo"])
-            self.assertEqual(functions["generic2"]["todo"], "generic trait operation argument")
+            self.assertIsNone(functions["generic2"]["todo"])
             check = subprocess.run(
                 ["blood", "check"], cwd=output, capture_output=True, text=True
             )

@@ -99,6 +99,9 @@ fn main() {
         result(&format!("returned({x})"), returned(x));
         result(&format!("question({x})"), question(x));
     }
+    for (x, y) in [(0u32, 0u32), (3, 4), (u32::MAX - 1, 1)] {
+        println!("    assert overflowing({x}u32, {y}u32) == {}", overflowing(x, y));
+    }
     let mut p = (1, (2, 3));
     split(&mut p);
     println!("    let p: (i32, (i32, i32)) = (1, (2, 3))\n    split(mut p)\n    assert p == ({}, ({}, {}))", p.0, p.1.0, p.1.1);
@@ -129,7 +132,7 @@ class DependencyBodies(unittest.TestCase):
             todos = [line.split()[2] for line in blood.splitlines() if line.startswith("// TODO")]
             self.assertEqual(
                 sorted(todos),
-                ["copied", "overflowing", "stored_tuple", "stored_vec", "wide_of"],
+                ["copied", "stored_tuple", "stored_vec", "wide_of"],
             )
             oracle = subprocess.run(
                 ["cargo", "run", "--quiet"],

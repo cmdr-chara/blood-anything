@@ -1267,7 +1267,7 @@ fn iterator_witness(name: &str, item: &str, left: &str) {
     println!("impl BaTrait_std_iter_Iterator<{item}> for {name} {{");
     println!("    fn next(mut arg0: Self) -> Option<{item}> {{ BaTrait_std_iter_IntoIterator.into_iter_next<{name}>(mut arg0) }}");
     println!("    fn count(move arg0: Self) -> u64 {{ BaTrait_std_iter_Iterator.size_hint(arg0).0 }}");
-    println!("    fn nth(mut arg0: Self, arg1: u64) -> Option<{item}> {{");
+    println!("    fn nth(mut arg0: Self, move arg1: u64) -> Option<{item}> {{");
     println!("        let left: u64 = arg1");
     println!("        while left > 0 {{ if BaTrait_std_iter_Iterator.next(mut arg0).is_none() {{ return .None }}; left -= 1 }}");
     println!("        BaTrait_std_iter_Iterator.next(mut arg0)\n    }}");

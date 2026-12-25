@@ -448,12 +448,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 id: target,
                 args: Some(args),
             })
-        } else if args.types().any(|arg| {
-            arg.ty_adt_def()
-                .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
-        }) {
-            Err("vector argument requires a concrete specialization".into())
         } else {
+            // Rust never specializes a generic body. When a finite concrete
+            // key is not representable (often because a Vec-valued parameter
+            // is mixed with type parameters), the original body is the
+            // semantics-preserving fallback and does not grow the worklist.
             Ok(Key::original(target))
         }
     }
@@ -943,6 +942,36 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
+                    // Vec<T>, [T; N] and [T] implement Deref with the exact
+                    // standard semantics, so the impl can be synthesized for
+                    // the concrete type instead of rejecting the body.
+                    if self.tcx.lang_items().deref_trait() == Some(owner)
+                        && self.register_std_deref_impl(owner, actual)
+                    {
+                        continue;
+                    }
+                    // A trait and implementor that both come from dependency
+                    // crates still have a real impl there: register it so the
+                    // witness can be emitted from the impl's actual bodies.
+                    // External enum implementors (Cow and similar) erase to
+                    // representations whose inner standard witnesses Blood
+                    // cannot provide, so their emitted bodies would not pass
+                    // the checker: keep them TODO conservatively.
+                    let actual_is_external_enum = matches!(
+                        actual.peel_refs().kind(),
+                        ty::Adt(def, _) if def.is_enum() && !def.did().is_local()
+                    );
+                    if !owner.is_local()
+                        && !actual_is_external_enum
+                        && let Some(imp) = self.resolve_cross_impl(owner, actual)
+                    {
+                        let mut impls = self.program.cross_impls.borrow_mut();
+                        let key = (owner, imp, format!("{actual}"));
+                        if !impls.contains(&key) {
+                            impls.push(key);
+                        }
+                        continue;
+                    }
                     return Err("standard trait witness".into());
                 }
             }
@@ -1468,7 +1497,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.normalize_capture(captured, result_ty)
     }
 
-    fn normalize_capture(&mut self, captured: String, result_ty: String) -> Code {
+    pub(super) fn normalize_capture(&mut self, captured: String, result_ty: String) -> Code {
         let held = self.unique_local("baCap".into());
         let ok = self.unique_local("baCapOk".into());
         let err = self.unique_local("baCapErr".into());
@@ -1480,7 +1509,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
-    fn capture_invocation(&mut self, start: usize, code: String) -> Code {
+    pub(super) fn capture_invocation(&mut self, start: usize, code: String) -> Code {
         let call = self.calls[start..].last_mut().ok_or("non-local Result")?;
         if self.program.functions[&call.target].error_value {
             // A value-mode callee already yields the std.Result value: no
@@ -4440,6 +4469,164 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.method_inner(e, receiver, args)
     }
 
+    // A method whose receiver is a bounded type parameter reached through an
+    // auto-deref (`C: Deref<Target = [T]>`) reads the target through the Deref
+    // witness. Reads are exact: while the shared borrow is live Rust forbids
+    // mutating the owner, so the witness view observes the same data. Mutation
+    // through the witness is rejected by Blood and stays a TODO.
+    // The impl of `owner` for a concrete dependency type, when exactly one
+    // impl in the dependency graph has that self type.
+    fn resolve_cross_impl(
+        &mut self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+    ) -> Option<rustc_span::def_id::DefId> {
+        let erased = self.tcx.erase_and_anonymize_regions(actual);
+        // Structural match: the impl can be generic (impl<T> Pixel for
+        // Luma<T>) while the instantiation is concrete. The substitution is
+        // sound because the instantiation only arises from Rust code that
+        // already type-checked, so the impl's where-clauses necessarily hold.
+        let shape_matches = |generic: rustc_middle::ty::Ty<'tcx>,
+                             concrete: rustc_middle::ty::Ty<'tcx>| {
+            match (generic.kind(), concrete.kind()) {
+                (rustc_middle::ty::Adt(gdef, gargs), rustc_middle::ty::Adt(cdef, cargs)) => {
+                    gdef.did() == cdef.did()
+                        && gargs.len() == cargs.len()
+                        && gargs.iter().zip(cargs.iter()).all(|(g, c)| {
+                            match (g.as_type(), c.as_type()) {
+                                (Some(g), Some(c)) => {
+                                    matches!(g.kind(), rustc_middle::ty::Param(_))
+                                        || !g.has_non_region_param() && g == c
+                                }
+                                _ => true,
+                            }
+                        })
+                }
+                _ => !generic.has_non_region_param() && generic == concrete,
+            }
+        };
+        let candidates: Vec<_> = self
+            .tcx
+            .all_impls(owner)
+            .filter(|&imp| {
+                let self_ty = self.tcx.erase_and_anonymize_regions(
+                    self.tcx
+                        .type_of(imp)
+                        .instantiate_identity()
+                        .skip_normalization(),
+                );
+                !imp.is_local() && shape_matches(self_ty, erased)
+            })
+            .collect();
+        match candidates[..] {
+            [only] => Some(only),
+            _ => None,
+        }
+    }
+
+    // Register a synthesized Deref impl for a concrete standard container.
+    // Returns false when the type is not one of Vec<T>, [T; N] or [T], or its
+    // element type is not representable.
+    fn register_std_deref_impl(
+        &mut self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+    ) -> bool {
+        let peeled = actual.peel_refs();
+        let (implementor, element, body) = match peeled.kind() {
+            rustc_middle::ty::Slice(elem) => match self.program.types.blood(*elem) {
+                Ok(elem) => (format!("[{elem}]"), elem.clone(), "arg0".to_string()),
+                Err(_) => return false,
+            },
+            rustc_middle::ty::Array(elem, _) => match self.program.types.blood(*elem) {
+                Ok(elem) => (
+                    self.program.types.blood(peeled).ok().unwrap_or_default(),
+                    elem,
+                    "arg0[..]".to_string(),
+                ),
+                Err(_) => return false,
+            },
+            rustc_middle::ty::Adt(def, args)
+                if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) =>
+            {
+                match self.program.types.blood(args.type_at(0)) {
+                    Ok(elem) => match self.program.types.blood(peeled) {
+                        Ok(implementor) => (implementor, elem, "arg0[..]".to_string()),
+                        Err(_) => return false,
+                    },
+                    Err(_) => return false,
+                }
+            }
+            _ => return false,
+        };
+        if implementor.is_empty() {
+            return false;
+        }
+        let target = format!("[{element}]");
+        let mut impls = self.program.std_deref_impls.borrow_mut();
+        let entry = (owner, implementor, target, body);
+        if !impls.contains(&entry) {
+            impls.push(entry);
+        }
+        true
+    }
+
+    pub(super) fn param_deref_witness(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let ty::Param(param) = self.check.expr_ty(receiver).peel_refs().kind() else {
+            return Ok(None);
+        };
+        if !self
+            .check
+            .expr_adjustments(receiver)
+            .iter()
+            .any(|adjustment| {
+                matches!(
+                    adjustment.kind,
+                    rustc_middle::ty::adjustment::Adjust::Deref(
+                        rustc_middle::ty::adjustment::DerefAdjustKind::Overloaded(_)
+                    )
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let tcx = self.tcx;
+        let Some(deref_tr) = tcx.lang_items().deref_trait() else {
+            return Ok(None);
+        };
+        if !self.program.functions[&self.key]
+            .traits
+            .contains(&(deref_tr, param.index))
+        {
+            return Ok(None);
+        }
+        let Some(method) = tcx
+            .associated_items(deref_tr)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "deref")
+        else {
+            return Ok(None);
+        };
+        let self_ty = self.check.expr_ty(receiver).peel_refs();
+        let args = tcx.mk_args(&[self_ty.into()]);
+        let previous = self.suppress_deref_adjust_error;
+        self.suppress_deref_adjust_error = true;
+        let code = self.call_operation_with_site(
+            e,
+            deref_tr,
+            method.def_id,
+            &[receiver],
+            false,
+            Some(args),
+        );
+        self.suppress_deref_adjust_error = previous;
+        Ok(Some(code?))
+    }
+
     fn method_inner(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -4453,6 +4640,95 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if let Some(witness) = self.param_deref_witness(e, receiver)? {
+            // The method resolved on the deref target of a bounded parameter.
+            // Reads through the witness view are exact; the slice identity
+            // conversions `as_ref`/`as_mut` collapse because the witness
+            // already yields the target data. Mutation through the view is
+            // rejected by Blood and stays a TODO elsewhere.
+            match (name, tcx.trait_of_assoc(id)) {
+                ("as_ref", Some(_)) | ("as_mut", Some(_)) if args.is_empty() => {
+                    if matches!(name, "as_mut") {
+                        return Err("mutable deref witness".into());
+                    }
+                    return Ok(witness);
+                }
+                ("len", None) if args.is_empty() => {
+                    return Ok(format!("({witness}).len()"));
+                }
+                ("is_empty", None) if args.is_empty() => {
+                    return Ok(format!("({witness}).len() == 0"));
+                }
+                _ => {}
+            }
+        }
+        if matches!(name, "get_mut" | "first_mut" | "last_mut")
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let ty::Adt(option_def, option_args) = self.check.expr_ty(e).kind() else {
+                return Err("mutable option element".into());
+            };
+            if tcx.is_lang_item(option_def.did(), LangItem::Option)
+                && option_args.len() == 1
+                && crate::types::mutable_unit(option_args.type_at(0))
+            {
+                let ty::Ref(_, element, hir::Mutability::Mut) = option_args.type_at(0).kind()
+                else {
+                    return Err("mutable option element".into());
+                };
+                let element_ty = self.program.types.blood(*element)?;
+                let mut lines = Vec::new();
+                let Some(base) = self.exclusive_place(receiver, &mut lines)? else {
+                    return Err("mutable option receiver".into());
+                };
+                let mut storage_expr = receiver;
+                loop {
+                    while let E::DropTemps(inner) | E::Use(inner, _) = storage_expr.kind {
+                        storage_expr = inner;
+                    }
+                    let E::MethodCall(_, inner, [], _) = storage_expr.kind else {
+                        break;
+                    };
+                    if !self
+                        .check
+                        .type_dependent_def_id(storage_expr.hir_id)
+                        .is_some_and(|method| tcx.item_name(method).as_str() == "as_mut")
+                    {
+                        break;
+                    }
+                    storage_expr = inner;
+                }
+                let base_ty = self.check.expr_ty(storage_expr).peel_refs();
+                if !matches!(base_ty.kind(), ty::Slice(_) | ty::Array(..))
+                    && !base_ty
+                        .ty_adt_def()
+                        .is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+                {
+                    return Err("mutable option receiver storage".into());
+                }
+                let result = match (name, args) {
+                    ("first_mut", []) => format!(
+                        "if {base}.len() > 0 {{ Option<[{element_ty}]>.Some({base}[0..1]) }} else {{ Option<[{element_ty}]>.None }}"
+                    ),
+                    ("last_mut", []) => format!(
+                        "if {base}.len() > 0 {{ Option<[{element_ty}]>.Some({base}[{base}.len() - 1..{base}.len()]) }} else {{ Option<[{element_ty}]>.None }}"
+                    ),
+                    ("get_mut", [index]) if self.check.expr_ty(index).is_usize() => {
+                        let at = self
+                            .unique_local(format!("baOptionMutAt{}", e.hir_id.local_id.as_u32()));
+                        lines.push(format!("let {at}: u64 = {}", self.slice_bound(index)?));
+                        format!(
+                            "if {at} < {base}.len() {{ Option<[{element_ty}]>.Some({base}[{at}..{at} + 1]) }} else {{ Option<[{element_ty}]>.None }}"
+                        )
+                    }
+                    _ => return Err("mutable option access shape".into()),
+                };
+                lines.push(result);
+                return Ok(block(&lines));
+            }
+        }
         if matches!(name, "unwrap" | "expect")
             && (name == "unwrap" && args.is_empty()
                 || name == "expect"
@@ -4566,6 +4842,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some((key, _)) = self.array_chunks_local(receiver)
         {
             return self.materialize_array_chunks(key, receiver.hir_id);
+        }
+        if args.is_empty()
+            && matches!(name, "len" | "is_empty")
+            && matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Adt(def, box_args) if def.is_box() && matches!(box_args.type_at(0).kind(), ty::Slice(_)))
+        {
+            let len = format!("({}).len()", self.expr(receiver)?);
+            return Ok(if name == "len" {
+                len
+            } else {
+                format!("{len} == 0")
+            });
         }
         if args.is_empty() && matches!(name, "len" | "is_empty") {
             if let Some(chunk) = self.mutable_slice_chunk(receiver) {
@@ -4862,6 +5149,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if args.is_empty() && self.primitive_conversion(id, receiver, self.check.expr_ty(e)) {
             return self.scalar_conversion(receiver, self.check.expr_ty(e));
+        }
+        if args.is_empty()
+            && name == "into_boxed_slice"
+            && !id.is_local()
+            && matches!(tcx.crate_name(id.krate).as_str(), "alloc" | "std")
+            && ty
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_diagnostic_item(sym::Vec, def.did()))
+        {
+            // Box<[T]> uses the same contiguous Vec representation here. The
+            // exact capacity is not observable through the box interface.
+            let value = self.direct_value(receiver)?;
+            let value = if matches!(receiver.kind, E::Path(_) | E::Field(..)) {
+                format!("move {value}")
+            } else {
+                value
+            };
+            return Ok(value);
         }
         if args.is_empty() && self.text_conversion(id, receiver, self.check.expr_ty(e)) {
             return Ok(format!("({}).clone()", self.expr(receiver)?));

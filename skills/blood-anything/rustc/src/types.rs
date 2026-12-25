@@ -215,6 +215,12 @@ pub fn trait_name(tcx: TyCtxt<'_>, id: DefId) -> String {
     format!("BaTrait_{path}")
 }
 
+pub fn encodes_trait_type_parameters(tcx: TyCtxt<'_>, tr: DefId) -> bool {
+    tr.is_local()
+        || tcx.is_diagnostic_item(rustc_span::sym::From, tr)
+        || tcx.is_diagnostic_item(rustc_span::sym::Into, tr)
+}
+
 pub fn associated_types(tcx: TyCtxt<'_>, tr: DefId) -> Vec<DefId> {
     fn direct(tcx: TyCtxt<'_>, tr: DefId) -> Vec<DefId> {
         tcx.associated_items(tr)
@@ -449,6 +455,7 @@ pub struct Types<'tcx> {
     pub names: HashMap<DefId, String>,
     pub implementations: HashMap<DefId, Vec<DefId>>,
     pub trait_implementations: HashMap<DefId, Vec<DefId>>,
+    pub all_trait_impls: HashMap<DefId, Vec<DefId>>,
 }
 
 impl<'tcx> Types<'tcx> {
@@ -1307,6 +1314,9 @@ impl<'tcx> Types<'tcx> {
             ty::Adt(def, _) if def.is_phantom_data() => Ok("()".into()),
             ty::Adt(def, args) if def.is_box() && self.global_allocator(args) => {
                 let inner = args.type_at(0);
+                if let ty::Slice(element) = inner.kind() {
+                    return Ok(format!("Vec<{}>", self.blood(*element)?));
+                }
                 if self.erased_box(args) {
                     return self.blood(inner);
                 }

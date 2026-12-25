@@ -348,7 +348,7 @@ pub fn json() {
     );
     for (kind, tag) in [("u64", 1), ("i64", 2), ("f64", 3)] {
         println!(
-            "    fn serialize_{kind}(move arg0: Self, arg1: {kind}) -> std.Result<i64, MergedError> {{ .Ok({tag}) }}"
+            "    fn serialize_{kind}(move arg0: Self, move arg1: {kind}) -> std.Result<i64, MergedError> {{ .Ok({tag}) }}"
         );
     }
     println!(
@@ -359,13 +359,13 @@ pub fn json() {
         "pub struct MergedVisitor {{ refuse: bool }}\nimpl BaTrait_serde_de_Visitor<i64> for MergedVisitor {{"
     );
     println!(
-        "    fn visit_f64_error__Error(move arg0: Self, arg1: f64) -> std.Result<i64, Error> {{ .Ok(1) }}"
+        "    fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<i64, Error> {{ .Ok(1) }}"
     );
     println!(
-        "    fn visit_i64_error__Error(move arg0: Self, arg1: i64) -> std.Result<i64, Error> {{ .Ok(2) }}"
+        "    fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<i64, Error> {{ .Ok(2) }}"
     );
     println!(
-        "    fn visit_u64_error__Error(move arg0: Self, arg1: u64) -> std.Result<i64, Error> {{ .Ok(3) }}"
+        "    fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<i64, Error> {{ .Ok(3) }}"
     );
     println!(
         "    fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<i64, Error> {{ .Ok(5) }}"

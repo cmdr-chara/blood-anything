@@ -106,6 +106,10 @@ CASES = {
         ["zip2_probe", "zip3_probe", "zip4_probe", "zip5_probe", "zip6_probe", "zip7_probe", "zip8_probe", "zip9_probe", "zip10_probe", "zip11_probe", "zip12_probe"],
         "ziptuple size_hint tuple bindings",
     ),
+    "dtree_probe.rs": (
+        ["dt_probe", "dt_probe_empty", "dt_probe_single_class", "dt_probe_direct"],
+        "decision_tree fit, split search and prediction",
+    ),
     "multiunit_probe.rs": (["multiunzip_unit_probe"], "multiunzip unit tuple bindings"),
     "indexed_new_bodies.rs": (
         [
@@ -594,11 +598,7 @@ test "veb insert out of range" {
         ]
         self.assertEqual(untranslated, [], "char casing must stay TODO")
 
-    def test_vresult_negative_probes_stay_todo(self):
-        # A trait type parameter as the error type cannot thread through the
-        # witness machinery (associated types only). Concrete-error stored
-        # Results are values under the uniform representation and verify in
-        # the positive probes.
+    def test_vresult_trait_type_parameter_error(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         output = Path(tmp.name) / "neg"
@@ -610,9 +610,26 @@ test "veb insert out of range" {
         self.assertEqual(result.returncode, 0, result.stderr[-400:])
         report = json.loads((output / "translation.json").read_text())
         by_name = {f["name"]: f for f in report["functions"]}
-        for name in ("chain_param",):
-            self.assertIn(name, by_name)
-            self.assertTrue(by_name[name].get("todo"), f"{name} must stay TODO")
+        self.assertIn("chain_param", by_name)
+        self.assertIsNone(by_name["chain_param"].get("todo"))
+        (output / "witness_test.blood").write_text("""namespace baport
+impl BaTrait_SrcE<BaError0> for S {
+    fn go_E(mut arg0: Self, move arg1: u32) -> std.Result<u32, BaError0> {
+        arg0.count += 1
+        if (arg1 % 2) == 0 { std.Result<u32, BaError0>.Err(BaError0 { value: "even" }) } else { std.Result<u32, BaError0>.Ok(arg1) }
+    }
+}
+test "trait parameter result error" {
+    let s0 = S { count: 0 }
+    assert match chain_param<S, BaError0>(move s0, 3) { .Ok(v) => v == 3, .Err(_) => false }
+    let s1 = S { count: 0 }
+    assert match chain_param<S, BaError0>(move s1, 2) { .Ok(_) => false, .Err(e) => e.value == "even" }
+}
+""")
+        test = subprocess.run(
+            ["blood", "test", "witness_test.blood"], cwd=output, capture_output=True, text=True
+        )
+        self.assertEqual(test.returncode, 0, test.stdout + test.stderr)
 
     def test_error_negative_probes_stay_todo(self):
         # io::Error::new with a non-text payload cannot capture the Display

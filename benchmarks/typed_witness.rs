@@ -157,10 +157,10 @@ impl BaTrait_serde_de_DeserializeSeed<u64> for WitnessLength {
 pub struct WitnessProbe { }
 impl BaTrait_serde_de_Visitor<u64> for WitnessProbe {
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
-    fn visit_f64_error__Error(move arg0: Self, arg1: f64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
-    fn visit_i64_error__Error(move arg0: Self, arg1: i64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
+    fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
+    fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
-    fn visit_u64_error__Error(move arg0: Self, arg1: u64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
+    fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_unit_error__Error(move arg0: Self) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_none_error__Error(move arg0: Self) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(1000) }
     fn visit_some__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { probe_some(probe_code(arg1), probe_refused(arg1)) }
@@ -461,7 +461,7 @@ impl BaTrait_std_io_Write for WitnessTape {
     }
 }
 impl BaTrait_std_io_Seek for WitnessTape {
-    fn seek(mut arg0: Self, arg1: Ext_std__io__SeekFrom) -> std.Result<u64, BaIoError> {
+    fn seek(mut arg0: Self, move arg1: Ext_std__io__SeekFrom) -> std.Result<u64, BaIoError> {
         if tape_failure(mut arg0) { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
         match arg1 { .Start { field0: n } => { arg0.at = n
             .Ok(n) }, _ => .Ok(0) }
@@ -480,7 +480,7 @@ impl BaTrait_std_io_Read for WitnessTape {
 }
 impl BaTrait_codecs_pnm_decoder_HeaderReader for WitnessTape {
     fn read_next_u32(mut arg0: Self) -> std.Result<u32, ImageError> { .Ok(0) }
-    fn read_bitmap_header(mut arg0: Self, encoding: SampleEncoding) -> std.Result<BitmapHeader, ImageError> {
+    fn read_bitmap_header(mut arg0: Self, move encoding: SampleEncoding) -> std.Result<BitmapHeader, ImageError> {
         match BaTrait_codecs_pnm_decoder_HeaderReader.read_next_u32(mut arg0) {
             .Err(e) => .Err(e),
             .Ok(width) => match BaTrait_codecs_pnm_decoder_HeaderReader.read_next_u32(mut arg0) {

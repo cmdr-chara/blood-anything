@@ -153,8 +153,234 @@ impl CopiedRgbToLuma for u32 {}
 fn rgb_to_luma_u16_oracle(r: u16, g: u16, b: u16) -> u16 {
     <u16 as CopiedRgbToLuma>::rgb_to_luma(r, g, b)
 }
+
 fn rgb_to_luma_u32_oracle(r: u32, g: u32, b: u32) -> u32 {
     <u32 as CopiedRgbToLuma>::rgb_to_luma(r, g, b)
+}
+
+mod copied_color_conversions {
+    use image::{Luma, LumaA, Pixel, Primitive, Rgb, Rgba};
+    use num::Zero;
+
+    pub trait FromPrimitive<Component> {
+        /// Converts from any pixel component type to this type.
+        fn from_primitive(component: Component) -> Self;
+    }
+
+    impl FromPrimitive<u8> for u8 {
+        fn from_primitive(sample: u8) -> Self {
+            sample
+        }
+    }
+    impl FromPrimitive<u16> for u16 {
+        fn from_primitive(sample: u16) -> Self {
+            sample
+        }
+    }
+    impl FromPrimitive<u16> for u8 {
+        fn from_primitive(c16: u16) -> Self {
+            // This expression calculates:
+            //    round(c * u8::MAX / u16::MAX)
+            //  = round(c * 255 / 65535)
+            //  = round(c / 257)
+            //  = trunc((c + 128) / 257)
+            let x: u32 = c16.into();
+            ((x + 128) / 257) as u8
+        }
+    }
+    impl FromPrimitive<u8> for u16 {
+        fn from_primitive(c8: u8) -> Self {
+            // This weird casting to u64 and back to u16 is to help the compiler
+            // optimize RGBA8 -> RGBA16 conversions. Without it, the conversion is
+            // not properly vectorized and about 30% slower.
+            let x: u64 = c8.into();
+            ((x << 8) | x) as u16
+        }
+    }
+
+    pub trait FromColor<Other> {
+        /// Changes `self` to represent `Other` in the color space of `Self`
+        #[allow(clippy::wrong_self_convention)]
+        fn from_color(&mut self, _: &Other);
+    }
+
+    /// Copy-based conversions to target pixel types using `FromColor`.
+    pub(crate) trait IntoColor<Other> {
+        /// Constructs a pixel of the target type and converts this pixel into it.
+        #[allow(clippy::wrong_self_convention)]
+        fn into_color(&self) -> Other;
+    }
+
+    impl<O, S> IntoColor<O> for S
+    where
+        O: Pixel + FromColor<S>,
+    {
+        #[allow(clippy::wrong_self_convention)]
+        fn into_color(&self) -> O {
+            let mut pix = O::broadcast(Zero::zero());
+            pix.from_color(self);
+            pix
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<Luma<S>> for Luma<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, other: &Luma<S>) {
+            let own = self.channels_mut();
+            let other = other.channels();
+            own[0] = T::from_primitive(other[0]);
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<LumaA<S>> for Luma<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, other: &LumaA<S>) {
+            self.channels_mut()[0] = T::from_primitive(other.channels()[0]);
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<LumaA<S>> for LumaA<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, other: &LumaA<S>) {
+            let own = self.channels_mut();
+            let other = other.channels();
+            own[0] = T::from_primitive(other[0]);
+            own[1] = T::from_primitive(other[1]);
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<Luma<S>> for LumaA<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, other: &Luma<S>) {
+            let gray_a = self.channels_mut();
+            gray_a[0] = T::from_primitive(other.channels()[0]);
+            gray_a[1] = T::DEFAULT_MAX_VALUE;
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<Rgba<S>> for Rgba<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, other: &Rgba<S>) {
+            let own = &mut self.0;
+            let other = &other.0;
+            own[0] = T::from_primitive(other[0]);
+            own[1] = T::from_primitive(other[1]);
+            own[2] = T::from_primitive(other[2]);
+            own[3] = T::from_primitive(other[3]);
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<Rgb<S>> for Rgba<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, other: &Rgb<S>) {
+            let rgba = &mut self.0;
+            let rgb = &other.0;
+            rgba[0] = T::from_primitive(rgb[0]);
+            rgba[1] = T::from_primitive(rgb[1]);
+            rgba[2] = T::from_primitive(rgb[2]);
+            rgba[3] = T::DEFAULT_MAX_VALUE;
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<LumaA<S>> for Rgba<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, gray: &LumaA<S>) {
+            let rgba = &mut self.0;
+            let gray = &gray.0;
+            rgba[0] = T::from_primitive(gray[0]);
+            rgba[1] = T::from_primitive(gray[0]);
+            rgba[2] = T::from_primitive(gray[0]);
+            rgba[3] = T::from_primitive(gray[1]);
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<Luma<S>> for Rgba<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, gray: &Luma<S>) {
+            let rgba = &mut self.0;
+            let gray = gray.0[0];
+            rgba[0] = T::from_primitive(gray);
+            rgba[1] = T::from_primitive(gray);
+            rgba[2] = T::from_primitive(gray);
+            rgba[3] = T::DEFAULT_MAX_VALUE;
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<Rgb<S>> for Rgb<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, other: &Rgb<S>) {
+            let own = &mut self.0;
+            let other = &other.0;
+            own[0] = T::from_primitive(other[0]);
+            own[1] = T::from_primitive(other[1]);
+            own[2] = T::from_primitive(other[2]);
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<Rgba<S>> for Rgb<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, other: &Rgba<S>) {
+            let rgb = &mut self.0;
+            let rgba = &other.0;
+            rgb[0] = T::from_primitive(rgba[0]);
+            rgb[1] = T::from_primitive(rgba[1]);
+            rgb[2] = T::from_primitive(rgba[2]);
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<LumaA<S>> for Rgb<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, other: &LumaA<S>) {
+            let rgb = &mut self.0;
+            let gray = other.0[0];
+            rgb[0] = T::from_primitive(gray);
+            rgb[1] = T::from_primitive(gray);
+            rgb[2] = T::from_primitive(gray);
+        }
+    }
+
+    impl<S: Primitive, T: Primitive> FromColor<Luma<S>> for Rgb<T>
+    where
+        T: FromPrimitive<S>,
+    {
+        fn from_color(&mut self, other: &Luma<S>) {
+            let rgb = &mut self.0;
+            let gray = other.0[0];
+            rgb[0] = T::from_primitive(gray);
+            rgb[1] = T::from_primitive(gray);
+            rgb[2] = T::from_primitive(gray);
+        }
+    }
+
+    pub fn into_color<S, O>(value: &S) -> O
+    where
+        S: IntoColor<O>,
+        O: Pixel + FromColor<S>,
+    {
+        value.into_color()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -226,7 +452,7 @@ fn opt_bits(value: Option<f64>) -> String {
 }
 
 fn print_rust_missing_impls() {
-    println!("impl BaTrait_std_convert_From for i32 {{ fn from_u8(x: u8) -> i32 {{ x.to_i32() }} }}");
+    println!("impl BaTrait_std_convert_From<u8> for i32 {{ fn from_T(move x: u8) -> i32 {{ x.to_i32() }} }}");
     for ty in ["i32", "u32", "f64"] {
     }
     println!("impl BaTrait_std_default_Default for i32 {{ fn default() -> i32 {{ 0 }} }}");
@@ -238,8 +464,8 @@ fn print_rust_missing_impls() {
     println!("impl BaTrait_math_binomial_coefficient_num_traits_One for i32 {{ fn one() -> i32 {{ 1 }} }}");
     println!("impl BaTrait_math_binomial_coefficient_num_traits_One for u32 {{ fn one() -> u32 {{ 1u32 }} }}");
     println!("impl BaTrait_math_binomial_coefficient_num_traits_One for f64 {{ fn one() -> f64 {{ 1.0 }} }}");
-    println!("impl BaTrait_math_binomial_coefficient_num_traits_FromPrimitive for i32 {{ fn from_usize(arg0: u64) -> Option<i32> {{ if arg0 <= 2147483647 {{ Option<i32>.Some(arg0.to_i32()) }} else {{ Option<i32>.None }} }} }}");
-    println!("impl BaTrait_math_binomial_coefficient_num_traits_FromPrimitive for f64 {{ fn from_usize(arg0: u64) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }} }}");
+    println!("impl BaTrait_math_binomial_coefficient_num_traits_FromPrimitive for i32 {{ fn from_usize(move arg0: u64) -> Option<i32> {{ if arg0 <= 2147483647 {{ Option<i32>.Some(arg0.to_i32()) }} else {{ Option<i32>.None }} }} }}");
+    println!("impl BaTrait_math_binomial_coefficient_num_traits_FromPrimitive for f64 {{ fn from_usize(move arg0: u64) -> Option<f64> {{ Option<f64>.Some(arg0.to_f64()) }} }}");
 }
 
 fn print_field_impls() {
@@ -251,7 +477,7 @@ fn print_field_impls() {
         println!("impl BaTrait_std_iter_Iterator<{name}> for {name}Elements {{  }}");
         println!("impl BaTrait_math_field_Field<{name}Elements> for {name} {{");
         println!("    fn ONE() -> Self {{ {name} {{ a: 1 }} }}");
-        println!("    fn integer_mul(arg0: Self, arg1: i64) -> Self {{");
+        println!("    fn integer_mul(move arg0: Self, move arg1: i64) -> Self {{");
         println!("        let acc = {name} {{ a: 0 }}");
         println!("        let x = arg0");
         println!("        let n = arg1");
@@ -266,6 +492,9 @@ fn print_field_impls() {
         println!("        }}");
         println!("        acc");
         println!("    }}");
+        println!("}}");
+        println!("impl BaTrait_std_clone_Clone for {name} {{");
+        println!("    fn clone_op(arg0: Self) -> Self {{ arg0 }}");
         println!("}}");
     }
 }
@@ -476,7 +705,63 @@ where
     println!("    assert edge_{ty}_{capacity}.sink == {} && edge_{ty}_{capacity}.capacity == {}{suffix} && edge_{ty}_{capacity}.flow == 0{suffix}", direct.sink, direct.capacity);
 }
 
+
+fn blood_f64_bits(value: f64) -> String {
+    if value.is_nan() {
+        "f64.from_bits(0x7ff8000000000000)".to_string()
+    } else if value == f64::INFINITY {
+        "f64.from_bits(0x7ff0000000000000)".to_string()
+    } else if value == f64::NEG_INFINITY {
+        "f64.from_bits(0xfff0000000000000)".to_string()
+    } else {
+        format!("{value:?}f64")
+    }
+}
+
+fn print_roulette_wheel_tests() {
+    println!("@derive(Copy)");
+    println!("pub struct RouletteTestRng {{ spin: f64 }}");
+    println!("@derive(Copy)");
+    println!("pub struct RouletteChromosome {{ id: i32, fitness: u32 }}");
+    println!("impl BaTrait_rand_RngExt for RouletteTestRng {{");
+    println!("    fn random_range_f64_std__ops__RangeInclusive_f64_(mut arg0: Self, move arg1: Ext_std__ops__RangeInclusive<f64>) -> f64 {{ arg0.spin }}");
+    println!("}}");
+    println!("impl BaTrait_std_convert_Into<f64> for u32 {{");
+    println!("    fn into_T(move arg0: Self) -> f64 {{ arg0.to_f64() }}");
+    println!("}}");
+    println!("impl BaTrait_general_genetic_Chromosome<RouletteTestRng, u32> for RouletteChromosome {{");
+    println!("    fn fitness_Rng_Eval(arg0: Self) -> u32 {{ arg0.fitness }}");
+    println!("}}");
+    println!("test \"missing roulette wheel select generic\" {{");
+    for (case, spin, fitnesses) in [
+        (0, 1.5f64, [1u32, 4, 1]),
+        (1, 0.25, [2u32, 8, 1]),
+        (2, 0.0, [0u32, 0, 3]),
+    ] {
+        let population: Vec<_> = fitnesses
+            .iter()
+            .enumerate()
+            .map(|(id, fitness)| copied_roulette_wheel::TestChromosome {
+                id: id as i32,
+                fitness: *fitness,
+            })
+            .collect();
+        let expected = copied_roulette_wheel::select(spin, &population);
+        let spin_text = blood_f64_bits(spin);
+        println!("    let rw{case} = RouletteWheel<RouletteTestRng> {{ rng: RouletteTestRng {{ spin: {spin_text} }} }}");
+        let values = population
+            .iter()
+            .map(|c| format!("RouletteChromosome {{ id: {}, fitness: {}u32 }}", c.id, c.fitness))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("    let rp{case} = general__genetic__RouletteWheel_Rng__select<RouletteTestRng, u32, RouletteChromosome>(mut rw{case}, [{values}])");
+        println!("    assert rp{case}.0.id == {} && rp{case}.1.id == {}", expected.0, expected.1);
+    }
+    println!("}}");
+}
+
 pub fn rust() {
+    print_roulette_wheel_tests();
     use the_algorithms_rust::data_structures::{FenwickTree, RangeMinimumQuery};
     use the_algorithms_rust::graph::DinicMaxFlow;
     use the_algorithms_rust::searching::kth_smallest;
@@ -912,7 +1197,223 @@ fn blood_debug_nested(values: &[Vec<usize>]) -> String {
     format!("{values:?}")
 }
 
+
+
+mod copied_roulette_wheel {
+    use std::ops::RangeInclusive;
+
+    pub trait CopiedRngExt {
+        fn random_range(&mut self, range: RangeInclusive<f64>) -> f64;
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct FixedRng {
+        pub spin: f64,
+    }
+
+    impl CopiedRngExt for FixedRng {
+        fn random_range(&mut self, _range: RangeInclusive<f64>) -> f64 {
+            self.spin
+        }
+    }
+
+    pub trait Chromosome<Rng: CopiedRngExt, Eval> {
+        /// Mutates this Chromosome, changing its genes
+        fn mutate(&mut self, rng: &mut Rng);
+
+        /// Mixes this chromosome with another one
+        fn crossover(&self, other: &Self, rng: &mut Rng) -> Self;
+
+        /// How well this chromosome fits the problem we're trying to solve
+        /// **The smaller the better it fits** (we could use abs(... - expected_value) for instance
+        fn fitness(&self) -> Eval;
+    }
+
+    pub trait SelectionStrategy<Rng: CopiedRngExt> {
+        fn new(rng: Rng) -> Self;
+
+        /// Selects a portion of the population for reproduction
+        /// Could be totally random ones or the ones that fit best, etc.
+        /// This assumes the population is sorted by how it fits the solution (the first the better)
+        fn select<'a, Eval: Into<f64>, C: Chromosome<Rng, Eval>>(
+            &mut self,
+            population: &'a [C],
+        ) -> (&'a C, &'a C);
+    }
+
+    /// A roulette wheel selection strategy
+    /// https://en.wikipedia.org/wiki/Fitness_proportionate_selection
+    #[allow(dead_code)]
+    pub struct RouletteWheel<Rng: CopiedRngExt> {
+        rng: Rng,
+    }
+    impl<Rng: CopiedRngExt> SelectionStrategy<Rng> for RouletteWheel<Rng> {
+        fn new(rng: Rng) -> Self {
+            Self { rng }
+        }
+
+        fn select<'a, Eval: Into<f64>, C: Chromosome<Rng, Eval>>(
+            &mut self,
+            population: &'a [C],
+        ) -> (&'a C, &'a C) {
+            // We will assign a probability for every item in the population, based on its proportion towards the sum of all fitness
+            // This would work well for an increasing fitness function, but not in our case of a fitness function for which "lower is better"
+            // We thus need to take the reciprocal
+            let mut parents = Vec::with_capacity(2);
+            let fitnesses: Vec<f64> = population
+                .iter()
+                .filter_map(|individual| {
+                    let fitness = individual.fitness().into();
+                    if individual.fitness().into() == 0.0 {
+                        parents.push(individual);
+                        None
+                    } else {
+                        Some(1.0 / fitness)
+                    }
+                })
+                .collect();
+            if parents.len() == 2 {
+                return (parents[0], parents[1]);
+            }
+            let sum: f64 = fitnesses.iter().sum();
+            let mut spin = self.rng.random_range(0.0..=sum);
+            for individual in population {
+                let fitness: f64 = individual.fitness().into();
+                if spin <= fitness {
+                    parents.push(individual);
+                    if parents.len() == 2 {
+                        return (parents[0], parents[1]);
+                    }
+                } else {
+                    spin -= fitness;
+                }
+            }
+            panic!("Could not select parents");
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct TestChromosome {
+        pub id: i32,
+        pub fitness: u32,
+    }
+
+    impl Chromosome<FixedRng, u32> for TestChromosome {
+        fn mutate(&mut self, _rng: &mut FixedRng) {}
+        fn crossover(&self, _other: &Self, _rng: &mut FixedRng) -> Self {
+            *self
+        }
+        fn fitness(&self) -> u32 {
+            self.fitness
+        }
+    }
+
+    pub fn select(
+        spin: f64,
+        population: &[TestChromosome],
+    ) -> (i32, i32) {
+        let mut wheel = RouletteWheel::new(FixedRng { spin });
+        let (left, right) = wheel.select(population);
+        (left.id, right.id)
+    }
+}
+
+fn print_itertools_trait_operation_tests() {
+    println!("impl BaTrait_adaptors_coalesce_DedupPredicate<i32> for DedupEq {{");
+    println!("    fn dedup_pair_T(mut arg0: Self, arg1: i32, arg2: i32) -> bool {{");
+    println!("        adaptors__coalesce__DedupEq_dedup_pair<i32>(mut arg0, arg1, arg2)");
+    println!("    }}");
+    println!("}}");
+    println!("impl BaTrait_std_convert_Into<i64> for i32 {{");
+    println!("    fn into_T(move arg0: Self) -> i64 {{ arg0.to_i64() }}");
+    println!("}}");
+
+    println!("test \"missing itertools coalesce pair generic\" {{");
+    for (case, a, b) in [(0, 7i32, 7), (1, 7, 9), (2, -3, -3), (3, -3, 3)] {
+        let expected = copied_itertools_trait_ops::coalesce(a, b);
+        println!("    let cp{case} = adaptors__coalesce__DedupPred2CoalescePred_DP__coalesce_pair<DedupEq, i32>(mut DedupPred2CoalescePred<DedupEq> {{ field0: DedupEq {{  }} }}, move {a}, move {b})");
+        match expected {
+            Ok(value) => println!("    assert match cp{case} {{ .Ok(v) => v == {value}, .Err(_) => false }}"),
+            Err((x, y)) => println!("    assert match cp{case} {{ .Ok(_) => false, .Err(v) => v.0 == {x} && v.1 == {y} }}"),
+        }
+    }
+    for (case, count, a, b) in [(4, 2usize, 7i32, 7), (5, 3, 7, 9)] {
+        let expected = copied_itertools_trait_ops::coalesce_count(count, a, b);
+        println!("    let cp{case} = adaptors__coalesce__DedupPredWithCount2CoalescePred_DP__coalesce_pair<DedupEq, i32>(mut DedupPredWithCount2CoalescePred<DedupEq> {{ field0: DedupEq {{  }} }}, move ({count}u64, {a}), move {b})");
+        match expected {
+            Ok((c, value)) => println!("    assert match cp{case} {{ .Ok(v) => v.0 == {c}u64 && v.1 == {value}, .Err(_) => false }}"),
+            Err(((c0, x), (c1, y))) => println!("    assert match cp{case} {{ .Ok(_) => false, .Err(v) => v.0.0 == {c0}u64 && v.0.1 == {x} && v.1.0 == {c1}u64 && v.1.1 == {y} }}"),
+        }
+    }
+    println!("}}");
+
+    println!("test \"missing itertools map into call generic\" {{");
+    for (case, value) in [(0, 0i32), (1, -7), (2, i32::MAX)] {
+        let expected: i64 = copied_itertools_trait_ops::map_into(value);
+        println!("    assert adaptors__map__MapSpecialCaseFnInto_U__call<i32, i64>(mut MapSpecialCaseFnInto<i64> {{ field0: () }}, move {value}) == {expected}");
+    }
+    println!("}}");
+
+    println!("test \"missing itertools either into side generic\" {{");
+    for (case, variant, blood) in [
+        (0, itertools::EitherOrBoth::<i64, i32>::Left(11), "EitherOrBoth<i64, i32>.Left { field0: 11 }"),
+        (1, itertools::EitherOrBoth::<i64, i32>::Right(12), "EitherOrBoth<i64, i32>.Right { field0: 12 }"),
+        (2, itertools::EitherOrBoth::<i64, i32>::Both(13, 14), "EitherOrBoth<i64, i32>.Both { field0: 13, field1: 14 }"),
+    ] {
+        let expected = variant.into_left();
+        println!("    assert either_or_both__EitherOrBoth_A__B__into_left<i64, i32>(move {blood}) == {expected}");
+    }
+    for (case, variant, blood) in [
+        (3, itertools::EitherOrBoth::<i32, i64>::Left(15), "EitherOrBoth<i32, i64>.Left { field0: 15 }"),
+        (4, itertools::EitherOrBoth::<i32, i64>::Right(16), "EitherOrBoth<i32, i64>.Right { field0: 16 }"),
+        (5, itertools::EitherOrBoth::<i32, i64>::Both(17, 18), "EitherOrBoth<i32, i64>.Both { field0: 17, field1: 18 }"),
+    ] {
+        let expected = variant.into_right();
+        println!("    assert either_or_both__EitherOrBoth_A__B__into_right<i32, i64>(move {blood}) == {expected}");
+    }
+    println!("}}");
+
+    println!("@derive(Copy)");
+    println!("pub struct TuplePairIter {{ values: [(i32, i32); 2], at: u64 }}");
+    println!("impl BaTrait_Itertools<(i32, i32)> for TuplePairIter {{  }}");
+    println!("impl BaTrait_std_iter_Iterator<(i32, i32)> for TuplePairIter {{");
+    println!("    fn count(move arg0: Self) -> u64 {{ assert false }}");
+    println!("    fn last(move arg0: Self) -> Option<(i32, i32)> {{ assert false }}");
+    println!("    fn item_clone(arg0: (i32, i32)) -> (i32, i32) {{ arg0 }}");
+    println!("    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<(i32, i32)> {{ assert false }}");
+    println!("    fn next(mut arg0: Self) -> Option<(i32, i32)> {{");
+    println!("        if arg0.at >= 2 {{ Option<(i32, i32)>.None }} else {{ let i = arg0.at\n        arg0.at += 1\n        Option<(i32, i32)>.Some(arg0.values[i]) }}");
+    println!("    }}");
+    println!("    fn nth(mut arg0: Self, move arg1: u64) -> Option<(i32, i32)> {{ assert false }}");
+    println!("    fn size_hint(arg0: Self) -> (u64, Option<u64>) {{ assert false }}");
+    println!("}}");
+    println!("impl BaTrait_unziptuple_MultiUnzip<(Vec<i32>, Vec<i32>)> for TuplePairIter {{");
+    println!("    fn multiunzip_FromI(move arg0: Self) -> (Vec<i32>, Vec<i32>) {{");
+    println!("        if arg0.at == 0 {{ ([arg0.values[0].0, arg0.values[1].0], [arg0.values[0].1, arg0.values[1].1]) }} else if arg0.at == 1 {{ ([arg0.values[1].0], [arg0.values[1].1]) }} else {{ ([], []) }}");
+    println!("    }}");
+    println!("}}");
+    println!("test \"missing itertools multiunzip generic\" {{");
+    use itertools::Itertools as _;
+    for (case, pairs) in [
+        (0, vec![(1i32, 20i32), (3, 40)]),
+        (1, vec![(-5i32, 6i32), (7, -8)]),
+    ] {
+        let expected: (Vec<i32>, Vec<i32>) = pairs.clone().into_iter().multiunzip();
+        println!("    let mz{case} = TuplePairIter {{ values: {:?}, at: 0 }}", pairs.as_slice());
+        println!("    let mzout{case} = multiunzip_2<(i32, i32), TuplePairIter, (Vec<i32>, Vec<i32>)>(move mz{case})");
+        println!("    assert mzout{case}.0.len() == {} && mzout{case}.1.len() == {}", expected.0.len(), expected.1.len());
+        for (index, value) in expected.0.iter().enumerate() {
+            println!("    assert mzout{case}.0[{index}] == {value}");
+        }
+        for (index, value) in expected.1.iter().enumerate() {
+            println!("    assert mzout{case}.1[{index}] == {value}");
+        }
+    }
+    println!("}}");
+}
+
 pub fn itertools() {
+    print_itertools_trait_operation_tests();
     use crate::typed_external::merge_original::{MergeLte, OrderingOrBool};
     println!("test \"missing merge lte ordering\" {{");
     for (case, (left, right)) in [(-3i32, -3i32), (-4, 7), (9, -2), (i32::MIN, i32::MAX)].into_iter().enumerate() {
@@ -1046,7 +1547,7 @@ pub fn itertools() {
     println!("    fn next(mut arg0: Self) -> Option<u32> {{");
     println!("        if arg0.at >= 2 {{ Option<u32>.None }} else {{ let i = arg0.at\n        arg0.at += 1\n        Option<u32>.Some(arg0.values[i]) }}");
     println!("    }}");
-    println!("    fn nth(mut arg0: Self, arg1: u64) -> Option<u32> {{");
+    println!("    fn nth(mut arg0: Self, move arg1: u64) -> Option<u32> {{");
     println!("        if arg0.at >= 2 {{ Option<u32>.None }} else if arg1 >= 2 - arg0.at {{ arg0.at = 2\n        Option<u32>.None }} else {{ arg0.at += arg1\n        let i = arg0.at\n        arg0.at += 1\n        Option<u32>.Some(arg0.values[i]) }}");
     println!("    }}");
     println!("    fn size_hint(arg0: Self) -> (u64, Option<u64>) {{ let remaining = if arg0.at >= 2 {{ 0 }} else {{ 2 - arg0.at }}\n        (remaining, Option<u64>.Some(remaining)) }}");
@@ -1150,13 +1651,13 @@ pub fn imageproc() {
     println!("@derive(Copy)");
     println!("pub struct TinyCanvas {{ data: [u8; 6], width: u32, height: u32 }}");
     println!("impl BaTrait_image_GenericImage<u8> for TinyCanvas {{");
-    println!("    fn put_pixel(mut arg0: Self, x: u32, y: u32, move pixel: u8) -> () {{ arg0.data[((y * arg0.width) + x).to_u64()] = pixel }}");
+    println!("    fn put_pixel(mut arg0: Self, move x: u32, move y: u32, move pixel: u8) -> () {{ arg0.data[((y * arg0.width) + x).to_u64()] = pixel }}");
     println!("}}");
     println!("impl BaTrait_image_GenericImageView<u8> for TinyCanvas {{");
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
     println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
-    println!("    fn get_pixel(arg0: Self, x: u32, y: u32) -> u8 {{ arg0.data[((y * arg0.width) + x).to_u64()] }}");
+    println!("    fn get_pixel(arg0: Self, move x: u32, move y: u32) -> u8 {{ arg0.data[((y * arg0.width) + x).to_u64()] }}");
     println!("    fn pixel_black() -> u8 {{ 0 }}");
     println!("    fn pixel_white() -> u8 {{ 255 }}");
     println!("    fn pixel_blend(mut arg0: u8, arg1: u8) -> () {{ arg0 = arg1 }}");
@@ -1165,7 +1666,7 @@ pub fn imageproc() {
     println!("    fn dimensions(arg0: Self) -> (u32, u32) {{ (arg0.width, arg0.height) }}");
     println!("    fn width(arg0: Self) -> u32 {{ arg0.width }}");
     println!("    fn height(arg0: Self) -> u32 {{ arg0.height }}");
-    println!("    fn draw_pixel(mut arg0: Self, x: u32, y: u32, move pixel: u8) -> () {{ arg0.data[((y * arg0.width) + x).to_u64()] = pixel }}");
+    println!("    fn draw_pixel(mut arg0: Self, move x: u32, move y: u32, move pixel: u8) -> () {{ arg0.data[((y * arg0.width) + x).to_u64()] = pixel }}");
     println!("}}");
 
     println!("test \"batch86 draw hollow polygon\" {{");
@@ -1349,7 +1850,7 @@ pub fn imageproc() {
     println!("@derive(Copy)");
     println!("pub struct MissingSource {{ data: [f64; 8], len: u64 }}");
     println!("impl BaTrait_distance_transform_Source for MissingSource {{");
-    println!("    fn get(arg0: Self, arg1: u64) -> f64 {{ arg0.data[arg1] }}");
+    println!("    fn get(arg0: Self, move arg1: u64) -> f64 {{ arg0.data[arg1] }}");
     println!("    fn len(arg0: Self) -> u64 {{ arg0.len }}");
     println!("}}");
     for (name, stride) in [("MissingSink", 1usize), ("WideSink", 2)] {
@@ -1357,7 +1858,7 @@ pub fn imageproc() {
         println!("pub struct {name} {{ data: [f64; 8], len: u64 }}");
         println!("impl BaTrait_distance_transform_Sink for {name} {{");
         println!("    fn len(arg0: Self) -> u64 {{ arg0.len }}");
-        println!("    fn put(mut arg0: Self, arg1: u64, arg2: f64) -> () {{ arg0.data[arg1 * {stride}] = arg2 }}");
+        println!("    fn put(mut arg0: Self, move arg1: u64, move arg2: f64) -> () {{ arg0.data[arg1 * {stride}] = arg2 }}");
         println!("}}");
     }
 
@@ -1485,7 +1986,191 @@ pub fn imageproc() {
     println!("}}");
 }
 
+
+
+mod copied_itertools_trait_ops {
+    use std::marker::PhantomData;
+
+    pub trait DedupPredicate<T> {
+        // TODO replace by Fn(&T, &T)->bool once Rust supports it
+        fn dedup_pair(&mut self, a: &T, b: &T) -> bool;
+    }
+
+    pub trait CoalescePredicate<Item, T> {
+        fn coalesce_pair(&mut self, t: T, item: Item) -> Result<T, (T, T)>;
+    }
+
+    #[derive(Clone)]
+    pub struct DedupPred2CoalescePred<DP>(pub DP);
+
+    impl<DP, T> CoalescePredicate<T, T> for DedupPred2CoalescePred<DP>
+    where
+        DP: DedupPredicate<T>,
+    {
+        fn coalesce_pair(&mut self, t: T, item: T) -> Result<T, (T, T)> {
+            if self.0.dedup_pair(&t, &item) {
+                Ok(t)
+            } else {
+                Err((t, item))
+            }
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct DedupEq;
+
+    impl<T: PartialEq> DedupPredicate<T> for DedupEq {
+        fn dedup_pair(&mut self, a: &T, b: &T) -> bool {
+            a == b
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct DedupPredWithCount2CoalescePred<DP>(pub DP);
+
+    impl<DP, T> CoalescePredicate<T, (usize, T)> for DedupPredWithCount2CoalescePred<DP>
+    where
+        DP: DedupPredicate<T>,
+    {
+        fn coalesce_pair(
+            &mut self,
+            (c, t): (usize, T),
+            item: T,
+        ) -> Result<(usize, T), ((usize, T), (usize, T))> {
+            if self.0.dedup_pair(&t, &item) {
+                Ok((c + 1, t))
+            } else {
+                Err(((c, t), (1, item)))
+            }
+        }
+    }
+
+    pub trait MapSpecialCaseFn<T> {
+        type Out;
+        fn call(&mut self, t: T) -> Self::Out;
+    }
+
+    pub struct MapSpecialCaseFnInto<U>(pub PhantomData<U>);
+
+    impl<T: Into<U>, U> MapSpecialCaseFn<T> for MapSpecialCaseFnInto<U> {
+        type Out = U;
+        fn call(&mut self, t: T) -> Self::Out {
+            t.into()
+        }
+    }
+
+    pub fn coalesce<T: PartialEq>(t: T, item: T) -> Result<T, (T, T)> {
+        DedupPred2CoalescePred(DedupEq).coalesce_pair(t, item)
+    }
+
+    pub fn coalesce_count<T: PartialEq>(
+        count: usize,
+        t: T,
+        item: T,
+    ) -> Result<(usize, T), ((usize, T), (usize, T))> {
+        DedupPredWithCount2CoalescePred(DedupEq).coalesce_pair((count, t), item)
+    }
+
+    pub fn map_into<T: Into<U>, U>(t: T) -> U {
+        MapSpecialCaseFnInto::<U>(PhantomData).call(t)
+    }
+}
+
+fn print_color_conversion_tests() {
+    println!("impl BaTrait_color_FromPrimitive<u16> for u8 {{");
+    println!("    fn from_primitive_Component(move arg0: u16) -> u8 {{ ((arg0.to_u32() + 128u32) / 257u32).to_u8() }}");
+    println!("}}");
+    println!("impl BaTrait_color_FromPrimitive<u8> for u16 {{");
+    println!("    fn from_primitive_Component(move arg0: u8) -> u16 {{ let x: u64 = arg0.to_u64()"); 
+    println!("        (((x << 8u64) | x)).to_u16() }}");
+    println!("}}");
+
+    let conversions: &[(&str, &str, &str, &str)] = &[
+        ("Luma", "", "Luma", ""),
+        ("Luma", "_2", "LumaA", ""),
+        ("LumaA", "", "LumaA", ""),
+        ("LumaA", "_4", "Luma", ""),
+        ("Rgb", "", "Rgb", ""),
+        ("Rgb", "_2", "Rgba", ""),
+        ("Rgb", "_3", "LumaA", ""),
+        ("Rgb", "_4", "Luma", ""),
+        ("Rgba", "", "Rgba", ""),
+        ("Rgba", "_2", "Rgb", ""),
+        ("Rgba", "_3", "LumaA", ""),
+        ("Rgba", "_4", "Luma", ""),
+    ];
+    for (target, suffix, source, _) in conversions {
+        if target != source {
+            continue;
+        }
+        for (s, t) in [("u8", "u16"), ("u16", "u8")] {
+            println!("impl BaTrait_color_FromColor<{source}<{s}>> for {target}<{t}> {{");
+            println!("    fn from_color_Other(mut arg0: Self, arg1: {source}<{s}>) -> () {{");
+            println!("        color__{target}_T__from_color{suffix}<{s}, {t}>(mut arg0, arg1)");
+            println!("    }}");
+            println!("}}");
+        }
+    }
+
+    println!("test \"missing image generic color conversions\" {{");
+    macro_rules! conversion_case {
+        ($case:expr, $target:ident, $tt:ty, $tb:literal, $suffix:literal, $source:ident, $st:ty, $sb:literal, $input:expr, $do_into:expr) => {{
+            let input = image::$source::<$st>($input);
+            let expected: image::$target<$tt> = copied_color_conversions::into_color(&input);
+            let input_values = format!("{:?}", input.0);
+            println!(
+                "    let fcin{} = {}<{}> {{ field0: {} }}",
+                $case, stringify!($source), $sb, input_values
+            );
+            println!(
+                "    let fc{} = {}<{}> {{ field0: [0; {}] }}",
+                $case, stringify!($target), $tb, expected.0.len()
+            );
+            println!(
+                "    color__{}_T__from_color{}<{}, {}>(mut fc{}, fcin{})",
+                stringify!($target), $suffix, $sb, $tb, $case, $case
+            );
+            for (index, value) in expected.0.iter().enumerate() {
+                println!("    assert fc{}.field0[{}] == {}{}", $case, index, value, $tb);
+            }
+            if $do_into {
+                println!(
+                    "    let icin{} = {}<{}> {{ field0: {} }}",
+                    $case, stringify!($source), $sb, input_values
+                );
+                println!(
+                    "    let ic{} = S_into_color<{}, {}<{}>, {}<{}>>(icin{})",
+                    $case,
+                    $tb,
+                    stringify!($target),
+                    $tb,
+                    stringify!($source),
+                    $sb,
+                    $case
+                );
+                for (index, value) in expected.0.iter().enumerate() {
+                    println!("    assert ic{}.field0[{}] == {}{}", $case, index, value, $tb);
+                }
+            }
+        }};
+    }
+    conversion_case!(0, Luma, u16, "u16", "", Luma, u8, "u8", [17], true);
+    conversion_case!(1, Luma, u8, "u8", "_2", LumaA, u16, "u16", [4112, 8224], false);
+    conversion_case!(2, LumaA, u16, "u16", "", LumaA, u8, "u8", [17, 29], true);
+    conversion_case!(3, LumaA, u8, "u8", "_4", Luma, u16, "u16", [4112], false);
+    conversion_case!(4, Rgb, u16, "u16", "", Rgb, u8, "u8", [17, 29, 41], true);
+    conversion_case!(5, Rgb, u8, "u8", "_2", Rgba, u16, "u16", [4112, 8224, 12336, 16448], false);
+    conversion_case!(6, Rgb, u16, "u16", "_3", LumaA, u8, "u8", [17, 29], false);
+    conversion_case!(7, Rgb, u8, "u8", "_4", Luma, u16, "u16", [4112], false);
+    conversion_case!(8, Rgba, u16, "u16", "", Rgba, u8, "u8", [17, 29, 41, 53], true);
+    conversion_case!(9, Rgba, u8, "u8", "_2", Rgb, u16, "u16", [4112, 8224, 12336], false);
+    conversion_case!(10, Rgba, u16, "u16", "_3", LumaA, u8, "u8", [17, 29], false);
+    conversion_case!(11, Rgba, u8, "u8", "_4", Luma, u16, "u16", [4112], false);
+    println!("}}");
+}
+
 pub fn image() {
+    print_color_conversion_tests();
     println!("impl BaTrait_num_traits_ToPrimitive for u8 {{");
     println!("    fn to_f32(arg0: Self) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
     println!("}}");
@@ -1515,8 +2200,8 @@ pub fn image() {
         println!("    fn min_value() -> {ty} {{ {min} }}");
         println!("}}");
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
-        println!("    fn from_f64(arg0: f64) -> Option<{ty}> {{ if arg0 < 0.0f64 {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
-        println!("    fn from_i32(arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
+        println!("    fn from_f64(move arg0: f64) -> Option<{ty}> {{ if arg0 < 0.0f64 {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
+        println!("    fn from_i32(move arg0: i32) -> Option<{ty}> {{ if arg0 < 0 || arg0 > {max_i32} {{ Option<{ty}>.None }} else {{ Option<{ty}>.Some(arg0.to_{ty}()) }} }}");
         println!("}}");
         if ty != "u8" && ty != "u16" {
             println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0{ty} }} }}");
@@ -1525,26 +2210,30 @@ pub fn image() {
     for ty in ["f32", "f64"] {
         println!("impl BaTrait_num_traits_NumCast for {ty} {{");
         if ty == "f64" {
-            println!("    fn from_f64(arg0: f64) -> Option<f64> {{ Option<f64>.Some(arg0) }}");
+            println!("    fn from_f64(move arg0: f64) -> Option<f64> {{ Option<f64>.Some(arg0) }}");
         } else {
-            println!("    fn from_f64(arg0: f64) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
+            println!("    fn from_f64(move arg0: f64) -> Option<f32> {{ Option<f32>.Some(arg0.to_f32()) }}");
         }
-        println!("    fn from_i32(arg0: i32) -> Option<{ty}> {{ Option<{ty}>.Some(arg0.to_{ty}()) }}");
+        println!("    fn from_i32(move arg0: i32) -> Option<{ty}> {{ Option<{ty}>.Some(arg0.to_{ty}()) }}");
         println!("}}");
         println!("impl BaTrait_num_traits_Zero for {ty} {{ fn is_zero(arg0: {ty}) -> bool {{ arg0 == 0.0{ty} }} }}");
     }
-    for (pixel, subpixel, count, has_alpha, max) in [
-        ("Luma<u8>", "u8", 1, false, "255u8"),
-        ("LumaA<u8>", "u8", 2, true, "255u8"),
-        ("Rgb<u8>", "u8", 3, false, "255u8"),
-        ("Rgba<u8>", "u8", 4, true, "255u8"),
-        ("Luma<u16>", "u16", 1, false, "65535u16"),
-        ("Rgb<u16>", "u16", 3, false, "65535u16"),
+    for (pixel, subpixel, count, has_alpha, max, zero) in [
+        ("Luma<u8>", "u8", 1, false, "255u8", "0u8"),
+        ("LumaA<u8>", "u8", 2, true, "255u8", "0u8"),
+        ("Rgb<u8>", "u8", 3, false, "255u8", "0u8"),
+        ("Rgba<u8>", "u8", 4, true, "255u8", "0u8"),
+        ("Luma<u16>", "u16", 1, false, "65535u16", "0u16"),
+        ("LumaA<u16>", "u16", 2, true, "65535u16", "0u16"),
+        ("Rgb<u16>", "u16", 3, false, "65535u16", "0u16"),
+        ("Rgba<u16>", "u16", 4, true, "65535u16", "0u16"),
     ] {
         println!("impl BaTrait_traits_Pixel<{subpixel}> for {pixel} {{");
         println!("    fn CHANNEL_COUNT() -> u8 {{ {count}u8 }}");
         println!("    fn HAS_ALPHA() -> bool {{ {has_alpha} }}");
+        println!("    fn broadcast(move arg0: {subpixel}) -> Self {{ {pixel} {{ field0: [arg0; {count}] }} }}");
         println!("    fn subpixel_DEFAULT_MAX_VALUE() -> {subpixel} {{ {max} }}");
+        println!("    fn subpixel_zero() -> {subpixel} {{ {zero} }}");
         println!("    fn to_luma_alpha(arg0: Self) -> LumaA<{subpixel}> {{ assert false }}");
         println!("}}");
     }
@@ -1608,12 +2297,12 @@ pub fn image() {
         println!("    fn larger_div(move arg0: u32, move arg1: u32) -> u32 {{ arg0 / arg1 }}");
         println!("    fn larger_from_Self(move arg0: {ty}) -> Option<u32> {{ Option<u32>.Some(arg0.to_u32()) }}");
         println!("    fn larger_from_Self_Larger(move arg0: u32) -> Option<{ty}> {{ if arg0 <= {max} {{ Option<{ty}>.Some(arg0.to_{ty}()) }} else {{ Option<{ty}>.None }} }}");
-        println!("    fn larger_from_u32(arg0: u32) -> Option<u32> {{ Option<u32>.Some(arg0) }}");
+        println!("    fn larger_from_u32(move arg0: u32) -> Option<u32> {{ Option<u32>.Some(arg0) }}");
         println!("    fn larger_gt(arg0: u32, arg1: u32) -> bool {{ arg0 > arg1 }}");
         println!("    fn larger_lt(arg0: u32, arg1: u32) -> bool {{ arg0 < arg1 }}");
         println!("    fn larger_mul(move arg0: u32, move arg1: u32) -> u32 {{ arg0 * arg1 }}");
         println!("    fn larger_zero() -> u32 {{ 0u32 }}");
-        println!("    fn to_larger(arg0: {ty}) -> u32 {{ arg0.to_u32() }}");
+        println!("    fn to_larger(move arg0: {ty}) -> u32 {{ arg0.to_u32() }}");
         println!("}}");
     }
     println!("impl BaTrait_traits_Enlargeable<u64> for u32 {{");
@@ -1623,13 +2312,13 @@ pub fn image() {
     println!("    fn larger_from_Self(move arg0: u32) -> Option<u64> {{ Option<u64>.Some(arg0.to_u64()) }}");
     println!("    fn larger_from_Self_Larger(move arg0: u64) -> Option<u32> {{ if arg0 <= 4294967295u64 {{ Option<u32>.Some(arg0.to_u32()) }} else {{ Option<u32>.None }} }}");
     println!(
-        "    fn larger_from_u32(arg0: u32) -> Option<u64> {{ Option<u64>.Some(arg0.to_u64()) }}"
+        "    fn larger_from_u32(move arg0: u32) -> Option<u64> {{ Option<u64>.Some(arg0.to_u64()) }}"
     );
     println!("    fn larger_gt(arg0: u64, arg1: u64) -> bool {{ arg0 > arg1 }}");
     println!("    fn larger_lt(arg0: u64, arg1: u64) -> bool {{ arg0 < arg1 }}");
     println!("    fn larger_mul(move arg0: u64, move arg1: u64) -> u64 {{ arg0 * arg1 }}");
     println!("    fn larger_zero() -> u64 {{ 0u64 }}");
-    println!("    fn to_larger(arg0: u32) -> u64 {{ arg0.to_u64() }}");
+    println!("    fn to_larger(move arg0: u32) -> u64 {{ arg0.to_u64() }}");
     println!("}}");
 
     println!("test \"missing image enlargeable defaults\" {{");
@@ -1706,13 +2395,17 @@ pub fn image() {
     println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaNoPixel {{");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
+    println!("    fn broadcast(move arg0: u8) -> Self {{ DefaultAlphaNoPixel {{ field0: [arg0; 2] }} }}");
     println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
+    println!("    fn subpixel_zero() -> u8 {{ 0u8 }}");
     println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ assert false }}");
     println!("}}");
     println!("impl BaTrait_traits_Pixel<u8> for DefaultAlphaYesPixel {{");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ true }}");
+    println!("    fn broadcast(move arg0: u8) -> Self {{ DefaultAlphaYesPixel {{ field0: [arg0; 2] }} }}");
     println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
+    println!("    fn subpixel_zero() -> u8 {{ 0u8 }}");
     println!("    fn to_luma_alpha(arg0: Self) -> LumaA<u8> {{ LumaA<u8> {{ field0: [arg0.field0[0], arg0.field0[1]] }} }}");
     println!("}}");
     println!("test \"missing image default pixel alpha\" {{");
@@ -1759,7 +2452,7 @@ pub fn image() {
     // AArch64 with NEON compiles the variant that calls MulAdd.
     if cfg!(target_arch = "aarch64") {
         for ty in ["u32", "i32"] {
-            println!("impl BaTrait_num_traits_MulAdd<{ty}> for {ty} {{ fn mul_add(arg0: {ty}, arg1: {ty}, arg2: {ty}) -> {ty} {{ (arg0 * arg1) + arg2 }} }}");
+            println!("impl BaTrait_num_traits_MulAdd<{ty}> for {ty} {{ fn mul_add(move arg0: {ty}, move arg1: {ty}, move arg2: {ty}) -> {ty} {{ (arg0 * arg1) + arg2 }} }}");
         }
     }
     println!("test \"missing image numeric kernels\" {{");

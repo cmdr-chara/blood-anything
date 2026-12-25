@@ -382,7 +382,7 @@ pub fn use_exponent(x: f32) -> u32 { exponent(x) }
             todos = {
                 item["name"]: item["todo"] for item in report["functions"] if item["todo"]
             }
-            self.assertEqual(todos, {"T_cast_from": "generic trait operation"})
+            self.assertEqual(todos, {})
             self.assertEqual(report["verified_symbols"], ["use_exponent"])
 
     def test_copy_closure_arguments_and_formatted_panic_shapes(self):

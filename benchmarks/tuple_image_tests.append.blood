@@ -1,3 +1,6 @@
+impl baport.BaTrait_std_clone_Clone for TestImage { fn clone_op(arg0: TestImage) -> TestImage { arg0.clone() } fn clone_from(mut arg0: TestImage, arg1: TestImage) -> () { arg0 = arg1.clone() } }
+impl baport.BaTrait_std_clone_Clone for baport.Rgba<u8> { fn clone_op(arg0: baport.Rgba<u8>) -> baport.Rgba<u8> { arg0 } fn clone_from(mut arg0: baport.Rgba<u8>, arg1: baport.Rgba<u8>) -> () { arg0 = arg1 } }
+
 @derive(Copy)
 pub struct TestImage { data: [Rgba<u8>; 16], width: u32, height: u32 }
 
@@ -10,7 +13,7 @@ impl baport.BaTrait_images_generic_image_GenericImageView<Rgba<u8>> for TestImag
     fn dimensions(this: Self) -> (u32, u32) { (this.width, this.height) }
     fn width(this: Self) -> u32 { this.width }
     fn height(this: Self) -> u32 { this.height }
-    fn get_pixel(this: Self, x: u32, y: u32) -> Rgba<u8> { this.data[((y * this.width) + x).to_u64()] }
+    fn get_pixel(this: Self, move x: u32, move y: u32) -> Rgba<u8> { this.data[((y * this.width) + x).to_u64()] }
     fn pixel_invert(mut pixel: Rgba<u8>) -> () {
         pixel.field0[0] = 255u8 - pixel.field0[0]
         pixel.field0[1] = 255u8 - pixel.field0[1]
@@ -32,7 +35,7 @@ impl baport.BaTrait_images_generic_image_GenericImageView<Rgba<u8>> for TestImag
     }
 }
 impl baport.BaTrait_images_generic_image_GenericImage<Rgba<u8>> for TestImage {
-    fn put_pixel(mut this: Self, x: u32, y: u32, move pixel: Rgba<u8>) -> () {
+    fn put_pixel(mut this: Self, move x: u32, move y: u32, move pixel: Rgba<u8>) -> () {
         this.data[((y * this.width) + x).to_u64()] = pixel
     }
 }
@@ -918,7 +921,7 @@ impl baport.BaTrait_traits_Lerp<f32> for u8 {
     fn ratio_from_Self_Ratio(move arg0: f32) -> Option<u8> {
         if arg0 < 0.0f32 || arg0 > 255.0f32 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) }
     }
-    fn ratio_from_i32(arg0: i32) -> Option<f32> { Option<f32>.Some(arg0.to_f32()) }
+    fn ratio_from_i32(move arg0: i32) -> Option<f32> { Option<f32>.Some(arg0.to_f32()) }
     fn ratio_gt(arg0: f32, arg1: f32) -> bool { arg0 > arg1 }
     fn ratio_lt(arg0: f32, arg1: f32) -> bool { arg0 < arg1 }
     fn ratio_mul(move arg0: f32, move arg1: f32) -> f32 { arg0 * arg1 }
@@ -934,8 +937,8 @@ impl baport.BaTrait_num_traits_Bounded for u8 {
     fn min_value() -> u8 { 0u8 }
 }
 impl baport.BaTrait_num_traits_NumCast for u8 {
-    fn from_f64(arg0: f64) -> Option<u8> { if arg0 <= -1.0f64 || arg0 >= 256.0f64 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
-    fn from_i32(arg0: i32) -> Option<u8> { if arg0 < 0 || arg0 > 255 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
+    fn from_f64(move arg0: f64) -> Option<u8> { if arg0 <= -1.0f64 || arg0 >= 256.0f64 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
+    fn from_i32(move arg0: i32) -> Option<u8> { if arg0 < 0 || arg0 > 255 { Option<u8>.None } else { Option<u8>.Some(arg0.to_u8()) } }
 }
 
 test "generic u8 lerp clamps like rust" {

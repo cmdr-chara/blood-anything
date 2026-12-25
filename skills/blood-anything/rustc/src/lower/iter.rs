@@ -897,6 +897,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")
                 && (ty.is_array()
                     || ty.is_slice()
+                    || matches!(ty.kind(), ty::Adt(def, args) if def.is_box() && matches!(args.type_at(0).kind(), ty::Slice(_)))
                     || ty
                         .ty_adt_def()
                         .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
@@ -1825,6 +1826,108 @@ impl<'tcx> Lower<'_, 'tcx> {
             setup.push(format!("for {binder} in {source} {}", block(&steps)));
             return Ok(block(&setup));
         }
+        if let ("try_fold", [init, f]) = (name, args) {
+            fn tail_contains<'a>(expr: &Expr<'a>, target: hir::HirId) -> bool {
+                if expr.hir_id == target {
+                    return true;
+                }
+                match expr.kind {
+                    E::Block(body, _) => body.expr.is_some_and(|tail| tail_contains(tail, target)),
+                    E::If(_, then, otherwise) => {
+                        tail_contains(then, target)
+                            || otherwise.is_some_and(|expr| tail_contains(expr, target))
+                    }
+                    E::Match(_, arms, _) => arms.iter().any(|arm| tail_contains(arm.body, target)),
+                    E::DropTemps(inner) => tail_contains(inner, target),
+                    E::Ret(Some(inner)) => tail_contains(inner, target),
+                    _ => false,
+                }
+            }
+            let output = self.check.expr_ty(e);
+            let ty::Adt(def, output_args) = output.kind() else {
+                return Err("try_fold output".into());
+            };
+            if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+                return Err("try_fold output".into());
+            }
+            let acc_ty = output_args.type_at(0);
+            if !self.plain_copy_data(acc_ty) || self.program.types.borrowed(acc_ty) {
+                return Err("try_fold accumulator".into());
+            }
+            let mut uses_try = false;
+            let mut nested_try = false;
+            if let E::Closure(closure) = f.kind {
+                struct TryScan<'tcx> {
+                    tcx: TyCtxt<'tcx>,
+                    depth: usize,
+                    direct: bool,
+                    nested: bool,
+                }
+                impl<'v, 'tcx> Visitor<'v> for TryScan<'tcx> {
+                    fn visit_expr(&mut self, expr: &'v hir::Expr<'v>) {
+                        if matches!(expr.kind, E::Match(_, _, MatchSource::TryDesugar(_))) {
+                            if self.depth == 0 {
+                                self.direct = true;
+                            } else {
+                                self.nested = true;
+                            }
+                        }
+                        if let E::Closure(closure) = expr.kind {
+                            let body = self.tcx.hir_body(closure.body);
+                            self.depth += 1;
+                            self.visit_expr(body.value);
+                            self.depth -= 1;
+                            return;
+                        }
+                        hir::intravisit::walk_expr(self, expr);
+                    }
+                }
+                let body = self.tcx.hir_body(closure.body);
+                let mut scan = TryScan {
+                    tcx: self.tcx,
+                    depth: 0,
+                    direct: false,
+                    nested: false,
+                };
+                scan.visit_expr(body.value);
+                uses_try = scan.direct;
+                nested_try = scan.nested;
+            }
+            if uses_try && nested_try {
+                return Err("nested closure ? in try_fold".into());
+            }
+            // A closure-local `?` can only become the caller's `return .None`
+            // when the whole try_fold is the function result. On that path
+            // closure None and function None are the same observable result.
+            let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+            if uses_try && !tail_contains(body.value, e.hir_id) {
+                return Err("try_fold is not the function result".into());
+            }
+            let acc = self.unique_local(format!("baTryFold{n}"));
+            let failed = self.unique_local(format!("baTryFoldFailed{n}"));
+            let step = self.unique_local(format!("baTryFoldStep{n}"));
+            let value = self.unique_local(format!("baTryFoldValue{n}"));
+            let mut captures = Vec::new();
+            let previous = self.tail_option_closure;
+            self.tail_option_closure = uses_try;
+            let lowered = self.closure(f, &[&acc, &item], &mut captures);
+            self.tail_option_closure = previous;
+            let lowered = lowered?;
+            let acc_blood = self.ty(acc_ty)?;
+            let output_blood = self.ty(output)?;
+            steps.push(format!("let {step}: {output_blood} = {lowered}"));
+            steps.push(format!(
+                "match {step} {{ .Some({value}) => {acc} = {value}, .None => {{\n    {failed} = true\n    break\n}} }}"
+            ));
+            setup.push(format!("let {acc}: {acc_blood} = {}", self.expr(init)?));
+            setup.push(format!("let {failed}: bool = false"));
+            setup.extend(captures);
+            setup.push(format!("for {binder} in {source} {}", block(&steps)));
+            setup.push(format!(
+                "if {failed} {{ {output_blood}.None }} else {{ {output_blood}.Some({acc}) }}"
+            ));
+            return Ok(block(&setup));
+        }
         let ty = self.ty(self.check.expr_ty(e))?;
         let mut captures = Vec::new();
         let (init, update) = match (name, args) {
@@ -1962,10 +2065,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                     } else {
                         return Err("non-char string iterator".into());
                     }
-                } else if self.tcx.is_diagnostic_item(sym::Vec, def.did()) {
+                } else if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    || (def.is_box() && matches!(args.type_at(0).kind(), ty::Slice(_)))
+                {
                     // Blood push copies scalars. Other elements must be plain
                     // data to clone, or values a closure has just built.
-                    let element = args.type_at(0);
+                    let element = if def.is_box() {
+                        match args.type_at(0).kind() {
+                            ty::Slice(element) => *element,
+                            _ => return Err("collect element".into()),
+                        }
+                    } else {
+                        args.type_at(0)
+                    };
                     let scalar = element.is_numeric() || element.is_bool() || element.is_char();
                     let refers = element
                         .walk()
@@ -1974,13 +2086,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                         if path.ident.name.as_str() == "map" && matches!(f.kind, E::Closure(_)));
                     if scalar {
                         ("[]".into(), format!("{acc}.push({item})"))
-                    } else if refers || element.has_non_region_param() {
+                    } else if refers {
                         return Err("collect element".into());
-                    } else if fresh
-                        && element
-                            .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
-                    {
-                        ("[]".into(), format!("{acc}.push({item})"))
+                    } else if fresh {
+                        ("[]".into(), format!("{acc}.push(move {item})"))
+                    } else if element.has_non_region_param() {
+                        return Err("collect element".into());
                     } else if self.plain_copy_data(element) {
                         ("[]".into(), format!("{acc}.push(({item}).clone())"))
                     } else {

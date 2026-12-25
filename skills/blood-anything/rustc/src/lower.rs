@@ -176,6 +176,14 @@ pub struct Lower<'a, 'tcx> {
     mutable_array_views: HashMap<hir::HirId, MutableChunkedView>,
     mutable_tail_views: HashMap<hir::HirId, MutableChunkedView>,
     mutable_range_aliases: HashMap<hir::HirId, MutableRangeAlias>,
+    // Locals whose Rust type is a mutable unit reference and whose value is
+    // the one-element mutable slice representation (bound from a matched or
+    // unwrapped view, never a plain reborrow).
+    unit_view_locals: HashSet<hir::HirId>,
+    // While lowering the input of a Deref witness the unadjusted parameter
+    // value is exactly what the witness consumes; the adjustment is handled
+    // by the witness call itself.
+    suppress_deref_adjust_error: bool,
     text_views: HashSet<String>,
     own_text_views: bool,
     writebacks: Vec<ActiveWriteback>,
@@ -183,6 +191,7 @@ pub struct Lower<'a, 'tcx> {
     loan_claimed: bool,
     suppress_box_copy: bool,
     in_closure: bool,
+    tail_option_closure: bool,
     closure_result_value: bool,
     loop_depth: usize,
     loop_labels: HashMap<hir::HirId, usize>,
@@ -415,6 +424,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             mutable_array_views: HashMap::new(),
             mutable_tail_views: HashMap::new(),
             mutable_range_aliases: HashMap::new(),
+            unit_view_locals: HashSet::new(),
+            suppress_deref_adjust_error: false,
             text_views: HashSet::new(),
             own_text_views: false,
             writebacks: Vec::new(),
@@ -431,6 +442,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             prologues,
             pattern_guards: RefCell::new(Vec::new()),
             in_closure: false,
+            tail_option_closure: false,
             closure_result_value: false,
             loop_depth: 0,
             loop_labels: HashMap::new(),
@@ -655,6 +667,33 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // `container.as_mut()` is the identity place only for the standard
+    // containers (Vec, arrays, slices): a bounded parameter or a local type
+    // can run arbitrary code in its own AsMut impl, which must not be
+    // stripped.
+    fn as_mut_identity_place(&mut self, expr: &'tcx Expr<'tcx>, inner: &'tcx Expr<'tcx>) -> bool {
+        let standard_as_mut =
+            self.check
+                .type_dependent_def_id(expr.hir_id)
+                .is_some_and(|id| {
+                    self.tcx.item_name(id).as_str() == "as_mut"
+                        && self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                            self.tcx.is_diagnostic_item(rustc_span::sym::AsMut, tr)
+                        })
+                });
+        standard_as_mut
+            && matches!(self.check.expr_ty(expr).peel_refs().kind(), ty::Slice(..))
+            && (matches!(
+                self.check.expr_ty(inner).peel_refs().kind(),
+                ty::Array(..) | ty::Slice(_)
+            ) || self
+                .check
+                .expr_ty(inner)
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())))
+    }
+
     // The place behind a mutable borrow, with every index evaluated once and
     // checked where Rust takes the borrow.
     fn exclusive_place(
@@ -674,6 +713,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.expr(expr).map(Some)
             }
             E::AddrOf(hir::BorrowKind::Ref, _, place) => self.exclusive_place(place, lines),
+            E::MethodCall(_, inner, [], _) if self.as_mut_identity_place(expr, inner) => {
+                self.exclusive_place(inner, lines)
+            }
             E::Unary(UnOp::Deref, place) if self.check.expr_ty(place).is_ref() => {
                 self.exclusive_place(place, lines)
             }
@@ -4094,6 +4136,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let binding_ty = self.check.instantiate(self.check.node_type(key));
                 if let ty::Ref(_, inner, mutability) = binding_ty.kind()
                     && !crate::types::mutable_view(self.tcx, binding_ty)
+                    && !self.unit_view_locals.contains(&key)
                     && (*mutability == hir::Mutability::Mut
                         || (!inner
                             .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
@@ -4206,6 +4249,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if !parent.is_local()
                     && let [inner] = parts
                 {
+                    if self.tcx.is_lang_item(parent, crate::LangItem::OptionSome)
+                        && let ty::Adt(def, args) = self.check.pat_ty(pat).kind()
+                        && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                        && args.len() == 1
+                        && crate::types::mutable_unit(args.type_at(0))
+                    {
+                        inner.walk(|part| {
+                            if let PatKind::Binding(_, key, _, None) = part.kind
+                                && crate::types::mutable_unit(
+                                    self.check.instantiate(self.check.node_type(key)),
+                                )
+                            {
+                                self.unit_view_locals.insert(key);
+                            }
+                            true
+                        });
+                    }
                     return Ok(format!(".{variant}({})", self.pattern(inner)?));
                 }
                 if self.tcx.def_kind(parent) != hir::def::DefKind::Variant
@@ -5264,6 +5324,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
             cursor = inner;
         }
+        if let E::Path(ref path) = cursor.kind
+            && let Res::Local(local) = self.check.qpath_res(path, cursor.hir_id)
+            && self.unit_view_locals.contains(&local)
+        {
+            let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(expr).kind() else {
+                return None;
+            };
+            return Some(*inner);
+        }
         let (id, args) = match cursor.kind {
             E::MethodCall(_, _, _, _) => {
                 let id = self.check.type_dependent_def_id(cursor.hir_id)?;
@@ -5766,7 +5835,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             _ if text => self.tcx.types.u8,
             _ => return Err("unsupported slice base".into()),
         };
-        if !element.is_primitive() && !matches!(element.kind(), ty::Param(_)) {
+        if !element.is_primitive()
+            && !matches!(element.kind(), ty::Param(_))
+            && !self.program.types.is_copy(element)
+        {
             return Err("non-Copy slice element".into());
         }
         let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
@@ -5983,6 +6055,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // The adjusted type can hide a user-defined Deref that selects a
         // different slice. Blood accepts Vec directly as a slice view.
         if self.check.expr_ty_adjusted(e).peel_refs().is_slice()
+            && !self.suppress_deref_adjust_error
             && self.check.expr_adjustments(e).iter().any(|adjustment| {
                 matches!(
                     adjustment.kind,
@@ -6850,6 +6923,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
             }
             E::Index(x, index, _) => {
+                if let Some(witness) = self.param_deref_witness(e, x)? {
+                    // Reading an element of the deref target is exact through
+                    // the witness view; mutations stay a TODO because witness
+                    // views are immutable in Blood 0.0.19.
+                    return Ok(format!("({witness})[{}]", self.slice_bound(index)?));
+                }
                 if let Some(chunk) = self.mutable_slice_chunk(x) {
                     let suffix = index.hir_id.local_id.as_u32();
                     let at = self.unique_local(format!("baSliceChunkAt{suffix}"));
@@ -7200,7 +7279,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     t.ty_adt_def()
                         .is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::Option))
                 };
-                if option(self.check.expr_ty(value)) && option(ret) && !self.in_closure {
+                if option(self.check.expr_ty(value))
+                    && option(ret)
+                    && (!self.in_closure || self.tail_option_closure)
+                {
                     let n = e.hir_id.local_id.as_u32();
                     let subject = self.unique_local(format!("baTry{n}"));
                     let payload = self.unique_local(format!("baSome{n}"));

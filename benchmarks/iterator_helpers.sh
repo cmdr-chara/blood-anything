@@ -690,13 +690,24 @@ mod lazy_private_probe {
         prefilled.buffer.push(9);
         assert_eq!(prefilled.count(), 4);
     }
+
+    #[test]
+    fn lazy_private_probe_get_at_exact() {
+        let mut pool = LazyBuffer::new(10..13);
+        pool.buffer.push(10);
+        pool.buffer.push(11);
+        pool.buffer.push(12);
+        assert_eq!(pool.get_at(&[1usize, 2]), vec![11, 12]);
+    }
 }
 RS
 cat >> "$probe/itertools-private-src/combinations.rs" <<'RS'
 
 #[cfg(test)]
 mod combinations_private_probe {
-    use super::CombinationsGeneric;
+    use super::{combinations, remaining_for, CombinationsGeneric, PoolIndex};
+    use crate::lazy_buffer::LazyBuffer;
+    use crate::Itertools;
 
     #[test]
     fn combinations_private_probe_new() {
@@ -705,6 +716,69 @@ mod combinations_private_probe {
         assert_eq!(c.indices, vec![0, 2]);
         assert_eq!(c.pool.len(), 0);
         assert_eq!(c.n(), 0);
+    }
+
+    #[test]
+    fn combinations_private_probe_exact_counts() {
+        assert_eq!(remaining_for(3, true, &[0, 1]), Some(3));
+        assert_eq!(remaining_for(4, true, &[0, 1]), Some(6));
+        assert_eq!(remaining_for(4, false, &[0, 1]), Some(5));
+        assert_eq!(remaining_for(4, false, &[1, 2]), Some(2));
+        assert_eq!(remaining_for(1, true, &[0, 1]), Some(0));
+        let wide: Vec<usize> = (0..30).collect();
+        assert_eq!(remaining_for(100, false, &wide), None);
+
+        let c = combinations(10..14, 2);
+        assert!(c.first);
+        assert_eq!(c.indices, vec![0, 1]);
+        assert_eq!(c.pool.len(), 0);
+        assert_eq!(c.size_hint(), (6, Some(6)));
+        assert_eq!(combinations(10..14, 2).count(), 6);
+        assert_eq!(combinations(10..14, 2).n_and_count(), (4, 6));
+
+        let cm = (10..14).combinations(2);
+        assert!(cm.first);
+        assert_eq!(cm.indices, vec![0, 1]);
+    }
+
+    #[test]
+    fn combinations_private_probe_exact_extract() {
+        let mut pool = LazyBuffer::new(10..13);
+        assert!(pool.get_next());
+        assert!(pool.get_next());
+        assert!(pool.get_next());
+        let indices = vec![0usize, 2];
+        assert_eq!(<Vec<usize> as PoolIndex<i32>>::extract_item(&indices, &pool), vec![10, 12]);
+        let boxed: Box<[usize]> = vec![0usize, 2].into_boxed_slice();
+        assert_eq!(<Box<[usize]> as PoolIndex<i32>>::extract_item(&boxed, &pool), vec![10, 12]);
+    }
+
+    #[derive(Debug)]
+    struct ExtractItemProbe { value: i32, cloned: i32 }
+    impl Clone for ExtractItemProbe {
+        fn clone(&self) -> Self {
+            Self { value: self.value, cloned: self.cloned + 1 }
+        }
+    }
+    struct ExtractIteratorProbe { at: i32 }
+    impl Iterator for ExtractIteratorProbe {
+        type Item = ExtractItemProbe;
+        fn next(&mut self) -> Option<ExtractItemProbe> {
+            if self.at >= 2 { return None; }
+            self.at += 1;
+            Some(ExtractItemProbe { value: self.at, cloned: 0 })
+        }
+    }
+
+    #[test]
+    fn combinations_private_probe_extract_clone_order() {
+        let mut pool = LazyBuffer::new(ExtractIteratorProbe { at: 0 });
+        assert!(pool.get_next());
+        assert!(pool.get_next());
+        let out = <Vec<usize> as PoolIndex<ExtractItemProbe>>::extract_item(&vec![1usize, 0], &pool);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].value, out[0].cloned), (2, 1));
+        assert_eq!((out[1].value, out[1].cloned), (1, 1));
     }
 }
 RS
@@ -720,6 +794,73 @@ mod replacement_private_probe {
         assert!(c.first);
         assert_eq!(c.indices, vec![0, 2]);
         assert_eq!(c.pool.len(), 0);
+    }
+
+    #[test]
+    fn replacement_private_probe_constructor_exact() {
+        let c = super::combinations_with_replacement(10..14, 2);
+        assert!(c.first);
+        assert_eq!(&*c.indices, &[0, 0]);
+        assert_eq!(c.pool.len(), 0);
+        let cm = crate::Itertools::combinations_with_replacement(10..14, 2);
+        assert!(cm.first);
+        assert_eq!(&*cm.indices, &[0, 0]);
+    }
+}
+RS
+
+cat >> "$probe/itertools-private-src/permutations.rs" <<'RS'
+
+#[cfg(test)]
+mod permutations_private_probe {
+    use super::{permutations, PermutationState};
+    use crate::Itertools;
+
+    #[test]
+    fn permutations_private_probe_exact() {
+        let p = permutations(10..14, 2);
+        assert!(matches!(p.state, PermutationState::Start { k: 2 }));
+        assert_eq!(p.vals.len(), 0);
+        assert_eq!(p.size_hint(), (12, Some(12)));
+        assert_eq!(permutations(10..14, 2).count(), 12);
+        let pm = (10..14).permutations(2);
+        assert!(matches!(pm.state, PermutationState::Start { k: 2 }));
+    }
+
+    #[test]
+    fn permutation_state_size_hint_exact() {
+        assert_eq!(PermutationState::Start { k: 2 }.size_hint_for(4), (12, Some(12)));
+        assert_eq!(PermutationState::Start { k: 5 }.size_hint_for(4), (0, Some(0)));
+        assert_eq!(PermutationState::Buffered { k: 2, min_n: 3 }.size_hint_for(4), (10, Some(10)));
+        let loaded = PermutationState::Loaded {
+            indices: vec![0usize, 1, 2, 3].into_boxed_slice(),
+            cycles: vec![2usize, 1].into_boxed_slice(),
+        };
+        assert_eq!(loaded.size_hint_for(4), (7, Some(7)));
+        assert_eq!(PermutationState::End.size_hint_for(4), (0, Some(0)));
+        assert_eq!(PermutationState::Start { k: 50 }.size_hint_for(100), (usize::MAX, None));
+    }
+}
+RS
+cat >> "$probe/itertools-private-src/powerset.rs" <<'RS'
+
+#[cfg(test)]
+mod powerset_private_probe {
+    use super::{powerset, remaining_for};
+    use crate::Itertools;
+
+    #[test]
+    fn powerset_private_probe_exact() {
+        let p = powerset(10..14);
+        assert_eq!(p.combs.k(), 0);
+        assert_eq!(p.combs.n(), 0);
+        let pm = (10..14).powerset();
+        assert_eq!(pm.combs.k(), 0);
+        assert_eq!(pm.combs.n(), 0);
+        assert_eq!(remaining_for(3, 0), Some(7));
+        assert_eq!(remaining_for(4, 1), Some(11));
+        assert_eq!(remaining_for(2, 2), Some(0));
+        assert_eq!(remaining_for(100, 0), None);
     }
 }
 RS

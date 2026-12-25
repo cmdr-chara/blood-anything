@@ -1,7 +1,7 @@
 use crate::lower::{Lower, Operation};
 use crate::types::{
-    Code, Types, associated_types, ident, projection_copy, projection_name, projection_owner_name,
-    result_parts, trait_name, type_param_name, wide_int,
+    Code, Types, associated_types, encodes_trait_type_parameters, ident, projection_copy,
+    projection_name, projection_owner_name, result_parts, trait_name, type_param_name, wide_int,
 };
 use hir::{
     PatKind,
@@ -483,6 +483,7 @@ struct TraitUseScan<'a, 'tcx> {
     owner: DefId,
     uses: HashSet<(DefId, u32)>,
     edges: Vec<(u32, DefId, u32)>,
+    all_trait_impls: &'a HashMap<DefId, Vec<DefId>>,
 }
 
 impl<'tcx> TraitUseScan<'_, 'tcx> {
@@ -564,9 +565,37 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
         // its default body is not the callee at this edge, so requirements of
         // that body must not become requirements of the caller. Propagate only
         // through inherent or impl bodies, or an instance rustc could resolve.
+        // A default method no local impl overrides always runs the default
+        // body for every implementor of this crate, so its requirements do
+        // propagate exactly like an inherent body.
+        let target_generics = self.tcx.generics_of(target);
+        let target_own_generics = target_generics.own_params.iter().any(|param| {
+            matches!(
+                param.kind,
+                ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+            )
+        });
+        let default_always = target_own_generics
+            && self
+                .tcx
+                .trait_of_assoc(target)
+                .is_some_and(|tr| tr.is_local())
+            && self.tcx.defaultness(target).has_value()
+            && self
+                .all_trait_impls
+                .get(&self.tcx.trait_of_assoc(target).unwrap())
+                .into_iter()
+                .flatten()
+                .all(|&imp| {
+                    !self
+                        .tcx
+                        .impl_item_implementor_ids(imp)
+                        .contains_key(&target)
+                });
         let propagates_body = resolved_instance
             || self.tcx.trait_of_assoc(target).is_none()
-            || self.tcx.impl_of_assoc(target).is_some();
+            || self.tcx.impl_of_assoc(target).is_some()
+            || default_always;
         let generics = self.tcx.generics_of(target);
         let type_params: Vec<u32> = (0..generics.count())
             .filter_map(|index| {
@@ -637,6 +666,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 owner: self.owner,
                 uses: HashSet::new(),
                 edges: Vec::new(),
+                all_trait_impls: self.all_trait_impls,
             };
             hir::intravisit::Visitor::visit_expr(&mut nested, body.value);
             self.uses.extend(nested.uses);
@@ -645,6 +675,29 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
         }
         match expr.kind {
             hir::ExprKind::MethodCall(_, receiver, _, _) => {
+                // An auto-deref through a bounded type parameter needs the
+                // Deref witness even when the resolved method itself is an
+                // inherent slice method with no trait of its own.
+                if matches!(
+                    self.check.expr_ty(receiver).peel_refs().kind(),
+                    ty::Param(_)
+                ) && let Some(deref) = self.tcx.lang_items().deref_trait()
+                    && self
+                        .check
+                        .expr_adjustments(receiver)
+                        .iter()
+                        .any(|adjustment| {
+                            matches!(
+                                adjustment.kind,
+                                rustc_middle::ty::adjustment::Adjust::Deref(
+                                    rustc_middle::ty::adjustment::DerefAdjustKind::Overloaded(_)
+                                )
+                            )
+                        })
+                    && let ty::Param(param) = self.check.expr_ty(receiver).peel_refs().kind()
+                {
+                    self.uses.insert((deref, param.index));
+                }
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
                     && let Some(tr) = self.tcx.trait_of_assoc(method)
                 {
@@ -667,6 +720,21 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 }
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id) {
                     self.forward_edges(method, self.check.node_args(expr.hir_id), false);
+                }
+            }
+            hir::ExprKind::Index(base, _, _) => {
+                if let Some(deref) = self.tcx.lang_items().deref_trait()
+                    && let ty::Param(param) = self.check.expr_ty(base).peel_refs().kind()
+                    && self.check.expr_adjustments(base).iter().any(|adjustment| {
+                        matches!(
+                            adjustment.kind,
+                            rustc_middle::ty::adjustment::Adjust::Deref(
+                                rustc_middle::ty::adjustment::DerefAdjustKind::Overloaded(_)
+                            )
+                        )
+                    })
+                {
+                    self.uses.insert((deref, param.index));
                 }
             }
             hir::ExprKind::Unary(_, operand) => {
@@ -751,6 +819,7 @@ fn representable_caller_trait(tcx: TyCtxt<'_>, tr: ty::TraitRef<'_>) -> bool {
 fn needed_trait_uses<'tcx>(
     tcx: TyCtxt<'tcx>,
     ids: &[DefId],
+    all_trait_impls: &HashMap<DefId, Vec<DefId>>,
 ) -> HashMap<DefId, HashSet<(DefId, u32)>> {
     let mut scans = HashMap::new();
     let mut edges: HashMap<DefId, Vec<(u32, DefId, u32)>> = HashMap::new();
@@ -766,6 +835,7 @@ fn needed_trait_uses<'tcx>(
             owner: id,
             uses: HashSet::new(),
             edges: Vec::new(),
+            all_trait_impls,
         };
         hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
         let sig = tcx
@@ -1691,7 +1761,6 @@ impl<'tcx> Function<'tcx> {
         self.snapshot_text =
             types.snapshot_output(output) || forwards_input_slice(tcx, types, body, output);
         let snapshot_borrow_type = if self.error.is_none()
-            && !output.has_aliases()
             && types.snapshot_borrowed_data(output)
             && (types.static_borrowed_output(output)
                 || (!self.snapshot_text && types.snapshot_borrowed_output(output)))
@@ -1712,21 +1781,27 @@ impl<'tcx> Function<'tcx> {
         {
             return Err("escaping borrow".into());
         }
+        // Copy-out loans keep priority whenever their body projection really
+        // applies: the element copy then reinserts exactly. When it does not,
+        // a contiguous mutable unit view is tried next, since a borrowed
+        // vector/slice element writes through without any copy.
+        self.loan_projection = if types.mutable_loan_output(output) {
+            loan_projection(tcx, types, key, sig)
+        } else {
+            None
+        };
         self.output = if let Some(result) = value_result {
             result
         } else if let Some(snapshot) = snapshot_borrow_type {
             snapshot
+        } else if self.loan_projection.is_some() {
+            types.mutable_loan_type(output)?
         } else if types.mutable_view_output(output) {
             types.mutable_view_type(output)?
         } else if types.mutable_loan_output(output) {
             types.mutable_loan_type(output)?
         } else {
             types.signature_type(output)?
-        };
-        self.loan_projection = if types.mutable_loan_output(output) {
-            loan_projection(tcx, types, key, sig)
-        } else {
-            None
         };
         let numeric = |t: ty::Ty<'_>| {
             t.is_numeric()
@@ -1834,7 +1909,36 @@ impl<'tcx> Function<'tcx> {
                 .get(crate::LangItem::Iterator)
                 .is_some_and(|iterator| self.implied_trait(types, id, iterator, param));
         let implementor_name = type_param_name(param.name, param.index);
+        let explicit_trait = tcx.param_env(id).caller_bounds().find_map(|clause| {
+            let bound = clause.as_trait_clause()?.skip_binder();
+            (bound.def_id() == owner
+                && matches!(bound.self_ty().kind(), ty::Param(p) if p.index == param.index))
+            .then_some(bound.trait_ref)
+        });
         let mut arguments = Vec::new();
+        for formal in &tcx.generics_of(owner).own_params {
+            if !encodes_trait_type_parameters(tcx, owner)
+                || !matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
+                || formal.name == rustc_span::kw::SelfUpper
+            {
+                continue;
+            }
+            let actual = explicit_trait
+                .and_then(|tr| tr.args.get(formal.index as usize))
+                .and_then(|arg| arg.as_type());
+            let rendered = if let Some(actual) = actual {
+                if matches!(actual.peel_refs().kind(), ty::Param(p) if p.index == param.index) {
+                    implementor_name.clone()
+                } else {
+                    types
+                        .signature_type(actual)
+                        .unwrap_or_else(|_| ident(formal.name))
+                }
+            } else {
+                ident(formal.name)
+            };
+            arguments.push(rendered);
+        }
         let mut declarations = Vec::new();
         let mut symbolic_names = Vec::new();
         for item in associated {
@@ -1909,7 +2013,9 @@ impl<'tcx> Function<'tcx> {
                                 && matches!(alias.args.type_at(0).kind(), ty::Param(p) if p.index == param.index)
                     ) || marker_or_auto_trait(tcx, nested)
                         || (tcx.is_lang_item(nested, crate::LangItem::Clone)
-                            && (projection_copy(tcx, item)
+                            && ((tcx.is_lang_item(owner, crate::LangItem::Iterator)
+                                && tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, item))
+                                || projection_copy(tcx, item)
                                 || caller_copy
                                 || bounds.iter().any(|bound| bound == "Copy")))
                         || tcx.is_diagnostic_item(rustc_span::sym::Ord, nested)
@@ -2045,11 +2151,37 @@ impl<'tcx> Function<'tcx> {
         bounds
     }
 
-    fn code(&self, body: &str, public: bool, called_in_crate: bool) -> String {
+    fn code(
+        &self,
+        body: &str,
+        public: bool,
+        called_in_crate: bool,
+        clone_witness: Option<&str>,
+    ) -> String {
         let vis = if public { "pub" } else { "priv" };
         let mut head = format!("{vis} fn {}", self.name);
-        if !self.generics.is_empty() {
-            head.push_str(&format!("<{}>", self.generics.join(", ")));
+        // Copy implies Clone in Rust, and the witness copy insertion clones
+        // parameter operands through the Clone witness operation. The
+        // insertion is only known once the body is lowered, so the witness
+        // bound is added here, where body and generics meet. The only
+        // implementors a parameter takes in the closed world are the
+        // driver-generated primitive Clone impls.
+        let generics = if let Some(witness) = clone_witness {
+            self.generics
+                .iter()
+                .map(|declaration| {
+                    if declaration.contains("Copy") && !declaration.contains(witness) {
+                        format!("{declaration} + {witness}")
+                    } else {
+                        declaration.clone()
+                    }
+                })
+                .collect::<Vec<_>>()
+        } else {
+            self.generics.clone()
+        };
+        if !generics.is_empty() {
+            head.push_str(&format!("<{}>", generics.join(", ")));
         }
         let args = self
             .params
@@ -2202,6 +2334,15 @@ fn regex_lite_word_present(text: &str, word: &str) -> bool {
 pub struct Program<'tcx> {
     pub types: Types<'tcx>,
     pub functions: HashMap<Key<'tcx>, Function<'tcx>>,
+    // Concrete standard implementors (Vec/array/slice) that need a synthesized
+    // Deref impl because a generic body is instantiated on them:
+    // (trait, implementor, target, body).
+    pub std_deref_impls:
+        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String, String, String)>>,
+    // Dependency-crate impls required by concrete instantiations:
+    // (trait, impl block, self type).
+    pub cross_impls:
+        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId, String)>>,
 }
 
 impl<'tcx> Program<'tcx> {
@@ -2236,7 +2377,10 @@ impl<'tcx> Program<'tcx> {
             lower.mutable_loan_body()
         } else if self.functions[&key].loan_projection.is_none()
             && normalized_signature(self.types.tcx, key)
-                .map(|sig| self.types.mutable_loan_output(sig.output()))
+                .map(|sig| {
+                    self.types.mutable_loan_output(sig.output())
+                        && !self.types.mutable_view_output(sig.output())
+                })
                 .unwrap_or(false)
         {
             Err("mutable loan projection".into())
@@ -2359,18 +2503,36 @@ fn replace_type_tokens(text: &str, replacements: &[(String, String)]) -> String 
     out
 }
 
+fn trait_type_parameters(tcx: TyCtxt<'_>, id: DefId) -> Vec<String> {
+    if !encodes_trait_type_parameters(tcx, id) {
+        return Vec::new();
+    }
+    tcx.generics_of(id)
+        .own_params
+        .iter()
+        .filter(|param| {
+            matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                && param.name != rustc_span::kw::SelfUpper
+        })
+        .map(|param| ident(param.name))
+        .collect()
+}
+
 fn concrete_operation_type(
     text: &str,
     tcx: TyCtxt<'_>,
     associated: &[DefId],
     arguments: &[String],
+    trait_substitutions: &[(String, String)],
     implementor: &str,
 ) -> String {
-    let mut replacements: Vec<_> = associated
-        .iter()
-        .zip(arguments)
-        .map(|(&item, argument)| (projection_name(tcx, "Self", item), argument.clone()))
-        .collect();
+    let mut replacements: Vec<_> = trait_substitutions.to_vec();
+    replacements.extend(
+        associated
+            .iter()
+            .zip(arguments)
+            .map(|(&item, argument)| (projection_name(tcx, "Self", item), argument.clone())),
+    );
     replacements.push(("Self".into(), implementor.into()));
     replace_type_tokens(text, &replacements)
 }
@@ -2692,11 +2854,11 @@ fn fuse_iterator_implementation(
 }}"
             ),
             "nth" => format!(
-                "fn nth(mut arg0: Self, arg1: u64) -> Option<I_Item> {{
+                "fn nth(mut arg0: Self, move arg1: u64) -> Option<I_Item> {{
     match move arg0.iter {{
         .Some(inner) => {{
             let cur = inner
-            let out = {name}.nth(mut cur, arg1)
+            let out = {name}.nth(mut cur, move arg1)
             arg0.iter = if out.is_some() {{ .Some(cur) }} else {{ .None }}
             out
         }},
@@ -2723,11 +2885,11 @@ fn fuse_iterator_implementation(
     Ext_std__iter__Fuse<Self> { iter: .Some(arg0) }
 }"
             .into(),
-            "skip" => "fn skip(move arg0: Self, arg1: u64) -> Ext_std__iter__Skip<Self> {
+            "skip" => "fn skip(move arg0: Self, move arg1: u64) -> Ext_std__iter__Skip<Self> {
     Ext_std__iter__Skip<Self> { iter: arg0, n: arg1 }
 }"
             .into(),
-            "take" => "fn take(move arg0: Self, arg1: u64) -> Ext_std__iter__Take<Self> {
+            "take" => "fn take(move arg0: Self, move arg1: u64) -> Ext_std__iter__Take<Self> {
     Ext_std__iter__Take<Self> { iter: arg0, n: arg1 }
 }"
             .into(),
@@ -2796,6 +2958,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         external_validating: Default::default(),
         implementations: HashMap::new(),
         trait_implementations: HashMap::new(),
+        all_trait_impls: HashMap::new(),
     };
     let ids: Vec<_> = tcx
         .hir_body_owners()
@@ -2830,6 +2993,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     .impl_trait_ref(id)
                     .instantiate_identity()
                     .skip_normalization();
+                if tr.def_id.is_local() {
+                    types.all_trait_impls.entry(tr.def_id).or_default().push(id);
+                }
                 if tr.def_id.is_local()
                     && tr.args.types().count() == 1
                     && !tr.self_ty().has_non_region_param()
@@ -2924,13 +3090,15 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         definitions.push(types.declaration(id).unwrap());
     }
     let mut errors = BTreeMap::new();
-    let needed_trait_map = needed_trait_uses(tcx, &ids);
+    let needed_trait_map = needed_trait_uses(tcx, &ids, &types.all_trait_impls);
     let empty_traits = HashSet::new();
     let required_traits = |id: DefId| needed_trait_map.get(&id).unwrap_or(&empty_traits);
     let mut ids: Vec<_> = ids.into_iter().map(Key::original).collect();
     let mut program = Program {
         types,
         functions: HashMap::new(),
+        std_deref_impls: std::cell::RefCell::new(Vec::new()),
+        cross_impls: std::cell::RefCell::new(Vec::new()),
     };
     for &key in &ids {
         let mut f = Function {
@@ -3171,6 +3339,42 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         }
     }
     program.propagate(&ids);
+    // The Clone witness copy insertion is only visible in the lowered body,
+    // so the witness requirement propagates to callers here, where every
+    // body is available. Copy implies Clone in Rust: the bound only restates
+    // what the parameter already guarantees.
+    let clone_witness_name = tcx
+        .lang_items()
+        .clone_trait()
+        .map(|id| crate::types::trait_name(tcx, id));
+    let mut clone_needing = HashSet::new();
+    for &id in &ids {
+        if bodies
+            .get(&id)
+            .is_some_and(|body| body.contains(".clone_op("))
+        {
+            clone_needing.insert(id);
+        }
+    }
+    loop {
+        let mut grew = false;
+        for &id in &ids {
+            if clone_needing.contains(&id) {
+                continue;
+            }
+            if program.functions[&id]
+                .calls
+                .iter()
+                .any(|c| clone_needing.contains(&c.target))
+            {
+                clone_needing.insert(id);
+                grew = true;
+            }
+        }
+        if !grew {
+            break;
+        }
+    }
     let mut items = Vec::new();
     let mut derived = Vec::new();
     let mut instances = Vec::new();
@@ -3191,6 +3395,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     .functions
                     .values()
                     .any(|g| g.calls.iter().any(|c| c.target == id)),
+                if clone_needing.contains(&id) {
+                    clone_witness_name.as_deref()
+                } else {
+                    None
+                },
             ),
         };
         let calls: Vec<_> = f
@@ -3291,10 +3500,22 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         });
     for (name, (id, operations)) in traits {
         let associated = associated_types(tcx, id);
-        let params: Vec<_> = associated
+        let mut params: Vec<_> = tcx
+            .generics_of(id)
+            .own_params
             .iter()
-            .map(|&item| projection_name(tcx, "Self", item))
+            .filter(|param| {
+                encodes_trait_type_parameters(tcx, id)
+                    && matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && param.name != rustc_span::kw::SelfUpper
+            })
+            .map(|param| ident(param.name))
             .collect();
+        params.extend(
+            associated
+                .iter()
+                .map(|&item| projection_name(tcx, "Self", item)),
+        );
         let declarations: Vec<_> = operations
             .values()
             .map(|operation| operation.declaration.clone())
@@ -3392,6 +3613,10 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 }
                 let mut methods = Vec::new();
                 let arguments = vec![implementor.to_owned(); associated.len()];
+                let trait_substitutions: Vec<_> = trait_type_parameters(tcx, id)
+                    .into_iter()
+                    .map(|name| (name, implementor.to_owned()))
+                    .collect();
                 for operation in operations.values() {
                     let method_name = tcx.item_name(operation.method).as_str().to_string();
                     let method_name = method_name.as_str();
@@ -3423,6 +3648,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                                     tcx,
                                     &associated,
                                     &arguments,
+                                    &trait_substitutions,
                                     implementor,
                                 )
                             })
@@ -3442,6 +3668,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                             tcx,
                             &associated,
                             &arguments,
+                            &trait_substitutions,
                             implementor,
                         );
                         // The ordering constructor is named after the payload
@@ -3482,7 +3709,14 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     let concrete_inputs: Vec<String> = input_types
                         .iter()
                         .map(|(_, ty)| {
-                            concrete_operation_type(ty, tcx, &associated, &arguments, implementor)
+                            concrete_operation_type(
+                                ty,
+                                tcx,
+                                &associated,
+                                &arguments,
+                                &trait_substitutions,
+                                implementor,
+                            )
                         })
                         .collect();
                     // A primitive only implements the operator for its own type.
@@ -3503,6 +3737,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                         tcx,
                         &associated,
                         &arguments,
+                        &trait_substitutions,
                         implementor,
                     );
                     let body =
@@ -3516,10 +3751,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     ));
                 }
                 if methods.len() == operations.len() {
-                    let arguments = if associated.is_empty() {
+                    let argument_count = associated.len() + trait_substitutions.len();
+                    let arguments = if argument_count == 0 {
                         String::new()
                     } else {
-                        format!("<{}>", vec![implementor; associated.len()].join(", "))
+                        format!("<{}>", vec![implementor; argument_count].join(", "))
                     };
                     definitions.push(format!(
                         "impl {name}{arguments} for {implementor} {{
@@ -3567,6 +3803,28 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         {
             definitions.push(implementation);
         }
+        // Synthesized Deref impls for the standard containers, needed when a
+        // generic body using the Deref witness is instantiated on a concrete
+        // Vec, array or slice. The bodies are the exact standard semantics:
+        // Vec<T> and [T; N] deref to a view of their elements, [T] to itself.
+        if tcx.lang_items().deref_trait() == Some(id) {
+            let mut seen = std::collections::HashSet::new();
+            for (owner, implementor, target, body) in program.std_deref_impls.borrow().iter() {
+                if *owner != id || !seen.insert((implementor.clone(), target.clone())) {
+                    continue;
+                }
+                let arguments = if associated.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", vec![target.clone(); associated.len()].join(", "))
+                };
+                definitions.push(format!(
+                    "impl {name}{arguments} for {implementor} {{
+    fn deref(arg0: {implementor}) -> {target} {{ {body} }}
+}}"
+                ));
+            }
+        }
         let mut implementation_count = HashMap::<_, usize>::new();
         for &imp in &local_impls {
             let implementor_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
@@ -3585,6 +3843,38 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                 Ok(ty) => ty,
                 Err(_) => continue,
             };
+            let imp_trait = tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            let mut trait_arguments = Vec::new();
+            let mut trait_substitutions = Vec::new();
+            let mut trait_arguments_supported = true;
+            for formal in &tcx.generics_of(id).own_params {
+                if !encodes_trait_type_parameters(tcx, id)
+                    || !matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
+                    || formal.name == rustc_span::kw::SelfUpper
+                {
+                    continue;
+                }
+                let Some(actual) = imp_trait
+                    .args
+                    .get(formal.index as usize)
+                    .and_then(|arg| arg.as_type())
+                else {
+                    trait_arguments_supported = false;
+                    break;
+                };
+                let Ok(actual) = program.types.blood(actual) else {
+                    trait_arguments_supported = false;
+                    break;
+                };
+                trait_substitutions.push((ident(formal.name), actual.clone()));
+                trait_arguments.push(actual);
+            }
+            if !trait_arguments_supported {
+                continue;
+            }
             // usize/isize erase to u64/i64 in Blood. Two different Rust impls
             // can therefore collide in the erased trait. Blood has no witness
             // that can represent both, so keep neither rather than choosing a
@@ -3652,6 +3942,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                         tcx,
                         &associated,
                         &arguments,
+                        &trait_substitutions,
                         &implementor,
                     );
                     methods.push(format!(
@@ -3693,7 +3984,14 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     let concrete_inputs: Vec<String> = input_types
                         .iter()
                         .map(|(_, ty)| {
-                            concrete_operation_type(ty, tcx, &associated, &arguments, &implementor)
+                            concrete_operation_type(
+                                ty,
+                                tcx,
+                                &associated,
+                                &arguments,
+                                &trait_substitutions,
+                                &implementor,
+                            )
                         })
                         .collect();
                     let params: Vec<String> = input_types
@@ -3708,6 +4006,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                         tcx,
                         &associated,
                         &arguments,
+                        &trait_substitutions,
                         &implementor,
                     );
                     let body =
@@ -3817,6 +4116,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                             tcx,
                             &associated,
                             &arguments,
+                            &trait_substitutions,
                             &implementor,
                         ) != ty
                     {
@@ -3854,6 +4154,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                             tcx,
                             &associated,
                             &arguments,
+                            &trait_substitutions,
                             &implementor,
                         ),
                         format!(
@@ -3870,6 +4171,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                             tcx,
                             &associated,
                             &arguments,
+                            &trait_substitutions,
                             &implementor,
                         ),
                         format!(
@@ -3896,10 +4198,12 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             if !supported {
                 continue;
             }
-            let arguments = if arguments.is_empty() {
+            let mut witness_arguments = trait_arguments.clone();
+            witness_arguments.extend(arguments.iter().cloned());
+            let arguments = if witness_arguments.is_empty() {
                 String::new()
             } else {
-                format!("<{}>", arguments.join(", "))
+                format!("<{}>", witness_arguments.join(", "))
             };
             let definition = format!(
                 "impl {name}{arguments} for {implementor} {{\n    {}\n}}",

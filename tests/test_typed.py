@@ -704,7 +704,7 @@ pub fn cells(v: &[i64]) -> Vec<Cell<i64>> { v.iter().map(|x| Cell::new(*x)).coll
         port = self.root / "port"
         _, functions = self.translate(source, port)
         for name, function in functions.items():
-            self.assertEqual(bool(function["todo"]), name == "cells", name)
+            self.assertIsNone(function["todo"], name)
         # Expected values come from running the same Rust source.
         (port / "kept_test.blood").write_text("""namespace baport
 test "taking and keeping" {
@@ -725,6 +725,8 @@ test "taking and keeping" {
     assert t == "abcz"
     let w: Vec<W> = built(["ab", "c"])
     assert w.len() == 2 && w[0].at == (0, 2) && w[1].at == (1, 2) && w[1].text == "c"
+    let cell_values: Vec<i64> = cells([4, 5])
+    assert cell_values.len() == 2 && cell_values[0] == 4 && cell_values[1] == 5
 }
 """)
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
@@ -1069,15 +1071,15 @@ pub struct Sum { base: u64 }
 @derive(Copy)
 pub struct Name { tag: i32 }
 impl BaTrait_Visit<u64> for Sum {
-    fn plain(arg0: Self, arg1: i32) -> i32 { arg1 * 2 }
-    fn small_Fault(move arg0: Self, arg1: u64) -> std.Result<u64, Fault> {
+    fn plain(arg0: Self, move arg1: i32) -> i32 { arg1 * 2 }
+    fn small_Fault(move arg0: Self, move arg1: u64) -> std.Result<u64, Fault> {
         if arg1 == 3 { std.Result<u64, Fault>.Err(Fault { code: 3 }) } else { std.Result<u64, Fault>.Ok(arg0.base + arg1) }
     }
     fn text_Fault(move arg0: Self, arg1: str) -> std.Result<u64, Fault> { std.Result<u64, Fault>.Ok(arg1.len()) }
 }
 impl BaTrait_Visit<str> for Name {
-    fn plain(arg0: Self, arg1: i32) -> i32 { arg0.tag }
-    fn small_Fault(move arg0: Self, arg1: u64) -> std.Result<str, Fault> { std.Result<str, Fault>.Ok("n") }
+    fn plain(arg0: Self, move arg1: i32) -> i32 { arg0.tag }
+    fn small_Fault(move arg0: Self, move arg1: u64) -> std.Result<str, Fault> { std.Result<str, Fault>.Ok("n") }
     fn text_Fault(move arg0: Self, arg1: str) -> std.Result<str, Fault> { std.Result<str, Fault>.Ok(arg1.clone()) }
 }
 fn number(r: std.Result<u64, BaError0>) -> i32 { match r { .Ok(v) => v.to_i32(), .Err(e) => 0 - e.value.code } }

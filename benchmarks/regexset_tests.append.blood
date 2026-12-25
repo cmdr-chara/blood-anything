@@ -1,0 +1,12 @@
+
+test "regex set matched any mirrors rust" {
+    let empty_bytes = baport.SetMatches { field0: baport.Ext_regex_automata__PatternSet { len: 0u64, which: [] } }
+    assert !baport.regexset__bytes__SetMatches_matched_any(empty_bytes)
+    let some_bytes = baport.SetMatches { field0: baport.Ext_regex_automata__PatternSet { len: 1u64, which: [false] } }
+    assert baport.regexset__bytes__SetMatches_matched_any(some_bytes)
+
+    let empty_strings = baport.SetMatches_2 { field0: baport.Ext_regex_automata__PatternSet { len: 0u64, which: [] } }
+    assert !baport.regexset__string__SetMatches_matched_any(empty_strings)
+    let some_strings = baport.SetMatches_2 { field0: baport.Ext_regex_automata__PatternSet { len: 1u64, which: [false] } }
+    assert baport.regexset__string__SetMatches_matched_any(some_strings)
+}

@@ -630,6 +630,18 @@ fn main() {
     pb_top.put_back(99);
     assert_eq!(pb_top.last(), Some(99));
 
+    // tuple combinations next oracle
+    let combos: Vec<(i32, i32)> = (10..14).tuple_combinations::<(i32, i32)>().collect();
+    assert_eq!(
+        combos,
+        vec![(10, 11), (10, 12), (10, 13), (11, 12), (11, 13), (12, 13)]
+    );
+    let triples: Vec<(i32, i32, i32)> = (10..14).tuple_combinations::<(i32, i32, i32)>().collect();
+    assert_eq!(
+        triples,
+        vec![(10, 11, 12), (10, 11, 13), (10, 12, 13), (11, 12, 13)]
+    );
+
     let mut mp_next = itertools::multipeek(10..12);
     assert_eq!(mp_next.next(), Some(10));
     assert_eq!(mp_next.next(), Some(11));
