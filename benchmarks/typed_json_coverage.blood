@@ -1,0 +1,624 @@
+
+@derive(Copy)
+pub struct CovDrive { kind: u64, bits: u64, sign: i64, flag: bool }
+impl BaTrait_serde_Deserializer<BaError0> for CovDrive {
+    fn deserialize_any__number__Number_as_serde__Deserialize__de____deserialize__NumberVisitor(move arg0: Self, move arg1: NumberVisitor) -> std.Result<Number, BaError0> {
+        if arg0.kind == 3 {
+            _number__Number_as_serde__Deserialize__de____deserialize__NumberVisitor_visit_i64<BaError0>(move arg1, arg0.sign)
+        } else {
+            _number__Number_as_serde__Deserialize__de____deserialize__NumberVisitor_visit_u64<BaError0>(move arg1, arg0.bits)
+        }
+    }
+    fn deserialize_any_value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor(move arg0: Self, move arg1: ValueVisitor) -> std.Result<Value, BaError0> {
+        if arg0.kind == 1 {
+            value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_bool<BaError0>(move arg1, arg0.flag)
+        } else if arg0.kind == 2 {
+            value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_u64<BaError0>(move arg1, arg0.bits)
+        } else if arg0.kind == 3 {
+            value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_i64<BaError0>(move arg1, arg0.sign)
+        } else if arg0.kind == 5 {
+            value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_str<BaError0>(move arg1, "abc")
+        } else if arg0.kind == 6 {
+            value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_string<BaError0>(move arg1, "owned text".clone())
+        } else {
+            value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_unit<BaError0>(move arg1)
+        }
+    }
+    fn deserialize_map__map__Map_alloc__string__String__value__Value__as_serde__Deserialize__de____deserialize__Visitor(move arg0: Self, move arg1: Visitor) -> std.Result<Map<str, Value>, BaError0> {
+        _map__Map_alloc__string__String__value__Value__as_serde__Deserialize__de____deserialize__Visitor_visit_unit<BaError0>(move arg1)
+    }
+    fn deserialize_str_value__de__KeyClassifier(move arg0: Self, move arg1: KeyClassifier) -> std.Result<KeyClass, BaError0> {
+        if arg0.kind == 6 {
+            value__de__KeyClassifier_visit_string<BaError0>(move arg1, "key2".clone())
+        } else {
+            value__de__KeyClassifier_visit_str<BaError0>(move arg1, "key")
+        }
+    }
+}
+fn drive(kind: u64, bits: u64, sign: i64, flag: bool) -> CovDrive {
+    CovDrive { kind: kind, bits: bits, sign: sign, flag: flag }
+}
+test "coverage visitor bool through deserialize" {
+    let r = value__Value_deserialize<BaError0, CovDrive>(drive(1, 0, 0, true))
+    assert match r { .Ok(v) => match v { .Bool { field0: b } => b, _ => false }, .Err(_) => false }
+    let r2 = value__Value_deserialize<BaError0, CovDrive>(drive(1, 0, 0, false))
+    assert match r2 { .Ok(v) => match v { .Bool { field0: b } => !b, _ => false }, .Err(_) => false }
+}
+test "coverage visitor u64 through deserialize" {
+    let r = value__Value_deserialize<BaError0, CovDrive>(drive(2, 42, 0, false))
+    assert match r { .Ok(v) => match v { .Number { field0: n } => match n.n { .PosInt(u) => u == 42, _ => false }, _ => false }, .Err(_) => false }
+    let r2 = value__Value_deserialize<BaError0, CovDrive>(drive(2, 18446744073709551615, 0, false))
+    assert match r2 { .Ok(v) => match v { .Number { field0: n } => match n.n { .PosInt(u) => u == 18446744073709551615, _ => false }, _ => false }, .Err(_) => false }
+}
+test "coverage visitor i64 through deserialize" {
+    let r = value__Value_deserialize<BaError0, CovDrive>(drive(3, 0, -7, false))
+    assert match r { .Ok(v) => match v { .Number { field0: n } => match n.n { .NegInt(i) => i == -7, _ => false }, _ => false }, .Err(_) => false }
+}
+test "coverage visitor unit through deserialize" {
+    let r = value__Value_deserialize<BaError0, CovDrive>(drive(4, 0, 0, false))
+    assert match r { .Ok(v) => match v { .Null => true, _ => false }, .Err(_) => false }
+}
+test "coverage visitor str through deserialize" {
+    let r = value__Value_deserialize<BaError0, CovDrive>(drive(5, 0, 0, false))
+    assert match r { .Ok(v) => match v { .String { field0: s } => s == "abc", _ => false }, .Err(_) => false }
+}
+test "coverage visitor string through deserialize" {
+    let r = value__Value_deserialize<BaError0, CovDrive>(drive(6, 0, 0, false))
+    assert match r { .Ok(v) => match v { .String { field0: s } => s == "owned text", _ => false }, .Err(_) => false }
+}
+test "coverage number visitor u64 through deserialize" {
+    let r = number__Number_deserialize<BaError0, CovDrive>(drive(2, 99, 0, false))
+    assert match r { .Ok(n) => match n.n { .PosInt(u) => u == 99, _ => false }, .Err(_) => false }
+}
+test "coverage number visitor i64 through deserialize" {
+    let r = number__Number_deserialize<BaError0, CovDrive>(drive(3, 0, -99, false))
+    assert match r { .Ok(n) => match n.n { .NegInt(i) => i == -99, _ => false }, .Err(_) => false }
+}
+test "coverage key classifier str through deserialize" {
+    let r = value__de__KeyClassifier_deserialize<BaError0, CovDrive>(KeyClassifier { }, drive(5, 0, 0, false))
+    assert match r { .Ok(k) => match k { .Map { field0: s } => s == "key" }, .Err(_) => false }
+}
+test "coverage key classifier string through deserialize" {
+    let r = value__de__KeyClassifier_deserialize<BaError0, CovDrive>(KeyClassifier { }, drive(6, 0, 0, false))
+    assert match r { .Ok(k) => match k { .Map { field0: s } => s == "key2" }, .Err(_) => false }
+}
+test "coverage map visitor unit through deserialize" {
+    let r = map__Map_alloc__string__String__value__Value__deserialize<BaError0, CovDrive>(drive(4, 0, 0, false))
+    assert match r { .Ok(m) => m.map.len() == 0, .Err(_) => false }
+}
+
+@derive(Copy)
+pub struct CowProbeVisitor { }
+impl BaTrait_serde_de_Visitor<u64> for CowProbeVisitor {
+    fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(1000 + arg1.len())
+    }
+    fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(0)
+    }
+    fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(0)
+    }
+    fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(2000 + arg1.len())
+    }
+    fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(0)
+    }
+    fn visit_unit_error__Error(move arg0: Self) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(0)
+    }    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<u64, Error> { std.Result<u64, Error>.Err(Error { err: ErrorImpl { code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 } }) }
+    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { std.Result<u64, Error>.Err(Error { err: ErrorImpl { code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 } }) }
+    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(match arg1 { .Bool { field0: b } => if b { 41 } else { 40 }, _ => 49 })
+    }
+    fn visit_newtype_struct_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> { std.Result<u64, Error>.Err(Error { err: ErrorImpl { code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 } }) }
+    fn visit_none_error__Error(move arg0: Self) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(20) }
+    fn visit_some__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> { std.Result<u64, Error>.Err(Error { err: ErrorImpl { code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 } }) }
+    fn visit_some_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(match arg1 { .Bool { field0: b } => if b { 31 } else { 30 }, _ => 39 })
+    }
+    fn visit_some_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> { std.Result<u64, Error>.Err(Error { err: ErrorImpl { code: ErrorCode.ExpectedSomeValue, line: 0, column: 0 } }) }
+}
+test "cow chain borrowed dispatches visit_borrowed_str" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } };
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_any<u64, CowProbeVisitor>(move md, CowProbeVisitor { }));
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow chain owned dispatches visit_string" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } };
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_any<u64, CowProbeVisitor>(move md, CowProbeVisitor { }));
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow into_owned through published from" {
+    let v = value__Value_from_16("input")
+    assert match v { .String { field0: s } => s == "input", _ => false }
+}
+
+test "cow forwarder borrowedcow deserialize_bool borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_bool<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_bool owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_bool<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_byte_buf borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_byte_buf<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_byte_buf owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_byte_buf<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_bytes borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_bytes<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_bytes owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_bytes<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_char borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_char<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_char owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_char<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_f32 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_f32<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_f32 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_f32<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_f64 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_f64<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_f64 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_f64<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_i128 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_i128<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_i128 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_i128<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_i16 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_i16<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_i16 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_i16<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_i32 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_i32<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_i32 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_i32<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_i64 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_i64<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_i64 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_i64<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_i8 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_i8<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_i8 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_i8<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_identifier borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_identifier<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_identifier owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_identifier<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_ignored_any borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_ignored_any<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_ignored_any owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_ignored_any<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_map borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_map<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_map owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_map<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_newtype_struct borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_newtype_struct<u64, CowProbeVisitor>(move md, "x", CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_newtype_struct owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_newtype_struct<u64, CowProbeVisitor>(move md, "x", CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_option borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_option<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_option owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_option<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_seq borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_seq<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_seq owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_seq<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_str borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_str<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_str owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_str<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_string borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_string<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_string owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_string<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_struct borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_struct<u64, CowProbeVisitor>(move md, "x", ["f"], CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_struct owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_struct<u64, CowProbeVisitor>(move md, "x", ["f"], CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_tuple borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_tuple<u64, CowProbeVisitor>(move md, 2, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_tuple owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_tuple<u64, CowProbeVisitor>(move md, 2, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_tuple_struct borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_tuple_struct<u64, CowProbeVisitor>(move md, "x", 2, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_tuple_struct owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_tuple_struct<u64, CowProbeVisitor>(move md, "x", 2, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_u128 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_u128<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_u128 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_u128<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_u16 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_u16<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_u16 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_u16<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_u32 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_u32<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_u32 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_u32<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_u64 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_u64<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_u64 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_u64<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_u8 borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_u8<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_u8 owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_u8<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_unit borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_unit<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_unit owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_unit<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_unit_struct borrowed" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Borrowed { field0: "keyb" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_unit_struct<u64, CowProbeVisitor>(move md, "x", CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder borrowedcow deserialize_unit_struct owned" {
+    let md = value__de__BorrowedCowStrDeserializer__de__new(BaCowStr.Owned { field0: "keyo" })
+    let r = (try value__de__BorrowedCowStrDeserializer__de__deserialize_unit_struct<u64, CowProbeVisitor>(move md, "x", CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_byte_buf borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_byte_buf<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_byte_buf owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_byte_buf<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_bytes borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_bytes<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_bytes owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_bytes<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_char borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_char<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_char owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_char<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_identifier borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_identifier<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_identifier owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_identifier<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_ignored_any borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_ignored_any<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_ignored_any owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_ignored_any<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_map borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_map<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_map owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_map<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_seq borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_seq<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_seq owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_seq<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_str borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_str<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_str owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_str<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_string borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_string<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_string owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_string<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_struct borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_struct<u64, CowProbeVisitor>(move md, "x", ["f"], CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_struct owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_struct<u64, CowProbeVisitor>(move md, "x", ["f"], CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_tuple borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_tuple<u64, CowProbeVisitor>(move md, 2, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_tuple owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_tuple<u64, CowProbeVisitor>(move md, 2, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_tuple_struct borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_tuple_struct<u64, CowProbeVisitor>(move md, "x", 2, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_tuple_struct owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_tuple_struct<u64, CowProbeVisitor>(move md, "x", 2, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_unit borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_unit<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_unit owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_unit<u64, CowProbeVisitor>(move md, CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_unit_struct borrowed" {
+    let md = MapKeyDeserializer { key: BaCowStr.Borrowed { field0: "keyb" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_unit_struct<u64, CowProbeVisitor>(move md, "x", CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 1004, .Err(_) => false }
+}
+test "cow forwarder mapkey deserialize_unit_struct owned" {
+    let md = MapKeyDeserializer { key: BaCowStr.Owned { field0: "keyo" } }
+    let r = (try value__de__MapKeyDeserializer__de__deserialize_unit_struct<u64, CowProbeVisitor>(move md, "x", CowProbeVisitor { }))
+    assert match r { .Ok(v) => v == 2004, .Err(_) => false }
+}
+
+test "pretty end array sequence through begin" {
+    let pf = ser__PrettyFormatter__a__new()
+    let s = Sink { hash: 7, calls: 0, fail_at: 0 }
+    ser__PrettyFormatter__a__begin_array(mut pf, mut s)?
+    ser__PrettyFormatter__a__end_array(mut pf, mut s)?
+    assert s.hash == 6797180884275921 && s.calls == 2
+}
+test "pretty end object sequence through begin, default ctor" {
+    let pf = ser__PrettyFormatter__a__default()
+    let s = Sink { hash: 7, calls: 0, fail_at: 0 }
+    ser__PrettyFormatter__a__begin_object(mut pf, mut s)?
+    ser__PrettyFormatter__a__end_object(mut pf, mut s)?
+    assert s.hash == 6832365256378705 && s.calls == 2
+}
+
+pub struct ByteFeed { pos: u64 }
+impl BaTrait_core_iter_Iterator<std.Result<u8, BaIoError>> for ByteFeed {
+    fn next(mut arg0: Self) -> Option<std.Result<u8, BaIoError>> {
+        let p = arg0.pos
+        arg0.pos = p + 1
+        if p == 0 { Option<std.Result<u8, BaIoError>>.Some(.Ok(97)) }
+        else if p == 1 { Option<std.Result<u8, BaIoError>>.Some(.Ok(10)) }
+        else if p == 2 { Option<std.Result<u8, BaIoError>>.Some(.Ok(98)) }
+        else if p == 3 { Option<std.Result<u8, BaIoError>>.Some(.Ok(99)) }
+        else if p == 4 { Option<std.Result<u8, BaIoError>>.Some(.Err(BaIoError { kind: .InvalidData, message: "feed" })) }
+        else { Option<std.Result<u8, BaIoError>>.None }
+    }
+}
+test "line col iterator next across newline error eof" {
+    let feed = ByteFeed { pos: 0 }
+    let it = iter__LineColIterator_I__new(move feed)
+    let r0 = iter__LineColIterator_I__next(mut it)
+    assert match r0 { .Some(.Ok(97)) => true, _ => false }
+    let r1 = iter__LineColIterator_I__next(mut it)
+    assert match r1 { .Some(.Ok(10)) => true, _ => false }
+    let r2 = iter__LineColIterator_I__next(mut it)
+    assert match r2 { .Some(.Ok(98)) => true, _ => false }
+    let r3 = iter__LineColIterator_I__next(mut it)
+    assert match r3 { .Some(.Ok(99)) => true, _ => false }
+    assert iter__LineColIterator_I__line(it) == 2
+    assert iter__LineColIterator_I__col(it) == 2
+    let r4 = iter__LineColIterator_I__next(mut it)
+    assert match r4 { .Some(.Err(e)) => e.message == "feed", _ => false }
+    let r5 = iter__LineColIterator_I__next(mut it)
+    assert match r5 { .None => true, _ => false }
+}
+
+test "value deserialize option coverage" {
+    assert match (try value__Value_deserialize_option<u64, CowProbeVisitor>(move Value.Null, CowProbeVisitor { })) { .Ok(v) => v == 20, .Err(_) => false }
+    assert match (try value__Value_deserialize_option<u64, CowProbeVisitor>(move Value.Bool { field0: true }, CowProbeVisitor { })) { .Ok(v) => v == 31, .Err(_) => false }
+    assert match (try value__Value_deserialize_option<u64, CowProbeVisitor>(move Value.Bool { field0: false }, CowProbeVisitor { })) { .Ok(v) => v == 30, .Err(_) => false }
+}
+test "value deserialize newtype struct coverage" {
+    assert match (try value__Value_deserialize_newtype_struct<u64, CowProbeVisitor>(move Value.Bool { field0: true }, "n", CowProbeVisitor { })) { .Ok(v) => v == 41, .Err(_) => false }
+    assert match (try value__Value_deserialize_newtype_struct<u64, CowProbeVisitor>(move Value.Null, "n", CowProbeVisitor { })) { .Ok(v) => v == 49, .Err(_) => false }
+}

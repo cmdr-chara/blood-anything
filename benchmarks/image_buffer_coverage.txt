@@ -1,0 +1,37 @@
+animation::Frame::new	animation__Frame_new
+<images::buffer::ImageBuffer<P, Container> as std::default::Default>::default	images__buffer__ImageBuffer_P__Container__default
+<images::buffer::ImageBuffer<P, Container> as std::default::Default>::default	images__buffer__ImageBuffer_P__Container__default__color__Rgba_u8__std__vec__Vec_u8_
+images::dynimage::DynamicImage::new	images__dynimage__DynamicImage_new
+images::dynimage::DynamicImage::new_luma8	images__dynimage__DynamicImage_new_luma8
+images::dynimage::DynamicImage::new_luma_a8	images__dynimage__DynamicImage_new_luma_a8
+images::dynimage::DynamicImage::new_rgb8	images__dynimage__DynamicImage_new_rgb8
+images::dynimage::DynamicImage::new_rgba8	images__dynimage__DynamicImage_new_rgba8
+images::dynimage::DynamicImage::new_luma16	images__dynimage__DynamicImage_new_luma16
+images::dynimage::DynamicImage::new_luma_a16	images__dynimage__DynamicImage_new_luma_a16
+images::dynimage::DynamicImage::new_rgb16	images__dynimage__DynamicImage_new_rgb16
+images::dynimage::DynamicImage::new_rgba16	images__dynimage__DynamicImage_new_rgba16
+images::dynimage::DynamicImage::new_luma32f	images__dynimage__DynamicImage_new_luma32f
+images::dynimage::DynamicImage::new_luma_a32f	images__dynimage__DynamicImage_new_luma_a32f
+images::dynimage::DynamicImage::new_rgb32f	images__dynimage__DynamicImage_new_rgb32f
+images::dynimage::DynamicImage::new_rgba32f	images__dynimage__DynamicImage_new_rgba32f
+<images::dynimage::DynamicImage as std::default::Default>::default	images__dynimage__DynamicImage_default
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Luma_u8_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__LumaA_u8_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgb_u8_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgba_u8_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Luma_u16_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__LumaA_u16_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgb_u16_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgba_u16_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Luma_f32_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__LumaA_f32_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgb_f32_
+images::buffer::ImageBuffer::<P, std::vec::Vec<<P as traits::Pixel>::Subpixel>>::new	images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgba_f32_
+images::buffer::ImageBuffer::<P, Container>::from_raw	images__buffer__ImageBuffer_P__Container__from_raw__color__Luma_u8__std__vec__Vec_u8_
+images::buffer::ImageBuffer::<P, Container>::from_raw	images__buffer__ImageBuffer_P__Container__from_raw__color__LumaA_u8__std__vec__Vec_u8_
+images::buffer::ImageBuffer::<P, Container>::from_raw	images__buffer__ImageBuffer_P__Container__from_raw__color__Rgb_u8__std__vec__Vec_u8_
+images::buffer::ImageBuffer::<P, Container>::from_raw	images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u8__std__vec__Vec_u8_
+images::buffer::ImageBuffer::<P, Container>::from_raw	images__buffer__ImageBuffer_P__Container__from_raw__color__Luma_u16__std__vec__Vec_u16_
+images::buffer::ImageBuffer::<P, Container>::from_raw	images__buffer__ImageBuffer_P__Container__from_raw__color__LumaA_u16__std__vec__Vec_u16_
+images::buffer::ImageBuffer::<P, Container>::from_raw	images__buffer__ImageBuffer_P__Container__from_raw__color__Rgb_u16__std__vec__Vec_u16_
+images::buffer::ImageBuffer::<P, Container>::from_raw	images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u16__std__vec__Vec_u16_

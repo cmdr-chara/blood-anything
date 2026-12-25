@@ -1,0 +1,37 @@
+@derive(Copy)
+pub struct HugeCountProbe {  }
+impl baport.BaTrait_std_clone_Clone for HugeCountProbe {
+    fn clone_op(arg0: Self) -> Self { HugeCountProbe {  } }
+}
+
+impl baport.BaTrait_std_iter_Iterator<i32> for HugeCountProbe {
+    fn item_cmp(arg0: i32, arg1: i32) -> baport.Ext_std__cmp__Ordering {
+        if arg0 < arg1 { baport.Ext_std__cmp__Ordering.Less } else if arg0 == arg1 { baport.Ext_std__cmp__Ordering.Equal } else { baport.Ext_std__cmp__Ordering.Greater }
+    }
+    fn item_lt(arg0: i32, arg1: i32) -> bool {
+        arg0 < arg1
+    }
+
+    fn count(move arg0: Self) -> u64 { 18446744073709551615u64 }
+    fn item_clone(arg0: i32) -> i32 { arg0 }
+    fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<i32> {
+        let out: Vec<i32> = []
+        out
+    }
+    fn next(mut arg0: Self) -> Option<i32> { Option<i32>.None }
+    fn last(move arg0: Self) -> Option<i32> { Option<i32>.None }
+    fn nth(mut arg0: Self, move arg1: u64) -> Option<i32> { Option<i32>.None }
+    fn size_hint(arg0: Self) -> (u64, Option<u64>) {
+        (18446744073709551615u64, Option<u64>.Some(18446744073709551615u64))
+    }
+}
+
+test "tuple count overflow" {
+    let tc = baport.adaptors__Tuple2Combination_I__from<i32, HugeCountProbe>(move HugeCountProbe {  })
+    assert baport.adaptors__Tuple2Combination_I__count<HugeCountProbe, i32>(move tc) == 0u64
+}
+
+test "inclusive range index start zero end max panics" {
+    let indexed = baport.std__ops__RangeInclusive_usize__index<i32, HugeCountProbe>(baport.Ext_std__ops__RangeInclusive<u64> { start: 0, end: 18446744073709551615u64, exhausted: false }, move HugeCountProbe {  })
+    assert indexed.n == 0
+}

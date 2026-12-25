@@ -1,0 +1,38 @@
+adaptors::coalesce::coalesce	coalesce
+adaptors::coalesce::dedup_by	dedup_by
+adaptors::coalesce::dedup_by_key	dedup_by_key
+adaptors::coalesce::dedup	dedup
+adaptors::coalesce::dedup_by_with_count	dedup_by_with_count
+adaptors::coalesce::dedup_with_count	dedup_with_count
+adaptors::cartesian_product	cartesian_product
+<adaptors::WhileSome<I> as std::iter::Iterator>::next	adaptors__WhileSome_I__next
+<kmerge_impl::HeadTail<I> as std::clone::Clone>::clone	kmerge_impl__HeadTail_I__clone
+<(A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__collect_from_iter_no_buf
+<(A, A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__A__collect_from_iter_no_buf
+<(A, A, A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__A__A__collect_from_iter_no_buf
+<(A, A, A, A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__A__A__A__collect_from_iter_no_buf
+<(A, A, A, A, A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__A__A__A__A__collect_from_iter_no_buf
+<(A, A, A, A, A, A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__A__A__A__A__A__collect_from_iter_no_buf
+<(A, A, A, A, A, A, A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__A__A__A__A__A__A__collect_from_iter_no_buf
+<(A, A, A, A, A, A, A, A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__A__A__A__A__A__A__A__collect_from_iter_no_buf
+<(A, A, A, A, A, A, A, A, A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__A__A__A__A__A__A__A__A__collect_from_iter_no_buf
+<(A, A, A, A, A, A, A, A, A, A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__A__A__A__A__A__A__A__A__A__collect_from_iter_no_buf
+<(A, A, A, A, A, A, A, A, A, A, A, A) as tuple_impl::TupleCollect>::collect_from_iter_no_buf	_A__A__A__A__A__A__A__A__A__A__A__A__collect_from_iter_no_buf
+Itertools::coalesce	coalesce_2
+Itertools::dedup	dedup_2
+Itertools::dedup_by	dedup_by_2
+Itertools::dedup_by_key	dedup_by_key_2
+Itertools::dedup_with_count	dedup_with_count_2
+Itertools::dedup_by_with_count	dedup_by_with_count_2
+adaptors::put_back	put_back
+put_back_n_impl::put_back_n	put_back_n
+free::intersperse	intersperse
+flatten_ok::flatten_ok	flatten_ok
+Itertools::flatten_ok	flatten_ok_2
+Itertools::cartesian_product	cartesian_product_2
+adaptors::PutBack::<I>::into_parts	adaptors__PutBack_I__into_parts
+either_or_both::EitherOrBoth::<A, B>::left_and_right	either_or_both__EitherOrBoth_A__B__left_and_right
+free::sorted	sorted
+free::sorted_unstable	sorted_unstable
+groupbylazy::GroupInner::<K, I, F>::next_element	groupbylazy__GroupInner_K__I__F__next_element
+groupbylazy::GroupInner::<K, I, F>::push_next_group	groupbylazy__GroupInner_K__I__F__push_next_group

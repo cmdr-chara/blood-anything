@@ -1,0 +1,3 @@
+FenwickTree::<T>::with_capacity	FenwickTree_T__with_capacity__u64
+Array3d::<T>::new	Array3d_T__new__u32
+HistSet::new	HistSet_new

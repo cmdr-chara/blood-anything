@@ -1,0 +1,444 @@
+// Blood functions emitted only when a translated body calls them. They follow
+// the standard library where the closest Blood builtin behaves differently.
+
+// Blood's own trim stops at ASCII. Rust removes the Unicode White_Space set.
+const WHITESPACE: &str = "fn baWhitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239
+        || c == 8287 || c == 12288
+}";
+
+const TRIM_START: &str = "fn baTrimStart(s: str) -> u64 {
+    let at: u64 = 0
+    for c in s.chars() {
+        if !baWhitespace(c) {
+            break
+        }
+        at += baCharWidth(c)
+    }
+    at
+}";
+
+const TRIM_END: &str = "fn baTrimEnd(s: str) -> u64 {
+    let at: u64 = 0
+    let end: u64 = 0
+    for c in s.chars() {
+        at += baCharWidth(c)
+        if !baWhitespace(c) {
+            end = at
+        }
+    }
+    end
+}";
+
+const TRIM: &str = "fn baTrim(s: str) -> str {
+    let start: u64 = baTrimStart(s)
+    let end: u64 = baTrimEnd(s)
+    if start >= end {
+        return \"\"
+    }
+    (s[start..end]).clone()
+}";
+
+const SPLIT_ONCE: &str = "fn baSplitOnce(s: str, by: str) -> Option<(str, str)> {
+    let at: u64 = match (try s.find(by)) { .Ok(i) => i, .Err(_) => return .None }
+    .Some(((s[0..at]).clone(), (s[at + by.len()..]).clone()))
+}";
+
+// Accumulate below zero so the minimum value needs no special case.
+const PARSE_SIGNED: &str = "fn baParseSigned(s: str, max: i64) -> Option<i64> {
+    let bytes: [u8] = s
+    let at: u64 = 0
+    let negative: bool = false
+    if bytes.len() > 0 && (bytes[0] == 43 || bytes[0] == 45) {
+        negative = bytes[0] == 45
+        at = 1
+    }
+    if at == bytes.len() {
+        return .None
+    }
+    let low: i64 = if negative { -max - 1 } else { -max }
+    let value: i64 = 0
+    while at < bytes.len() {
+        if bytes[at] < 48 || bytes[at] > 57 {
+            return .None
+        }
+        let digit: i64 = (bytes[at] - 48).to_i64()
+        if value < (low + digit) / 10 {
+            return .None
+        }
+        value = value * 10 - digit
+        at += 1
+    }
+    .Some(if negative { value } else { -value })
+}";
+
+const PARSE_UNSIGNED: &str = "fn baParseUnsigned(s: str, max: u64) -> Option<u64> {
+    let bytes: [u8] = s
+    let at: u64 = 0
+    if bytes.len() > 0 && bytes[0] == 43 {
+        at = 1
+    }
+    if at == bytes.len() {
+        return .None
+    }
+    let value: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] < 48 || bytes[at] > 57 {
+            return .None
+        }
+        let digit: u64 = (bytes[at] - 48).to_u64()
+        if digit > max || value > (max - digit) / 10 {
+            return .None
+        }
+        value = value * 10 + digit
+        at += 1
+    }
+    .Some(value)
+}";
+
+const PARSE_RADIX_SIGNED: &str =
+    "fn baParseRadixSigned(s: str, radix: i64, max: i64) -> Option<i64> {
+    let bytes: [u8] = s
+    let at: u64 = 0
+    let negative: bool = false
+    if bytes.len() > 0 && (bytes[0] == 43 || bytes[0] == 45) {
+        negative = bytes[0] == 45
+        at = 1
+    }
+    if at == bytes.len() {
+        return .None
+    }
+    let low: i64 = if negative { -max - 1 } else { -max }
+    let value: i64 = 0
+    while at < bytes.len() {
+        let digit: i64 = baRadixDigit(bytes[at])
+        if digit < 0 || digit >= radix {
+            return .None
+        }
+        if value < (low + digit) / radix {
+            return .None
+        }
+        value = value * radix - digit
+        at += 1
+    }
+    .Some(if negative { value } else { -value })
+}";
+
+const PARSE_RADIX_UNSIGNED: &str =
+    "fn baParseRadixUnsigned(s: str, radix: u64, max: u64) -> Option<u64> {
+    let bytes: [u8] = s
+    let at: u64 = 0
+    if bytes.len() > 0 && bytes[0] == 43 {
+        at = 1
+    }
+    if at == bytes.len() {
+        return .None
+    }
+    let value: u64 = 0
+    while at < bytes.len() {
+        let digit: i64 = baRadixDigit(bytes[at])
+        if digit < 0 || digit >= radix.to_i64() {
+            return .None
+        }
+        let d: u64 = digit.to_u64()
+        if d > max || value > (max - d) / radix {
+            return .None
+        }
+        value = value * radix + d
+        at += 1
+    }
+    .Some(value)
+}";
+
+const RADIX_DIGIT: &str = "fn baRadixDigit(b: u8) -> i64 {
+    if b >= 48 && b <= 57 {
+        return (b - 48).to_i64()
+    }
+    if b >= 97 && b <= 122 {
+        return (b - 87).to_i64()
+    }
+    if b >= 65 && b <= 90 {
+        return (b - 55).to_i64()
+    }
+    -1
+}";
+
+const CHAR_WIDTH: &str = "fn baCharWidth(c: u32) -> u64 {
+    if c < 128 { 1 } else if c < 2048 { 2 } else if c < 65536 { 3 } else { 4 }
+}";
+
+const SPLIT_WHITESPACE: &str = "fn baSplitWhitespace(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        let next: u64 = at + baCharWidth(c)
+        if baWhitespace(c) {
+            if from < at {
+                parts.push((s[from..at]).clone())
+            }
+            from = next
+        }
+        at = next
+    }
+    if from < at {
+        parts.push((s[from..at]).clone())
+    }
+    parts
+}";
+
+const SPLIT_AFTER_WHITESPACE: &str = "fn baSplitAfterWhitespace(s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let from: u64 = 0
+    let at: u64 = 0
+    for c in s.chars() {
+        at += baCharWidth(c)
+        if baWhitespace(c) {
+            parts.push((s[from..at]).clone())
+            from = at
+        }
+    }
+    if from < at {
+        parts.push((s[from..at]).clone())
+    }
+    parts
+}";
+
+const MATCH_CHARS: &str = "fn baMatchChars(s: str, set: [u32]) -> Vec<(u64, str)> {
+    let found: Vec<(u64, str)> = []
+    let at: u64 = 0
+    for c in s.chars() {
+        let next: u64 = at + baCharWidth(c)
+        for wanted in set {
+            if c == wanted {
+                found.push((at, (s[at..next]).clone()))
+                break
+            }
+        }
+        at = next
+    }
+    found
+}";
+
+const REPLACE: &str = "fn baReplace(s: str, from: str, to: str) -> str {
+    let out: str = \"\"
+    let at: u64 = 0
+    if from.len() == 0 {
+        for c in s.chars() {
+            std.text.push(mut out, to)
+            std.text.push_scalar(mut out, c)
+        }
+        std.text.push(mut out, to)
+        return out
+    }
+    while at <= s.len() {
+        let next: u64 = match (try s.find_from(from, at)) { .Ok(i) => i, .Err(_) => break }
+        std.text.push(mut out, s[at..next])
+        std.text.push(mut out, to)
+        at = next + from.len()
+    }
+    std.text.push(mut out, s[at..])
+    out
+}";
+
+const STRIP_PREFIX: &str = "fn baStripPrefix(s: str, by: str) -> Option<str> {
+    if s.starts_with(by) { .Some((s[by.len()..]).clone()) } else { .None }
+}";
+
+const STRIP_SUFFIX: &str = "fn baStripSuffix(s: str, by: str) -> Option<str> {
+    if s.ends_with(by) { .Some((s[0..s.len() - by.len()]).clone()) } else { .None }
+}";
+
+const SPLIT: &str = "fn baSplit(s: str, by: str) -> Vec<view str> {
+    let parts: Vec<view str> = []
+    if by.len() == 0 {
+        parts.push(move s[0..0])
+        let at: u64 = 0
+        let bytes: [u8] = s
+        while at < s.len() {
+            let width: u64 = if bytes[at] < 128 { 1 } else if bytes[at] < 224 { 2 } else if bytes[at] < 240 { 3 } else { 4 }
+            parts.push(move s[at..at + width])
+            at += width
+        }
+        parts.push(move s[s.len()..])
+        return parts
+    }
+    let at: u64 = 0
+    while at <= s.len() {
+        let next: u64 = match (try s.find_from(by, at)) { .Ok(i) => i, .Err(_) => break }
+        parts.push(move s[at..next])
+        at = next + by.len()
+    }
+    parts.push(move s[at..])
+    parts
+}";
+
+const ASCII_CASE: &str = "fn baAsciiCase(s: str, upper: bool) -> str {
+    let out: str = \"\"
+    for c in s.chars() {
+        let next: u32 = if upper && c >= 97 && c <= 122 { c - 32 } else if !upper && c >= 65 && c <= 90 { c + 32 } else { c }
+        std.text.push_scalar(mut out, next)
+    }
+    out
+}";
+
+const UTF16: &str = "fn baUtf16(s: str) -> Vec<u16> {
+    let units: Vec<u16> = []
+    for c in s.chars() {
+        if c < 65536 {
+            units.push(c.to_u16())
+        } else {
+            units.push((55296 + ((c - 65536) >> 10)).to_u16())
+            units.push((56320 + ((c - 65536) & 1023)).to_u16())
+        }
+    }
+    units
+}";
+
+// A bridge passes the bytes it read, or None after an I/O error.
+const READ_TEXT: &str =
+    "fn baReadText(source: Option<Vec<u8>>, limit: u64, mut text: str) -> Option<u64> {
+    match source {
+        .Some(bytes) => {
+            let end: u64 = if bytes.len() < limit { bytes.len() } else { limit }
+            match (try std.text.from_utf8_slice(bytes[0..end])) {
+                .Ok(read) => {
+                    std.text.push(mut text, read)
+                    .Some(end)
+                }
+                .Err(_) => .None
+            }
+        }
+        .None => .None
+    }
+}";
+
+// Stable merge order. Equal keys keep their original positions.
+const STABLE_ORDER: &str =
+    "fn baStableOrder<T: Copy + Ord + Eq>(some: [bool], keys: [T]) -> Vec<u64> {
+    let order: Vec<u64> = []
+    for i in 0..keys.len() {
+        order.push(i)
+    }
+    let width: u64 = 1
+    while width < order.len() {
+        let next: Vec<u64> = []
+        let from: u64 = 0
+        while from < order.len() {
+            let left: u64 = from
+            let mid: u64 = if from + width < order.len() { from + width } else { order.len() }
+            let right: u64 = mid
+            let end: u64 = if mid + width < order.len() { mid + width } else { order.len() }
+            while left < mid || right < end {
+                let take: bool = if left == mid {
+                    true
+                } else if right == end {
+                    false
+                } else {
+                    let a: u64 = order[left]
+                    let b: u64 = order[right]
+                    if some[a] != some[b] { some[a] } else { some[a] && keys[b] < keys[a] }
+                }
+                if take {
+                    next.push(order[right])
+                    right += 1
+                } else {
+                    next.push(order[left])
+                    left += 1
+                }
+            }
+            from = end
+        }
+        order = next
+        width = width * 2
+    }
+    order
+}";
+
+// Unicode properties come from the pinned toolchain's own tables.
+pub fn char_predicate(name: &str) -> Option<(&'static str, fn(char) -> bool)> {
+    Some(match name {
+        "is_alphabetic" => ("baCharAlphabetic", char::is_alphabetic),
+        "is_alphanumeric" => ("baCharAlphanumeric", char::is_alphanumeric),
+        "is_numeric" => ("baCharNumeric", char::is_numeric),
+        "is_lowercase" => ("baCharLowercase", char::is_lowercase),
+        "is_uppercase" => ("baCharUppercase", char::is_uppercase),
+        "is_whitespace" => ("baCharWhitespace", char::is_whitespace),
+        "is_control" => ("baCharControl", char::is_control),
+        _ => return None,
+    })
+}
+
+fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
+    let mut bounds = Vec::new();
+    let mut inside = false;
+    for code in 0..=0x110000 {
+        let now = char::from_u32(code).is_some_and(predicate);
+        if now != inside {
+            bounds.push(code.to_string());
+            inside = now;
+        }
+    }
+    // An odd number of bounds at or below c means c is inside an interval.
+    format!(
+        "fn {name}(c: u32) -> bool {{
+    let bounds: [u32; {}] = [{}]
+    let low: u64 = 0
+    let high: u64 = {}
+    while low < high {{
+        let mid: u64 = (low + high) / 2
+        if bounds[mid] <= c {{ low = mid + 1 }} else {{ high = mid }}
+    }}
+    low % 2 == 1
+}}",
+        bounds.len(),
+        bounds.join(", "),
+        bounds.len()
+    )
+}
+
+pub fn sources(name: &str) -> Vec<String> {
+    for predicate in [
+        "is_alphabetic",
+        "is_alphanumeric",
+        "is_numeric",
+        "is_lowercase",
+        "is_uppercase",
+        "is_whitespace",
+        "is_control",
+    ] {
+        if let Some((helper, test)) = char_predicate(predicate)
+            && helper == name
+        {
+            return vec![char_table(helper, test)];
+        }
+    }
+    fixed(name)
+        .iter()
+        .map(|source| source.to_string())
+        .collect()
+}
+
+fn fixed(name: &str) -> &'static [&'static str] {
+    match name {
+        "baReplace" => &[REPLACE],
+        "baStripPrefix" => &[STRIP_PREFIX],
+        "baStripSuffix" => &[STRIP_SUFFIX],
+        "baSplit" => &[SPLIT],
+        "baAsciiCase" => &[ASCII_CASE],
+        "baUtf16" => &[UTF16],
+        "baReadText" => &[READ_TEXT],
+        "baStableOrder" => &[STABLE_ORDER],
+        "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
+        "baSplitWhitespace" => &[WHITESPACE, CHAR_WIDTH, SPLIT_WHITESPACE],
+        "baSplitAfterWhitespace" => &[WHITESPACE, CHAR_WIDTH, SPLIT_AFTER_WHITESPACE],
+        "baMatchChars" => &[CHAR_WIDTH, MATCH_CHARS],
+        "baSplitOnce" => &[SPLIT_ONCE],
+        "baParseSigned" => &[PARSE_SIGNED],
+        "baParseUnsigned" => &[PARSE_UNSIGNED],
+        "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
+        "baParseRadixUnsigned" => &[RADIX_DIGIT, PARSE_RADIX_UNSIGNED],
+        _ => unreachable!("unknown helper {name}"),
+    }
+}

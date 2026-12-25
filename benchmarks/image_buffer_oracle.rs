@@ -1,0 +1,132 @@
+use image::{ColorType, DynamicImage, Frame, GenericImageView, ImageBuffer, Luma, LumaA, Pixel, Rgb, Rgba};
+
+struct ProbeContainer([u8; 4]);
+impl Default for ProbeContainer {
+    fn default() -> Self {
+        Self([0; 4])
+    }
+}
+impl std::ops::Deref for ProbeContainer {
+    type Target = [u8];
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+fn assert_srgb<P, C>(image: &ImageBuffer<P, C>)
+where
+    P: Pixel,
+    C: std::ops::Deref<Target = [P::Subpixel]>,
+{
+    assert_eq!(
+        format!("{:?}", image.color_space()),
+        "Cicp { primaries: SRgb, transfer: SRgb, matrix: Identity, full_range: FullRange }"
+    );
+}
+
+macro_rules! check_new {
+    ($pixel:ty, $subpixel:ty, $channels:expr) => {{
+        let image = ImageBuffer::<$pixel, Vec<$subpixel>>::new(3, 2);
+        assert_eq!(image.width(), 3);
+        assert_eq!(image.height(), 2);
+        assert_eq!(image.as_raw().len(), 3 * 2 * $channels);
+        assert!(image.as_raw().iter().all(|v| *v == <$subpixel>::default()));
+        assert_srgb(&image);
+    }};
+}
+
+macro_rules! check_from_raw {
+    ($pixel:ty, $subpixel:ty, $channels:expr) => {{
+        let exact = (0..(2 * $channels)).map(|v| v as $subpixel + 1).collect::<Vec<_>>();
+        let image = ImageBuffer::<$pixel, Vec<$subpixel>>::from_raw(2, 1, exact.clone()).unwrap();
+        assert_eq!(image.width(), 2);
+        assert_eq!(image.height(), 1);
+        assert_eq!(image.as_raw(), &exact);
+        assert_srgb(&image);
+        let mut larger = exact.clone();
+        larger.push(99 as $subpixel);
+        assert!(ImageBuffer::<$pixel, Vec<$subpixel>>::from_raw(2, 1, larger).is_some());
+        let short = exact[..exact.len() - 1].to_vec();
+        assert!(ImageBuffer::<$pixel, Vec<$subpixel>>::from_raw(2, 1, short).is_none());
+    }};
+}
+
+fn main() {
+    check_new!(Luma<u8>, u8, 1);
+    check_new!(LumaA<u8>, u8, 2);
+    check_new!(Rgb<u8>, u8, 3);
+    check_new!(Rgba<u8>, u8, 4);
+    check_new!(Luma<u16>, u16, 1);
+    check_new!(LumaA<u16>, u16, 2);
+    check_new!(Rgb<u16>, u16, 3);
+    check_new!(Rgba<u16>, u16, 4);
+    check_new!(Luma<f32>, f32, 1);
+    check_new!(LumaA<f32>, f32, 2);
+    check_new!(Rgb<f32>, f32, 3);
+    check_new!(Rgba<f32>, f32, 4);
+    let float = ImageBuffer::<Rgba<f32>, Vec<f32>>::new(1, 1);
+    assert!(float.as_raw().iter().all(|v| v.to_bits() == 0));
+
+    check_from_raw!(Luma<u8>, u8, 1);
+    check_from_raw!(LumaA<u8>, u8, 2);
+    check_from_raw!(Rgb<u8>, u8, 3);
+    check_from_raw!(Rgba<u8>, u8, 4);
+    check_from_raw!(Luma<u16>, u16, 1);
+    check_from_raw!(LumaA<u16>, u16, 2);
+    check_from_raw!(Rgb<u16>, u16, 3);
+    check_from_raw!(Rgba<u16>, u16, 4);
+
+    let default_buffer = ImageBuffer::<Rgba<u8>, Vec<u8>>::default();
+    assert_eq!(default_buffer.dimensions(), (0, 0));
+    assert!(default_buffer.as_raw().is_empty());
+    assert_srgb(&default_buffer);
+    let generic_default = ImageBuffer::<Rgba<u8>, ProbeContainer>::default();
+    assert_eq!(generic_default.dimensions(), (0, 0));
+    assert_eq!(generic_default.as_raw().len(), 4);
+    assert!(generic_default.as_raw().iter().all(|v| *v == 0));
+    assert_srgb(&generic_default);
+
+    for (color, channels) in [
+        (ColorType::L8, 1),
+        (ColorType::La8, 2),
+        (ColorType::Rgb8, 3),
+        (ColorType::Rgba8, 4),
+        (ColorType::L16, 1),
+        (ColorType::La16, 2),
+        (ColorType::Rgb16, 3),
+        (ColorType::Rgba16, 4),
+        (ColorType::L32F, 1),
+        (ColorType::La32F, 2),
+        (ColorType::Rgb32F, 3),
+        (ColorType::Rgba32F, 4),
+    ] {
+        let image = DynamicImage::new(2, 1, color);
+        assert_eq!(image.dimensions(), (2, 1));
+        assert_eq!(image.color().channel_count(), channels);
+    }
+    assert!(matches!(DynamicImage::new_luma8(2, 1), DynamicImage::ImageLuma8(_)));
+    assert!(matches!(DynamicImage::new_luma_a8(2, 1), DynamicImage::ImageLumaA8(_)));
+    assert!(matches!(DynamicImage::new_rgb8(2, 1), DynamicImage::ImageRgb8(_)));
+    assert!(matches!(DynamicImage::new_rgba8(2, 1), DynamicImage::ImageRgba8(_)));
+    assert!(matches!(DynamicImage::new_luma16(2, 1), DynamicImage::ImageLuma16(_)));
+    assert!(matches!(DynamicImage::new_luma_a16(2, 1), DynamicImage::ImageLumaA16(_)));
+    assert!(matches!(DynamicImage::new_rgb16(2, 1), DynamicImage::ImageRgb16(_)));
+    assert!(matches!(DynamicImage::new_rgba16(2, 1), DynamicImage::ImageRgba16(_)));
+    assert!(matches!(DynamicImage::new_luma32f(2, 1), DynamicImage::ImageLuma32F(_)));
+    assert!(matches!(DynamicImage::new_luma_a32f(2, 1), DynamicImage::ImageLumaA32F(_)));
+    assert!(matches!(DynamicImage::new_rgb32f(2, 1), DynamicImage::ImageRgb32F(_)));
+    assert!(matches!(DynamicImage::new_rgba32f(2, 1), DynamicImage::ImageRgba32F(_)));
+    assert!(matches!(DynamicImage::default(), DynamicImage::ImageRgba8(_)));
+
+    let frame = Frame::new(ImageBuffer::<Rgba<u8>, Vec<u8>>::new(2, 1));
+    assert_eq!(frame.left(), 0);
+    assert_eq!(frame.top(), 0);
+    assert_eq!(frame.delay().as_millis(), 0);
+    assert_eq!(frame.buffer().dimensions(), (2, 1));
+    assert!(frame.buffer().as_raw().iter().all(|v| *v == 0));
+
+    assert!(std::panic::catch_unwind(|| {
+        let _ = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(u32::MAX, u32::MAX);
+    })
+    .is_err());
+}

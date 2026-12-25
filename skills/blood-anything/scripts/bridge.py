@@ -21,7 +21,7 @@ NUM.update(f32="c_float", f64="c_double")
 SLICES = {"[u8]": "&[u8]", "mut [u8]": "&mut [u8]"}
 ID = r"[a-z][a-z0-9_]*"
 # Match only a small, explicit public surface. Never infer ABI from function bodies.
-HEAD = re.compile(r"(?m)^[ \t]*pub\s+fn\s+(" + ID + r")\s*\(([^()]*)\)\s*->\s*(" + ID + r")\s*\{")
+HEAD = re.compile(r"(?m)^[ \t]*pub\s+fn\s+(" + ID + r")\s*\(([^()]*)\)\s*->\s*(" + ID + r")(?:\s+needs\s*\{[^}]*\})?\s*\{")
 
 
 def signatures(text, rust):
@@ -54,7 +54,13 @@ def signatures(text, rust):
             if ty not in NUM and ty not in SLICES:
                 raise ValueError(f"{name}.{field}: unsupported type")
             args[field] = ty
-        functions[name] = {"args": args, "result": result}
+        head = match.string[match.start():match.end()]
+        if re.search(r"needs\s*\{", head):
+            # Keep the key absent when there is no needs clause so a reparsed
+            # signature compares equal to interfaces built by other frontends.
+            functions[name] = {"args": args, "result": result, "needs": True}
+        else:
+            functions[name] = {"args": args, "result": result}
     if not functions or len(functions) != len(re.findall(r"(?m)^\s*pub\s+fn\b", text)):
         raise ValueError("expected plain pub fn name(args) -> scalar { ... } definitions")
     return functions
@@ -70,6 +76,10 @@ def declaration(name, fn, export=False):
         calls.append(prefix + v)
     symbol = "ba_" + name if export else name
     body = f"{name}({', '.join(calls)})" if export else "TODO_IMPLEMENT_PORT"
+    if export and fn.get("needs"):
+        # Extern services are capability tokens: a needs-free export wires
+        # them at its own boundary, exactly like a local-ffi main.
+        body = "provide { BaFfi } {\n        " + body + "\n    }"
     attr = f'@export("{symbol}")\n' if export else ""
     return f"{attr}pub fn {symbol}({', '.join(args)}) -> {fn['result']} {{\n    {body}\n}}\n"
 

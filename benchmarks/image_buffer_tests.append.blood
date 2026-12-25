@@ -1,0 +1,422 @@
+fn image_buffer_primaries_is_srgb(x: CicpColorPrimaries) -> bool {
+    match x { .SRgb => true, _ => false }
+}
+
+fn image_buffer_transfer_is_srgb(x: CicpTransferCharacteristics) -> bool {
+    match x { .SRgb => true, _ => false }
+}
+
+fn image_buffer_luminance_is_non_constant(x: DerivedLuminance) -> bool {
+    match x { .NonConstant => true, _ => false }
+}
+
+@derive(Copy)
+pub struct ImageBufferDefaultProbe { data: [u8; 4] }
+
+impl baport.BaTrait_std_default_Default for ImageBufferDefaultProbe {
+    fn default() -> ImageBufferDefaultProbe {
+        ImageBufferDefaultProbe { data: [0u8, 0u8, 0u8, 0u8] }
+    }
+}
+
+test "image buffer new instances are zero filled srgb" {
+    let img0 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Luma_u8_(3, 2)
+    assert img0.width == 3
+    assert img0.height == 2
+    assert img0.data.len() == 6
+    assert img0.data[0] == 0u8
+    assert img0.data[5] == 0u8
+    assert image_buffer_primaries_is_srgb(img0.color.primaries)
+    assert image_buffer_transfer_is_srgb(img0.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img0.color.luminance)
+    let img1 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__LumaA_u8_(3, 2)
+    assert img1.width == 3
+    assert img1.height == 2
+    assert img1.data.len() == 12
+    assert img1.data[0] == 0u8
+    assert img1.data[11] == 0u8
+    assert image_buffer_primaries_is_srgb(img1.color.primaries)
+    assert image_buffer_transfer_is_srgb(img1.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img1.color.luminance)
+    let img2 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgb_u8_(3, 2)
+    assert img2.width == 3
+    assert img2.height == 2
+    assert img2.data.len() == 18
+    assert img2.data[0] == 0u8
+    assert img2.data[17] == 0u8
+    assert image_buffer_primaries_is_srgb(img2.color.primaries)
+    assert image_buffer_transfer_is_srgb(img2.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img2.color.luminance)
+    let img3 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgba_u8_(3, 2)
+    assert img3.width == 3
+    assert img3.height == 2
+    assert img3.data.len() == 24
+    assert img3.data[0] == 0u8
+    assert img3.data[23] == 0u8
+    assert image_buffer_primaries_is_srgb(img3.color.primaries)
+    assert image_buffer_transfer_is_srgb(img3.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img3.color.luminance)
+    let img4 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Luma_u16_(3, 2)
+    assert img4.width == 3
+    assert img4.height == 2
+    assert img4.data.len() == 6
+    assert img4.data[0] == 0u16
+    assert img4.data[5] == 0u16
+    assert image_buffer_primaries_is_srgb(img4.color.primaries)
+    assert image_buffer_transfer_is_srgb(img4.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img4.color.luminance)
+    let img5 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__LumaA_u16_(3, 2)
+    assert img5.width == 3
+    assert img5.height == 2
+    assert img5.data.len() == 12
+    assert img5.data[0] == 0u16
+    assert img5.data[11] == 0u16
+    assert image_buffer_primaries_is_srgb(img5.color.primaries)
+    assert image_buffer_transfer_is_srgb(img5.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img5.color.luminance)
+    let img6 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgb_u16_(3, 2)
+    assert img6.width == 3
+    assert img6.height == 2
+    assert img6.data.len() == 18
+    assert img6.data[0] == 0u16
+    assert img6.data[17] == 0u16
+    assert image_buffer_primaries_is_srgb(img6.color.primaries)
+    assert image_buffer_transfer_is_srgb(img6.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img6.color.luminance)
+    let img7 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgba_u16_(3, 2)
+    assert img7.width == 3
+    assert img7.height == 2
+    assert img7.data.len() == 24
+    assert img7.data[0] == 0u16
+    assert img7.data[23] == 0u16
+    assert image_buffer_primaries_is_srgb(img7.color.primaries)
+    assert image_buffer_transfer_is_srgb(img7.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img7.color.luminance)
+    let img8 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Luma_f32_(3, 2)
+    assert img8.width == 3
+    assert img8.height == 2
+    assert img8.data.len() == 6
+    assert img8.data[0] == 0.0f32
+    assert img8.data[5] == 0.0f32
+    assert image_buffer_primaries_is_srgb(img8.color.primaries)
+    assert image_buffer_transfer_is_srgb(img8.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img8.color.luminance)
+    let img9 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__LumaA_f32_(3, 2)
+    assert img9.width == 3
+    assert img9.height == 2
+    assert img9.data.len() == 12
+    assert img9.data[0] == 0.0f32
+    assert img9.data[11] == 0.0f32
+    assert image_buffer_primaries_is_srgb(img9.color.primaries)
+    assert image_buffer_transfer_is_srgb(img9.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img9.color.luminance)
+    let img10 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgb_f32_(3, 2)
+    assert img10.width == 3
+    assert img10.height == 2
+    assert img10.data.len() == 18
+    assert img10.data[0] == 0.0f32
+    assert img10.data[17] == 0.0f32
+    assert image_buffer_primaries_is_srgb(img10.color.primaries)
+    assert image_buffer_transfer_is_srgb(img10.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img10.color.luminance)
+    let img11 = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgba_f32_(3, 2)
+    assert img11.width == 3
+    assert img11.height == 2
+    assert img11.data.len() == 24
+    assert img11.data[0] == 0.0f32
+    assert img11.data[23] == 0.0f32
+    assert image_buffer_primaries_is_srgb(img11.color.primaries)
+    assert image_buffer_transfer_is_srgb(img11.color.transfer)
+    assert image_buffer_luminance_is_non_constant(img11.color.luminance)
+}
+
+test "image buffer from raw accepts exact and larger buffers" {
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Luma_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8]) {
+        .Some(exact0) => {
+            assert exact0.width == 2
+            assert exact0.height == 1
+            assert exact0.data.len() == 2
+            assert exact0.data[0] == 1u8
+            assert exact0.data[1] == 2u8
+            assert image_buffer_primaries_is_srgb(exact0.color.primaries)
+        },
+        .None => assert false,
+    }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Luma_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8]) { .Some(_) => {}, .None => assert false }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Luma_u8__std__vec__Vec_u8_(2, 1, [1u8]) { .Some(_) => assert false, .None => {} }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__LumaA_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8, 4u8]) {
+        .Some(exact1) => {
+            assert exact1.width == 2
+            assert exact1.height == 1
+            assert exact1.data.len() == 4
+            assert exact1.data[0] == 1u8
+            assert exact1.data[3] == 4u8
+            assert image_buffer_primaries_is_srgb(exact1.color.primaries)
+        },
+        .None => assert false,
+    }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__LumaA_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8, 4u8, 5u8]) { .Some(_) => {}, .None => assert false }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__LumaA_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8]) { .Some(_) => assert false, .None => {} }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgb_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]) {
+        .Some(exact2) => {
+            assert exact2.width == 2
+            assert exact2.height == 1
+            assert exact2.data.len() == 6
+            assert exact2.data[0] == 1u8
+            assert exact2.data[5] == 6u8
+            assert image_buffer_primaries_is_srgb(exact2.color.primaries)
+        },
+        .None => assert false,
+    }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgb_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]) { .Some(_) => {}, .None => assert false }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgb_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8, 4u8, 5u8]) { .Some(_) => assert false, .None => {} }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]) {
+        .Some(exact3) => {
+            assert exact3.width == 2
+            assert exact3.height == 1
+            assert exact3.data.len() == 8
+            assert exact3.data[0] == 1u8
+            assert exact3.data[7] == 8u8
+            assert image_buffer_primaries_is_srgb(exact3.color.primaries)
+        },
+        .None => assert false,
+    }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]) { .Some(_) => {}, .None => assert false }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]) { .Some(_) => assert false, .None => {} }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Luma_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16]) {
+        .Some(exact4) => {
+            assert exact4.width == 2
+            assert exact4.height == 1
+            assert exact4.data.len() == 2
+            assert exact4.data[0] == 1u16
+            assert exact4.data[1] == 2u16
+            assert image_buffer_primaries_is_srgb(exact4.color.primaries)
+        },
+        .None => assert false,
+    }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Luma_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16, 3u16]) { .Some(_) => {}, .None => assert false }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Luma_u16__std__vec__Vec_u16_(2, 1, [1u16]) { .Some(_) => assert false, .None => {} }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__LumaA_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16, 3u16, 4u16]) {
+        .Some(exact5) => {
+            assert exact5.width == 2
+            assert exact5.height == 1
+            assert exact5.data.len() == 4
+            assert exact5.data[0] == 1u16
+            assert exact5.data[3] == 4u16
+            assert image_buffer_primaries_is_srgb(exact5.color.primaries)
+        },
+        .None => assert false,
+    }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__LumaA_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16, 3u16, 4u16, 5u16]) { .Some(_) => {}, .None => assert false }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__LumaA_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16, 3u16]) { .Some(_) => assert false, .None => {} }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgb_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16, 3u16, 4u16, 5u16, 6u16]) {
+        .Some(exact6) => {
+            assert exact6.width == 2
+            assert exact6.height == 1
+            assert exact6.data.len() == 6
+            assert exact6.data[0] == 1u16
+            assert exact6.data[5] == 6u16
+            assert image_buffer_primaries_is_srgb(exact6.color.primaries)
+        },
+        .None => assert false,
+    }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgb_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16]) { .Some(_) => {}, .None => assert false }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgb_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16, 3u16, 4u16, 5u16]) { .Some(_) => assert false, .None => {} }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16]) {
+        .Some(exact7) => {
+            assert exact7.width == 2
+            assert exact7.height == 1
+            assert exact7.data.len() == 8
+            assert exact7.data[0] == 1u16
+            assert exact7.data[7] == 8u16
+            assert image_buffer_primaries_is_srgb(exact7.color.primaries)
+        },
+        .None => assert false,
+    }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16, 8u16, 9u16]) { .Some(_) => {}, .None => assert false }
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u16__std__vec__Vec_u16_(2, 1, [1u16, 2u16, 3u16, 4u16, 5u16, 6u16, 7u16]) { .Some(_) => assert false, .None => {} }
+}
+
+test "dynamic image new dispatches every concrete constructor" {
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.L8) {
+        .ImageLuma8 { field0: dyn0 } => {
+            assert dyn0.width == 2
+            assert dyn0.height == 1
+            assert dyn0.data.len() == 2
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.La8) {
+        .ImageLumaA8 { field0: dyn1 } => {
+            assert dyn1.width == 2
+            assert dyn1.height == 1
+            assert dyn1.data.len() == 4
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.Rgb8) {
+        .ImageRgb8 { field0: dyn2 } => {
+            assert dyn2.width == 2
+            assert dyn2.height == 1
+            assert dyn2.data.len() == 6
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.Rgba8) {
+        .ImageRgba8 { field0: dyn3 } => {
+            assert dyn3.width == 2
+            assert dyn3.height == 1
+            assert dyn3.data.len() == 8
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.L16) {
+        .ImageLuma16 { field0: dyn4 } => {
+            assert dyn4.width == 2
+            assert dyn4.height == 1
+            assert dyn4.data.len() == 2
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.La16) {
+        .ImageLumaA16 { field0: dyn5 } => {
+            assert dyn5.width == 2
+            assert dyn5.height == 1
+            assert dyn5.data.len() == 4
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.Rgb16) {
+        .ImageRgb16 { field0: dyn6 } => {
+            assert dyn6.width == 2
+            assert dyn6.height == 1
+            assert dyn6.data.len() == 6
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.Rgba16) {
+        .ImageRgba16 { field0: dyn7 } => {
+            assert dyn7.width == 2
+            assert dyn7.height == 1
+            assert dyn7.data.len() == 8
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.L32F) {
+        .ImageLuma32F { field0: dyn8 } => {
+            assert dyn8.width == 2
+            assert dyn8.height == 1
+            assert dyn8.data.len() == 2
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.La32F) {
+        .ImageLumaA32F { field0: dyn9 } => {
+            assert dyn9.width == 2
+            assert dyn9.height == 1
+            assert dyn9.data.len() == 4
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.Rgb32F) {
+        .ImageRgb32F { field0: dyn10 } => {
+            assert dyn10.width == 2
+            assert dyn10.height == 1
+            assert dyn10.data.len() == 6
+        },
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new(2, 1, ColorType.Rgba32F) {
+        .ImageRgba32F { field0: dyn11 } => {
+            assert dyn11.width == 2
+            assert dyn11.height == 1
+            assert dyn11.data.len() == 8
+        },
+        _ => assert false,
+    }
+}
+
+test "dynamic image concrete constructors use the matching variant" {
+    match images__dynimage__DynamicImage_new_luma8(2, 1) {
+        .ImageLuma8 { field0: ctor0 } => assert ctor0.data.len() == 2,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_luma_a8(2, 1) {
+        .ImageLumaA8 { field0: ctor1 } => assert ctor1.data.len() == 4,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_rgb8(2, 1) {
+        .ImageRgb8 { field0: ctor2 } => assert ctor2.data.len() == 6,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_rgba8(2, 1) {
+        .ImageRgba8 { field0: ctor3 } => assert ctor3.data.len() == 8,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_luma16(2, 1) {
+        .ImageLuma16 { field0: ctor4 } => assert ctor4.data.len() == 2,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_luma_a16(2, 1) {
+        .ImageLumaA16 { field0: ctor5 } => assert ctor5.data.len() == 4,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_rgb16(2, 1) {
+        .ImageRgb16 { field0: ctor6 } => assert ctor6.data.len() == 6,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_rgba16(2, 1) {
+        .ImageRgba16 { field0: ctor7 } => assert ctor7.data.len() == 8,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_luma32f(2, 1) {
+        .ImageLuma32F { field0: ctor8 } => assert ctor8.data.len() == 2,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_luma_a32f(2, 1) {
+        .ImageLumaA32F { field0: ctor9 } => assert ctor9.data.len() == 4,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_rgb32f(2, 1) {
+        .ImageRgb32F { field0: ctor10 } => assert ctor10.data.len() == 6,
+        _ => assert false,
+    }
+    match images__dynimage__DynamicImage_new_rgba32f(2, 1) {
+        .ImageRgba32F { field0: ctor11 } => assert ctor11.data.len() == 8,
+        _ => assert false,
+    }
+}
+
+test "image buffer and dynamic image defaults" {
+    let concrete = images__buffer__ImageBuffer_P__Container__default__color__Rgba_u8__std__vec__Vec_u8_()
+    assert concrete.width == 0
+    assert concrete.height == 0
+    assert concrete.data.len() == 0
+    assert image_buffer_primaries_is_srgb(concrete.color.primaries)
+    let generic = images__buffer__ImageBuffer_P__Container__default<Rgba<u8>, ImageBufferDefaultProbe>()
+    assert generic.width == 0
+    assert generic.height == 0
+    assert generic.data.data.len() == 4
+    assert generic.data.data[0] == 0u8
+    assert image_buffer_transfer_is_srgb(generic.color.transfer)
+    match images__dynimage__DynamicImage_default() {
+        .ImageRgba8 { field0: img } => {
+            assert img.width == 0
+            assert img.height == 0
+            assert img.data.len() == 0
+        },
+        _ => assert false,
+    }
+}
+
+test "frame new keeps the buffer and zero delay" {
+    let frame = animation__Frame_new(images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgba_u8_(2, 1))
+    assert frame.left == 0
+    assert frame.top == 0
+    assert frame.delay.ratio.numer == 0u32
+    assert frame.delay.ratio.denom == 1u32
+    assert frame.buffer.width == 2
+    assert frame.buffer.height == 1
+    assert frame.buffer.data.len() == 8
+    assert frame.buffer.data[0] == 0u8
+}

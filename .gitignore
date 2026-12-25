@@ -10,3 +10,4 @@ examples/bridge/generated/
 native-out/
 port-out/
 .ruff_cache/
+skills/blood-anything/rustc/target/

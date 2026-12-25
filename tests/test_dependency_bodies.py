@@ -1,0 +1,148 @@
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+MANIFEST = '[package]\nname = "{}"\nversion = "0.1.0"\nedition = "2021"\n[workspace]\n'
+
+DEP = r'''
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(i8)]
+pub enum Level { Low = -3, Mid = 5, High = 2 }
+impl Level {
+    pub fn by_ref(&self) -> i32 { match self { Level::Low => 10, Level::Mid => 20, Level::High => 30 } }
+    pub fn by_value(self) -> i32 { match self { Level::Low => 10, Level::Mid => 20, Level::High => 30 } }
+    pub fn number(self) -> i32 { self as i32 }
+}
+pub fn order(o: &core::cmp::Ordering) -> i32 {
+    match o {
+        core::cmp::Ordering::Less => 1,
+        core::cmp::Ordering::Equal => 2,
+        core::cmp::Ordering::Greater => 3,
+    }
+}
+pub fn switch(x: i32) -> i32 { match x { -1 => 7, 0 => 8, 5 => 9, _ => 1 } }
+pub fn letter(c: char) -> u8 { match c { 'a' => 1, 'é' => 2, _ => 3 } }
+fn pick(x: bool) -> i32 { if x { 1 } else { 2 } }
+pub fn nested(x: bool, y: i32) -> i32 { pick(x).wrapping_add(y) }
+pub fn logic(a: bool, b: bool) -> bool { ((a | b) ^ (a == b)) & b }
+pub fn narrow(x: i32) -> u8 { x as u8 }
+pub fn extend(x: i8) -> u64 { x as u64 }
+pub fn flag(x: bool) -> u32 { x as u32 }
+pub fn checked(x: u32) -> Result<u32, bool> { if x > 3 { Ok(x) } else { Err(x == 0) } }
+pub fn add(x: u32, y: u32) -> u32 { x + y }
+pub fn wide(x: u128, y: u128) -> bool { x < y }
+'''
+
+APP = r'''
+use dep::*;
+pub fn by_ref(x: Level) -> i32 { x.by_ref() }
+pub fn by_value(x: Level) -> i32 { x.by_value() }
+pub fn number(x: Level) -> i32 { x.number() }
+pub fn order_of(x: i32) -> i32 { order(&x.cmp(&0)) }
+pub fn switched(x: i32) -> i32 { switch(x) }
+pub fn letter_of(x: char) -> u8 { letter(x) }
+pub fn nested_if(x: bool, y: i32) -> i32 { nested(x, y) }
+pub fn logic_of(a: bool, b: bool) -> bool { logic(a, b) }
+pub fn narrowed(x: i32) -> u8 { narrow(x) }
+pub fn extended(x: i8) -> u64 { extend(x) }
+pub fn flagged(x: bool) -> u32 { flag(x) }
+pub fn returned(x: u32) -> Result<u32, bool> { checked(x) }
+pub fn question(x: u32) -> Result<u32, bool> { let y = checked(x)?; Ok(y - 1) }
+pub fn split(p: &mut (i32, (i32, i32))) { let (a, (b, c)) = p; *a = *b; *c += 1; }
+// These must stay TODO.
+pub fn overflowing(x: u32, y: u32) -> u32 { add(x, y) }
+pub fn wide_of(x: u128, y: u128) -> bool { wide(x, y) }
+pub fn stored_tuple(x: &mut i32, y: &mut i32) { let t = (x, y); *t.0 += 1; *t.1 += 1; }
+pub fn stored_vec(x: &mut Vec<i32>) { let mut v = Vec::new(); v.push(x); v[0].push(1); }
+pub fn copied<T: Clone>(x: &[T]) -> Vec<T> { x.to_vec() }
+'''
+
+MAIN = r'''
+use app::*;
+use dep::Level;
+fn result(call: &str, value: Result<u32, bool>) {
+    match value {
+        Ok(v) => println!("    assert (match (try {call}) {{ .Ok(v) => v == {v}, .Err(_) => false }})"),
+        Err(e) => println!("    assert (match (try {call}) {{ .Ok(_) => false, .Err(e) => e.value == {e} }})"),
+    }
+}
+fn main() {
+    println!("namespace baport\ntest \"dependency bodies equal rust\" {{");
+    for x in [Level::Low, Level::Mid, Level::High] {
+        println!("    assert by_ref(Ext_dep__Level.{x:?}) == {}", by_ref(x));
+        println!("    assert by_value(Ext_dep__Level.{x:?}) == {}", by_value(x));
+        println!("    assert number(Ext_dep__Level.{x:?}) == {}", number(x));
+    }
+    for x in [-1, 0, 1, 5, 300, i32::MIN, i32::MAX] {
+        println!("    assert order_of({x}) == {}", order_of(x));
+        println!("    assert switched({x}) == {}", switched(x));
+        println!("    assert narrowed({x}) == {}", narrowed(x));
+        for b in [true, false] {
+            println!("    assert nested_if({b}, {x}) == {}", nested_if(b, x));
+        }
+    }
+    for x in ['a', 'é', 'z'] {
+        println!("    assert letter_of({}) == {}", x as u32, letter_of(x));
+    }
+    for a in [true, false] {
+        println!("    assert flagged({a}) == {}", flagged(a));
+        for b in [true, false] {
+            println!("    assert logic_of({a}, {b}) == {}", logic_of(a, b));
+        }
+    }
+    for x in [i8::MIN, -1, 0, i8::MAX] {
+        println!("    assert extended({x}) == {}", extended(x));
+    }
+    for x in [0, 3, 4, u32::MAX] {
+        result(&format!("returned({x})"), returned(x));
+        result(&format!("question({x})"), question(x));
+    }
+    for (x, y) in [(0u32, 0u32), (3, 4), (u32::MAX - 1, 1)] {
+        println!("    assert overflowing({x}u32, {y}u32) == {}", overflowing(x, y));
+    }
+    let mut p = (1, (2, 3));
+    split(&mut p);
+    println!("    let p: (i32, (i32, i32)) = (1, (2, 3))\n    split(mut p)\n    assert p == ({}, ({}, {}))", p.0, p.1.0, p.1.1);
+    println!("}}");
+}
+'''
+
+
+class DependencyBodies(unittest.TestCase):
+    def test_dependency_bodies(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            for name in ("dep", "app"):
+                (root / name / "src").mkdir(parents=True)
+                (root / name / "Cargo.toml").write_text(MANIFEST.format(name))
+            with (root / "app/Cargo.toml").open("a") as manifest:
+                manifest.write('[dependencies]\ndep = { path = "../dep" }\n')
+            (root / "dep/src/lib.rs").write_text(DEP)
+            (root / "app/src/lib.rs").write_text(APP)
+            (root / "app/src/main.rs").write_text(MAIN)
+            port = root / "port"
+            subprocess.run(
+                ["python3", "skills/blood-anything/scripts/ba.py", "translate",
+                 str(root / "app/Cargo.toml"), str(port), "--rustc"],
+                cwd=ROOT, check=True, capture_output=True, timeout=600,
+            )
+            blood = (port / "port.blood").read_text()
+            todos = [line.split()[2] for line in blood.splitlines() if line.startswith("// TODO")]
+            self.assertEqual(
+                sorted(todos),
+                ["copied", "stored_tuple", "stored_vec", "wide_of"],
+            )
+            oracle = subprocess.run(
+                ["cargo", "run", "--quiet"],
+                cwd=root / "app", check=True, capture_output=True, text=True, timeout=300,
+            ).stdout
+            (port / "generic_test.blood").write_text(oracle)
+            result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+            output = result.stdout + result.stderr
+            self.assertIn("passed=1 failed=0 skipped=0 refused=0", output, output[-2000:])
+
+
+if __name__ == "__main__":
+    unittest.main()

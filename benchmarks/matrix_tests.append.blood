@@ -1,0 +1,70 @@
+
+pub struct JobNameProbe { n: u64 }
+impl BaTrait_std_convert_Into<str> for JobNameProbe {
+    fn into_T(move arg0: Self) -> str {
+        if arg0.n == 5u64 { "job" } else { "other" }
+    }
+}
+
+fn assert_matrix_i16(m: Matrix<i16>, a: i16, b: i16, c: i16, d: i16) {
+    assert m.data[0] == a && m.data[1] == b && m.data[2] == c && m.data[3] == d
+    assert m.rows == 2u64 && m.cols == 2u64
+}
+fn assert_matrix_i32(m: Matrix<i32>, a: i32, b: i32, c: i32, d: i32) {
+    assert m.data[0] == a && m.data[1] == b && m.data[2] == c && m.data[3] == d
+}
+fn assert_matrix_i64(m: Matrix<i64>, a: i64, b: i64, c: i64, d: i64) {
+    assert m.data[0] == a && m.data[1] == b && m.data[2] == c && m.data[3] == d
+}
+fn assert_matrix_u8(m: Matrix<u8>, a: u8, b: u8, c: u8, d: u8) {
+    assert m.data[0] == a && m.data[1] == b && m.data[2] == c && m.data[3] == d
+}
+fn assert_matrix_u16(m: Matrix<u16>, a: u16, b: u16, c: u16, d: u16) {
+    assert m.data[0] == a && m.data[1] == b && m.data[2] == c && m.data[3] == d
+}
+fn assert_matrix_u32(m: Matrix<u32>, a: u32, b: u32, c: u32, d: u32) {
+    assert m.data[0] == a && m.data[1] == b && m.data[2] == c && m.data[3] == d
+}
+
+test "matrix scalar multiplication writes through index_mut" {
+    let m16 = Matrix<i16> { data: [1i16, (0i16 - 2i16), 3i16, (0i16 - 4i16)], rows: 2u64, cols: 2u64 }
+    assert_matrix_i16(i16_mul(3i16, m16), 3i16, (0i16 - 6i16), 9i16, (0i16 - 12i16))
+
+    let m32 = Matrix<i32> { data: [1i32, (0i32 - 2i32), 3i32, (0i32 - 4i32)], rows: 2u64, cols: 2u64 }
+    assert_matrix_i32(i32_mul(3i32, m32), 3i32, (0i32 - 6i32), 9i32, (0i32 - 12i32))
+
+    let m64 = Matrix<i64> { data: [1i64, (0i64 - 2i64), 3i64, (0i64 - 4i64)], rows: 2u64, cols: 2u64 }
+    assert_matrix_i64(i64_mul(3i64, m64), 3i64, (0i64 - 6i64), 9i64, (0i64 - 12i64))
+
+    let mu8 = Matrix<u8> { data: [1u8, 2u8, 3u8, 4u8], rows: 2u64, cols: 2u64 }
+    assert_matrix_u8(u8_mul(3u8, mu8), 3u8, 6u8, 9u8, 12u8)
+
+    let mu16 = Matrix<u16> { data: [1u16, 2u16, 3u16, 4u16], rows: 2u64, cols: 2u64 }
+    assert_matrix_u16(u16_mul(3u16, mu16), 3u16, 6u16, 9u16, 12u16)
+
+    let mu32 = Matrix<u32> { data: [1u32, 2u32, 3u32, 4u32], rows: 2u64, cols: 2u64 }
+    assert_matrix_u32(u32_mul(3u32, mu32), 3u32, 6u32, 9u32, 12u32)
+
+    let mf32 = Matrix<f32> { data: [1.5f32, (0.0f32 - 2.0f32), 3.25f32, (0.0f32 - 4.5f32)], rows: 2u64, cols: 2u64 }
+    let rf32 = f32_mul(2.0f32, mf32)
+    assert rf32.data[0] == 3.0f32 && rf32.data[1] == (0.0f32 - 4.0f32) && rf32.data[2] == 6.5f32 && rf32.data[3] == (0.0f32 - 9.0f32)
+
+    let mf64 = Matrix<f64> { data: [1.5f64, (0.0f64 - 2.0f64), 3.25f64, (0.0f64 - 4.5f64)], rows: 2u64, cols: 2u64 }
+    let rf64 = f64_mul(2.0f64, mf64)
+    assert rf64.data[0] == 3.0f64 && rf64.data[1] == (0.0f64 - 4.0f64) && rf64.data[2] == 6.5f64 && rf64.data[3] == (0.0f64 - 9.0f64)
+    assert_matrix_i16(_math__matrix_ops__Matrix_T__mul_2__i16(m16, 3i16), 3i16, (0i16 - 6i16), 9i16, (0i16 - 12i16))
+    assert_matrix_i32(_math__matrix_ops__Matrix_T__mul_2__i32(m32, 3i32), 3i32, (0i32 - 6i32), 9i32, (0i32 - 12i32))
+    assert_matrix_i64(_math__matrix_ops__Matrix_T__mul_2__i64(m64, 3i64), 3i64, (0i64 - 6i64), 9i64, (0i64 - 12i64))
+    assert_matrix_u8(_math__matrix_ops__Matrix_T__mul_2__u8(mu8, 3u8), 3u8, 6u8, 9u8, 12u8)
+    assert_matrix_u16(_math__matrix_ops__Matrix_T__mul_2__u16(mu16, 3u16), 3u16, 6u16, 9u16, 12u16)
+    assert_matrix_u32(_math__matrix_ops__Matrix_T__mul_2__u32(mu32, 3u32), 3u32, 6u32, 9u32, 12u32)
+    let rb32 = _math__matrix_ops__Matrix_T__mul_2__f32(mf32, 2.0f32)
+    assert rb32.data[0] == 3.0f32 && rb32.data[1] == (0.0f32 - 4.0f32) && rb32.data[2] == 6.5f32 && rb32.data[3] == (0.0f32 - 9.0f32)
+    let rb64 = _math__matrix_ops__Matrix_T__mul_2__f64(mf64, 2.0f64)
+    assert rb64.data[0] == 3.0f64 && rb64.data[1] == (0.0f64 - 4.0f64) && rb64.data[2] == 6.5f64 && rb64.data[3] == (0.0f64 - 9.0f64)
+
+    let job = greedy__job_sequencing__Job_new<JobNameProbe>(move JobNameProbe { n: 1u64 }, 2u64, 100u64)
+    assert job.name == "other" && job.deadline == 2u64 && job.profit == 100u64
+    let converted = greedy__job_sequencing__Job_new<JobNameProbe>(move JobNameProbe { n: 5u64 }, 3u64, 40u64)
+    assert converted.name == "job" && converted.deadline == 3u64 && converted.profit == 40u64
+}

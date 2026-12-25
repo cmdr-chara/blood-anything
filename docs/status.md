@@ -10,8 +10,258 @@
 | Native FFI | Rust scaffold and Blood exports compiled for Rust, C, Python, Go and Node.js | Linux x86-64, scalar results and byte buffers |
 | MCP | SDK client, access modes, resource discovery, generation, compilation, replay and mismatch detection | stdio with Python MCP 1.29.0 |
 | Translation | Four functions, 128 generated comparisons and a separate MCP translation test | Numeric subset only |
+| Typed Rust translation | 16 generated functions, 192 comparisons across six numeric exports, native Blood tests for mutation and error handling | macOS arm64, Python 3.12, Blood 0.0.19, rustc 1.101.0-nightly (2026-10-01 toolchain) |
 | Live HTTP | Local GET and HEAD, mismatch, sampling, overload, candidate downtime, request rejection | Explicit loopback paths only |
 | Flat Rust modules | Parallel builds, incremental reuse, changed dependency, edited cache and cycles | Separate packages |
 | UI | React component compared across nine states at each of two viewport sizes, desktop build and pixel thresholds | One JSX fixture, no general UI equivalence |
 
 CI targets Linux and macOS with Blood and Windows with Python-only tests. Check individual job results before claiming support. Use the example script to exercise the real compiler. A passing gate covers recorded cases and sampled challenges.
+
+## Typed library inventory
+
+**The experimental driver generated 54.20% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,067 bodies (45.80%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+
+All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
+
+| Library | Active bodies | Generated | Blocked | Generated share |
+| --- | ---: | ---: | ---: | ---: |
+| Rust | 1,337 | 795 | 542 | 59.46% |
+| imageproc | 504 | 198 | 306 | 39.29% |
+| itertools | 914 | 437 | 477 | 47.81% |
+| itoa | 26 | 6 | 20 | 23.08% |
+| ryu | 40 | 28 | 12 | 70.00% |
+| regex | 311 | 33 | 278 | 10.61% |
+| log | 81 | 36 | 45 | 44.44% |
+| json | 1,009 | 492 | 517 | 48.76% |
+| image | 1,441 | 584 | 857 | 40.53% |
+| libm | 1,033 | 1,020 | 13 | 98.74% |
+| **Total** | **6,696** | **3,629** | **3,067** | **54.20%** |
+
+The report lists 835 local specializations under `instances`. The driver emitted 339 of them and recorded a TODO for 496. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+
+Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
+
+On macOS arm64 with Blood 0.0.19, the most frequent first blockers were unsupported items (813), callers of blocked functions (518), generic arguments that move (97), generic trait operations (95), const generics (91) and external types (70). For example, the generated code lacks a representation of the compiled regex engine. These counts reflect one diagnostic per blocked function. Additional blockers can surface once that diagnostic is resolved.
+
+Follow the [typed setup](../skills/blood-anything/references/automation.md#typed-rust-translation) and check out each pinned revision under `../clones/<basename>`. Review the crates before running Cargo. Dependency resolution, platform and active features can change the counts.
+
+~~~sh
+set -e
+for name in Rust imageproc itertools itoa ryu regex log json image libm; do
+    crate="../clones/$name"
+    if [ "$name" = libm ]; then crate="$crate/libm"; fi
+    python3 skills/blood-anything/scripts/ba.py translate "$crate/Cargo.toml" "port-$name" --rustc
+    (cd "port-$name" && blood check)
+done
+~~~
+
+### Runtime comparisons in Cargo packages
+
+The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libraries and writes assertions into the partial Blood packages generated above. The 973 generated tests contain 32,147 Blood assertions. For `itertools`, they exercise nine methods on all three variants of `EitherOrBoth<i32, u32>` and both variants of `FoldWhile::into_inner`. For `imageproc`, they compare both coordinates from `Point::new` and `Point::from(Corner)` on three inputs, including `u32::MAX`. For TheAlgorithms/Rust, they compare the full Catalan sequence and the last digit of the Fibonacci sum at six input sizes.
+
+The immutable snapshot cases cover checked slice indexing in `kth_factor`, the private JSON digit test, JSON string and number accessors, four optional PNM header views, the PNM decoder header, the flat descriptors of both image views and all twelve immutable dynamic image accessors. They use the pinned Rust implementations as oracles, including public constructors for the PNM values and an extracted private body for `starts_with_digit`. Recursive JSON values cover object and array snapshots, numeric indexing, and owned and borrowed `IntoDeserializer` identity implementations. Borrowed textual keys cover `Map::get`, `contains_key`, `get_key_value` and `remove`, plus full-string indexing through both `str` and `String`; the fixtures include hits, misses, nested arrays and objects, removal and absent-key behavior.
+
+The [error probes](../benchmarks/typed_errors.rs) compare 95 results from 23 `serde_json` functions and 50 from 16 `image` functions. The JSON cases cover four error categories, positions and map key serialization. Image cases cover dimension limits, arithmetic overflow, format and color errors, metadata buffers and decoder layouts. Private methods use the pinned source bodies with minimal receivers containing the fields they access. External I/O errors, paths and boxed dynamic errors in data fields use caller-provided opaque handles. Blood can preserve those handles and match the surrounding variants. Inspecting or releasing the underlying resources requires host support.
+
+`std::io::Error` keeps its kind and `Display` text, so construction from text or an `ErrorKind`, `kind()`, `to_string()`, `map_err`, `err()` and `?` with a local `From` impl translate. Payloads that are not text, `Debug` output and OS error codes stay TODO. `from_str_radix` returns the same values as Rust and stops on a radix outside 2 to 36. Its error value cannot be read.
+
+The [value probes](../benchmarks/typed_values.rs) compare 136 results from 45 `serde_json` functions. They cover scalar accessors, conversions and serialization, empty sequences and objects, serialized variants, and map insertion, size, clearing and key order. Maps are stored as key-value vectors.
+
+The [math probes](../benchmarks/typed_libm.rs) compare 62 public `libm` functions, their `Libm` wrappers and the private scaling, Bessel, normalization and cube root helpers bit for bit. Inputs cover signed zeros, subnormals, infinities, NaN, values around common multiples of pi, overflow limits and random mantissas.
+
+The [kernel probes](../benchmarks/typed_kernels.rs) run 2,425 assertions on 30 functions. For `libm` they compare `lgamma` and the Bessel asymptotic helpers by their bits, covering signed zeros, subnormals, infinities and NaN. They also check JSON number equality, image form ordering, projection products Stein's greatest common divisor, widening products and optional algorithm results. Six more `libm` functions implement `abs` on unsigned integers as a panic in Rust and stop with an assertion in Blood, so they are not counted as comparisons.
+
+The [float probes](../benchmarks/typed_floats.rs) run 694 assertions on 56 functions in four libraries, comparing floats by their bits. They cover pixel rounding at integer limits, NaN and infinities, plus color conversions, interest formulas, loss functions and Simpson integration with a callback. Two private centroid helpers are exercised through their caller.
+
+`f32::powf` can differ from Rust in the last bit: 5 of 1,041 separate samples did. Rust does not guarantee a bit-exact result for it.
+
+The [trait probes](../benchmarks/typed_traits.rs) run the same visitor in Rust and Blood on 65 `serde_json` functions. They compare 630 results: the callback selected, the exact value received and errors returned by the visitor. Three more checks copy a color space between `image` buffers whose pixel type implements the generated trait.
+
+The [move probes](../benchmarks/affine_oracle.rs) cover 28 `itertools` functions and six `serde_json` reader and writer methods. They run the pinned Rust code, then check the matching Blood bodies against fixed expected values. Closures are replaced by an empty value in Blood, so these probes check how the constructors move their inputs, not iteration.
+
+The [hash probes](../benchmarks/std_cmp/hash_probe.rs) copy the 19 TheAlgorithms/Rust functions that use `HashMap` or `HashSet` and compare 520 results. Keys are limited to scalars, text and tuples of them. Struct keys and anything that exposes iteration order stay TODOs.
+
+Mutable methods run through `Box` and `Option<Box>` by moving the content out and restoring it on every structured exit. Direct field writes through a box, returned borrows and arguments that read the same box stay TODOs.
+
+`f32` and `f64` trigonometric, hyperbolic, exponential and logarithm methods call the platform libm through a `BaFfi` extern service, as Rust std does. Results are compared bit for bit on the same system; the sign of a NaN produced by combining several NaNs can differ. `hypot`, `exp_m1`, `ln_1p` and `log` with a base stay TODOs.
+
+Cloning a struct or enum with a derived `Clone` copies its fields. A type whose tree contains a handwritten `Clone` stays a TODO unless that implementation is translated and called directly. An or-pattern that binds a non-`Copy` plain-data value is a TODO.
+
+`str::to_uppercase` and `str::to_lowercase` use Unicode tables generated from the pinned toolchain, including multi-character mappings and the final sigma. The `char` versions stay TODOs.
+
+Chains of `step_by`, `skip`, `take`, `rev`, `enumerate` and `zip` over slices, ranges, `chunks`, `chunks_exact` and `windows` loop by index without an intermediate list. `as_chunks` reads each chunk from the source bytes. `to_vec`, `first` and `last` on its result, and iterators passed to another function, still build a list. `str::split` returns views, or copies the text first when a `&str` variable can be reassigned during the loop.
+
+Named functions and closures that only read their captures can be passed as values. Closures that change a capture, use `?` or destructure a parameter stay TODOs. Generic functions declare only the trait bounds their body uses, so some calls take fewer type arguments than before.
+
+Generic iterator functions take the item type as a type argument, functions can return mutable slice views, and every `Result` that does not leave the function is an ordinary `std.Result` value. `Cow<str>` and `Cow<[u8]>` keep their `Borrowed` or `Owned` variant; `to_mut` stays a TODO. A mutable view of a fixed-size array and a local alias of a mutable reference stay TODOs.
+
+Plain function pointers can be passed, stored and called. A call whose arguments change a variable read by an earlier argument, a pointer that takes shared mutable state such as `Cell`, and a handwritten ordering used as a callback stay TODOs. A local struct that only wraps `&mut T` lowers to `T` while it is used in place. Returning it, storing it in a collection or rebinding it stays a TODO. `HashMap` iteration is limited to results that do not depend on order. The [function pointer oracle](../benchmarks/fn_pointer_oracle.rs) checks 13 bodies of TheAlgorithms/Rust. The [radix and map oracle](../benchmarks/radix_maps_oracle.rs) and the typed tests cover the other 15 added with them.
+
+The derived equality tests compare 54 results from the private tic-tac-toe win check on 18 boards for both players and the blank marker. The driver uses rustc structural equality for fieldless enums and preserves custom equality as a TODO.
+
+The ordering tests compare 486 results across 29 functions. They cover search indices and mutated bounds, dynamic programming tables, reversed priority comparisons, image geometry and storage, and every pair of log levels and filters in both directions. The four image layout and view methods are checked after shrinking two RGB buffers. Each changed layout counts as one result.
+
+The tests for literal panic guards and owned copies compare 295 results across 14 functions. They include segment intersections, rectangle dimensions, LZ77 search buffers, integer arithmetic, a matrix, mixed-case Unicode text and leaky ReLU outputs. Nine separate invalid inputs triggered Rust panics and Blood assertions. Those failures are excluded from the result count.
+
+The repeated array tests compare five complete histogram lookup tables, both hexadecimal decoding tables, a zeroed block and three nested boolean arrays together with their flattened results. For each of `itoa` and `ryu`, three checks compare the capacity returned by `new`, `default` and `clone` with the Rust buffer size. Blood also checks that each slot starts empty. Rust leaves these bytes uninitialized.
+
+For each of 12 `DynamicImage` variants, six comparisons cover conversion from an owned pixel buffer, color type, alpha, width, height and dimensions. The conversion checks the variant and every channel. For `libm`, 48 comparisons cover float bit conversions, including signed zeros and NaN payloads. Ten inputs exercise the private gamma helper `s` on both sides of its branch.
+
+For `itertools`, 25 pairs of size hints exercise ten functions, including four merge implementations. The 250 results cover missing upper bounds, zero and integer overflow. Five layouts in `image` exercise eight indexing and buffer-size methods on both `SampleLayout` and `FlatSamples` for 150 comparisons. Six Sudoku comparisons cover the public solver and the private recursive search on complete, partial and unsolvable boards. Each search checks the final board and success flag together.
+
+The associated-output projection cases compare three matrix element reads, the grouping key state after five calls at three sizes, six merge-side constructor functions, the identity duplicate-key container, three direct and three blended canvas pixel reads, and two `SubImage` dereference snapshots. The JSON forwarding methods exercise owned and borrowed `Number` deserializers through the same visitor.
+
+The driver represents `PhantomData` as unit and retains type arguments on the enclosing struct. Tests compare 40 Haar feature geometry results across all five feature shapes in `imageproc` and one marker clone in `itertools`. In `image`, two RGB layouts exercise 15 methods for 30 comparisons of dimensions, strides, color updates and sample data. These probes use fixed arrays in Blood for the six bytes read from Rust slices. They check values and do not exercise writes through a borrowed pixel buffer.
+
+Local closure probes check 32 tuple updates in TheAlgorithms/Rust and 80 results from the two `roundeven` entry points and their wrappers in `libm`. The floating-point comparisons include signed zeros, halfway cases, subnormals, infinities and NaNs. On macOS arm64, the public `rint` functions select the `frintn` instruction, which lowers to `round_ties_even`.
+
+Six Fibonacci functions account for 1,118 comparisons. The tests check both words of every 128-bit value, including both members of the pair returned by the recursive logarithmic helper. Two functions run through index 186 and four through 185. The mapped character collector in `gronsfeld::process` runs in both directions on six strings, comparing each result byte for byte.
+
+The text and collection tests compare 156 letter shifts, six Morse fragments, four XOR vectors and one complete character table. Two depreciation functions each receive six inputs, checking error variants and every returned float by its bits. The disjoint set constructors in TheAlgorithms/Rust and `imageproc` each receive four sizes, including zero. Each returned collection counts once. Together these nine functions account for 187 comparisons.
+
+The immutable borrow tests compare 40 `regex::Match` coordinates and UTF-8 slices, 26 pixel channel and index reads in `image`, 43 bytes produced by the public XOR helper and nine Rabin–Karp rolling-hash results. The regex cases use byte coordinates measured by the original string and bytes regex engines.
+
+The mutable slice accessor tests compare three complete `pad101` bit vectors and four Huffman encodings built bit by bit. They cover direct writes through `first_mut` and `last_mut`, indexed `get_mut` writes and a local mutable alias whose index is snapshotted when the borrow is created. The owned mutable accumulator tests compare six naive Levenshtein distances, five rod-cutting profits, three complete knapsack matrices, three public knapsack solutions, four parabolic interpolation results and four interpolated Yin frequencies. They cover mutation of owned vector accumulators inside folds and static `Ord::min`/`max` calls on primitive integers. The `Option::as_mut` writeback tests compare five direct reservations, four releases and four buffer reservations in `image::Limits`, including exact-success, exhausted, saturated and dimension-error cases; every case also compares the allocation left in the original receiver. The [vector tests](../benchmarks/typed_vectors.rs) compare two lists of units, two empty Huffman encodings, four ancestor tables, four Pascal triangles and four harmonic sums. The `for_each` tests compare seven sets of Knuth–Morris–Pratt and Rabin–Karp pattern offsets and four matrix updates, including a zero pivot. Each complete result counts once.
+
+The Hamiltonian cycle tests compare eight public results, nine edge checks and five recursive searches with their final paths and visited flags. They include invalid inputs, missing cycles and backtracking. Seven inputs each exercise the Knuth–Morris–Pratt prefix table and the full search. Five arrays each exercise maximum subarray and bingo sort extrema. The copy tests compare three suffix nodes, five LZ77 match lengths and four deflated matrices, including the original matrix after each call.
+
+The driver uses `std.text.chars` for Unicode scalars and derives ASCII predicate ranges from Rust. It collects primitive scalars into vectors. Nested vector collection and capacity requests for directly recursive generic elements receive TODOs. Blood 0.0.19 accepts the recursive tree constructors during checking but fails to link them at runtime.
+
+Eight arrays exercise 19 sorting and search functions from TheAlgorithms/Rust. The 240 comparisons include duplicates, equal keys, reversed inputs and both signed 32-bit limits. Each mutation counts as one result, including the pivot index for partitions. The driver maps `T: Ord` to `T: Copy + Ord + Eq` and accepts comparisons on matching operands. Calls with custom ordering such as `Reverse<i32>` receive a TODO.
+
+The reverse range tests compare eight heap sorts, eight bead sorts, eight shuffles and four Gaussian elimination steps. Each shuffle includes the next pseudorandom value. Each matrix comparison checks all entries by their floating-point bits. The position search checks the 36 characters of the alphabet used by `HillCipher` and four absent characters.
+
+The `step_by` tests compare 256 primality checks, 12 lists of primes and 10 sieve updates, including both mutated collections. Odd-even sort, Shell sort and its inner insertion pass each run on eight arrays. Together these six functions account for 302 comparisons.
+
+Seven move-to-front encodings check the byte sequence after repeated removals and insertions, including text outside the initial character table. Nine upper bounds exercise amicable number searches and compare the complete list of pairs or its absence.
+
+Partial slices account for 14 recursive GCD and LCM results, 11 totient vectors and 18 recursive introsort runs at three depth limits. The `nth` tests check 39 alphabet lookups, seven run-length encodings and five LZ77 outputs. Each collection or mutated array counts once.
+
+The integer `clamp` tests check eight complete cocktail shaker sort outputs and 35 clipped overlays in `image`, including offsets at both signed 64-bit limits. Each overlay result includes six coordinates and dimensions.
+
+The optimized Levenshtein distance test compares all 64 pairs of eight strings, including empty strings, multibyte characters and a combining mark. For `libm`, 972 comparisons exercise `fdim`, `fmin`, `fmax` and their wrappers on both float widths. Each test compares the result bits for all 81 pairs, including both zeros, infinities and NaN.
+
+The `fmod` tests compare 324 results across both widths and their wrappers. The `scalbn` and `ldexp` tests check another 720 result bit patterns on ten inputs per width at nine exponents from −2000 to 2000.
+
+Another 1,296 comparisons cover the four `fminimum` and `fmaximum` variants and their wrappers on the same pairs. The sign and absolute value tests compare 80 results, including negative NaNs. The two private `erfc1` helpers match 52 public `erfc` results on the interval where Rust forwards the input directly.
+
+The rounding tests compare 320 results from `ceil`, `floor`, `trunc`, `round` and their wrappers, including values on both sides of 0.5. Another 480 compare `copysign` with signed zeros and signed NaNs as sign sources. The private gamma helpers contribute 192 comparisons, and the status methods and `FpResult::ok` contribute 32. The tests also compare 120 pairs of rounded values and inexact flags on six specialized helpers. These extra pairs are excluded from the original-body totals.
+
+For signed and unsigned 128-bit integers, 672 comparisons exercise zero checks, wrapping negation, three binary wrapping operations and two operations that return overflow flags. The tests check both the value and the flag as one result. Seven positive inputs exercise the private `u128_ilog2` helper.
+
+Another 587 comparisons exercise 14 methods on wide integers. The tests compare high words, widening into the upper half, leading zeros and integer logarithms. They also cover shifts and rotations on eight bit patterns with eleven counts each, including 63, 64, 65, 127, 128 and `u32::MAX`.
+
+The 128-bit tests compare 404 results on 102 more methods in `libm`. They cover 44 checked and 44 lossy conversions, eight sign and low-word methods, four widening methods and two boolean conversions. Each returned pair counts as one result. The Rust reference splits the expected value at bit 64, including for negative inputs and values above `i128::MAX`.
+
+Primitive conversions exercise 17 color sample conversions, eight icon dimensions, six HDR pixels, five rectangle bounds, five TIFF buffer sizes and six packed scanlines. Each HDR comparison checks all three channels by their bits. Seven palindrome inputs compare complete prefix tables. Twelve inputs each exercise `libm::log2` and its wrapper, including both signed zeros and the smallest positive subnormal.
+
+The shared text tests compare all seven weekday names and seven hexadecimal inputs, including invalid digits. They check eight PNM tuple names in `image`. In `log` they compare three complete default metadata values and five calls each to the level getter, target getter and null logger.
+
+The string mutation tests compare eight move-to-front decodings and eight Base64 encodings, including one input containing every byte. Ten numbers each exercise Base85 digit generation and hexadecimal conversion. Six padding cases check insertion at the start of a string, including a two-byte character. Each complete string counts as one comparison.
+
+The `imageproc` probe checks `min_shift` on all 256 bytes. For TheAlgorithms/Rust, `find_previous_power_of_two`, `is_power_of_two` and `index_of_rightmost_set_bit` each receive 12 inputs. Another five exercise `find_unique_number`. These tests check both successful results and the exact error strings. The bitwise trailing-zero helper receives 66 inputs. Four `maximal_square` calls compare the return value and every updated cell as one result per matrix. The string probes check both fields of one empty suffix tree node and 16 initial Z-array values.
+
+The `regex` probe compiles the original private `find_byte` module with `perf-literal` enabled. It checks all 256 needles on four inputs, including repeated bytes, UTF-8 text and an empty slice. These 1,024 comparisons cover the first matching byte offset or absence. Six more cases compare the error descriptions for syntax errors and compiled size limits. The compiled regex engine remains unsupported.
+
+The private `libm` decimal and hexadecimal digit decoders and the `serde_json` hexadecimal decoder cover all 256 byte inputs each. The 64 floating-point tuple comparisons cover `frexp`, `remainder` and their `Libm` wrappers at both widths. Each of the eight functions runs on eight inputs, including signed zeros and the smallest positive subnormal. Each returned tuple counts once.
+
+The unit conversion tests compare 32 energy and volume conversions bit for bit. Four rectangular and square matrices exercise `snail`, counting each full spiral as one result. A separate 4×1 case underflows in both debug Rust and Blood and is excluded from the count. The `image` tests compare five color properties on 12 variants and all eight EXIF orientations.
+
+The iterator cases cover 17 inputs each for `mae_loss`, `mse_loss`, `classify`, `payback`, Lagrange interpolation and counting sort. A sorted array counts as one result. Four forest configurations exercise `imageproc`’s `num_trees`. The `log` tests compare both maximum levels, 60 cross-type equality results, 22 severity changes, five conversions to filters and six conversions to optional levels. They also compare all 11 string representations and parse 24 inputs each as a level and a filter, including case variations, invalid names and Unicode. The driver reads discriminants from rustc, including explicit values and signed representations. The `serde_json` tests compare 50 results from eight `Number` methods, including the signed integer boundary, negative zero, infinities and NaN.
+
+The `libm` probe enables `unstable-public-internals` on the Rust reference to call the integer trait implementations directly. It checks 17 methods for each of ten integer types on four cases each, including signed and unsigned limits, overflow flags, checked operations and masked shifts. It also covers 42 methods for splitting and widening integers and six bit conversions and casts on floats. For 100 integer `CastInto::cast` methods it compares the two smallest and two largest inputs shared by the source and destination ranges. The driver evaluates `TryFrom` integer predicates before narrowing. For `debug_assert!` with one formatted integer local it preserves the failure condition and omits the panic text. This benchmark runs separately from the standalone CLI verifier.
+
+~~~sh
+set -e
+probe=$(mktemp -d)
+sh benchmarks/typed_helpers.sh ../clones "$probe"
+cat > "$probe/Cargo.toml" <<EOF
+[package]
+name = "ba-generics"
+version = "0.1.0"
+edition = "2024"
+[dependencies]
+itoa = { path = "$PWD/../clones/itoa" }
+ryu = { path = "$PWD/../clones/ryu" }
+itertools = { path = "$PWD/../clones/itertools" }
+imageproc = { path = "$PWD/../clones/imageproc" }
+image = { path = "$PWD/../clones/image", default-features = false, features = ["hdr", "pnm", "tga"] }
+the_algorithms_rust = { path = "$PWD/../clones/Rust" }
+libm = { path = "$PWD/../clones/libm/libm", features = ["unstable-public-internals"] }
+log = { path = "$PWD/../clones/log" }
+serde_json = { path = "$PWD/../clones/json" }
+serde_core = "1.0.220"
+regex = { path = "$PWD/../clones/regex" }
+num = "0.4"
+memchr = "=2.8.4"
+zune-core = "=0.5.6"
+byteorder-lite = "0.1.0"
+[features]
+default = ["perf-literal"]
+perf-literal = []
+EOF
+for name in itertools imageproc image regex Rust libm log json itoa ryu; do
+    cargo +nightly-2026-10-01 run --quiet --manifest-path "$probe/Cargo.toml" -- "$name" > "port-$name/generic_test.blood"
+    (cd "port-$name" && blood test)
+done
+~~~
+
+The [decimal test generator](../benchmarks/typed_decimal.rs) uses the original Rust helpers extracted from the pinned sources so it can call private functions. The Blood tests call the corresponding implementations in the generated packages. One test compares both components of the `divmod100` return value for each of 10,000 valid inputs. Six tests compare 14,886 results from `ryu` covering every allowed exponent of five logarithm helpers and 27 digit-count cases. Eight more tests compare both power-of-five multipliers over all 342 inverse and 326 direct table entries with four input and shift pairs per row, adding 2,672 comparisons. One test checks `is_nonfinite` on 32 inputs and `format_nonfinite` on the 16 infinities and NaNs across `f32` and `f64`. Four tests compare the mantissa and exponent returned by `f2d` on 1,019 nonzero inputs spanning every finite binary32 exponent and four significand patterns. The high-product tests compare both words of `itoa::mulhi` on 100 pairs and check `ryu::mul_shift_64` on all 668 table rows at shifts 64, 127, 128 and 191. Another 19 inputs to `itoa::div_rem_1e16` compare the quotient and remainder together at decimal and binary boundaries. Together with six buffer checks, these two packages account for 31,422 of the 89,482 comparisons.
+
+~~~sh
+set -e
+probe=$(mktemp -d)
+cp benchmarks/typed_decimal.rs "$probe/decimal.rs"
+sed -n '/^fn divmod100(/,/^}/p' ../clones/itoa/src/lib.rs >> "$probe/decimal.rs"
+sed -n '/^pub(crate) fn mulhi(/,/^}/p' ../clones/itoa/src/u128_ext.rs >> "$probe/decimal.rs"
+echo 'mod u128_ext { pub(crate) use super::mulhi; }' >> "$probe/decimal.rs"
+sed -n '/^fn div_rem_1e16(/,/^}/p' ../clones/itoa/src/lib.rs >> "$probe/decimal.rs"
+ryu=../clones/ryu/src
+sed -n '/^pub fn mul_shift_64(/,/^}/p' "$ryu/d2s_intrinsics.rs" >> "$probe/decimal.rs"
+cp "$ryu/common.rs" "$ryu/f2s.rs" "$ryu/f2s_intrinsics.rs" "$probe/"
+echo 'mod common; mod f2s; mod f2s_intrinsics; mod d2s {' >> "$probe/decimal.rs"
+sed -n '/^pub const DOUBLE_POW5.*BITCOUNT:/p' "$ryu/d2s.rs" >> "$probe/decimal.rs"
+cat ../clones/ryu/src/d2s_full_table.rs >> "$probe/decimal.rs"
+echo '}' >> "$probe/decimal.rs"
+sed -n '/^const .*: &str = /p; /^pub trait Sealed:/,$p' ../clones/ryu/src/buffer/mod.rs |
+    sed '/^    unsafe fn write_to_ryu_buffer.*;/d; /^    #\[inline\]$/d; /^    unsafe fn write_to_ryu_buffer/,/^    }/d' >> "$probe/decimal.rs"
+rustc +nightly-2026-10-01 --edition=2024 "$probe/decimal.rs" -o "$probe/decimal"
+for name in itoa ryu; do
+    "$probe/decimal" "$name" > "port-$name/decimal_test.blood"
+    (cd "port-$name" && blood test)
+done
+~~~
+
+The [BMP test generator](../benchmarks/typed_bmp.rs) compares the complete result of the private `image` constructor `Bitfield::from_len_shift` for all 261 valid input pairs. The nine tests check the length, shift and both coefficients read from the tuple table.
+
+~~~sh
+set -e
+probe=$(mktemp -d)
+cp benchmarks/typed_bmp.rs "$probe/bmp.rs"
+sed -n '/^struct Bitfield {/,/^    fn from_mask(/{ /^    fn from_mask(/!p; }' ../clones/image/src/codecs/bmp/decoder.rs >> "$probe/bmp.rs"
+echo '}' >> "$probe/bmp.rs"
+rustc +nightly-2026-10-01 --edition=2021 "$probe/bmp.rs" -o "$probe/bmp"
+"$probe/bmp" > port-image/bmp_test.blood
+(cd port-image && blood test)
+~~~
+
+### Floating-point helpers
+
+Of 42 `libm` bodies blocked directly by `from_bits`, ten now translate. Of the remaining 32, 16 encounter unsafe blocks. To reproduce the 256 bitwise comparisons, expose the four private helpers from the pinned revision as standalone exports.
+
+~~~sh
+math=../clones/libm/libm/src/math
+sed -n '/^fn with_set_high_word(/,/^}/p; /^fn with_set_low_word(/,/^}/p; /^fn combine_words(/,/^}/p' "$math/mod.rs" | sed 's/^fn /pub fn /' > words.rs
+sed -n '/^fn zero_low_word(/,/^}/p' "$math/k_tan.rs" | sed 's/^fn /pub fn /' >> words.rs
+python3 skills/blood-anything/scripts/ba.py translate words.rs port-words --rustc --verify --edges --count 64
+~~~
+
+Calls into dependencies can translate even though the driver never sees their Rust source. When the callee is safe, loop-free and has no visible effects, the driver reads its MIR and inlines it. Arithmetic that can panic, 128-bit values, destructors and unsafe callees keep the call a TODO. The [dependency tests](../tests/test_dependency_bodies.py) compare enum discriminants, integer casts, nested conditions and `Result` values with Rust. A mutable borrow stored in a tuple, array or `Vec` is a TODO, because Blood would copy the value and lose later writes.
+
+A function that returns `&mut` to a field, or to the owner itself, returns a one-element vector; the caller writes the element back when it is done. Overlapping borrows, computed owners and loans that escape stay TODOs. The [loan probe](../benchmarks/std_cmp/loan_probe.rs) compares these bodies with Rust.
+
+`VecDeque` and `LinkedList` become `Vec`, so operations at the front take linear time. Methods whose `Vec` version behaves differently, such as `remove`, stay TODOs. `sort_by` is a stable merge sort and accepts only comparators without mutable or interior-mutable captures.
+
+A generic function that needs `Clone` can be called with primitive types. For structs and enums the call stays a TODO, because the generated `Clone` witness could skip a handwritten implementation.
+
+Shared borrows of acyclic, immutable data can be returned or stored as copies. The [borrow snapshot probe](../benchmarks/std_cmp/borrow_snapshots_probe.rs) copies 22 function bodies from TheAlgorithms/Rust, `itertools`, `image` and `serde_json` and compares them with Rust. Recursive shared graphs stay TODOs. Tuple iterators are checked in the [iterator tests](../benchmarks/iterator_tests.append.blood), and in-place image operations in the [image tests](../benchmarks/tuple_image_tests.append.blood). The [witness tests](../benchmarks/typed_witness.rs) run both `serde_json` map visitors, including an error at every step, and the two `regex` replacement checks. A Blood trait implementation resolves an associated type declared by a supertrait. Calls that need a standard trait implementation for a nonlocal type, such as `AsRef` for `Vec<u8>`, stay TODOs.

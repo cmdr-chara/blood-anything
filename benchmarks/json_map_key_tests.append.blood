@@ -1,0 +1,122 @@
+struct KeySink { bytes: Vec<u8>, calls: u64, fail_at: u64 }
+
+impl BaTrait_core_io_Write for KeySink {
+    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
+        s.calls += 1
+        if s.calls == s.fail_at { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
+        for b in bytes { s.bytes.push(b) }
+        .Ok(())
+    }
+}
+
+priv fn keySerializer(fail_at: u64) -> Serializer<KeySink, CompactFormatter> {
+    Serializer<KeySink, CompactFormatter> { writer: KeySink { bytes: [], calls: 0, fail_at: fail_at }, formatter: CompactFormatter {} }
+}
+
+priv fn isKeyError(e: Error) -> bool {
+    e.err.line == 0 && e.err.column == 0 && match e.err.code { .KeyMustBeAString => true, _ => false }
+}
+
+test "JSON bool map key true writes a quoted string" {
+    let s = keySerializer(0)
+    assert (try ser__MapKeySerializer__a__W__F__serialize_bool<KeySink, CompactFormatter>(mut s, true)).ok().is_some()
+    let want: Vec<u8> = [34u8, 116u8, 114u8, 117u8, 101u8, 34u8]
+    assert s.writer.bytes == want
+    assert s.writer.calls == 3
+}
+
+test "JSON bool map key false writes a quoted string" {
+    let s = keySerializer(0)
+    assert (try ser__MapKeySerializer__a__W__F__serialize_bool<KeySink, CompactFormatter>(mut s, false)).ok().is_some()
+    let want: Vec<u8> = [34u8, 102u8, 97u8, 108u8, 115u8, 101u8, 34u8]
+    assert s.writer.bytes == want
+    assert s.writer.calls == 3
+}
+
+test "JSON bool map key stops at failed write 1" {
+    let s = keySerializer(1)
+    match (try ser__MapKeySerializer__a__W__F__serialize_bool<KeySink, CompactFormatter>(mut s, true)) {
+        .Ok(_) => assert false
+        .Err(e) => assert match e.value.err.code { .Io { field0: io } => io.message == "stop", _ => false }
+    }
+    let want: Vec<u8> = []
+    assert s.writer.bytes == want
+    assert s.writer.calls == 1
+}
+
+test "JSON bool map key stops at failed write 2" {
+    let s = keySerializer(2)
+    match (try ser__MapKeySerializer__a__W__F__serialize_bool<KeySink, CompactFormatter>(mut s, true)) {
+        .Ok(_) => assert false
+        .Err(e) => assert match e.value.err.code { .Io { field0: io } => io.message == "stop", _ => false }
+    }
+    let want: Vec<u8> = [34u8]
+    assert s.writer.bytes == want
+    assert s.writer.calls == 2
+}
+
+test "JSON bool map key stops at failed write 3" {
+    let s = keySerializer(3)
+    match (try ser__MapKeySerializer__a__W__F__serialize_bool<KeySink, CompactFormatter>(mut s, true)) {
+        .Ok(_) => assert false
+        .Err(e) => assert match e.value.err.code { .Io { field0: io } => io.message == "stop", _ => false }
+    }
+    let want: Vec<u8> = [34u8, 116u8, 114u8, 117u8, 101u8]
+    assert s.writer.bytes == want
+    assert s.writer.calls == 3
+}
+
+test "JSON non-string map keys are rejected before writing" {
+    let s0 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_bytes<KeySink, CompactFormatter>(mut s0, std.bytes.of_str("x"))) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s0.writer.calls == 0
+    let s1 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_unit<KeySink, CompactFormatter>(mut s1)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s1.writer.calls == 0
+    let s2 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_unit_struct<KeySink, CompactFormatter>(mut s2, "n")) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s2.writer.calls == 0
+    let s3 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_newtype_variant<KeySink, CompactFormatter, u32>(mut s3, "n", 1u32, "v", 5u32)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s3.writer.calls == 0
+    let s4 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_none<KeySink, CompactFormatter>(mut s4)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s4.writer.calls == 0
+    let s5 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_seq<KeySink, CompactFormatter>(mut s5, Option<u64>.Some(2))) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s5.writer.calls == 0
+    let s6 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_tuple<KeySink, CompactFormatter>(mut s6, 2u64)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s6.writer.calls == 0
+    let s7 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_tuple_struct<KeySink, CompactFormatter>(mut s7, "n", 2u64)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s7.writer.calls == 0
+    let s8 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_tuple_variant<KeySink, CompactFormatter>(mut s8, "n", 1u32, "v", 2u64)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s8.writer.calls == 0
+    let s9 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_map<KeySink, CompactFormatter>(mut s9, Option<u64>.Some(2))) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s9.writer.calls == 0
+    let s10 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_struct<KeySink, CompactFormatter>(mut s10, "n", 2u64)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s10.writer.calls == 0
+    let s11 = keySerializer(0)
+    match (try ser__MapKeySerializer__a__W__F__serialize_struct_variant<KeySink, CompactFormatter>(mut s11, "n", 1u32, "v", 2u64)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    assert s11.writer.calls == 0
+}
+
+test "JSON value map keys reject compound types" {
+    match (try value__ser__MapKeySerializer_serialize_seq(move MapKeySerializer_2 {}, Option<u64>.Some(2))) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    match (try value__ser__MapKeySerializer_serialize_tuple(move MapKeySerializer_2 {}, 2u64)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    match (try value__ser__MapKeySerializer_serialize_tuple_struct(move MapKeySerializer_2 {}, "n", 2u64)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    match (try value__ser__MapKeySerializer_serialize_tuple_variant(move MapKeySerializer_2 {}, "n", 1u32, "v", 2u64)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    match (try value__ser__MapKeySerializer_serialize_map(move MapKeySerializer_2 {}, Option<u64>.Some(2))) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    match (try value__ser__MapKeySerializer_serialize_struct(move MapKeySerializer_2 {}, "n", 2u64)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+    match (try value__ser__MapKeySerializer_serialize_struct_variant(move MapKeySerializer_2 {}, "n", 1u32, "v", 2u64)) { .Ok(_) => assert false, .Err(e) => assert isKeyError(e.value) }
+}
+
+test "JSON unit variant access accepts a bare variant" {
+    let de = de__Deserializer_R__new<StrRead>(StrRead { delegate: SliceRead { slice: std.bytes.of_str("1"), index: 0 } })
+    assert (try de__UnitVariantAccess__a__R__unit_variant<StrRead>(mut de)).ok().is_some()
+    assert de.read.delegate.index == 0
+}

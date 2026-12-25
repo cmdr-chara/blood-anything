@@ -8,7 +8,7 @@ import tempfile
 from ba import execute, read, require, verify, write
 
 
-def measure(pkg, source, functions, prefix, vectors, workspace=False):
+def measure(pkg, source, functions, prefix, vectors, workspace=False, edition="2024", compiler=("rustc",)):
     code = [
         "mod bindings;",
         "mod original {\n" + source + "\n}",
@@ -67,9 +67,9 @@ def measure(pkg, source, functions, prefix, vectors, workspace=False):
         binary = str(Path(tmp) / "timing")
         subprocess.run(
             [
-                "rustc",
+                *compiler,
                 "--edition",
-                "2024",
+                edition,
                 "-O",
                 "-C",
                 "overflow-checks=yes",

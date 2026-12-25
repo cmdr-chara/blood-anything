@@ -1,0 +1,1 @@
+<images::buffer::ImageBuffer<P, Container> as std::clone::Clone>::clone_from	images__buffer__ImageBuffer_P__Container__clone_from

@@ -1,0 +1,388 @@
+use super::*;
+use hir::def::DefKind;
+
+impl<'tcx> Lower<'_, 'tcx> {
+    // Compare in the original type. Only bounds strictly inside its range
+    // need a check, so each emitted constant is representable in Blood.
+    pub(super) fn integer_fits(&mut self, value: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
+        let source = self.check.expr_ty(value);
+        if wide_int(source) || wide_int(dest) {
+            return self.wide_fits(value, dest);
+        }
+        let source_name = self.ty(source)?;
+        self.ty(dest)?;
+        let bounds = |ty: Ty<'tcx>| {
+            let (size, signed) = ty.int_size_and_signed(self.tcx);
+            if signed {
+                (size.signed_int_min(), size.signed_int_max())
+            } else {
+                (0, size.unsigned_int_max() as i128)
+            }
+        };
+        let (min, max) = bounds(source);
+        let (lower, upper) = bounds(dest);
+        let temp = format!("baInput{}", value.hir_id.local_id.as_u32());
+        let mut checks = Vec::new();
+        if min < lower {
+            checks.push(format!("{temp} >= {lower}"));
+        }
+        if max > upper {
+            checks.push(format!("{temp} <= {upper}"));
+        }
+        // Even an infallible conversion must evaluate its argument once.
+        Ok(block(&[
+            format!("let {temp}: {source_name} = {}", self.expr(value)?),
+            if checks.is_empty() {
+                "true".into()
+            } else {
+                checks.join(" && ")
+            },
+        ]))
+    }
+
+    // `try_from`/`try_into` feeding `.ok()` drops the error entirely, so the
+    // conversion can lower straight to an Option: no error representation is
+    // ever materialized. The input is evaluated exactly once, before the
+    // range test, matching Rust's order.
+    pub(super) fn integer_try_from_ok(
+        &mut self,
+        value: &'tcx Expr<'tcx>,
+        dest: Ty<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Code {
+        let source = self.check.expr_ty(value);
+        if wide_int(source) || wide_int(dest) || !source.is_integral() || !dest.is_integral() {
+            return Err("unsupported integer conversion".into());
+        }
+        let source_name = self.ty(source)?;
+        let target = self.ty(dest)?;
+        let bounds = |ty: Ty<'tcx>| {
+            let (size, signed) = ty.int_size_and_signed(self.tcx);
+            if signed {
+                (size.signed_int_min(), size.signed_int_max())
+            } else {
+                (0, size.unsigned_int_max() as i128)
+            }
+        };
+        let (min, max) = bounds(source);
+        let (lower, upper) = bounds(dest);
+        let temp = self.unique_local(format!("baConvertOk{}", value.hir_id.local_id.as_u32()));
+        let mut lines = vec![format!("let {temp}: {source_name} = {}", self.expr(value)?)];
+        let mut checks = Vec::new();
+        if min < lower {
+            checks.push(format!("{temp} >= {lower}"));
+        }
+        if max > upper {
+            checks.push(format!("{temp} <= {upper}"));
+        }
+        let fits = if checks.is_empty() {
+            "true".to_owned()
+        } else {
+            checks.join(" && ")
+        };
+        let converted = if target == source_name {
+            temp
+        } else {
+            format!("{temp}.to_{target}()")
+        };
+        let option = self.ty(output)?;
+        lines.push(format!(
+            "if {fits} {{ {option}.Some({converted}) }} else {{ {option}.None }}"
+        ));
+        Ok(block(&lines))
+    }
+
+    // `TryFrom` integer conversion followed by `unwrap`. The range assert is
+    // the unwrap trap; conversion methods are exact after that assert.
+    pub(super) fn integer_try_from_unwrap(
+        &mut self,
+        value: &'tcx Expr<'tcx>,
+        dest: Ty<'tcx>,
+    ) -> Code {
+        let source = self.check.expr_ty(value);
+        if wide_int(source) || wide_int(dest) || !source.is_integral() || !dest.is_integral() {
+            return Err("unsupported integer conversion".into());
+        }
+        let source_name = self.ty(source)?;
+        let target = self.ty(dest)?;
+        let bounds = |ty: Ty<'tcx>| {
+            let (size, signed) = ty.int_size_and_signed(self.tcx);
+            if signed {
+                (size.signed_int_min(), size.signed_int_max())
+            } else {
+                (0, size.unsigned_int_max() as i128)
+            }
+        };
+        let (min, max) = bounds(source);
+        let (lower, upper) = bounds(dest);
+        let temp = self.unique_local(format!("baConvert{}", value.hir_id.local_id.as_u32()));
+        let mut lines = vec![format!("let {temp}: {source_name} = {}", self.expr(value)?)];
+        let mut checks = Vec::new();
+        if min < lower {
+            checks.push(format!("{temp} >= {lower}"));
+        }
+        if max > upper {
+            checks.push(format!("{temp} <= {upper}"));
+        }
+        if !checks.is_empty() {
+            lines.push(format!("assert {}", checks.join(" && ")));
+        }
+        lines.push(if target == source_name {
+            temp
+        } else {
+            format!("{temp}.to_{target}()")
+        });
+        Ok(block(&lines))
+    }
+
+    // Validate before narrowing the count to Blood's same-width RHS.
+    // For unchecked shifts, Rust masks the count to the operand width.
+    pub(super) fn shift_count(&mut self, target: Ty<'tcx>, expr: &'tcx Expr<'tcx>) -> Code {
+        let source = self.check.expr_ty(expr).peel_refs();
+        let target = target.peel_refs();
+        if !source.is_integral() || !target.is_integral() {
+            return Err("non-integer shift".into());
+        }
+        let width = target.int_size_and_signed(self.tcx).0.bits();
+        let target_ty = if wide_int(target) {
+            "u64".to_owned()
+        } else {
+            self.ty(target)?
+        };
+        // A valid literal count fits the LHS even when rustc inferred a
+        // wider RHS. Compare its original magnitude before dropping the suffix.
+        if let E::Lit(lit) = expr.kind
+            && let LitKind::Int(n, _) = lit.node
+            && n.get() < u128::from(width)
+        {
+            return Ok(format!("{}{target_ty}", n.get()));
+        }
+        let count = format!("baShift{}", expr.hir_id.local_id.as_u32());
+        let source_ty = self.ty(source)?;
+        let mut lines = vec![format!("let {count}: {source_ty} = {}", self.expr(expr)?)];
+        let checked = self.tcx.sess.overflow_checks();
+        if checked {
+            if source.is_signed() {
+                lines.push(format!("assert {count} >= 0"));
+            }
+            // All nonnegative i8 counts fit a 128-bit shift. The upper
+            // bound itself would overflow the type of the comparison.
+            if source_ty != "i8" || width != 128 {
+                lines.push(format!("assert {count} < {width}"));
+            }
+        }
+        let value = if source_ty == target_ty {
+            count
+        } else {
+            format!("{count}.to_{target_ty}()")
+        };
+        lines.push(if checked {
+            value
+        } else {
+            format!("({value} & {})", width - 1)
+        });
+        Ok(block(&lines))
+    }
+
+    // Only inherent primitive methods, never an extension trait with the same name.
+    pub(super) fn integer_impl(&self, id: DefId) -> Option<Ty<'tcx>> {
+        let imp = self.tcx.impl_of_assoc(id)?;
+        if id.is_local() || !matches!(self.tcx.def_kind(imp), DefKind::Impl { of_trait: false }) {
+            return None;
+        }
+        let ty = self
+            .tcx
+            .type_of(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        ty.is_integral().then_some(ty)
+    }
+
+    pub(super) fn integer(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        integer: Ty<'tcx>,
+        id: DefId,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        if self.check.expr_ty(receiver).peel_refs() != integer {
+            return Err("non-primitive integer receiver or overloaded dereference".into());
+        }
+        let name = self.tcx.item_name(id);
+        let name = name.as_str();
+        if wide_int(integer) {
+            return self.wide_method(receiver, name, args);
+        }
+        let ty = self.ty(integer)?;
+        let width = integer.int_size_and_signed(self.tcx).0.bits();
+        let unsigned = format!("u{width}");
+        // Snapshot both operands in Rust order. Overflow, comparisons and
+        // masked shifts can otherwise evaluate the same expression twice.
+        let suffix = e.hir_id.local_id.as_u32();
+        let x = format!("baLhs{suffix}");
+        let y = format!("baRhs{suffix}");
+        let mut lines = vec![format!("let {x}: {ty} = {}", self.expr(receiver)?)];
+        if let [rhs] = args {
+            let rhs_ty = self.ty(self.check.expr_ty(rhs))?;
+            lines.push(format!("let {y}: {rhs_ty} = {}", self.expr(rhs)?));
+        }
+        let result = match (name, args) {
+            ("to_be_bytes" | "to_le_bytes" | "to_ne_bytes", []) => {
+                // The byte order of to_ne_bytes is the target's. Blood
+                // compiles to little-endian machines, matching the Rust
+                // targets this translation is verified against.
+                let bits = format!("baByteBits{suffix}");
+                let conversion = if integer.is_signed() {
+                    format!("{x}.to_{unsigned}()")
+                } else {
+                    x.clone()
+                };
+                lines.push(format!("let {bits}: {unsigned} = {conversion}"));
+                let count = (width / 8) as usize;
+                let big_endian = name == "to_be_bytes";
+                let bytes: Vec<String> = (0..count)
+                    .map(|i| {
+                        let shift = if big_endian {
+                            width as usize - 8 - 8 * i
+                        } else {
+                            8 * i
+                        };
+                        if width == 8 {
+                            bits.clone()
+                        } else {
+                            format!("(({bits} >> {shift}) & 255{unsigned}).to_u8()")
+                        }
+                    })
+                    .collect();
+                format!("[{}]", bytes.join(", "))
+            }
+            ("swap_bytes", []) if integer.is_signed() => {
+                format!("{x}.to_{unsigned}().swap_bytes().to_{ty}()")
+            }
+            ("unsigned_abs", []) if width < 32 => {
+                // Widen before taking the magnitude so MIN also fits.
+                format!("{x}.to_i32().unsigned_abs().to_{unsigned}()")
+            }
+            ("abs" | "unsigned_abs" | "reverse_bits" | "swap_bytes", []) => format!("{x}.{name}()"),
+            ("wrapping_neg", []) => format!("0{ty}.wrapping_sub({x})"),
+            ("wrapping_abs", []) if integer.is_signed() => {
+                format!("(if {x} < 0{ty} {{ 0{ty}.wrapping_sub({x}) }} else {{ {x} }})")
+            }
+            ("isolate_lowest_one", []) => format!("({x} & 0{ty}.wrapping_sub({x}))"),
+            (
+                "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
+                | "saturating_mul",
+                [_],
+            ) => {
+                format!("{x}.{name}({y})")
+            }
+            ("unchecked_add" | "unchecked_sub" | "unchecked_mul", [_]) => {
+                // Overflow is outside the Rust contract of these unsafe
+                // methods. Checked arithmetic is a valid refinement: every
+                // defined input is exact, while overflowing input traps.
+                let operator = match name {
+                    "unchecked_add" => "+",
+                    "unchecked_sub" => "-",
+                    _ => "*",
+                };
+                format!("({x} {operator} {y})")
+            }
+            ("checked_add" | "checked_sub" | "checked_mul", [_]) => {
+                format!("(try {x}.{name}({y})).ok()")
+            }
+            ("overflowing_add" | "overflowing_sub" | "overflowing_mul", [_]) => {
+                let op = name.strip_prefix("overflowing_").unwrap();
+                format!("({x}.wrapping_{op}({y}), (try {x}.checked_{op}({y})).is_err())")
+            }
+            ("pow", [_]) => {
+                // Skip the final square, which can overflow when the power fits.
+                let power = format!("baPower{suffix}");
+                lines.push(format!("let {power}: {ty} = 1"));
+                lines.push(format!("while {y} > 0 {{\n    if ({y} & 1) == 1 {{ {power} = {power} * {x} }}\n    {y} = {y} >> 1\n    if {y} > 0 {{ {x} = {x} * {x} }}\n}}"));
+                power
+            }
+            ("rem_euclid", [_]) => {
+                let rem = format!("baRemEuclid{suffix}");
+                lines.push(format!("let {rem}: {ty} = {x} % {y}"));
+                if integer.is_signed() {
+                    format!(
+                        "if {rem} < 0 {{ if {y} < 0 {{ {rem} - {y} }} else {{ {rem} + {y} }} }} else {{ {rem} }}"
+                    )
+                } else {
+                    rem
+                }
+            }
+            ("saturating_sub", [_]) => {
+                let min = if integer.is_signed() {
+                    -(1i128 << (width - 1))
+                } else {
+                    0
+                };
+                let max = if integer.is_signed() { -min - 1 } else { 0 };
+                let limit = if integer.is_signed() {
+                    format!("if {y} < 0 {{ {max}{ty} }} else {{ {min}{ty} }}")
+                } else {
+                    format!("0{ty}")
+                };
+                format!("(try {x}.checked_sub({y})).ok().unwrap_or({limit})")
+            }
+            ("wrapping_shl" | "wrapping_shr" | "rotate_left" | "rotate_right", [_]) => {
+                let shift = format!("({y} % {width}u32)");
+                let shift = if ty == "u32" {
+                    shift
+                } else {
+                    format!("{shift}.to_{ty}()")
+                };
+                match name {
+                    "wrapping_shl" => format!("({x} << {shift})"),
+                    "wrapping_shr" => format!("({x} >> {shift})"),
+                    _ => format!("{x}.{name}({shift})"),
+                }
+            }
+            ("abs_diff", [_]) => {
+                let diff = format!(
+                    "if {x} >= {y} {{ {x}.wrapping_sub({y}) }} else {{ {y}.wrapping_sub({x}) }}"
+                );
+                if integer.is_signed() {
+                    format!("({diff}).to_{unsigned}()")
+                } else {
+                    diff
+                }
+            }
+            ("is_multiple_of", [_]) if !integer.is_signed() => {
+                format!("if {y} == 0 {{ {x} == 0 }} else {{ {x} % {y} == 0 }}")
+            }
+            ("div_ceil", [_]) if !integer.is_signed() => {
+                format!("if {x} % {y} > 0 {{ {x} / {y} + 1 }} else {{ {x} / {y} }}")
+            }
+            ("leading_zeros" | "trailing_zeros" | "count_ones" | "ilog2", []) => {
+                let bits = format!("baBits{suffix}");
+                let count = format!("baCount{suffix}");
+                let raw = if integer.is_signed() {
+                    format!("{x}.to_{unsigned}()")
+                } else {
+                    x.clone()
+                };
+                if name == "ilog2" {
+                    lines.push(format!("assert {x} > 0"));
+                }
+                lines.push(format!("let {bits}: {unsigned} = {raw}"));
+                lines.push(format!("let {count}: u32 = 0"));
+                match name {
+                    "count_ones" => lines.push(format!("while {bits} != 0 {{ {bits} = {bits} & ({bits} - 1)\n{count} += 1 }}")),
+                    "trailing_zeros" => lines.push(format!("while {count} < {width} && ({bits} & 1) == 0 {{ {bits} = {bits} >> 1\n{count} += 1 }}")),
+                    _ => lines.push(format!("while {bits} != 0 {{ {bits} = {bits} >> 1\n{count} += 1 }}")),
+                }
+                match name {
+                    "leading_zeros" => format!("{width}u32 - {count}"),
+                    "ilog2" => format!("{count} - 1"),
+                    _ => count,
+                }
+            }
+            _ => return Err(format!("method {}", self.tcx.def_path_str(id))),
+        };
+        lines.push(result);
+        Ok(block(&lines))
+    }
+}

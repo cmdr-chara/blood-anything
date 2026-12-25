@@ -1,0 +1,9 @@
+namespace baport
+test "metadata builder mutable loan coverage" {
+    let builder = MetadataBuilder__a__new()
+    let ignored_level = MetadataBuilder__a__level(mut builder, Level.Warn)
+    let ignored_target = MetadataBuilder__a__target(mut builder, "abc")
+    let built = MetadataBuilder__a__build(builder)
+    match built.level { .Warn => (), _ => assert false }
+    assert built.target == "abc"
+}

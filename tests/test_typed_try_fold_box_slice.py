@@ -1,0 +1,161 @@
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class TypedTryFoldBoxSlice(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def test_tail_try_fold_and_boxed_slice_differentially(self):
+        source = self.root / "try_fold_box.rs"
+        source.write_text("""
+fn folded(cycles: &[u64], ilen: u64) -> Option<u64> {
+    cycles.iter().enumerate().try_fold(0u64, |acc, (i, &c)| {
+        acc.checked_mul(ilen - i as u64).and_then(|count| count.checked_add(c))
+    })
+}
+fn boxed_fold(cycles: &Box<[u64]>, ilen: u64) -> Option<u64> {
+    cycles.iter().enumerate().try_fold(0u64, |acc, (i, &c)| {
+        acc.checked_mul(ilen - i as u64).and_then(|count| count.checked_add(c))
+    })
+}
+pub fn fold_real(n: i32) -> i32 {
+    let cycles = vec![n as u64, 2, 3];
+    match folded(&cycles, 4) {
+        Some(value) => value as i32,
+        None => -1,
+    }
+}
+pub fn box_fold_real(n: i32) -> i32 {
+    let cycles: Box<[u64]> = vec![n as u64, 2, 3].into_boxed_slice();
+    match boxed_fold(&cycles, 4) {
+        Some(value) => value as i32,
+        None => -1,
+    }
+}
+pub fn box_collect_real(n: i32) -> i32 {
+    let values: Box<[u64]> = (0..3u64).collect();
+    values.iter().sum::<u64>().wrapping_add(n as u64) as i32
+}
+pub struct BoxedItem(pub u64);
+pub fn box_collect_move_real(n: i32) -> i32 {
+    let values: Box<[BoxedItem]> = [1u64, 2, 3].iter().map(|v| BoxedItem(*v)).collect();
+    values.iter().map(|item| item.0).sum::<u64>().wrapping_add(n as u64) as i32
+}
+""")
+        output = self.root / "port"
+        subprocess.run([*CLI, source, output, "--verify", "--edges"], check=True)
+        subprocess.run(["blood", "check"], cwd=output, check=True)
+        report = json.loads((output / "translation.json").read_text())
+        items = {item["name"]: item for item in report["functions"]}
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["fold_real", "box_fold_real", "box_collect_real", "box_collect_move_real"])
+        self.assertEqual(report["verified_samples"], 128)
+        self.assertIsNone(items["folded"]["todo"])
+        self.assertIsNone(items["boxed_fold"]["todo"])
+
+    def test_try_fold_writeback_order_matches_rust(self):
+        body = """
+pub fn writeback(xs: Vec<u64>, out: &mut u64) -> Option<u64> {
+    xs.into_iter().try_fold(0u64, |acc, x| {
+        *out += 1;
+        let z = acc.checked_add(x)?;
+        *out += 10;
+        Some(z + { *out += 100; 0 })
+    })
+}
+"""
+        source = self.root / "try_fold_writeback.rs"
+        source.write_text(body)
+        oracle = self.root / "try_fold_writeback_oracle.rs"
+        oracle.write_text(body + """
+fn main() {
+    let mut out = 0;
+    assert_eq!(writeback(vec![1, 2, 3], &mut out), Some(6));
+    assert_eq!(out, 333);
+    let mut failed = 0;
+    assert_eq!(writeback(vec![1, u64::MAX, 3], &mut failed), None);
+    assert_eq!(failed, 112);
+}
+""")
+        binary = self.root / "try_fold_writeback_oracle"
+        subprocess.run(["rustc", oracle, "-o", binary], check=True)
+        subprocess.run([binary], check=True)
+        output = self.root / "writeback_port"
+        subprocess.run([*CLI, source, output], check=True)
+        report = json.loads((output / "translation.json").read_text())
+        items = {item["name"]: item for item in report["functions"]}
+        self.assertIsNone(items["writeback"]["todo"])
+        with open(output / "port.blood", "a") as test:
+            test.write("""
+test "try fold question mark preserves writeback ordering" {
+    let out: u64 = 0
+    assert writeback([1u64, 2, 3], mut out) == Option<u64>.Some(6u64)
+    assert out == 333u64
+    let failed: u64 = 0
+    assert writeback([1u64, 18446744073709551615u64, 3], mut failed) == Option<u64>.None
+    assert failed == 112u64
+}
+""")
+        result = subprocess.run(["blood", "test"], cwd=output, capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_try_fold_rejects_nested_recovered_question_mark(self):
+        source = self.root / "try_fold_nested.rs"
+        source.write_text("""
+pub fn nested(xs: Vec<u64>) -> Option<u64> {
+    xs.into_iter().try_fold(0u64, |acc, x| {
+        let helper = || -> Option<u64> {
+            let z = x.checked_add(1)?;
+            Some(z)
+        };
+        let y = helper().unwrap_or(0);
+        Some(acc.checked_add(y)?)
+    })
+}
+""")
+        output = self.root / "nested_port"
+        subprocess.run([*CLI, source, output], check=True)
+        report = json.loads((output / "translation.json").read_text())
+        items = {item["name"]: item for item in report["functions"]}
+        self.assertEqual(items["nested"]["todo"], "nested closure ? in try_fold")
+
+    def test_try_fold_question_mark_must_reach_the_function_result(self):
+        source = self.root / "try_fold_non_tail.rs"
+        source.write_text("""
+pub fn non_tail(xs: Vec<u64>) -> Option<u64> {
+    let out = xs.into_iter().try_fold(0u64, |acc, x| Some(acc.checked_add(x)?));
+    out
+}
+""")
+        output = self.root / "port"
+        subprocess.run([*CLI, source, output], check=True)
+        report = json.loads((output / "translation.json").read_text())
+        items = {item["name"]: item for item in report["functions"]}
+        self.assertEqual(items["non_tail"]["todo"], "try_fold is not the function result")
+
+
+if __name__ == "__main__":
+    unittest.main()
