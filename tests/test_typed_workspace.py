@@ -1,0 +1,123 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_typed import installed
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPTS = ROOT / "skills/blood-anything/scripts"
+
+LOW = """
+pub mod geom {
+    #[derive(Clone, Copy)]
+    pub struct Point { pub x: i32 }
+    impl Point {
+        pub fn inc(&mut self, v: i32) { self.x += v; }
+        pub fn read(&self) -> i32 { self.x }
+    }
+    pub fn double(x: i32) -> i32 { x * 2 }
+    pub fn mk(x: i32) -> Point { Point { x } }
+    pub fn checked(x: i32) -> Result<i32, u32> {
+        if x < 0 { Err(5) } else { Ok(x) }
+    }
+    pub fn ident<T>(x: T) -> T { x }
+    pub fn unhandled() -> usize { std::process::id() as usize }
+}
+"""
+
+MID = """
+use renamed::geom::*;
+pub fn answer(x: i32) -> i32 {
+    let mut p = mk(x);
+    p.inc(3);
+    double(p.read()) + ident(1)
+}
+pub fn point(x: i32) -> Point { Point { x } }
+pub fn called(x: i32) -> Result<i32, u32> { Ok(checked(x)? + 2) }
+pub fn wrong() -> usize { unhandled() }
+"""
+
+TOP = """
+pub fn double(x: i32) -> i32 { mid::answer(x) + mid::point(x).x }
+pub fn forward(x: i32) -> Result<i32, u32> { mid::called(x) }
+pub fn blocked() -> usize { mid::wrong() }
+"""
+
+ORACLE = r'''
+fn main() {
+    println!("namespace baport\ntest \"linked workspace\" {{");
+    for x in [-7, 0, 5] {
+        println!("    assert ba_top.double({x}) == {}", top::double(x));
+        match top::forward(x) {
+            Ok(v) => println!("    assert (match (try ba_top.forward({x})) {{ .Ok(v) => v == {v}, .Err(_) => false }})"),
+            Err(e) => println!("    assert (match (try ba_top.forward({x})) {{ .Ok(_) => false, .Err(e) => e.value == {e} }})"),
+        }
+    }
+    println!("    assert ba_low.ident<i32>(move 10) == 10\n}}");
+}
+'''
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class WorkspaceTranslation(unittest.TestCase):
+    def test_workspace(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "Cargo.toml"
+            manifest.write_text('[workspace]\nmembers = ["low", "mid", "top"]\nresolver = "2"\n')
+            for name, code, dep in [
+                ("low", LOW, ""),
+                ("mid", MID, 'renamed = { path = "../low", package = "low" }'),
+                ("top", TOP, 'mid = { path = "../mid" }'),
+            ]:
+                package = root / name
+                (package / "src").mkdir(parents=True)
+                (package / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
+                    f'[dependencies]\n{dep}\n'
+                )
+                (package / "src/lib.rs").write_text(code)
+            (root / "top/src/main.rs").write_text(ORACLE)
+            (root / "low/build.rs").write_text("fn main() {}")
+            oracle = subprocess.check_output(
+                ["cargo", "run", "--quiet", "-p", "top"], cwd=root, text=True,
+            )
+            port = root / "out"
+            subprocess.run(
+                [sys.executable, SCRIPTS / "ba.py", "translate", "--rustc", "--workspace", manifest, port],
+                check=True, stdout=subprocess.DEVNULL,
+            )
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(len(report["crates"]), 4)
+            functions = {item["name"]: item for item in report["functions"]}
+            self.assertEqual(functions["ba_low.mk"]["file"], "low/geom/mod.blood")
+            self.assertIn("ba_low.mk", functions["ba_mid.answer"]["calls"])
+            self.assertIn("ba_mid.answer", functions["ba_top.double"]["calls"])
+            for name in ("ba_low.unhandled", "ba_mid.wrong", "ba_top.blocked"):
+                self.assertTrue(functions[name]["todo"])
+                self.assertNotIn(name, report["symbols"])
+            self.assertIn("ba_low.Point", (port / "mid/mod.blood").read_text())
+            (port / "linked_test.blood").write_text(oracle)
+            subprocess.run(["blood", "check"], cwd=port, check=True)
+            subprocess.run(["blood", "test"], cwd=port, check=True)
+
+    def test_rejected_body_blocks_callers(self):
+        sys.path.insert(0, str(SCRIPTS))
+        try:
+            import cargo_workspace
+        finally:
+            sys.path.pop(0)
+        good = dict(name="a.good", code="pub fn good() -> i32 { 1 }")
+        bad = dict(name="a.bad", code="pub fn bad() -> i32 { true }")
+        caller = dict(name="b.user", code="pub fn user() -> i32 { a.bad() }", calls=["a.bad"])
+        groups = [("a/mod.blood", "a", [good, bad]), ("b/mod.blood", "b", [caller])]
+        with tempfile.TemporaryDirectory() as tmp:
+            port = Path(tmp) / "out"
+            cargo_workspace.check_workspace(port, groups, [])
+            self.assertIn("type_mismatch", bad["todo"])
+            self.assertEqual(caller["todo"], "blocked by a.bad")
+            self.assertIn(good["code"], (port / "a/mod.blood").read_text())
+            subprocess.run(["blood", "check"], cwd=port, check=True)

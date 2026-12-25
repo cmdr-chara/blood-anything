@@ -3289,18 +3289,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let (target, types) = self.resolved(id, generic_args.skip_binder());
         if !target.is_local()
+            && !self.program.functions.contains_key(&Key::original(target))
             && let Some(code) =
                 self.external_mir_call(target, types, e, &args.iter().collect::<Vec<_>>())?
         {
             return Ok(code);
         }
-        self.invoke_instantiated(
-            self.call_key(target, types)?,
-            &args.iter().collect::<Vec<_>>(),
-            None,
-            Some(types),
-            None,
-        )
+        self.invoke_at(e, target, types, &args.iter().collect::<Vec<_>>())
+    }
+
+    fn invoke_at(
+        &mut self,
+        site: &'tcx Expr<'tcx>,
+        target: DefId,
+        types: ty::GenericArgsRef<'tcx>,
+        args: &[&'tcx Expr<'tcx>],
+    ) -> Code {
+        let key = self.call_key(target, types)?;
+        let start = self.calls.len();
+        let code = self.invoke_instantiated(key, args, None, Some(types), None)?;
+        let callee = &self.program.functions[&key];
+        if target.is_local() || callee.error.is_none() || callee.error_value {
+            return Ok(code);
+        }
+        // The dependency's nominal failure wrapper is distinct from the
+        // caller's even for the same Rust E. Cross the boundary as Result<T,E>
+        // so a local '?' or tail return raises only the caller's wrapper.
+        let captured = self.capture_invocation(start, code)?;
+        let result_ty = self.ty(self.check.expr_ty(site))?;
+        self.std_results.insert(site.hir_id);
+        self.normalize_capture(captured, result_ty)
     }
 
     // A temporary mutable slice reference cannot be a Blood value, but the
@@ -5882,14 +5900,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("clone of a type with a handwritten Clone impl".into());
         }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
-        if target.is_local() {
-            return self.invoke_instantiated(
-                self.call_key(target, types)?,
-                &all,
-                None,
-                Some(types),
-                None,
-            );
+        if self.program.functions.contains_key(&Key::original(target)) || target.is_local() {
+            return self.invoke_at(e, target, types, &all);
         }
         if ty.is_floating_point()
             && args.is_empty()

@@ -11,13 +11,14 @@ import sys
 import tempfile
 
 import bridge
+import cargo_workspace
 from ba import require
 
 DRIVER = Path(__file__).resolve().parent.parent / "rustc"
 TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").read_text())[1]
 
 
-def analyze(source, stage, edition):
+def analyze(source, stage, edition, workspace=False):
     rustup = ["rustup", "run", TOOLCHAIN]
     sysroot = subprocess.check_output(
         [*rustup, "rustc", "--print", "sysroot"], cwd=DRIVER, text=True, timeout=30
@@ -31,6 +32,7 @@ def analyze(source, stage, edition):
     report = stage / "hir.json"
     env = dict(os.environ, BA_SYSROOT=sysroot, BA_REPORT=str(report))
     env.pop("BA_CARGO", None)
+    env.pop("BA_WORKSPACE", None)
     loader = {"darwin": "DYLD_LIBRARY_PATH", "win32": "PATH"}.get(sys.platform, "LD_LIBRARY_PATH")
     lib = Path(sysroot) / ("bin" if os.name == "nt" else "lib")
     env[loader] = os.pathsep.join(filter(None, [str(lib), env.get(loader)]))
@@ -45,6 +47,8 @@ def analyze(source, stage, edition):
         elif "CARGO_ENCODED_RUSTFLAGS" not in env:
             config = ["--config", 'build.rustflags=["-Zalways-encode-mir"]']
         env.update(RUSTC_WORKSPACE_WRAPPER=str(driver), BA_CARGO=marker)
+        if workspace:
+            return cargo_workspace.analyze_workspace(source, stage, rustup, config, env)
         cmd = [*rustup, "cargo", *config, "rustc", "--quiet", "--lib", "--manifest-path",
                source, "--profile", "check", "--", marker]
     else:
@@ -62,6 +66,7 @@ def translate(args, verify):
         "expected a Rust crate root or Cargo.toml",
     )
     require(not args.implementation and not args.ast, "--rustc is a separate translation mode")
+    require(not args.workspace or source.name == "Cargo.toml", "--workspace requires Cargo.toml")
     require(not args.batch or args.verify, "--rustc --batch requires --verify")
     require(not args.verify or source.suffix == ".rs", "verification requires a standalone .rs file")
     with tempfile.TemporaryDirectory(dir=args.target.parent) as tmp:
@@ -69,7 +74,7 @@ def translate(args, verify):
         pkg = stage / "port"
         original = source.read_bytes()
         digest = hashlib.sha256(original).hexdigest()
-        result = analyze(source, stage, args.edition)
+        result = analyze(source, stage, args.edition, args.workspace)
         require(digest == hashlib.sha256(source.read_bytes()).hexdigest(), "source changed")
         items = result["functions"]
         # Derived implementations are emitted so callers can use them, but
@@ -80,7 +85,8 @@ def translate(args, verify):
         definitions = result.pop("definitions")
         exports = {}
         public = []
-        for item in items + derived:
+        standalone = [] if args.workspace else items + derived
+        for item in standalone:
             code = item.pop("code")
             if args.verify and item["verifiable"]:
                 try:
@@ -133,17 +139,8 @@ def translate(args, verify):
                 bench=args.bench, edges=args.edges, edition=args.edition,
                 compiler=(*compiler, "--extern", f"ba_input={library}"),
             )
-        else:
-            pkg.mkdir()
-            port_text = header + "\n\n".join(definitions) + "\n"
-            externs = sorted(set(re.findall(r'fn \w+\([^)]*\) -> f(?:32|64) = "([^"]+)"', port_text)))
-            if externs:
-                manifest = ('Package {\n    name: "baport"\n    version: "0.1.0"\n'
-                            + "    ffi: Ffi { symbols: " + json.dumps(externs) + " }\n}\n")
-            else:
-                manifest = 'Package {\n    name: "baport"\n    version: "0.1.0"\n}\n'
-            (pkg / "package.blood").write_text(manifest)
-            (pkg / "port.blood").write_text(port_text)
+        elif not args.workspace:
+            cargo_workspace.write_package(pkg, {"port.blood": header + "\n\n".join(definitions) + "\n"})
         result["derived"] = [
             {key: value for key, value in item.items() if key != "code"} for item in derived
         ]
@@ -151,7 +148,8 @@ def translate(args, verify):
             parser="rustc_driver", toolchain=TOOLCHAIN, source_sha256=digest, origin=source.name,
             directory=str(args.target), symbols=[item["name"] for item in translated],
             translated=len(translated), blocked=len(items) - len(translated),
-            needs_port=len(items) != len(translated) or bool(result["diagnostics"]),
+            needs_port=bool(len(items) != len(translated) or result["diagnostics"]
+                            or result.get("skipped_packages")),
             verified_symbols=list(exports), verified_samples=args.count * len(exports),
             seed=args.seed, edges=args.edges, edition=args.edition if source.suffix == ".rs" else None,
         )

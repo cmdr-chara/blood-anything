@@ -14,7 +14,7 @@ use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-#[derive(Default, Clone)]
+#[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {
     pub mutable: BTreeSet<usize>,
     pub needs: BTreeSet<String>,
@@ -2496,7 +2496,9 @@ impl<'tcx> Program<'tcx> {
                 callers.entry(call.target).or_default().push((id, index));
             }
         }
+        // Imported callees already have final effects from their own crate.
         let mut queue = ids.to_vec();
+        queue.extend(callers.keys().filter(|target| !target.id.is_local()).copied());
         while let Some(target) = queue.pop() {
             for &(id, index) in callers.get(&target).into_iter().flatten() {
                 let callee = &self.functions[&target];
@@ -3037,11 +3039,10 @@ fn fuse_clone_implementation(operations: &BTreeMap<String, Operation>) -> Option
     ))
 }
 
-pub fn translate(tcx: TyCtxt<'_>) -> Value {
+pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace>) -> Value {
     let mut types = Types {
         tcx,
         names: HashMap::new(),
-        ordering_used: Default::default(),
         helpers: Default::default(),
         opaque_fields: Default::default(),
         io_error_used: false.into(),
@@ -3058,6 +3059,10 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         trait_implementations: HashMap::new(),
         all_trait_impls: HashMap::new(),
     };
+    let mut functions = HashMap::new();
+    if let Some(workspace) = workspace {
+        workspace.import(tcx, &mut types, &mut functions);
+    }
     let ids: Vec<_> = tcx
         .hir_body_owners()
         .map(|id| id.to_def_id())
@@ -3160,11 +3165,6 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         types.names.insert(id, unique_name(base, &mut used));
     }
     let mut diagnostics = Vec::new();
-    if let Some(ordering) = tcx.lang_items().ordering_enum() {
-        types
-            .names
-            .insert(ordering, unique_name("BaOrdering".into(), &mut used));
-    }
     let mut definitions = Vec::new();
     // Remove unavailable field types transitively before lowering any signatures.
     loop {
@@ -3197,7 +3197,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     let mut ids: Vec<_> = ids.into_iter().map(Key::original).collect();
     let mut program = Program {
         types,
-        functions: HashMap::new(),
+        functions,
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
     };
@@ -3722,11 +3722,18 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         let mut item = json!({"name":name, "rust":path, "location":loc, "todo":f.todo,
             "calls":calls, "needs":f.effects.needs, "fails":f.effects.fails, "mut_params":f.effects.mutable,
             "verifiable":f.todo.is_none() && f.verifiable && f.effects.needs.iter().all(|n| n == "BaFfi") && f.effects.fails.is_empty()});
+        if workspace.is_some() {
+            item["module"] = json!(crate::workspace::module_path(tcx, id.id));
+        }
         if let Some(args) = id.args {
             item["types"] = json!(args.types().map(|t| t.to_string()).collect::<Vec<_>>());
             item["consts"] = json!(args.consts().map(|c| c.to_string()).collect::<Vec<_>>());
+            if workspace.is_some() {
+                item["code"] = json!(code);
+            } else {
+                definitions.push(code);
+            }
             instances.push(item);
-            definitions.push(code);
         } else {
             item["code"] = json!(code);
             // Automatically derived implementations are lowered so callers
@@ -3772,7 +3779,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     // downstream manual implementations meaningful without constraining any
     // generated signature.
     for (&key, f) in &program.functions {
-        if key.args.is_some() || f.todo.is_some() {
+        if !key.id.is_local() || key.args.is_some() || f.todo.is_some() {
             continue;
         }
         for clause in tcx.param_env(key.id).caller_bounds() {
@@ -4545,11 +4552,6 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
             }
         }
     }
-    if program.types.ordering_used.get()
-        && let Some(ordering) = tcx.lang_items().ordering_enum()
-    {
-        definitions.insert(0, program.types.declaration(ordering).unwrap());
-    }
     let used_external = format!(
         "{}
 {}",
@@ -4557,6 +4559,7 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         items
             .iter()
             .chain(&derived)
+            .chain(&instances)
             .filter(|item| item["todo"].is_null())
             .filter_map(|item| item["code"].as_str())
             .collect::<Vec<_>>()
@@ -4575,6 +4578,9 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
     }
     definitions.extend(program.types.external_declarations(&used_external));
     let mut output = json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics});
+    if let Some(workspace) = workspace {
+        workspace.export(&program, &clone_needing, &mut output);
+    }
     if output.to_string().contains("BaTuple1")
         && let Some(definitions) = output["definitions"].as_array_mut()
     {

@@ -1,0 +1,207 @@
+//! Interfaces are single-build artifacts. Cargo waits for a dependency's
+//! metadata before type-checking its consumers, so rustc's stable crate ID
+//! and definition index identify even re-exports and renamed dependencies.
+use crate::program::{Effects, Function, Key, Program};
+use crate::types::Types;
+use hir::def::DefKind;
+use hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE};
+use rustc_middle::ty::TyCtxt;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
+use std::{env, fs};
+
+#[derive(Serialize, Deserialize)]
+struct Export {
+    name: String,
+    owned: BTreeSet<usize>,
+    copies: BTreeSet<u32>,
+    ordered: BTreeSet<u32>,
+    generics: Vec<String>,
+    effects: Effects,
+    error: Option<String>,
+    error_value: bool,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+struct Interface {
+    types: BTreeMap<u32, String>,
+    functions: BTreeMap<u32, Export>,
+}
+
+pub struct Workspace {
+    directory: PathBuf,
+    namespace: String,
+    crate_id: String,
+}
+
+fn crate_id(tcx: TyCtxt<'_>, krate: CrateNum) -> String {
+    format!("{:016x}", tcx.stable_crate_id(krate).as_u64())
+}
+
+pub fn module_path(tcx: TyCtxt<'_>, mut id: DefId) -> Vec<String> {
+    let mut path = Vec::new();
+    while let Some(parent) = tcx.opt_parent(id) {
+        if !parent.is_crate_root() && tcx.def_kind(parent) == DefKind::Mod {
+            path.push(tcx.item_name(parent).to_string());
+        }
+        id = parent;
+    }
+    path.reverse();
+    path
+}
+
+impl Workspace {
+    pub fn load(tcx: TyCtxt<'_>) -> Option<Self> {
+        let directory = env::var_os("BA_WORKSPACE")?.into();
+        let name = tcx.crate_name(LOCAL_CRATE);
+        let namespace = if env::var_os("CARGO_BIN_NAME").is_some() {
+            let package = env::var("CARGO_PKG_NAME").unwrap().replace('-', "_");
+            format!("ba_bin_{package}__{name}")
+        } else {
+            format!("ba_{name}")
+        };
+        Some(Self {
+            directory,
+            namespace,
+            crate_id: crate_id(tcx, LOCAL_CRATE),
+        })
+    }
+
+    pub fn report(&self) -> PathBuf {
+        self.directory.join(format!("{}.json", self.crate_id))
+    }
+
+    pub fn import<'tcx>(
+        &self,
+        tcx: TyCtxt<'tcx>,
+        types: &mut Types<'tcx>,
+        functions: &mut HashMap<Key<'tcx>, Function<'tcx>>,
+    ) {
+        for &krate in tcx.crates(()) {
+            let file = self.directory.join(format!("{}.api", crate_id(tcx, krate)));
+            if !file.exists() {
+                continue;
+            }
+            let api: Interface = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            let definition = |index| DefId {
+                krate,
+                index: DefIndex::from_u32(index),
+            };
+            for (index, name) in api.types {
+                types.names.insert(definition(index), name);
+            }
+            for (index, export) in api.functions {
+                let key = Key::original(definition(index));
+                functions.insert(
+                    key,
+                    Function {
+                        name: export.name,
+                        owned: export.owned,
+                        copies: export.copies,
+                        ordered: export.ordered,
+                        generics: export.generics,
+                        effects: export.effects,
+                        error: export.error,
+                        error_value: export.error_value,
+                        ..Function::default()
+                    },
+                );
+            }
+        }
+    }
+
+    pub fn export<'tcx>(
+        &self,
+        program: &Program<'tcx>,
+        clone_needing: &HashSet<Key<'tcx>>,
+        report: &mut Value,
+    ) {
+        let tcx = program.types.tcx;
+        let mut api = Interface::default();
+        let qualify = |name: &str| format!("{}.{name}", self.namespace);
+        for (&id, name) in &program.types.names {
+            if id.is_local() && matches!(tcx.def_kind(id), DefKind::Enum | DefKind::Struct) {
+                api.types.insert(id.index.as_u32(), qualify(name));
+            }
+        }
+        for (&key, f) in &program.functions {
+            if !key.id.is_local()
+                || key.args.is_some()
+                || !tcx.visibility(key.id).is_public()
+                || f.todo.is_some()
+                || clone_needing.contains(&key)
+                || !portable(f)
+            {
+                continue;
+            }
+            let mut effects = f.effects.clone();
+            effects.fails = effects
+                .fails
+                .iter()
+                .map(|name| {
+                    if name.contains('.') {
+                        name.clone()
+                    } else {
+                        qualify(name)
+                    }
+                })
+                .collect();
+            api.functions.insert(
+                key.id.index.as_u32(),
+                Export {
+                    name: qualify(&f.name),
+                    generics: f.generics.clone(),
+                    owned: f.owned.clone(),
+                    copies: f.copies.clone(),
+                    ordered: f.ordered.clone(),
+                    effects,
+                    error: f.error.as_deref().map(qualify),
+                    error_value: f.error_value,
+                },
+            );
+        }
+        fs::write(
+            self.report().with_extension("api"),
+            serde_json::to_vec(&api).unwrap(),
+        )
+        .expect("writing workspace interface");
+        report["namespace"] = json!(self.namespace);
+        report["manifest"] = json!(env::var("CARGO_MANIFEST_DIR").unwrap());
+    }
+}
+
+// These conventions depend on the defining crate's local witnesses, loan
+// projections or helper types. Keep existing MIR fallback for those calls.
+fn portable(f: &Function<'_>) -> bool {
+    f.loan_projection.is_none()
+        && !f.display_fmt
+        && f.fmt_param.is_none()
+        && f.effects.needs.is_empty()
+        && f.callables.is_empty()
+        && f.traits.is_empty()
+        && f.streams.is_empty()
+        && f.readers.is_empty()
+        && f.text_queries.is_empty()
+        && f.projections.is_empty()
+        && f.generics
+            .iter()
+            .all(|g| !g.contains(':') || g.ends_with(": Copy"))
+        && f.params
+            .iter()
+            .map(|(_, ty)| ty)
+            .chain([&f.output])
+            .all(|ty| {
+                ![
+                    "Ext_",
+                    "BaCow",
+                    "BaIo",
+                    "BaTuple",
+                    "BaOpaque",
+                    "BaTrait_",
+                ]
+                .iter()
+                .any(|helper| ty.contains(helper))
+            })
+}

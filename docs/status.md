@@ -17,6 +17,20 @@
 
 CI targets Linux and macOS with Blood and Windows with Python-only tests. Check individual job results before claiming support. Use the example script to exercise the real compiler. A passing gate covers recorded cases and sampled challenges.
 
+## Cargo workspace translation
+
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 6,083 checked bodies out of 29,796 across 49 libraries and one binary. Blood rejected 103 of the 6,230 candidate bodies directly and 44 more depended on rejected code. The remaining functions include 145 distinct cross-target caller/callee pairs. These counts cover default features and exclude generated specializations and derives.
+
+~~~sh
+git clone https://github.com/H4ZM47/pz-rs.git ../pz-rs
+git -C ../pz-rs checkout 1049195dbbef05fd72a2dead13ce44478d17441f
+python3 skills/blood-anything/scripts/ba.py translate --rustc --workspace ../pz-rs/Cargo.toml pz-port
+(cd pz-port && blood check)
+python3 -m unittest discover -s tests -p test_typed_workspace.py
+~~~
+
+The differential test uses a small Cargo workspace with a renamed dependency, a generic identity function, mutation and error propagation. The real workspace still requires manual porting, especially for types with custom destructors, external types and calls requiring trait witnesses.
+
 ## Typed library inventory
 
 **The experimental driver generated 54.20% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,067 bodies (45.80%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.

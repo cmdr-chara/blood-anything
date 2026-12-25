@@ -644,7 +644,6 @@ pub struct Types<'tcx> {
     pub cow_str_used: std::cell::Cell<bool>,
     pub cow_bytes_used: std::cell::Cell<bool>,
     pub fmt_radix_used: std::cell::Cell<bool>,
-    pub ordering_used: std::cell::Cell<bool>,
     pub helpers: RefCell<BTreeSet<String>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
@@ -1137,7 +1136,8 @@ impl<'tcx> Types<'tcx> {
 
     pub fn name(&self, id: DefId) -> Code {
         if self.tcx.lang_items().ordering_enum() == Some(id) {
-            self.ordering_used.set(true);
+            // Constructor paths and signature types must share one declaration.
+            return self.external_type(id);
         }
         self.names
             .get(&id)
@@ -1164,6 +1164,9 @@ impl<'tcx> Types<'tcx> {
     // generated package.
     pub fn external_type(&self, id: DefId) -> Code {
         let tcx = self.tcx;
+        if !id.is_local() && self.names.contains_key(&id) {
+            return self.name(id);
+        }
         // ErrorKind resolves to the structural kind type so every consumer
         // (fields, ctor paths, signatures) shares the one representation.
         if is_io_error_kind(tcx, id) {
