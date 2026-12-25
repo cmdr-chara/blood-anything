@@ -57,9 +57,9 @@ impl View {
                     .type_of(field.did)
                     .instantiate_identity()
                     .skip_normalization();
-                // Nested boxes already passed the defining crate's inline
-                // projection check. Their fields belong to the pointee.
+                // Resolve the same pointee used by the defining crate.
                 let projected = match *ty.kind() {
+                    ty::Ref(_, inner, hir::Mutability::Not) => inner,
                     ty::Adt(def, args) if def.is_box() => args.type_at(0),
                     _ => ty,
                 };
@@ -136,10 +136,14 @@ impl<'tcx> Types<'tcx> {
             if ty.has_aliases() {
                 continue;
             }
-            // A built-in Box deref projects a unique place, so we can store
-            // the pointee's view inline. Exclude boxes whose lowering inserts
-            // std.Box.get(), which would copy the payload instead.
             let projected = match *ty.kind() {
+                // Only project a shared loan through a nested view, whose
+                // fields are checked at each use. A mutable loan would also
+                // need writeback to its owner.
+                ty::Ref(_, inner, hir::Mutability::Not) => inner,
+                // A built-in Box deref projects a unique place, so we can store
+                // the pointee's view inline. Exclude boxes whose lowering inserts
+                // std.Box.get(), which would copy the payload instead.
                 ty::Adt(def, args)
                     if def.is_box()
                         && self.global_allocator(args)
@@ -256,11 +260,36 @@ impl<'tcx> Types<'tcx> {
                     check: self.tcx.typeck_body(body.id()),
                     env: ty::TypingEnv::post_analysis(self.tcx, binding.owner.def_id),
                     places: HashMap::from([(binding, def.did())]),
+                    shared_projection: false,
                     error: None,
                 };
                 scan.visit_expr(body.value);
                 if let Some(reason) = scan.error {
                     return Err(reason);
+                }
+                if scan.shared_projection {
+                    // A reference into the projected value cannot inherit the
+                    // lifetime of the original referent. Without a proof of
+                    // provenance, reject loans escaping via either the return
+                    // value or writeback to another parameter.
+                    let sig = self
+                        .tcx
+                        .fn_sig(binding.owner.def_id)
+                        .instantiate_identity()
+                        .skip_binder();
+                    let carries_loan =
+                        |ty: Ty<'tcx>| ty.walk().any(|arg| arg.as_region().is_some());
+                    if carries_loan(sig.output()) {
+                        return Err("borrowed result from shared projection".into());
+                    }
+                    for (i, input) in sig.inputs().iter().enumerate() {
+                        if i != index
+                            && let ty::Ref(_, inner, hir::Mutability::Mut) = *input.kind()
+                            && carries_loan(inner)
+                        {
+                            return Err("borrowed writeback from shared projection".into());
+                        }
+                    }
                 }
             }
             PatKind::Wild => (),
@@ -278,6 +307,7 @@ struct Uses<'a, 'tcx> {
     check: &'a ty::TypeckResults<'tcx>,
     env: ty::TypingEnv<'tcx>,
     places: HashMap<hir::HirId, DefId>,
+    shared_projection: bool,
     error: Option<String>,
 }
 
@@ -354,7 +384,10 @@ impl<'tcx> Uses<'_, 'tcx> {
                             }
                             return Ok(());
                         }
-                        Some(Some(nested)) => current = *nested,
+                        Some(Some(nested)) => {
+                            self.shared_projection |= check.expr_ty(parent).is_ref();
+                            current = *nested;
+                        }
                     }
                 }
                 E::Unary(hir::UnOp::Deref, inner) if check.expr_ty(inner).is_ref() => {}
