@@ -226,6 +226,14 @@ CASES = {
         ["pixel_views_probe"],
         "Pixel::channels_mut and IndexMut::index_mut for Luma/LumaA/Rgb/Rgba",
     ),
+    "mutable_windows_probe.rs": (
+        [
+            "pixel_apply_probe", "luma_apply_probe", "ellipse_probe", "swap16_probe", "endian_probe",
+            "expand_luma_probe", "reverse_encoding_probe", "farbfeld_probe",
+            "dynamic_setters_probe", "metadata_builder_probe", "sift_concrete_probe",
+        ],
+        "FnMut pixel methods, closure trait methods, draw_ellipse, mutable chunks/endian/luma/TGA windows",
+    ),
     "loan_probe.rs": (
         ["loan_math_probe", "loan_json_probe", "loan_image_probe", "loan_failure_probe", "loan_break_probe", "loan_return_probe", "loan_graph_probe"],
         "extract/reinsert mutable loans: relu/sigmoid/tanh/wiggle_sort, graph tables, serde_json Value mutable views, DynamicImage as_mut and Frame::buffer_mut",

@@ -1,0 +1,3 @@
+test "image buffer new length overflow panics" {
+    let _ = images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___new__color__Rgba_u8_(4294967295u32, 4294967295u32)
+}

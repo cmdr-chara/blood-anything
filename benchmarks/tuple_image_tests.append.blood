@@ -943,3 +943,91 @@ test "generic u8 lerp clamps like rust" {
     assert baport.lerp<f32, u8>(10u8, 250u8, 2.0f32) == 255u8
     assert baport.lerp<f32, u8>(20u8, 10u8, 2.0f32) == 0u8
 }
+
+test "mutable pixel apply methods" {
+    let rgb = Rgb<u8> { field0: [1u8, 2u8, 3u8] }
+    color__Rgb_T__apply<u8>(mut rgb, { (x) -> u8 => x + 10u8 })
+    assert rgb.field0 == [11u8, 12u8, 13u8]
+    color__Rgb_T__apply_with_alpha<u8>(mut rgb, { (x) -> u8 => x + 1u8 }, { (x) -> u8 => x + 100u8 })
+    assert rgb.field0 == [12u8, 13u8, 14u8]
+    let other_rgb = Rgb<u8> { field0: [1u8, 2u8, 3u8] }
+    color__Rgb_T__apply2<u8>(mut rgb, other_rgb, { (x, y) -> u8 => x + y })
+    assert rgb.field0 == [13u8, 15u8, 17u8]
+
+    let luma = Luma<u8> { field0: [4u8] }
+    color__Luma_T__apply<u8>(mut luma, { (x) -> u8 => x + 1u8 })
+    assert luma.field0 == [5u8]
+    color__Luma_T__apply_with_alpha<u8>(mut luma, { (x) -> u8 => x + 1u8 }, { (x) -> u8 => x + 100u8 })
+    assert luma.field0 == [6u8]
+    color__Luma_T__apply2<u8>(mut luma, Luma<u8> { field0: [2u8] }, { (x, y) -> u8 => x + y })
+    assert luma.field0 == [8u8]
+
+    let rgba = Rgba<u8> { field0: [1u8, 2u8, 3u8, 4u8] }
+    color__Rgba_T__apply<u8>(mut rgba, { (x) -> u8 => x + 1u8 })
+    assert rgba.field0 == [2u8, 3u8, 4u8, 5u8]
+    color__Rgba_T__apply_with_alpha<u8>(mut rgba, { (x) -> u8 => x + 1u8 }, { (x) -> u8 => x + 10u8 })
+    assert rgba.field0 == [3u8, 4u8, 5u8, 15u8]
+    color__Rgba_T__apply2<u8>(mut rgba, Rgba<u8> { field0: [1u8, 1u8, 1u8, 1u8] }, { (x, y) -> u8 => x + y })
+    assert rgba.field0 == [4u8, 5u8, 6u8, 16u8]
+
+    let lumaa = LumaA<u8> { field0: [7u8, 8u8] }
+    color__LumaA_T__apply<u8>(mut lumaa, { (x) -> u8 => x + 1u8 })
+    assert lumaa.field0 == [8u8, 9u8]
+    color__LumaA_T__apply_with_alpha<u8>(mut lumaa, { (x) -> u8 => x + 1u8 }, { (x) -> u8 => x + 10u8 })
+    assert lumaa.field0 == [9u8, 19u8]
+    color__LumaA_T__apply2<u8>(mut lumaa, LumaA<u8> { field0: [1u8, 1u8] }, { (x, y) -> u8 => x + y })
+    assert lumaa.field0 == [10u8, 20u8]
+}
+
+test "mutable byte chunks in image" {
+    let rgb = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8]
+    swizzle_rgb_bgr__u8(mut rgb)
+    assert rgb == [3u8, 2u8, 1u8, 6u8, 5u8, 4u8, 7u8]
+    let rgba = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8]
+    u8_swizzle_rgba_bgra(mut rgba)
+    assert rgba == [3u8, 2u8, 1u8, 4u8, 7u8, 6u8, 5u8, 8u8, 9u8]
+    let bytes = [1u8, 2u8, 3u8, 4u8, 5u8]
+    u16_swap_be_ne(mut bytes)
+    assert bytes == [2u8, 1u8, 4u8, 3u8, 5u8]
+}
+
+test "mutable endian expansion and tga windows" {
+    let be = [1u8, 0u8, 2u8, 0u8]
+    big_endian_to_native_endian(mut be, ColorType.Rgb16)
+    assert be == [0u8, 1u8, 0u8, 2u8]
+    let luma = [128u8, 64u8]
+    let rgb = [0.0f32; 6]
+    metadata__cicp__CicpTransform_expand_luma_rgb<u8>(luma, mut rgb)
+    assert rgb[0] > 0.0f32 && rgb[3] > 0.0f32
+    let h = Header { id_length: 0, map_type: 0, image_type: 0, map_origin: 0, map_length: 0, map_entry_size: 0, x_origin: 0, y_origin: 0, image_width: 0, image_height: 0, pixel_depth: 0, image_desc: 0 }
+    let dec = TgaDecoder<u8> { r: 0, width: 0, height: 0, raw_bytes_per_pixel: 3, image_type: ImageType_2.RawTrueColor, color_type: ColorType.Rgb8, original_color_type: Option<ExtendedColorType>.None, header: h, color_map: Option<ColorMap>.None }
+    let pixels = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8]
+    codecs__tga__decoder__TgaDecoder_R__reverse_encoding_in_output<u8>(mut dec, mut pixels)
+    assert pixels == [3u8, 2u8, 1u8, 6u8, 5u8, 4u8]
+}
+
+test "dynamic image cicp setters" {
+    let img = DynamicImage.ImageLuma8 { field0: ImageBuffer<Luma<u8>, Vec<u8>> { width: 1, height: 1, _phantom: (), color: CicpRgb { primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }, data: [0] } }
+    images__dynimage__DynamicImage_set_rgb_primaries(mut img, .Rgb2020)
+    images__dynimage__DynamicImage_set_transfer_function(mut img, .Linear)
+    let space = images__dynimage__DynamicImage_color_space(img)
+    match space.primaries { .Rgb2020 => (), _ => assert false }
+    match space.transfer { .Linear => (), _ => assert false }
+}
+
+@derive(Copy)
+pub struct FarbfeldProbeSink { hash: u64, calls: u64 }
+impl BaTrait_std_io_Write for FarbfeldProbeSink {
+    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
+        s.calls += 1
+        for b in bytes { s.hash = s.hash.wrapping_mul(1099511628211).wrapping_add(b.to_u64() + 1) }
+        .Ok(())
+    }
+}
+
+test "farbfeld encoder writes through mutable chunks" {
+    let sink = FarbfeldProbeSink { hash: 7, calls: 0 }
+    let enc = codecs__farbfeld__FarbfeldEncoder_W__new<FarbfeldProbeSink>(sink)
+    let data = [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8]
+    assert (try codecs__farbfeld__FarbfeldEncoder_W__encode<FarbfeldProbeSink>(move enc, data, 1u32, 1u32)).is_ok()
+}

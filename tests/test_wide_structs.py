@@ -266,8 +266,8 @@ pub fn dynamic_message(x: i32) -> i32 {
         self.assertIsNone(items["float_equality"]["todo"])
         self.assertIsNone(items["dynamic_message"]["todo"])
 
-    def test_nested_aggregate_constants_stay_blocked(self):
-        source = self.root / "wide_negative.rs"
+    def test_nested_aggregate_constants(self):
+        source = self.root / "wide_nested.rs"
         source.write_text("""
 #[derive(Clone, Copy)]
 pub struct Inner {
@@ -282,8 +282,8 @@ pub struct Outer {
 
 impl Outer {
     pub const ZERO: Self = Self {
-        lo: 0,
-        inner: Inner { lo: 0 },
+        lo: 0x0123456789abcdeffedcba9876543210,
+        inner: Inner { lo: 0xffeeddccbbaa99887766554433221100 },
     };
 }
 
@@ -295,6 +295,20 @@ pub fn borrowed(x: &u128) -> u128 {
     *x
 }
 """)
-        _, items = self.translate(source, self.root / "negative-port")
-        self.assertIsNotNone(items["nested"]["todo"])
+        port = self.root / "negative-port"
+        _, items = self.translate(source, port)
+        self.assertIsNone(items["nested"]["todo"])
         self.assertIsNone(items["borrowed"]["todo"])
+        outer_lo = 0x0123456789abcdeffedcba9876543210
+        inner_lo = 0xffeeddccbbaa99887766554433221100
+        outer0, outer1 = words(outer_lo)
+        inner0, inner1 = words(inner_lo)
+        (port / "nested_test.blood").write_text(
+            "namespace baport\n\n"
+            "test \"nested wide aggregate constant\" {\n"
+            "    let x = nested()\n"
+            f"    assert x.lo.0 == {outer0}u64 && x.lo.1 == {outer1}u64\n"
+            f"    assert x.inner.lo.0 == {inner0}u64 && x.inner.lo.1 == {inner1}u64\n"
+            "}\n"
+        )
+        subprocess.run(["blood", "test"], cwd=port, check=True)

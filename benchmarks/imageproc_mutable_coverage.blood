@@ -1,0 +1,6 @@
+namespace baport
+test "draw ellipse mutable closure coverage" {
+    let hits: u64 = 0
+    draw_ellipse({ (a, b, x, y) -> () => { hits += 1 } }, (0, 0), 2, 3)
+    assert hits > 0
+}

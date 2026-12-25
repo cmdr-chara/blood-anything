@@ -990,10 +990,10 @@ pub fn itertools() {
     println!("}}");
 
     println!("impl BaTrait_tuple_impl_HomogeneousTuple for (u32, u32) {{  }}");
-    println!("impl BaTrait_tuple_impl_TupleCollect<u32, [Option<u32>; 1]> for (u32, u32) {{ fn buffer_default() -> [Option<u32>; 1] {{ [Option<u32>.None] }} }}");
+    println!("impl BaTrait_tuple_impl_TupleCollect<u32, [Option<u32>; 1]> for (u32, u32) {{ fn buffer_default() -> [Option<u32>; 1] {{ [Option<u32>.None] }} fn buffer_len(arg0: [Option<u32>; 1]) -> u64 {{ if arg0[0].is_some() {{ 1u64 }} else {{ 0u64 }} }} fn num_items() -> u64 {{ 2u64 }} }}");
     println!("impl BaTrait_std_default_Default for [Option<u32>; 1] {{ fn default() -> Self {{ [Option<u32>.None; 1] }} }}");
     println!("impl BaTrait_tuple_impl_HomogeneousTuple for (u16, u16, u16) {{  }}");
-    println!("impl BaTrait_tuple_impl_TupleCollect<u16, [Option<u16>; 2]> for (u16, u16, u16) {{ fn buffer_default() -> [Option<u16>; 2] {{ [Option<u16>.None, Option<u16>.None] }} }}");
+    println!("impl BaTrait_tuple_impl_TupleCollect<u16, [Option<u16>; 2]> for (u16, u16, u16) {{ fn buffer_default() -> [Option<u16>; 2] {{ [Option<u16>.None, Option<u16>.None] }} fn buffer_len(arg0: [Option<u16>; 2]) -> u64 {{ if arg0[0].is_none() {{ 0u64 }} else if arg0[1].is_none() {{ 1u64 }} else {{ 2u64 }} }} fn num_items() -> u64 {{ 3u64 }} }}");
     println!("impl BaTrait_std_default_Default for [Option<u16>; 2] {{ fn default() -> Self {{ [Option<u16>.None; 2] }} }}");
     println!("test \"missing tuple buffer new\" {{");
     let buf2: [Option<u32>; 1] = [Some(7)];

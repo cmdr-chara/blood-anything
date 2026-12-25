@@ -89,6 +89,127 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.render_scalar(ty, bits, width, &self.ty(ty)?)
     }
 
+    fn allocation_leaf(
+        &self,
+        ty: Ty<'tcx>,
+        allocation: &rustc_middle::mir::interpret::Allocation,
+        offset: usize,
+    ) -> Option<String> {
+        if wide_int(ty) {
+            return self.render_wide_memory(allocation, offset);
+        }
+        if let Some(width) = self.scalar_width(ty) {
+            let end = offset.checked_add((width / 8) as usize)?;
+            if end > allocation.size().bytes_usize() {
+                return None;
+            }
+            let bytes = allocation.inspect_with_uninit_and_ptr_outside_interpreter(offset..end);
+            return self
+                .render_scalar(ty, self.decode(bytes), width, &self.ty(ty).ok()?)
+                .ok();
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !def.is_enum() || !args.is_empty() || def.all_fields().next().is_some() {
+            return None;
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let layout = self.tcx.layout_of(env.as_query_input(ty)).ok()?;
+        let width = layout.size.bytes_usize();
+        if width == 0 || width > 16 {
+            return None;
+        }
+        let end = offset.checked_add(width)?;
+        if end > allocation.size().bytes_usize() {
+            return None;
+        }
+        let bytes = allocation.inspect_with_uninit_and_ptr_outside_interpreter(offset..end);
+        let bits = self.decode(bytes) as u128;
+        let mut found = None;
+        for (variant, discr) in def.discriminants(self.tcx) {
+            let (repr, signed) = discr.ty.int_size_and_signed(self.tcx);
+            let value = if signed {
+                repr.sign_extend(discr.val) as u128
+            } else {
+                discr.val
+            };
+            if Size::from_bytes(width as u64).truncate(value) == bits {
+                found = Some(variant);
+                break;
+            }
+        }
+        let variant = def.variant(found?);
+        Some(format!("{}.{}", self.ty(ty).ok()?, ident(variant.name)))
+    }
+
+    fn allocation_aggregate(
+        &self,
+        ty: Ty<'tcx>,
+        allocation: &rustc_middle::mir::interpret::Allocation,
+        offset: usize,
+        depth: usize,
+    ) -> Option<String> {
+        if depth > 8 {
+            return None;
+        }
+        if let Some(leaf) = self.allocation_leaf(ty, allocation, offset) {
+            return Some(leaf);
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !def.is_struct()
+            || !def.did().is_local()
+            || !args.is_empty()
+            || !self.program.types.is_copy(ty)
+        {
+            return None;
+        }
+        let fields = &def.non_enum_variant().fields;
+        if fields.is_empty() {
+            return Some(format!("({} {{  }})", self.ty(ty).ok()?));
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let layout = self.tcx.layout_of(env.as_query_input(ty)).ok()?;
+        let mut values = Vec::with_capacity(fields.len());
+        for (index, field) in fields.iter().enumerate() {
+            let inner = field.ty(self.tcx, args).skip_normalization();
+            let at = offset + layout.fields.offset(index).bytes_usize();
+            let value = self.allocation_aggregate(inner, allocation, at, depth + 1)?;
+            values.push(format!("{}: {value}", ident(field.name)));
+        }
+        Some(format!(
+            "({} {{ {} }})",
+            self.ty(ty).ok()?,
+            values.join(", ")
+        ))
+    }
+
+    fn constant_aggregate_type(&self, ty: Ty<'tcx>, depth: usize) -> bool {
+        if depth > 8 || wide_int(ty) || self.scalar_width(ty).is_some() {
+            return depth <= 8;
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        if !args.is_empty() {
+            return false;
+        }
+        if def.is_enum() {
+            return def.all_fields().next().is_none();
+        }
+        def.is_struct()
+            && def.did().is_local()
+            && self.program.types.is_copy(ty)
+            && def.non_enum_variant().fields.iter().all(|field| {
+                self.constant_aggregate_type(
+                    field.ty(self.tcx, args).skip_normalization(),
+                    depth + 1,
+                )
+            })
+    }
+
     // A Copy struct made only of scalar or two-word integer fields can be
     // built without running user code. An uninitialized Rust local only needs
     // a placeholder until the first assignment, which rustc guarantees
@@ -109,12 +230,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err(unsupported());
         }
         let fields = &def.non_enum_variant().fields;
-        if fields.is_empty()
-            || !fields.iter().all(|field| {
-                let inner = field.ty(self.tcx, args).skip_normalization();
-                self.scalar_width(inner).is_some() || wide_int(inner)
-            })
-        {
+        let scalar_shape = fields.iter().all(|field| {
+            let inner = field.ty(self.tcx, args).skip_normalization();
+            self.scalar_width(inner).is_some() || wide_int(inner)
+        });
+        let constant_shape = constant.is_some() && self.constant_aggregate_type(ty, 0);
+        if fields.is_empty() || !(scalar_shape || constant_shape) {
             return Err(unsupported());
         }
         let mut values = Vec::with_capacity(fields.len());
@@ -123,7 +244,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if fields.len() == 1 {
                 let field = &fields[rustc_abi::FieldIdx::ZERO];
                 let inner = field.ty(self.tcx, args).skip_normalization();
-                if !wide_int(inner) {
+                if !wide_int(inner) && self.scalar_width(inner).is_some() {
                     let width = self.scalar_width(inner).ok_or_else(unsupported)?;
                     let bits = value
                         .try_to_bits(Size::from_bits(width))
@@ -148,6 +269,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .layout_of(env.as_query_input(ty))
                 .map_err(|_| unsupported())?;
             let allocation = allocation.inner();
+            if constant_shape
+                && let Some(rendered) =
+                    self.allocation_aggregate(ty, allocation, offset.bytes_usize(), 0)
+            {
+                return Ok(rendered);
+            }
             let base = offset.bytes_usize();
             for (index, field) in fields.iter().enumerate() {
                 let inner = field.ty(self.tcx, args).skip_normalization();

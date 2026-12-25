@@ -120,6 +120,33 @@ struct ArrayChunks {
     array_ty: String,
 }
 
+#[derive(Clone)]
+struct MutableArrayChunk {
+    source: String,
+    width: u64,
+    at: String,
+}
+
+#[derive(Clone)]
+pub(super) struct MutableSliceChunk {
+    pub source: String,
+    pub width: String,
+    pub at: String,
+}
+
+#[derive(Clone)]
+pub(super) struct MutableChunkedView {
+    pub source: String,
+    pub width: u64,
+}
+
+#[derive(Clone)]
+pub(super) struct MutableRangeAlias {
+    pub base: String,
+    pub start: String,
+    pub end: String,
+}
+
 pub struct Lower<'a, 'tcx> {
     program: &'a Program<'tcx>,
     tcx: TyCtxt<'tcx>,
@@ -144,6 +171,11 @@ pub struct Lower<'a, 'tcx> {
     pipeline_positions: HashMap<String, PipelinePosition>,
     sealed_positions: HashMap<String, SealedPosition>,
     array_chunks: HashMap<hir::HirId, ArrayChunks>,
+    mutable_array_chunks: HashMap<hir::HirId, MutableArrayChunk>,
+    mutable_slice_chunks: HashMap<hir::HirId, MutableSliceChunk>,
+    mutable_array_views: HashMap<hir::HirId, MutableChunkedView>,
+    mutable_tail_views: HashMap<hir::HirId, MutableChunkedView>,
+    mutable_range_aliases: HashMap<hir::HirId, MutableRangeAlias>,
     text_views: HashSet<String>,
     own_text_views: bool,
     writebacks: Vec<ActiveWriteback>,
@@ -378,6 +410,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             pipeline_positions: HashMap::new(),
             sealed_positions: HashMap::new(),
             array_chunks: HashMap::new(),
+            mutable_array_chunks: HashMap::new(),
+            mutable_slice_chunks: HashMap::new(),
+            mutable_array_views: HashMap::new(),
+            mutable_tail_views: HashMap::new(),
+            mutable_range_aliases: HashMap::new(),
             text_views: HashSet::new(),
             own_text_views: false,
             writebacks: Vec::new(),
@@ -665,6 +702,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if self.builtin_index(base, index)
                     && self.check.expr_ty(index).peel_refs().is_integral() =>
             {
+                if let Some(chunk) = self.mutable_slice_chunk(base) {
+                    let at = self.unique_local(format!("baAt{}", index.hir_id.local_id.as_u32()));
+                    lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+                    lines.push(format!("assert {at} < {}", chunk.width));
+                    return Ok(Some(format!(
+                        "{}[{} * {} + {at}]",
+                        chunk.source, chunk.at, chunk.width
+                    )));
+                }
                 let Some(base) = self.exclusive_place(base, lines)? else {
                     return Ok(None);
                 };
@@ -785,6 +831,89 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         lines.push(format!("assert {end_expr} <= {base_place}.len()"));
         Ok(Some((base_place, start_expr, end_expr)))
+    }
+
+    // Destructuring `as_chunks_mut::<N>()` makes two disjoint symbolic
+    // windows over the original slice. Writes stay write-through, so the
+    // owner never becomes stale and no writeback is needed.
+    fn mutable_as_chunks_binding(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+        init: &'tcx Expr<'tcx>,
+    ) -> Result<bool, String> {
+        let E::MethodCall(_, receiver, [], _) = init.kind else {
+            return Ok(false);
+        };
+        let Some(id) = self.check.type_dependent_def_id(init.hir_id) else {
+            return Ok(false);
+        };
+        if self.tcx.crate_name(id.krate).as_str() != "core"
+            || self.tcx.item_name(id).as_str() != "as_chunks_mut"
+        {
+            return Ok(false);
+        }
+        let PatKind::Tuple([chunks, tail], dots) = pat.kind else {
+            return Err("mutable array chunks tuple".into());
+        };
+        if dots.as_opt_usize().is_some() {
+            return Err("mutable array chunks tuple".into());
+        }
+        let mut keys = Vec::new();
+        for part in [chunks, tail] {
+            let PatKind::Binding(_, key, _, None) = part.kind else {
+                return Err("mutable array chunks tuple binding".into());
+            };
+            if !matches!(
+                self.check.instantiate(self.check.node_type(key)).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            ) {
+                return Err("mutable array chunks tuple binding".into());
+            }
+            keys.push(key);
+        }
+        let ty::Tuple(fields) = self.check.expr_ty(init).kind() else {
+            return Err("mutable array chunks tuple type".into());
+        };
+        let [chunk_rows, tail_slice] = fields[..] else {
+            return Err("mutable array chunks tuple type".into());
+        };
+        let ty::Ref(_, rows, hir::Mutability::Mut) = chunk_rows.kind() else {
+            return Err("mutable array chunks tuple type".into());
+        };
+        let ty::Slice(row) = rows.kind() else {
+            return Err("mutable array chunks tuple type".into());
+        };
+        let ty::Array(element, len) = row.kind() else {
+            return Err("mutable array chunks tuple type".into());
+        };
+        let Some(width) = crate::types::array_len(self.tcx, *len) else {
+            return Err("mutable array chunks width".into());
+        };
+        if width == 0
+            || width > 64
+            || !(element.is_numeric() && !wide_int(*element)
+                || element.is_bool()
+                || element.is_char())
+        {
+            return Err("mutable array chunks payload".into());
+        }
+        let ty::Ref(_, tail_inner, hir::Mutability::Mut) = tail_slice.kind() else {
+            return Err("mutable array chunks tuple type".into());
+        };
+        if !matches!(tail_inner.kind(), ty::Slice(tail_element) if tail_element == element) {
+            return Err("mutable array chunks tuple type".into());
+        }
+        let mut setup = Vec::new();
+        let Some(source) = self.exclusive_place(receiver, &mut setup)? else {
+            return Err("mutable array chunks owner".into());
+        };
+        if !setup.is_empty() || self.contains_partial_slice(receiver) {
+            return Err("computed mutable array chunks owner".into());
+        }
+        let view = MutableChunkedView { source, width };
+        self.mutable_array_views.insert(keys[0], view.clone());
+        self.mutable_tail_views.insert(keys[1], view);
+        Ok(true)
     }
 
     // let (chunks, _) = slice.as_chunks::<N>(). Shared scalars cannot change
@@ -1000,6 +1129,138 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         result
     }
 
+    // `base.as_chunks_mut::<N>().0`, optionally followed by iter_mut().
+    // The result is the original mutable base place expression, width and
+    // scalar element type; the caller still has to prove the place is stable.
+    pub(super) fn mutable_slice_chunk(&self, expr: &Expr<'tcx>) -> Option<MutableSliceChunk> {
+        let root = self.place_root(expr)?;
+        self.mutable_slice_chunks.get(&root).cloned()
+    }
+
+    pub(super) fn mutable_array_view(&self, expr: &Expr<'tcx>) -> Option<MutableChunkedView> {
+        let root = self.place_root(expr)?;
+        self.mutable_array_views.get(&root).cloned()
+    }
+
+    pub(super) fn mutable_tail_view(&self, expr: &Expr<'tcx>) -> Option<MutableChunkedView> {
+        let root = self.place_root(expr)?;
+        self.mutable_tail_views.get(&root).cloned()
+    }
+
+    pub(super) fn mutable_range_alias(&self, expr: &Expr<'tcx>) -> Option<MutableRangeAlias> {
+        if let E::Path(ref path) = expr.kind
+            && let Res::Local(key) = self.check.qpath_res(path, expr.hir_id)
+            && let Some(alias) = self.mutable_range_aliases.get(&key)
+        {
+            return Some(alias.clone());
+        }
+        let root = self.place_root(expr)?;
+        self.mutable_range_aliases.get(&root).cloned()
+    }
+
+    pub(super) fn direct_mutable_array_chunks_parts(
+        &self,
+        expr: &Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, u64, Ty<'tcx>)> {
+        let mut chunks = expr;
+        if let E::MethodCall(_, inner, [], _) = expr.kind
+            && let Some(iter_id) = self.check.type_dependent_def_id(expr.hir_id)
+            && self.tcx.item_name(iter_id).as_str() == "iter_mut"
+            && self.tcx.crate_name(iter_id.krate).as_str() == "core"
+        {
+            chunks = inner;
+        }
+        let E::Field(as_chunks, index) = chunks.kind else {
+            return None;
+        };
+        if index.as_str() != "0" {
+            return None;
+        }
+        let E::MethodCall(_, base, [], _) = as_chunks.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(as_chunks.hir_id)?;
+        if self.tcx.crate_name(id.krate).as_str() != "core"
+            || self.tcx.item_name(id).as_str() != "as_chunks_mut"
+        {
+            return None;
+        }
+        let ty::Slice(item) = self.check.expr_ty(chunks).peel_refs().kind() else {
+            return None;
+        };
+        let ty::Array(element, width) = item.kind() else {
+            return None;
+        };
+        let width = width.try_to_target_usize(self.tcx)?;
+        if width == 0
+            || width > 64
+            || !(element.is_numeric() && !wide_int(*element)
+                || element.is_bool()
+                || element.is_char())
+        {
+            return None;
+        }
+        Some((base, width, *element))
+    }
+
+    fn mutable_array_chunk_local(&self, expr: &Expr<'tcx>) -> Option<MutableArrayChunk> {
+        let mut cursor = expr;
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        let E::Path(path) = cursor.kind else {
+            return None;
+        };
+        let Res::Local(key) = self.check.qpath_res(&path, cursor.hir_id) else {
+            return None;
+        };
+        self.mutable_array_chunks.get(&key).cloned()
+    }
+
+    // A borrowed fixed-size chunk is represented by the scalar element places
+    // in the original mutable slice. Only literal indices are place-stable
+    // enough to use directly; dynamic chunk indexing remains unsupported.
+    fn mutable_array_chunk_place(
+        &mut self,
+        expr: &Expr<'tcx>,
+        index: &Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some(view) = self.mutable_array_chunk_local(expr) else {
+            return Ok(None);
+        };
+        let E::Lit(lit) = index.kind else {
+            return Err("computed mutable array chunk index".into());
+        };
+        let LitKind::Int(at, _) = lit.node else {
+            return Err("mutable array chunk index".into());
+        };
+        let at = at.get();
+        if at >= u128::from(view.width) {
+            return Err("mutable array chunk index".into());
+        }
+        let position = if at == 0 {
+            format!("{} * {}", view.at, view.width)
+        } else {
+            format!("{} * {} + {at}", view.at, view.width)
+        };
+        Ok(Some(format!("{}[{position}]", view.source)))
+    }
+
+    fn mutable_array_chunk_value(&self, view: &MutableArrayChunk) -> String {
+        let elements = (0..view.width)
+            .map(|i| {
+                let position = if i == 0 {
+                    format!("{} * {}", view.at, view.width)
+                } else {
+                    format!("{} * {} + {i}", view.at, view.width)
+                };
+                format!("{}[{position}]", view.source)
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("[{elements}]")
+    }
+
     fn array_chunks_local(&self, expr: &Expr<'tcx>) -> Option<(hir::HirId, ArrayChunks)> {
         let E::Path(path) = expr.kind else {
             return None;
@@ -1188,6 +1449,95 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // plus a writeback: the original enum is reconstructed before every
     // return and when the arm ends. Reads of the original inside the arm are
     // rejected, so the copy cannot become observably stale.
+    fn option_get_mut_writeback(
+        &mut self,
+        cond: &'tcx Expr<'tcx>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+    ) -> Result<Option<String>, String> {
+        let E::Let(local) = cond.kind else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, receiver, [index], _) = local.init.kind else {
+            return Ok(None);
+        };
+        let Some(method) = self.check.type_dependent_def_id(local.init.hir_id) else {
+            return Ok(None);
+        };
+        if self.tcx.crate_name(method.krate).as_str() != "core"
+            || self.tcx.item_name(method).as_str() != "get_mut"
+        {
+            return Ok(None);
+        }
+        let PatKind::TupleStruct(ref path, [inner], dots) = local.pat.kind else {
+            return Ok(None);
+        };
+        if dots.as_opt_usize().is_some() {
+            return Err("get_mut pattern".into());
+        }
+        let ctor = self
+            .check
+            .qpath_res(path, local.pat.hir_id)
+            .opt_def_id()
+            .ok_or("get_mut pattern constructor")?;
+        if !self
+            .tcx
+            .is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+        {
+            return Ok(None);
+        }
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = inner.kind else {
+            return Err("get_mut binding".into());
+        };
+        if !matches!(
+            self.check.instantiate(self.check.node_type(key)).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        ) {
+            return Err("get_mut binding".into());
+        }
+        let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+        let element = match receiver_ty.kind() {
+            ty::Array(element, _) | ty::Slice(element) => *element,
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                args.type_at(0)
+            }
+            _ => return Err("get_mut receiver".into()),
+        };
+        if wide_int(element) || !self.program.types.cloneable_data(element) {
+            return Err("get_mut payload".into());
+        }
+        let mut setup = Vec::new();
+        let Some(owner) = self.exclusive_place(receiver, &mut setup)? else {
+            return Err("get_mut receiver place".into());
+        };
+        if !setup.is_empty() {
+            return Err("computed get_mut receiver".into());
+        }
+        let n = local.init.hir_id.local_id.as_u32();
+        let at = self.unique_local(format!("baGetMutAt{n}"));
+        let mut lines = vec![format!("let {at}: u64 = {}", self.expr(index)?)];
+        let access = format!("{owner}[{at}]");
+        let old = self.bindings.insert(key, access);
+        let lowered_yes = self.expr(yes);
+        if let Some(old) = old {
+            self.bindings.insert(key, old);
+        } else {
+            self.bindings.remove(&key);
+        }
+        let yes = lowered_yes?;
+        let no = no
+            .map(|e| self.expr(e))
+            .transpose()?
+            .unwrap_or_else(|| "()".into());
+        let no = if no.starts_with('{') {
+            no
+        } else {
+            format!("{{ {no} }}")
+        };
+        lines.push(format!("if {at} < {owner}.len() {yes} else {no}"));
+        Ok(Some(block(&lines)))
+    }
+
     fn option_as_mut_writeback(
         &mut self,
         cond: &'tcx Expr<'tcx>,
@@ -1197,31 +1547,41 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let E::Let(local) = cond.kind else {
             return Ok(None);
         };
-        let E::MethodCall(_, receiver, [], _) = local.init.kind else {
-            return Ok(None);
-        };
-        let Some(method) = self.check.type_dependent_def_id(local.init.hir_id) else {
-            return Ok(None);
-        };
-        if self.tcx.item_name(method).as_str() != "as_mut" {
-            return Ok(None);
-        }
-        if method.is_local() || self.tcx.trait_of_assoc(method).is_some() {
-            return Err("unsupported Option::as_mut".into());
-        }
-        let Some(method_impl) = self.tcx.impl_of_assoc(method) else {
-            return Err("unsupported Option::as_mut".into());
-        };
-        let impl_ty = self
-            .tcx
-            .type_of(method_impl)
-            .instantiate_identity()
-            .skip_normalization();
-        if !matches!(impl_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
-        {
-            return Err("unsupported Option::as_mut".into());
+        let mut receiver = local.init;
+        let mut direct_reference = true;
+        if let E::MethodCall(_, explicit, [], _) = local.init.kind {
+            let Some(method) = self.check.type_dependent_def_id(local.init.hir_id) else {
+                return Ok(None);
+            };
+            if self.tcx.item_name(method).as_str() == "as_mut" {
+                if method.is_local() || self.tcx.trait_of_assoc(method).is_some() {
+                    return Err("unsupported Option::as_mut".into());
+                }
+                let Some(method_impl) = self.tcx.impl_of_assoc(method) else {
+                    return Err("unsupported Option::as_mut".into());
+                };
+                let impl_ty = self
+                    .tcx
+                    .type_of(method_impl)
+                    .instantiate_identity()
+                    .skip_normalization();
+                if !matches!(impl_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
+                {
+                    return Err("unsupported Option::as_mut".into());
+                }
+                receiver = explicit;
+                direct_reference = false;
+            }
         }
 
+        if direct_reference
+            && !matches!(
+                self.check.expr_ty(local.init).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+        {
+            return Ok(None);
+        }
         let PatKind::TupleStruct(ref path, [inner], dots) = local.pat.kind else {
             return Err("Option::as_mut pattern".into());
         };
@@ -1243,20 +1603,40 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Err("Option::as_mut binding".into());
         };
 
-        let ty::Adt(out_def, out_args) = self.check.expr_ty(local.init).kind() else {
-            return Err("Option::as_mut output".into());
+        let payload = if direct_reference {
+            let ty::Ref(_, option, hir::Mutability::Mut) = self.check.expr_ty(local.init).kind()
+            else {
+                return Ok(None);
+            };
+            let ty::Adt(out_def, out_args) = option.kind() else {
+                return Ok(None);
+            };
+            if !self
+                .tcx
+                .is_lang_item(out_def.did(), crate::LangItem::Option)
+            {
+                return Ok(None);
+            }
+            out_args.type_at(0)
+        } else {
+            let ty::Adt(out_def, out_args) = self.check.expr_ty(local.init).kind() else {
+                return Err("Option::as_mut output".into());
+            };
+            if !self
+                .tcx
+                .is_lang_item(out_def.did(), crate::LangItem::Option)
+            {
+                return Err("Option::as_mut output".into());
+            }
+            let ty::Ref(_, payload, hir::Mutability::Mut) = out_args.type_at(0).kind() else {
+                return Err("Option::as_mut payload".into());
+            };
+            *payload
         };
-        if !self
-            .tcx
-            .is_lang_item(out_def.did(), crate::LangItem::Option)
-        {
-            return Err("Option::as_mut output".into());
-        }
-        let ty::Ref(_, payload, hir::Mutability::Mut) = out_args.type_at(0).kind() else {
-            return Err("Option::as_mut payload".into());
-        };
-        let payload = *payload;
         let boxed_payload = self.program.types.boxed_value(payload).is_some();
+        if direct_reference && !boxed_payload {
+            return Ok(None);
+        }
         if (!payload.is_primitive() || wide_int(payload)) && !boxed_payload {
             return Err("non-scalar Option::as_mut payload".into());
         }
@@ -2998,7 +3378,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         head: &'tcx Expr<'tcx>,
         arm: &'tcx hir::Arm<'tcx>,
     ) -> Option<Writeback> {
-        if arm.guard.is_some() || self.check.expr_ty(head).is_ref() {
+        if arm.guard.is_some() {
             return None;
         }
         // When the function itself hands back a mutable slice view, matching
@@ -3017,9 +3397,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if dots.as_opt_usize().is_some() {
             return None;
         }
-        let PatKind::Binding(hir::BindingMode::REF_MUT, key, _, None) = inner.kind else {
+        let PatKind::Binding(_, key, _, None) = inner.kind else {
             return None;
         };
+        if !matches!(
+            self.check.instantiate(self.check.node_type(key)).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        ) {
+            return None;
+        }
         let E::Path(ref head_path) = head.kind else {
             return None;
         };
@@ -3037,7 +3423,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .check
             .instantiate(self.check.node_type(key))
             .peel_refs();
-        if !payload.is_primitive() {
+        if !self.program.types.cloneable_data(payload) {
             return None;
         }
         let ctor = self.check.qpath_res(path, arm.pat.hir_id).opt_def_id()?;
@@ -3050,12 +3436,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             check: &self.check,
             key,
             scrut,
-            uses: 0,
-            derefs: 0,
+            allowed: HashSet::new(),
             violation: false,
         };
-        intravisit::walk_expr(&mut scan, arm.body);
-        if scan.violation || scan.uses != scan.derefs {
+        <WritebackScan as intravisit::Visitor>::visit_expr(&mut scan, arm.body);
+        if scan.violation {
             return None;
         }
         Some(Writeback {
@@ -4135,6 +4520,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 if let PatKind::Binding(hir::BindingMode::MUT, key, name, _) = param.pat.kind
                     && !self.check.pat_ty(param.pat).is_ref()
+                    && !matches!(
+                        self.check.pat_ty(param.pat).kind(),
+                        ty::Param(param_ty)
+                            if self.program.functions[&self.key]
+                                .callables
+                                .contains_key(&param_ty.index)
+                    )
                 {
                     let local = format!("baLocal{index}");
                     lines.push(format!("let {local} = {}", ident(name)));
@@ -4219,8 +4611,36 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                     if let Some(init) = local.init
                         && local.els.is_none()
+                        && self.mutable_as_chunks_binding(local.pat, init)?
+                    {
+                        continue;
+                    }
+                    if let Some(init) = local.init
+                        && local.els.is_none()
                         && self.byte_chunks(local.pat, init, &mut lines)?
                     {
+                        continue;
+                    }
+                    // A grouped slice iterator constructor has no effect and
+                    // its owner cannot be mutated while the borrow is live.
+                    // Delaying that constructor to its single use is therefore
+                    // exact even when another independent iterator is built in
+                    // between.
+                    if let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && local.els.is_none()
+                        && let E::MethodCall(_, recv, [], _) = init.kind
+                        && self
+                            .check
+                            .type_dependent_def_id(init.hir_id)
+                            .is_some_and(|id| {
+                                matches!(self.tcx.item_name(id).as_str(), "iter" | "iter_mut")
+                                    && (self.direct_array_chunks_parts(recv).is_some()
+                                        || self.direct_mutable_array_chunks_parts(init).is_some())
+                            })
+                    {
+                        self.lazy_iterators.insert(key, init);
                         continue;
                     }
                     if let Some(init) = local.init
@@ -4232,10 +4652,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             .check
                             .type_dependent_def_id(init.hir_id)
                             .is_some_and(|id| {
-                                self.tcx.trait_of_assoc(id).is_some_and(|tr| {
+                                let name = self.tcx.item_name(id);
+                                let adapter = self.tcx.trait_of_assoc(id).is_some_and(|tr| {
                                     self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                                 }) && matches!(
-                                    self.tcx.item_name(id).as_str(),
+                                    name.as_str(),
                                     "map"
                                         | "filter"
                                         | "copied"
@@ -4250,7 +4671,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                         | "chain"
                                         | "filter_map"
                                         | "flatten"
-                                )
+                                );
+                                let grouped = matches!(name.as_str(), "iter" | "iter_mut")
+                                    && matches!(init.kind, E::MethodCall(_, recv, [], _)
+                                        if self.direct_array_chunks_parts(recv).is_some()
+                                            || self.direct_mutable_array_chunks_parts(init).is_some());
+                                adapter || grouped
                             })
                         && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
                             Some(StmtKind::Let(next)) => next.init,
@@ -4361,6 +4787,48 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         }
                         continue;
                     }
+                    // Match ergonomics can borrow disjoint struct fields at
+                    // once. Keep each binding as its field place, as for the
+                    // tuple pattern above; moving or copying the aggregate
+                    // would detach later writes.
+                    if local.els.is_none()
+                        && let Some(init) = local.init
+                        && let PatKind::Struct(_, fields, _) = local.pat.kind
+                        && fields.iter().all(|field| match field.pat.kind {
+                            PatKind::Wild => true,
+                            PatKind::Binding(mode, key, _, None) => {
+                                !self.local_reassigned(b, key)
+                                    && (mode == hir::BindingMode::REF_MUT
+                                        || matches!(
+                                            self.check
+                                                .instantiate(self.check.node_type(key))
+                                                .kind(),
+                                            ty::Ref(_, _, hir::Mutability::Mut)
+                                        ))
+                            }
+                            _ => false,
+                        })
+                        && matches!(
+                            self.check.expr_ty(init).kind(),
+                            ty::Ref(_, inner, hir::Mutability::Mut)
+                                if inner.ty_adt_def().is_some_and(|def| def.is_struct())
+                        )
+                    {
+                        let Some(place) = self.exclusive_place(init, &mut lines)? else {
+                            return Err("mutable struct pattern place".into());
+                        };
+                        for field in fields {
+                            let PatKind::Binding(_, key, _, None) = field.pat.kind else {
+                                continue;
+                            };
+                            self.bindings
+                                .insert(key, format!("{place}.{}", ident(field.ident)));
+                            if let Some(root) = self.place_root(init) {
+                                self.aliases.insert(key, root);
+                            }
+                        }
+                        continue;
+                    }
                     if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
                         // The borrow is exclusive while the name is in use, so
                         // the name can stand for the place itself.
@@ -4376,6 +4844,32 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             }
                             self.bindings.insert(key, place);
                             continue;
+                        }
+                        if let Some(init) = local.init
+                            && let PatKind::Binding(mode, key, _, None) = local.pat.kind
+                            && (mode == hir::BindingMode::NONE
+                                || mode == hir::BindingMode::MUT && !self.local_reassigned(b, key))
+                            && self.check.expr_ty(init) == ty
+                        {
+                            let mut range_lines = Vec::new();
+                            if let Some((base, start, end)) =
+                                self.subslice_dest(init, &mut range_lines)?
+                            {
+                                lines.extend(range_lines);
+                                if let Some(root) = self.place_root(init) {
+                                    self.aliases.insert(key, root);
+                                }
+                                self.mutable_range_aliases.insert(
+                                    key,
+                                    MutableRangeAlias {
+                                        base: base.clone(),
+                                        start: start.clone(),
+                                        end: end.clone(),
+                                    },
+                                );
+                                self.bindings.insert(key, format!("{base}[{start}..{end}]"));
+                                continue;
+                            }
                         }
                         if crate::types::mutable_view(self.tcx, ty)
                             && let Some(init) = local.init
@@ -4887,6 +5381,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             Res::Local(id) if self.array_chunks.contains_key(&id) => {
                 self.materialize_array_chunks(id, e.hir_id)
+            }
+            Res::Local(id) if self.mutable_array_chunks.contains_key(&id) => {
+                Err("mutable array chunk value".into())
+            }
+            Res::Local(id) if self.mutable_slice_chunks.contains_key(&id) => {
+                Err("mutable slice chunk value".into())
             }
             Res::Local(id) => {
                 let name = self
@@ -5473,6 +5973,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.wide_value(x)
             }
             E::DropTemps(x) | E::AddrOf(_, _, x) | E::Use(x, _) => self.expr(x),
+            E::Unary(UnOp::Deref, x) if self.mutable_array_chunk_local(x).is_some() => {
+                let view = self.mutable_array_chunk_local(x).unwrap();
+                Ok(self.mutable_array_chunk_value(&view))
+            }
             E::Unary(UnOp::Deref, x) if self.mutable_unit_source(x).is_some() => {
                 Ok(format!("({})[0]", self.expr(x)?))
             }
@@ -5720,6 +6224,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                let chunk_target = {
+                    let mut cursor = x;
+                    while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+                        cursor = inner;
+                    }
+                    match cursor.kind {
+                        E::Unary(UnOp::Deref, inner) => self.mutable_array_chunk_local(inner),
+                        _ => None,
+                    }
+                };
+                if let Some(view) = chunk_target {
+                    let rhs =
+                        self.unique_local(format!("baChunkRhs{}", e.hir_id.local_id.as_u32()));
+                    let array_ty = self.ty(self.check.expr_ty(x))?;
+                    let mut lines = vec![format!("let {rhs}: {array_ty} = {}", self.value(y)?)];
+                    for i in 0..view.width {
+                        let position = if i == 0 {
+                            format!("{} * {}", view.at, view.width)
+                        } else {
+                            format!("{} * {} + {i}", view.at, view.width)
+                        };
+                        lines.push(format!("{}[{position}] = {rhs}[{i}]", view.source));
+                    }
+                    return Ok(block(&lines));
+                }
                 if let Some((unit_view, unit_ty)) = self.overloaded_index_mut_place(x)? {
                     // Rust evaluates the right side before the destination
                     // place. The overloaded borrow itself is evaluated after
@@ -5732,6 +6261,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         format!("let {first} = {}", self.value(y)?),
                         format!("let {view}: [{unit_ty}] = {unit_view}"),
                         format!("{view}[0] = {first}"),
+                    ]));
+                }
+                if let E::Index(base, index, _) = x.kind
+                    && let Some(chunk) = self.mutable_slice_chunk(base)
+                {
+                    let first =
+                        self.unique_local(format!("baAssigned{}", e.hir_id.local_id.as_u32()));
+                    let at = self.unique_local(format!("baAt{}", index.hir_id.local_id.as_u32()));
+                    return Ok(block(&[
+                        format!("let {first} = {}", self.value(y)?),
+                        format!("let {at}: u64 = {}", self.expr(index)?),
+                        format!("assert {at} < {}", chunk.width),
+                        format!(
+                            "{}[{} * {} + {at}] = {first}",
+                            chunk.source, chunk.at, chunk.width
+                        ),
                     ]));
                 }
                 if let Some((unit_view, unit_ty)) = self.mutable_unit_place(x)? {
@@ -5989,6 +6534,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 ))
             }
             E::If(cond, yes, no)
+                if let Some(code) = self.option_get_mut_writeback(cond, yes, no)? =>
+            {
+                Ok(code)
+            }
+            E::If(cond, yes, no)
                 if let Some(code) = self.option_as_mut_writeback(cond, yes, no)? =>
             {
                 Ok(code)
@@ -6158,6 +6708,36 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
             }
             E::Index(x, index, _) => {
+                if let Some(chunk) = self.mutable_slice_chunk(x) {
+                    let suffix = index.hir_id.local_id.as_u32();
+                    let at = self.unique_local(format!("baSliceChunkAt{suffix}"));
+                    // The check lives inside the index: a block around the
+                    // element would make `f(&mut c[i])` change a copy.
+                    let checked = block(&[
+                        format!("let {at}: u64 = {}", self.expr(index)?),
+                        format!("assert {at} < {}", chunk.width),
+                        at,
+                    ]);
+                    return Ok(format!(
+                        "{}[{} * {} + {checked}]",
+                        chunk.source, chunk.at, chunk.width
+                    ));
+                }
+                if let Some(alias) = self.mutable_range_alias(x)
+                    && matches!(x.kind, E::Path(_))
+                {
+                    let suffix = index.hir_id.local_id.as_u32();
+                    let at = self.unique_local(format!("baRangeAliasAt{suffix}"));
+                    let checked = block(&[
+                        format!("let {at}: u64 = {}", self.expr(index)?),
+                        format!("assert {at} < {} - {}", alias.end, alias.start),
+                        at,
+                    ]);
+                    return Ok(format!("{}[{} + {checked}]", alias.base, alias.start));
+                }
+                if let Some(place) = self.mutable_array_chunk_place(x, index)? {
+                    return Ok(place);
+                }
                 if let Some((_, view)) = self.array_chunks_local(x) {
                     let at =
                         self.unique_local(format!("baChunkAt{}", index.hir_id.local_id.as_u32()));
@@ -6785,9 +7365,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         let serial = arm.pat.hir_id.local_id.as_u32();
                         let source = self.unique_local(format!("baWsrc{serial}"));
                         let copy = self.unique_local(format!("baWcopy{serial}"));
-                        let E::Block(arm_block, None) = arm.body.kind else {
-                            return Err("ref mut writeback arm shape".into());
-                        };
                         let outer = self
                             .bindings
                             .get(&writeback.scrut)
@@ -6795,29 +7372,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             .unwrap_or_else(|| self.local_name(writeback.scrut));
                         let saved = self.bindings.insert(writeback.key, copy.clone());
                         let lowered = (|| {
-                            let mut lines = vec![format!("let {copy} = {source}")];
-                            lines.extend(self.statement_lines(arm_block)?);
-                            let enum_ty = self.ty(self.check.expr_ty(head))?;
+                            let enum_ty = self.ty(self.check.expr_ty(head).peel_refs())?;
                             let store = format!(
                                 "{outer} = {enum_ty}.{} {{ field0: {copy} }}",
                                 writeback.variant
                             );
-                            // The tail can write through the binding too.
-                            match arm_block.expr {
-                                Some(tail) if self.check.expr_ty(tail).is_unit() => {
-                                    lines.push(self.expr(tail)?);
-                                    lines.push(store);
+                            let mut lines = vec![
+                                format!("let {copy} = ({source}).clone()"),
+                                format!("defer {store}"),
+                            ];
+                            if let E::Block(arm_block, None) = arm.body.kind {
+                                lines.extend(self.statement_lines(arm_block)?);
+                                match arm_block.expr {
+                                    Some(tail) if self.check.expr_ty(tail).is_unit() => {
+                                        lines.push(self.expr(tail)?);
+                                    }
+                                    Some(tail) => lines.push(self.direct_value(tail)?),
+                                    None => {}
                                 }
-                                Some(tail) => {
-                                    let value = self.unique_local(format!("baWtail{serial}"));
-                                    lines.push(format!(
-                                        "let {value} = {}",
-                                        self.direct_value(tail)?
-                                    ));
-                                    lines.push(store);
-                                    lines.push(value);
-                                }
-                                None => lines.push(store),
+                            } else if self.check.expr_ty(arm.body).is_unit() {
+                                lines.push(self.expr(arm.body)?);
+                            } else {
+                                lines.push(self.direct_value(arm.body)?);
                             }
                             Ok::<_, String>(block(&lines))
                         })();
@@ -6969,8 +7545,7 @@ struct WritebackScan<'a, 'tcx> {
     check: &'a Checked<'tcx>,
     key: hir::HirId,
     scrut: hir::HirId,
-    uses: usize,
-    derefs: usize,
+    allowed: HashSet<hir::HirId>,
     violation: bool,
 }
 
@@ -6997,7 +7572,27 @@ impl<'tcx> intravisit::Visitor<'tcx> for OptionAsMutScan<'_, 'tcx> {
                 };
                 intravisit::walk_expr(&mut nested, target);
                 if nested.found {
-                    self.violation = true;
+                    let mut cursor = target;
+                    let mut projection = false;
+                    loop {
+                        match cursor.kind {
+                            E::Field(base, _) => cursor = base,
+                            E::DropTemps(inner)
+                            | E::Use(inner, _)
+                            | E::Unary(UnOp::Deref, inner) => cursor = inner,
+                            E::Path(ref path) => {
+                                projection = matches!(
+                                    self.check.qpath_res(path, cursor.hir_id),
+                                    Res::Local(id) if id == self.key
+                                );
+                                break;
+                            }
+                            _ => break,
+                        }
+                    }
+                    if !(self.defer_writeback && projection) {
+                        self.violation = true;
+                    }
                 }
             }
             E::Unary(UnOp::Deref, inner) => {
@@ -7212,7 +7807,6 @@ impl<'tcx> intravisit::Visitor<'tcx> for PanicAssertScan<'_, 'tcx> {
 impl<'tcx> intravisit::Visitor<'tcx> for WritebackScan<'_, 'tcx> {
     fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
         match e.kind {
-            E::Break(..) | E::Ret(..) | E::Continue(..) => self.violation = true,
             E::AddrOf(_, _, target) => {
                 let mut nested = KeyUseScan {
                     check: self.check,
@@ -7224,6 +7818,20 @@ impl<'tcx> intravisit::Visitor<'tcx> for WritebackScan<'_, 'tcx> {
                     self.violation = true;
                 }
             }
+            E::MethodCall(_, receiver, args, _) => {
+                if let E::Path(ref path) = receiver.kind
+                    && matches!(
+                        self.check.qpath_res(path, receiver.hir_id),
+                        Res::Local(id) if id == self.key
+                    )
+                {
+                    self.allowed.insert(receiver.hir_id);
+                    for arg in args {
+                        self.visit_expr(arg);
+                    }
+                    return;
+                }
+            }
             E::Unary(UnOp::Deref, inner) => {
                 if let E::Path(ref path) = inner.kind
                     && matches!(
@@ -7231,11 +7839,13 @@ impl<'tcx> intravisit::Visitor<'tcx> for WritebackScan<'_, 'tcx> {
                         Res::Local(id) if id == self.key
                     )
                 {
-                    self.derefs += 1;
+                    self.allowed.insert(inner.hir_id);
                 }
             }
             E::Path(ref path) => match self.check.qpath_res(path, e.hir_id) {
-                Res::Local(id) if id == self.key => self.uses += 1,
+                Res::Local(id) if id == self.key && !self.allowed.contains(&e.hir_id) => {
+                    self.violation = true;
+                }
                 Res::Local(id) if id == self.scrut => self.violation = true,
                 _ => (),
             },

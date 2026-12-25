@@ -369,6 +369,11 @@ fn main() {
     let longest = ScalarProbe::new(10).zip_longest(ScalarProbe::new(20));
     assert_eq!(longest.size_hint(), (4, Some(4)));
 
+    let tuples = ScalarProbe::new(10).tuples::<(i32, i32)>();
+    assert_eq!(tuples.size_hint(), (2, Some(2)));
+    let windows = ScalarProbe::new(10).tuple_windows::<(i32, i32)>();
+    assert_eq!(windows.size_hint(), (3, Some(3)));
+
     assert_eq!(ScalarProbe::new(10).get(1..3).collect::<Vec<_>>(), vec![11, 12]);
     assert_eq!(ScalarProbe::new(10).get(1..=2).collect::<Vec<_>>(), vec![11, 12]);
     assert!(std::panic::catch_unwind(|| { let _ = ScalarProbe::new(10).get(0..=usize::MAX); }).is_err());

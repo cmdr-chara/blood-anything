@@ -72,14 +72,6 @@ impl core::ops::Deref for CloneContainerProbe {
 }
 
 fn print_image_clone_witnesses() {
-    for ty in [
-        "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
-    ] {
-        println!("impl BaTrait_std_clone_Clone for {ty} {{");
-        println!("    fn clone_op(arg0: Self) -> Self {{ arg0 }}");
-        println!("    fn clone_from(mut arg0: Self, arg1: Self) -> () {{ arg0 = arg1 }}");
-        println!("}}");
-    }
     println!("impl BaTrait_std_clone_Clone for [u8; 12] {{");
     println!("    fn clone_op(arg0: Self) -> Self {{ arg0 }}");
     println!("    fn clone_from(mut arg0: Self, arg1: Self) -> () {{ arg0 = arg1 }}");

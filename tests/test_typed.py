@@ -138,7 +138,7 @@ pub fn alias_index_is_snapshot(x: u32) -> u32 {
         self.assertIsNone(functions["direct_accessors"]["todo"])
         self.assertIsNone(functions["alias_index_is_snapshot"]["todo"])
 
-    def test_computed_mutable_slice_index_stays_todo(self):
+    def test_computed_mutable_slice_index_writes_through(self):
         source = self.root / "computed_mutable_slice.rs"
         source.write_text("""
 pub fn computed_index(x: u32) -> u32 {
@@ -147,8 +147,9 @@ pub fn computed_index(x: u32) -> u32 {
     xs[0] + xs[1] + xs[2]
 }
 """)
-        _, functions = self.translate(source, self.root / "port")
-        self.assertEqual(functions["computed_index"]["todo"], "mutable slice access shape")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertIsNone(functions["computed_index"]["todo"])
+        self.assertIn("computed_index", report["verified_symbols"])
 
     def test_mutable_slice_views_escape_and_write_through(self):
         source = self.root / "mutable_slice_views.rs"
@@ -183,6 +184,29 @@ pub fn views(n: u32) -> u64 {
         self.assertEqual(report["verified_symbols"], ["views"])
         for name in ["W_data_mut", "W_asmut", "id_mut", "choose", "opt_tail", "views"]:
             self.assertIsNone(functions[name]["todo"])
+
+    def test_mutable_struct_destructuring_writes_disjoint_fields(self):
+        source = self.root / "mutable_struct_destructuring.rs"
+        source.write_text("""
+pub struct Pair { a: u32, b: u32 }
+impl Pair {
+    pub fn bump(&mut self, x: u32) {
+        let Self { a, b } = self;
+        *a += x;
+        *b += *a;
+    }
+}
+pub fn run(x: u32) -> u32 {
+    let mut p = Pair { a: x % 10, b: 3 };
+    p.bump(x % 5);
+    p.a + 10 * p.b
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["run"])
+        self.assertIsNone(functions["Pair_bump"]["todo"])
+        self.assertIsNone(functions["run"]["todo"])
 
     def test_mutable_vector_output_stays_todo(self):
         source = self.root / "mutable_vector_output.rs"
@@ -761,7 +785,7 @@ pub fn reads_top(x: u32) -> u32 {
         report, functions = self.translate(source, self.root / "port")
         self.assertTrue(functions["reads_top"].get("todo"))
 
-    def test_refmut_writeback_rejects_early_return(self):
+    def test_refmut_writeback_early_return(self):
         source = self.root / "writeback_ret.rs"
         source.write_text("""
 enum Exp {
@@ -786,8 +810,41 @@ pub fn bails(x: u32) -> u32 {
     }
 }
 """)
-        report, functions = self.translate(source, self.root / "port")
-        self.assertTrue(functions["bails"].get("todo"))
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertIsNone(functions["bails"].get("todo"))
+        self.assertEqual(report["verified_symbols"], ["bails"])
+
+    def test_refmut_writeback_method_receiver(self):
+        source = self.root / "writeback_method.rs"
+        source.write_text("""
+pub struct Parts {
+    xs: Vec<u8>,
+}
+impl Parts {
+    fn push_twice(&mut self, x: u8) {
+        self.xs.push(x);
+        self.xs.push(x + 1);
+    }
+}
+enum Exp {
+    Parts(Parts),
+    Empty,
+}
+pub fn method_receiver(x: u32) -> u64 {
+    let mut top = Exp::Parts(Parts { xs: vec![1] });
+    match top {
+        Exp::Parts(ref mut parts) => parts.push_twice((x % 8) as u8),
+        Exp::Empty => {}
+    }
+    match top {
+        Exp::Parts(parts) => parts.xs.len() as u64 + parts.xs[1] as u64 * 10 + parts.xs[2] as u64 * 100,
+        Exp::Empty => 0,
+    }
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertIsNone(functions["method_receiver"].get("todo"))
+        self.assertEqual(report["verified_symbols"], ["method_receiver"])
 
     def test_blanket_into_resolves_to_from(self):
         source = self.root / "into.rs"
@@ -1074,7 +1131,7 @@ pub fn exact(x: f64) -> i32 { match x { 0.0 => 1, 1.0 if x > 0.0 => 2, _ => 3 } 
         out = self.root / "port"
         report, functions = self.translate(source, out, "--verify", "--edges")
         self.assertIsNone(functions["last"]["todo"])
-        self.assertTrue(functions["stateful"]["todo"])
+        self.assertIsNone(functions["stateful"]["todo"])
         verified = ["floats", "pack", "named", "exact"]
         self.assertTrue(set(verified) <= set(report["verified_symbols"]))
         (out / "slot_test.blood").write_text("""
@@ -4207,6 +4264,34 @@ pub fn blocked(xs: &mut [u8]) { indexed(xs, 10) }
         instances = {f["name"]: f for f in report["instances"]}
         self.assertEqual(instances["indexed__u8"]["todo"], "overloaded compound assignment")
 
+    def test_nested_enum_struct_constants(self):
+        source = self.root / "aggregate_constants.rs"
+        source.write_text("""
+#[derive(Copy, Clone)]
+enum Sign { Negative = -2, Zero = 0, Positive = 7 }
+#[derive(Copy, Clone)]
+struct Nested { sign: Sign, score: u16 }
+#[derive(Copy, Clone)]
+struct Outer { inner: Nested, flag: bool, level: u8 }
+const OUTER: Outer = Outer {
+    inner: Nested { sign: Sign::Negative, score: 513 },
+    flag: true,
+    level: 9,
+};
+pub fn read_constant(x: u32) -> u32 {
+    let sign = match OUTER.inner.sign {
+        Sign::Negative => 1u32,
+        Sign::Zero => 2,
+        Sign::Positive => 3,
+    };
+    let flag = if OUTER.flag { 16u32 } else { 0 };
+    sign + OUTER.inner.score as u32 + OUTER.level as u32 + flag + (x % 3)
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["read_constant"])
+        self.assertIsNone(items["read_constant"]["todo"])
+
     def test_deferred_wide_locals(self):
         source = self.root / "wide_locals.rs"
         source.write_text("""
@@ -4952,6 +5037,131 @@ test "past end" { let ignored = at(4) }
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("passed=1 failed=1", result.stdout + result.stderr)
+
+    def test_mutable_slice_chunks_ranges_and_fnmut(self):
+        source = self.root / "mutable_slices.rs"
+        source.write_text("""
+pub fn fixed_chunks(n: u32) -> u64 {
+    let len = (n % 13) as usize;
+    let mut xs = vec![0u8; len];
+    let mut i = 0usize;
+    while i < len { xs[i] = ((i * 7 + n as usize) % 251) as u8; i += 1; }
+    for p in xs.as_chunks_mut::<3>().0 { p.swap(0, 2); }
+    let mut out = len as u64;
+    for x in xs { out = out.wrapping_mul(31) + x as u64; }
+    out
+}
+pub fn zipped_chunks(n: u32) -> u64 {
+    let len = (n % 10) as usize * 3;
+    let mut rgb = vec![0u8; len];
+    let luma = vec![7u8; len / 3];
+    for (pix, v) in rgb.as_chunks_mut::<3>().0.iter_mut().zip(luma.iter()) {
+        pix[0] = *v; pix[1] = v.wrapping_add(1); pix[2] = v.wrapping_add(2);
+    }
+    let mut out = len as u64;
+    for x in rgb { out = out.wrapping_mul(31) + x as u64; }
+    out
+}
+pub fn exact_chunks(n: u32) -> u64 {
+    let len = (n % 17) as usize;
+    let width = (n % 4) as usize + 1;
+    let count = (n % 5) as usize;
+    let row = [9u8, 8, 7, 6];
+    let mut xs = vec![0u8; len];
+    for dst in xs.chunks_exact_mut(width).take(count) {
+        dst.copy_from_slice(&row[..width]);
+    }
+    let mut out = len as u64;
+    for x in xs { out = out.wrapping_mul(31) + x as u64; }
+    out
+}
+pub fn tuple_chunks(n: u32) -> u64 {
+    let len = (n % 17) as usize;
+    let mut xs = vec![0u8; len];
+    let (chunks, rest) = xs.as_chunks_mut::<4>();
+    for (x, dst) in chunks.iter_mut().enumerate() {
+        dst[0] = x as u8;
+        dst[3] = 9u8;
+    }
+    let done = chunks.len() * 4;
+    for (x, dst) in rest.iter_mut().enumerate() { *dst = (done + x) as u8; }
+    let mut out = len as u64;
+    for x in xs { out = out.wrapping_mul(31) + x as u64; }
+    out
+}
+pub fn range_iteration(n: u32) -> u64 {
+    let mut xs = [1u8, 2, 3, 4];
+    for v in xs[..3].iter_mut() { *v = v.wrapping_add((n % 20) as u8); }
+    xs[0] as u64 + xs[1] as u64 * 31 + xs[2] as u64 * 37 + xs[3] as u64 * 41
+}
+pub fn mutable_range_alias(n: u32) -> u64 {
+    let mut xs = [0u8; 16];
+    let end = if n % 2 == 0 { 16 } else { 12 };
+    let view = &mut xs[..end];
+    for x in view { *x = (n % 251) as u8; }
+    let mut out = 0u64;
+    for x in xs { out = out.wrapping_mul(31) + x as u64; }
+    out
+}
+pub fn get_mut_places(n: u32) -> u64 {
+    let mut xs = vec![1u8, 2, 3];
+    let i = (n % 3) as usize;
+    if let Some(v) = xs.get_mut(i) { *v = v.wrapping_add(1); }
+    *xs.get_mut((n % 3) as usize).unwrap() = xs[(n % 3) as usize].wrapping_add(2);
+    xs[0] as u64 + xs[1] as u64 * 31 + xs[2] as u64 * 37
+}
+fn apply_twice<F: FnMut(u8) -> u8>(mut f: F, x: u8) -> u8 {
+    f(x).wrapping_add(f(x))
+}
+pub fn fnmut_capture(n: u32) -> u64 {
+    let mut state = 1u8;
+    let result = apply_twice(|v| { state = state.wrapping_add(v); state }, (n % 20) as u8);
+    result as u64 + state as u64 * 31
+}
+""")
+        report, functions = self.translate(source, self.root / "port", "--verify", "--edges")
+        names = [
+            "fixed_chunks", "zipped_chunks", "exact_chunks", "tuple_chunks",
+            "range_iteration", "mutable_range_alias", "get_mut_places", "fnmut_capture",
+        ]
+        self.assertCountEqual(report["verified_symbols"], names)
+        for name in names:
+            self.assertIsNone(functions[name].get("todo"))
+        self.assertEqual(report["verified_samples"], 256)
+
+    def test_mutable_window_panics_match_rust(self):
+        source = self.root / "window_panics.rs"
+        source.write_text("""
+pub fn zero_width() -> u64 {
+    let mut xs = [1u8, 2];
+    for x in xs.chunks_exact_mut(0) { x[0] = 3; }
+    xs[0] as u64
+}
+pub fn missing_get() -> u64 {
+    let mut xs = vec![1u8, 2];
+    *xs.get_mut(7).unwrap() = 3;
+    xs[0] as u64
+}
+""")
+        port = self.root / "port"
+        self.translate(source, port)
+        (port / "panic_test.blood").write_text("""namespace baport
+test "zero chunk width" { let ignored = zero_width() }
+test "missing get_mut" { let ignored = missing_get() }
+""")
+        blood = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(blood.returncode, 0)
+        self.assertIn("failed=2", blood.stdout + blood.stderr)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + "\nfn main() { zero_width(); }\n")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
+        rust = subprocess.run([binary], capture_output=True, text=True)
+        self.assertNotEqual(rust.returncode, 0)
+        oracle.write_text(source.read_text() + "\nfn main() { missing_get(); }\n")
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
+        rust = subprocess.run([binary], capture_output=True, text=True)
+        self.assertNotEqual(rust.returncode, 0)
 
     def test_nested_and_empty_arrays_remain_todo(self):
         source = self.root / "unsupported.rs"

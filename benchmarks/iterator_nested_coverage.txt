@@ -43,3 +43,5 @@ exactly_one_err::ExactlyOneError::<I>::additional_len	exactly_one_err__ExactlyOn
 groupbylazy::GroupInner::<K, I, F>::drop_group	groupbylazy__GroupInner_K__I__F__drop_group
 lazy_buffer::LazyBuffer::<I>::len	lazy_buffer__LazyBuffer_I__len
 lazy_buffer::LazyBuffer::<I>::size_hint	lazy_buffer__LazyBuffer_I__size_hint
+<tuple_impl::Tuples<I, T> as std::iter::Iterator>::size_hint	tuple_impl__Tuples_I__T__size_hint
+<tuple_impl::TupleWindows<I, T> as std::iter::Iterator>::size_hint	tuple_impl__TupleWindows_I__T__size_hint

@@ -361,7 +361,7 @@ pub fn itertools_constructor_defaults() {
     println!("impl BaTrait_Itertools<(i32, i32)> for PairTestIter {{  }}");
     println!("impl BaTrait_tuple_impl_HomogeneousTuple for (i32, i32) {{  }}");
     println!(
-        "impl BaTrait_tuple_impl_TupleCollect<i32, [Option<i32>; 1]> for (i32, i32) {{ fn buffer_default() -> [Option<i32>; 1] {{ [Option<i32>.None] }} }}"
+        "impl BaTrait_tuple_impl_TupleCollect<i32, [Option<i32>; 1]> for (i32, i32) {{ fn buffer_default() -> [Option<i32>; 1] {{ [Option<i32>.None] }} fn buffer_len(arg0: [Option<i32>; 1]) -> u64 {{ if arg0[0].is_some() {{ 1u64 }} else {{ 0u64 }} }} fn num_items() -> u64 {{ 2u64 }} }}"
     );
     println!("impl BaTrait_std_hash_BuildHasher<u8> for TestHasher {{  }}");
     println!("test \"itertools constructor default methods\" {{");

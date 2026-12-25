@@ -82,7 +82,7 @@ test "direct generic function values" {
 """)
         subprocess.run(["blood", "test"], cwd=out, check=True)
 
-    def test_mutable_and_owned_closure_state_stays_todo(self):
+    def test_mutable_and_owned_closure_state(self):
         source = self.root / "limits.rs"
         source.write_text("""
 pub fn map_once<A, M, F>(x: A, f: F) -> M where F: FnOnce(A) -> M { f(x) }
@@ -102,11 +102,12 @@ pub fn result_question(x: u32) -> Result<u32, u32> {
     })
 }
 """)
-        report = self.translate(source, self.root / "limits_port")
+        report = self.translate(source, self.root / "limits_port", "--verify", "--edges")
         items = {item["rust"]: item for item in report["functions"]}
         self.assertIsNone(items["map_once"]["todo"])
-        self.assertTrue(items["stateful"]["todo"])
-        self.assertIn("unsupported closure capture", items["mutable_capture"]["todo"])
+        self.assertIsNone(items["stateful"]["todo"])
+        self.assertIsNone(items["mutable_capture"]["todo"])
+        self.assertIn("mutable_capture", report["verified_symbols"])
         self.assertIn("unsupported closure capture", items["owned_capture"]["todo"])
         self.assertIn("try operator in function closure", items["result_question"]["todo"])
 

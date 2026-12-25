@@ -19,23 +19,23 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Typed library inventory
 
-**The experimental driver generated 50.70% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,301 bodies (49.30%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
+**The experimental driver generated 51.39% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 3,255 bodies (48.61%) as TODOs, including callers of blocked functions. `regex` generated the private byte search, its helper, `Error::description` and the error `Display`.
 
 All ten partial packages passed `blood check`. The checker ignores TODO comments. **91,886 Rust/Blood comparisons passed on 1,873 functions across all ten partial Cargo packages.** In standalone files, 28 functions copied from TheAlgorithms/Rust, `serde_json` and `imageproc` passed 960 comparisons, six numeric exports from the [example](../examples/translate/typed.rs) passed 192 comparisons and four extracted `libm` helpers passed 256.
 
 | Library | Active bodies | Generated | Blocked | Generated share |
 | --- | ---: | ---: | ---: | ---: |
 | Rust | 1,337 | 744 | 593 | 55.65% |
-| imageproc | 504 | 196 | 308 | 38.89% |
-| itertools | 914 | 356 | 558 | 38.95% |
+| imageproc | 504 | 197 | 307 | 39.09% |
+| itertools | 914 | 364 | 550 | 39.82% |
 | itoa | 26 | 6 | 20 | 23.08% |
 | ryu | 40 | 28 | 12 | 70.00% |
 | regex | 311 | 29 | 282 | 9.32% |
-| log | 81 | 34 | 47 | 41.98% |
+| log | 81 | 36 | 45 | 44.44% |
 | json | 1,009 | 466 | 543 | 46.18% |
-| image | 1,441 | 518 | 923 | 35.95% |
+| image | 1,441 | 553 | 888 | 38.38% |
 | libm | 1,033 | 1,018 | 15 | 98.55% |
-| **Total** | **6,696** | **3,395** | **3,301** | **50.70%** |
+| **Total** | **6,696** | **3,441** | **3,255** | **51.39%** |
 
 The report lists 765 local specializations under `instances`. The driver emitted 268 of them and recorded a TODO for 497. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 

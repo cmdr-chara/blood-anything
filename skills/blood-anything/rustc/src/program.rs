@@ -179,9 +179,6 @@ fn callable<'tcx>(
     let (Some(inputs), Some(output)) = (inputs, output) else {
         return Ok(None);
     };
-    if kinds.contains(&ty::ClosureKind::FnMut) && !kinds.contains(&ty::ClosureKind::Fn) {
-        return Ok(None);
-    }
     let ty::Tuple(raw_inputs) = inputs.kind() else {
         return Ok(None);
     };
@@ -222,12 +219,62 @@ fn callable<'tcx>(
                 .blood(*ty)
                 .map(|ty| if *consume { format!("move {ty}") } else { ty })
         })
-        .collect::<Result<Vec<_>, _>>()?
-        .join(", ");
+        .collect::<Result<Vec<_>, _>>();
+    let output = types.blood(output);
+    let (inputs, output) = match (inputs, output) {
+        (Ok(inputs), Ok(output)) => (inputs.join(", "), output),
+        (Err(error), _) | (_, Err(error)) => {
+            if kinds.contains(&ty::ClosureKind::Fn) {
+                return Err(error);
+            }
+            return Ok(None);
+        }
+    };
     Ok(Some(Callable {
-        text: format!("({inputs}) -> {}", types.blood(output)?),
+        text: format!("({inputs}) -> {output}"),
         moves,
     }))
+}
+
+fn invokes_param<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> bool {
+    struct Scan<'a, 'tcx> {
+        tcx: TyCtxt<'tcx>,
+        check: &'a TypeckResults<'tcx>,
+        index: u32,
+        found: bool,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            if let hir::ExprKind::Call(fun, _) = expr.kind
+                && let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
+                && param.index == self.index
+            {
+                self.found = true;
+            }
+            if let hir::ExprKind::Closure(closure) = expr.kind {
+                let body = self.tcx.hir_body(closure.body);
+                let check = self.tcx.typeck_body(closure.body);
+                let mut nested = Scan {
+                    tcx: self.tcx,
+                    check,
+                    index: self.index,
+                    found: false,
+                };
+                hir::intravisit::Visitor::visit_expr(&mut nested, body.value);
+                self.found |= nested.found;
+            }
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+    let check = tcx.typeck_body(body.id());
+    let mut scan = Scan {
+        tcx,
+        check,
+        index,
+        found: false,
+    };
+    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+    scan.found
 }
 
 // An iterator parameter with a known item type is only consumed by the callee,
@@ -1158,15 +1205,22 @@ fn loan_projection<'tcx>(
     {
         return None;
     }
-    if sig.inputs().len() != 1 {
-        return None;
-    }
-    let input = sig.inputs()[0];
-    let ty::Ref(_, owner, hir::Mutability::Mut) = input.kind() else {
+    let output = sig.output();
+    let mutable_inputs = sig
+        .inputs()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, input)| {
+            if let ty::Ref(_, owner, hir::Mutability::Mut) = input.kind() {
+                Some((index, *owner))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    let [(input_index, owner)] = mutable_inputs[..] else {
         return None;
     };
-    let owner = *owner;
-    let output = sig.output();
     let (payload, optional) = if let Some(payload) = types.mutable_loan_payload(output) {
         (payload, false)
     } else if let ty::Adt(def, args) = output.kind()
@@ -1180,7 +1234,7 @@ fn loan_projection<'tcx>(
     };
     let body = tcx.hir_body_owned_by(key.id.expect_local());
     let check = tcx.typeck(body.id().hir_id.owner.def_id);
-    let [param] = body.params else {
+    let Some(param) = body.params.get(input_index) else {
         return None;
     };
     let PatKind::Binding(_, root, _, None) = param.pat.kind else {
@@ -1198,7 +1252,7 @@ fn loan_projection<'tcx>(
         hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
         if !scan.found && loan_path_local(check, tail) == Some(root) {
             return Some(LoanProjection {
-                input: 0,
+                input: input_index,
                 payload,
                 kind: LoanProjectionKind::Whole,
             });
@@ -1214,7 +1268,7 @@ fn loan_projection<'tcx>(
             return None;
         }
         return Some(LoanProjection {
-            input: 0,
+            input: input_index,
             payload,
             kind: LoanProjectionKind::Field(fields),
         });
@@ -1253,7 +1307,7 @@ fn loan_projection<'tcx>(
         return None;
     }
     Some(LoanProjection {
-        input: 0,
+        input: input_index,
         payload,
         kind: LoanProjectionKind::EnumVariant(variant?),
     })
@@ -1313,7 +1367,8 @@ impl<'tcx> Function<'tcx> {
             match param.kind {
                 ty::GenericParamDefKind::Type { .. } if key.args.is_some() => (),
                 ty::GenericParamDefKind::Type { .. }
-                    if let Some(callable) = callable(types, id, param)? =>
+                    if invokes_param(tcx, body, param.index)
+                        && let Some(callable) = callable(types, id, param)? =>
                 {
                     self.callables.insert(param.index, callable);
                 }
@@ -1575,7 +1630,12 @@ impl<'tcx> Function<'tcx> {
                 }
                 _ => types.signature_type(ty)?,
             };
-            if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+            let callable_mut_ref = matches!(
+                ty.kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut)
+                    if matches!(inner.kind(), ty::Param(param) if self.callables.contains_key(&param.index))
+            );
+            if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) && !callable_mut_ref {
                 self.effects.mutable.insert(index);
             } else if !ty.is_ref() {
                 let callable_input = matches!(ty.kind(), ty::Param(param) if self.callables.contains_key(&param.index));
@@ -3326,6 +3386,12 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
                     if operation.name == "clone_op" {
                         methods.push(format!(
                             "fn clone_op(arg0: {implementor}) -> {implementor} {{ arg0 }}"
+                        ));
+                        continue;
+                    }
+                    if operation.name == "clone_from" {
+                        methods.push(format!(
+                            "fn clone_from(mut arg0: {implementor}, arg1: {implementor}) -> () {{ arg0 = arg1 }}"
                         ));
                         continue;
                     }

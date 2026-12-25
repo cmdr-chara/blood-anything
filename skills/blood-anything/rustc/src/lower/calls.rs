@@ -647,11 +647,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("try operator in function closure".into());
         }
         for capture in self.tcx.closure_captures(closure.def_id) {
-            if !matches!(
-                capture.info.capture_kind,
-                ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)
-            ) || !self.program.types.cloneable_data(capture.place.base_ty)
-            {
+            if !capture.place.projections.is_empty() {
+                return Err("unsupported closure capture".into());
+            }
+            let supported = match capture.info.capture_kind {
+                ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable) => {
+                    self.program.types.cloneable_data(capture.place.base_ty)
+                }
+                ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable) => {
+                    capture.place.base_ty.is_primitive() && !wide_int(capture.place.base_ty)
+                }
+                _ => false,
+            };
+            if !supported {
                 return Err("unsupported closure capture".into());
             }
         }
@@ -1244,10 +1252,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             "?"
         };
-        Ok(format!(
-            "{name}{generic_suffix}({}){suffix}",
-            values.join(", ")
-        ))
+        let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
+        Ok(invocation)
     }
 
     // A std Range value cannot be represented in Blood, but a slice such as
@@ -3495,19 +3501,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Mirror the representability gate of the existing unwrap_or_else:
         // scalars and shared str pass by copy, anything else must be data
         // blood can clone without borrowed views.
-        let representable = |t: Ty<'tcx>| {
-            self.program.types.cloneable_data(t) || t.is_primitive() || t.is_str()
-        };
+        let representable =
+            |t: Ty<'tcx>| self.program.types.cloneable_data(t) || t.is_primitive() || t.is_str();
         let out_parts = result_parts(self.tcx, output);
         let output_parts_ok = match name {
-            "and_then" | "map" | "or_else" => out_parts
-                .is_some_and(|(o, er)| representable(o) && representable(er)),
+            "and_then" | "map" | "or_else" => {
+                out_parts.is_some_and(|(o, er)| representable(o) && representable(er))
+            }
             _ => representable(output),
         };
-        if !representable(ok_ty)
-            || !representable(err_ty)
-            || !output_parts_ok
-        {
+        if !representable(ok_ty) || !representable(err_ty) || !output_parts_ok {
             return Err("non-cloneable or borrowed Result combinator".into());
         }
         let n = e.hir_id.local_id.as_u32();
@@ -3553,10 +3556,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("Result combinator arity".into());
                 };
                 let name_d = self.unique_local(format!("baDefault{n}"));
-                lines.push(format!(
-                    "let {name_d}: {output_ty} = {}",
-                    self.expr(arg)?
-                ));
+                lines.push(format!("let {name_d}: {output_ty} = {}", self.expr(arg)?));
                 (payload.clone(), name_d)
             }
             "unwrap_or_else" => {
@@ -4238,7 +4238,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         &mut self,
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
-    ) -> Result<Option<(String, String, String)>, String> {
+    ) -> Result<Option<(String, String, String, Option<String>)>, String> {
         if !matches!(
             self.check.expr_ty(receiver).kind(),
             ty::Ref(_, _, hir::Mutability::Mut)
@@ -4333,10 +4333,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let loan_name = self.unique_local(format!("baLoan{}", receiver.hir_id.local_id.as_u32()));
         let payload = format!("({loan_name}[0]).clone()");
+        let direct_place = matches!(loan.kind, crate::program::LoanProjectionKind::Whole)
+            .then(|| owner_place.clone());
         let writeback = match &loan.kind {
-            crate::program::LoanProjectionKind::Whole => {
-                format!("{owner_place} = {payload}")
-            }
+            crate::program::LoanProjectionKind::Whole => String::new(),
             crate::program::LoanProjectionKind::Field(fields) => {
                 let mut place = owner_place;
                 for field in fields {
@@ -4349,7 +4349,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{owner_place} = .{variant}({payload})")
             }
         };
-        Ok(Some((loan_name, extraction_code, writeback)))
+        Ok(Some((loan_name, extraction_code, writeback, direct_place)))
     }
 
     pub(super) fn method(
@@ -4358,7 +4358,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
-        if let Some((loan_name, extraction, writeback)) =
+        if let Some((loan_name, extraction, writeback, direct_place)) =
             self.mutable_loan_receiver(receiver, args)?
         {
             let output = self.check.expr_ty(e);
@@ -4369,16 +4369,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.program.types.borrowed(output) || region_escape {
                 return Err("mutable loan escape".into());
             }
-            self.loan_receivers
-                .insert(receiver.hir_id, format!("{loan_name}[0]"));
+            let loan_place = direct_place.unwrap_or_else(|| format!("{loan_name}[0]"));
+            self.loan_receivers.insert(receiver.hir_id, loan_place);
             let result = self.method_inner(e, receiver, args);
             self.loan_receivers.remove(&receiver.hir_id);
             let result = result?;
-            return Ok(block(&[
-                format!("let {loan_name} = {extraction}"),
-                format!("defer {writeback}"),
-                result,
-            ]));
+            let mut lines = vec![format!("let {loan_name} = {extraction}")];
+            if !writeback.is_empty() {
+                lines.push(format!("defer {writeback}"));
+            }
+            lines.push(result);
+            return Ok(block(&lines));
         }
         self.method_inner(e, receiver, args)
     }
@@ -4396,6 +4397,65 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if matches!(name, "unwrap" | "expect")
+            && (name == "unwrap" && args.is_empty()
+                || name == "expect"
+                    && matches!(args, [message] if matches!(message.kind, E::Lit(..))))
+            && let E::MethodCall(_, owner_expr, [index], _) = receiver.kind
+            && let Some(get_mut) = self.check.type_dependent_def_id(receiver.hir_id)
+            && self.tcx.crate_name(get_mut.krate).as_str() == "core"
+            && self.tcx.item_name(get_mut).as_str() == "get_mut"
+        {
+            let receiver_ty = self.check.expr_ty(owner_expr).peel_refs();
+            let element = match receiver_ty.kind() {
+                ty::Array(element, _) | ty::Slice(element) => Some(*element),
+                ty::Adt(def, args)
+                    if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) =>
+                {
+                    Some(args.type_at(0))
+                }
+                _ => None,
+            };
+            let Some(element) = element else {
+                return Err("get_mut unwrap receiver".into());
+            };
+            if wide_int(element) || !self.program.types.cloneable_data(element) {
+                return Err("get_mut unwrap payload".into());
+            }
+            let mut setup = Vec::new();
+            let Some(owner) = self.exclusive_place(owner_expr, &mut setup)? else {
+                return Err("get_mut unwrap receiver place".into());
+            };
+            if !setup.is_empty() {
+                return Err("computed get_mut unwrap receiver".into());
+            }
+            return Ok(format!("{owner}[{}]", self.expr(index)?));
+        }
+        if name == "copy_from_slice"
+            && let [source_arg] = args
+            && let Some(chunk) = self.mutable_slice_chunk(receiver)
+        {
+            let n = e.hir_id.local_id.as_u32();
+            let copied = self.unique_local(format!("baCopySliceSrc{n}"));
+            let at = self.unique_local(format!("baCopySliceAt{n}"));
+            return Ok(block(&[
+                format!("let {copied} = {}", self.expr(source_arg)?),
+                format!("assert {copied}.len() == {}", chunk.width),
+                format!("let {at}: u64 = 0"),
+                format!(
+                    "while {at} < {} {}",
+                    chunk.width,
+                    block(&[
+                        format!(
+                            "{}[{} * {} + {at}] = {copied}[{at}]",
+                            chunk.source, chunk.at, chunk.width
+                        ),
+                        format!("{at} += 1"),
+                    ])
+                ),
+                "()".into(),
+            ]));
+        }
         if matches!(name, "push" | "push_back" | "push_front" | "insert")
             && !id.is_local()
             && args.iter().any(|arg| {
@@ -4406,6 +4466,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             })
         {
             return Err("stored mutable borrow".into());
+        }
+        if name == "swap"
+            && let [left, right] = args
+            && self.mutable_array_chunk_local(receiver).is_some()
+        {
+            let first = self
+                .mutable_array_chunk_place(receiver, left)?
+                .ok_or("mutable array chunk swap")?;
+            let second = self
+                .mutable_array_chunk_place(receiver, right)?
+                .ok_or("mutable array chunk swap")?;
+            if first == second {
+                return Ok("()".into());
+            }
+            let n = e.hir_id.local_id.as_u32();
+            let a = self.unique_local(format!("baSwapA{n}"));
+            let b = self.unique_local(format!("baSwapB{n}"));
+            return Ok(block(&[
+                format!("let {a} = {first}"),
+                format!("let {b} = {second}"),
+                format!("{first} = {b}"),
+                format!("{second} = {a}"),
+                "()".into(),
+            ]));
         }
         // <[T; N]>::as_slice views the array as a slice: the annotated
         // binding performs blood's array-to-slice coercion once.
@@ -4428,6 +4512,32 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.materialize_array_chunks(key, receiver.hir_id);
         }
         if args.is_empty() && matches!(name, "len" | "is_empty") {
+            if let Some(chunk) = self.mutable_slice_chunk(receiver) {
+                return Ok(if name == "len" {
+                    chunk.width
+                } else {
+                    format!("{} == 0", chunk.width)
+                });
+            }
+            if let Some(view) = self.mutable_array_view(receiver) {
+                let len = format!("({}).len() / {}", view.source, view.width);
+                return Ok(if name == "len" {
+                    len
+                } else {
+                    format!("{len} == 0")
+                });
+            }
+            if let Some(view) = self.mutable_tail_view(receiver) {
+                let len = format!(
+                    "({}).len() - (({}).len() / {}) * {}",
+                    view.source, view.source, view.width, view.width
+                );
+                return Ok(if name == "len" {
+                    len
+                } else {
+                    format!("{len} == 0")
+                });
+            }
             if let Some((_, view)) = self.array_chunks_local(receiver) {
                 return Ok(if name == "len" {
                     view.len
@@ -5201,7 +5311,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let result_adt = result_parts(tcx, ty).is_some();
         if result_adt
-            && matches!(name, "and_then" | "map" | "or_else" | "unwrap_or" | "unwrap_or_else")
+            && matches!(
+                name,
+                "and_then" | "map" | "or_else" | "unwrap_or" | "unwrap_or_else"
+            )
             && !args.is_empty()
             && tcx.trait_of_assoc(id).is_none()
             && tcx.crate_name(id.krate).as_str() == "core"
@@ -6216,7 +6329,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut lines = Vec::new();
             // A subslice destination evaluates its bounds and panics before
             // the source argument, so the destination is resolved first.
-            let subslice = self.subslice_dest(receiver, &mut lines)?;
+            let alias_subslice = self
+                .mutable_range_alias(receiver)
+                .map(|alias| (alias.base, alias.start, alias.end));
+            let subslice = if alias_subslice.is_some() {
+                alias_subslice
+            } else {
+                self.subslice_dest(receiver, &mut lines)?
+            };
             let place = if subslice.is_none() {
                 match self.exclusive_place(receiver, &mut lines)? {
                     Some(place) => Some(place),

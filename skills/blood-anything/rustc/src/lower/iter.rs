@@ -1716,6 +1716,57 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
+        if let ("for_each", [callback]) = (name, args)
+            && let Some((base, width, _)) = self.direct_mutable_array_chunks_parts(recv)
+        {
+            let mut place_setup = Vec::new();
+            let Some(source_place) = self.exclusive_place(base, &mut place_setup)? else {
+                return Err("mutable array chunks place".into());
+            };
+            if !place_setup.is_empty() || self.contains_partial_slice(base) {
+                return Err("computed mutable array chunks place".into());
+            }
+            let callback_expr = match callback.kind {
+                E::Path(ref path)
+                    if let Res::Local(path_key) = self.check.qpath_res(path, callback.hir_id)
+                        && let Some(&local) = self.local_closures.get(&path_key) =>
+                {
+                    local
+                }
+                _ => callback,
+            };
+            let E::Closure(closure) = callback_expr.kind else {
+                return Err("mutable array chunk callback".into());
+            };
+            let body = self.tcx.hir_body(closure.body);
+            if body.params.len() != 1 {
+                return Err("mutable array chunk callback".into());
+            }
+            let PatKind::Binding(_, key, _, None) = body.params[0].pat.kind else {
+                return Err("mutable array chunk callback".into());
+            };
+            if !matches!(
+                self.check.instantiate(self.check.node_type(key)).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            ) {
+                return Err("mutable array chunk callback".into());
+            }
+            self.mutable_array_chunks.insert(
+                key,
+                crate::lower::MutableArrayChunk {
+                    source: source_place.clone(),
+                    width,
+                    at: binder.clone(),
+                },
+            );
+            let lowered = self.closure(callback, &[&binder], &mut setup);
+            self.mutable_array_chunks.remove(&key);
+            steps.push(lowered?);
+            let len = self.unique_local(format!("baMutChunksLen{n}"));
+            setup.push(format!("let {len}: u64 = {source_place}.len() / {width}"));
+            setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         let before_args =
             matches!(name, "fold" | "rposition" | "nth") || self.captures_by_value(args);
         let (source, indexable) =
@@ -1957,6 +2008,394 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
+        // A mutable subslice alias iterates as an indexed write-through
+        // scan of its owner. Blood does not accept a ranged slice itself as
+        // a mutable iteration place.
+        let alias_source = match source.kind {
+            E::MethodCall(segment, receiver, [], _)
+                if segment.ident.as_str() == "iter_mut"
+                    && self
+                        .check
+                        .type_dependent_def_id(source.hir_id)
+                        .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core") =>
+            {
+                receiver
+            }
+            _ => source,
+        };
+        if matches!(alias_source.kind, E::Path(_))
+            && let Some(alias) = self.mutable_range_alias(alias_source)
+        {
+            let suffix = head.hir_id.local_id.as_u32();
+            let total = self.unique_local(format!("baAliasIterLen{suffix}"));
+            let at = self.unique_local(format!("baAliasIterAt{suffix}"));
+            let current = self.unique_local(format!("baAliasIterIndex{suffix}"));
+            setup.push(format!(
+                "let {total}: u64 = {} - {}",
+                alias.end, alias.start
+            ));
+            setup.push(format!("let {at}: u64 = 0"));
+            steps.push(format!("let {current}: u64 = {at}"));
+            steps.push(format!("{at} = {at} + 1"));
+            let PatKind::Binding(_, key, _, None) = field.pat.kind else {
+                return Err("mutable alias iteration binding".into());
+            };
+            if !matches!(
+                self.check.instantiate(self.check.node_type(key)).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            ) {
+                return Err("mutable alias iteration binding".into());
+            }
+            let access = if alias.start == "0u64" {
+                format!("{}[{current}]", alias.base)
+            } else {
+                format!("{}[{} + {current}]", alias.base, alias.start)
+            };
+            let old = self.bindings.insert(key, access);
+            let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+            if let Some(old) = old {
+                self.bindings.insert(key, old);
+            } else {
+                self.bindings.remove(&key);
+            }
+            steps.push(lowered?);
+            setup.push(format!("while {at} < {total} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
+        // `for x in owner[a..b].iter_mut()` is an indexed write-through scan
+        // of the original owner. Bounds are evaluated and checked once at
+        // iterator construction, matching slice indexing panic behavior.
+        if let E::MethodCall(_, receiver, [], _) = source.kind
+            && let Some(id) = self.check.type_dependent_def_id(source.hir_id)
+            && self.tcx.item_name(id).as_str() == "iter_mut"
+            && self.tcx.crate_name(id.krate).as_str() == "core"
+        {
+            let mut range_setup = Vec::new();
+            if let Some((base_place, start, end)) =
+                self.subslice_dest(receiver, &mut range_setup)?
+            {
+                setup.extend(range_setup);
+                let suffix = head.hir_id.local_id.as_u32();
+                let total = self.unique_local(format!("baRangeIterLen{suffix}"));
+                let at = self.unique_local(format!("baRangeIterAt{suffix}"));
+                let current = self.unique_local(format!("baRangeIterIndex{suffix}"));
+                setup.push(format!("let {total}: u64 = {end} - {start}"));
+                setup.push(format!("let {at}: u64 = 0"));
+                steps.push(format!("let {current}: u64 = {at}"));
+                steps.push(format!("{at} = {at} + 1"));
+                let PatKind::Binding(_, key, _, None) = field.pat.kind else {
+                    return Err("mutable range iteration binding".into());
+                };
+                if !matches!(
+                    self.check.instantiate(self.check.node_type(key)).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) {
+                    return Err("mutable range iteration binding".into());
+                }
+                let access = if start == "0u64" {
+                    format!("{base_place}[{current}]")
+                } else {
+                    format!("{base_place}[{start} + {current}]")
+                };
+                let old = self.bindings.insert(key, access);
+                let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+                if let Some(old) = old {
+                    self.bindings.insert(key, old);
+                } else {
+                    self.bindings.remove(&key);
+                }
+                steps.push(lowered?);
+                setup.push(format!("while {at} < {total} {}", block(&steps)));
+                return Ok(block(&setup));
+            }
+        }
+        // Iterators over the two symbolic halves produced by destructuring
+        // as_chunks_mut. They are disjoint write-through windows over one
+        // owner; iteration positions are computed rather than materialized.
+        let mut symbolic_iter = source;
+        let mut symbolic_enumerate = false;
+        if let E::MethodCall(_, inner, [], _) = symbolic_iter.kind
+            && let Some(id) = self.check.type_dependent_def_id(symbolic_iter.hir_id)
+            && self.tcx.item_name(id).as_str() == "enumerate"
+        {
+            symbolic_enumerate = true;
+            symbolic_iter = inner;
+        }
+        if let E::MethodCall(_, receiver, [], _) = symbolic_iter.kind
+            && let Some(id) = self.check.type_dependent_def_id(symbolic_iter.hir_id)
+            && self.tcx.item_name(id).as_str() == "iter_mut"
+            && self.tcx.crate_name(id.krate).as_str() == "core"
+        {
+            let array_view = self.mutable_array_view(receiver);
+            let tail_view = self.mutable_tail_view(receiver);
+            if array_view.is_some() || tail_view.is_some() {
+                let view = array_view.clone().or(tail_view.clone()).unwrap();
+                let suffix = head.hir_id.local_id.as_u32();
+                let total = self.unique_local(format!("baMutViewLen{suffix}"));
+                let at = self.unique_local(format!("baMutViewAt{suffix}"));
+                let current = self.unique_local(format!("baMutViewIndex{suffix}"));
+                let width = view.width;
+                if array_view.is_some() {
+                    setup.push(format!(
+                        "let {total}: u64 = {}.len() / {width}",
+                        view.source
+                    ));
+                } else {
+                    setup.push(format!(
+                        "let {total}: u64 = {}.len() - ({}.len() / {width}) * {width}",
+                        view.source, view.source
+                    ));
+                }
+                setup.push(format!("let {at}: u64 = 0"));
+                steps.push(format!("let {current}: u64 = {at}"));
+                steps.push(format!("{at} = {at} + 1"));
+                let (index_pat, item_pat) = if symbolic_enumerate {
+                    let PatKind::Tuple([index_pat, item_pat], dots) = field.pat.kind else {
+                        return Err("mutable view pattern".into());
+                    };
+                    if dots.as_opt_usize().is_some() {
+                        return Err("mutable view pattern".into());
+                    }
+                    (Some(index_pat), item_pat)
+                } else {
+                    (None, field.pat)
+                };
+                if let Some(index_pat) = index_pat {
+                    self.bind_pattern(index_pat, &current, &mut steps)?;
+                }
+                let PatKind::Binding(_, key, _, None) = item_pat.kind else {
+                    return Err("mutable view binding".into());
+                };
+                if !matches!(
+                    self.check.instantiate(self.check.node_type(key)).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) {
+                    return Err("mutable view binding".into());
+                }
+                let mut old_binding = None;
+                if let Some(view) = array_view {
+                    self.mutable_array_chunks.insert(
+                        key,
+                        crate::lower::MutableArrayChunk {
+                            source: view.source,
+                            width,
+                            at: current.clone(),
+                        },
+                    );
+                } else if let Some(view) = tail_view {
+                    let access = format!(
+                        "{}[({}.len() / {width}) * {width} + {current}]",
+                        view.source, view.source
+                    );
+                    old_binding = Some(self.bindings.insert(key, access));
+                }
+                let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+                self.mutable_array_chunks.remove(&key);
+                if let Some(old) = old_binding {
+                    if let Some(old) = old {
+                        self.bindings.insert(key, old);
+                    } else {
+                        self.bindings.remove(&key);
+                    }
+                }
+                steps.push(lowered?);
+                setup.push(format!("while {at} < {total} {}", block(&steps)));
+                return Ok(block(&setup));
+            }
+        }
+        // Mutable runtime-width chunks are not values in Blood. Keep the
+        // binding as a symbolic write-through window and implement the slice
+        // operations that can be expressed indexwise on the original owner.
+        let mut exact_chunks_source = source;
+        let mut enumerated_chunks = false;
+        if let E::MethodCall(_, inner, [], _) = exact_chunks_source.kind
+            && let Some(id) = self.check.type_dependent_def_id(exact_chunks_source.hir_id)
+            && self.tcx.item_name(id).as_str() == "enumerate"
+        {
+            enumerated_chunks = true;
+            exact_chunks_source = inner;
+        }
+        let mut chunk_take = None;
+        if let E::MethodCall(_, inner, [limit], _) = exact_chunks_source.kind
+            && let Some(id) = self.check.type_dependent_def_id(exact_chunks_source.hir_id)
+            && self.tcx.item_name(id).as_str() == "take"
+        {
+            chunk_take = Some(limit);
+            exact_chunks_source = inner;
+        }
+        if let E::MethodCall(_, base, [width], _) = exact_chunks_source.kind
+            && let Some(id) = self.check.type_dependent_def_id(exact_chunks_source.hir_id)
+            && self.tcx.item_name(id).as_str() == "chunks_exact_mut"
+            && self.tcx.crate_name(id.krate).as_str() == "core"
+        {
+            let receiver_ty = self.check.expr_ty(base).peel_refs();
+            let element = match receiver_ty.kind() {
+                ty::Slice(element) | ty::Array(element, _) => Some(*element),
+                ty::Adt(def, args)
+                    if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) =>
+                {
+                    Some(args.type_at(0))
+                }
+                _ => None,
+            };
+            let Some(element) = element else {
+                return Err("mutable exact chunks receiver".into());
+            };
+            if !(element.is_numeric() && !wide_int(element)
+                || element.is_bool()
+                || element.is_char())
+            {
+                return Err("mutable exact chunks payload".into());
+            }
+            let mut place_setup = Vec::new();
+            let Some(source_place) = self.exclusive_place(base, &mut place_setup)? else {
+                return Err("mutable exact chunks place".into());
+            };
+            if !place_setup.is_empty() || self.contains_partial_slice(base) {
+                return Err("computed mutable exact chunks place".into());
+            }
+            let suffix = head.hir_id.local_id.as_u32();
+            let width_name = self.unique_local(format!("baChunkWidth{suffix}"));
+            let total = self.unique_local(format!("baExactChunksLen{suffix}"));
+            let at = self.unique_local(format!("baExactChunksAt{suffix}"));
+            let current = self.unique_local(format!("baExactChunkIndex{suffix}"));
+            setup.push(format!("let {width_name}: u64 = {}", self.expr(width)?));
+            setup.push(format!("assert {width_name} > 0"));
+            setup.push(format!(
+                "let {total}: u64 = {source_place}.len() / {width_name}"
+            ));
+            if let Some(limit) = chunk_take {
+                let taken = self.unique_local(format!("baExactChunksTake{suffix}"));
+                setup.push(format!("let {taken}: u64 = {}", self.expr(limit)?));
+                setup.push(format!(
+                    "{total} = if {taken} < {total} {{ {taken} }} else {{ {total} }}"
+                ));
+            }
+            setup.push(format!("let {at}: u64 = 0"));
+            steps.push(format!("let {current}: u64 = {at}"));
+            steps.push(format!("{at} = {at} + 1"));
+
+            let (index_pat, chunk_pat) = if enumerated_chunks {
+                let PatKind::Tuple([index_pat, chunk_pat], dots) = field.pat.kind else {
+                    return Err("mutable exact chunks pattern".into());
+                };
+                if dots.as_opt_usize().is_some() {
+                    return Err("mutable exact chunks pattern".into());
+                }
+                (Some(index_pat), chunk_pat)
+            } else {
+                (None, field.pat)
+            };
+            let PatKind::Binding(_, key, _, None) = chunk_pat.kind else {
+                return Err("mutable exact chunks binding".into());
+            };
+            if !matches!(
+                self.check.instantiate(self.check.node_type(key)).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            ) {
+                return Err("mutable exact chunks binding".into());
+            }
+            if let Some(index_pat) = index_pat {
+                self.bind_pattern(index_pat, &current, &mut steps)?;
+            }
+            self.mutable_slice_chunks.insert(
+                key,
+                crate::lower::MutableSliceChunk {
+                    source: source_place.clone(),
+                    width: width_name.clone(),
+                    at: current.clone(),
+                },
+            );
+            let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+            self.mutable_slice_chunks.remove(&key);
+            steps.push(lowered?);
+            setup.push(format!("while {at} < {total} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
+        // Destructured mutable chunks bind scalar write-through places in the
+        // original slice; a chunk bound to one name is handled below. The
+        // loop captures the iteration index before
+        // advancing so `continue` still moves to the next chunk exactly once.
+        let mut mutable_chunk_source = source;
+        if let E::MethodCall(_, inner, [], _) = source.kind
+            && let Some(iter_id) = self.check.type_dependent_def_id(source.hir_id)
+            && self.tcx.item_name(iter_id).as_str() == "iter_mut"
+            && self.tcx.crate_name(iter_id.krate).as_str() == "core"
+        {
+            mutable_chunk_source = inner;
+        }
+        if matches!(field.pat.kind, PatKind::Slice(..))
+            && let E::Field(as_chunks, index) = mutable_chunk_source.kind
+            && index.as_str() == "0"
+            && let E::MethodCall(_, base, [], _) = as_chunks.kind
+            && let Some(id) = self.check.type_dependent_def_id(as_chunks.hir_id)
+            && self.tcx.item_name(id).as_str() == "as_chunks_mut"
+            && self.tcx.crate_name(id.krate).as_str() == "core"
+            && let ty::Slice(item) = self.check.expr_ty(mutable_chunk_source).peel_refs().kind()
+            && let ty::Array(elem, len) = item.kind()
+            && (elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char())
+            && let Some(count) = crate::types::array_len(self.tcx, *len)
+            && count <= 64
+        {
+            let mut place_setup = Vec::new();
+            let Some(source_place) = self.exclusive_place(base, &mut place_setup)? else {
+                return Err("mutable array chunks place".into());
+            };
+            if !place_setup.is_empty() || self.contains_partial_slice(base) {
+                return Err("computed mutable array chunks place".into());
+            }
+            let suffix = head.hir_id.local_id.as_u32();
+            let total = self.unique_local(format!("baMutChunksLen{suffix}"));
+            let at = self.unique_local(format!("baMutChunksAt{suffix}"));
+            let current = self.unique_local(format!("baMutChunkIndex{suffix}"));
+            setup.push(format!("let {total}: u64 = {source_place}.len() / {count}"));
+            setup.push(format!("let {at}: u64 = 0"));
+            steps.push(format!("let {current}: u64 = {at}"));
+            steps.push(format!("{at} = {at} + 1"));
+
+            let mut saved_bindings = Vec::new();
+            let mut bound = false;
+            match field.pat.kind {
+                PatKind::Slice(elements, None, [])
+                    if u64::try_from(elements.len()).ok() == Some(count)
+                        && elements.iter().all(|element| {
+                            matches!(element.kind, PatKind::Binding(_, key, _, None)
+                            if matches!(
+                                self.check.instantiate(self.check.node_type(key)).kind(),
+                                ty::Ref(_, _, hir::Mutability::Mut)
+                            ))
+                        }) =>
+                {
+                    for (offset, element) in elements.iter().enumerate() {
+                        let PatKind::Binding(_, key, _, None) = element.kind else {
+                            unreachable!()
+                        };
+                        let access = if offset == 0 {
+                            format!("{source_place}[{current} * {count}]")
+                        } else {
+                            format!("{source_place}[{current} * {count} + {offset}]")
+                        };
+                        saved_bindings.push((key, self.bindings.insert(key, access)));
+                    }
+                    bound = true;
+                }
+                _ => {}
+            }
+            if !bound {
+                return Err("mutable array chunk pattern".into());
+            }
+            let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+            for (key, old) in saved_bindings {
+                if let Some(old) = old {
+                    self.bindings.insert(key, old);
+                } else {
+                    self.bindings.remove(&key);
+                }
+            }
+            steps.push(lowered?);
+            setup.push(format!("while {at} < {total} {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         // for chunk in base.as_chunks::<N>().0 iterates the floor(len/N)
         // leading arrays. The chunk is copied elementwise in order before
         // the body, exactly the read a shared reference would observe; the
@@ -2013,7 +2452,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 && self.tcx.trait_of_assoc(id).is_none()
                         });
                 if iterated {
-                    let E::Field(field, _) = inner.kind else { unreachable!() };
+                    let E::Field(field, _) = inner.kind else {
+                        unreachable!()
+                    };
                     Some((inner, field))
                 } else {
                     None
@@ -2214,6 +2655,130 @@ impl<'tcx> Lower<'_, 'tcx> {
             steps.push(self.expr(some.body)?);
             setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
             return Ok(block(&setup));
+        }
+        // zip with one mutable fixed-size-chunk side. The mutable target is
+        // not materialized: element writes go straight to the original slice
+        // at the zip ordinal, while the other side must be an indexed source
+        // without per-item adapter work.
+        let mut zip_source = source;
+        let mut zip_take = None;
+        if let E::MethodCall(_, inner, [limit], _) = source.kind
+            && let Some(take_id) = self.check.type_dependent_def_id(source.hir_id)
+            && self.tcx.item_name(take_id).as_str() == "take"
+            && self
+                .tcx
+                .trait_of_assoc(take_id)
+                .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
+            && matches!(limit.kind, E::Lit(_) | E::Path(_))
+            && self.repeatable_index(limit)
+            && matches!(inner.kind, E::MethodCall(..))
+        {
+            zip_source = inner;
+            zip_take = Some(limit);
+        }
+        if let E::MethodCall(zip, left, [right], _) = zip_source.kind
+            && zip.ident.name.as_str() == "zip"
+            && self
+                .check
+                .type_dependent_def_id(zip_source.hir_id)
+                .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
+            && let PatKind::Tuple([first, second], dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+        {
+            let lazy = |expr: &'tcx Expr<'tcx>| {
+                if let E::Path(ref path) = expr.kind
+                    && let Res::Local(key) = self.check.qpath_res(path, expr.hir_id)
+                {
+                    return self
+                        .lazy_iterators
+                        .get(&key)
+                        .copied()
+                        .map(|init| (key, init));
+                }
+                None
+            };
+            let left_lazy = lazy(left);
+            let right_lazy = lazy(right);
+            let left_expr = left_lazy.map_or(left, |(_, init)| init);
+            let right_expr = right_lazy.map_or(right, |(_, init)| init);
+            let left_chunks = self.direct_mutable_array_chunks_parts(left_expr);
+            let right_chunks = self.direct_mutable_array_chunks_parts(right_expr);
+            if left_chunks.is_some() != right_chunks.is_some() {
+                let mutable_left = left_chunks.is_some();
+                if let Some((lazy_key, _)) = if mutable_left { left_lazy } else { right_lazy } {
+                    self.lazy_iterators.remove(&lazy_key);
+                }
+                let (base, width, _) = left_chunks.or(right_chunks).unwrap();
+                let mutable_pat = if mutable_left { first } else { second };
+                let other_pat = if mutable_left { second } else { first };
+                let other = if mutable_left { right } else { left };
+                let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = mutable_pat.kind
+                else {
+                    return Err("mutable array chunk zip pattern".into());
+                };
+                if !matches!(
+                    self.check.instantiate(self.check.node_type(key)).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) {
+                    return Err("mutable array chunk zip pattern".into());
+                }
+                let mut place_setup = Vec::new();
+                let Some(source_place) = self.exclusive_place(base, &mut place_setup)? else {
+                    return Err("mutable array chunks place".into());
+                };
+                if !place_setup.is_empty() || self.contains_partial_slice(base) {
+                    return Err("computed mutable array chunks place".into());
+                }
+                let mut other_steps = Vec::new();
+                let (other_source, indexable) =
+                    self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
+                self.seal_positions(&other_source, &mut other_steps);
+                let positional_other = !other_steps.is_empty() && other_source.starts_with("0..");
+                if !(indexable || positional_other)
+                    || (!other_steps.is_empty() && !positional_other)
+                {
+                    return Err("zip iterable".into());
+                }
+                steps.extend(other_steps);
+                let other_value = if positional_other {
+                    item.clone()
+                } else {
+                    format!("{other_source}[{binder}]")
+                };
+                self.mutable_array_chunks.insert(
+                    key,
+                    crate::lower::MutableArrayChunk {
+                        source: source_place.clone(),
+                        width,
+                        at: binder.clone(),
+                    },
+                );
+                self.bind_pattern(other_pat, &other_value, &mut steps)?;
+                let lowered = self.labeled(head.hir_id, false, |this| this.expr(some.body));
+                self.mutable_array_chunks.remove(&key);
+                steps.push(lowered?);
+                let chunk_len =
+                    self.unique_local(format!("baZipChunksLen{}", source.hir_id.local_id.as_u32()));
+                let len = self.unique_local(format!("baZipLen{}", source.hir_id.local_id.as_u32()));
+                setup.push(format!(
+                    "let {chunk_len}: u64 = {source_place}.len() / {width}"
+                ));
+                let other_len = other_source
+                    .strip_prefix("0..")
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("{other_source}.len()"));
+                if let Some(limit) = zip_take {
+                    let limit = self.expr(limit)?;
+                    setup.push(format!(
+                        "let {len} = if {chunk_len} < {other_len} {{ {chunk_len} }} else {{ {other_len} }}"
+                    ));
+                    setup.push(format!("if {limit} < {len} {{ {len} = {limit} }}"));
+                } else {
+                    setup.push(format!("let {len} = if {chunk_len} < {other_len} {{ {chunk_len} }} else {{ {other_len} }}"));
+                }
+                setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+                return Ok(block(&setup));
+            }
         }
         if let E::MethodCall(zip, left, [right], _) = source.kind
             && zip.ident.name.as_str() == "zip"

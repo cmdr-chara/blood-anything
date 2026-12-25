@@ -1187,7 +1187,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         }
         let output_self = self_type_token(&result);
-        if projection.is_none() && !input_self && !output_self {
+        let explicit_static_implementor = implementor.and_then(|implementor| {
+            if let ty::Param(param) = implementor.kind() {
+                self.program.functions[&self.key]
+                    .traits
+                    .contains(&(owner, param.index))
+                    .then(|| type_param_name(param.name, param.index))
+            } else if !implementor.has_non_region_param() {
+                self.program.types.signature_type(implementor).ok()
+            } else {
+                None
+            }
+        });
+        if projection.is_none()
+            && !input_self
+            && !output_self
+            && explicit_static_implementor.is_none()
+        {
             return Err("uninferable static trait operation".into());
         }
         // One type can implement an operator for several operands.
@@ -1284,33 +1300,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             concrete_witness: implementor
                 .is_some_and(|implementor| !implementor.has_non_region_param()),
         });
-        let static_implementor = if !input_self && output_self {
-            let output_ty = self.check.expr_ty(e).peel_refs();
-            if let Some(ty::Param(param)) = implementor.map(|ty| ty.kind())
-                && self.program.functions[&self.key]
-                    .traits
-                    .contains(&(owner, param.index))
-            {
-                Some(type_param_name(param.name, param.index))
-            } else {
-                match output_ty.kind() {
-                    ty::Param(param)
-                        if self.program.functions[&self.key]
-                            .traits
-                            .contains(&(owner, param.index)) =>
-                    {
-                        Some(type_param_name(param.name, param.index))
+        let static_implementor =
+            if !input_self && (output_self || explicit_static_implementor.is_some()) {
+                if explicit_static_implementor.is_some() {
+                    explicit_static_implementor
+                } else {
+                    let output_ty = self.check.expr_ty(e).peel_refs();
+                    match output_ty.kind() {
+                        ty::Param(param)
+                            if self.program.functions[&self.key]
+                                .traits
+                                .contains(&(owner, param.index)) =>
+                        {
+                            Some(type_param_name(param.name, param.index))
+                        }
+                        ty::Param(_) => return Err("uninferable static trait operation".into()),
+                        _ if !output_ty.has_non_region_param() => {
+                            Some(self.program.types.signature_type(output_ty)?)
+                        }
+                        _ => return Err("uninferable static trait operation".into()),
                     }
-                    ty::Param(_) => return Err("uninferable static trait operation".into()),
-                    _ if !output_ty.has_non_region_param() => {
-                        Some(self.program.types.signature_type(output_ty)?)
-                    }
-                    _ => return Err("uninferable static trait operation".into()),
                 }
-            }
-        } else {
-            None
-        };
+            } else {
+                None
+            };
         let compound_rhs = if compound_assign && args.len() == 2 {
             let rhs = self.unique_local(format!("baCompound{}", e.hir_id.local_id.as_u32()));
             values[1] = if values[1].starts_with("move ") {

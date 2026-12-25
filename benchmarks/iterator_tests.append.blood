@@ -1567,6 +1567,10 @@ impl baport.BaTrait_tuple_impl_TupleCollect<i32, [Option<i32>; 1]> for (i32, i32
     fn buffer_default() -> [Option<i32>; 1] {
         baport.BaTrait_std_default_Default.default<[Option<i32>; 1]>()
     }
+    fn buffer_len(arg0: [Option<i32>; 1]) -> u64 {
+        if arg0[0].is_some() { 1u64 } else { 0u64 }
+    }
+    fn num_items() -> u64 { 2u64 }
 }
 
 test "nested fuse interleave really iterates elements" {
@@ -1667,6 +1671,10 @@ test "nested constructors store their inputs" {
     let tuples_method = baport.tuples_2<i32, ScalarProbe, i32, [Option<i32>; 1], (i32, i32)>(move scalar_probe(10))
     assert tuples_method.iter.iter.is_some()
     assert tuples_method.buf.len() == 1
+    assert baport.tuple_impl__Tuples_I__T__size_hint<i32, ScalarProbe, i32, [Option<i32>; 1], (i32, i32)>(tuples) == (2u64, Option<u64>.Some(2u64))
+
+    let windows = baport.tuple_windows<ScalarProbe, (i32, i32)>(move scalar_probe(10))
+    assert baport.tuple_impl__TupleWindows_I__T__size_hint<i32, ScalarProbe, i32, [Option<i32>; 1], (i32, i32)>(windows) == (3u64, Option<u64>.Some(3u64))
 
     let circular = baport.circular_tuple_windows<i32, ScalarProbe, (i32, i32)>(move scalar_probe(10))
     assert circular.len == 4
@@ -1753,4 +1761,30 @@ test "multipeek and peek nth" {
     assert baport.peek_nth__PeekNth_I__size_hint<i32, ScalarProbe>(nth) == (4u64, Option<u64>.Some(4u64))
     let ahead = baport.PeekNth<ScalarProbe, i32> { iter: baport.Ext_std__iter__Fuse<ScalarProbe> { iter: Option<ScalarProbe>.Some(source) }, buf: [10, 11] }
     assert baport.peek_nth__PeekNth_I__size_hint<i32, ScalarProbe>(ahead) == (4u64, Option<u64>.Some(4u64))
+}
+
+test "mutable closure trait bodies" {
+    let calls: u8 = 0
+    assert F_dedup_pair<u8>({ (a, b) -> bool => { calls += 1; a < b } }, 1u8, 2u8)
+    assert calls == 1u8
+    assert F_kmerge_pred<u8>({ (a, b) -> bool => { calls += 1; a < b } }, 3u8, 2u8) == false
+    assert calls == 2u8
+    assert F_generate<u8>({ () -> u8 => { calls += 1; 7u8 } }) == 7u8
+    assert calls == 3u8
+    let merged = F_merge<u8>({ (a, b) -> bool => { calls += 1; a < b } }, 1u8, 2u8)
+    assert merged.0.is_some() && merged.1 == 1u8
+    assert calls == 4u8
+}
+
+test "mutable closure sift and tree inner bodies" {
+    let comparisons: u8 = 0
+    let xs = [5u8, 1u8, 4u8, 2u8, 3u8]
+    sift_down<u8>(mut xs, 0u64, { (a, b) -> bool => { comparisons += 1; a < b } })
+    assert xs == [1u8, 2u8, 4u8, 5u8, 3u8]
+    assert comparisons > 0u8
+    let it = scalar_probe(3)
+    match inner0<i32, ScalarProbe>(mut it, { (move a, move b) -> i32 => a * 10 + b }) {
+        .Ok(v) => assert v == 34,
+        .Err(_) => assert false
+    }
 }
