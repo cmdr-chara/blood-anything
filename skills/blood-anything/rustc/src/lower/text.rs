@@ -2,9 +2,9 @@ use super::*;
 use crate::helpers::char_predicate;
 use calls::{ascii_predicate, ascii_ranges};
 
-pub(super) struct CharCursor {
-    text: String,
-    index: String,
+pub(super) enum CharCursor {
+    CharIndices { text: String, index: String },
+    Utf16 { units: String, index: String },
 }
 
 // The suffix scan and eager split may visit additional scalars, in a different
@@ -96,9 +96,32 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.text_splits.insert(key);
             return Ok(true);
         }
-        if mode != hir::BindingMode::MUT
-            || !args.is_empty()
-            || tcx.item_name(id).as_str() != "peekable"
+        if mode != hir::BindingMode::MUT || !args.is_empty() {
+            return Ok(false);
+        }
+        let n = key.local_id.as_u32();
+        if self.str_method(id, "encode_utf16") {
+            let ty = self.check.expr_ty(receiver).peel_refs();
+            if !ty.is_str()
+                && !ty
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
+            {
+                return Ok(false);
+            }
+            // Snapshot the units once. Each next() advances by one code unit,
+            // including when only the first half of a surrogate pair was read.
+            let input = self.expr(receiver)?;
+            let units = self.unique_local(format!("baUnits{n}"));
+            let index = self.unique_local(format!("baCursor{n}"));
+            self.helper("baUtf16");
+            lines.push(format!("let {units}: Vec<u16> = baUtf16({input})"));
+            lines.push(format!("let {index}: u64 = 0"));
+            self.char_cursors
+                .insert(key, CharCursor::Utf16 { units, index });
+            return Ok(true);
+        }
+        if tcx.item_name(id).as_str() != "peekable"
             || !tcx
                 .trait_of_assoc(id)
                 .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator))
@@ -115,7 +138,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(false);
         }
-        let n = key.local_id.as_u32();
         // Rebinding the input must not affect an existing cursor.
         let input = self.expr(text)?;
         let text = self.unique_local(format!("baCursorText{n}"));
@@ -123,7 +145,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         // A whole-range slice copies as str even when the input is view str.
         lines.push(format!("let {text}: str = ({input})[0..].clone()"));
         lines.push(format!("let {index}: u64 = 0"));
-        self.char_cursors.insert(key, CharCursor { text, index });
+        self.char_cursors
+            .insert(key, CharCursor::CharIndices { text, index });
         Ok(true)
     }
 
@@ -139,28 +162,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Res::Local(key) = self.check.qpath_res(path, receiver.hir_id) else {
             return Ok(None);
         };
-        let Some(CharCursor { text, index }) = self.char_cursors.get(&key) else {
+        let Some(cursor) = self.char_cursors.get(&key) else {
             return Ok(None);
         };
         let tcx = self.tcx;
-        let advance = match name {
-            "peek"
-                if tcx.crate_name(id.krate).as_str() == "core"
-                    && tcx.trait_of_assoc(id).is_none() =>
-            {
-                false
+        let next = name == "next"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator));
+        match cursor {
+            CharCursor::Utf16 { units, index } if next => {
+                self.helper("baReadUtf16");
+                Ok(Some(format!("baReadUtf16({units}, mut {index})")))
             }
-            "next"
-                if tcx
-                    .trait_of_assoc(id)
-                    .is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::Iterator)) =>
+            CharCursor::CharIndices { text, index }
+                if next
+                    || (name == "peek"
+                        && tcx.crate_name(id.krate).as_str() == "core"
+                        && tcx.trait_of_assoc(id).is_none()) =>
             {
-                true
+                self.helper("baReadChar");
+                Ok(Some(format!("baReadChar({text}, mut {index}, {next})")))
             }
-            _ => return Err("unsupported peekable char indices operation".into()),
-        };
-        self.helper("baReadChar");
-        Ok(Some(format!("baReadChar({text}, mut {index}, {advance})")))
+            CharCursor::Utf16 { .. } => Err("unsupported UTF-16 cursor operation".into()),
+            CharCursor::CharIndices { .. } => {
+                Err("unsupported peekable char indices operation".into())
+            }
+        }
     }
 
     fn scalar_test(&mut self, pat: &'tcx Expr<'tcx>, c: &str, setup: &mut Vec<String>) -> Code {

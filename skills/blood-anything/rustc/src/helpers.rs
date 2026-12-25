@@ -402,6 +402,13 @@ const UTF16: &str = "fn baUtf16(s: str) -> Vec<u16> {
     units
 }";
 
+const UTF16_CURSOR: &str = "fn baReadUtf16(units: [u16], mut at: u64) -> Option<u16> {
+    if at == units.len() { return .None }
+    let unit: u16 = units[at]
+    at += 1
+    .Some(unit)
+}";
+
 // A bridge passes the bytes it read, or None after an I/O error.
 const READ_TEXT: &str =
     "fn baReadText(source: Option<Vec<u8>>, limit: u64, mut text: str) -> Option<u64> {
@@ -540,6 +547,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baSplit" => &[SPLIT],
         "baAsciiCase" => &[ASCII_CASE],
         "baUtf16" => &[UTF16],
+        "baReadUtf16" => &[UTF16_CURSOR],
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],
         "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
