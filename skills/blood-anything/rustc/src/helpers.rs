@@ -298,6 +298,40 @@ const SPLIT_AFTER_WHITESPACE: &str = "fn baSplitAfterWhitespace(s: str) -> Vec<s
     parts
 }";
 
+const CHAR_FROM_U32: &str = "fn baCharFromU32(c: u32) -> Option<u32> {
+    if c > 0x10ffff || (c >= 0xd800 && c <= 0xdfff) { return .None }
+    .Some(c)
+}";
+
+// A char has no word context. Use the scalar mappings directly, including
+// lowercase sigma, without applying str's contextual final-sigma rule.
+const CASE_MAPPING: &str = "fn baCaseMapping(c: u32, upper: bool) -> [u32; 3] {
+    if upper {
+        let i = baFindKey(BA_UP_KEYS, c)
+        if i >= 0 {
+            let at = i.to_u64()
+            return [BA_UP_V0[at], BA_UP_V1[at], BA_UP_V2[at]]
+        }
+    } else {
+        let i = baFindKey(BA_LO_KEYS, c)
+        if i >= 0 {
+            let at = i.to_u64()
+            return [BA_LO_V0[at], BA_LO_V1[at], BA_LO_V2[at]]
+        }
+    }
+    [c, 0, 0]
+}";
+
+// Only the second and third table slots use zero as a sentinel. U+0000
+// maps to itself and must be returned on the first read.
+const CASE_CURSOR: &str = "fn baReadCase(scalars: [u32; 3], mut at: u64) -> Option<u32> {
+    if at == 3 { return .None }
+    let c = scalars[at]
+    if at != 0 && c == 0 { return .None }
+    at += 1
+    .Some(c)
+}";
+
 // The offset starts at zero and only advances by a complete scalar width.
 // Peeking (including at EOF) leaves the same scalar available to next().
 const CHAR_CURSOR: &str =
@@ -540,6 +574,9 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baStripPrefix" => &[STRIP_PREFIX],
         "baStripSuffix" => &[STRIP_SUFFIX],
         "baCharWidth" => &[CHAR_WIDTH],
+        "baCharFromU32" => &[CHAR_FROM_U32],
+        "baCaseMapping" => &[CASE_MAPPING],
+        "baReadCase" => &[CASE_CURSOR],
         "baReadChar" => &[CHAR_WIDTH, CHAR_CURSOR],
         "baChunkMut" => &["fn baChunkMut<T>(mut source: [T], start: u64, end: u64) -> [T] from { source } {
     source[start..end]

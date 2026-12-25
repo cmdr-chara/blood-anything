@@ -2149,6 +2149,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.iterator_identity_constructor(e, id, args)? {
             return Ok(code);
         }
+        if matches!(fun.kind, E::Path(_))
+            && let [value] = args
+            && tcx.item_name(id).as_str() == "from_u32"
+            && self.inherent_char_method(id)
+        {
+            self.helper("baCharFromU32");
+            return Ok(format!("baCharFromU32({})", self.expr(value)?));
+        }
         if let [receiver] = args
             && matches!(
                 tcx.item_name(id).as_str(),
