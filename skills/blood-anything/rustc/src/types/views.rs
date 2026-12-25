@@ -11,7 +11,8 @@ use hir::{
 };
 use rustc_middle::ty::{self, Ty, TypeVisitableExt};
 use rustc_span::Symbol;
-use std::collections::{HashMap, HashSet};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub struct View {
     pub(super) name: String,
@@ -19,6 +20,59 @@ pub struct View {
     params: Vec<usize>,
     // A nested view is still partial. Only a complete field ends the check.
     fields: HashMap<Symbol, Option<DefId>>,
+}
+
+// Crate numbers are local to a rustc invocation. Resolve nested field types
+// again in the consumer so re-exports use the right definition identities.
+#[derive(Serialize, Deserialize)]
+pub struct ExportedView {
+    name: String,
+    params: Vec<usize>,
+    fields: BTreeMap<String, bool>,
+}
+
+impl View {
+    pub fn export(&self, namespace: &str, emitted: &HashSet<&str>) -> Option<ExportedView> {
+        emitted
+            .contains(self.declaration.as_str())
+            .then(|| ExportedView {
+                name: format!("{namespace}.{}", self.name),
+                params: self.params.clone(),
+                fields: self
+                    .fields
+                    .iter()
+                    .map(|(name, child)| (name.to_string(), child.is_some()))
+                    .collect(),
+            })
+    }
+
+    pub fn import(tcx: ty::TyCtxt<'_>, id: DefId, view: ExportedView) -> Self {
+        let mut fields = HashMap::new();
+        for field in tcx.adt_def(id).all_fields() {
+            let Some(&nested) = view.fields.get(field.name.as_str()) else {
+                continue;
+            };
+            let child = if nested {
+                let ty = tcx
+                    .type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization();
+                let Some(def) = ty.ty_adt_def() else {
+                    continue;
+                };
+                Some(def.did())
+            } else {
+                None
+            };
+            fields.insert(field.name, child);
+        }
+        Self {
+            name: view.name,
+            params: view.params,
+            declaration: String::new(),
+            fields,
+        }
+    }
 }
 
 fn applied(name: &str, args: &[String]) -> String {
@@ -258,7 +312,12 @@ impl<'tcx> Uses<'_, 'tcx> {
                     {
                         break;
                     }
-                    match self.types.views[&current].fields.get(&field.name) {
+                    match self
+                        .types
+                        .views
+                        .get(&current)
+                        .and_then(|v| v.fields.get(&field.name))
+                    {
                         None => {
                             return Err(format!(
                                 "unavailable field {}.{field}",
@@ -290,7 +349,7 @@ impl<'tcx> Uses<'_, 'tcx> {
         ))
     }
 
-    // Only a concrete local reference parameter runs through input_type too.
+    // Imported workspace callees have already passed the same input_type check.
     // The normal call graph propagates a rejected body back to this caller.
     fn borrowed_input(&self, call: &hir::Expr<'tcx>, child: hir::HirId) -> Option<DefId> {
         let tcx = self.types.tcx;
@@ -323,7 +382,7 @@ impl<'tcx> Uses<'_, 'tcx> {
         {
             id = instance.def_id();
         }
-        if !id.is_local() {
+        if !id.is_local() && !self.types.imported_functions.contains(&id) {
             return None;
         }
         let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();

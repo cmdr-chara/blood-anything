@@ -24,12 +24,20 @@ pub mod geom {
         if x < 0 { Err(5) } else { Ok(x) }
     }
     pub fn ident<T>(x: T) -> T { x }
+    pub struct Counter { pub count: i32, pub hidden: std::rc::Rc<i32> }
+    impl Counter {
+        pub fn add(&mut self, n: i32) { self.count += n; }
+    }
     pub fn unhandled() -> usize { std::process::id() as usize }
 }
 """
 
 MID = """
 use renamed::geom::*;
+pub use renamed::geom::Counter;
+pub fn bump(c: &mut Counter) -> i32 { c.add(2); c.count }
+pub fn hidden(c: &Counter) -> i32 { *c.hidden }
+pub fn consume(c: Counter) -> i32 { c.count }
 pub fn answer(x: i32) -> i32 {
     let mut p = mk(x);
     p.inc(3);
@@ -41,6 +49,7 @@ pub fn wrong() -> usize { unhandled() }
 """
 
 TOP = """
+pub fn again(c: &mut mid::Counter) -> i32 { mid::bump(c) + c.count }
 pub fn double(x: i32) -> i32 { mid::answer(x) + mid::point(x).x }
 pub fn forward(x: i32) -> Result<i32, u32> { mid::called(x) }
 pub fn blocked() -> usize { mid::wrong() }
@@ -50,6 +59,10 @@ ORACLE = r'''
 fn main() {
     println!("namespace baport\ntest \"linked workspace\" {{");
     for x in [-7, 0, 5] {
+        let mut c = mid::Counter { count: x, hidden: std::rc::Rc::new(8) };
+        println!("    let c{} = ba_low.CounterView {{ count: {x} }}", x + 7);
+        println!("    assert ba_top.again(mut c{}) == {}", x + 7, top::again(&mut c));
+        println!("    assert c{}.count == {}", x + 7, c.count);
         println!("    assert ba_top.double({x}) == {}", top::double(x));
         match top::forward(x) {
             Ok(v) => println!("    assert (match (try ba_top.forward({x})) {{ .Ok(v) => v == {v}, .Err(_) => false }})"),
@@ -96,7 +109,10 @@ class WorkspaceTranslation(unittest.TestCase):
             self.assertEqual(functions["ba_low.mk"]["file"], "low/geom/mod.blood")
             self.assertIn("ba_low.mk", functions["ba_mid.answer"]["calls"])
             self.assertIn("ba_mid.answer", functions["ba_top.double"]["calls"])
-            for name in ("ba_low.unhandled", "ba_mid.wrong", "ba_top.blocked"):
+            self.assertIn("ba_mid.bump", functions["ba_top.again"]["calls"])
+            self.assertIn("ba_low.geom__Counter_add", functions["ba_mid.bump"]["calls"])
+            for name in ("ba_low.unhandled", "ba_mid.wrong", "ba_top.blocked",
+                         "ba_mid.hidden", "ba_mid.consume"):
                 self.assertTrue(functions[name]["todo"])
                 self.assertNotIn(name, report["symbols"])
             self.assertIn("ba_low.Point", (port / "mid/mod.blood").read_text())

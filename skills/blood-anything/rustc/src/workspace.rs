@@ -3,6 +3,7 @@
 //! and definition index identify even re-exports and renamed dependencies.
 use crate::program::{Effects, Function, Key, Program};
 use crate::types::Types;
+use crate::types::views::{ExportedView, View};
 use hir::def::DefKind;
 use hir::def_id::{CrateNum, DefId, DefIndex, LOCAL_CRATE};
 use rustc_middle::ty::TyCtxt;
@@ -27,6 +28,7 @@ struct Export {
 #[derive(Default, Serialize, Deserialize)]
 struct Interface {
     types: BTreeMap<u32, String>,
+    views: BTreeMap<u32, ExportedView>,
     functions: BTreeMap<u32, Export>,
 }
 
@@ -92,8 +94,13 @@ impl Workspace {
             for (index, name) in api.types {
                 types.names.insert(definition(index), name);
             }
+            for (index, view) in api.views {
+                let id = definition(index);
+                types.views.insert(id, View::import(tcx, id, view));
+            }
             for (index, export) in api.functions {
                 let key = Key::original(definition(index));
+                types.imported_functions.insert(key.id);
                 functions.insert(
                     key,
                     Function {
@@ -124,6 +131,19 @@ impl Workspace {
         for (&id, name) in &program.types.names {
             if id.is_local() && matches!(tcx.def_kind(id), DefKind::Enum | DefKind::Struct) {
                 api.types.insert(id.index.as_u32(), qualify(name));
+            }
+        }
+        let emitted = report["definitions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for (&id, view) in &program.types.views {
+            if id.is_local()
+                && let Some(view) = view.export(&self.namespace, &emitted)
+            {
+                api.views.insert(id.index.as_u32(), view);
             }
         }
         for (&key, f) in &program.functions {
@@ -193,15 +213,8 @@ fn portable(f: &Function<'_>) -> bool {
             .map(|(_, ty)| ty)
             .chain([&f.output])
             .all(|ty| {
-                ![
-                    "Ext_",
-                    "BaCow",
-                    "BaIo",
-                    "BaTuple",
-                    "BaOpaque",
-                    "BaTrait_",
-                ]
-                .iter()
-                .any(|helper| ty.contains(helper))
+                !["Ext_", "BaCow", "BaIo", "BaTuple", "BaOpaque", "BaTrait_"]
+                    .iter()
+                    .any(|helper| ty.contains(helper))
             })
 }

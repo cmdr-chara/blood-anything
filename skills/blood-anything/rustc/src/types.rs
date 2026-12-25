@@ -28,7 +28,7 @@ use rustc_span::sym;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
-mod views;
+pub(crate) mod views;
 
 pub type Code = Result<String, String>;
 
@@ -642,6 +642,7 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 
 pub struct Types<'tcx> {
     pub views: HashMap<DefId, views::View>,
+    pub imported_functions: HashSet<DefId>,
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub io_error_used: std::cell::Cell<bool>,
     pub cow_str_used: std::cell::Cell<bool>,
@@ -1330,8 +1331,10 @@ impl<'tcx> Types<'tcx> {
         for (&id, declaration) in declarations.iter() {
             by_name.insert(self.external_name(id), declaration);
         }
-        for view in self.views.values() {
-            by_name.insert(view.name.clone(), &view.declaration);
+        for (&id, view) in &self.views {
+            if id.is_local() {
+                by_name.insert(view.name.clone(), &view.declaration);
+            }
         }
         let mut pending: Vec<_> = names(used).filter_map(|name| by_name.get(name)).collect();
         let mut seen = HashSet::new();

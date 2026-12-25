@@ -3208,6 +3208,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut types = Types {
         tcx,
         views: HashMap::new(),
+        imported_functions: HashSet::new(),
         names: HashMap::new(),
         helpers: Default::default(),
         const_declarations: Default::default(),
