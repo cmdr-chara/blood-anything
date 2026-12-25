@@ -34,8 +34,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
-    // Inside a specialized instance a const parameter is a concrete integer.
-    // Substitute the value the caller instantiated, keeping lengths exact.
+    // Keep concrete substitutions literal, including fixed array lengths.
     pub(super) fn const_param(&self, id: DefId) -> Code {
         let unsupported = || format!("value {}", self.tcx.def_path_str(id));
         let index = self
@@ -43,10 +42,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             .generics_of(self.id)
             .param_def_id_to_index(self.tcx, id)
             .ok_or_else(unsupported)?;
-        let value = self
-            .key
-            .args
-            .and_then(|args| args.get(index as usize))
+        let Some(args) = self.key.args else {
+            let bound = self.program.types.const_param_bound(id)?;
+            let name = type_param_name(self.tcx.item_name(id), index);
+            return Ok(format!("{bound}.value<{name}>()"));
+        };
+        let value = args
+            .get(index as usize)
             .and_then(|arg| arg.as_const())
             .and_then(|c| c.try_to_value())
             .ok_or_else(unsupported)?;

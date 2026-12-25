@@ -1617,7 +1617,11 @@ impl<'tcx> Function<'tcx> {
                 // A specialized instance has every const argument resolved;
                 // nothing generic survives into the concrete Blood body.
                 ty::GenericParamDefKind::Const { .. } if key.args.is_some() => (),
-                _ => return Err("const generic".into()),
+                ty::GenericParamDefKind::Const { .. } => {
+                    let bound = types.const_param_bound(param.def_id)?;
+                    let name = type_param_name(param.name, param.index);
+                    self.generics.push(format!("{name}: {bound}"));
+                }
             }
         }
         for clause in tcx.param_env(id).caller_bounds() {
@@ -1745,6 +1749,35 @@ impl<'tcx> Function<'tcx> {
                 continue;
             }
             let mapped = match ty.peel_refs().kind() {
+                // A symbolic array can be viewed as a slice on entry. An
+                // immutable Copy input can share that view too: Rust cannot
+                // write its private copy. Keep storage and returned arrays
+                // on the fixed-length specialization path.
+                ty::Array(element, size) if matches!(size.kind(), ty::ConstKind::Param(_)) => {
+                    let can_borrow = match ty.kind() {
+                        ty::Ref(_, inner, _) => !inner.is_ref(),
+                        _ => {
+                            !matches!(param.pat.kind, PatKind::Binding(hir::BindingMode::MUT, ..))
+                                && tcx.type_is_copy_modulo_regions(
+                                    ty::TypingEnv::post_analysis(tcx, id),
+                                    ty,
+                                )
+                        }
+                    };
+                    if !can_borrow
+                        || element
+                            .walk()
+                            .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
+                    {
+                        return Err("unevaluated array length".into());
+                    }
+                    if ty.is_mutable_ptr() {
+                        self.effects.mutable.insert(index);
+                    }
+                    self.params
+                        .push((name, types.blood(Ty::new_slice(tcx, *element))?));
+                    continue;
+                }
                 ty::Param(p) if self.text_queries.contains(&p.index) => "str".into(),
                 ty::Param(p) if let Some(callable) = self.callables.get(&p.index) => {
                     callable.text.clone()
@@ -3040,6 +3073,7 @@ fn fuse_clone_implementation(operations: &BTreeMap<String, Operation>) -> Option
 pub fn translate(tcx: TyCtxt<'_>) -> Value {
     let mut types = Types {
         tcx,
+        const_declarations: Default::default(),
         names: HashMap::new(),
         ordering_used: Default::default(),
         helpers: Default::default(),
@@ -3148,8 +3182,8 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         } else {
             base
         };
-        // Reserve names used by nominal Result error wrappers.
-        let base = if ["BaError", "BaOpaque", "BaTrait_"]
+        // Reserve the prefixes used by generated declarations.
+        let base = if ["BaError", "BaOpaque", "BaTrait_", "BaConst_"]
             .iter()
             .any(|prefix| base.starts_with(prefix))
         {
@@ -4574,6 +4608,11 @@ pub fn translate(tcx: TyCtxt<'_>) -> Value {
         definitions.insert(0, crate::case_tables::CASE_HELPERS.trim().to_owned());
     }
     definitions.extend(program.types.external_declarations(&used_external));
+    for (name, declaration) in program.types.const_declarations.borrow().iter() {
+        if used_external.contains(name) {
+            definitions.push(declaration.clone());
+        }
+    }
     let mut output = json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics});
     if output.to_string().contains("BaTuple1")
         && let Some(definitions) = output["definitions"].as_array_mut()

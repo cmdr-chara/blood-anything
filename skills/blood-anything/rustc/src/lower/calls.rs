@@ -1294,9 +1294,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .collect();
             let mut types = Vec::new();
             let mut actual_types = HashMap::new();
+            let mut constants = HashMap::new();
             let mut type_index = 0usize;
             for index in 0..generics.count() {
                 let param = generics.param_at(index, self.tcx);
+                if matches!(param.kind, ty::GenericParamDefKind::Const { .. }) {
+                    let value = instantiation
+                        .get(index)
+                        .and_then(|arg| arg.as_const())
+                        .ok_or("missing const argument")?;
+                    constants.insert(type_param_name(param.name, param.index), value);
+                }
                 if !matches!(param.kind, ty::GenericParamDefKind::Type { .. }) {
                     continue;
                 }
@@ -1313,7 +1321,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let mut type_index = 0usize;
                 for declaration in &function.generics {
                     let name = base(declaration);
-                    if type_index < rust_names.len() && name == rust_names[type_index] {
+                    if let Some(&value) = constants.get(name) {
+                        mapped.push(self.program.types.const_argument(value)?);
+                    } else if type_index < rust_names.len() && name == rust_names[type_index] {
                         mapped.push(self.ty(types[type_index])?);
                         type_index += 1;
                     } else if caller.iter().any(|generic| base(generic) == name)
@@ -6109,11 +6119,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Unwrapping an integer `TryFrom` conversion is a range assert followed
         // by the conversion. The input is materialized before the assert, so
-        // panics in the input keep Rust's order. Only `unwrap` is handled here:
-        // `expect` must evaluate its message after the conversion and before
-        // the trap, which this direct conversion cannot represent separately.
-        if name == "unwrap"
-            && args.is_empty()
+        // panics in the input keep Rust's order. A checked conversion of a
+        // const parameter may also carry a literal expect message. Other
+        // messages must still be evaluated before the range check.
+        let const_expect = if name == "expect"
+            && let [message] = args
+            && matches!(message.kind, E::Lit(_))
+            && let E::MethodCall(_, value, [], _) | E::Call(_, [value]) = receiver.kind
+            && let E::Path(ref path) = value.kind
+        {
+            matches!(
+                self.check.qpath_res(path, value.hir_id),
+                Res::Def(hir::def::DefKind::ConstParam, _)
+            )
+        } else {
+            false
+        };
+        if (name == "unwrap" && args.is_empty() || const_expect)
             && let Some((payload, _)) = result_parts(tcx, ty)
             && payload.is_integral()
             && tcx.trait_of_assoc(id).is_none()

@@ -26,7 +26,7 @@ use hir::def_id::DefId;
 use rustc_middle::ty::{self, Interner, Ty, TyCtxt, TypeVisitableExt, Upcast, consts::ConstExt};
 use rustc_span::sym;
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 pub type Code = Result<String, String>;
 
@@ -639,6 +639,7 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 }
 
 pub struct Types<'tcx> {
+    pub const_declarations: RefCell<BTreeMap<String, String>>,
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub io_error_used: std::cell::Cell<bool>,
     pub cow_str_used: std::cell::Cell<bool>,
@@ -663,6 +664,71 @@ pub struct Types<'tcx> {
 }
 
 impl<'tcx> Types<'tcx> {
+    // Blood has type parameters but no value parameters. A zero-argument
+    // operation keeps the constant available even to a generic constructor
+    // with no inputs. Keep usize and u64 (and char and u32) distinct.
+    pub fn const_param_bound(&self, id: DefId) -> Code {
+        let ty = self
+            .tcx
+            .type_of(id)
+            .instantiate_identity()
+            .skip_normalization();
+        self.const_trait(ty)
+    }
+
+    fn const_trait(&self, ty: Ty<'tcx>) -> Code {
+        if !matches!(ty.kind(), ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)) || wide_int(ty) {
+            return Err(format!("unsupported const parameter type {ty}"));
+        }
+        let value = self.blood(ty)?;
+        let name = format!("BaConst_{ty}");
+        self.const_declarations
+            .borrow_mut()
+            .entry(name.clone())
+            .or_insert_with(|| format!("pub trait {name} {{ fn value() -> {value} }}"));
+        Ok(name)
+    }
+
+    pub fn const_argument(&self, arg: ty::Const<'tcx>) -> Code {
+        if let ty::ConstKind::Param(param) = arg.kind() {
+            return Ok(type_param_name(param.name, param.index));
+        }
+        if arg.has_non_region_param() || arg.has_escaping_bound_vars() {
+            return Err(format!("unresolved const argument {arg}"));
+        }
+        let env = ty::TypingEnv::fully_monomorphized();
+        let value = self
+            .tcx
+            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(arg))
+            .ok()
+            .and_then(|arg| arg.try_to_value())
+            .ok_or("unevaluated const argument")?;
+        let bound = self.const_trait(value.ty)?;
+        let ty = self.blood(value.ty)?;
+        let bits = value
+            .try_to_bits(self.tcx, env)
+            .ok_or("non-scalar const argument")?;
+        let literal = if value.ty.is_bool() {
+            (bits != 0).to_string()
+        } else if value.ty.is_signed() {
+            let (width, _) = value.ty.int_size_and_signed(self.tcx);
+            width.sign_extend(bits).to_string()
+        } else {
+            bits.to_string()
+        };
+        let name = format!("{bound}_{}", literal.replace('-', "neg"));
+        self.const_declarations
+            .borrow_mut()
+            .entry(name.clone())
+            .or_insert_with(|| {
+                format!(
+                    "@derive(Copy)\npub struct {name} {{}}\n\
+                     impl {bound} for {name} {{ fn value() -> {ty} {{ {literal} }} }}"
+                )
+            });
+        Ok(name)
+    }
+
     // Outside a function body there is no real typing environment. Ask rustc
     // whether the aggregate is Copy under the legacy parameter assumptions;
     // inside a body the affine environment below takes precedence.
@@ -694,8 +760,36 @@ impl<'tcx> Types<'tcx> {
                     .flatten()
                     .map(move |id| ty::TraitRef::new(tcx, id, [param]).upcast(tcx))
             });
-            env.param_env =
-                ty::ParamEnv::new(tcx, rustc_infer::traits::util::elaborate(tcx, bounds));
+            // rustc needs ConstArgHasType even when asking whether an ADT
+            // is Copy. The synthetic environment has no caller, so only the
+            // declaration itself has a known owner for its const parameters.
+            let clauses = rustc_infer::traits::util::elaborate(tcx, bounds);
+            env.param_env = if self.typing_env.borrow().is_none()
+                && value.has_non_region_param()
+                && value
+                    .walk()
+                    .any(|arg| arg.as_const().is_some_and(|c| c.has_non_region_param()))
+            {
+                let ty::Adt(def, args) = *value.kind() else {
+                    return false;
+                };
+                if args != ty::GenericArgs::identity_for_item(tcx, def.did()) {
+                    return false;
+                }
+                let const_bounds =
+                    tcx.param_env(def.did())
+                        .caller_bounds()
+                        .into_iter()
+                        .filter(|clause| {
+                            matches!(
+                                clause.kind().skip_binder(),
+                                ty::ClauseKind::ConstArgHasType(..)
+                            )
+                        });
+                ty::ParamEnv::new(tcx, clauses.chain(const_bounds))
+            } else {
+                ty::ParamEnv::new(tcx, clauses)
+            };
         }
         // A specialized Rust Copy impl (e.g. only Inner<i32>) cannot
         // supply Copy for the generic Blood declaration Inner<T>. Inside a
@@ -711,7 +805,7 @@ impl<'tcx> Types<'tcx> {
         copy && value.walk().filter_map(|arg| arg.as_type()).all(|ty| {
             if let ty::Adt(def, args) = ty.kind()
                 && def.did().is_local()
-                && args.types().next().is_some()
+                && (args.types().next().is_some() || args.consts().next().is_some())
             {
                 let declared = tcx
                     .type_of(def.did())
@@ -1620,9 +1714,14 @@ impl<'tcx> Types<'tcx> {
                 } else {
                     self.external_type(id)?
                 };
-                if args.types().next().is_some() {
+                if args.types().next().is_some() || args.consts().next().is_some() {
                     let mut params = Vec::new();
-                    for arg in args.types() {
+                    for arg in args {
+                        if let Some(value) = arg.as_const() {
+                            params.push(self.const_argument(value)?);
+                            continue;
+                        }
+                        let Some(arg) = arg.as_type() else { continue };
                         if arg.walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())) {
                             if matches!(arg.kind(), ty::Ref(..))
                                 && self.snapshot_borrowed_data(arg)
@@ -2103,8 +2202,12 @@ impl<'tcx> Types<'tcx> {
                 ty::GenericParamDefKind::Type { .. } => {
                     params.push(type_param_name(param.name, param.index))
                 }
+                ty::GenericParamDefKind::Const { .. } if !id.is_local() => {
+                    return Err(format!("external const generic {name}"));
+                }
                 ty::GenericParamDefKind::Const { .. } => {
-                    return Err(format!("const generic {name}"));
+                    self.const_param_bound(param.def_id)?;
+                    params.push(type_param_name(param.name, param.index));
                 }
             }
         }
