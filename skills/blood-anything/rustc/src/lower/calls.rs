@@ -417,9 +417,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => scalar(t),
         };
+        // i128 and u128 both map to (u64, u64). A generic default method
+        // cannot select a trait witness on that tuple. Keep the Rust Self
+        // type in the instance key so rustc resolves the individual calls.
+        let trait_method = self.tcx.trait_of_assoc(target).is_some();
         if args.len() == self.tcx.generics_of(target).count()
-            && args.iter().all(|a| {
+            && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
+                    || (trait_method && index == 0 && a.as_type().is_some_and(wide_int))
                     || a.as_region().is_some()
                     || a.as_const()
                         .is_some_and(|c| !c.has_non_region_param() && !c.has_escaping_bound_vars())
