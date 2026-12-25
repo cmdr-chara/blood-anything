@@ -298,6 +298,19 @@ const SPLIT_AFTER_WHITESPACE: &str = "fn baSplitAfterWhitespace(s: str) -> Vec<s
     parts
 }";
 
+// The offset starts at zero and only advances by a complete scalar width.
+// Peeking (including at EOF) leaves the same scalar available to next().
+const CHAR_CURSOR: &str =
+    "fn baReadChar(s: str, mut at: u64, advance: bool) -> Option<(u64, u32)> {
+    let start: u64 = at
+    for c in s[start..].chars() {
+        let scalar: u32 = c
+        if advance { at += baCharWidth(scalar) }
+        return .Some((start, scalar))
+    }
+    .None
+}";
+
 const MATCH_CHARS: &str = "fn baMatchChars(s: str, set: [u32]) -> Vec<(u64, str)> {
     let found: Vec<(u64, str)> = []
     let at: u64 = 0
@@ -520,6 +533,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baStripPrefix" => &[STRIP_PREFIX],
         "baStripSuffix" => &[STRIP_SUFFIX],
         "baCharWidth" => &[CHAR_WIDTH],
+        "baReadChar" => &[CHAR_WIDTH, CHAR_CURSOR],
         "baChunkMut" => &["fn baChunkMut<T>(mut source: [T], start: u64, end: u64) -> [T] from { source } {
     source[start..end]
 }"],
