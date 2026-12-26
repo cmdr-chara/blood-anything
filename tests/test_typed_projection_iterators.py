@@ -58,11 +58,12 @@ pub fn remaining<I: Iterator, F: FnMut(I::Item) -> bool>(mut it: I, f: F) -> Opt
             blocked = {item["name"] for item in report["functions"] if item["todo"]}
             self.assertEqual(
                 blocked,
-                {"digits", "reverse", "from_iter", "unrelated", "indirect"},
+                {"digits", "reverse", "from_iter", "unrelated"},
             )
-            self.assertIsNone(
-                next(item for item in report["functions"] if item["name"] == "remaining")["todo"]
-            )
+            for name in ("remaining", "indirect"):
+                self.assertIsNone(
+                    next(item for item in report["functions"] if item["name"] == name)["todo"]
+                )
             with (port / "port.blood").open("a") as output:
                 output.write(r"""
 pub struct RangeProbe { lo: i32, hi: i32 }
@@ -269,6 +270,8 @@ fn small(x: i32) -> bool { x < 4 }
 fn hundred(x: i32) -> bool { x == 100 }
 pub fn generic_all<I: Iterator, F: FnMut(I::Item) -> bool>(mut it: I, f: F) -> bool { it.all(f) }
 pub fn generic_any<I: Iterator, F: FnMut(I::Item) -> bool>(mut it: I, f: F) -> bool { it.any(f) }
+pub fn generic_find<I: Iterator, P: FnMut(&I::Item) -> bool>(mut it: I, p: P) -> Option<I::Item> { it.find(p) }
+fn three(x: &i32) -> bool { *x == 3 }
 pub fn try_all_case() -> i32 { if generic_all(TryCustom::new(), small) { 1 } else { 0 } }
 pub fn try_any_case() -> i32 { if generic_any(TryCustom::new(), hundred) { 1 } else { 0 } }
 pub fn try_ref_all_case() -> i32 {
@@ -276,6 +279,7 @@ pub fn try_ref_all_case() -> i32 {
     if generic_all(&mut custom, small) { 1 } else { 0 }
 }
 pub fn inclusive_range_all_case() -> i32 { if generic_all(1..=5, small) { 1 } else { 0 } }
+pub fn try_find_case() -> i32 { match generic_find(TryCustom::new(), three) { Some(x) => x, None => 0 } }
 pub fn try_fused_all_case() -> i32 {
     let mut fused = TryCustom::new().fuse();
     if fused.all(small) { 1 } else { 0 }
@@ -328,6 +332,9 @@ fn main() {
             )
             self.assertEqual(
                 functions["inclusive_range_all_case"]["todo"], "iterator try_fold witness"
+            )
+            self.assertEqual(
+                functions["try_find_case"]["todo"], "iterator try_fold witness"
             )
             self.assertEqual(functions["try_fused_all_case"]["todo"], "fused try_fold override")
             self.assertIn(
@@ -399,6 +406,69 @@ fn main() {
 
 
 
+
+    def test_inline_closures_in_iterator_operations_differentially(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "inline.rs"
+            source.write_text(r"""
+pub struct Counter { seen: i32, end: i32 }
+impl Counter { pub fn new(end: i32) -> Self { Self { seen: 0, end } } }
+impl Iterator for Counter {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.seen >= self.end { None } else { self.seen += 1; Some(self.seen) }
+    }
+}
+pub fn indirect<I: Iterator, F: FnMut(&I::Item) -> bool>(mut it: I, mut f: F) -> bool {
+    it.all(|item| f(&item))
+}
+pub fn find_positive<I: Iterator, P: FnMut(&I::Item) -> bool>(mut it: I, p: P) -> Option<I::Item> {
+    it.find(p)
+}
+pub fn all_positive<I: Iterator>(mut it: I) -> bool where I::Item: PartialOrd<i32> {
+    it.all(|x| x > 0)
+}
+pub fn indirect_effect() -> i32 {
+    let mut calls = 0;
+    let result = indirect(Counter::new(4), |x| { calls += 1; *x < 3 });
+    (result as i32) + 10 * calls
+}
+pub fn find_case() -> i32 {
+    match find_positive(Counter::new(4), |x| *x == 3) { Some(x) => x, None => 0 }
+}
+""")
+            oracle = root / "oracle.rs"
+            oracle.write_text(
+                'include!("inline.rs");\nfn main() { println!("{} {}", indirect_effect(), find_case()); }\n'
+            )
+            build = subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", oracle, "-o", root / "oracle"],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            oracle_out = subprocess.check_output([root / "oracle"], text=True).strip()
+            self.assertEqual(oracle_out, "30 3")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            with (port / "port.blood").open("a") as output:
+                output.write(r"""
+test "inline closure operations" {
+    assert indirect_effect() == 30
+    assert find_case() == 3
+    assert indirect<i32, Counter>(Counter_new(4), { (x: i32) -> bool => x < 3 }) == false
+    assert find_positive<i32, Counter>(Counter_new(4), { (x: i32) -> bool => x == 3 }) == Option<i32>.Some(3)
+}
+""")
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "store"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1", result.stdout + result.stderr)
 
     def test_non_iterator_associated_borrowed_outputs_stay_blocked(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -350,6 +350,17 @@ fn representable_method_ty<'tcx>(
         ty::Slice(inner) => again(*inner),
         ty::Tuple(fields) => fields.iter().all(again),
         ty::Adt(_, args) => args.types().all(again),
+        ty::Closure(_, parts) => {
+            let sig = parts.as_closure().sig().skip_binder();
+            let inputs: Vec<Ty<'tcx>> = if let [input] = sig.inputs()
+                && let ty::Tuple(fields) = input.kind()
+            {
+                fields.iter().collect()
+            } else {
+                sig.inputs().to_vec()
+            };
+            inputs.into_iter().all(again) && again(sig.output())
+        }
         _ => false,
     }
 }
@@ -653,6 +664,67 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
         }
         Ok(mapped)
+    }
+
+    fn closure_operation_type(
+        &self,
+        tr: DefId,
+        owner: DefId,
+        implementor: Option<Ty<'tcx>>,
+        projection_outer_type: Option<Ty<'tcx>>,
+        projection_type: Option<Ty<'tcx>>,
+        projection_parameter: Option<&str>,
+        ty: Ty<'tcx>,
+    ) -> Option<String> {
+        let tcx = self.tcx;
+        let ty::Closure(_, parts) = ty.peel_refs().kind() else {
+            return None;
+        };
+        let sig = parts.as_closure().sig().skip_binder();
+        let render = |part: Ty<'tcx>| -> Option<String> {
+            let direct_projection = if let ty::Alias(_, alias) = part.peel_refs().kind()
+                && let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind
+                && trait_includes(tcx, owner, tcx.parent(assoc))
+                && (implementor
+                    .is_some_and(|implementor| alias.args.type_at(0).peel_refs() == implementor)
+                    || matches!(alias.args.type_at(0).peel_refs().kind(), ty::Param(param) if param.name == rustc_span::kw::SelfUpper))
+            {
+                Some(projection_name(tcx, "Self", assoc))
+            } else {
+                None
+            };
+            if let Some(projection) = direct_projection {
+                Some(projection)
+            } else if projection_outer_type.is_some_and(|outer| part.peel_refs() == outer)
+                || implementor.is_some_and(|implementor| part.peel_refs() == implementor)
+                || matches!(part.peel_refs().kind(), ty::Param(param) if param.name == rustc_span::kw::SelfUpper)
+            {
+                Some("Self".into())
+            } else if projection_type.is_some_and(|projection| part.peel_refs() == projection) {
+                projection_parameter.map(str::to_owned)
+            } else if part.has_non_region_param() {
+                self.projected_operation_type(owner, implementor, part, true).ok()
+            } else {
+                self.program
+                    .types
+                    .in_trait(tr, |types| types.signature_type(part))
+                    .ok()
+            }
+        };
+        let sig_inputs: Vec<Ty<'tcx>> = if let [input] = sig.inputs()
+            && let ty::Tuple(fields) = input.kind()
+        {
+            fields.iter().collect()
+        } else {
+            sig.inputs().to_vec()
+        };
+        let mut inputs = Vec::new();
+        for input in sig_inputs {
+            let mode = if matches!(input.kind(), ty::Ref(..)) { "" } else { "move " };
+            inputs.push(format!("{mode}{}", render(input)?));
+        }
+        let output = render(sig.output())?;
+        Some(format!("({}) -> {output}", inputs.join(", ")))
     }
 
     fn nested_implementor_operation_type(
@@ -1359,6 +1431,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let function = &self.program.functions[&self.key];
             let site_types = site.iter().filter_map(|arg| arg.as_type());
             'site_args: for arg in site_types {
+                if matches!(arg.peel_refs().kind(), ty::Closure(..)) {
+                    continue;
+                }
                 for part in arg.walk().filter_map(|arg| arg.as_type()) {
                     let ty::Alias(_, alias) = part.peel_refs().kind() else {
                         continue;
@@ -1522,7 +1597,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             lowered[0] = Some(self.direct_value(args[0])?);
         } else {
             for (index, arg) in args.iter().enumerate() {
-                lowered[index] = Some(self.direct_value(arg)?);
+                let mut function_arg: &'tcx Expr<'tcx> = *arg;
+                while let E::Use(inner, _) | E::DropTemps(inner) = function_arg.kind {
+                    function_arg = inner;
+                }
+                lowered[index] = Some(if matches!(function_arg.kind, E::Closure(_)) {
+                    self.function_value(function_arg, None)?
+                } else {
+                    self.direct_value(arg)?
+                });
             }
         }
         let implementor_is_contextual_self = implementor.is_some_and(|implementor| {
@@ -1570,6 +1653,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 actual_ty
             };
+            if let Some(text) = self.closure_operation_type(
+                tr,
+                owner,
+                implementor,
+                projection_outer_type,
+                projection_type,
+                projection_parameter.as_deref(),
+                raw_ty,
+            ) {
+                params.push(format!("arg{index}: {text}"));
+                values.push(lowered[index].take().unwrap());
+                continue;
+            }
             if let ty::Param(param) = raw_ty.kind()
                 && let Some(callback) = self.program.functions[&self.key]
                     .callables
@@ -2026,7 +2122,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                     |ty| {
                         let raw = ty;
                         let ty = ty.peel_refs();
-                        if let Some(projection) = owner_projection(ty) {
+                        if let Some(text) = self.closure_operation_type(
+                            tr,
+                            owner,
+                            implementor,
+                            projection_outer_type,
+                            projection_type,
+                            projection_parameter.as_deref(),
+                            raw,
+                        ) {
+                            text
+                        } else if let Some(projection) = owner_projection(ty) {
                             projection
                         } else if projection_outer_type.is_some_and(|outer| ty == outer)
                             || implementor.is_some_and(|implementor| ty == implementor)

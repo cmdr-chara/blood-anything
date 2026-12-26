@@ -3677,6 +3677,47 @@ fn iterator_reduction_trait_default(
     ))
 }
 
+fn iterator_find_trait_default<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    operation: &Operation<'tcx>,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+) -> Option<String> {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        || tcx.item_name(operation.method).as_str() != "find"
+        || !operations
+            .values()
+            .any(|operation| tcx.item_name(operation.method).as_str() == "next")
+    {
+        return None;
+    }
+    let inputs = operation_input_parts_named(&operation.declaration)?;
+    if inputs.len() != operation.arg_count || inputs.len() != 2 {
+        return None;
+    }
+    let (callback_inputs, callback_result) = function_type_parts(&inputs[1].2)?;
+    if callback_inputs.len() != 1 || callback_result != "bool" {
+        return None;
+    }
+    let (item_mode, item_ty) = &callback_inputs[0];
+    if operation.result != format!("Option<{item_ty}>") {
+        return None;
+    }
+    let call = format!("arg1({item_mode}baItem)");
+    Some(format!(
+        "{} {{
+    let baFound: {} = .None
+    loop {{
+    match Self.next(mut arg0) {{
+        .Some(baItem) => {{ if {call} {{ baFound = .Some(baItem); break }} }},
+        .None => break
+    }}
+}}
+    baFound
+}}",
+        operation.declaration, operation.result
+    ))
+}
+
 fn primitive_trait_implementor_valid(trait_path: &str, implementor: &str) -> bool {
     let float = matches!(implementor, "f32" | "f64");
     let unsigned = implementor.starts_with('u');
@@ -3981,6 +4022,9 @@ fn fuse_iterator_implementation<'tcx>(
 ) -> Option<String> {
     let mut methods = Vec::<String>::new();
     for operation in operations.values() {
+        if iterator_find_trait_default(tcx, operation, operations).is_some() {
+            continue;
+        }
         let reduction = matches!(tcx.item_name(operation.method).as_str(), "all" | "any")
             .then(|| {
                 let inputs = operation_input_parts(&operation.declaration)?;
@@ -4040,8 +4084,8 @@ fn fuse_iterator_implementation<'tcx>(
     {name}.item_lt<I>(arg0, arg1)
 }}"
                 ),
-                "item_collect_Vec_Self_Item_" => format!(
-                    "fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<I_Item> {{
+                "item_collect_Vec_Self_Item_" | "collect_Vec_Self_Item_" => format!(
+                    "fn {}(move arg0: Self) -> Vec<I_Item> {{
     let out: Vec<I_Item> = []
     while true {{
         match {name}.next(mut arg0) {{
@@ -4050,7 +4094,8 @@ fn fuse_iterator_implementation<'tcx>(
         }}
     }}
     out
-}}"
+}}",
+                    operation.name
                 ),
                 "last" => format!(
                     "fn last(move arg0: Self) -> Option<I_Item> {{
@@ -5001,6 +5046,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .values()
             .map(|operation| {
                 iterator_reduction_trait_default(tcx, operation, &operations)
+                    .or_else(|| iterator_find_trait_default(tcx, operation, &operations))
                     .unwrap_or_else(|| operation.declaration.clone())
             })
             .collect();
@@ -5546,7 +5592,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 let try_fold_overridden = matches!(
                     tcx.item_name(operation.method).as_str(),
-                    "all" | "any"
+                    "all" | "any" | "find"
                 ) && tcx
                     .associated_items(operation.owner)
                     .in_definition_order()
@@ -5559,7 +5605,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     supported = false;
                     break;
                 }
-                if iterator_reduction_trait_default(tcx, operation, &operations).is_some()
+                if (iterator_reduction_trait_default(tcx, operation, &operations).is_some()
+                    || iterator_find_trait_default(tcx, operation, &operations).is_some())
                     && !tcx
                         .impl_item_implementor_ids(imp)
                         .contains_key(&operation.method)
