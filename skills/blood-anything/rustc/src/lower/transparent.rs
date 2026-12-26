@@ -1,7 +1,8 @@
-use super::{Lower, block};
+use super::{ByteBufferCast, Lower, block};
 use crate::types::{array_len, ident};
 use hir::{Expr, ExprKind as E, Mutability, UnOp};
 use rustc_middle::ty::{self, Ty, TyCtxt, TypeckResults};
+use rustc_span::def_id::DefId;
 
 #[derive(Clone, Copy)]
 pub(super) struct TransparentArray<'tcx> {
@@ -249,4 +250,164 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ),
         ])))
     }
+    fn strip_transparent_trivial<'e>(mut expr: &'e Expr<'tcx>) -> &'e Expr<'tcx> {
+        loop {
+            match expr.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => expr = inner,
+                E::Block(block, _) if block.stmts.is_empty() && block.expr.is_some() => {
+                    expr = block.expr.unwrap();
+                }
+                _ => return expr,
+            }
+        }
+    }
+
+    // A structural array or slice place whose evaluation has no effect.
+    // Field projection through references to structs is built-in; custom
+    // overloaded dereferences, indexing and method calls are rejected because
+    // their effects would move from pointer construction to the later use.
+    fn byte_buffer_place(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Path(_) => true,
+            E::Field(base, _) => {
+                let owner = self.check.expr_ty(base).peel_refs();
+                matches!(owner.kind(), ty::Adt(def, _) if def.is_struct())
+                    && self.byte_buffer_place(base)
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => self.byte_buffer_place(inner),
+            _ => false,
+        }
+    }
+
+    // Prove the raw-pointer chain `slice.as_mut_ptr().cast::<P>()`, where
+    // `P` is an associated type whose every closed-world implementation is a
+    // fixed array of genuine MaybeUninit<u8>. The cast itself is only a
+    // provenance fact: no Blood value represents the raw pointer.
+    pub(super) fn byte_buffer_cast_parts(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Option<ByteBufferCast<'tcx>> {
+        let expr = Self::strip_transparent_trivial(expr);
+        let E::MethodCall(_, cast_input, [], _) = expr.kind else {
+            return None;
+        };
+        let cast = self.check.type_dependent_def_id(expr.hir_id)?;
+        if !self
+            .tcx
+            .is_diagnostic_item(rustc_span::sym::ptr_cast, cast)
+        {
+            return None;
+        }
+        let ty::RawPtr(pointee, Mutability::Mut) = self.check.expr_ty(expr).kind() else {
+            return None;
+        };
+        let ty::Alias(_, alias) = pointee.kind() else {
+            return None;
+        };
+        let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+            return None;
+        };
+        let owner = self.tcx.parent(assoc);
+        self.program.types.byte_assoc_array_impls(owner, assoc)?;
+
+        let cast_input = Self::strip_transparent_trivial(cast_input);
+        let E::MethodCall(_, source, [], _) = cast_input.kind else {
+            return None;
+        };
+        let as_mut_ptr = self.check.type_dependent_def_id(cast_input.hir_id)?;
+        if !self.inherent_slice_method(as_mut_ptr, &["as_mut_ptr"]) {
+            return None;
+        }
+        let ty::RawPtr(element, Mutability::Mut) = self.check.expr_ty(cast_input).kind() else {
+            return None;
+        };
+        if !crate::types::maybe_uninit_u8(self.tcx, *element) {
+            return None;
+        }
+        let ty::Ref(_, adjusted_pointee, Mutability::Mut) =
+            self.check.expr_ty_adjusted(source).kind()
+        else {
+            return None;
+        };
+        let ty::Slice(adjusted_element) = adjusted_pointee.kind() else {
+            return None;
+        };
+        if *adjusted_element != *element || !self.byte_buffer_place(source) {
+            return None;
+        }
+        Some(ByteBufferCast {
+            source,
+            owner,
+            assoc,
+        })
+    }
+
+    // The only supported use of that provenance is the unique direct mutable
+    // reborrow `&mut *ptr` feeding a trait operation whose formal input is
+    // the proven associated buffer type. Removing the entry makes a second
+    // use of the raw pointer fail conservatively instead of aliasing a view.
+    fn byte_buffer_cast_arg(&mut self, expr: &'tcx Expr<'tcx>) -> Option<String> {
+        let expr = Self::strip_transparent_trivial(expr);
+        let E::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, deref) = expr.kind else {
+            return None;
+        };
+        let deref = Self::strip_transparent_trivial(deref);
+        let E::Unary(UnOp::Deref, pointer) = deref.kind else {
+            return None;
+        };
+        let pointer = Self::strip_transparent_trivial(pointer);
+        let E::Path(ref path) = pointer.kind else {
+            return None;
+        };
+        let hir::def::Res::Local(key) = self.check.qpath_res(path, pointer.hir_id) else {
+            return None;
+        };
+        let cast = self.byte_buffer_casts.remove(&key)?;
+        let source = self.expr(cast.source).ok()?;
+        Some(format!("({source})[..]"))
+    }
+
+    pub(super) fn byte_buffer_projection(&self, ty: Ty<'tcx>) -> Option<(DefId, DefId)> {
+        let ty::Ref(_, pointee, Mutability::Mut) = ty.kind() else {
+            return None;
+        };
+        let ty::Alias(_, alias) = pointee.kind() else {
+            return None;
+        };
+        let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+            return None;
+        };
+        let owner = self.tcx.parent(assoc);
+        self.program
+            .types
+            .byte_assoc_array_impls(owner, assoc)
+            .map(|_| (owner, assoc))
+    }
+
+    // Reborrow a proven associated byte buffer as the witness ABI's mutable
+    // byte slice. A direct fixed-array reborrow uses the same contiguous
+    // memory; the raw-pointer form must carry the provenance recorded at its
+    // let binding.
+    pub(super) fn byte_buffer_operation_arg(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if self.byte_buffer_projection(self.check.expr_ty(expr)).is_none() {
+            return Ok(None);
+        }
+        if let Some(code) = self.byte_buffer_cast_arg(expr) {
+            return Ok(Some(code));
+        }
+        let expr = Self::strip_transparent_trivial(expr);
+        let E::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, place) = expr.kind else {
+            return Err("associated byte buffer argument".into());
+        };
+        let place = Self::strip_transparent_trivial(place);
+        if !self.byte_buffer_place(place) {
+            return Err("associated byte buffer place".into());
+        }
+        let code = self.expr(place)?;
+        Ok(Some(format!("({code})[..]")))
+    }
+
 }

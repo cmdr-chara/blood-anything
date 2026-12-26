@@ -278,6 +278,117 @@ class UninitUtf8Slice(unittest.TestCase):
             self.assertIn("invalid utf8 traps", output)
             self.assertIn("unchecked range bounds trap", output)
 
+
+def buffer_fixture(trait_public=False, impls=None, extra="", reuse=False):
+    if impls is None:
+        impls = [("u8", "u8", "[std::mem::MaybeUninit<u8>; 3]")]
+    if trait_public:
+        trait = '''pub trait Sealed: Copy {
+    type Buffer: 'static;
+    fn write(self, buf: &mut Self::Buffer) -> &str;
+}
+'''
+        sealed = "Sealed"
+    else:
+        trait = '''mod private {
+    pub trait Sealed: Copy {
+        type Buffer: 'static;
+        fn write(self, buf: &mut Self::Buffer) -> &str;
+    }
+}
+'''
+        sealed = "private::Sealed"
+    implementations = []
+    for implementor, value, assoc in impls:
+        implementations.append(f'''impl {sealed} for {implementor} {{
+    type Buffer = {assoc};
+    fn write(self, _buf: &mut Self::Buffer) -> &str {{ "" }}
+}}
+impl Integer for {implementor} {{}}
+''')
+    reuse_method = '''pub fn reuse<I: Integer>(&mut self, i: I) -> usize {
+        let p = self.bytes.as_mut_ptr().cast::<I::Buffer>();
+        i.write(unsafe { &mut *p });
+        i.write(unsafe { &mut *p });
+        0
+    }
+''' if reuse else ""
+    return f'''
+use std::mem::MaybeUninit;
+{trait}
+pub trait Integer: {sealed} {{}}
+pub struct Buffer {{ bytes: [MaybeUninit<u8>; 8] }}
+impl Buffer {{
+    pub fn format<I: Integer>(&mut self, i: I) -> &str {{
+        let p = self.bytes.as_mut_ptr().cast::<I::Buffer>();
+        i.write(unsafe {{ &mut *p }})
+    }}
+    {reuse_method}
+}}
+{extra}
+{''.join(implementations)}
+'''
+
+class BufferCastProofLimits(unittest.TestCase):
+    def translate(self, source):
+        tmp = tempfile.TemporaryDirectory()
+        root = Path(tmp.name)
+        (root / "probe.rs").write_text(source)
+        port = root / "port"
+        result = subprocess.run(
+            [*CLI, root / "probe.rs", port],
+            capture_output=True, text=True, timeout=600,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((port / "translation.json").read_text())
+        blood = (port / "port.blood").read_text()
+        self.addCleanup(tmp.cleanup)
+        return {item["name"]: item for item in report["functions"]}, blood
+
+    def test_private_trait_layout_proof_and_limits(self):
+        cases = [
+            ("public trait", buffer_fixture(trait_public=True)),
+            ("wrong initialized element", buffer_fixture(impls=[("u8", "u8", "[u8; 3]")])),
+            ("homonymous local element", buffer_fixture(
+                extra="mod fake { pub struct MaybeUninit<T>(pub T); }\n#[derive(Clone, Copy)] pub struct LocalCopy;",
+                impls=[("u8", "u8", "[fake::MaybeUninit<u8>; 3]")],
+            )),
+            ("generic implementor", buffer_fixture(
+                extra="""#[derive(Clone, Copy)] pub struct Wrap<T: Copy>(T);
+impl<T: Copy> private::Sealed for Wrap<T> {
+    type Buffer = [std::mem::MaybeUninit<u8>; 3];
+    fn write(self, _buf: &mut Self::Buffer) -> &str { "" }
+}
+impl<T: Copy> Integer for Wrap<T> {}
+""",
+                impls=[("u8", "u8", "[std::mem::MaybeUninit<u8>; 3]")],
+            )),
+        ]
+        for label, source in cases:
+            with self.subTest(label):
+                functions, _ = self.translate(source)
+                self.assertIsNotNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+
+    def test_private_exact_impl_has_forwarding_witness(self):
+        functions, blood = self.translate(buffer_fixture())
+        self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+        self.assertIn("impl BaTrait_private_Sealed<[Option<u8>; 3]> for u8", blood)
+        self.assertIn("let baByteBuffer1: [Option<u8>; 3]", blood)
+        self.assertIn("defer { for baByteOut1", blood)
+
+    def test_u64_usize_witness_homonyms_stay_unemitted(self):
+        functions, blood = self.translate(buffer_fixture(impls=[
+            ("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]"),
+            ("usize", "usize", "[std::mem::MaybeUninit<u8>; 20]"),
+        ]))
+        self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+        self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
+
+    def test_reused_raw_pointer_stays_blocked(self):
+        functions, _ = self.translate(buffer_fixture(reuse=True))
+        self.assertIsNotNone(functions["Buffer_reuse"]["todo"], functions["Buffer_reuse"])
+
+
 PINNED_POSITIVE = r'''
 test "pinned initialized conversion" {
     assert slice_buffer_to_str([Option<u8>.Some(120u8), Option<u8>.Some(104u8), Option<u8>.Some(101u8), Option<u8>.Some(108u8), Option<u8>.Some(108u8), Option<u8>.Some(111u8)], 2u64) == "ello"
@@ -344,6 +455,36 @@ def pinned_unsigned_positive():
     return "\n".join(lines) + "\n"
 
 
+def pinned_buffer_format_positive():
+    def byte(value):
+        return f"Option<u8>.Some({value}u8)"
+
+    def format_case(variable, assoc_width, blood_ty, suffix, value):
+        text = str(value)
+        offset = assoc_width - len(text)
+        lines = [
+            f"    let {variable} = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}",
+            f"    assert Buffer_format<[Option<u8>; {assoc_width}], {blood_ty}>(mut {variable}, {value}{suffix}) == \"{text}\"",
+        ]
+        for index in range(40):
+            expected = 88
+            if index < assoc_width and index >= offset:
+                expected = ord(text[index - offset])
+            lines.append(f"    assert {variable}.bytes[{index}] == {byte(expected)}")
+        return lines
+
+    lines = ['test "pinned buffer format writes through byte views" {']
+    lines.extend(format_case("fmt8", 3, "u8", "u8", 255))
+    lines.append('    assert Buffer_format<[Option<u8>; 3], u8>(mut fmt8, 7u8) == "7"')
+    lines.append(f"    assert fmt8.bytes[0] == {byte(ord('2'))}")
+    lines.append(f"    assert fmt8.bytes[1] == {byte(ord('5'))}")
+    lines.append(f"    assert fmt8.bytes[2] == {byte(ord('7'))}")
+    lines.extend(format_case("fmt16", 5, "u16", "u16", 65535))
+    lines.extend(format_case("fmt32", 10, "u32", "u32", 4294967295))
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 PINNED_NEGATIVE = r'''
 test "pinned uninitialized traps" {
     let text = slice_buffer_to_str([Option<u8>.Some(104u8), Option<u8>.None], 0u64)
@@ -376,11 +517,13 @@ class PinnedItoaSliceBuffer(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(functions["slice_buffer_to_str"]["todo"], functions["slice_buffer_to_str"])
+            self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
             for name in ["u8_write", "u16_write", "u32_write", "u64_write", "u128_write", "usize_write"]:
                 self.assertIsNone(functions[name]["todo"], functions[name])
             with open(port / "port.blood", "a") as file:
                 file.write(PINNED_POSITIVE)
                 file.write(pinned_unsigned_positive())
+                file.write(pinned_buffer_format_positive())
             env, check, check_report = run_blood(port, root)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(check_report.get("diagnostics"), [], check_report)
@@ -389,7 +532,7 @@ class PinnedItoaSliceBuffer(unittest.TestCase):
                 cwd=port, env=env, capture_output=True, text=True, timeout=600,
             )
             output = result.stdout + result.stderr
-            self.assertIn("executed=2 passed=2 failed=0 skipped=0 refused=0", output, output[-2500:])
+            self.assertIn("executed=3 passed=3 failed=0 skipped=0 refused=0", output, output[-2500:])
 
             negative = root / "negative-port"
             shutil.copytree(port, negative)
@@ -400,7 +543,7 @@ class PinnedItoaSliceBuffer(unittest.TestCase):
                 cwd=negative, env=env, capture_output=True, text=True, timeout=600,
             )
             output = result.stdout + result.stderr
-            self.assertIn("executed=5 passed=2 failed=3 skipped=0 refused=0", output, output[-2500:])
+            self.assertIn("executed=6 passed=3 failed=3 skipped=0 refused=0", output, output[-2500:])
             self.assertIn("assertion_failed", output)
             self.assertIn("bounds_check", output)
 
