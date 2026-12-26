@@ -386,7 +386,7 @@ alg="$src/Rust/src"
   echo '#[derive(Copy, Clone, PartialEq, Eq, Debug)]'
   sed -n '/^pub enum Players {/,/^}/p; /^fn win_check(/,/^}/p' "$alg/graph/depth_first_search_tic_tac_toe.rs"
 } >> "$probe/src/main.rs"
-sed -n '/^const B:/p; /^const W:/p; /^macro_rules! iterate {/,/^}/p; /^type State =/p; /^fn state_new(/,/^}/p; /^fn state_copy(/,/^}/p; /^fn state_dump(/,/^}/p; /^fn pi(/,/^}/p; /^fn chi(/,/^}/p; /^fn pad101(/,/^}/p' "$alg/hashing/sha3.rs" >> "$probe/src/main.rs"
+sed -n '/^const [BWL]:/p; /^macro_rules! iterate {/,/^}/p; /^type State =/p; /^fn state_new(/,/^}/p; /^fn state_fill(/,/^}/p; /^fn state_copy(/,/^}/p; /^fn state_dump(/,/^}/p; /^fn theta(/,/^}/p; /^fn rho(/,/^}/p; /^fn pi(/,/^}/p; /^fn chi(/,/^}/p; /^fn rc(/,/^}/p; /^fn iota(/,/^}/p; /^fn rnd(/,/^}/p; /^fn keccak_f(/,/^}/p; /^fn pad101(/,/^}/p' "$alg/hashing/sha3.rs" >> "$probe/src/main.rs"
 {
   sed -n '6,14p;162,194p' "$alg/general/huffman_encoding.rs"
   echo '}'

@@ -3534,9 +3534,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // Render a hole carrying a format spec. The content is materialized into
     // a temporary string and then padded, which matches Rust byte for byte:
     // fill padding treats the sign as part of the text, widths count chars,
-    // and content longer than the width is never truncated. The combinations
-    // left out — sign-aware zero padding on signed integers, center
-    // alignment — do not reduce to the padding primitives exactly.
+    // and content longer than the width is never truncated. Zero padding
+    // handles the sign separately, before the first digit.
     fn fmt_push_spec(
         &mut self,
         buf: &str,
@@ -3591,13 +3590,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if spec.sign_plus && !numeric {
             return Err("fmt sign type".into());
         }
-        // Zero padding is sign-aware in Rust: exact for unsigned integers
-        // through the pad primitive, but negative signed values move the
-        // zeros after the sign, which the primitive does not reproduce.
         let signed = matches!(ty.kind(), ty::Int(..));
-        if spec.zero_pad && signed {
-            return Err("fmt zero signed".into());
-        }
         if spec.zero_pad && !numeric {
             return Err("fmt zero type".into());
         }
@@ -3613,26 +3606,37 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             if spec.zero_pad { 48 } else { spec.fill }
         );
 
-        // Fast path: zero-padded unsigned integers. The zero flag overrides
-        // both fill and alignment, and a plus sign precedes the zeros.
+        // The zero flag overrides fill and alignment. A sign consumes one
+        // column if present, even when the requested width is zero.
         if spec.zero_pad {
-            let width = width.clone().ok_or("fmt zero width")?;
+            let width = width.ok_or("fmt zero width")?;
             let conv = self.fmt_int_conv(ty, value)?;
-            if spec.sign_plus {
-                if matches!(spec.width, Some((true, _))) {
-                    // A dynamic width can be zero, where subtracting the sign
-                    // column would underflow.
-                    return Err("fmt zero dynamic sign".into());
-                }
-                lines.push(format!("{buf}.push(\"+\")"));
-                lines.push(format!(
-                    "std.text.push_u64_pad_start(mut {buf}, {conv}, {width} - 1u64, {fill})"
-                ));
+            let negative = format!("({conv}) < 0i64");
+            let magnitude = if signed {
+                let positive = if spec.sign_plus {
+                    format!(" else {{ {buf}.push(\"+\") }}")
+                } else {
+                    String::new()
+                };
+                lines.push(format!("if {negative} {{ {buf}.push(\"-\") }}{positive}"));
+                // The magnitude of i64::MIN only fits in an unsigned type.
+                format!("({conv}).unsigned_abs()")
             } else {
-                lines.push(format!(
-                    "std.text.push_u64_pad_start(mut {buf}, {conv}, {width}, {fill})"
-                ));
+                conv
+            };
+            if spec.sign_plus && !signed {
+                lines.push(format!("{buf}.push(\"+\")"));
             }
+            let digits = if spec.sign_plus {
+                format!("if {width} > 0u64 {{ {width} - 1u64 }} else {{ 0u64 }}")
+            } else if signed {
+                format!("if {negative} && {width} > 0u64 {{ {width} - 1u64 }} else {{ {width} }}")
+            } else {
+                width
+            };
+            lines.push(format!(
+                "std.text.push_u64_pad_start(mut {buf}, {magnitude}, {digits}, {fill})"
+            ));
             return Ok(());
         }
 
@@ -8566,6 +8570,27 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(format!("{source}[{start}..{end}]"))
     }
 
+    fn overloaded_slice_witness(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        if self.suppress_deref_adjust_error
+            || !self.check.expr_ty_adjusted(e).peel_refs().is_slice()
+            || !self.check.expr_adjustments(e).iter().any(|adjustment| {
+                matches!(
+                    adjustment.kind,
+                    Adjust::Deref(DerefAdjustKind::Overloaded(ref overloaded))
+                        if overloaded.mutbl == hir::Mutability::Not
+                )
+            })
+        {
+            return Ok(None);
+        }
+        let receiver = if let E::AddrOf(_, hir::Mutability::Not, inner) = e.kind {
+            inner
+        } else {
+            e
+        };
+        self.param_deref_witness_inner(e, receiver)
+    }
+
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
         if let Some(code) = self.expr_substitutions.get(&e.hir_id) {
             return Ok(code.clone());
@@ -8633,6 +8658,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             && self.box_write_place(place)
         {
             return Err("mutable Box dereference".into());
+        }
+        if let Some(witness) = self.overloaded_slice_witness(e)? {
+            return Ok(witness);
         }
         let code = if self.fallible(self.check.expr_ty(e)) && !self.raw_results.remove(&e.hir_id) {
             self.result_expr(e)?
@@ -9485,12 +9513,6 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if let Some(code) = self.loan_field_assignment(x, op, y)? {
                     return Ok(code);
                 }
-                let computed = self.computed_mutable_slice_index(x)?;
-                let lhs = if computed.is_some() {
-                    String::new()
-                } else {
-                    self.expr(x)?
-                };
                 // Rust evaluates the RHS of a builtin compound assignment
                 // before evaluating the destination place, including indices.
                 let source = self.ty(place)?;
@@ -9500,25 +9522,28 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     self.expr(y)?
                 };
                 let rhs = self.unique_local(format!("baOperand{}", e.hir_id.local_id.as_u32()));
-                let assignment = if let Some((view, _, _, index)) = &computed {
-                    format!("{view}[{index}] {op} {rhs}")
-                } else if place.is_bool() {
-                    // Only a local can be repeated without evaluating a place
-                    // twice. The RHS is already saved, so it always runs.
-                    if !matches!(x.kind, E::Path(_)) {
-                        return Err("compound boolean place".into());
-                    }
+                let mut lines = vec![format!("let {rhs}: {source} = {value}")];
+                if place.is_bool() {
                     let logical = match op {
                         "&=" => "&&",
                         "|=" => "||",
                         "^=" => "!=",
                         _ => return Err("compound boolean operator".into()),
                     };
-                    format!("{lhs} = {lhs} {logical} {rhs}")
+                    // The logical expression may short-circuit only after the
+                    // operand and every effectful index have been evaluated.
+                    let lhs = self.stable_compound_place(x, &mut lines, true)
+                        .map_err(|_| "compound boolean place")?;
+                    lines.push(format!("{lhs} = {lhs} {logical} {rhs}"));
+                    lines.extend(self.assignment_writebacks(x));
+                    return Ok(block(&lines));
+                }
+                let computed = self.computed_mutable_slice_index(x)?;
+                let assignment = if let Some((view, _, _, index)) = &computed {
+                    format!("{view}[{index}] {op} {rhs}")
                 } else {
-                    format!("{lhs} {op} {rhs}")
+                    format!("{} {op} {rhs}", self.expr(x)?)
                 };
-                let mut lines = vec![format!("let {rhs}: {source} = {value}")];
                 if let Some((unit_view, unit_ty)) = self.mutable_unit_place(x)? {
                     let view =
                         self.unique_local(format!("baUnitAssign{}", e.hir_id.local_id.as_u32()));

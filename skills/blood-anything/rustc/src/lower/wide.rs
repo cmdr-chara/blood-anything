@@ -542,29 +542,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(value)
     }
 
-    // Replace every index expression in a wide compound-assignment place by
-    // a temporary evaluated after the RHS. Index expressions themselves may
-    // have effects, but the root must be an owned local/field chain: a
-    // reference or call receiver would have ownership and aliasing semantics
-    // that a repeated Blood place cannot represent exactly.
-    fn stable_wide_place(
+    // Materialize each index after the RHS and before the next bounds check.
+    // Boolean operations also support an exclusive input with a fixed binding.
+    pub(super) fn stable_compound_place(
         &mut self,
         place: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
+        allow_mut_input: bool,
     ) -> Code {
         match place.kind {
-            E::DropTemps(inner) | E::Use(inner, _) => self.stable_wide_place(inner, lines),
-            E::Path(ref path)
-                if matches!(self.check.qpath_res(path, place.hir_id), Res::Local(_))
-                    && !self.check.expr_ty(place).is_ref() =>
-            {
+            E::DropTemps(inner) | E::Use(inner, _) => {
+                self.stable_compound_place(inner, lines, allow_mut_input)
+            }
+            E::Path(ref path) if let Res::Local(id) = self.check.qpath_res(path, place.hir_id) => {
+                let ty = self.check.expr_ty(place);
+                if ty.is_ref()
+                    && !(allow_mut_input
+                        && self.origins.contains_key(&id)
+                        && self.fixed_local(place)
+                        && matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if !inner.is_ref()))
+                {
+                    return Err("128-bit compound place".into());
+                }
                 self.path(place, path)
             }
             E::Field(base, field)
                 if self.local_field_place(place) && !self.box_write_place(place) =>
             {
                 let base_ty = self.check.expr_ty_adjusted(base);
-                let base = self.stable_wide_place(base, lines)?;
+                let base = self.stable_compound_place(base, lines, allow_mut_input)?;
                 let name = match base_ty.peel_refs().kind() {
                     ty::Adt(..) => ident(field),
                     ty::Tuple(fields) if fields.len() == 1 => ident(field),
@@ -574,7 +580,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             E::Index(base, index, _) if self.builtin_index(base, index)
                 && !self.check.expr_ty(base).peel_refs().is_box() => {
-                let base = self.stable_wide_place(base, lines)?;
+                let base = self.stable_compound_place(base, lines, allow_mut_input)?;
                 let at = self.unique_local(format!("baWideAt{}", index.hir_id.local_id.as_u32()));
                 let bound = self.slice_bound(index)?;
                 lines.push(format!("let {at}: u64 = {bound}"));
@@ -600,7 +606,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             "let {first}: (u64, u64) = {}",
             self.wide_value(value)?
         )];
-        let stable = self.stable_wide_place(place, &mut lines)?;
+        let stable = self.stable_compound_place(place, &mut lines, false)?;
         lines.push(format!("{stable} = {first}"));
         Ok(block(&lines))
     }
@@ -629,7 +635,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.wide_value(operand)?
         };
         let mut lines = vec![format!("let {rhs}: {rhs_ty} = {rhs_value}")];
-        let stable = self.stable_wide_place(place, &mut lines)?;
+        let stable = self.stable_compound_place(place, &mut lines, false)?;
         // Reuse the ordinary operator lowering with both operands already evaluated.
         let saved = std::mem::replace(
             &mut self.expr_substitutions,

@@ -1999,6 +1999,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             self.string_substitution(actual, declared, index, &mut borrowed_text)?;
         }
+        // A specialized call can bypass the witness internally while the
+        // corresponding public generic remains callable with the same
+        // concrete arguments. Register the exact standard Deref impl for
+        // that instantiation as part of normal witness propagation.
+        if key.args.is_some()
+            && let Some(instantiation) = instantiation
+            && let Some(original) = self.program.functions.get(&Key::original(key.id))
+        {
+            for &(owner, index) in &original.traits {
+                let Some(actual) = instantiation
+                    .get(index as usize)
+                    .and_then(|arg| arg.as_type())
+                else {
+                    continue;
+                };
+                if !actual.has_non_region_param()
+                    && self.tcx.lang_items().deref_trait() == Some(owner)
+                {
+                    self.register_std_deref_impl(owner, actual);
+                }
+            }
+        }
         if key.args.is_none()
             && let Some(instantiation) = instantiation
         {
@@ -2067,6 +2089,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                         continue;
                     }
                     if self.register_std_to_string_impl(owner, actual) {
+                        continue;
+                    }
+                    if self.register_std_range_iterator_impl(owner, actual) {
+                        self.concrete_witnesses.push((owner, actual));
                         continue;
                     }
                     // A trait and implementor that both come from dependency
@@ -4412,6 +4438,40 @@ impl<'tcx> Lower<'_, 'tcx> {
                 found,
             ]));
         }
+        if args.is_empty()
+            && !id.is_local()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "core::hint::unreachable_unchecked" | "std::hint::unreachable_unchecked"
+            )
+        {
+            // The caller's unsafe contract says this point cannot be reached.
+            // If the contract is violated the Rust program has undefined
+            // behavior, so trapping is a sound refinement.
+            return Ok("{ assert false }".into());
+        }
+        if let [bytes] = args
+            && !id.is_local()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "core::str::from_utf8_unchecked" | "std::str::from_utf8_unchecked"
+            )
+        {
+            let input_ty = self.check.expr_ty(bytes).peel_refs();
+            if !matches!(input_ty.kind(), ty::Slice(element) if *element == tcx.types.u8) {
+                return Err("utf8 unchecked input".into());
+            }
+            // Valid UTF-8 is the unsafe precondition. Reuse the validator and
+            // trap if the contract is violated; valid inputs are exact.
+            let suffix = e.hir_id.local_id.as_u32();
+            let input = self.unique_local(format!("baUtf8Unchecked{suffix}"));
+            return Ok(block(&[
+                format!("let {input}: [u8] = {}", self.expr(bytes)?),
+                format!(
+                    "match (try std.text.from_utf8_slice({input})) {{ .Ok(baUtf8Text) => baUtf8Text, .Err(_) => {{ assert false }} }}"
+                ),
+            ]));
+        }
         if let [bytes] = args
             && !id.is_local()
             && matches!(
@@ -5095,6 +5155,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "split_first",
                 "split_last",
                 "split_at_checked",
+                "split_at",
             ],
         ) {
             return Ok(None);
@@ -5103,7 +5164,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.program.types.snapshot_output(output) {
             return Err("non-immutable slice access".into());
         }
-        if name == "split_at_checked"
+        if matches!(name, "split_at_checked" | "split_at")
             && self
                 .check
                 .expr_ty(receiver)
@@ -5111,11 +5172,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .filter_map(|arg| arg.as_type())
                 .any(|ty| matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)))
         {
-            return Err("mutable split_at_checked receiver".into());
+            return Err(format!("mutable {name} receiver"));
         }
         // The remainder borrows the source. Rebinding an &mut &[T]
         // cursor would overwrite its lender in Blood while the view is live.
-        if matches!(name, "split_first" | "split_last" | "split_at_checked")
+        if matches!(name, "split_first" | "split_last" | "split_at_checked" | "split_at")
             && (!crate::types::shared_slice(self.check.expr_ty_adjusted(receiver))
                 || self.slice_view_can_escape()?)
         {
@@ -5151,14 +5212,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                     some(index_name.clone())
                 )
             }
-            ("split_at_checked", [index]) => {
+            ("split_at_checked" | "split_at", [index]) => {
                 // Evaluate the receiver before the index, even for an invalid split.
                 let mid = self.unique_local(format!("baMid{n}"));
                 lines.push(format!("let {mid}: u64 = {}", self.expr(index)?));
                 let pair = format!("({source_name}[0..{mid}], {source_name}[{mid}..])");
-                format!(
-                    "if {mid} <= {source_name}.len() {{ {option}.Some({pair}) }} else {{ {option}.None }}"
-                )
+                if name == "split_at" {
+                    // The first slice checks the upper bound before producing either view.
+                    pair
+                } else {
+                    format!(
+                        "if {mid} <= {source_name}.len() {{ {option}.Some({pair}) }} else {{ {option}.None }}"
+                    )
+                }
             }
             ("split_first", []) => format!(
                 "if {source_name}.len() > 0 {{ {option}.Some((({source_name}[0]).clone(), {source_name}[1..])) }} else {{ {option}.None }}"
@@ -7925,6 +7991,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    fn register_std_range_iterator_impl(
+        &mut self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+    ) -> bool {
+        if self.tcx.lang_items().iterator_trait() != Some(owner)
+            || !self.program.types.integer_range(actual)
+        {
+            return false;
+        }
+        let ty::Adt(_, args) = actual.kind() else {
+            return false;
+        };
+        let Ok(item) = self.program.types.blood(args.type_at(0)) else {
+            return false;
+        };
+        let Ok(implementor) = self.program.types.blood(actual) else {
+            return false;
+        };
+        let entry = (owner, implementor, item);
+        let mut impls = self.program.std_range_iterator_impls.borrow_mut();
+        if !impls.contains(&entry) {
+            impls.push(entry);
+        }
+        true
+    }
+
     // The standard ToString witness for text is exact: String, str and their
     // shared references all erase to Blood text, whose clone is the same
     // sequence of scalars produced by Display.
@@ -8007,9 +8100,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         e: &'tcx Expr<'tcx>,
         receiver: &'tcx Expr<'tcx>,
     ) -> Result<Option<String>, String> {
-        let ty::Param(param) = self.check.expr_ty(receiver).peel_refs().kind() else {
-            return Ok(None);
-        };
         if !self
             .check
             .expr_adjustments(receiver)
@@ -8025,6 +8115,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(None);
         }
+        self.param_deref_witness_inner(e, receiver)
+    }
+
+    pub(super) fn param_deref_witness_inner(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let ty::Param(param) = self.check.expr_ty(receiver).peel_refs().kind() else {
+            return Ok(None);
+        };
         let tcx = self.tcx;
         let Some(deref_tr) = tcx.lang_items().deref_trait() else {
             return Ok(None);
@@ -8858,6 +8959,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 }
             };
+            if name == "as_ref" {
+                let output = self.check.expr_ty(e).peel_refs();
+                let read = if output.is_str() && crate::types::cow_str(tcx, ty) {
+                    Some("baCowStrRead")
+                } else if matches!(output.kind(), ty::Slice(element) if *element == tcx.types.u8)
+                    && crate::types::cow_byte_slice(tcx, ty)
+                {
+                    Some("baCowBytesRead")
+                } else {
+                    None
+                };
+                if let Some(read) = read {
+                    return Ok(format!("{read}(({}).clone())", self.expr(receiver)?));
+                }
+            }
             let output_element = match self.check.expr_ty(e).peel_refs().kind() {
                 ty::Slice(element) => Some(*element),
                 _ => None,
@@ -9038,6 +9154,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 tcx.mk_args_from_iter(std::iter::once(hidden.into()).chain(raw_args.iter().skip(1)))
             };
+            let iterator_next = tcx
+                .opt_associated_item(id)
+                .and_then(|item| item.trait_item_def_id())
+                .unwrap_or(id);
+            if tcx.is_lang_item(iterator_next, LangItem::IteratorNext)
+                && let Some(tr) = tcx.trait_of_assoc(id)
+                && let Some(self_ty) = iterator_args.get(0).and_then(|arg| arg.as_type())
+                && matches!(self_ty.peel_refs().kind(), ty::Param(_))
+                && self.trait_bound_proven(tr, self_ty)
+            {
+                return self.call_operation_with_site(
+                    e,
+                    tr,
+                    id,
+                    &all,
+                    false,
+                    Some(iterator_args),
+                );
+            }
             let (iterator_target, iterator_types) = self.resolved(id, iterator_args);
             if !iterator_target.is_local() {
                 let reduced = self.reduce(e, receiver, name, args);
@@ -9240,6 +9375,69 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             self.helper(helper);
             return Ok(format!("{helper}({})", self.expr(receiver)?));
+        }
+        // char::encode_utf8 writes the scalar's UTF-8 bytes into the caller's
+        // buffer and panics before writing when it is too short. Blood text is
+        // immutable, so the result is an owned snapshot of those bytes; write
+        // the prefix back for a simple local buffer. A temporary buffer is
+        // dropped unobserved and needs no writeback.
+        if ty.is_char()
+            && name == "encode_utf8"
+            && let [buffer] = args
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let buffer_ty = self.check.expr_ty(buffer).peel_refs();
+            let element = match buffer_ty.kind() {
+                ty::Array(element, _) | ty::Slice(element) => *element,
+                _ => return Err("encode_utf8 buffer".into()),
+            };
+            if element != tcx.types.u8 {
+                return Err("encode_utf8 buffer".into());
+            }
+            if !matches!(self.check.expr_ty_adjusted(e).kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str()) {
+                return Err("mutable utf8 result alias".into());
+            }
+            let mut buffer_place = buffer;
+            loop {
+                match buffer_place.kind {
+                    E::DropTemps(inner) | E::Use(inner, _) => buffer_place = inner,
+                    _ => break,
+                }
+            }
+            let E::AddrOf(_, hir::Mutability::Mut, buffer_inner) = buffer_place.kind else {
+                return Err("encode_utf8 buffer temporary".into());
+            };
+            let writeback = match buffer_inner.kind {
+                E::Path(ref path) if matches!(self.check.qpath_res(path, buffer_inner.hir_id), Res::Local(_))
+                    && matches!(self.check.expr_ty(buffer_inner).kind(), ty::Array(..)) => true,
+                // Only a fresh array can be discarded without a store.
+                E::Array(..) | E::Repeat(..) | E::Block(..)
+                    if matches!(self.check.expr_ty(buffer_inner).kind(), ty::Array(..)) => false,
+                _ => return Err("encode_utf8 buffer writeback".into()),
+            };
+            let n = e.hir_id.local_id.as_u32();
+            let scalar = self.unique_local(format!("baEncodeScalar{n}"));
+            let text = self.unique_local(format!("baEncodeText{n}"));
+            let bytes = self.unique_local(format!("baEncodeBytes{n}"));
+            let index = self.unique_local(format!("baEncodeIndex{n}"));
+            let target = self.expr(buffer)?;
+            let mut lines = vec![
+                format!("let {scalar}: u32 = {}", self.expr(receiver)?),
+                format!("let {text}: str = std.text.from_scalar({scalar})"),
+                format!("let {bytes}: [u8] = {{ let x: [u8] = {text}; x }}"),
+                format!("assert {bytes}.len() <= ({target}).len()"),
+            ];
+            if writeback {
+                lines.push(format!("let {index}: u64 = 0"));
+                lines.push(format!(
+                    "while {index} < {bytes}.len() {{ {target}[{index}] = {bytes}[{index}]
+{index} += 1 }}"
+                ));
+            }
+            lines.push(text);
+            return Ok(block(&lines));
         }
         // char::to_digit folds the three digit ranges exactly like core:
         // values below the radix in their class, letters case-insensitive,
@@ -10021,11 +10219,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::Option))
             })
             && matches!(args[0].kind, E::Lit(_));
-        // Both split helpers return a fresh Option with two owned strings.
-        // Only move out of this temporary, never a reusable borrowed tuple.
+        // These calls return a fresh Option. The slice lowering also checks
+        // that views cannot escape. Moving a reusable borrowed tuple here
+        // would invalidate subsequent reads.
         if option
             && (literal_expect || self.is_option_unwrap(id))
-            && self.is_text_call(receiver, &["split_once", "rsplit_once"])
+            && (self.is_text_call(receiver, &["split_once", "rsplit_once"])
+                || self.check.type_dependent_def_id(receiver.hir_id).is_some_and(|method| {
+                    self.inherent_slice_method(method, &["split_first", "split_last", "split_at_checked"])
+                }))
         {
             let recv = self.expr(receiver)?;
             return Ok(format!(

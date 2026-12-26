@@ -704,7 +704,7 @@ test "trait parameter result error" {
         self.assertTrue(todos["reverse_wide"])
         # find_char translates now: a char pattern is exactly its UTF-8 substring search.
         self.assertFalse(todos["find_char"])
-        self.assertTrue(todos["split_at_slice"])
+        self.assertFalse(todos["split_at_slice"])
 
     def test_missing_map_index_traps(self):
         tmp = tempfile.TemporaryDirectory()

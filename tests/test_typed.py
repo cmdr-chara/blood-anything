@@ -3534,6 +3534,7 @@ pub fn mapped(v: &[u32]) -> u32 { total(v.iter().map(|x| x * 2)) }
 pub fn early(v: &[u32]) -> u32 { first(v.iter().map(|x| 10 / x)) }
 pub fn plain(v: &[u32]) -> u32 { first(v.iter().copied()) + total(v.iter().copied()) }
 pub fn twice(mut xs: impl Iterator<Item = u32>) -> u32 { let a = xs.next().unwrap(); a + xs.sum::<u32>() }
+pub fn sum_range() -> u32 { twice(2..5) }
 pub fn some(mut xs: impl Iterator<Item = u32>) -> bool { xs.any(|x| x > 2) }
 pub fn up(a: usize, b: usize) -> usize { a.div_ceil(b) }
 pub fn arr(x: Option<[u16; 2]>) -> u16 { let Some([a, b]) = x else { return 9; }; a * 10 + b }
@@ -3546,7 +3547,7 @@ pub fn then(b: i64, n: &mut i64) -> Option<i64> { (b > 2).then(|| { *n += 1; 10 
         _, items = self.translate(source, port)
         self.assertEqual({name: item["todo"] for name, item in items.items() if item["todo"]}, {
             "early": "lazy iterator argument",
-            "twice": "borrowed iterator parameter",
+            "sum_range": "concrete trait witness",
             "some": "borrowed iterator parameter",
             "alt": "pattern",
         })
@@ -3555,7 +3556,27 @@ pub fn then(b: i64, n: &mut i64) -> Option<i64> { (b > 2).then(|| { *n += 1; 10 
         self.assertNotIn("while baBytes", generated)
         self.assertIn("baChunkValue", generated)
         (port / "stream_test.blood").write_text("""namespace baport
+struct Cursor { pos: u32 }
+impl BaTrait_std_iter_Iterator<u32> for Cursor {
+    fn next(mut arg0: Self) -> Option<u32> {
+        if arg0.pos >= 5u32 { return Option<u32>.None }
+        let current = arg0.pos
+        arg0.pos += 1
+        Option<u32>.Some(current)
+    }
+    fn sum_u32(move arg0: Self) -> u32 {
+        let remaining: u32 = 0
+        let pos = arg0.pos
+        while pos < 5u32 {
+            remaining += pos
+            pos += 1
+        }
+        remaining
+    }
+}
 test "iterator parameters" {
+    assert twice<Cursor>(Cursor { pos: 2 }) == 9u32
+    assert twice<Cursor>(Cursor { pos: 4 }) == 4u32
     let v: Vec<u32> = [5, 2, 3]
     let none: Vec<u32> = []
     assert mapped(v) == 36 && mapped(none) == 0 && plain(v) == 23 && plain(none) == 0

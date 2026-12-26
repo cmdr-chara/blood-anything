@@ -1252,6 +1252,99 @@ test "configuration change with hook {enabled}" {{
     tests
 }
 
+fn alarm_updates() -> String {
+    use pz_inventory::{alarm::AlarmTime, item::AlarmData};
+
+    let mut tests = String::from("namespace ba_pz_inventory\n");
+    for (server, client, has_square) in [
+        (false, false, true),
+        (true, false, true),
+        (false, true, true),
+        (true, false, false),
+    ] {
+        let mut alarm = AlarmData {
+            alarm_hour: 7, alarm_minutes: 20, alarm_set: true, ..AlarmData::default()
+        };
+        writeln!(tests, "test \"alarm server {server} client {client} square {has_square}\" {{").unwrap();
+        tests.push_str("    let a = AlarmData { alarm_hour: 7, alarm_minutes: 20, alarm_set: true, ring_since: -1.0, force_dont_ring: -1 }\n");
+        for (i, (minutes, age)) in [(29, 2.0), (20, 2.0), (20, 2.5), (20, 2.501), (21, 3.0)]
+            .into_iter().enumerate()
+        {
+            let now = AlarmTime {
+                hour: 7, minutes, world_age_hours: age, multiplayer: server || client, server, client,
+            };
+            let effects = alarm.update(&now, has_square);
+            writeln!(tests, "    let e{i} = item__AlarmData_update(mut a, AlarmTime {{ hour: 7, minutes: {minutes}, world_age_hours: f64.from_bits({}u64), multiplayer: {}, server: {server}, client: {client} }}, {has_square})", age.to_bits(), now.multiplayer).unwrap();
+            for (field, flag) in [
+                ("started_ringing", effects.started_ringing),
+                ("stopped_ringing", effects.stopped_ringing),
+                ("item_sound", effects.item_sound),
+                ("world_sound", effects.world_sound),
+                ("sync", effects.sync),
+                ("add_to_process_items", effects.add_to_process_items),
+                ("remove_from_process_items", effects.remove_from_process_items),
+            ] {
+                writeln!(tests, "    assert e{i}.{field} == {flag}").unwrap();
+            }
+            writeln!(tests, "    assert a.ring_since.to_bits() == {}u64", alarm.ring_since.to_bits()).unwrap();
+            writeln!(tests, "    assert a.force_dont_ring == {}", alarm.force_dont_ring).unwrap();
+            writeln!(tests, "    assert a.alarm_set == {}", alarm.alarm_set).unwrap();
+        }
+        tests.push_str("}\n");
+    }
+    tests
+}
+
+fn account_timestamps() -> String {
+    use pz_network::{LocalDateTime, server::Account};
+
+    let mut tests = String::from("namespace ba_pz_network\ntest \"account login timestamps\" {\n");
+    tests.push_str("    let account = Account { id: 0, user_name: .None, pwd: .None, auth_type: 1, use_steam_relay: false, save_pwd: true, player_first_and_last_name: .None, icon: .None, time_played: 0, last_logon: .None }\n");
+    let mut account = Account { last_logon: None, ..Account::default() };
+    assert_eq!(account.last_logon_string(), None);
+    tests.push_str("    assert server__Account_last_logon_string(account) == Option<str>.None\n");
+    for (i, (year, month, day, hour, minute, second)) in [
+        (1, 1, 1, 0, 0, 0),
+        (42, 3, 4, 5, 6, 7),
+        (2000, 2, 29, 12, 30, 0),
+        (9999, 12, 31, 23, 59, 59),
+    ].into_iter().enumerate() {
+        let stamp = format!("{year:04}-{month:02}-{day:02} {hour:02}:{minute:02}:{second:02}");
+        let t = LocalDateTime::parse_db(&stamp).unwrap();
+        account.last_logon = Some(t);
+        writeln!(tests, "    let date{i} = Ext_jiff__civil__Date {{ inner: Ext_jiff__jiff_core__civil__Date {{ year: {year}, month: {month}, day: {day} }} }}").unwrap();
+        writeln!(tests, "    let time{i} = Ext_jiff__civil__Time {{ inner: Ext_jiff__jiff_core__civil__Time {{ hour: {hour}, minute: {minute}, second: {second}, subsec_nanosecond: 0 }} }}").unwrap();
+        writeln!(tests, "    let t{i} = LocalDateTime {{ field0: Ext_jiff__civil__DateTime {{ date: date{i}, time: time{i} }} }}").unwrap();
+        writeln!(tests, "    assert datetime__LocalDateTime_format_db(t{i}) == {:?}", t.format_db()).unwrap();
+        writeln!(tests, "    account.last_logon = Option<LocalDateTime>.Some(t{i})").unwrap();
+        writeln!(tests, "    assert server__Account_last_logon_string(account) == Option<str>.Some({:?})", account.last_logon_string().unwrap()).unwrap();
+    }
+    tests.push_str("}\n");
+    tests
+}
+
+fn log_timestamps() -> String {
+    use pz_core::debug::LocalTime;
+
+    let mut tests = String::from("namespace ba_pz_core\ntest \"log date and time padding\" {\n");
+    for (index, year) in [i64::MIN, -12034, -42, -1, 0, 7, 2026, 12345, i64::MAX]
+        .into_iter()
+        .enumerate()
+    {
+        let t = LocalTime { year, month: 2, day: 3, hour: 4, minute: 5, second: 6, milli: 7 };
+        let literal = if year == i64::MIN {
+            "(-9223372036854775807i64 - 1i64)".to_owned()
+        } else {
+            format!("{year}i64")
+        };
+        writeln!(tests, "    let t{index} = LocalTime {{ year: {literal}, month: 2, day: 3, hour: 4, minute: 5, second: 6, milli: 7 }}").unwrap();
+        writeln!(tests, "    assert debug__LocalTime_date_time_stamp(t{index}) == {:?}", t.date_time_stamp()).unwrap();
+        writeln!(tests, "    assert debug__LocalTime_zlogger_stamp(t{index}) == {:?}", t.zlogger_stamp()).unwrap();
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn debug_categories() -> String {
     use pz_core::debug::DebugType;
 
@@ -3221,6 +3314,9 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("constructors_test.blood"), value_constructors())?;
     std::fs::write(output.join("square_test.blood"), square_value())?;
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;
+    std::fs::write(output.join("timestamps_test.blood"), log_timestamps())?;
+    std::fs::write(output.join("accounts_test.blood"), account_timestamps())?;
+    std::fs::write(output.join("alarms_test.blood"), alarm_updates())?;
     let core = std::fs::read_to_string(output.join("pz_core/mod.blood"))?;
     std::fs::write(output.join("config_log_test.blood"), config_log(&core))?;
     std::fs::write(

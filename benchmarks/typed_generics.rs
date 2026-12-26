@@ -1169,6 +1169,17 @@ mod pixels {
             for (i, value) in image.as_raw().iter().enumerate() {
                 println!("    assert shared_raw[{i}] == {value}");
             }
+            // Deref exposes the whole container, including trailing samples.
+            let mut samples = data.to_vec();
+            samples.extend([77, 99]);
+            let owned = ImageBuffer::<Rgb<u8>, _>::from_vec(width, height, samples.clone()).unwrap();
+            let view: &[u8] = std::ops::Deref::deref(&owned);
+            println!("    let owned = ImageBuffer<Rgb<u8>, Vec<u8>> {{ width: {width}, height: {height}, color: srgb, data: {samples:?}, _phantom: () }}");
+            println!("    let view = {prefix}deref<u8, Rgb<u8>, Vec<u8>>(owned)");
+            println!("    assert view.len() == {}u64", view.len());
+            for (i, value) in view.iter().enumerate() {
+                println!("    assert view[{i}] == {value}u8");
+            }
             println!("    let raw = {prefix}into_raw(move img)");
             for (i, value) in image.into_raw().iter().enumerate() {
                 println!("    assert raw[{i}] == {value}");
@@ -4025,6 +4036,116 @@ fn json_unit_constant_oracles() {
         array[4].is_null()
     );
     println!("}}");
+}
+
+fn json_string_writes() {
+    use serde_core::ser::Serializer;
+    use std::io::{self, Write};
+
+    #[derive(Default)]
+    struct StringSink {
+        bytes: Vec<u8>,
+        calls: usize,
+        fail_at: usize,
+    }
+
+    impl Write for StringSink {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            if self.calls == self.fail_at {
+                return Err(io::Error::new(io::ErrorKind::BrokenPipe, "stop"));
+            }
+            self.bytes.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    println!("{}", r#"
+struct StringSink { bytes: Vec<u8>, calls: u64, fail_at: u64 }
+impl BaTrait_core_io_Write for StringSink {
+    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
+        s.calls += 1
+        if s.calls == s.fail_at {
+            return .Err(BaIoError { kind: .BrokenPipe, message: "stop" })
+        }
+        for b in bytes { s.bytes.push(b) }
+        .Ok(())
+    }
+}
+"#);
+    fn check_writer(
+        case: &str,
+        method: &str,
+        argument: &str,
+        fail_each_write: bool,
+        serialize: impl Fn(&mut serde_json::Serializer<StringSink>) -> serde_json::Result<()>,
+    ) {
+        let mut serializer = serde_json::Serializer::new(StringSink::default());
+        serialize(&mut serializer).unwrap();
+        let last_failure = if fail_each_write { serializer.into_inner().calls } else { 0 };
+        for fail_at in 0..=last_failure {
+            let mut serializer = serde_json::Serializer::new(StringSink {
+                fail_at,
+                ..StringSink::default()
+            });
+            let result = serialize(&mut serializer);
+            let sink = serializer.into_inner();
+            println!("test \"JSON {case} failure index {fail_at}\" {{");
+            println!("    let s = Serializer<StringSink, CompactFormatter> {{ writer: StringSink {{ bytes: [], calls: 0, fail_at: {fail_at} }}, formatter: CompactFormatter {{}} }}");
+            let call = format!("{method}<StringSink, CompactFormatter>(mut s, {argument})");
+            match result {
+                Ok(()) => println!("    assert (try {call}).ok().is_some()"),
+                Err(error) => {
+                    println!("    match (try {call}) {{");
+                    println!("        .Ok(_) => assert false");
+                    println!("        .Err(e) => assert match e.value.err.code {{ .Io {{ field0: io }} => io.message == {:?}, _ => false }}", error.to_string());
+                    println!("    }}");
+                }
+            }
+            println!("    assert s.writer.calls == {}u64", sink.calls);
+            println!("    assert s.writer.bytes == {}", byte_vec(&sink.bytes));
+            println!("}}");
+        }
+    }
+    for (case, input) in ["", "plain", "a\"b\\c\n\t\u{8}\u{c}\r\u{1f}α😀/", "ab\ncd"].iter().copied().enumerate() {
+        check_writer(
+            &format!("string {case}"),
+            "__a_mut_ser__Serializer_W__F__serialize_str",
+            &format!("{input:?}"),
+            input == "ab\ncd",
+            |s| s.serialize_str(input),
+        );
+    }
+    for c in ['a', '\n', 'α', '€', '😀'] {
+        check_writer(
+            &format!("char {}", c as u32),
+            "__a_mut_ser__Serializer_W__F__serialize_char",
+            &format!("{}u32", c as u32),
+            true,
+            |s| s.serialize_char(c),
+        );
+    }
+    let variant = "x\ny";
+    let mut serializer = serde_json::Serializer::new(Vec::new());
+    serializer.serialize_unit_variant("E", 0, variant).unwrap();
+    let expected = byte_vec(&serializer.into_inner());
+    for prefix in ["__a_mut_ser__Serializer_W__F", "ser__MapKeySerializer__a__W__F"] {
+        println!("test \"JSON string and unit variant via {prefix}\" {{");
+        println!("    let s = Serializer<StringSink, CompactFormatter> {{ writer: StringSink {{ bytes: [], calls: 0, fail_at: 0 }}, formatter: CompactFormatter {{}} }}");
+        println!("    assert (try {prefix}__serialize_unit_variant<StringSink, CompactFormatter>(mut s, \"E\", 0u32, {variant:?})).ok().is_some()");
+        println!("    assert s.writer.bytes == {expected}");
+        println!("    s.writer.bytes.clear()");
+        println!("    assert (try {prefix}__serialize_str<StringSink, CompactFormatter>(mut s, {variant:?})).ok().is_some()");
+        println!("    assert s.writer.bytes == {expected}");
+        println!("    s.writer.bytes.clear()");
+        println!("    assert (try {prefix}__serialize_char<StringSink, CompactFormatter>(mut s, 10u32)).ok().is_some()");
+        println!("    assert s.writer.bytes == {}", byte_vec(&serde_json::to_vec(&'\n').unwrap()));
+        println!("}}");
+    }
 }
 
 fn json_cursors() {
@@ -7074,11 +7195,21 @@ fn array_results() {
         state[x][y][z] = true;
         println!("    state[{x}][{y}][{z}] = true");
     }
-    for (name, op) in [("pi", pi as fn(&mut State)), ("chi", chi)] {
+    for (name, op) in [("pi", pi as fn(&mut State)), ("chi", chi), ("theta", theta)] {
         op(&mut state);
         println!("    {name}(mut state)");
         check_state(name, &state);
     }
+    iota(&mut state, 7);
+    println!("    iota(mut state, 7u8)");
+    check_state("iota", &state);
+    rnd(&mut state, 23);
+    println!("    rnd(mut state, 23u8)");
+    check_state("rnd", &state);
+    let expected = keccak_f(&state_dump(&state));
+    println!("    let permuted = keccak_f(actual_rnd[..])");
+    println!("    let expected: [bool; 1600] = {expected:?}");
+    println!("    for i in 0u64..1600 {{ assert permuted[i] == expected[i] }}");
     println!("}}");
 }
 
@@ -8426,6 +8557,7 @@ fn main() {
             typed_witness::json();
             typed_witness::json_maps();
             json_cursors();
+            json_string_writes();
             json_utf8_as_str_oracle();
             json_unit_constant_oracles();
             json_identity_constructor_oracles();

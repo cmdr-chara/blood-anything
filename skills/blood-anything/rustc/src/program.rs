@@ -490,8 +490,6 @@ fn invokes_param<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> bool 
     scan.found
 }
 
-// An iterator parameter with a known item type is only consumed by the callee,
-// so the items can arrive as a slice.
 fn stream<'tcx>(
     types: &Types<'tcx>,
     id: DefId,
@@ -722,12 +720,14 @@ struct TraitUses {
     // Native comparisons need Blood Ord + Eq, while calls to Rust Ord
     // methods need a dispatch witness for the actual operation.
     comparisons: HashSet<u32>,
+    iterator_cursors: HashSet<u32>,
     direct: HashSet<(DefId, u32)>,
     nested: HashSet<(NestedConstant, u32)>,
 }
 
 struct TraitUseScan<'a, 'tcx> {
     comparisons: HashSet<u32>,
+    iterator_cursors: HashSet<u32>,
     tcx: TyCtxt<'tcx>,
     check: &'a TypeckResults<'tcx>,
     owner: DefId,
@@ -950,11 +950,30 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
 
 impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        // An overloaded deref adjustment is a use of the Deref witness even
+        // when the method eventually resolved on the slice is inherent. The
+        // witness requirement must therefore participate in the normal
+        // signature propagation like any other trait operation.
+        let mut source = self.check.expr_ty(expr);
+        for adjustment in self.check.expr_adjustments(expr) {
+            if matches!(
+                adjustment.kind,
+                rustc_middle::ty::adjustment::Adjust::Deref(
+                    rustc_middle::ty::adjustment::DerefAdjustKind::Overloaded(_)
+                )
+            ) && let ty::Param(param) = source.peel_refs().kind()
+                && let Some(deref) = self.tcx.lang_items().deref_trait()
+            {
+                self.uses.insert((deref, param.index));
+            }
+            source = adjustment.target;
+        }
         if let hir::ExprKind::Closure(closure) = expr.kind {
             let body = self.tcx.hir_body(closure.body);
             let check = self.tcx.typeck(closure.def_id);
             let mut nested = TraitUseScan {
                 comparisons: HashSet::new(),
+                iterator_cursors: HashSet::new(),
                 tcx: self.tcx,
                 check,
                 owner: self.owner,
@@ -965,6 +984,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             };
             hir::intravisit::Visitor::visit_expr(&mut nested, body.value);
             self.comparisons.extend(nested.comparisons);
+            self.iterator_cursors.extend(nested.iterator_cursors);
             self.uses.extend(nested.uses);
             self.nested_constants.extend(nested.nested_constants);
             self.edges.extend(nested.edges);
@@ -972,33 +992,15 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
         }
         match expr.kind {
             hir::ExprKind::MethodCall(_, receiver, _, _) => {
-                // An auto-deref through a bounded type parameter needs the
-                // Deref witness even when the resolved method itself is an
-                // inherent slice method with no trait of its own.
-                if matches!(
-                    self.check.expr_ty(receiver).peel_refs().kind(),
-                    ty::Param(_)
-                ) && let Some(deref) = self.tcx.lang_items().deref_trait()
-                    && self
-                        .check
-                        .expr_adjustments(receiver)
-                        .iter()
-                        .any(|adjustment| {
-                            matches!(
-                                adjustment.kind,
-                                rustc_middle::ty::adjustment::Adjust::Deref(
-                                    rustc_middle::ty::adjustment::DerefAdjustKind::Overloaded(_)
-                                )
-                            )
-                        })
-                    && let ty::Param(param) = self.check.expr_ty(receiver).peel_refs().kind()
-                {
-                    self.uses.insert((deref, param.index));
-                }
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
                     && let Some(tr) = self.tcx.trait_of_assoc(method)
                 {
                     let ty = self.check.expr_ty(receiver);
+                    if self.tcx.is_lang_item(method, crate::LangItem::IteratorNext)
+                        && let ty::Param(param) = ty.peel_refs().kind()
+                    {
+                        self.iterator_cursors.insert(param.index);
+                    }
                     let native_comparison = self.native_comparison(tr, ty);
                     if native_comparison.is_some() {
                         if let ty::Param(param) = ty.peel_refs().kind() {
@@ -1106,6 +1108,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         && let Some(self_ty) =
                             args.skip_binder().iter().find_map(|arg| arg.as_type())
                     {
+                        if self.tcx.is_lang_item(method, crate::LangItem::IteratorNext)
+                            && let ty::Param(param) = self_ty.peel_refs().kind()
+                            // A for loop's implicit next belongs to the loop
+                            // lowering, which can consume a stream directly.
+                            && !matches!(self.tcx.parent_hir_node(expr.hir_id),
+                                hir::Node::Expr(parent)
+                                    if matches!(parent.kind, hir::ExprKind::Match(_, _, hir::MatchSource::ForLoopDesugar)))
+                        {
+                            self.iterator_cursors.insert(param.index);
+                        }
                         self.record(self_ty, tr);
                     }
                     self.forward_edges(method, args.skip_binder(), true);
@@ -1191,6 +1203,7 @@ fn needed_trait_uses<'tcx>(
         let check = tcx.typeck(body.id().hir_id.owner.def_id);
         let mut scan = TraitUseScan {
             comparisons: HashSet::new(),
+            iterator_cursors: HashSet::new(),
             tcx,
             check,
             owner: id,
@@ -1216,6 +1229,7 @@ fn needed_trait_uses<'tcx>(
             id,
             TraitUses {
                 comparisons: scan.comparisons,
+                iterator_cursors: scan.iterator_cursors,
                 direct: scan.uses,
                 nested: scan.nested_constants,
             },
@@ -1231,6 +1245,9 @@ fn needed_trait_uses<'tcx>(
                 let Some(requirements) = needed.get(&callee) else {
                     continue;
                 };
+                if requirements.iterator_cursors.contains(&callee_param) {
+                    additions.iterator_cursors.insert(caller_param);
+                }
                 if requirements.comparisons.contains(&callee_param) {
                     additions.comparisons.insert(caller_param);
                 }
@@ -1246,6 +1263,9 @@ fn needed_trait_uses<'tcx>(
                 }
             }
             let entry = needed.entry(caller).or_default();
+            for index in additions.iterator_cursors {
+                changed |= entry.iterator_cursors.insert(index);
+            }
             for index in additions.comparisons {
                 changed |= entry.comparisons.insert(index);
             }
@@ -2199,6 +2219,9 @@ impl<'tcx> Function<'tcx> {
                 }
                 ty::GenericParamDefKind::Type { .. }
                     if whole(param.index)
+                        // A call to next may consume just a prefix. Keep the
+                        // actual cursor so later items stay unevaluated.
+                        && !uses.iterator_cursors.contains(&param.index)
                         && let Some(item) = stream(types, id, param) =>
                 {
                     self.streams.insert(param.index, item);
@@ -3475,6 +3498,10 @@ pub struct Program<'tcx> {
     // (trait, implementor).
     pub std_to_string_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String)>>,
+    // Concrete integer Range implementors whose Iterator cursor is the exact
+    // half-open tuple representation: (trait, implementor, item).
+    pub std_range_iterator_impls:
+        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String, String)>>,
     // Dependency-crate impls required by concrete instantiations:
     // (trait, impl block, self type).
     pub cross_impls:
@@ -3729,6 +3756,18 @@ impl<'tcx> Program<'tcx> {
     // operation row needed by that witness has a compatible body. Otherwise
     // the emitted package would typecheck only until the caller was used.
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
+        // The synthesized range implementation can only supply next. Every
+        // operation in the package is part of the same Blood trait, including
+        // requirements introduced by unrelated generic users.
+        if self.types.tcx.lang_items().iterator_trait() == Some(owner)
+            && self.types.integer_range(actual)
+        {
+            return self.functions.values()
+                .filter(|f| f.todo.is_none())
+                .flat_map(|f| &f.operations)
+                .filter(|op| op.owner == owner)
+                .all(|op| self.types.tcx.is_lang_item(op.method, crate::LangItem::IteratorNext));
+        }
         let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
             return false;
         };
@@ -5081,7 +5120,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     tcx.is_lang_item(tr.def_id, crate::LangItem::Iterator) || double_ended;
                 let concrete_local_iterator = std_iterator
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
-                if (tr.def_id.is_local() || concrete_local_iterator)
+                let concrete_local_deref = tcx.lang_items().deref_trait() == Some(tr.def_id)
+                    && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
+                if (tr.def_id.is_local() || concrete_local_iterator || concrete_local_deref)
                     && tr.args.types().count() == 1
                     && !tr.self_ty().has_non_region_param()
                 {
@@ -5196,6 +5237,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_vec_deref_blanket: std::cell::Cell::new(false),
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
+        std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
@@ -6177,6 +6219,34 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             && let Some(implementation) = fuse_clone_implementation(&operations)
         {
             definitions.push(implementation);
+        }
+        if tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.is_lang_item(id, crate::LangItem::Iterator)
+            && operations.values().all(|op| tcx.is_lang_item(op.method, crate::LangItem::IteratorNext))
+        {
+            let mut seen = std::collections::HashSet::new();
+            for (owner, implementor, item) in program.std_range_iterator_impls.borrow().iter() {
+                if *owner != id || !seen.insert((implementor.clone(), item.clone())) {
+                    continue;
+                }
+                if operations.is_empty() {
+                    definitions.push(format!("impl {name}<{item}> for {implementor} {{}}"));
+                    continue;
+                }
+                definitions.push(format!(
+                    "impl {name}<{item}> for {implementor} {{
+    fn next(mut arg0: Self) -> Option<{item}> {{
+        let baRangeNext: {item} = arg0.0
+        if baRangeNext < arg0.1 {{
+            arg0.0 += 1
+            Option<{item}>.Some(baRangeNext)
+        }} else {{
+            Option<{item}>.None
+        }}
+    }}
+}}"
+                ));
+            }
         }
         if tcx.is_diagnostic_item(rustc_span::sym::Into, id)
             && (program.into_string.get()
