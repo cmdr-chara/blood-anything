@@ -1692,6 +1692,18 @@ impl<'tcx> Types<'tcx> {
     // stored loan rather than ownership of the remaining sequence.
     pub fn sequence_cursor_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let tcx = self.tcx;
+        if matches!(ty.kind(), ty::Alias(..)) {
+            let env = self
+                .typing_env
+                .borrow()
+                .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+            if let Ok(normal) =
+                tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
+                && normal != ty
+            {
+                return self.sequence_cursor_item(normal);
+            }
+        }
         let ty::Adt(def, _) = ty.kind() else {
             return None;
         };
@@ -1805,14 +1817,18 @@ impl<'tcx> Types<'tcx> {
                 return self.blood(forwarded);
             }
         }
-        if matches!(ty.kind(), ty::Alias(..))
-            && ty.has_non_region_param()
-            && let Some(env) = *self.typing_env.borrow()
-            && let Ok(normal) =
-                tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
-            && normal != ty
-        {
-            return self.blood(normal);
+        if matches!(ty.kind(), ty::Alias(..)) {
+            let borrowed = *self.typing_env.borrow();
+            let env = borrowed.or_else(|| {
+                (!ty.has_non_region_param()).then(ty::TypingEnv::fully_monomorphized)
+            });
+            if let Some(env) = env
+                && let Ok(normal) =
+                    tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
+                && normal != ty
+            {
+                return self.blood(normal);
+            }
         }
         match *ty.kind() {
             ty::Bool => Ok("bool".into()),

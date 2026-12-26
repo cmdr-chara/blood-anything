@@ -73,6 +73,25 @@ impl Iterator for OwnedValues {
     fn next(&mut self) -> Option<Self::Item> { self.iter.next() }
 }
 
+pub struct ProjectedCursor {
+    iter: <BTreeMap<String, u32> as IntoIterator>::IntoIter,
+    value: Option<u32>,
+}
+impl ProjectedCursor {
+    fn new(map: BTreeMap<String, u32>) -> Self {
+        Self { iter: map.into_iter(), value: None }
+    }
+    fn take_value(&mut self) -> Option<u32> {
+        match self.iter.next() {
+            Some((_, value)) => {
+                self.value = Some(value);
+                self.value.take()
+            }
+            None => None,
+        }
+    }
+}
+
 impl Table {
     fn make(n: u32) -> Table {
         let mut map = BTreeMap::new();
@@ -86,6 +105,28 @@ impl Table {
     fn values(&self) -> Values<'_> { Values { iter: self.map.values() } }
     fn into_pairs(self) -> OwnedPairs { OwnedPairs { iter: self.map.into_iter() } }
     fn into_values(self) -> OwnedValues { OwnedValues { iter: self.map.into_values() } }
+}
+impl<'a> IntoIterator for &'a Table {
+    type Item = (&'a String, &'a u32);
+    type IntoIter = Pairs<'a>;
+    fn into_iter(self) -> Pairs<'a> { self.pairs() }
+}
+
+pub fn projected(n: u32) -> u32 {
+    let mut map = BTreeMap::new();
+    map.insert("bb".to_string(), n + 1);
+    map.insert("a".to_string(), n);
+    let mut cursor = ProjectedCursor::new(map);
+    cursor.take_value().unwrap() + cursor.take_value().unwrap()
+}
+
+pub fn ordered_loop(n: u32) -> u32 {
+    let table = Table::make(n);
+    let mut total = 0;
+    for (_, value) in &table {
+        total += *value;
+    }
+    total
 }
 
 pub fn ordered(n: u32) -> u32 {
@@ -171,13 +212,13 @@ pub fn manual_clone_iter(map: BTreeMap<u32, ManualClone>) -> u32 {
             port = root / "port"
             subprocess.run([*CLI, source, port, "--verify"], check=True)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual(report["verified_samples"], 160)
+            self.assertEqual(report["verified_samples"], 224)
             items = {item["name"]: item for item in report["functions"]}
             for name in [
                 "Pairs__a__next", "Pairs__a__size_hint", "Pairs__a__next_back", "Pairs__a__len",
                 "Keys__a__next", "Values__a__next", "OwnedPairs_next", "OwnedPairs_next_back",
                 "OwnedValues_next", "Table_pairs", "Table_keys", "Table_values",
-                "Table_into_pairs", "Table_into_values", "generic_pair",
+                "Table_into_pairs", "Table_into_values", "__a_Table_into_iter", "ordered_loop", "ProjectedCursor_new", "ProjectedCursor_take_value", "projected", "generic_pair",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
             for name in ["mutable_values", "mutable_pairs", "cell_snapshot", "reverse_iter", "manual_clone_iter"]:

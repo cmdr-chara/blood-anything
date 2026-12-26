@@ -4141,14 +4141,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && self.stream_item(source_ty).is_none();
             let local_iterator = source_ty == iterator_ty
                 && matches!(source_ty.kind(), ty::Adt(def, _) if def.did().is_local());
-            if generic_into || local_iterator {
+            // A concrete local IntoIterator impl is exactly the conversion
+            // rustc selected. Use the iterator protocol when the collection
+            // itself is not one of the directly representable sources.
+            let local_into_iterator = source_ty != iterator_ty
+                && matches!(iterator_ty.kind(), ty::Adt(def, _) if def.did().is_local());
+            if generic_into || local_iterator || local_into_iterator {
                 let suffix = head.hir_id.local_id.as_u32();
                 let iterator = self.unique_local(format!("baIterator{suffix}"));
                 let ty = self.ty(iterator_ty)?;
-                let value = if generic_into {
-                    self.expr(head)?
-                } else {
+                let value = if local_iterator {
                     self.direct_value(source)?
+                } else {
+                    self.expr(head)?
                 };
                 self.bindings.insert(iter_key, iterator.clone());
                 let next = self.expr(scrutinee)?;
