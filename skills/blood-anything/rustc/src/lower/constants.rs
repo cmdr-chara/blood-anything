@@ -214,16 +214,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.render_scalar(value.ty, bits, width, &self.ty(value.ty)?)
     }
 
+    // A concrete impl on a generic ADT can have a flag independent of all
+    // substitutions. Only prune branches when rustc can prove its value.
+    pub(super) fn associated_bool(&self, id: DefId, expr: &Expr<'tcx>) -> Option<bool> {
+        let args = self.check.node_args(expr.hir_id);
+        if !self.check.expr_ty(expr).is_bool()
+            || !args.has_non_region_param()
+            || args.has_escaping_bound_vars()
+            || self.tcx.trait_of_assoc(id).is_none()
+            || !args.type_at(0).is_adt()
+        {
+            return None;
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
+        self.tcx
+            .const_eval_resolve(env, constant, expr.span)
+            .ok()?
+            .try_to_bool()
+    }
+
     pub(super) fn associated_constant(&mut self, id: DefId, expr: &'tcx Expr<'tcx>) -> Code {
         let args = self.check.node_args(expr.hir_id);
         if args.has_non_region_param() || args.has_escaping_bound_vars() {
             if self.tcx.trait_of_assoc(id).is_none() {
                 return ConstantExpr::new(self.tcx, id, args)?.render(self);
             }
-            if let ty::Adt(..) = args.type_at(0).kind()
-                && let ty::Adt(..) = self.check.expr_ty(expr).kind()
-            {
-                return self.record_constant(id, args, self.check.expr_ty(expr));
+            if args.type_at(0).is_adt() && !args.has_escaping_bound_vars() {
+                let ty = self.check.expr_ty(expr);
+                if ty.is_adt() {
+                    return self.record_constant(id, args, ty);
+                }
+                if let Some(value) = self.associated_bool(id, expr) {
+                    return Ok(value.to_string());
+                }
             }
             return self.constant_operation(id, args);
         }

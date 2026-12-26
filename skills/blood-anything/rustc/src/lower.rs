@@ -1974,6 +1974,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // unknown, so folding never discards an effect.
     fn const_bool(&self, e: &Expr<'tcx>) -> Option<bool> {
         match e.kind {
+            E::Path(ref path)
+                if let Res::Def(hir::def::DefKind::AssocConst, id) =
+                    self.check.qpath_res(path, e.hir_id) =>
+            {
+                self.associated_bool(id, e)
+            }
             E::Lit(lit) => match lit.node {
                 LitKind::Bool(value) => Some(value),
                 _ => None,
