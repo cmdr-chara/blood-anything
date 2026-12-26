@@ -33,6 +33,48 @@ class StdBatch3(unittest.TestCase):
         report = json.loads((output / "translation.json").read_text())
         return report, {item["name"]: item for item in report["functions"]}
 
+    def test_integer_methods_and_parse_predicates(self):
+        source = self.root / "numeric.rs"
+        source.write_text("""
+pub fn byte(seed: u64) -> u64 {
+    let x = seed as u8;
+    (u8::to_ascii_lowercase(&x) as u64) * 512 + (x.to_ascii_uppercase() as u64) * 2 + x.is_power_of_two() as u64
+}
+pub fn power(x: u64) -> u64 {
+    let one = 1u128 << (x % 128);
+    let two = one | (one >> 64);
+    (x.is_power_of_two() as u64)
+        + (one.is_power_of_two() as u64) * 2
+        + (two.is_power_of_two() as u64) * 4
+        + ((x as u128).is_power_of_two() as u64) * 8
+}
+pub fn division(a: i64, b: i64) -> i64 {
+    if b == 0 { i64::MIN.wrapping_div(-1) } else { a.wrapping_div(b) }
+}
+pub fn small(x: u64) -> i64 {
+    let mut a = x as i32;
+    let n = a.wrapping_div({ a = a.wrapping_add(1); a | 1 });
+    n as i64 + ((x as u32).wrapping_div(3) as i64)
+}
+pub fn guarded(seed: u64) -> u64 {
+    let text = match seed % 4 { 0 => "", 1 => "x_-1", 2 => "x_3", _ => "x_?" };
+    let mut visits = 0;
+    let at = match text.rfind('_') {
+        Some(i) if { visits += 1; text[i + 1..].parse::<i32>().is_ok_and(|n| n != -1) } => i,
+        _ => 0,
+    };
+    visits * 10 + at as u64
+}
+pub fn parse(seed: u64) -> u64 {
+    let text = match seed % 6 { 0 => "-1", 1 => "123", 2 => "ff", 3 => "2147483648", 4 => "", _ => "ABC" };
+    text.parse::<i32>().is_ok_and(|n| n != -1) as u64
+        + 2 * u8::from_str_radix(text, 16).is_ok_and(|n| n > 127) as u64
+}
+""")
+        report, _ = self.translate(source, self.root / "numeric", "--verify", "--edges", "--count", "256")
+        self.assertEqual(set(report["verified_symbols"]), {"byte", "power", "division", "small", "parse", "guarded"})
+        self.assertEqual(report["verified_samples"], 1536)
+
     def test_prefix_suffix_verify(self):
         source = self.root / "prefix.rs"
         source.write_text("""
@@ -70,6 +112,67 @@ pub fn untyped_literal(seed: u64) -> u64 {
         for name in names:
             self.assertIsNone(functions[name]["todo"], name)
         self.assertEqual(sorted(report["verified_symbols"]), sorted(names))
+
+    def test_slice_prefix_suffix(self):
+        source = self.root / "affix.rs"
+        source.write_text("""
+#[derive(Clone, Copy)]
+pub struct Parity(pub u8);
+impl PartialEq for Parity {
+    fn eq(&self, other: &Self) -> bool { self.0 % 2 == other.0 % 2 }
+}
+pub fn compare<T: Copy + PartialEq>(a: &[T], b: &[T]) -> u64 {
+    (a.starts_with(b) as u64) + 2 * (<[T]>::ends_with(a, b) as u64)
+}
+pub fn vecs(seed: u64) -> u64 {
+    let a = vec![1, 2, 3u8];
+    let b = vec![seed as u8];
+    a.starts_with(&b) as u64 + 2 * a.ends_with(&b) as u64
+}
+pub fn no_copy(s: &[String], pat: &[String]) -> bool { s.starts_with(pat) }
+pub fn custom(seed: u64) -> u64 {
+    let a = [Parity(1), Parity(2), Parity(seed as u8)];
+    let b = [Parity(7), Parity(0)];
+    let part = &b[..(seed % 3) as usize];
+    compare(&a, part) * 10 + compare(part, &a)
+}
+pub fn effects(seed: u64) -> u64 {
+    let a = [1u8, 2, 3, 4, 5];
+    let mut log = 0;
+    let result = a[{ log += 1; (seed % 6) as usize }..]
+        .starts_with({ log = log * 10 + 2; &[2, 3] });
+    log * 10 + result as u64
+}
+pub fn text(seed: u64) -> u64 {
+    let bytes = "éaé".as_bytes();
+    let part = &bytes[(seed % 6) as usize..];
+    (part.starts_with("é".as_bytes()) as u64) + 2 * (part.ends_with("é".as_bytes()) as u64)
+}
+""")
+        output = self.root / "affix-out"
+        report, functions = self.translate(source, output, "--verify", "--edges", "--count", "128")
+        self.assertEqual(set(report["verified_symbols"]), {"custom", "effects", "text", "vecs"})
+        self.assertIsNotNone(functions["no_copy"]["todo"])
+        self.assertIsNone(functions["compare"]["todo"])
+        (output / "affix_test.blood").write_text("""
+namespace baport
+test "slice equality uses the element implementation" {
+    let a: Vec<Parity> = [Parity { field0: 1 }, Parity { field0: 2 }]
+    let b: Vec<Parity> = [Parity { field0: 7 }]
+    let c: Vec<Parity> = [Parity { field0: 0 }]
+    let empty: Vec<Parity> = []
+    assert compare<Parity>(a, b) == 1
+    assert compare<Parity>(a, c) == 2
+    assert compare<Parity>(a, empty) == 3
+    assert compare<Parity>(b, a) == 0
+    assert compare__Parity(a, b) == 1
+    assert compare__Parity(a, c) == 2
+}
+""")
+        subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "affix.db"],
+            cwd=output, check=True,
+        )
 
     def test_float_class_verify(self):
         source = self.root / "floats.rs"

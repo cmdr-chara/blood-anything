@@ -573,6 +573,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let op = name.strip_prefix("overflowing_").unwrap();
                 format!("({x}.wrapping_{op}({y}), (try {x}.checked_{op}({y})).is_err())")
             }
+            ("to_ascii_lowercase" | "to_ascii_uppercase", []) if integer == self.tcx.types.u8 => {
+                let test = if name == "to_ascii_lowercase" {
+                    super::calls::ascii_ranges(&x, u8::is_ascii_uppercase)
+                } else {
+                    super::calls::ascii_ranges(&x, u8::is_ascii_lowercase)
+                };
+                format!("(if {test} {{ {x} ^ 32u8 }} else {{ {x} }})")
+            }
+            ("is_power_of_two", []) if !integer.is_signed() => {
+                format!("({x} != 0 && ({x} & {x}.wrapping_sub(1)) == 0)")
+            }
             ("next_power_of_two", []) if !integer.is_signed() => {
                 let bits = self.unique_local(format!("baPowerBits{suffix}"));
                 let mut inner = vec![format!("let {bits}: {ty} = {x} - 1")];
@@ -594,6 +605,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.push(format!("let {power}: {ty} = 1"));
                 lines.push(format!("while {y} > 0 {{\n    if ({y} & 1) == 1 {{ {power} = {power} * {x} }}\n    {y} = {y} >> 1\n    if {y} > 0 {{ {x} = {x} * {x} }}\n}}"));
                 power
+            }
+            ("wrapping_div", [_]) => {
+                lines.push(format!("assert {y} != 0"));
+                if integer.is_signed() {
+                    // MIN / -1 wraps to MIN. Avoid the overflowing division.
+                    let min = integer.int_size_and_signed(self.tcx).0.signed_int_min();
+                    format!("(if {x} == {min} && {y} == -1 {{ {x} }} else {{ {x} / {y} }})")
+                } else {
+                    format!("({x} / {y})")
+                }
             }
             ("div_euclid" | "rem_euclid", [_]) => {
                 lines.push(format!("assert {y} != 0"));

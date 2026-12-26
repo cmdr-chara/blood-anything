@@ -927,6 +927,16 @@ struct TraitUseScan<'a, 'tcx> {
     all_trait_impls: &'a HashMap<DefId, Vec<DefId>>,
 }
 
+pub(crate) fn inherent_slice_method(tcx: TyCtxt<'_>, id: DefId, names: &[&str]) -> bool {
+    !id.is_local()
+        && tcx.crate_name(id.krate).as_str() == "core"
+        && tcx.trait_of_assoc(id).is_none()
+        && tcx.opt_item_name(id).is_some_and(|name| names.contains(&name.as_str()))
+        && tcx.impl_of_assoc(id).is_some_and(|imp| {
+            tcx.type_of(imp).instantiate_identity().skip_normalization().is_slice()
+        })
+}
+
 impl<'tcx> TraitUseScan<'_, 'tcx> {
     fn record(&mut self, self_ty: ty::Ty<'_>, method_trait: DefId) {
         let peeled = self_ty.peel_refs();
@@ -1008,6 +1018,14 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
         args: ty::GenericArgsRef<'tcx>,
         trait_contract: bool,
     ) {
+        // Both method syntax and UFCS resolve the slice impl's T here.
+        // These operations compare elements even without a binary == in HIR.
+        if inherent_slice_method(self.tcx, method, &["contains", "starts_with", "ends_with"])
+            && let Some(ty::Param(param)) = args.types().next().map(|ty| ty.kind())
+            && let Some(partial_eq) = self.tcx.lang_items().get(crate::LangItem::PartialEq)
+        {
+            self.uses.insert((partial_eq, param.index));
+        }
         let mut resolved_instance = false;
         let (target, args) = if self.tcx.trait_of_assoc(method).is_some() {
             let env = ty::TypingEnv::post_analysis(self.tcx, self.owner);
@@ -1288,19 +1306,6 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         && let Some(clone) = self.tcx.lang_items().clone_trait()
                     {
                         self.uses.insert((clone, param.index));
-                    }
-                    let slice_contains_method = !method.is_local()
-                        && self.tcx.item_name(method).as_str() == "contains"
-                        && self.tcx.trait_of_assoc(method).is_none()
-                        && self.tcx.impl_of_assoc(method).is_some_and(|imp| {
-                            self.tcx.type_of(imp).skip_binder().is_slice()
-                        });
-                    if slice_contains_method
-                        && let Some(element) = sequence_element
-                        && let ty::Param(param) = element.kind()
-                        && let Some(partial_eq) = self.tcx.lang_items().get(crate::LangItem::PartialEq)
-                    {
-                        self.uses.insert((partial_eq, param.index));
                     }
                     self.forward_edges(method, self.check.node_args(expr.hir_id), false);
                 }
@@ -2115,12 +2120,7 @@ fn loan_projection<'tcx>(
     key: Key<'tcx>,
     sig: ty::FnSig<'tcx>,
 ) -> Option<LoanProjection<'tcx>> {
-    if !key.id.is_local()
-        || sig
-            .inputs_and_output
-            .iter()
-            .any(|ty| ty.has_non_region_param())
-    {
+    if !key.id.is_local() {
         return None;
     }
     let output = sig.output();
@@ -2139,6 +2139,39 @@ fn loan_projection<'tcx>(
     let [(input_index, owner)] = mutable_inputs[..] else {
         return None;
     };
+    let body = tcx.hir_body_owned_by(key.id.expect_local());
+    let check = tcx.typeck(body.id().hir_id.owner.def_id);
+    let Some(param) = body.params.get(input_index) else {
+        return None;
+    };
+    let PatKind::Binding(_, root, _, None) = param.pat.kind else {
+        return None;
+    };
+    if let ty::Adt(def, args) = output.kind()
+        && tcx.is_lang_item(def.did(), crate::LangItem::Option)
+        && (crate::types::mutable_unit(args.type_at(0))
+            || types.mutable_loan_payload(args.type_at(0)).is_some())
+        && let Some(tail) = direct_tail(body.value)
+        && let hir::ExprKind::MethodCall(_, receiver, [index], _) = tail.kind
+        && check.expr_ty(index).is_usize()
+        && let Some(method) = check.type_dependent_def_id(tail.hir_id)
+        && inherent_slice_method(tcx, method, &["get_mut"])
+        && loan_field_path(check, receiver, root).is_some()
+        && matches!(check.expr_ty(receiver).peel_refs().kind(), ty::Adt(def, args)
+            if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                && types.global_allocator(args))
+    {
+        // A one-element slice reborrows the original storage, including for
+        // generic elements. No copy or reconstruction of the owner is needed.
+        return Some(LoanProjection {
+            input: input_index,
+            payload: args.type_at(0).peel_refs(),
+            kind: LoanProjectionKind::Indexed(root),
+        });
+    }
+    if sig.inputs_and_output.iter().any(|ty| ty.has_non_region_param()) {
+        return None;
+    }
     let (payload, optional) = if let ty::Ref(_, inner, hir::Mutability::Mut) = *output.kind()
         && inner == owner
         && types.is_partial_view(owner)
@@ -2153,14 +2186,6 @@ fn loan_projection<'tcx>(
     {
         (payload, true)
     } else {
-        return None;
-    };
-    let body = tcx.hir_body_owned_by(key.id.expect_local());
-    let check = tcx.typeck(body.id().hir_id.owner.def_id);
-    let Some(param) = body.params.get(input_index) else {
-        return None;
-    };
-    let PatKind::Binding(_, root, _, None) = param.pat.kind else {
         return None;
     };
     // Callers keep using their own place for a whole loan. A scalar has no
@@ -2802,7 +2827,12 @@ impl<'tcx> Function<'tcx> {
         // Only exempt the proven return place from the partial-view use
         // checks. Mutable borrows write back to the input or its direct field.
         let getter = types.nested_view_getter(body, sig.output());
-        let view_loan = if let ty::Ref(_, inner, hir::Mutability::Mut) = *sig.output().kind()
+        let view_loan = if let ty::Adt(def, args) = sig.output().kind()
+            && tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            && crate::types::mutable_unit(args.type_at(0))
+        {
+            loan_projection(tcx, types, key, sig)
+        } else if let ty::Ref(_, inner, hir::Mutability::Mut) = *sig.output().kind()
             && types.is_partial_view(inner)
         {
             if let Some((field, _)) = &getter {

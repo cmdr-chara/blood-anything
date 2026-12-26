@@ -4879,6 +4879,104 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(true)
     }
 
+    fn some_binding(&self, pat: &'tcx Pat<'tcx>) -> Option<hir::HirId> {
+        let PatKind::TupleStruct(ref path, [inner], dots) = pat.kind else {
+            return None;
+        };
+        let ctor = self.check.qpath_res(path, pat.hir_id).opt_def_id()?;
+        if dots.as_opt_usize().is_some()
+            || !self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+        {
+            return None;
+        }
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = inner.kind else {
+            return None;
+        };
+        Some(key)
+    }
+
+    // Both match and if let bind the element of the one-slot view. Limit
+    // that binding to the Some arm and reject escaping or overlapping uses.
+    fn loan_arm(
+        &mut self,
+        owner: Option<hir::HirId>,
+        key: hir::HirId,
+        body: &'tcx Expr<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Code {
+        if let Some(root) = owner {
+            let mut scan = KeyUseScan {
+                check: &self.check,
+                key: root,
+                found: false,
+            };
+            intravisit::Visitor::visit_expr(&mut scan, body);
+            if scan.found {
+                return Err("mutable loan owner overlap".into());
+            }
+        }
+        let region_escape = output.walk().any(|arg| {
+            arg.as_region()
+                .is_some_and(|region| region != self.tcx.lifetimes.re_static)
+        });
+        if self.program.types.borrowed(output) || region_escape {
+            return Err("mutable loan escape".into());
+        }
+        let mut scan = LoanBindingScan {
+            check: &self.check,
+            key,
+            violation: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, body);
+        if scan.violation {
+            return Err("mutable loan binding escape".into());
+        }
+        let binding = self.local_name(key);
+        let saved = self.bindings.insert(key, format!("{binding}[0]"));
+        let lowered = self.direct_value(body);
+        if let Some(previous) = saved {
+            self.bindings.insert(key, previous);
+        } else {
+            self.bindings.remove(&key);
+        }
+        lowered
+    }
+
+    fn conditional_indexed_loan(
+        &mut self,
+        cond: &'tcx Expr<'tcx>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+        output: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::Let(local) = cond.kind else {
+            return Ok(None);
+        };
+        let Some((loan, owner)) = self.loan_source(local.init) else {
+            return Ok(None);
+        };
+        if !matches!(loan.kind, crate::program::LoanProjectionKind::Indexed(_)) {
+            return Ok(None);
+        }
+        let key = self.some_binding(local.pat).ok_or("indexed loan binding")?;
+        if self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs() {
+            return Err("adjusted mutable loan owner".into());
+        }
+        let root = self.place_root(owner).ok_or("mutable loan owner place")?;
+        self.loan_claimed = true;
+        let subject = self.value(local.init)?;
+        if std::mem::take(&mut self.loan_claimed) {
+            return Err("unresolved mutable loan call".into());
+        }
+        let binding = self.local_name(key);
+        let yes = self.loan_arm(Some(root), key, yes, output)?;
+        let no = no.map(|branch| self.direct_value(branch)).transpose()?
+            .unwrap_or_else(|| "()".into());
+        Ok(Some(format!(
+            "match {subject} {{ .Some({binding}) => {yes}, .None => {no} }}"
+        )))
+    }
+
     fn mutable_loan_match(
         &mut self,
         head: &'tcx Expr<'tcx>,
@@ -8495,6 +8593,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     format!("{owner}[{at}..{at} + 1]"),
                 ]))
             }
+            E::MethodCall(_, source, [index], _)
+                if self.check.expr_ty(index).is_usize()
+                    && self.local_field_place(source)
+                    && self.check.expr_ty(expr) == self.check.expr_ty_adjusted(expr)
+                    && self.check.type_dependent_def_id(expr.hir_id)
+                        .is_some_and(|id| self.inherent_slice_method(id, &["get_mut"])) =>
+            {
+                let owner = self.indexed_loan_owner(source, root)?;
+                let at = self.unique_local(format!("baIndex{}", expr.hir_id.local_id.as_u32()));
+                let value = self.slice_bound(index)?;
+                Ok(block(&[
+                    format!("let {at}: u64 = {value}"),
+                    format!(
+                        "if {at} < {owner}.len() {{ .Some({owner}[{at}..{at} + 1]) }} else {{ .None }}"
+                    ),
+                ]))
+            }
             E::MethodCall(_, lookup, [], _)
                 if self
                     .check
@@ -10551,6 +10666,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 ))
             }
             E::If(cond, yes, no)
+                if let Some(code) = self.conditional_indexed_loan(cond, yes, no, self.check.expr_ty(e))? =>
+            {
+                Ok(code)
+            }
+            E::If(cond, yes, no)
                 if let Some(code) = self.option_get_mut_writeback(cond, yes, no)? =>
             {
                 Ok(code)
@@ -11594,7 +11714,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     None
                 };
                 let mut cases = Vec::new();
-                let mut guarded_text_arm = None;
+                let mut guarded_arm = None;
                 for (index, arm) in arms.iter().enumerate() {
                     let mut destructured_error = None;
                     if result && let PatKind::TupleStruct(ref path, [inner], _) = arm.pat.kind {
@@ -11641,80 +11761,20 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     } else if result && !matches!(arm.pat.kind, PatKind::Wild) {
                         return Err("Result pattern".into());
                     }
-                    if let Some((loan, owner_root, owner_place, _)) = &loan_match {
-                        let loan_binding = (|| {
-                            if arm.guard.is_some() {
-                                return None;
-                            }
-                            let PatKind::TupleStruct(ref path, [inner], dots) = arm.pat.kind else {
-                                return None;
-                            };
-                            if dots.as_opt_usize().is_some() {
-                                return None;
-                            }
-                            let ctor = self.check.qpath_res(path, arm.pat.hir_id).opt_def_id()?;
-                            if !self
-                                .tcx
-                                .is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
-                            {
-                                return None;
-                            }
-                            let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = inner.kind
-                            else {
-                                return None;
-                            };
-                            Some(key)
-                        })();
-                        if let Some(key) = loan_binding {
-                            if let Some(root) = owner_root {
-                                let mut scan = KeyUseScan {
-                                    check: &self.check,
-                                    key: *root,
-                                    found: false,
-                                };
-                                intravisit::walk_expr(&mut scan, arm.body);
-                                if scan.found {
-                                    return Err("mutable loan owner overlap".into());
-                                }
-                            }
-                            let match_ty = self.check.expr_ty(e);
-                            let region_escape = match_ty.walk().any(|arg| {
-                                arg.as_region()
-                                    .is_some_and(|region| region != self.tcx.lifetimes.re_static)
-                            });
-                            if self.program.types.borrowed(match_ty) || region_escape {
-                                return Err("mutable loan escape".into());
-                            }
-                            let mut scan = LoanBindingScan {
-                                check: &self.check,
-                                key,
-                                violation: false,
-                            };
-                            intravisit::Visitor::visit_expr(&mut scan, arm.body);
-                            if scan.violation {
-                                return Err("mutable loan binding escape".into());
-                            }
-                            let binding = self.local_name(key);
-                            let saved = self.bindings.insert(key, format!("{binding}[0]"));
-                            let lowered = (|| self.direct_value(arm.body))();
-                            match saved {
-                                Some(previous) => {
-                                    self.bindings.insert(key, previous);
-                                }
-                                None => {
-                                    self.bindings.remove(&key);
-                                }
-                            }
-                            let body = lowered?;
-                            let writeback = self.loan_writeback_place(owner_place, loan, &binding);
-                            let body = if writeback.is_empty() {
-                                body
-                            } else {
-                                block(&[format!("defer {writeback}"), body])
-                            };
-                            cases.push(format!(".Some({binding}) => {body}"));
-                            continue;
-                        }
+                    if let Some((loan, owner_root, owner_place, _)) = &loan_match
+                        && arm.guard.is_none()
+                        && let Some(key) = self.some_binding(arm.pat)
+                    {
+                        let binding = self.local_name(key);
+                        let body = self.loan_arm(*owner_root, key, arm.body, self.check.expr_ty(e))?;
+                        let writeback = self.loan_writeback_place(owner_place, loan, &binding);
+                        let body = if writeback.is_empty() {
+                            body
+                        } else {
+                            block(&[format!("defer {writeback}"), body])
+                        };
+                        cases.push(format!(".Some({binding}) => {body}"));
+                        continue;
                     }
                     if let Some(writeback) =
                         self.struct_variant_writeback(head, arm, self.check.expr_ty(e))
@@ -11877,7 +11937,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         pattern = format!("{pattern} {joint} ({})", implicit_guards.join(" && "));
                         has_guard = true;
                     }
-                    let mut text_condition = None;
+                    let mut arm_condition = None;
                     if let Some(guard) = arm.guard {
                         if matches!(guard.kind, E::Let(_)) {
                             return Err("match guard".into());
@@ -11907,9 +11967,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         {
                             let serial = arm.pat.hir_id.local_id.as_u32();
                             let name = self.unique_local(format!("baGuardText{serial}"));
-                            text_condition = Some(format!(
+                            arm_condition = Some((format!(
                                 "{name} => if {name} == {pattern} && ({guard})"
-                            ));
+                            ), false));
+                        } else if !has_guard
+                            && arms.len() == 2 && index == 0
+                            && arms[1].guard.is_none()
+                            && matches!(arms[1].pat.kind, PatKind::Wild)
+                            && matches!(arms[1].body.kind, E::Path(_) | E::Lit(_))
+                            && self.some_binding(arm.pat).is_some()
+                            && let ty::Adt(def, args) = self.check.expr_ty(head).kind()
+                            && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                            && args.type_at(0).is_integral()
+                        {
+                            // Evaluate a possibly effectful guard only after
+                            // matching Some. The simple wildcard fallback is
+                            // shared by None and a failed guard.
+                            arm_condition = Some((format!("{pattern} => if ({guard})"), true));
                         } else {
                             pattern = format!("{pattern} {joint} ({guard})");
                         }
@@ -11977,10 +12051,13 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     } else {
                         Self::prepend_prologue(at_prologues, body)
                     };
-                    if let Some(condition) = text_condition {
-                        guarded_text_arm = Some((condition, body));
-                    } else if let Some((condition, yes)) = guarded_text_arm.take() {
+                    if let Some((condition, optional)) = arm_condition {
+                        guarded_arm = Some((condition, body, optional));
+                    } else if let Some((condition, yes, optional)) = guarded_arm.take() {
                         cases.push(format!("{condition} {{ {yes} }} else {{ {body} }}"));
+                        if optional {
+                            cases.push(format!(".None => {body}"));
+                        }
                     } else {
                         cases.push(format!("{pattern} => {body}"));
                     }
@@ -12462,6 +12539,16 @@ struct LoanBindingScan<'a, 'tcx> {
 
 impl<'tcx> intravisit::Visitor<'tcx> for LoanBindingScan<'_, 'tcx> {
     fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        // Replacing the pointee does not transfer the binding. Still check
+        // the right-hand side for a move or a reborrow of the same loan.
+        if let E::Assign(place, value, _) = e.kind
+            && let E::Unary(hir::UnOp::Deref, binding) = place.kind
+            && let E::Path(ref path) = binding.kind
+            && self.check.qpath_res(path, binding.hir_id) == Res::Local(self.key)
+        {
+            self.visit_expr(value);
+            return;
+        }
         if let E::MethodCall(_, receiver, args, _) = e.kind
             && let E::Path(ref path) = receiver.kind
             && matches!(

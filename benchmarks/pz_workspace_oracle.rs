@@ -3622,11 +3622,147 @@ fn double_formats() -> (String, String) {
     (core, text)
 }
 
+// Extract the two private functions from the same checkout as the translation.
+include!("numeric.rs");
+
+fn numeric_methods(output: &Path) -> std::io::Result<()> {
+    let mut tests = String::from("namespace ba_pz_input\ntest \"binding name suffixes\" {\n");
+    for text in [
+        "", "_", "A_0", "_-1", "A_B_+7", "É_-2", "A_ 12 ", "A_1.2", "A_2147483647",
+        "A_2147483648", "中_-2147483648", "A_-2147483649", "A_--1", "key_2_3",
+    ] {
+        writeln!(tests, "    assert trim_trailing_number({text:?}) == {:?}", trim_trailing_number(text)).unwrap();
+    }
+    tests.push_str("}\n");
+    std::fs::write(output.join("binding_suffix_test.blood"), tests)?;
+
+    let mut tests = String::from("namespace ba_pz_lua_api\ntest \"Java radio division\" {\n");
+    for a in [i32::MIN, -37, -1, 0, 1, 37, i32::MAX] {
+        for b in [i32::MIN, -3, -1, 1, 3, i32::MAX] {
+            writeln!(tests, "    assert java_div({a}, {b}) == {}", java_div(a, b)).unwrap();
+        }
+    }
+    tests.push_str("}\n");
+    std::fs::write(output.join("radio_division_test.blood"), tests)?;
+
+    let mut tests = String::from("namespace ba_pz_vehicles\n");
+    for seed in [-1, 0, 123456789, i64::MAX] {
+        let rng = pz_vehicles::rand::JavaRandom::new(seed);
+        writeln!(tests, "test \"bounded random draws {seed}\" {{\n    let rng = rand__JavaRandom_new({seed}i64)").unwrap();
+        for bound in [1, 2, 3, 16, 31, 256, 1 << 30, (1 << 30) + 1, i32::MAX, 10] {
+            writeln!(tests, "    assert rand__JavaRandom_next_int(mut rng, {bound}) == {}", rng.next_int(bound)).unwrap();
+        }
+        tests.push_str("}\n");
+    }
+    std::fs::write(output.join("bounded_random_test.blood"), tests)
+}
+
+fn indexed_loans(output: &Path) -> std::io::Result<()> {
+    use pz_characters::character::BodyDamage;
+    use pz_scripts::{ScriptManager, registry::builtin::BodyPartDecl};
+
+    let types = std::fs::read_to_string(output.join("pz_characters/mod.blood"))?;
+    let scripts = ScriptManager::new();
+    scripts.builtin_tables.borrow_mut().body_parts = ["Hand_L", "Hand_R"]
+        .map(|field| BodyPartDecl { field: field.into(), ..Default::default() }).into();
+    let mut damage = BodyDamage::new(&scripts, false);
+    let part = view_record(&types, "BodyPart", &[("health", "100.0f32".into())]);
+    let state = view_record(&types, "BodyDamage", &[("parts", format!("[{part}, {part}]"))]);
+    let mut body = format!("namespace ba_pz_characters\ntest \"body part writeback\" {{\n    let d = {state}\n");
+    for i in [1, 2, 0] {
+        let found = damage.body_part_mut(i).map(|p| p.set_health(32.0 + i as f32)).is_some();
+        writeln!(body, "    assert match character__body_damage__BodyDamage_body_part_mut(mut d, {i}u64) {{ .Some(v) => {{ v[0].health = {}.0f32; true }}, .None => false }} == {found}", 32 + i).unwrap();
+        for j in 0..2 {
+            writeln!(body, "    assert d.parts[{j}].health == {:?}f32", damage.body_part(j).unwrap().health()).unwrap();
+        }
+    }
+    body.push_str("}\n");
+    std::fs::write(output.join("body_part_loan_test.blood"), body)?;
+
+    let types = std::fs::read_to_string(output.join("pz_render/mod.blood"))?;
+    let mut textures = pz_render::TextureManager::new();
+    let mut render = String::from("namespace ba_pz_render\ntest \"texture data writeback\" {\n    let t = manager__TextureManager_new()\n");
+    for name in ["a", "b"] {
+        textures.render_texture(name, 1, 1, 0);
+        writeln!(render, "    t.data.push({})", view_record(&types, "TextureData", &[])).unwrap();
+    }
+    for i in [1, u32::MAX, 0] {
+        let found = textures.data_mut(i).map(|t| t.flags = 42).is_some();
+        writeln!(render, "    assert match manager__TextureManager_data_mut(mut t, {i}u32) {{ .Some(v) => {{ v[0].flags = 42; true }}, .None => false }} == {found}").unwrap();
+        for j in 0..2 {
+            writeln!(render, "    assert t.data[{j}].flags == {}", textures.data(j).unwrap().flags).unwrap();
+        }
+    }
+    render.push_str("}\n");
+    std::fs::write(output.join("texture_loan_test.blood"), render)?;
+
+    let types = std::fs::read_to_string(output.join("pz_worldmap/mod.blood"))?;
+    let mut renderer = pz_worldmap::WorldMapRenderer::new();
+    let count = renderer.get_option_count();
+    let options = (0..count).map(|i| {
+        let option = renderer.get_option_by_index(i).unwrap();
+        format!("ba_pz_core.config__ConfigOption_boolean({:?}, {})", option.name(), option.get_bool())
+    }).collect::<Vec<_>>().join(", ");
+    let state = view_record(&types, "WorldMapRenderer", &[
+        ("projection", "ba_pz_joml.Matrix4f_identity()".into()),
+        ("model_view", "ba_pz_joml.Matrix4f_identity()".into()),
+        ("model_view_projection", "ba_pz_joml.Matrix4f_identity()".into()),
+        ("model_view_change", "ba_pz_joml.Quaternionf { x: 0.0f32, y: 0.0f32, z: 0.0f32, w: 1.0f32 }".into()),
+        ("options", format!("[{options}]")),
+    ]);
+    let mut map = format!("namespace ba_pz_worldmap\ntest \"map option writeback\" {{\n    let r = {state}\n");
+    for i in [count - 1, count, 0] {
+        let found = renderer.get_option_by_index_mut(i).map(|o| o.set_bool(!o.get_bool())).is_some();
+        writeln!(map, "    assert match renderer__WorldMapRenderer_get_option_by_index_mut(mut r, {i}u64) {{ .Some(v) => {{ let old = ba_pz_core.config__ConfigOption_get_bool(v[0]); ba_pz_core.config__ConfigOption_set_bool(mut v[0], !old); true }}, .None => false }} == {found}").unwrap();
+        for j in 0..count {
+            writeln!(map, "    assert ba_pz_core.config__ConfigOption_get_bool(r.options[{j}]) == {}", renderer.get_option_by_index(j).unwrap().get_bool()).unwrap();
+        }
+    }
+    map.push_str("}\n");
+    std::fs::write(output.join("option_loan_test.blood"), map)
+}
+
+// Compile the pinned parser in this module to call its private methods.
+#[allow(dead_code)]
+mod xml_probe {
+    include!("xml.rs");
+    use std::fmt::Write;
+
+    pub fn prologs() -> String {
+        let mut tests = String::from("namespace ba_pz_anim\n");
+        for (case, text) in [
+            "", " ", "<", "<root/>", "\u{feff}<a/>", "\u{feff} \t<?xml version='1.0'?>\n<a/>",
+            "<?one?><?two?><r/>", "\r\n<!--é中--> \t<!DOCTYPE root>\n<root/>",
+            "<!-- first --><!--second-->é", "<!DOC", "<!doctype r>", "<?",
+            "  <!--unfinished", "\u{feff}<?x?>\n<!DOCTYPE", "<!--x--> <?unfinished",
+        ].iter().enumerate() {
+            let mut parser = Parser { s: text.as_bytes(), i: 0 };
+            writeln!(tests, "test \"XML prolog {case}\" {{").unwrap();
+            writeln!(tests, "    let bytes: Vec<u8> = {:?}", parser.s).unwrap();
+            writeln!(tests, "    let p = Parser {{ s: bytes, i: 0u64 }}").unwrap();
+            let expected = match parser.skip_prolog() {
+                Ok(()) => ".Ok(_) => true".to_owned(),
+                Err(error) => format!(".Err(e) => e.value.field0 == {:?}", error.0),
+            };
+            writeln!(tests, "    assert match (try xml__Parser_____skip_prolog(mut p)) {{ {expected}, _ => false }}").unwrap();
+            writeln!(tests, "    assert p.i == {}u64", parser.i).unwrap();
+            for pat in ["", "<", "<root", "é", "<!--", "<?"] {
+                writeln!(tests, "    assert xml__Parser_____starts(p, {pat:?}) == {}", parser.starts(pat)).unwrap();
+            }
+            writeln!(tests, "}}").unwrap();
+        }
+        tests
+    }
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    numeric_methods(output)?;
+    indexed_loans(output)?;
+    std::fs::write(output.join("xml_prolog_test.blood"), xml_probe::prologs())?;
     let (paths, lua_strings) = paths_and_lua_strings();
     std::fs::write(output.join("normalize_test.blood"), paths)?;
     std::fs::write(output.join("lua_strings_test.blood"), lua_strings)?;

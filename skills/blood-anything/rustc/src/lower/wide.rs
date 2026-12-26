@@ -846,6 +846,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ));
                 lines.push(count);
             }
+            ("is_power_of_two", []) if !ty.is_signed() => {
+                // Exactly one limb must be nonzero and have exactly one bit.
+                let bits = self.unique_local(format!("baBits{suffix}"));
+                lines.push(format!("let {bits}: u64 = {x}.0 | {x}.1"));
+                lines.push(format!(
+                    "({x}.0 == 0 || {x}.1 == 0) && {bits} != 0 && ({bits} & {bits}.wrapping_sub(1)) == 0"
+                ));
+            }
             ("leading_zeros" | "ilog2" | "bit_width", []) => {
                 let bits = self.unique_local(format!("baBits{suffix}"));
                 let count = self.unique_local(format!("baCount{suffix}"));

@@ -268,17 +268,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn inherent_slice_method(&self, id: DefId, names: &[&str]) -> bool {
-        !id.is_local()
-            && self.tcx.crate_name(id.krate).as_str() == "core"
-            && self.tcx.trait_of_assoc(id).is_none()
-            && names.contains(&self.tcx.item_name(id).as_str())
-            && self.tcx.impl_of_assoc(id).is_some_and(|imp| {
-                self.tcx
-                    .type_of(imp)
-                    .instantiate_identity()
-                    .skip_normalization()
-                    .is_slice()
-            })
+        crate::program::inherent_slice_method(self.tcx, id, names)
     }
 
     fn text_join_owner(&self, id: DefId) -> Option<Ty<'tcx>> {
@@ -633,9 +623,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{helper}({parts}, {separator})"))
     }
 
-    // Slice membership calls PartialEq::eq(item, needle) in order and
-    // stops on the first match. An impl for a different RHS cannot supply it.
-    fn contains_witness(&mut self, elem: Ty<'tcx>) -> Option<String> {
+    // Slice comparisons dispatch PartialEq::eq on elements of the same type.
+    // An impl for a different RHS cannot supply this operation.
+    fn slice_equality_witness(&mut self, elem: Ty<'tcx>) -> Option<String> {
         let owner = self.tcx.lang_items().get(crate::LangItem::PartialEq)?;
         let concrete = !matches!(elem.kind(), ty::Param(_));
         if concrete {
@@ -673,6 +663,56 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(crate::types::trait_name(self.tcx, owner))
     }
 
+    fn slice_affix(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        pattern: &'tcx Expr<'tcx>,
+        suffix: bool,
+    ) -> Code {
+        let element = |expr: &'tcx Expr<'tcx>| match self.check.expr_ty(expr).peel_refs().kind() {
+            ty::Slice(item) | ty::Array(item, _) => Some(*item),
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                Some(args.type_at(0))
+            }
+            _ => None,
+        };
+        let item = element(receiver).ok_or("slice comparison receiver")?;
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        if element(pattern) != Some(item) || !self.tcx.type_is_copy_modulo_regions(env, item) {
+            return Err("slice comparison element".into());
+        }
+        let id = e.hir_id.local_id.as_u32();
+        let [values, needle, at, same] = ["Values", "Needle", "At", "Same"]
+            .map(|part| self.unique_local(format!("baAffix{part}{id}")));
+        let ty = self.ty(item)?;
+        let mut lines = vec![
+            format!("let {values}: [{ty}] = {}", self.slice_operand(receiver)?),
+            format!("let {needle}: [{ty}] = {}", self.slice_operand(pattern)?),
+            format!("let {same} = {values}.len() >= {needle}.len()"),
+            format!("let {at}: u64 = 0"),
+        ];
+        // Subtract only after the length test. Compare in increasing index
+        // order for both directions, stopping at the first unequal element.
+        let index = if suffix {
+            format!("{values}.len() - {needle}.len() + {at}")
+        } else {
+            at.clone()
+        };
+        let left = format!("{values}[{index}]");
+        let right = format!("{needle}[{at}]");
+        let comparison = if let Some(witness) = self.slice_equality_witness(item) {
+            format!("{witness}.eq({left}, {right})")
+        } else {
+            self.typed_equality_test(&[receiver, pattern], item, &left, &right)?
+        };
+        lines.push(format!(
+            "while {same} && {at} < {needle}.len() {{ {same} = {comparison}; {at} += 1 }}"
+        ));
+        lines.push(same);
+        Ok(block(&lines))
+    }
+
     fn slice_contains(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -704,7 +744,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let n = e.hir_id.local_id.as_u32();
         let [haystack, needle, item, found] = ["Values", "Needle", "Item", "Found"]
             .map(|name| self.unique_local(format!("baContains{name}{n}")));
-        let equal = if let Some(witness) = self.contains_witness(elem) {
+        let equal = if let Some(witness) = self.slice_equality_witness(elem) {
             format!("{witness}.eq({item}, {needle})")
         } else if !matches!(elem.kind(), ty::Adt(def, _) if def.did().is_local())
             || !elem.is_structural_eq_shallow(self.tcx)
@@ -5350,6 +5390,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(code) = self.text_or_path_call(e, id, receiver, rest)
         {
             return code;
+        }
+        if let [receiver, pattern] = args
+            && self.inherent_slice_method(id, &["starts_with", "ends_with"])
+        {
+            return self.slice_affix(e, receiver, pattern, tcx.item_name(id).as_str() == "ends_with");
         }
         if let [receiver, value] = args
             && self.inherent_slice_method(id, &["contains"])
@@ -10935,6 +10980,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(format!("{}[{}]", self.expr(receiver)?, self.expr(index)?));
         }
+        // Numeric parsers already expose an Option. A non-capturing
+        // predicate runs on success only and cannot observe the parse error.
+        if name == "is_ok_and"
+            && let [callback] = args
+            && matches!(callback.kind, E::Closure(c) if tcx.closure_captures(c.def_id).is_empty())
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && result_parts(tcx, ty).is_some()
+            && let Some(parsed) = self.parse_number(receiver)?.or(self.parse_radix(receiver)?)
+        {
+            let payload = self.unique_local(format!("baParsed{}", e.hir_id.local_id.as_u32()));
+            let mut lines = Vec::new();
+            let body = self.closure(callback, &[&payload], &mut lines)?;
+            lines.push(format!("match {parsed} {{ .Some({payload}) => {body}, .None => false }}"));
+            return Ok(block(&lines));
+        }
         // Result predicates discard the parse error and only inspect the tag.
         if matches!(name, "is_ok" | "is_err")
             && args.is_empty()
@@ -12053,6 +12114,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             lines.push("()".into());
             return Ok(block(&lines));
+        }
+        if let [pattern] = args
+            && self.inherent_slice_method(id, &["starts_with", "ends_with"])
+        {
+            return self.slice_affix(e, receiver, pattern, name == "ends_with");
         }
         if name == "contains"
             && let [value] = args
