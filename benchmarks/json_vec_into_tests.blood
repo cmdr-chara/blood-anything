@@ -1,0 +1,41 @@
+namespace baport
+
+impl BaTrait_core_convert_Into<Value> for str {
+    fn into_T(move arg0: str) -> Value { value__Value_from_14(move arg0) }
+}
+
+fn expect_array(move value: Value, len: u64) -> Vec<Value> {
+    match move value {
+        .Array { field0: items } => {
+            assert items.len() == len
+            items
+        }
+        _ => { assert false }
+    }
+}
+
+fn expect_string(move value: Value, expected: str) {
+    match move value {
+        .String { field0: text } => assert text == expected,
+        _ => assert false,
+    }
+}
+
+test "empty vec into value" {
+    let values: Vec<str> = []
+    let items = expect_array(move value__Value_from_19<str>(move values), 0)
+    assert items.len() == 0
+}
+
+test "one vec into value" {
+    let values: Vec<str> = ["xyz"]
+    let items = expect_array(move value__Value_from_19<str>(move values), 1)
+    expect_string(move items[0].clone(), "xyz")
+}
+
+test "two vec into value order" {
+    let values: Vec<str> = ["a", "bc"]
+    let items = expect_array(move value__Value_from_19<str>(move values), 2)
+    expect_string(move items[0].clone(), "a")
+    expect_string(move items[1].clone(), "bc")
+}

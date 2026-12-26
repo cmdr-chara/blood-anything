@@ -150,6 +150,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         (ty.is_integral() && !wide_int(ty)).then_some(ty)
     }
 
+    // A path to `Into::into` has no effects of its own. When the implementor
+    // is a caller type parameter, rustc's trait resolution proves that the
+    // caller carries the corresponding `Into` bound; that virtual operation
+    // is the same conversion invoked by an explicit closure.
+    fn param_into_callback(&self, expr: &Expr<'tcx>, id: DefId, args: ty::Binder<'tcx, ty::GenericArgsRef<'tcx>>) -> bool {
+        if !matches!(expr.kind, E::Path(_))
+            || self.tcx.item_name(id).as_str() != "into"
+            || self
+                .tcx
+                .trait_of_assoc(id)
+                .is_none_or(|tr| !self.tcx.is_diagnostic_item(sym::Into, tr))
+        {
+            return false;
+        }
+        let Some(tr) = self.tcx.trait_of_assoc(id) else {
+            return false;
+        };
+        let source = args.skip_binder().type_at(0);
+        let ty::Param(param) = source.kind() else {
+            return false;
+        };
+        self.program.functions[&self.key]
+            .traits
+            .contains(&(tr, param.index))
+    }
+
     pub(super) fn iterator_callback(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -186,6 +212,52 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.integer_text(ty, item.to_string(), expr.hir_id.local_id.as_u32());
         }
         let tcx = self.tcx;
+        // A path to `Into::into` is effect-free and invokes the same trait
+        // method once per item as an explicit closure. When the caller's
+        // parametric bound is the implementor, keep the call virtual instead
+        // of guessing a conversion implementation.
+        if let [item] = names
+            && self.param_into_callback(expr, id, args)
+            && let Some(tr) = tcx.trait_of_assoc(id)
+        {
+            let site = args.skip_binder();
+            let source = site.type_at(0);
+            let ty::Param(param) = source.kind() else {
+                return Err("iterator callback is not a closure".into());
+            };
+            if !self.program.functions[&self.key]
+                .traits
+                .contains(&(tr, param.index))
+            {
+                return Err("iterator callback is not a closure".into());
+            }
+            let Some(target_param) = tcx.generics_of(tr).own_params.iter().find(|param| {
+                matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    && param.name != rustc_span::kw::SelfUpper
+            }) else {
+                return Err("iterator callback is not a closure".into());
+            };
+            let target = type_param_name(target_param.name, target_param.index);
+            let name = format!("into_{target}");
+            let owner = crate::types::trait_name(tcx, tr);
+            self.operations.push(Operation {
+                owner: tr,
+                method: id,
+                declaration: format!("fn {name}(move arg0: Self) -> {target}"),
+                result: target,
+                name: name.clone(),
+                arg_count: 1,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: None,
+                method_types: Vec::new(),
+                concrete_witness: false,
+            });
+            // The iterator item binding is produced for this single call and
+            // is not reused. Moving it is exact even for Copy implementors.
+            return Ok(format!("{owner}.{name}(move {item})"));
+        }
         let name = tcx.item_name(id);
         if let [left, right] = names
             && matches!(name.as_str(), "min" | "max")
@@ -1586,6 +1658,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 );
                 return Ok((indexed, false));
             }
+            if op.as_str() == "into_iter"
+                && self
+                    .tcx
+                    .trait_of_assoc(id)
+                    .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::IntoIterator, tr))
+                && !self.check.expr_ty(recv).is_ref()
+                && self
+                    .check
+                    .expr_ty(recv)
+                    .peel_refs()
+                    .ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+            {
+                return self.pipeline_mode(recv, before_args, setup, steps, item, prefer_indexed);
+            }
             if !id.is_local()
                 && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")
                 && (ty.is_array()
@@ -1729,7 +1816,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let item_ty = recv_item(self.tcx, env, self.check.expr_ty(recv))
                             .ok_or("cloned item")?;
-                        if !self.plain_copy_data(item_ty) {
+                        // Even a Copy parameter cannot be copied out of a
+                        // Blood view: the view element is provenance-bound
+                        // while the cloned value must be owned. Concrete
+                        // structural Copy data can still be copied bitwise.
+                        if matches!(item_ty.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
+                            || !self.plain_copy_data(item_ty)
+                        {
                             return Err("cloned item".into());
                         }
                         if item_ty.peel_refs().is_primitive() {
@@ -2314,6 +2407,37 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("mutable iteration over partial slice".into());
             }
             let source = self.collection(x, before_args, setup)?;
+            let owned_vec = mode.is_empty()
+                && !self.check.expr_ty(x).is_ref()
+                && ty
+                    .ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()));
+            if owned_vec {
+                // An owned Vec consumed by IntoIterator yields each element
+                // by value. Blood iteration over a Vec is a shared view, so
+                // remove the front element once per step instead. Unyielded
+                // elements stay in the same owned tail and are dropped with
+                // it on an early break or unwind, matching the remaining
+                // IntoIter values; shifting storage has no Rust-observable
+                // effect.
+                let element = match ty.kind() {
+                    ty::Adt(_, params) => params.type_at(0),
+                    _ => return Err("owned Vec iteration element".into()),
+                };
+                let n = x.hir_id.local_id.as_u32();
+                let len = self.unique_local(format!("baOwnedLen{n}"));
+                let owned = self.unique_local(format!("baOwned{n}"));
+                setup.push(format!("let {len}: u64 = {source}.len()"));
+                steps.insert(
+                    0,
+                    format!(
+                        "let {owned}: {} = match (try {source}.remove(0)) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}",
+                        self.ty(element)?
+                    ),
+                );
+                *item = owned;
+                return Ok((format!("0..{len}"), false));
+            }
             return Ok((format!("{mode}{source}"), mode.is_empty()));
         }
         // `for pair in &map` and `for key in &set` iterate the container
@@ -3627,7 +3751,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                             if id.is_local() || self.program.types.imported_functions.contains(&id))
                     });
                     let fresh = named || mapper.is_some_and(|f| {
-                        matches!(f.kind, E::Closure(_)) || self.integer_text_item(f).is_some()
+                        matches!(f.kind, E::Closure(_))
+                            || self.integer_text_item(f).is_some()
+                            || matches!(*self.check.expr_ty(f).kind(), ty::FnDef(id, args)
+                                if self.param_into_callback(f, id, args))
                     });
                     // Both baTrim and the copy conversions yield owned Blood
                     // strings, including when Rust returns a shared str.
