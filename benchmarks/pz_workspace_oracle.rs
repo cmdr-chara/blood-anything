@@ -1966,6 +1966,84 @@ fn floor_items() -> String {
     tests
 }
 
+fn track_times(types: &str) -> String {
+    use pz_anim::{AnimClip, AnimationTrack};
+
+    let mut tests = String::from("namespace ba_pz_anim\n");
+    let float = |f: f32| format!("f32.from_bits({}u32)", f.to_bits());
+    for (i, duration) in [
+        None,
+        Some(6.0),
+        Some(-0.0),
+        Some(12.0),
+        Some(f32::from_bits(0x7fc01234)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut track = AnimationTrack::new(17);
+        track.current_clip =
+            duration.map(|d| Rc::new(AnimClip::new("è", d, vec![], vec![], false, i == 3)));
+        track.ragdoll_max_time = 4.5;
+        track.reverse = i % 2 == 1;
+        track.set_current_time_value(1.25);
+        track.set_previous_time_value(-0.0);
+        let present = track.current_clip.as_ref();
+        let slot = |s: Option<String>| s.map_or(".None".into(), |x| format!(".Some({x})"));
+        let snapshot = view_record(
+            types,
+            "AnimationTrackView",
+            &[
+                ("id", "17u32".into()),
+                ("current_clip", slot(present.map(|_| "()".into()))),
+                (
+                    "baShared_3_1",
+                    slot(present.map(|c| c.is_ragdoll.to_string())),
+                ),
+                ("baShared_3_3", slot(present.map(|c| float(c.duration)))),
+                ("reverse", track.reverse.to_string()),
+                ("current_time_value", float(track.current_time_value())),
+                ("previous_time_value", float(track.previous_time_value())),
+                ("ragdoll_max_time", float(track.ragdoll_max_time)),
+                ("pose_adjustments", "Map.new()".into()),
+                ("deferred_bone_axis", ".Y".into()),
+            ],
+        );
+        writeln!(
+            tests,
+            "test \"optional shared clip {i}\" {{\n    let track = {snapshot}"
+        )
+        .unwrap();
+        writeln!(
+            tests,
+            "    assert track__AnimationTrack_has_clip(track) == {}",
+            track.has_clip()
+        )
+        .unwrap();
+        writeln!(
+            tests,
+            "    assert track__AnimationTrack_is_ragdoll(track) == {}",
+            track.is_ragdoll()
+        )
+        .unwrap();
+        for (name, value) in [
+            ("get_duration", track.get_duration()),
+            ("current_track_time", track.current_track_time()),
+            ("previous_track_time", track.previous_track_time()),
+            ("previous_animation_time", track.previous_animation_time()),
+        ] {
+            writeln!(
+                tests,
+                "    assert track__AnimationTrack_{name}(track).to_bits() == {}u32",
+                value.to_bits()
+            )
+            .unwrap();
+        }
+        writeln!(tests, "}}").unwrap();
+    }
+    tests
+}
+
 fn shared_animation(types: &str) -> String {
     use pz_anim::AnimationPlayer;
     use pz_model::SkinningData;
@@ -2345,11 +2423,100 @@ fn static_states() -> String {
     tests + "}\n"
 }
 
+fn unicode_readers() -> (String, String, String) {
+    use pz_classfile::class::decode_modified_utf8;
+    use pz_lua_api::bind_misc::split_string;
+    use pz_sqlite::{TextEncoding, Value, record::decode_record};
+
+    let mut class = String::from("namespace ba_pz_classfile\n");
+    for (i, input) in [
+        &[][..], b"a\xc0\x80b", b"\xed\xa0\xbd\xed\xb8\x80", b"\xed\xb8\x80",
+        b"\xed\xa0\xbdA", b"\xe0\x81", b"\xf0\x90\x80\x80",
+    ].into_iter().enumerate() {
+        writeln!(class, "test \"modified UTF-8 {i}\" {{").unwrap();
+        writeln!(class, "    let bytes: Vec<u8> = {input:?}").unwrap();
+        let call = "try decode_modified_utf8(bytes[..])";
+        match decode_modified_utf8(input) {
+            Ok(value) => writeln!(class, "    assert match ({call}) {{ .Ok(s) => s == \"{}\", _ => false }}", value.escape_unicode()),
+            Err(pz_classfile::Error::BadUtf8) => writeln!(class, "    assert match ({call}) {{ .Err(e) => e.value is .BadUtf8, _ => false }}"),
+            Err(error) => panic!("{error:?}"),
+        }.unwrap();
+        writeln!(class, "}}").unwrap();
+    }
+
+    let mut lua = String::from("namespace ba_pz_lua_api\n");
+    for (i, (text, limit)) in [
+        ("", 0), ("A𐀀B", 2), ("A𐀀B", 3), ("abc def", 4), ("x,yz", 2), ("é猫", 8),
+    ].into_iter().enumerate() {
+        let (first, rest) = split_string(Some(text), limit);
+        writeln!(lua, "test \"UTF-16 split {i}\" {{").unwrap();
+        writeln!(lua, "    let parts = split_string(Option<str>.Some({text:?}), {limit})").unwrap();
+        writeln!(lua, "    assert parts.0 == \"{}\"", first.escape_unicode()).unwrap();
+        writeln!(lua, "    assert parts.1 == \"{}\"", rest.escape_unicode()).unwrap();
+        writeln!(lua, "}}").unwrap();
+    }
+
+    let mut sqlite = String::from("namespace ba_pz_sqlite\n");
+    for enc in [TextEncoding::Utf16le, TextEncoding::Utf16be] {
+        for (i, units) in [
+            &[0x41u16, 0, 0xfffd][..], &[0xd83d, 0xde00], &[0xd801, 0xd800, 0xdc00, 0xdcff],
+        ].into_iter().enumerate() {
+            // Two-byte record header with one variable-width text column.
+            let mut bytes = vec![2, 13 + 4 * units.len() as u8];
+            for unit in units {
+                bytes.extend(if enc == TextEncoding::Utf16le { unit.to_le_bytes() } else { unit.to_be_bytes() });
+            }
+            let values = decode_record(&bytes, enc).unwrap();
+            let [Value::Text(text)] = values.as_slice() else { panic!("expected one text field") };
+            writeln!(sqlite, "test \"SQLite {enc:?} {i}\" {{").unwrap();
+            writeln!(sqlite, "    let bytes: Vec<u8> = {bytes:?}").unwrap();
+            writeln!(sqlite, "    assert match (try decode_record(bytes[..], TextEncoding.{enc:?})) {{").unwrap();
+            writeln!(sqlite, "        .Ok(row) => row.len() == 1 && (match row[0] {{ .Text {{ field0: s }} => s == \"{}\", _ => false }}),", text.escape_unicode()).unwrap();
+            writeln!(sqlite, "        _ => false\n    }}\n}}").unwrap();
+        }
+    }
+    (class, lua, sqlite)
+}
+
+fn json_integers() -> String {
+    use pz_text::json::{JsonObject, JsonValue};
+
+    let mut tests = String::from("namespace ba_pz_text\n");
+    for (i, text) in [
+        "0", "4294967297", "-4294967297", "-42.75", "1e3",
+        "170141183460469231731687303715884105727",
+        "-170141183460469231731687303715884105728",
+        "170141183460469231731687303715884105728",
+        "-170141183460469231731687303715884105729",
+        "bad",
+    ].into_iter().enumerate() {
+        let mut object = JsonObject::default();
+        object.map.insert("value".into(), JsonValue::Number(text.into()));
+        object.map.insert("text".into(), JsonValue::String(text.into()));
+        writeln!(tests, "test \"JSON integer {i}\" {{").unwrap();
+        writeln!(tests, "    let entries: Map<str, JsonValue> = Map.new()").unwrap();
+        writeln!(tests, "    entries.insert(\"value\", JsonValue.Number {{ field0: {text:?} }})").unwrap();
+        writeln!(tests, "    entries.insert(\"text\", JsonValue.String {{ field0: {text:?} }})").unwrap();
+        writeln!(tests, "    let obj = JsonObject {{ map: move entries }}").unwrap();
+        for key in ["value", "text", "missing"] {
+            let result = object.opt_int(key, 37);
+            writeln!(tests, "    assert json__JsonObject_opt_int(obj, {key:?}, 37) == {result}").unwrap();
+        }
+        writeln!(tests, "}}").unwrap();
+    }
+    tests
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    let (class, lua, sqlite) = unicode_readers();
+    std::fs::write(output.join("class_utf_test.blood"), class)?;
+    std::fs::write(output.join("lua_utf_test.blood"), lua)?;
+    std::fs::write(output.join("sqlite_utf_test.blood"), sqlite)?;
+    std::fs::write(output.join("json_int_test.blood"), json_integers())?;
     std::fs::write(output.join("virtual_test.blood"), virtual_context())?;
     std::fs::write(output.join("genes_test.blood"), animal_genes())?;
     std::fs::write(output.join("random_test.blood"), dynamic_random())?;
@@ -2376,6 +2543,7 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("rigid_test.blood"), rigid_body())?;
     std::fs::write(output.join("math_test.blood"), native_math())?;
     let animation = std::fs::read_to_string(output.join("pz_anim/mod.blood"))?;
+    std::fs::write(output.join("track_test.blood"), track_times(&animation))?;
     std::fs::write(output.join("animation_test.blood"), shared_animation(&animation))?;
     std::fs::write(output.join("skeleton_test.blood"), shared_skeleton())?;
     let (vm, api) = runtime_errors();

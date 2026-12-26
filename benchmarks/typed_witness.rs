@@ -359,6 +359,8 @@ impl BaTrait_serde_de_Visitor<u64> for SeqProbe {
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected str")) }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected f64")) }
     fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected i64")) }
+    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected i128")) }
+    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected u128")) }
     fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected string")) }
     fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected u64")) }
     fn visit_unit_error__Error(move arg0: Self) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected unit")) }
@@ -404,6 +406,8 @@ impl BaTrait_serde_de_Visitor<u64> for WitnessProbe {
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
+    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
+    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_unit_error__Error(move arg0: Self) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }

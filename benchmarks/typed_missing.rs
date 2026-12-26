@@ -4251,6 +4251,167 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
     println!("    assert match (try from_value<bool>(move Value.Null)) {{ .Ok(_) => false, .Err(e) => json_error_line(e) == {} && json_error_column(e) == {} && match e.value.err.code {{ .Message {{ field0: m }} => m == {:?}, _ => false }} }}", bool_error.line(), bool_error.column(), bool_error.to_string());
     println!("}}");
 
+
+    // Real deserializer oracles for the wide integer paths. The Blood
+    // visitor is intentionally explicit because Blood witnesses are
+    // all-or-nothing; only the i128/u128 rows are exercised below.
+    println!("{}", r###"fn wide_error() -> Error {
+    error__Error_syntax(move ErrorCode.ExpectedSomeValue, 0, 0)
+}
+
+@derive(Copy)
+pub struct WideProbe { }
+impl BaTrait_serde_de_Visitor<(u64, u64)> for WideProbe {
+    fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<(u64, u64), Error> { .Ok(arg1) }
+    fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut arg1: MapDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut arg1: MapRefDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_seq_value__de__SeqDeserializer(move arg0: Self, mut arg1: SeqDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_seq_value__de__SeqRefDeserializer____(move arg0: Self, mut arg1: SeqRefDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_newtype_struct__value__Value(move arg0: Self, arg1: Value) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_newtype_struct_value__Value(move arg0: Self, move arg1: Value) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_newtype_struct_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_none_error__Error(move arg0: Self) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_some__value__Value(move arg0: Self, arg1: Value) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_some_value__Value(move arg0: Self, move arg1: Value) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_some_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<(u64, u64), Error> { .Ok(arg1) }
+    fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_unit_error__Error(move arg0: Self) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+}
+"###);
+
+    struct WideProbe;
+    impl<'de> serde_core::de::Visitor<'de> for WideProbe {
+        type Value = (u64, u64);
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a wide integer")
+        }
+        fn visit_i128<E>(self, value: i128) -> Result<Self::Value, E>
+        where
+            E: serde_core::de::Error,
+        {
+            Ok((value as u64, (value >> 64) as u64))
+        }
+        fn visit_u128<E>(self, value: u128) -> Result<Self::Value, E>
+        where
+            E: serde_core::de::Error,
+        {
+            Ok((value as u64, (value >> 64) as u64))
+        }
+    }
+    fn wide_oracle(text: &str, signed: bool) -> Result<(u64, u64), serde_json::Error> {
+        let mut oracle = serde_json::Deserializer::from_str(text);
+        if signed {
+            serde_core::de::Deserializer::deserialize_i128(&mut oracle, WideProbe)
+        } else {
+            serde_core::de::Deserializer::deserialize_u128(&mut oracle, WideProbe)
+        }
+    }
+    fn wide_error_variant(error: &serde_json::Error) -> &'static str {
+        let message = error.to_string();
+        if message.starts_with("number out of range") {
+            "NumberOutOfRange"
+        } else if message.starts_with("invalid number") {
+            "InvalidNumber"
+        } else {
+            panic!("unexpected wide oracle error: {error}")
+        }
+    }
+
+    println!("test \"missing json wide integer deserializers\" {{");
+    let imin = i128::MIN.to_string();
+    let imax = i128::MAX.to_string();
+    let umax = u128::MAX.to_string();
+    let uoverflow = "340282366920938463463374607431768211456".to_string();
+    for (case, text, signed) in [
+        (0usize, imin.as_str(), true),
+        (1, imax.as_str(), true),
+        (2, umax.as_str(), false),
+        (3, "18446744073709551616", false),
+        (4, "-1", true),
+        (5, "-1", false),
+        (6, uoverflow.as_str(), false),
+        (7, "0001", false),
+    ] {
+        let expr = json_str_expr(text.as_bytes(), 0);
+        let des = format!("Deserializer<MissingStrRead> {{ read: {expr}, scratch: [], remaining_depth: 128u8 }}");
+        let method = if signed { "deserialize_i128" } else { "deserialize_u128" };
+        println!("    let wd{case} = {des}");
+        match wide_oracle(text, signed) {
+            Ok((low, high)) => println!(
+                "    assert match (try _mut_de__Deserializer_R__{method}<MissingStrRead, (u64, u64), WideProbe>(mut wd{case}, move WideProbe {{ }})) {{ .Ok(v) => v.0 == {low}u64 && v.1 == {high}u64, .Err(_) => false }}"
+            ),
+            Err(error) => println!(
+                "    assert match (try _mut_de__Deserializer_R__{method}<MissingStrRead, (u64, u64), WideProbe>(mut wd{case}, move WideProbe {{ }})) {{ .Ok(_) => false, .Err(e) => e.value.err.line == {} && e.value.err.column == {} && match e.value.err.code {{ .{} => true, _ => false }} }}",
+                error.line(),
+                error.column(),
+                wide_error_variant(&error)
+            ),
+        }
+    }
+    println!("}}");
+
+    println!("test \"missing json wide private bodies direct\" {{");
+    for (case, text, signed) in [(0usize, imin.as_str(), true), (1, umax.as_str(), false)] {
+        let expr = json_str_expr(text.as_bytes(), 0);
+        let des = format!("Deserializer<MissingStrRead> {{ read: {expr}, scratch: [], remaining_depth: 128u8 }}");
+        let method = if signed { "do_deserialize_i128" } else { "do_deserialize_u128" };
+        let (low, high) = wide_oracle(text, signed).unwrap();
+        println!("    let wb{case} = {des}");
+        println!(
+            "    assert match (try de__Deserializer_R__{method}<MissingStrRead, (u64, u64), WideProbe>(mut wb{case}, move WideProbe {{ }})) {{ .Ok(v) => v.0 == {low}u64 && v.1 == {high}u64, .Err(_) => false }}"
+        );
+    }
+    println!("}}");
+
+    println!("test \"missing json wide parser and map keys\" {{");
+    let u64max = u64::MAX.to_string();
+    let number_oracle = u64max.parse::<serde_json::Number>().unwrap();
+    let number_low = number_oracle.as_u64().unwrap();
+    let expr = json_str_expr(u64max.as_bytes(), 0);
+    println!("    let wp = Deserializer<MissingStrRead> {{ read: {expr}, scratch: [], remaining_depth: 128u8 }}");
+    println!("    assert match (try de__Deserializer_R__parse_any_signed_number<MissingStrRead>(mut wp)) {{ .Ok(v) => match v {{ .U64 {{ field0: n }} => n == {number_low}u64, _ => false }}, .Err(_) => false }}");
+    let qmin = format!("\"{}\"", imin);
+    let qmax = format!("\"{}\"", umax);
+    for (case, quoted, inner, signed) in [
+        (0usize, qmin.as_str(), imin.as_str(), true),
+        (1, qmax.as_str(), umax.as_str(), false),
+    ] {
+        let expr = json_str_expr(quoted.as_bytes(), 0);
+        let method = if signed { "deserialize_i128" } else { "deserialize_u128" };
+        let (low, high) = wide_oracle(inner, signed).unwrap();
+        println!("    let wk{case} = Deserializer<MissingStrRead> {{ read: {expr}, scratch: [], remaining_depth: 128u8 }}");
+        println!(
+            "    assert match (try de__MapKey__a__R__{method}<MissingStrRead, (u64, u64), WideProbe>(mut wk{case}, move WideProbe {{ }})) {{ .Ok(v) => v.0 == {low}u64 && v.1 == {high}u64, .Err(_) => false }}"
+        );
+    }
+    println!("}}");
+
+    println!("test \"missing json reader constructors and fix position\" {{");
+    println!("    let sf = de__Deserializer_read__SliceRead__a___from_slice([97, 10, 98])");
+    println!("    assert sf.read.index == 0u64 && sf.read.slice.len() == 3u64 && sf.read.slice[1] == 10u8 && sf.remaining_depth == 128u8");
+    println!("    let st = de__Deserializer_read__StrRead__a___from_str(\"a\\nb\")");
+    println!("    assert st.read.delegate.index == 0u64 && st.read.delegate.slice.len() == 3u64 && st.remaining_depth == 128u8");
+    let fix_text = "18446744073709551616";
+    let expr = json_str_expr(fix_text.as_bytes(), 0);
+    println!("    let fd = de__Deserializer_R__new<MissingStrRead>({expr})");
+    println!("    let ff = error__Error_syntax(ErrorCode.ExpectedSomeValue, 0, 0)");
+    println!("    let fixed = de__Deserializer_R__fix_position<MissingStrRead>(fd, move ff)");
+    println!("    assert fixed.err.line == 1 && fixed.err.column == 0 && match fixed.err.code {{ .ExpectedSomeValue => true, _ => false }}");
+    println!("}}");
+
+    println!("test \"missing json pretty constructor direct\" {{");
+    println!("    let pw: Vec<u8> = []");
+    println!("    let ps = ser__Serializer_W__ser__PrettyFormatter__a___pretty<Vec<u8>>(move pw)");
+    println!("    assert ps.writer.len() == 0u64 && ps.formatter.current_indent == 0u64 && ps.formatter.has_value == false && ps.formatter.indent.len() == 2u64 && ps.formatter.indent[0] == 32u8 && ps.formatter.indent[1] == 32u8");
+    println!("}}");
+
 }
 
 
