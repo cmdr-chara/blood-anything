@@ -10442,19 +10442,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let element = params.type_at(0);
                 if !self.plain_copy_data(element)
                     || self.program.types.borrowed(element)
-                    || !matches!(receiver.kind, E::Path(_))
                 {
-                    return Err("deque edit requires a direct receiver and scalar data".into());
+                    return Err("deque edit requires a scalar place element".into());
                 }
-                let recv = self.expr(receiver)?;
+                let mut lines = Vec::new();
+                let recv = self.vector_edit_place(receiver, &mut lines)?;
                 let var = self.unique_local(format!("baArg{}", item.hir_id.local_id.as_u32()));
                 let item_ty = self.ty(self.check.expr_ty_adjusted(item))?;
-                return Ok(block(&[
-                    format!("let {var}: {item_ty} = {}", self.expr(item)?),
-                    format!(
-                        "match (try {recv}.insert(0u64, {var})) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
-                    ),
-                ]));
+                lines.push(format!("let {var}: {item_ty} = {}", self.expr(item)?));
+                lines.push(format!(
+                    "match (try {recv}.insert(0u64, {var})) {{ .Ok(_) => (), .Err(_) => {{ assert false }} }}"
+                ));
+                return Ok(block(&lines));
             }
             if name == "pop_front" && args.is_empty() {
                 let mut lines = Vec::new();
