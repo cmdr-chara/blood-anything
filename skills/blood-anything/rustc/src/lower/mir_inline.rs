@@ -658,6 +658,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         shape: value.shape,
                     });
                 }
+                // Keep exactly one Rust reference layer for later dereferences,
+                // but retain the concrete referent recovered at the call-site
+                // coercion. The formal object type would otherwise erase the
+                // implementation whose MIR value is actually being inlined.
+                if !self.machine {
+                    let ty = Ty::new_imm_ref(
+                        self.tcx(),
+                        self.tcx().lifetimes.re_erased,
+                        value.ty,
+                    );
+                    return Ok(MirValue { ty, ..value });
+                }
                 Ok(value)
             }
             mir::Rvalue::Discriminant(place) => {
@@ -1208,84 +1220,6 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         })
     }
 
-    // Invoke an already translated local function whose exact concrete
-    // signature matches the MIR values. Unlike the generic external-MIR path
-    // this does not reinterpret types: every parameter and the result must
-    // have the same erased Blood type as the translated function, and the
-    // callee must have no propagated effects, loans, snapshots, streams or
-    // error-channel adaptation. It is a raw textual call to the real body,
-    // not a semantic shortcut.
-    fn invoke_plain_local(
-        &mut self,
-        target: DefId,
-        args: ty::GenericArgsRef<'tcx>,
-        inputs: &[MirValue<'tcx>],
-        output_ty: Ty<'tcx>,
-    ) -> Result<Option<MirValue<'tcx>>, String> {
-        if !target.is_local() || args.iter().any(|arg| arg.as_region().is_none()) {
-            return Ok(None);
-        }
-        let key = self.lower.call_key(target, args)?;
-        let Some(function) = self.lower.program.functions.get(&key) else {
-            return Ok(None);
-        };
-        let exact_effects = function.effects.mutable.is_empty()
-            && function.effects.needs.is_empty()
-            && function.effects.fails.is_empty();
-        let exact_shape = function.copied_callback.is_none()
-            && function.loan_projection.is_none()
-            && !function.snapshot_text
-            && !function.snapshot_borrows
-            && function.error.is_none()
-            && !function.error_value
-            && function.streams.is_empty()
-            && function.readers.is_empty()
-            && function.callables.is_empty()
-            && function.generics.is_empty()
-            && !function.fmt_lower_hex
-            && function.fmt_param.is_none();
-        if !exact_effects || !exact_shape || function.todo.is_some() {
-            return Err(format!("mir local call shape {}", function.name));
-        }
-        if function.params.len() != inputs.len() {
-            return Err(format!("mir local arity {}", function.name));
-        }
-        let mut values = Vec::new();
-        for (index, ((_, expected), input)) in
-            function.params.iter().zip(inputs.iter()).enumerate()
-        {
-            let actual = self.lower.ty(input.ty)?;
-            if *expected != actual {
-                return Err(format!(
-                    "mir local input type {}: {expected} vs {actual}",
-                    function.name
-                ));
-            }
-            let mut value = input.text.clone();
-            if function.owned.contains(&index) {
-                value = format!("move {value}");
-            }
-            values.push(value);
-        }
-        let actual_output = self.lower.ty(output_ty)?;
-        if function.output != actual_output {
-            return Err(format!(
-                "mir local output type {}: {} vs {actual_output}",
-                function.name, function.output
-            ));
-        }
-        self.lower.calls.push(Call {
-            target: key,
-            handles_error: false,
-            origins: vec![None; inputs.len()],
-        });
-        Ok(Some(MirValue {
-            text: format!("{}({})", function.name, values.join(", ")),
-            ty: output_ty,
-            shape: MirShape::Plain,
-        }))
-    }
-
     // A dependency can wrap str::trim_matches in a tiny function. rustc
     // passes a noncapturing closure as a zero-sized constant. Inspect its
     // actual MIR, admitting only scalar comparisons and boolean control flow.
@@ -1380,7 +1314,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     }
                     let ty = self.local_ty(dest.local);
                     let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
-                    if ty.needs_drop(self.tcx(), typing_env) {
+                    if ty.needs_drop(self.tcx(), typing_env)
+                        && !self.lower.program.types.cloneable_data(ty)
+                    {
                         return Err("mir drop-bearing assignment".into());
                     }
                     let value = self.eval_rvalue(rvalue, ty, &env)?;
@@ -1570,25 +1506,6 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     self.value(text, self.instantiate(self.local_ty(destination.local)))
                 } else {
                     let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
-                    let output_ty = self.instantiate(self.local_ty(destination.local));
-                    if let Some(local_result) =
-                        self.invoke_plain_local(resolved, resolved_args, &inputs, output_ty)?
-                    {
-                        if !destination.projection.is_empty() {
-                            return Err("mir call destination".into());
-                        }
-                        env.insert(destination.local, local_result);
-                        let Some(next) = target else {
-                            path.remove(&start);
-                            return env
-                                .get(&destination.local)
-                                .cloned()
-                                .ok_or_else(|| "mir diverging call".into());
-                        };
-                        let out = self.eval_block(*next, env, gas, path);
-                        path.remove(&start);
-                        return out;
-                    }
                     if !self.tcx().is_mir_available(resolved)
                         || self.tcx().intrinsic(resolved).is_some()
                         || self
@@ -2643,20 +2560,45 @@ impl<'tcx> Lower<'_, 'tcx> {
             .map(|arg| {
                 let adjusted = self.check.expr_ty_adjusted(arg);
                 let unadjusted = self.check.expr_ty(arg);
-                // A concrete value coerced to a trait object still carries its
-                // concrete implementation. rustc records the unsize in the
-                // adjustment chain even when the coerced expression's node type
-                // is already the object type. Recover the referent of the last
-                // pre-unsize reference; that referent is the concrete impl type
-                // whose vtable Rust selects. True object dispatch is rejected
-                // later rather than guessed.
+                // A concrete value coerced to the standard Display object still
+                // carries its concrete implementation. Accept only the simple
+                // coercion chain whose final step is an unsize: builtin
+                // dereferences and shared borrows do not run user code. The
+                // recovered referent is useful only when its own Display
+                // implementation is one of the pure standard implementations
+                // the MIR formatter can render exactly. Other trait objects can
+                // give dyn a Display implementation unlike the concrete type's
+                // Display, so their dispatch stays TODO rather than guessed.
                 if let ty::Ref(_, object, hir::Mutability::Not) = adjusted.kind()
-                    && matches!(object.kind(), ty::Dynamic(..))
+                    && matches!(object.kind(), ty::Dynamic(preds, ..)
+                        if preds.principal().is_some_and(|principal| {
+                            matches!(
+                                self.tcx.def_path_str(principal.def_id()).as_str(),
+                                "core::fmt::Display" | "std::fmt::Display"
+                            )
+                        }))
                 {
                     let chain = self.check.expr_adjustments(arg);
                     chain
                         .iter()
-                        .rposition(|adjustment| matches!(adjustment.kind, Adjust::Pointer(_)))
+                        .rposition(|adjustment| {
+                            matches!(
+                                adjustment.kind,
+                                Adjust::Pointer(
+                                    rustc_middle::ty::adjustment::PointerCoercion::Unsize
+                                )
+                            )
+                        })
+                        .filter(|&position| {
+                            position + 1 == chain.len()
+                                && chain[..position].iter().all(|adjustment| {
+                                    matches!(
+                                        adjustment.kind,
+                                        Adjust::Deref(DerefAdjustKind::Builtin)
+                                            | Adjust::Borrow(_)
+                                    )
+                                })
+                        })
                         .and_then(|position| {
                             let before = if position == 0 {
                                 unadjusted
@@ -2667,6 +2609,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 ty::Ref(_, implementor, hir::Mutability::Not) => Some(*implementor),
                                 _ => None,
                             }
+                        })
+                        .filter(|implementor| {
+                            let peeled = implementor.peel_refs();
+                            peeled.is_str()
+                                || peeled.is_bool()
+                                || peeled.is_char()
+                                || matches!(
+                                    peeled.kind(),
+                                    ty::Uint(kind) if !matches!(kind, ty::UintTy::U128)
+                                )
+                                || matches!(
+                                    peeled.kind(),
+                                    ty::Int(kind) if !matches!(kind, ty::IntTy::I128)
+                                )
+                                || matches!(peeled.kind(), ty::Adt(def, _)
+                                    if self.tcx.is_lang_item(def.did(), LangItem::String))
                         })
                         .unwrap_or(unadjusted)
                 } else {

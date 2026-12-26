@@ -88,13 +88,9 @@ pub struct SimpleError {
     pub text: String,
 }
 
-fn make_error(move_msg: String) -> SimpleError {
-    SimpleError { text: move_msg }
-}
-
 impl fmtdep::IsError for SimpleError {
     fn custom<T: Display>(msg: T) -> Self {
-        make_error(msg.to_string())
+        SimpleError { text: msg.to_string() }
     }
 }
 
@@ -159,6 +155,28 @@ impl Display for Custom {
 pub fn custom_display() -> String {
     <SimpleError as fmtdep::IsError>::length_error(2, &Custom).text
 }
+
+pub trait PrefixedExpected {
+    fn describe(&self, f: &mut Formatter<'_>) -> std::fmt::Result;
+}
+
+impl PrefixedExpected for &str {
+    fn describe(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+
+impl Display for dyn PrefixedExpected + '_ {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        f.write_str("prefix:")?;
+        self.describe(f)
+    }
+}
+
+pub fn prefixed_expected() -> String {
+    let expected: &dyn PrefixedExpected = &"fewer elements in map";
+    <SimpleError as fmtdep::IsError>::custom(format_args!("expected {expected}")).text
+}
 """)
             (main / "src/main.rs").write_text(r"""
 fn main() {
@@ -174,14 +192,18 @@ fn main() {
     let (calls, text) = fmtmain::length_order(12);
     println!("{calls}");
     println!("{text}");
+    println!("{}", fmtmain::prefixed_expected());
 }
 """)
 
-            oracle = subprocess.run(
+            oracle_result = subprocess.run(
                 ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet", "--bin", "fmtmain-oracle"],
-                cwd=main, check=True, capture_output=True, text=True,
-            ).stdout.splitlines()
-            self.assertEqual(len(oracle), 11)
+                cwd=main, capture_output=True, text=True,
+            )
+            self.assertEqual(oracle_result.returncode, 0, oracle_result.stderr)
+            oracle = oracle_result.stdout.splitlines()
+            self.assertEqual(len(oracle), 12)
+            self.assertTrue(oracle[11].startswith("expected prefix:"), oracle[11])
 
             port = root / "port"
             subprocess.run(
@@ -191,7 +213,6 @@ fn main() {
             report = json.loads((port / "translation.json").read_text())
             items = {item["rust"]: item for item in report["functions"]}
             positive = [
-                "make_error",
                 "<SimpleError as fmtdep::IsError>::custom",
                 "custom_text",
                 "custom_literal",
@@ -204,7 +225,7 @@ fn main() {
             ]
             for rust in positive:
                 self.assertIsNone(items[rust]["todo"], rust)
-            for rust in ["width", "debug_width", "custom_display"]:
+            for rust in ["width", "debug_width", "custom_display", "prefixed_expected"]:
                 self.assertTrue(items[rust]["todo"], rust)
 
             def text(value):
