@@ -1395,6 +1395,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         Err("unsupported function callback".into())
     }
 
+    fn rc_identity_token(&self, binding: hir::HirId) -> Result<&str, String> {
+        let params = &self.program.functions[&self.key].params;
+        self.origins
+            .get(&binding)
+            .and_then(|&i| params.get(i))
+            .filter(|(_, ty)| ty == crate::types::views::RC_IDENTITY)
+            .map(|(name, _)| name.as_str())
+            .ok_or_else(|| "missing Rc identity".into())
+    }
+
     pub(super) fn invoke(
         &mut self,
         key: Key<'tcx>,
@@ -1475,11 +1485,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         // move is enough, so a concrete type that moves cannot be passed.
         let declared = self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder();
         for (input, &arg) in declared.iter().zip(args) {
-            // Only the host can supply a borrow snapshot or allocation token.
-            // A partial view cannot synthesize either through implicit Deref.
-            if self.program.types.rc_identity_input(*input) {
-                return Err("call requires a host-provided Rc snapshot or identity".into());
-            }
             let input = input.peel_refs();
             let whole_actual = self.check.expr_ty_adjusted(arg).peel_refs();
             let mut seen = Vec::new();
@@ -1647,6 +1652,34 @@ impl<'tcx> Lower<'_, 'tcx> {
             .then(|| self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder());
         let mut values = Vec::new();
         for (index, &arg) in args.iter().enumerate() {
+            // The same Rust input may lower to a snapshot or an identity.
+            // Forward only the original token to its exact local parameter.
+            let token = function
+                .params
+                .get(index)
+                .is_some_and(|(_, ty)| ty == crate::types::views::RC_IDENTITY);
+            if token
+                || declared
+                    .get(index)
+                    .is_some_and(|ty| self.program.types.rc_identity_input(*ty))
+            {
+                if !token
+                    || bound_args.is_some()
+                    || payload.is_some()
+                    || function.effects.mutable.contains(&index)
+                    || function.owned.contains(&index)
+                {
+                    return Err("incompatible shared Rc input".into());
+                }
+                let (_, _, binding) = self
+                    .program
+                    .types
+                    .rc_identity_forward(self.check.raw, arg)
+                    .filter(|&(id, position, _)| id == key.id && position == index)
+                    .ok_or("call requires an Rc allocation identity")?;
+                values.push(self.rc_identity_token(binding)?.to_owned());
+                continue;
+            }
             if let Some(inputs) = streams
                 && let ty::Param(param) = inputs[index].kind()
                 && function.readers.contains(&param.index)
@@ -2729,19 +2762,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let tcx = self.tcx;
         if let Some([left, right]) = self.program.types.rc_ptr_eq(self.check.raw, e) {
-            let params = &self.program.functions[&self.key].params;
-            let token = |binding| {
-                self.origins
-                    .get(&binding)
-                    .and_then(|&i| params.get(i))
-                    .filter(|(_, ty)| ty == crate::types::views::RC_IDENTITY)
-                    .map(|(name, _)| name)
-                    .ok_or("missing Rc identity")
-            };
             return Ok(format!(
                 "({}.token == {}.token)",
-                token(left)?,
-                token(right)?
+                self.rc_identity_token(left)?,
+                self.rc_identity_token(right)?
             ));
         }
         if let [value] = args
