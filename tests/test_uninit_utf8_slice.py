@@ -270,3 +270,114 @@ class UninitUtf8Slice(unittest.TestCase):
             self.assertIn("uninitialized input traps", output)
             self.assertIn("invalid utf8 traps", output)
             self.assertIn("unchecked range bounds trap", output)
+
+
+def buffer_fixture(trait_public=False, impls=None, extra="", reuse=False):
+    if impls is None:
+        impls = [("u8", "u8", "[std::mem::MaybeUninit<u8>; 3]")]
+    if trait_public:
+        trait = '''pub trait Sealed: Copy {
+    type Buffer: 'static;
+    fn write(self, buf: &mut Self::Buffer) -> &str;
+}
+'''
+        sealed = "Sealed"
+    else:
+        trait = '''mod private {
+    pub trait Sealed: Copy {
+        type Buffer: 'static;
+        fn write(self, buf: &mut Self::Buffer) -> &str;
+    }
+}
+'''
+        sealed = "private::Sealed"
+    implementations = []
+    for implementor, value, assoc in impls:
+        implementations.append(f'''impl {sealed} for {implementor} {{
+    type Buffer = {assoc};
+    fn write(self, _buf: &mut Self::Buffer) -> &str {{ "" }}
+}}
+impl Integer for {implementor} {{}}
+''')
+    reuse_method = '''pub fn reuse<I: Integer>(&mut self, i: I) -> usize {
+        let p = self.bytes.as_mut_ptr().cast::<I::Buffer>();
+        i.write(unsafe { &mut *p });
+        i.write(unsafe { &mut *p });
+        0
+    }
+''' if reuse else ""
+    return f'''
+use std::mem::MaybeUninit;
+{trait}
+pub trait Integer: {sealed} {{}}
+pub struct Buffer {{ bytes: [MaybeUninit<u8>; 8] }}
+impl Buffer {{
+    pub fn format<I: Integer>(&mut self, i: I) -> &str {{
+        let p = self.bytes.as_mut_ptr().cast::<I::Buffer>();
+        i.write(unsafe {{ &mut *p }})
+    }}
+    {reuse_method}
+}}
+{extra}
+{''.join(implementations)}
+'''
+
+class BufferCastProofLimits(unittest.TestCase):
+    def translate(self, source):
+        tmp = tempfile.TemporaryDirectory()
+        root = Path(tmp.name)
+        (root / "probe.rs").write_text(source)
+        port = root / "port"
+        result = subprocess.run(
+            [*CLI, root / "probe.rs", port],
+            capture_output=True, text=True, timeout=600,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads((port / "translation.json").read_text())
+        blood = (port / "port.blood").read_text()
+        self.addCleanup(tmp.cleanup)
+        return {item["name"]: item for item in report["functions"]}, blood
+
+    def test_private_trait_layout_proof_and_limits(self):
+        cases = [
+            ("public trait", buffer_fixture(trait_public=True)),
+            ("wrong initialized element", buffer_fixture(impls=[("u8", "u8", "[u8; 3]")])),
+            ("homonymous local element", buffer_fixture(
+                extra="mod fake { pub struct MaybeUninit<T>(pub T); }\n#[derive(Clone, Copy)] pub struct LocalCopy;",
+                impls=[("u8", "u8", "[fake::MaybeUninit<u8>; 3]")],
+            )),
+            ("generic implementor", buffer_fixture(
+                extra="""#[derive(Clone, Copy)] pub struct Wrap<T: Copy>(T);
+impl<T: Copy> private::Sealed for Wrap<T> {
+    type Buffer = [std::mem::MaybeUninit<u8>; 3];
+    fn write(self, _buf: &mut Self::Buffer) -> &str { "" }
+}
+impl<T: Copy> Integer for Wrap<T> {}
+""",
+                impls=[("u8", "u8", "[std::mem::MaybeUninit<u8>; 3]")],
+            )),
+        ]
+        for label, source in cases:
+            with self.subTest(label):
+                functions, _ = self.translate(source)
+                self.assertIsNotNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+
+    def test_private_exact_impl_has_forwarding_witness(self):
+        functions, blood = self.translate(buffer_fixture())
+        self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+        self.assertIn("impl BaTrait_private_Sealed<[Option<u8>; 3]> for u8", blood)
+        self.assertIn("let baByteBuffer1: [Option<u8>; 3]", blood)
+        self.assertIn("defer { for baByteOut1", blood)
+
+    def test_u64_usize_witness_homonyms_stay_unemitted(self):
+        functions, blood = self.translate(buffer_fixture(impls=[
+            ("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]"),
+            ("usize", "usize", "[std::mem::MaybeUninit<u8>; 20]"),
+        ]))
+        self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+        self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
+
+    def test_reused_raw_pointer_stays_blocked(self):
+        functions, _ = self.translate(buffer_fixture(reuse=True))
+        self.assertIsNotNone(functions["Buffer_reuse"]["todo"], functions["Buffer_reuse"])
+

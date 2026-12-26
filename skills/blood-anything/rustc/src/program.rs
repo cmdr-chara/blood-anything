@@ -1,6 +1,6 @@
 use crate::lower::{Lower, Operation};
 use crate::types::{
-    Code, Types, associated_types, encodes_trait_type_parameters, ident, projection_copy,
+    Code, Types, array_len, associated_types, encodes_trait_type_parameters, ident, projection_copy,
     projection_name, projection_owner_name, result_parts, trait_name, type_param_name, wide_int,
 };
 use hir::{
@@ -3832,6 +3832,7 @@ impl<'tcx> Program<'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            byte_buffer_args: Vec::new(),
         };
         Some((operation, call))
     }
@@ -6860,6 +6861,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     .collect();
                 let mut params = Vec::new();
                 let mut forward = Vec::new();
+                let mut byte_prologues = Vec::new();
+                let mut byte_writebacks = Vec::new();
                 let operation_inputs = operation_input_parts(&operation.declaration);
                 for (index, (param, ty)) in function.params.iter().enumerate() {
                     let operation_input = operation_inputs
@@ -6888,8 +6891,45 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         )
                     });
                     let parameter_ty = declared.clone().unwrap_or_else(|| ty.clone());
+                    let byte_buffer = operation
+                        .byte_buffer_args
+                        .iter()
+                        .find(|(input, _)| *input == index)
+                        .map(|(_, assoc)| *assoc);
+                    let mut byte_storage = None;
                     let mut adapted = None;
-                    if let Some(declared) = declared
+                    if let Some(assoc) = byte_buffer {
+                        let Some(implemented) = implemented_type(tcx, implementor_ty, assoc) else {
+                            supported = false;
+                            break;
+                        };
+                        let ty::Array(_, len) = implemented.kind() else {
+                            supported = false;
+                            break;
+                        };
+                        let Some(width) = array_len(tcx, *len) else {
+                            supported = false;
+                            break;
+                        };
+                        let storage = format!("baByteBuffer{index}");
+                        let input_at = format!("baByteIn{index}");
+                        let output_at = format!("baByteOut{index}");
+                        let bound = format!("baByteWidth{index}");
+                        byte_prologues.push(format!(
+                            "let {storage}: {ty} = [Option<u8>.None; {width}]"
+                        ));
+                        byte_prologues.push(format!("let {bound}: u64 = {width}"));
+                        byte_prologues.push(format!(
+                            "for {input_at} in 0u64..{bound} {{ {storage}[{input_at}] = {param}[{input_at}] }}"
+                        ));
+                        // The mutable ABI sees a byte slice while the concrete
+                        // method owns a fixed array. Copy in, pass the array
+                        // as the mutable place, and commit the same extent.
+                        byte_writebacks.push(format!(
+                            "for {output_at} in 0u64..{bound} {{ {param}[{output_at}] = {storage}[{output_at}] }}"
+                        ));
+                        byte_storage = Some(storage);
+                    } else if let Some(declared) = declared
                         && declared != ty
                     {
                         adapted = adapt_function_value(param, &declared, &ty);
@@ -6906,7 +6946,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     } else {
                         ""
                     };
-                    if let Some(adapter) = adapted {
+                    if let Some(storage) = byte_storage {
+                        forward.push(format!("mut {storage}"));
+                    } else if let Some(adapter) = adapted {
                         forward.push(adapter);
                     } else {
                         forward.push(format!("{forward_mode}{param}"));
@@ -6965,6 +7007,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         value.to_owned(),
                         format!("{}{}({})", function.name, instantiation, forward.join(", ")),
                     )
+                };
+                let body = if byte_prologues.is_empty() {
+                    body
+                } else {
+                    let writeback = if byte_writebacks.is_empty() {
+                        String::new()
+                    } else {
+                        format!("defer {{ {} }}", byte_writebacks.join(" "))
+                    };
+                    byte_prologues.push(writeback);
+                    byte_prologues.push(body);
+                    byte_prologues.join("\n")
                 };
                 methods.push(format!(
                     "fn {}({}) -> {} {{ {} }}",

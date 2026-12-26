@@ -439,6 +439,15 @@ pub fn shared_as_ref_view<'tcx>(
     Some(tcx.mk_args(&[view.into()]))
 }
 
+pub fn maybe_uninit_u8<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    matches!(
+        ty.kind(),
+        ty::Adt(def, args)
+            if tcx.is_lang_item(def.did(), crate::LangItem::MaybeUninit)
+                && args.type_at(0) == tcx.types.u8
+    )
+}
+
 pub fn array_len<'tcx>(tcx: TyCtxt<'tcx>, size: ty::Const<'tcx>) -> Option<u64> {
     if size.has_non_region_param() {
         return None;
@@ -930,6 +939,78 @@ pub struct Types<'tcx> {
 }
 
 impl<'tcx> Types<'tcx> {
+    // Every concrete implementation of a local trait whose associated type is
+    // a fixed array of real `core::mem::MaybeUninit<u8>`. The layout queries
+    // rule out padding or alignment changing the byte view; type identity is
+    // rustc's lang item, never a same-named local or dependency type.
+    pub fn byte_assoc_array_impls(
+        &self,
+        owner: DefId,
+        assoc: DefId,
+    ) -> Option<Vec<(DefId, Ty<'tcx>, u64)>> {
+        let tcx = self.tcx;
+        // The byte-view proof must be closed over every implementation of the
+        // trait. That is only justified when the trait cannot be named from a
+        // downstream crate; otherwise an unknown implementation could choose a
+        // non-array associated buffer after this crate was translated.
+        if !owner.is_local()
+            || tcx
+                .effective_visibilities(())
+                .is_exported(owner.expect_local())
+        {
+            return None;
+        }
+        let impls = self.all_trait_impls.get(&owner)?;
+        if impls.is_empty() {
+            return None;
+        }
+        let mut rows = Vec::new();
+        for &imp in impls {
+            if tcx.impl_polarity(imp) != ty::ImplPolarity::Positive {
+                return None;
+            }
+            let tr = tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            if tr.args.len() != 1 {
+                return None;
+            }
+            let implementor = tr.self_ty();
+            if implementor.has_non_region_param() {
+                return None;
+            }
+            let projection = Ty::new_projection(tcx, ty::IsRigid::No, assoc, [implementor]);
+            let target = tcx
+                .try_normalize_erasing_regions(
+                    ty::TypingEnv::fully_monomorphized(),
+                    ty::Unnormalized::new_wip(projection),
+                )
+                .ok()
+                .filter(|ty| !ty.has_aliases())?;
+            let ty::Array(element, len) = target.kind() else {
+                return None;
+            };
+            if !maybe_uninit_u8(tcx, *element) {
+                return None;
+            }
+            let width = array_len(tcx, *len)?;
+            let env = ty::TypingEnv::fully_monomorphized();
+            let element_layout = tcx.layout_of(env.as_query_input(*element)).ok()?;
+            let target_layout = tcx.layout_of(env.as_query_input(target)).ok()?;
+            let element_size = element_layout.size.bytes();
+            if element_size != 1
+                || element_layout.align.abi.bytes() != 1
+                || target_layout.size.bytes() != element_size * width
+                || target_layout.align.abi.bytes() != element_layout.align.abi.bytes()
+            {
+                return None;
+            }
+            rows.push((imp, implementor, width));
+        }
+        Some(rows)
+    }
+
     // Blood has type parameters but no value parameters. A zero-argument
     // operation keeps the constant available even to a generic constructor
     // with no inputs. Keep usize and u64 (and char and u32) distinct.

@@ -300,6 +300,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 projection: None,
                 method_types: Vec::new(),
                 concrete_witness: false,
+            byte_buffer_args: Vec::new(),
             });
             // The iterator item binding is produced for this single call and
             // is not reused. Moving it is exact even for Copy implementors.
@@ -2776,6 +2777,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            byte_buffer_args: Vec::new(),
         });
         setup.push(format!("let {count}: u64 = {}", self.expr(limit)?));
         setup.push(format!(

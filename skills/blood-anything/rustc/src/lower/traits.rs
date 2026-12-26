@@ -206,6 +206,9 @@ pub struct Operation<'tcx> {
     // the instantiation is concrete enough to render inside the impl.
     pub method_types: Vec<(String, Ty<'tcx>)>,
     pub concrete_witness: bool,
+    // Mutable inputs represented as a shared byte-slice ABI because their
+    // associated Rust type is a fixed MaybeUninit<u8> array.
+    pub byte_buffer_args: Vec<(usize, DefId)>,
 }
 
 fn self_type_token(ty: &str) -> bool {
@@ -496,6 +499,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            byte_buffer_args: Vec::new(),
         });
         Some(trait_name(self.tcx, owner))
     }
@@ -919,6 +923,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: projection.map(|assoc| (assoc, args)),
             method_types: Vec::new(),
             concrete_witness: false,
+            byte_buffer_args: Vec::new(),
         });
         let owner = trait_name(tcx, owner);
         Ok(format!("{owner}.{name}<{implementor}>()"))
@@ -1040,6 +1045,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     projection: None,
                     method_types: Vec::new(),
                     concrete_witness: false,
+                    byte_buffer_args: Vec::new(),
                 });
             }
             let all = method_name.as_str() == "all";
@@ -1142,6 +1148,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         projection: None,
                         method_types: Vec::new(),
                         concrete_witness: false,
+            byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.{}(move {{value}})", method_name.as_str())
                 };
@@ -1175,6 +1182,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         projection: None,
                         method_types: Vec::new(),
                         concrete_witness: false,
+            byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.next(mut {{value}})")
                 };
@@ -1210,6 +1218,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         projection: None,
                         method_types: Vec::new(),
                         concrete_witness: false,
+            byte_buffer_args: Vec::new(),
                     });
                     format!("{owner_name}.size_hint({{value}})")
                 };
@@ -1713,7 +1722,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 while let E::Use(inner, _) | E::DropTemps(inner) = function_arg.kind {
                     function_arg = inner;
                 }
-                lowered[index] = Some(if let E::Closure(closure) = function_arg.kind {
+                lowered[index] = Some(if let Some(buffer) = self.byte_buffer_operation_arg(arg)? {
+                    buffer
+                } else if let E::Closure(closure) = function_arg.kind {
                     // The operation's callback ABI consumes by-value inputs,
                     // including concrete Copy items and generic Copy projections.
                     let moves: Vec<_> = tcx.hir_body(closure.body).params.iter()
@@ -1757,6 +1768,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 normal
             }
         };
+        let mut byte_buffer_args = Vec::new();
         for (index, (&arg, (&actual_ty, &declaration_ty))) in args
             .iter()
             .zip(sig.inputs().iter().zip(declaration_sig.inputs()))
@@ -1809,6 +1821,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 continue;
             }
             let ty = operand_type(raw_ty);
+            let byte_buffer_projection = self.byte_buffer_projection(ty);
+            let byte_buffer_input = byte_buffer_projection.is_some();
+            if let Some((_, assoc)) = byte_buffer_projection {
+                byte_buffer_args.push((index, assoc));
+            }
             // An explicit `&mut place` reborrow lowers to the place itself
             // (Blood passes mutable places directly), so it is as much of a
             // place as the plain path: peel the reborrow layers here.
@@ -1817,7 +1834,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 peeled = inner;
             }
-            let place = match peeled.kind {
+            let place = byte_buffer_input
+                || match peeled.kind {
                 E::Path(_) | E::Field(..) => true,
                 // A full slice of a local array or slice lowers directly to
                 // a writable view. Custom indexing and computed bounds may
@@ -1835,7 +1853,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             let mut value = lowered[index].clone().unwrap();
             let self_input = implementor_is_contextual_self
                 && implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
-            let mapped = if let Some(projection) = owner_projection(ty) {
+            let mapped = if byte_buffer_input {
+                "[Option<u8>]".into()
+            } else if let Some(projection) = owner_projection(ty) {
                 projection
             } else if projection_outer_type.is_some_and(|outer| ty.peel_refs() == outer) {
                 input_self = true;
@@ -2388,6 +2408,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             method_types,
             concrete_witness: implementor
                 .is_some_and(|implementor| !implementor.has_non_region_param()),
+            byte_buffer_args,
         };
         // Keep the generic call virtual even when all local impls inherit
         // the method. Only a concrete witness may select the default body.
@@ -2444,6 +2465,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 projection: None,
                 method_types: Vec::new(),
                 concrete_witness: false,
+                byte_buffer_args: Vec::new(),
             });
         }
         self.operations.push(operation);
