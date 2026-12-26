@@ -765,6 +765,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         false
     }
 
+    // A local, possibly projected through fields and built-in references.
+    // Overloaded deref can run code and yield a different place on each use.
+    fn local_field_place(&self, place: &Expr<'tcx>) -> bool {
+        match place.kind {
+            E::Path(_) => {
+                self.place_root(place).is_some()
+                    && (!self.check.expr_ty(place).is_ref() || self.fixed_local(place))
+            }
+            E::Field(base, _) => {
+                !self.check.expr_adjustments(base).iter().any(|adjustment| {
+                    matches!(
+                        adjustment.kind,
+                        Adjust::Deref(DerefAdjustKind::Overloaded(_))
+                    )
+                }) && self.local_field_place(base)
+            }
+            _ => false,
+        }
+    }
+
     // An index expression whose value cannot change between the place
     // evaluation and the write. Anything computed is rejected in expression
     // positions that have no way to emit the temporary exactly once.
@@ -5555,9 +5575,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         // the name can stand for the place itself.
                         if let Some(init) = local.init
                             && let PatKind::Binding(mode, key, _, None) = local.pat.kind
-                            && (mode == hir::BindingMode::NONE
-                                || mode == hir::BindingMode::MUT && !self.local_reassigned(b, key))
-                            && self.check.expr_ty(init) == ty
+                            && match mode {
+                                hir::BindingMode::REF_MUT => {
+                                    !self.check.expr_ty(init).is_ref()
+                                        && self.local_field_place(init)
+                                        && !self.box_write_place(init)
+                                }
+                                hir::BindingMode::NONE => self.check.expr_ty(init) == ty,
+                                hir::BindingMode::MUT => {
+                                    self.check.expr_ty(init) == ty && !self.local_reassigned(b, key)
+                                }
+                                _ => false,
+                            }
                             && let Some(place) = self.exclusive_place(init, &mut lines)?
                         {
                             if let Some(root) = self.place_root(init) {

@@ -61,6 +61,32 @@ pub fn conditional(a: &mut Stats, b: &mut Stats, left: bool) {
         for name in ("conditional", "rebind"):
             self.assertEqual(todos[name], "local mutable reference alias")
 
+    def test_simple_ref_mut_bindings(self):
+        todos = self.verify("""
+pub struct Stats { sum: u32, extra: u32 }
+fn bump(s: &mut Stats) {
+    let ref mut a = s.sum;
+    let ref mut b = s.extra;
+    *a += 3;
+    *b += *a;
+}
+pub fn probe(x: u32) -> u32 {
+    let mut s = Stats { sum: x % 50, extra: 7 };
+    let ref mut r = s;
+    bump(r);
+    r.sum += 2;
+    s.sum + 100 * s.extra
+}
+pub fn retarget<'a>(a: &'a mut Stats, b: &'a mut Stats) {
+    let mut r = a;
+    let ref mut slot = r;
+    *slot = b;
+    r.sum += 1;
+}
+""")
+        self.assertIsNone(todos["bump"])
+        self.assertIsNotNone(todos["retarget"])
+
     def test_overlapping_field_borrows_fail_before_emission(self):
         self.source.write_text("""
 struct Stats { sum: u32 }
