@@ -272,7 +272,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return None;
         }
-        let owner = tcx.type_of(tcx.impl_of_assoc(id)?)
+        let owner = tcx
+            .type_of(tcx.impl_of_assoc(id)?)
             .instantiate_identity()
             .skip_normalization();
         if !owner.is_slice() {
@@ -281,23 +282,60 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(self.join_text(receiver, sep))
     }
 
-    fn join_text(
-        &mut self,
-        mut receiver: &'tcx Expr<'tcx>,
-        sep: Option<&'tcx Expr<'tcx>>,
-    ) -> Code {
-        let tcx = self.tcx;
-        let element = |expr| match self.check.expr_ty(expr).peel_refs().kind() {
+    fn join_element(&self, expr: &'tcx Expr<'tcx>) -> Option<Ty<'tcx>> {
+        match self.check.expr_ty(expr).peel_refs().kind() {
             ty::Slice(inner) | ty::Array(inner, _) => Some(*inner),
-            ty::Adt(def, args) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
                 Some(args.type_at(0))
             }
+            ty::Adt(def, args) if def.is_box() && self.program.types.global_allocator(args) => {
+                match args.type_at(0).kind() {
+                    ty::Slice(inner) => Some(*inner),
+                    _ => None,
+                }
+            }
             _ => None,
-        };
-        let item = element(receiver).ok_or("join receiver")?;
-        let is_text = |ty: Ty<'tcx>| {
-            ty.is_str()
-                || ty.ty_adt_def().is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
+        }
+    }
+
+    // Only a shared view is needed for the call. Keep that property through
+    // nested ranges of non-Copy Strings and Vec::as_slice.
+    fn join_parts(&mut self, mut receiver: &'tcx Expr<'tcx>, item: Ty<'tcx>) -> Code {
+        while let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, inner) = receiver.kind {
+            receiver = inner;
+        }
+        match receiver.kind {
+            E::Index(base, index, _)
+                if matches!(index.kind, E::Struct(..))
+                    && self.partial_range(index)
+                    && self.join_element(base) == Some(item) =>
+            {
+                let source = self.join_parts(base, item)?;
+                self.slice_range_expr(base, index, source)
+            }
+            E::MethodCall(_, base, [], _)
+                if let Some(id) = self.check.type_dependent_def_id(receiver.hir_id)
+                    && !id.is_local()
+                    && self.tcx.item_name(id).as_str() == "as_slice"
+                    && self.tcx.trait_of_assoc(id).is_none()
+                    && self.check.expr_ty(base).peel_refs().ty_adt_def()
+                        .is_some_and(|d| self.tcx.is_diagnostic_item(sym::Vec, d.did())) =>
+            {
+                self.expr(base)
+            }
+            _ => self.expr(receiver),
+        }
+    }
+
+    fn join_text(&mut self, receiver: &'tcx Expr<'tcx>, sep: Option<&'tcx Expr<'tcx>>) -> Code {
+        let item = self.join_element(receiver).ok_or("join receiver")?;
+        let is_text = |ty: Ty<'tcx>| match ty.kind() {
+            ty::Str => true,
+            ty::Adt(def, args) if def.is_box() && self.program.types.global_allocator(args) => {
+                args.type_at(0).is_str()
+            }
+            ty::Adt(def, _) => self.tcx.is_lang_item(def.did(), LangItem::String),
+            _ => false,
         };
         if !is_text(item.peel_refs()) {
             return Err("join element".into());
@@ -305,22 +343,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if sep.is_some_and(|s| !is_text(self.check.expr_ty(s).peel_refs())) {
             return Err("join separator".into());
         }
-
-        // The helper borrows both arguments for the call, so even a range of
-        // non-Copy Strings can be used without moving its elements or owner.
-        while let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, inner) = receiver.kind {
-            receiver = inner;
-        }
-        let parts = match receiver.kind {
-            E::Index(base, index, _)
-                if matches!(index.kind, E::Struct(..))
-                    && self.partial_range(index)
-                    && element(base) == Some(item) =>
-            {
-                self.slice_range_expr(base, index)?
-            }
-            _ => self.expr(receiver)?,
-        };
+        let parts = self.join_parts(receiver, item)?;
         // Text concat is join with an empty separator, including on [].
         let separator = match sep {
             Some(s) => self.expr(s)?,

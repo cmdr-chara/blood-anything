@@ -6823,14 +6823,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Err("non-Copy slice element".into());
         }
-        self.slice_range_expr(base, index)
+        let source = self.expr(base)?;
+        self.slice_range_expr(base, index, source)
     }
 
-    fn slice_range_expr(&mut self, base: &'tcx Expr<'tcx>, index: &'tcx Expr<'tcx>) -> Code {
+    fn slice_range_expr(
+        &mut self,
+        base: &'tcx Expr<'tcx>,
+        index: &'tcx Expr<'tcx>,
+        source: String,
+    ) -> Code {
         let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
             return Err("stored slice range".into());
         };
-        let source = self.expr(base)?;
         let (start, end) = match fields {
             [] if self.range_full(index) => (String::new(), String::new()),
             [field] if field.ident.name.as_str() == "start" => {

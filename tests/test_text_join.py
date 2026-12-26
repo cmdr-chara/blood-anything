@@ -139,3 +139,29 @@ pub fn path(p: &std::path::Path) -> std::path::PathBuf { std::path::Path::join(p
 """, ["qualified", "shared"])
         self.assertIn("join element", todos["bytes"])
         self.assertIn("join receiver", todos["path"])
+
+    def test_boxed_and_nested_views(self):
+        todos = self.verify(r"""
+fn boxed(parts: Box<[String]>) -> String { parts.join(":") }
+pub fn box_case(n: u32) -> u32 {
+    let parts = vec!["λ".to_owned(), n.to_string()].into_boxed_slice();
+    let x = parts.join("尊");
+    let y = parts.concat();
+    hash(&x) ^ hash(&y) ^ hash(&boxed(parts))
+}
+pub fn vec_slice(n: u32) -> u32 {
+    let mut parts = vec!["é".to_owned(), n.to_string(), "河".to_owned()];
+    let x = parts.as_slice()[1..][..(n % 3) as usize].join("!");
+    parts.push(x);
+    hash(&parts.as_slice().concat())
+}
+pub fn borrowed(n: u32) -> u32 {
+    let s = n.to_string();
+    let parts = vec!["ß", s.as_str()].into_boxed_slice();
+    hash(&parts[..1].join("!")) ^ hash(&parts.concat()) ^ hash(&s)
+}
+pub fn boxed_text(parts: &[Box<str>]) -> String { parts.join("!") }
+pub fn boxed_bytes(parts: Box<[Vec<u8>]>) -> Vec<u8> { parts.join(&0) }
+""", ["box_case", "vec_slice", "borrowed"])
+        self.assertIsNone(todos["boxed_text"])
+        self.assertIn("join element", todos["boxed_bytes"])
