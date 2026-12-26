@@ -2542,7 +2542,7 @@ impl<'tcx> Types<'tcx> {
 
     // Blood hashes these types with the same equality as Rust. Nominal keys
     // need Blood trait impls and may define their own equality in Rust.
-    fn hash_key(&self, ty: Ty<'tcx>) -> bool {
+    pub fn hash_key(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Str => true,
             ty::Ref(_, inner, hir::Mutability::Not) => self.hash_key(*inner),

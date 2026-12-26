@@ -903,7 +903,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         if self.machine_erased_copy(copy_ty, 0) {
             return Ok(value.text.clone());
         }
+        let env = self
+            .lower
+            .program
+            .types
+            .typing_env
+            .borrow()
+            .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
         if matches!(copy_ty.kind(), ty::Param(_))
+            || !copy_ty.is_freeze(self.tcx(), env)
             || !self.lower.program.types.cloneable_data(copy_ty)
             || self.lower.handwritten_clone(copy_ty)
         {
@@ -3427,6 +3435,44 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         text: format!(
                             "match {} {{ .Some(baMexpect) => baMexpect, .None => {{ assert false }} }}",
                             inputs[0].text
+                        ),
+                        ty: dest_ty,
+                        shape: MirShape::Plain,
+                    });
+                }
+                ("get", 2)
+                    if self
+                        .lower
+                        .program
+                        .types
+                        .hash_map(inputs[0].ty.peel_refs()) =>
+                {
+                    let ty::Adt(_, map_args) = inputs[0].ty.peel_refs().kind() else {
+                        return Err("machine hash get shape".into());
+                    };
+                    let key_ty = map_args.type_at(0);
+                    let value_ty = map_args.type_at(1);
+                    let key_render = self.machine_local_type(key_ty)?;
+                    let input_render = self.machine_local_type(inputs[1].ty)?;
+                    let env = self
+                        .lower
+                        .program
+                        .types
+                        .typing_env
+                        .borrow()
+                        .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+                    if key_render != input_render
+                        || !self.lower.program.types.hash_key(key_ty)
+                        || !value_ty.is_freeze(self.tcx(), env)
+                        || !self.lower.program.types.cloneable_data(value_ty)
+                        || self.lower.handwritten_clone(value_ty)
+                    {
+                        return Err("machine hash get value".into());
+                    }
+                    return Ok(MirValue {
+                        text: format!(
+                            "(try {}.get({})).ok()",
+                            inputs[0].text, inputs[1].text
                         ),
                         ty: dest_ty,
                         shape: MirShape::Plain,
