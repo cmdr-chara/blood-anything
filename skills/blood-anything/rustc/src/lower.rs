@@ -9139,7 +9139,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         }
                         return Err("overloaded binary operation".into());
                     }
-                    return self.invoke(self.call_key(target, types)?, &[x, y], None);
+                    return self.invoke_instantiated(self.call_key(target, types)?, &[x, y], None, Some(types), None);
                 }
                 let lhs = self.expr(x)?;
                 let rhs = if matches!(op.node.as_str(), "<<" | ">>") {
@@ -9427,7 +9427,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     // operand, just like an explicit AddAssign::add_assign call.
                     let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
                     if target.is_local() {
-                        return self.invoke(self.call_key(target, types)?, &[x, y], None);
+                        return self.invoke_instantiated(self.call_key(target, types)?, &[x, y], None, Some(types), None);
                     }
                     if matches!(x.kind, E::Path(_))
                         && let Some(code) = self.external_mir_mut_call(target, types, e, &[x, y])?

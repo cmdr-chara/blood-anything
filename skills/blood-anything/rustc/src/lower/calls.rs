@@ -1910,6 +1910,29 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("aliased mutable argument".into());
             }
         }
+        // A wide integer erases signedness in Blood's pair representation.
+        // It cannot be the runtime implementor of an arithmetic/comparison
+        // witness shared by both widths; concrete instances that inline the
+        // operation are unaffected because they have `key.args` set.
+        if key.args.is_none()
+            && let Some(substitution) = instantiation
+        {
+            if substitution
+                .types()
+                .any(|actual| wide_int(actual.peel_refs()))
+                && function.operations.iter().any(|operation| {
+                    matches!(
+                        self.tcx.def_path_str(operation.owner).as_str(),
+                        path if path.starts_with("core::ops::")
+                            || path.starts_with("std::ops::")
+                            || path.starts_with("core::cmp::")
+                            || path.starts_with("std::cmp::")
+                    )
+                })
+            {
+                return Err("wide integer trait witness".into());
+            }
+        }
         // Only the parameters marked Copy in the generated signature need
         // copyable substitutions. In particular, Self::Item: Copy says
         // nothing about Self. Use rustc's indices, which include lifetimes.
@@ -2054,6 +2077,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                     if self.register_std_to_string_impl(owner, actual) {
                         continue;
+                    }
+                    // Wide integers erase to the same `(low, high)` pair in
+                    // Blood, so one witness cannot express both signed and
+                    // unsigned overflow/comparison semantics. Concrete wide
+                    // arithmetic is still inlined directly; only cross-crate
+                    // trait dispatch is rejected here.
+                    if wide_int(actual.peel_refs())
+                        && matches!(
+                            self.tcx.def_path_str(owner).as_str(),
+                            path if path.starts_with("core::ops::")
+                                || path.starts_with("std::ops::")
+                                || path.starts_with("core::cmp::")
+                                || path.starts_with("std::cmp::")
+                        )
+                    {
+                        return Err("wide integer trait witness".into());
                     }
                     // A trait and implementor that both come from dependency
                     // crates still have a real impl there: register it so the
@@ -9039,6 +9078,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
+        // The standard blanket Into implementation for a generic target is
+        // exactly the opposite From conversion. Rust coherence prevents a
+        // competing manual Into implementation whenever that From bound is
+        // the one used by method resolution, so dispatch through the caller's
+        // From witness preserves the selected conversion and its effects.
+        if name == "into"
+            && args.is_empty()
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Into, tr))
+            && matches!(self.check.expr_ty(e).peel_refs().kind(), ty::Param(_))
+            && let Some(from_tr) = tcx.get_diagnostic_item(sym::From)
+            && let Some(from_method) = tcx
+                .associated_items(from_tr)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == "from")
+        {
+            let target = self.check.expr_ty(e).peel_refs();
+            let source = self.check.expr_ty_adjusted(receiver).peel_refs();
+            let has_exclusive = |ty: Ty<'tcx>| {
+                matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                    || ty.walk().any(|arg| {
+                        arg.as_type().is_some_and(|part| {
+                            matches!(part.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                        })
+                    })
+            };
+            if has_exclusive(target) || has_exclusive(source) {
+                return Err("conversion of a mutable reference".into());
+            }
+            let site = tcx.mk_args(&[target.into(), source.into()]);
+            return self.call_operation_with_site(
+                e,
+                from_tr,
+                from_method.def_id,
+                &[receiver],
+                false,
+                Some(site),
+            );
+        }
         // Into::into resolving to a crate-local From impl calls the user's
         // conversion directly — same value, same effects as Rust.
         if name == "into"
@@ -9047,8 +9126,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .trait_of_assoc(id)
                 .is_some_and(|tr| tcx.is_diagnostic_item(sym::Into, tr))
         {
-            let source = tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(receiver));
-            let target_ty = tcx.erase_and_anonymize_regions(self.check.expr_ty(e));
+            let raw_source = self.check.expr_ty_adjusted(receiver);
+            let raw_target = self.check.expr_ty(e);
+            let has_exclusive = |ty: Ty<'tcx>| {
+                matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                    || ty.walk().any(|arg| {
+                        arg.as_type().is_some_and(|part| {
+                            matches!(part.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                        })
+                    })
+            };
+            if has_exclusive(raw_source) || has_exclusive(raw_target) {
+                return Err("conversion of a mutable reference".into());
+            }
+            let source = tcx.erase_and_anonymize_regions(raw_source);
+            let target_ty = tcx.erase_and_anonymize_regions(raw_target);
             if let Some(from_tr) = tcx.get_diagnostic_item(sym::From) {
                 let mut matches = Vec::new();
                 for imp in tcx.all_impls(from_tr) {
@@ -11123,11 +11215,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let dest = self.check.expr_ty(e);
                 let source_ty = self.check.expr_ty_adjusted(receiver);
                 let exclusive = |ty: Ty<'tcx>| {
-                    ty.walk().any(|arg| {
-                        arg.as_type().is_some_and(|ty| {
-                            matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                    matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                        || ty.walk().any(|arg| {
+                            arg.as_type().is_some_and(|inner| {
+                                matches!(inner.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                            })
                         })
-                    })
                 };
                 if exclusive(dest) || exclusive(source_ty) {
                     return Err("conversion of a mutable reference".into());

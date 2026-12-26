@@ -2118,18 +2118,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                 continue;
             }
             suffix_input.push(if formal_trait_parameter(index) {
-                identity[index]
+                let formal = identity[index]
+                    .as_type()
+                    .and_then(|ty| match ty.kind() {
+                        ty::Param(param) => Some(param.name.as_str().to_owned()),
+                        _ => None,
+                    });
+                (identity[index], formal)
             } else {
-                arg
+                (arg, None)
             });
         }
         if !forwarded {
-            suffix_input.extend(site.iter().skip(parents));
+            suffix_input.extend(site.iter().skip(parents).map(|arg| (arg, None)));
         }
         let suffix: String = suffix_input
             .into_iter()
-            .filter(|arg| arg.as_region().is_none())
-            .map(|arg| {
+            .filter(|(arg, _)| arg.as_region().is_none())
+            .map(|(arg, formal)| {
+                if let Some(formal) = formal {
+                    return format!("_{formal}").replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+                }
                 let text = arg.as_type().map_or_else(
                     || format!("{arg}"),
                     |ty| {

@@ -9,7 +9,7 @@ use hir::{
     def_id::DefId,
 };
 use rustc_abi::Size;
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults, Interner};
 use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -1006,6 +1006,24 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         }
                     } else {
                         self.record(ty, tr);
+                    }
+                    if self.tcx.is_diagnostic_item(rustc_span::sym::Into, tr)
+                        && let ty::Param(param) = self.check.expr_ty(expr).peel_refs().kind()
+                        && let Some(from) = self.tcx.get_diagnostic_item(rustc_span::sym::From)
+                    {
+                        let source = self.check.expr_ty_adjusted(receiver).peel_refs();
+                        let bounded = self.tcx.param_env(self.owner).caller_bounds().any(|clause| {
+                            let Some(bound) = clause.as_trait_clause() else {
+                                return false;
+                            };
+                            let bound = bound.skip_binder();
+                            bound.def_id() == from
+                                && matches!(bound.self_ty().kind(), ty::Param(candidate) if candidate.index == param.index)
+                                && bound.trait_ref.args.types().nth(1).is_some_and(|arg| arg.peel_refs() == source)
+                        });
+                        if bounded {
+                            self.uses.insert((from, param.index));
+                        }
                     }
                     if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
                         && matches!(
@@ -3729,6 +3747,30 @@ impl<'tcx> Program<'tcx> {
     // operation row needed by that witness has a compatible body. Otherwise
     // the emitted package would typecheck only until the caller was used.
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
+        // Wide integers erase signedness in Blood's pair representation. A
+        // local trait whose supertraits include primitive arithmetic or
+        // ordering therefore cannot have one sound erased witness for both
+        // u128 and i128. Primitive arithmetic inlined in a concrete body is
+        // unaffected; this gate only concerns virtual witness dispatch.
+        if wide_int(actual.peel_refs()) {
+            let mut pending = vec![owner];
+            let mut seen = HashSet::new();
+            while let Some(tr) = pending.pop() {
+                if !seen.insert(tr) {
+                    continue;
+                }
+                if matches!(
+                    self.types.tcx.def_path_str(tr).as_str(),
+                    path if path.starts_with("core::ops::")
+                        || path.starts_with("std::ops::")
+                        || path.starts_with("core::cmp::")
+                        || path.starts_with("std::cmp::")
+                ) {
+                    return false;
+                }
+                pending.extend(self.types.tcx.supertrait_def_ids(tr));
+            }
+        }
         let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
             return false;
         };
@@ -6139,6 +6181,58 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                             "
     "
                         )
+                    ));
+                }
+            }
+        }
+        // Primitive integer-to-number From impls are exact lossless standard
+        // conversions. The matrix below is the fixed-width part of core's
+        // implementation matrix. u128/i128 share Blood's pair representation;
+        // conversion from u8 is still exact and identical for both because the
+        // source is a small nonnegative integer.
+        if tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.is_diagnostic_item(rustc_span::sym::From, id)
+            && !operations.is_empty()
+            && operations
+                .values()
+                .all(|operation| matches!(operation.name.as_str(), "from_T" | "from_Self") && operation.arg_count == 1)
+        {
+            // Blood 0.0.23 cannot select among several same-target impls
+            // distinguished only by the trait type argument. Emit the
+            // complete lossless `From<u8>` family: one impl per target. Other
+            // scalar conversion sources remain outside generic witness
+            // dispatch even though concrete monomorphizations still lower.
+            let conversions = [
+                ("u8", ["u8", "u16", "u32", "u64", "i16", "i32", "i64", "f32", "f64", "(u64, u64)"].as_slice()),
+            ];
+            for (source, targets) in conversions {
+                for target in targets {
+                    let value = if source == *target {
+                        "arg0".to_owned()
+                    } else if *target == "(u64, u64)" {
+                        "(arg0.to_u64(), 0u64)".to_owned()
+                    } else {
+                        format!("arg0.to_{target}()")
+                    };
+                    let mut methods = Vec::new();
+                    for operation in operations.values() {
+                        let body = match operation.name.as_str() {
+                            "from_T" => value.clone(),
+                            "from_Self" => "arg0".to_owned(),
+                            _ => unreachable!(),
+                        };
+                        let input = if operation.name == "from_T" { source } else { target };
+                        methods.push(format!(
+                            "fn {}(move arg0: {input}) -> {target} {{ {body} }}",
+                            operation.name
+                        ));
+                    }
+                    definitions.push(format!(
+                        "impl {name}<{source}> for {target} {{
+    {}
+}}",
+                        methods.join("
+    ")
                     ));
                 }
             }
