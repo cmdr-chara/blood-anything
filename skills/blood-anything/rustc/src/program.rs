@@ -77,6 +77,7 @@ pub struct Function<'tcx> {
     pub erased_borrows: bool,
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub any_type_id: Option<u128>,
+    pub static_object: Option<String>,
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub copied_callback: Option<DefId>,
@@ -1938,6 +1939,104 @@ fn any_identity<'tcx>(
     Some(tcx.type_id_hash(actual).as_u128())
 }
 
+// A shared static unit struct needs no allocation or field snapshot. Preserve
+// the static definition separately from its concrete type: distinct statics
+// of a ZST may even have the same address. The slot selects the original
+// Rust static within this build, and is never used as pointer equality.
+fn static_object<'tcx>(
+    types: &Types<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+    output: Ty<'tcx>,
+) -> Option<(String, String)> {
+    use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind, PointerCoercion};
+    let tcx = types.tcx;
+    let ty::Ref(region, object, hir::Mutability::Not) = *output.kind() else {
+        return None;
+    };
+    let ty::Dynamic(predicates, _) = *object.kind() else {
+        return None;
+    };
+    let principal = predicates.principal()?.skip_binder();
+    if !region.is_static() || !principal.def_id.is_local() || predicates.len() != 1 {
+        return None;
+    }
+    let hir::ExprKind::Block(block, None) = body.value.kind else {
+        return None;
+    };
+    if !body.params.is_empty()
+        || !block
+            .stmts
+            .iter()
+            .all(|s| matches!(s.kind, hir::StmtKind::Item(_)))
+    {
+        return None;
+    }
+    let tail = block.expr?;
+    let hir::ExprKind::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = tail.kind else {
+        return None;
+    };
+    let hir::ExprKind::Path(ref path) = place.kind else {
+        return None;
+    };
+    let check = tcx.typeck_body(body.id());
+    let Res::Def(DefKind::Static { .. }, item) = check.qpath_res(path, place.hir_id) else {
+        return None;
+    };
+    let ty::Adt(def, args) = *check.expr_ty(place).kind() else {
+        return None;
+    };
+    if !item.is_local()
+        || tcx.is_mutable_static(item)
+        || tcx.is_thread_local_static(item)
+        || !def.did().is_local()
+        || !def.is_struct()
+        || !def.non_enum_variant().fields.is_empty()
+        || def.has_dtor(tcx)
+        || !args.is_empty()
+        || !check.expr_adjustments(place).is_empty()
+        || !check.expr_adjustments(tail).iter().all(|adj| {
+            matches!(
+                adj.kind,
+                Adjust::Deref(DerefAdjustKind::Builtin)
+                    | Adjust::Borrow(_)
+                    | Adjust::Pointer(PointerCoercion::Unsize)
+            )
+        })
+        || !matches!(
+            check.expr_adjustments(tail).last()?.kind,
+            Adjust::Pointer(PointerCoercion::Unsize)
+        )
+    {
+        return None;
+    }
+    let concrete = types.blood(check.expr_ty(place)).ok()?;
+    let name = format!("BaStaticTrait{}", principal.def_id.index.as_u32());
+    if types.names.values().any(|other| *other == name) {
+        return None;
+    }
+    let (declaration, result) = match principal.args.as_slice() {
+        [] => (format!("{name}<V>"), format!("{name}<{concrete}>")),
+        [arg] if arg.as_type()?.is_param(0) => {
+            let param = types.blood(arg.as_type()?).ok()?;
+            (
+                format!("{name}<T, V>"),
+                format!("{name}<{param}, {concrete}>"),
+            )
+        }
+        _ => return None,
+    };
+    types
+        .witness_declarations
+        .borrow_mut()
+        .entry(name.clone())
+        .or_insert_with(|| format!("pub struct {declaration} {{ slot: u64, value: V }}"));
+    let slot = item.index.as_u32();
+    Some((
+        result,
+        format!("{{ {name} {{ slot: {slot}u64, value: {concrete} {{}} }} }}"),
+    ))
+}
+
 impl<'tcx> Function<'tcx> {
     fn supports_operation(&self, operation: &Operation) -> bool {
         let forwards_error = self.effects.fails.len() == 1
@@ -1956,6 +2055,7 @@ impl<'tcx> Function<'tcx> {
             && !self.erased_borrows
             && self.cell_setter.is_none()
             && self.any_type_id.is_none()
+            && self.static_object.is_none()
             && self.effects.needs.is_empty()
             && self.params.len() == operation.arg_count
             && error_matches
@@ -2485,6 +2585,11 @@ impl<'tcx> Function<'tcx> {
             self.params.push((name, mapped));
         }
         let mut output = sig.output();
+        if key.args.is_none() && let Some((result, value)) = static_object(types, body, output) {
+            self.static_object = Some(value);
+            self.output = result;
+            return Ok(());
+        }
         if display_fmt {
             self.output = "str".into();
             return Ok(());
@@ -3552,6 +3657,8 @@ impl<'tcx> Program<'tcx> {
             Err(REPEATED_BOUND.into())
         } else if self.functions[&key].display_fmt {
             lower.fmt_root(body.value)
+        } else if let Some(value) = &self.functions[&key].static_object {
+            Ok(value.clone())
         } else if let Some(tag) = self.functions[&key].any_type_id {
             Ok(format!(
                 "{{\n    BaAnyRef {{ object: this, tag: ({}u64, {}u64) }}\n}}",
@@ -4738,6 +4845,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         tcx,
         views: HashMap::new(),
         enum_views: HashMap::new(),
+        imported_crates: HashSet::new(),
         imported_functions: HashSet::new(),
         names: HashMap::new(),
         helpers: Default::default(),

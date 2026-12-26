@@ -35,7 +35,7 @@ pub struct View {
     pub(super) declaration: String,
     params: Vec<usize>,
     // A nested view is still partial. Only a complete field ends the check.
-    fields: HashMap<Symbol, Option<DefId>>,
+    pub(crate) fields: HashMap<Symbol, Option<DefId>>,
     // Available only to checked field reads and writes. Never expose the RefCell
     // itself as a projected place or pass a guard across a call boundary.
     cells: HashMap<Symbol, DefId>,
@@ -205,8 +205,12 @@ impl<'tcx> Types<'tcx> {
                 pending.entry(id).or_insert_with(|| unique(format!("{}View", name.trim_start_matches("r#"))));
             }
         }
+        // Removing a pending view breaks local cycles. External fields can
+        // discover new candidates, so remember incomplete and rejected
+        // definitions too. Each external struct is visited at most once.
+        let mut discovered = HashSet::new();
         for id in pruned.into_iter().map(|(id, _)| id).chain(roots) {
-            self.prepare_view(id, &mut pending, &summaries);
+            self.prepare_view(id, &mut pending, &summaries, &mut discovered);
         }
     }
 
@@ -215,6 +219,7 @@ impl<'tcx> Types<'tcx> {
         id: DefId,
         pending: &mut HashMap<DefId, String>,
         requested: &HashMap<DefId, Projection>,
+        discovered: &mut HashSet<DefId>,
     ) {
         let Some(name) = pending.remove(&id) else {
             return;
@@ -263,11 +268,36 @@ impl<'tcx> Types<'tcx> {
                 {
                     args.type_at(0)
                 }
-                _ => self.rc_target(ty).or(optional).unwrap_or(ty),
+                _ => self
+                    .rc_target(ty)
+                    .or_else(|| self.shared_handle_target(ty))
+                    .or(optional)
+                    .unwrap_or(ty),
             };
             let nested = projected.ty_adt_def().map(|d| d.did());
             if let Some(child) = nested {
-                self.prepare_view(child, pending, requested);
+                if !child.is_local()
+                    // A linked crate already selected its own fields. Rebuilding
+                    // that view locally could change the ABI at a call site.
+                    && !self.imported_crates.contains(&child.krate)
+                    && discovered.insert(child)
+                    && tcx.adt_def(child).is_struct()
+                    && !tcx.adt_def(child).has_dtor(tcx)
+                    && !self.tcx.generics_of(child).own_params.iter().any(|param| {
+                        matches!(
+                            param.kind,
+                            ty::GenericParamDefKind::Type { .. }
+                                | ty::GenericParamDefKind::Const { .. }
+                        )
+                    })
+                    && !matches!(self.tcx.crate_name(child.krate).as_str(), "alloc" | "core" | "std")
+                    && !pending.contains_key(&child)
+                    && !self.views.contains_key(&child)
+                    && !self.names.contains_key(&child)
+                {
+                    pending.insert(child, format!("{}View", self.external_name(child)));
+                }
+                self.prepare_view(child, pending, requested, discovered);
             }
             let nested = nested.filter(|child| {
                 if optional.is_some() || ty.is_ref() {
@@ -336,7 +366,7 @@ impl<'tcx> Types<'tcx> {
                     && (!self.names.contains_key(&inner.did())
                         || matches!(requested.get(&field.did), Some(Projection::Member(..))))
                 {
-                    self.prepare_view(inner.did(), pending, requested);
+                    self.prepare_view(inner.did(), pending, requested, discovered);
                     if let Some(state) = self.views.get(&inner.did())
                         && !state.fields.is_empty()
                     {
@@ -364,7 +394,7 @@ impl<'tcx> Types<'tcx> {
                     Some(Projection::BorrowedLength) => "Option<u64>".to_owned(),
                     Some(Projection::Presence) => "Option<bool>".to_owned(),
                     Some(Projection::Member(child, _)) if has_direct_field => {
-                        self.prepare_view(*child, pending, requested);
+                        self.prepare_view(*child, pending, requested, discovered);
                         let Some(state) = self.views.get(child) else {
                             continue;
                         };
@@ -1476,10 +1506,19 @@ impl<'tcx> Uses<'_, 'tcx> {
         {
             id = instance.def_id();
         }
-        if !id.is_local() && !self.types.imported_functions.contains(&id) {
-            return None;
-        }
         let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
-        self.types.borrowed_root(*sig.inputs().get(index)?)
+        let input = *sig.inputs().get(index)?;
+        let root = self.types.borrowed_root(input)?;
+        if !id.is_local() && !self.types.imported_functions.contains(&id) {
+            // MIR can inspect an external partial view. It cannot observe or
+            // return the original shared handle after the host erased it.
+            if !tcx.is_mir_available(id)
+                || self.types.shared_handle_target(input.peel_refs()).is_some()
+                || !self.types.views.contains_key(&root)
+            {
+                return None;
+            }
+        }
+        Some(root)
     }
 }

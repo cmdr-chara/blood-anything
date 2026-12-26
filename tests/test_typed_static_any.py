@@ -26,6 +26,47 @@ class StaticAny(unittest.TestCase):
                 self.assertGreaterEqual(report["verified_samples"], 64)
             return {f["name"]: f["todo"] for f in report["functions"]}
 
+    def test_static_trait_objects(self):
+        items = self.translate(r"""
+pub trait Action<I> { fn code(&self) -> i32; }
+pub struct Active;
+impl<I> Action<I> for Active { fn code(&self) -> i32 { 5 } }
+static ACTIVE: Active = Active;
+pub fn active<I: 'static>() -> &'static dyn Action<I> { &ACTIVE }
+pub fn alias<I: 'static>() -> &'static dyn Action<I> { &ACTIVE }
+pub fn local<I: 'static>() -> &'static dyn Action<I> {
+    static INNER: Active = Active;
+    &INNER
+}
+pub fn effect<I: 'static>() -> &'static dyn Action<I> {
+    std::hint::black_box(1);
+    &ACTIVE
+}
+pub struct Other(i32);
+impl<I> Action<I> for Other { fn code(&self) -> i32 { self.0 } }
+static OTHER: Other = Other(7);
+pub fn data<I: 'static>() -> &'static dyn Action<I> { &OTHER }
+pub struct Guard;
+impl Drop for Guard { fn drop(&mut self) { panic!() } }
+impl<I> Action<I> for Guard { fn code(&self) -> i32 { 9 } }
+static GUARD: Guard = Guard;
+pub fn guarded<I: 'static>() -> &'static dyn Action<I> { &GUARD }
+pub fn dispatch<I: 'static>() -> i32 { active::<I>().code() }
+""", native="""
+namespace baport
+test "static identity is tied to the definition across instantiations" {
+    let a = active<u32>()
+    assert Active_code<u32>(a.value) == 5
+    assert a.slot == active<i32>().slot
+    assert a.slot == alias<u32>().slot
+    assert local<i32>().slot != a.slot
+}
+""")
+        for name in ("active", "alias", "local"):
+            self.assertIsNone(items[name])
+        for name in ("effect", "data", "guarded", "dispatch"):
+            self.assertTrue(items[name], name)
+
     def test_rust_identity_and_receiver_order(self):
         items = self.translate(r"""
 use std::any::Any;

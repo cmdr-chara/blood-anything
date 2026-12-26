@@ -870,6 +870,7 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 pub struct Types<'tcx> {
     pub views: HashMap<DefId, views::View>,
     pub enum_views: HashMap<DefId, String>,
+    pub imported_crates: HashSet<hir::def_id::CrateNum>,
     pub imported_functions: HashSet<DefId>,
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub io_error_used: std::cell::Cell<bool>,
@@ -1133,7 +1134,7 @@ impl<'tcx> Types<'tcx> {
                 && !ty.has_non_region_param()
                 && self.shared_element_freeze(ty)
                 && self.snapshot_cloneable_data(ty)
-                && !self.handwritten_clone_in_tree(ty, 0, &mut Vec::new()))
+                && !self.handwritten_clone_in_tree(ty, 0, &mut HashSet::new()))
     }
 
     // A local Clone for a wrapper can be as inert as a derive. Verify a
@@ -1388,6 +1389,12 @@ impl<'tcx> Types<'tcx> {
         }
         if let ty::Slice(element) = inner.kind() {
             return self.cloneable_data(*element);
+        }
+        if inner
+            .ty_adt_def()
+            .is_some_and(|def| self.views.contains_key(&def.did()) && !self.names.contains_key(&def.did()))
+        {
+            return true;
         }
         self.cloneable_data(*inner)
     }
@@ -1673,7 +1680,7 @@ impl<'tcx> Types<'tcx> {
             by_name.insert(self.external_name(id), declaration);
         }
         for (&id, view) in &self.views {
-            if id.is_local() {
+            if id.is_local() || !view.declaration.is_empty() {
                 by_name.insert(view.name.clone(), &view.declaration);
             }
         }
@@ -2370,20 +2377,22 @@ impl<'tcx> Types<'tcx> {
         &self,
         value: Ty<'tcx>,
         depth: u32,
-        visiting: &mut Vec<Ty<'tcx>>,
+        seen: &mut HashSet<Ty<'tcx>>,
     ) -> bool {
-        if depth > 64 || visiting.contains(&value) {
+        if !seen.insert(value) {
             return false;
         }
-        visiting.push(value);
-        let result = match value.kind() {
+        if depth > 64 {
+            return true;
+        }
+        match value.kind() {
             ty::Tuple(fields) => fields
                 .iter()
-                .any(|field| self.handwritten_clone_in_tree(field, depth + 1, visiting)),
+                .any(|field| self.handwritten_clone_in_tree(field, depth + 1, seen)),
             ty::Array(inner, _) | ty::Slice(inner) => {
-                self.handwritten_clone_in_tree(*inner, depth + 1, visiting)
+                self.handwritten_clone_in_tree(*inner, depth + 1, seen)
             }
-            ty::Ref(_, inner, _) => self.handwritten_clone_in_tree(*inner, depth + 1, visiting),
+            ty::Ref(_, inner, _) => self.handwritten_clone_in_tree(*inner, depth + 1, seen),
             ty::Adt(def, args) => {
                 let library_container = def.is_box()
                     || self.tcx.is_lang_item(def.did(), crate::LangItem::String)
@@ -2394,11 +2403,9 @@ impl<'tcx> Types<'tcx> {
                     || self.tree_map(value)
                     || self.shared_handle_target(value).is_some();
                 if library_container {
-                    let result = args
+                    return args
                         .types()
-                        .any(|arg| self.handwritten_clone_in_tree(arg, depth + 1, visiting));
-                    visiting.pop();
-                    return result;
+                        .any(|arg| self.handwritten_clone_in_tree(arg, depth + 1, seen));
                 }
                 if let Some(clone_fn) = self.tcx.lang_items().clone_fn() {
                     let env = self
@@ -2415,26 +2422,23 @@ impl<'tcx> Types<'tcx> {
                         if !matches!(krate.as_str(), "core" | "alloc" | "std")
                             && !self.structural_clone_body(instance.def_id())
                         {
-                            visiting.pop();
                             return true;
                         }
                     }
                 }
                 args.types()
-                    .any(|arg| self.handwritten_clone_in_tree(arg, depth + 1, visiting))
+                    .any(|arg| self.handwritten_clone_in_tree(arg, depth + 1, seen))
                     || def.all_fields().any(|field| {
                         let field_ty = self
                             .tcx
                             .type_of(field.did)
                             .instantiate(self.tcx, args)
                             .skip_normalization();
-                        self.handwritten_clone_in_tree(field_ty, depth + 1, visiting)
+                        self.handwritten_clone_in_tree(field_ty, depth + 1, seen)
                     })
             }
             _ => false,
-        };
-        visiting.pop();
-        result
+        }
     }
 
     fn shared_element_freeze(&self, ty: Ty<'tcx>) -> bool {
@@ -2475,7 +2479,7 @@ impl<'tcx> Types<'tcx> {
         }
         self.shared_element_freeze(target)
             && self.cloneable_data_at(target, depth + 1, visiting, shared_cycle)
-            && !self.handwritten_clone_in_tree(target, 0, &mut Vec::new())
+            && !self.handwritten_clone_in_tree(target, 0, &mut HashSet::new())
     }
 
     // Shared ownership of immutable destructor-free data is transparent for

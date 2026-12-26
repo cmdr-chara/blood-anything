@@ -2019,11 +2019,75 @@ fn texture_regions() -> String {
     code
 }
 
+#[cfg(unix)]
+fn save_paths() -> (String, String) {
+    use pz_lua_api::global_objects_save::file_name;
+    use pz_world::save::chunk_file::chunk_path;
+    use std::os::unix::ffi::OsStrExt;
+
+    let mut chunks = String::from("namespace ba_pz_world\ntest \"chunk paths\" {\n");
+    let mut objects = String::from("namespace ba_pz_lua_api\ntest \"object paths\" {\n");
+    let cases: &[(&[u8], i32, i32, &str)] = &[
+        (b"", 0, -1, ""),
+        (b"/", i32::MIN, i32::MAX, "abc"),
+        (b"./save//", -17, -8, "cat/猫"),
+        (b"\xff/\x80", 1, 2, "x/y"),
+    ];
+    for (i, &(bytes, x, y, name)) in cases.iter().enumerate() {
+        let dir = Path::new(std::ffi::OsStr::from_bytes(bytes));
+        for (test, call, result) in [
+            (&mut chunks, format!("chunk_path(dir{i}, {x}, {y})"), chunk_path(dir, x, y)),
+            (&mut objects, format!("file_name(dir{i}, {name:?})"), file_name(dir, name)),
+        ] {
+            writeln!(test, "    let dir{i} = Ext_std__path__Path {{ encoded: {bytes:?} }}").unwrap();
+            writeln!(test, "    let path{i} = {call}").unwrap();
+            let expected = result.as_os_str().as_bytes();
+            writeln!(test, "    assert path{i}.encoded.len() == {}", expected.len()).unwrap();
+            for (j, byte) in expected.iter().enumerate() {
+                writeln!(test, "    assert path{i}.encoded[{j}] == {byte}").unwrap();
+            }
+        }
+    }
+    (chunks + "}\n", objects + "}\n")
+}
+
+fn static_states() -> String {
+    use pz_characters::character::states::{animal::AnimalAlertedState, idle, player, zombie};
+
+    let mut tests = String::from("namespace ba_pz_characters\ntest \"static state objects\" {\n");
+    for (i, (state, getter, methods)) in [
+        (idle::instance::<u32>(), "instance_2", "idle__IdleState"),
+        (player::aim::<u32>(), "aim", "player__PlayerAimState"),
+        (AnimalAlertedState::instance::<u32>(), "character__states__animal__AnimalAlertedState_instance", "animal__AnimalAlertedState"),
+    ].into_iter().enumerate() {
+        let flags = state.sync_flags();
+        writeln!(tests, "    let state{i} = {getter}<u32>()").unwrap();
+        writeln!(tests, "    assert state{i}.slot == {getter}<i64>().slot").unwrap();
+        writeln!(tests, "    assert character__states__{methods}_id<u32>(state{i}.value).field0 == {:?}", state.id().0).unwrap();
+        writeln!(tests, "    let sync{i} = character__states__{methods}_sync_flags<u32>(state{i}.value)").unwrap();
+        writeln!(tests, "    assert sync{i}.on_enter == {}", flags.on_enter).unwrap();
+        writeln!(tests, "    assert sync{i}.on_exit == {}", flags.on_exit).unwrap();
+        writeln!(tests, "    assert sync{i}.on_square == {}", flags.on_square).unwrap();
+        writeln!(tests, "    assert sync{i}.in_idle == {}", flags.in_idle).unwrap();
+    }
+    let zombie = zombie::idle::<u32>();
+    writeln!(tests, "    let z = idle<u32>()").unwrap();
+    writeln!(tests, "    assert character__states__zombie__ZombieIdleState_id<u32>(z.value).field0 == {:?}", zombie.id().0).unwrap();
+    tests + "}\n"
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    std::fs::write(output.join("static_states_test.blood"), static_states())?;
+    #[cfg(unix)]
+    {
+        let (chunks, objects) = save_paths();
+        std::fs::write(output.join("chunks_test.blood"), chunks)?;
+        std::fs::write(output.join("objects_test.blood"), objects)?;
+    }
     std::fs::write(output.join("texture_test.blood"), texture_regions())?;
     std::fs::write(output.join("any_test.blood"), any_views())?;
     std::fs::write(output.join("attachment_test.blood"), attachment_bones())?;

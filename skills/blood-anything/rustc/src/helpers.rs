@@ -17,6 +17,22 @@ const WHITESPACE: &str = "fn baWhitespace(c: u32) -> bool {
         || c == 8287 || c == 12288
 }";
 
+const UNIX_PATH_JOIN: &str = "fn baUnixPathJoin(base: Vec<u8>, suffix: [u8]) -> Vec<u8> {
+    if suffix.len() > 0 && suffix[0] == 47u8 {
+        return suffix.to_vec()
+    }
+    let path = base.clone()
+    if path.len() > 0 && path[path.len() - 1] != 47u8 {
+        path.push(47u8)
+    }
+    let i = 0u64
+    while i < suffix.len() {
+        path.push(suffix[i])
+        i += 1
+    }
+    path
+}";
+
 fn join_text(name: &str, item: &str, read: &str) -> String {
     format!(r#"fn {name}(parts: [{item}], separator: str) -> str {{
     let text: str = ""
@@ -812,6 +828,7 @@ fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
 
 pub fn sources(name: &str) -> Vec<String> {
     match name {
+        "baUnixPathJoin" => return vec![UNIX_PATH_JOIN.to_string()],
         "baJoinText" => return vec![join_text(name, "str", "parts[i]")],
         "baJoinCowText" => return vec![join_text(name, "BaCowStr", "baCowStrRead(parts[i])")],
         _ => {}

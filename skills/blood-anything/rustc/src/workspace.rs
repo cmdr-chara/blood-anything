@@ -88,6 +88,7 @@ impl Workspace {
                 continue;
             }
             let api: Interface = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+            types.imported_crates.insert(krate);
             let definition = |index| DefId {
                 krate,
                 index: DefIndex::from_u32(index),
@@ -202,6 +203,7 @@ fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
         && f.output_constructor.is_none()
         && f.cell_setter.is_none()
         && f.any_type_id.is_none()
+        && f.static_object.is_none()
         && !f.erased_borrows
         && !f.display_fmt
         && f.fmt_param.is_none()

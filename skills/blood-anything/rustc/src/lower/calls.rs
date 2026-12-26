@@ -272,6 +272,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // slice methods in alloc. Avoid treating a similarly named trait as one.
     fn text_join_call(
         &mut self,
+        call: &'tcx Expr<'tcx>,
         id: DefId,
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
@@ -282,10 +283,52 @@ impl<'tcx> Lower<'_, 'tcx> {
             ("concat", []) => None,
             _ => return None,
         };
+        if let Some(part) = sep
+            && owner.ty_adt_def().is_some_and(|def| crate::types::is_std_path(self.tcx, def.did()))
+            && self.tcx.sess.target.options.families.iter().any(|family| family == "unix")
+        {
+            return Some(self.unix_path_join(call, receiver, part));
+        }
         if !owner.is_slice() {
             return Some(Err("join receiver".into()));
         }
         Some(self.join_text(receiver, sep))
+    }
+
+    // Unix Path::join is a byte operation. An absolute suffix replaces the
+    // base and even an empty relative suffix may add a trailing slash.
+    fn unix_path_join(
+        &mut self,
+        call: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        part: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let ty = self.check.expr_ty_adjusted(part).peel_refs();
+        let text = ty.is_str() || ty.ty_adt_def()
+            .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String));
+        if !text && !ty.ty_adt_def().is_some_and(|def| {
+            crate::types::is_std_path(self.tcx, def.did())
+                || crate::types::is_std_path_buf(self.tcx, def.did())
+        }) {
+            return Err("custom path conversion".into());
+        }
+        let out = self.ty(self.check.expr_ty(call))?;
+        let helper = "baUnixPathJoin";
+        if self.unique_local(helper.into()) != helper {
+            return Err("path join helper name collision".into());
+        }
+        self.helper(helper);
+        let base = self.expr(receiver)?;
+        let arg = self.expr(part)?;
+        let dir = self.unique_local("baPathBase".into());
+        let input = self.unique_local("baPathPart".into());
+        let bytes = self.unique_local("baPathSuffix".into());
+        let suffix = if text { input.clone() } else { format!("{input}.encoded") };
+        // Anchor a formatted suffix before borrowing its bytes. Materialize
+        // the receiver first, including when it is an earlier join result.
+        Ok(format!(
+            "{{\nlet {dir} = ({base}).encoded.clone()\nlet {input} = {arg}\nlet {bytes}: [u8] = {suffix}\n{out} {{ encoded: {helper}({dir}, {bytes}) }}\n}}"
+        ))
     }
 
     fn is_join_receiver(&self, key: hir::HirId) -> bool {
@@ -1645,6 +1688,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if function.any_type_id.is_some() {
             return Err("Any projection requires a borrowed host handle".into());
+        }
+        if function.static_object.is_some() {
+            return Err("static object requires host dispatch".into());
         }
         if function.cell_setter.is_some() {
             return Err("RefCell setter requires an exclusive host borrow".into());
@@ -4185,7 +4231,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ]));
         }
         if let [receiver, rest @ ..] = args
-            && let Some(code) = self.text_join_call(id, receiver, rest)
+            && let Some(code) = self.text_join_call(e, id, receiver, rest)
         {
             return code;
         }
@@ -8641,7 +8687,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 );
             }
             if self.program.types.cloneable_data(ty)
-                && !self.handwritten_clone_in_tree(ty, id, 0, &mut Vec::new())
+                && !self.handwritten_clone_in_tree(ty, id, 0, &mut HashSet::new())
             {
                 return Ok(format!("({}).clone()", self.expr(receiver)?));
             }
@@ -9770,7 +9816,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let inherent =
             text && tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
-        if let Some(code) = self.text_join_call(id, receiver, args) {
+        if let Some(code) = self.text_join_call(e, id, receiver, args) {
             return code;
         }
         if let Some(value) = self.ascii_sequence(id, receiver, args)? {
@@ -11303,7 +11349,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.tcx
             .lang_items()
             .clone_fn()
-            .is_some_and(|method| self.handwritten_clone_in_tree(ty, method, 0, &mut Vec::new()))
+            .is_some_and(|method| self.handwritten_clone_in_tree(ty, method, 0, &mut HashSet::new()))
     }
 
     // True when any type in the tree has a handwritten local Clone impl.
@@ -11316,52 +11362,51 @@ impl<'tcx> Lower<'_, 'tcx> {
         value: Ty<'tcx>,
         clone_method: DefId,
         depth: u32,
-        visiting: &mut Vec<Ty<'tcx>>,
+        seen: &mut HashSet<Ty<'tcx>>,
     ) -> bool {
-        if depth > 64 || visiting.contains(&value) {
+        // Clone dispatch is fixed by the instantiated type and this
+        // caller's environment. A shared subtree needs a single visit,
+        // even when reached through both fields and generic arguments.
+        if !seen.insert(value) {
             return false;
         }
-        visiting.push(value);
-        let result = (|lower: &Self, visiting: &mut Vec<Ty<'tcx>>| {
-            let tcx = lower.tcx;
-            let scan = |ty: Ty<'tcx>, visiting: &mut Vec<Ty<'tcx>>| {
-                lower.handwritten_clone_in_tree(ty, clone_method, depth + 1, visiting)
-            };
-            match value.kind() {
-                ty::Tuple(fields) => fields.iter().any(|f| scan(f, visiting)),
-                ty::Array(inner, _) | ty::Slice(inner) => scan(*inner, visiting),
-                ty::Ref(_, inner, _) => scan(*inner, visiting),
-                ty::Adt(def, args) => {
-                    if def.did().is_local() {
-                        let env = ty::TypingEnv::post_analysis(tcx, lower.id);
-                        let targs = tcx.mk_args(&[value.into()]);
-                        if let Ok(Some(instance)) =
-                            ty::Instance::try_resolve(tcx, env, clone_method, targs)
-                            && instance.def_id().is_local()
-                            && tcx
-                                .impl_of_assoc(instance.def_id())
-                                .is_some_and(|imp| !tcx.is_automatically_derived(imp))
-                            && !lower.structural_clone_body(instance.def_id())
-                        {
-                            return true;
-                        }
+        if depth > 64 {
+            return true;
+        }
+        let tcx = self.tcx;
+        let mut scan = |ty| self.handwritten_clone_in_tree(ty, clone_method, depth + 1, seen);
+        match value.kind() {
+            ty::Tuple(fields) => fields.iter().any(&mut scan),
+            ty::Array(inner, _) | ty::Slice(inner) => scan(*inner),
+            ty::Ref(_, inner, _) => scan(*inner),
+            ty::Adt(def, args) => {
+                if def.did().is_local() {
+                    let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                    let targs = tcx.mk_args(&[value.into()]);
+                    if let Ok(Some(instance)) =
+                        ty::Instance::try_resolve(tcx, env, clone_method, targs)
+                        && instance.def_id().is_local()
+                        && tcx
+                            .impl_of_assoc(instance.def_id())
+                            .is_some_and(|imp| !tcx.is_automatically_derived(imp))
+                        && !self.structural_clone_body(instance.def_id())
+                    {
+                        return true;
                     }
-                    // A container such as Vec<T> reaches T only through raw
-                    // pointers, so its arguments are scanned as well.
-                    args.types().any(|arg| scan(arg, visiting))
-                        || def.all_fields().any(|field| {
-                            let field_ty = tcx
-                                .type_of(field.did)
-                                .instantiate(tcx, args)
-                                .skip_normalization();
-                            scan(field_ty, visiting)
-                        })
                 }
-                _ => false,
+                // A container such as Vec<T> reaches T only through raw
+                // pointers, so its arguments are scanned as well.
+                args.types().any(&mut scan)
+                    || def.all_fields().any(|field| {
+                        let field_ty = tcx
+                            .type_of(field.did)
+                            .instantiate(tcx, args)
+                            .skip_normalization();
+                        scan(field_ty)
+                    })
             }
-        })(self, visiting);
-        visiting.pop();
-        result
+            _ => false,
+        }
     }
 }
 

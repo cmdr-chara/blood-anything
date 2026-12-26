@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -22,6 +23,14 @@ pub fn replace(c: &mut Cache, dir: PathBuf) -> PathBuf {
 pub fn view(dir: &PathBuf) -> &Path { dir }
 pub fn mutable(dir: &mut PathBuf) -> &mut Path { dir }
 pub fn join(dir: &Path) -> PathBuf { dir.join("x") }
+pub fn joined(dir: &PathBuf, part: &Path) -> PathBuf { dir.join(part) }
+pub fn relative(dir: &Path, part: &str) -> PathBuf { Path::join(dir, part) }
+pub fn chain(dir: &Path, part: i32) -> PathBuf {
+    dir.join("map").join(part.to_string()).join(format!("chunk_{part}.bin"))
+}
+pub struct Custom;
+impl AsRef<Path> for Custom { fn as_ref(&self) -> &Path { panic!() } }
+pub fn unproven(dir: &Path) -> PathBuf { dir.join(Custom) }
 pub struct Wrapped(PathBuf);
 impl std::ops::Deref for Wrapped {
     type Target = Path;
@@ -46,6 +55,29 @@ fn main() {
         println!("    Cache_set<Ext_std__path__PathBuf>(mut c, move p)");
         println!("    let before = Cache_path(c)");
         let before = c.path().to_owned();
+        #[cfg(unix)]
+        for (n, part) in ["", "foo//../bar", "/root", "a\\b", "λ/猫", "a\0b"].iter().enumerate() {
+            let value = relative(&before, part);
+            println!("    let result{n} = relative(before, {:?})", part);
+            println!("    assert result{n}.encoded.len() == {}", value.as_os_str().len());
+            for (j, byte) in value.as_os_str().as_encoded_bytes().iter().enumerate() {
+                println!("    assert result{n}.encoded[{j}] == {byte}");
+            }
+        }
+        #[cfg(unix)] {
+            let path = chain(&before, -17);
+            println!("    let chained = chain(before, -17)");
+            println!("    assert chained.encoded.len() == {}", path.as_os_str().len());
+            for (j, byte) in path.as_os_str().as_encoded_bytes().iter().enumerate() {
+                println!("    assert chained.encoded[{j}] == {byte}");
+            }
+            let value = joined(&before, &before);
+            println!("    let result = joined(c.dir, before)");
+            println!("    assert result.encoded.len() == {}", value.as_os_str().len());
+            for (j, byte) in value.as_os_str().as_encoded_bytes().iter().enumerate() {
+                println!("    assert result.encoded[{j}] == {byte}");
+            }
+        }
         let old = replace(&mut c, "new".into());
         println!("    let old = replace(mut c, Ext_std__path__PathBuf {{ encoded: [110, 101, 119] }})");
         println!("    let after = Cache_path(c)");
@@ -78,8 +110,10 @@ class PathSnapshots(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"]}
-            for name in ("mutable", "join", "custom"):
+            for name in ("mutable", "unproven", "custom"):
                 self.assertTrue(todos[name], name)
+            for name in ("join", "joined", "relative"):
+                self.assertEqual(todos[name], None if os.name == "posix" else "join receiver", name)
             self.assertEqual(todos["custom"], "custom Path coercion")
             source.write_text(SOURCE + ORACLE)
             exe = Path(tmp) / "oracle"

@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -83,7 +84,7 @@ pub fn temporary(n: u32) -> u32 {
 pub fn path(p: &std::path::Path) -> std::path::PathBuf { p.join("map.info") }
 pub fn bytes(parts: &[Vec<u8>]) -> Vec<u8> { parts.join(&1) }
 """, ["sliced", "views", "effects", "temporary"])
-        self.assertIn("join receiver", todos["path"])
+        self.assertEqual(todos["path"], None if os.name == "posix" else "join receiver")
         self.assertIn("join element", todos["bytes"])
 
     def test_concat_borrowed_and_owned_text(self):
@@ -145,7 +146,7 @@ pub fn bytes(parts: &[Vec<u8>]) -> Vec<u8> { <[Vec<u8>]>::concat(parts) }
 pub fn path(p: &std::path::Path) -> std::path::PathBuf { std::path::Path::join(p, "x") }
 """, ["qualified", "shared"])
         self.assertIn("join element", todos["bytes"])
-        self.assertIn("join receiver", todos["path"])
+        self.assertEqual(todos["path"], None if os.name == "posix" else "join receiver")
 
     def test_boxed_and_nested_views(self):
         todos = self.verify(r"""
