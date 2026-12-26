@@ -20,6 +20,10 @@ enum MirShape<'tcx> {
     Plain,
     BoxStorage(Ty<'tcx>),
     BoxDeref,
+    BoxAddress {
+        target: Ty<'tcx>,
+        box_text: String,
+    },
     Tuple(Vec<MirValue<'tcx>>),
     // A runtime enum value after a MIR downcast. The variant is statically
     // known at that projection even though the payload is not a structural
@@ -587,8 +591,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 if matches!(value.shape, MirShape::BoxDeref) {
                     value.shape = MirShape::Plain;
                     Ok(value)
+                } else if let MirShape::BoxAddress { target, box_text } = value.shape.clone() {
+                    value.ty = target;
+                    value.text = format!("({box_text}).get()");
+                    value.shape = MirShape::Plain;
+                    Ok(value)
                 } else if let ty::Ref(_, inner, _) = value.ty.kind() {
                     value.ty = *inner;
+                    Ok(value)
+                } else if let Some(target) = self.lower.program.types.boxed_value(value.ty) {
+                    // std.Box exposes immutable payload reads through get(). The
+                    // payload is structural cloneable data, so copying it for a
+                    // read has no observable effect beyond time and memory.
+                    value.ty = target;
+                    value.text = format!("({}).get()", value.text);
                     Ok(value)
                 } else if let Some(target) = self.lower.program.types.shared_arc_target(value.ty)
                     && target.ty_adt_def().is_some_and(|def| {
@@ -679,10 +695,56 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .get(field.as_usize())
                         .cloned()
                         .ok_or_else(|| "mir adt projection".into()),
-                    MirShape::BoxStorage(_) | MirShape::BoxDeref => {
+                    MirShape::BoxStorage(_) | MirShape::BoxDeref | MirShape::BoxAddress { .. } => {
                         Err("mir box pointer field".into())
                     }
                     MirShape::Plain if value.ty.is_box() => {
+                        let internal_pointer = matches!(field_ty.kind(), ty::RawPtr(..))
+                            || field_ty
+                                .ty_adt_def()
+                                .is_some_and(|def| {
+                                    self.tcx().crate_name(def.did().krate).as_str() == "core"
+                                        && matches!(
+                                            self.tcx().item_name(def.did()).as_str(),
+                                            "Unique" | "NonNull"
+                                        )
+                                });
+                        if internal_pointer
+                            && let Some(target) = self.lower.program.types.boxed_value(value.ty)
+                        {
+                            let env = if target.has_non_region_param() {
+                                ty::TypingEnv::post_analysis(self.tcx(), self.lower.id)
+                            } else {
+                                ty::TypingEnv::fully_monomorphized()
+                            };
+                            let layout = self
+                                .tcx()
+                                .layout_of(env.as_query_input(target))
+                                .map_err(|_| "mir box payload layout".to_owned())?;
+                            let align = layout.align.abi.bytes().max(1);
+                            return Ok(MirValue {
+                                text: format!("{align}u64"),
+                                ty: field_ty,
+                                shape: MirShape::BoxAddress {
+                                    target,
+                                    box_text: value.text,
+                                },
+                            });
+                        }
+                        if !internal_pointer
+                            && let Some(inner) = self.lower.program.types.boxed_value(value.ty)
+                            && let ty::Adt(inner_def, _) = inner.kind()
+                            && inner_def.is_struct()
+                            && let Some(field_def) = inner_def
+                                .non_enum_variant()
+                                .fields
+                                .get(field)
+                        {
+                            return Ok(self.value(
+                                format!("({}).get().{}", value.text, ident(field_def.name)),
+                                field_ty,
+                            ));
+                        }
                         let inner = self.boxed_slice(value.ty).ok_or("mir opaque box")?;
                         if field.as_usize() != 0 || self.machine {
                             return Err("mir box storage".into());
@@ -1007,10 +1069,23 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
             mir::Rvalue::Cast(mir::CastKind::BoxDerefTransmute, operand, target) => {
                 let bx = self.eval_operand(operand, env)?;
+                let target = self.instantiate(*target);
+                if let MirShape::BoxAddress { target: pointee, box_text } = bx.shape.clone() {
+                    if !matches!(*target.kind(),
+                        ty::RawPtr(raw_pointee, hir::Mutability::Not) if raw_pointee == pointee)
+                    {
+                        return Err("mir box pointer type".into());
+                    }
+                    return Ok(MirValue {
+                        text: bx.text,
+                        ty: target,
+                        shape: MirShape::BoxAddress { target: pointee, box_text },
+                    });
+                }
                 let MirShape::BoxStorage(inner) = bx.shape else {
                     return Err("mir box pointer projection".into());
                 };
-                if !matches!(*self.instantiate(*target).kind(),
+                if !matches!(*target.kind(),
                     ty::RawPtr(pointee, hir::Mutability::Not) if pointee == inner)
                 {
                     return Err("mir box pointer type".into());
@@ -1083,6 +1158,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         // Shared array-to-slice unsizing is a whole-array view.
                         // Both sides erase the shared reference in Blood.
                         Ok(self.value(format!("(({})[..])", operand.text), target))
+                    }
+                    mir::CastKind::PtrToPtr | mir::CastKind::Transmute
+                        if matches!(operand.shape, MirShape::BoxAddress { .. })
+                            && (matches!(target.kind(), ty::RawPtr(..))
+                                || target == self.tcx().types.usize) =>
+                    {
+                        // The address token is already a usize-sized opaque value;
+                        // its only supported use is proof of the box invariant or
+                        // dereference back to the same payload.
+                        Ok(MirValue {
+                            text: operand.text,
+                            ty: target,
+                            shape: operand.shape,
+                        })
                     }
                     mir::CastKind::PtrToPtr | mir::CastKind::Transmute
                         if crate::types::nonzero_primitive(self.tcx(), operand.ty)
@@ -1951,6 +2040,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     fn machine_local_type(&mut self, ty: Ty<'tcx>) -> Result<String, String> {
         if ty.is_never() {
             return Ok("()".into());
+        }
+        if matches!(ty.kind(), ty::RawPtr(..))
+            || ty.ty_adt_def().is_some_and(|def| {
+                self.tcx().crate_name(def.did().krate).as_str() == "core"
+                    && matches!(
+                        self.tcx().item_name(def.did()).as_str(),
+                        "Unique" | "NonNull"
+                    )
+            })
+        {
+            return Ok("u64".into());
         }
         self.lower
             .mir_machine_type(ty)

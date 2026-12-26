@@ -112,6 +112,9 @@ impl Prop {
     pub fn new(static_len: Option<usize>) -> Prop {
         Prop(Box::new(PropI { static_len }))
     }
+    pub fn static_len(&self) -> Option<usize> {
+        self.0.static_len.map(|len| len.saturating_add(1))
+    }
 }
 
 pub struct Config {
@@ -130,6 +133,9 @@ impl Info {
     pub fn pattern_len(&self) -> usize {
         self.props().len()
     }
+    pub fn static_len(&self) -> Option<usize> {
+        self.0.props_union.static_len()
+    }
 }
 
 pub struct MetaI {
@@ -142,11 +148,14 @@ pub struct Meta {
 }
 impl Meta {
     pub fn make(props: Vec<Prop>) -> Meta {
+        Meta::make_with_union(props, None)
+    }
+    pub fn make_with_union(props: Vec<Prop>, union_static: Option<usize>) -> Meta {
         struct Token;
         impl Opaque for Token {}
         let info = Info(std::sync::Arc::new(InfoI {
             config: Config { utf8: true },
-            props_union: Prop::new(None),
+            props_union: Prop::new(union_static),
             props,
         }));
         Meta {
@@ -156,6 +165,9 @@ impl Meta {
     }
     pub fn pattern_len(&self) -> usize {
         self.imp.info.pattern_len()
+    }
+    pub fn static_len(&self) -> Option<usize> {
+        self.imp.info.static_len()
     }
     pub fn opaque_count(&self) -> usize {
         std::sync::Arc::strong_count(&self.opaque)
@@ -228,6 +240,9 @@ impl Set {
     pub fn is_empty(&self) -> bool {
         self.meta.pattern_len() == 0
     }
+    pub fn static_len(&self) -> Option<usize> {
+        self.meta.static_len()
+    }
 }
 
 pub fn meta_len_probe(set: &Set) -> usize {
@@ -236,6 +251,10 @@ pub fn meta_len_probe(set: &Set) -> usize {
 
 pub fn meta_empty_probe(set: &Set) -> bool {
     set.is_empty()
+}
+
+pub fn meta_static_probe(set: &Set) -> Option<usize> {
+    set.static_len()
 }
 
 pub fn meta_opaque_probe(set: &Set) -> usize {
@@ -290,6 +309,9 @@ fn main() {
     .is_err());
     let meta = Meta::make(vec![Prop::new(None), Prop::new(Some(3))]);
     assert_eq!(meta.pattern_len(), 2);
+    assert_eq!(meta.static_len(), None);
+    let with_static = Meta::make_with_union(vec![Prop::new(Some(3))], Some(3));
+    assert_eq!(with_static.static_len(), Some(4));
     let empty = Meta::make(vec![]);
     assert_eq!(empty.pattern_len(), 0);
 }
@@ -332,6 +354,7 @@ class TypedExternalBoxMir(unittest.TestCase):
                 "capture_map_or_group_start",
                 "meta_len_probe",
                 "meta_empty_probe",
+                "meta_static_probe",
             ):
                 self.assertIsNone(items[name]["todo"])
             self.assertEqual(
@@ -387,7 +410,7 @@ test "option try map checked arithmetic and transparent arc" {
 test "partial external meta through shared arc" {
     let prop0 = Ext_depbox__Prop { field0: std.Box.new(Ext_depbox__PropI { static_len: Option<u64>.None }) }
     let prop1 = Ext_depbox__Prop { field0: std.Box.new(Ext_depbox__PropI { static_len: Option<u64>.Some(3u64) }) }
-    let union0 = Ext_depbox__Prop { field0: std.Box.new(Ext_depbox__PropI { static_len: Option<u64>.None }) }
+    let union0 = Ext_depbox__Prop { field0: std.Box.new(Ext_depbox__PropI { static_len: Option<u64>.Some(3u64) }) }
     let union1 = Ext_depbox__Prop { field0: std.Box.new(Ext_depbox__PropI { static_len: Option<u64>.None }) }
     let info = Ext_depbox__Info { field0: Ext_depbox__InfoI { config: Ext_depbox__Config { utf8: true }, props: [prop0, prop1], props_union: union0 } }
     let meta = Ext_depbox__MetaView { imp: Ext_depbox__MetaI { info: info } }
@@ -395,10 +418,13 @@ test "partial external meta through shared arc" {
     assert meta_len_probe(set) == 2u64
     assert meta_len_probe({ let effect = set; effect }) == 2u64
     assert !meta_empty_probe(set)
+    assert meta_static_probe(set) == Option<u64>.Some(4u64)
+    assert meta_static_probe({ let effect = set.clone(); effect }) == Option<u64>.Some(4u64)
     let empty_info = Ext_depbox__Info { field0: Ext_depbox__InfoI { config: Ext_depbox__Config { utf8: true }, props: [], props_union: union1 } }
     let empty = SetView { meta: Ext_depbox__MetaView { imp: Ext_depbox__MetaI { info: empty_info } }, patterns: [] }
     assert meta_len_probe(empty) == 0u64
     assert meta_empty_probe(empty)
+    assert meta_static_probe(empty) == Option<u64>.None
 }
 
 test "mir literal and effect receivers" {
