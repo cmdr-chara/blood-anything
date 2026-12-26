@@ -23,6 +23,23 @@ pub unsafe fn shift(count: usize, ptr: *mut u8) {
     unsafe { std::ptr::copy(ptr, ptr.add(1), count) }
 }
 
+fn step(order: &mut usize, digit: usize, value: usize) -> usize {
+    *order = *order * 10 + digit;
+    value
+}
+
+pub unsafe fn shift_left(count: usize, ptr: *mut u8) -> usize {
+    let mut order = 0;
+    unsafe {
+        std::ptr::copy(
+            ptr.add(step(&mut order, 1, 1)),
+            ptr.add(step(&mut order, 2, 0)),
+            step(&mut order, 3, count),
+        );
+    }
+    order
+}
+
 pub unsafe fn read_at(index: usize, ptr: *mut u8) -> usize {
     unsafe { *ptr.add(index) as usize }
 }
@@ -174,6 +191,9 @@ fn main() {
     let mut bytes = *b"12345";
     unsafe { probe::shift(3, bytes.as_mut_ptr()) };
     println!("shifted={}", std::str::from_utf8(&bytes).unwrap());
+    let order = unsafe { probe::shift_left(3, bytes.as_mut_ptr()) };
+    println!("order={order}");
+    println!("left={}", std::str::from_utf8(&bytes).unwrap());
     let mut buffer = probe::Buffer::new();
     println!("finite={}", buffer.format_finite(probe::Digit(37)));
     println!("dispatch={}", buffer.format(probe::Digit(255)));
@@ -192,11 +212,15 @@ test "overlap snapshots bytes and initialization state" {
     let expected: [u8] = "SHIFTED"
     for i in 0u64..5 { assert read_at(i, mut data, 0i64) == expected[i].to_u64() }
 
+    assert shift_left(3u64, mut data, 0i64) == ORDERu64
+    let left: [u8] = "LEFT"
+    for i in 0u64..5 { assert read_at(i, mut data, 0i64) == left[i].to_u64() }
+
     data[1] = Option<u8>.None
     shift(3u64, mut data, 0i64)
     assert data[1] == Option<u8>.Some(49u8)
     assert data[2].is_none()
-    assert data[3] == Option<u8>.Some(50u8)
+    assert data[3] == Option<u8>.Some(51u8)
 }
 
 test "direct finite generic" {
@@ -317,6 +341,8 @@ class RawByteTraitBuffers(unittest.TestCase):
                 oracle,
                 {
                     "shifted": "11235",
+                    "order": "123",
+                    "left": "12335",
                     "finite": "37",
                     "dispatch": "bad",
                     "first": "04",
