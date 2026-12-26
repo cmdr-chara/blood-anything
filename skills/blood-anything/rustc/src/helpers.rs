@@ -140,6 +140,14 @@ const SPLIT_ONCE: &str = "fn baSplitOnce(s: str, by: str) -> Option<(str, str)> 
 
 // Accumulate below zero so the minimum value needs no special case.
 // Blood 0.0.19 canonicalizes -NaN to positive NaN. Rust preserves the sign.
+const PARSE_F32: &str = "fn baParseF32(s: str) -> Option<f32> {
+    let x = (try std.num.parse_f32(s)).ok()?
+    if x.is_nan() && s.starts_with(\"-\") {
+        return .Some(f32.from_bits(x.to_bits() | 0x80000000u32))
+    }
+    .Some(x)
+}";
+
 const PARSE_F64: &str = "fn baParseF64(s: str) -> Option<f64> {
     let x = (try std.num.parse_f64(s)).ok()?
     if x.is_nan() && s.starts_with(\"-\") {
@@ -704,6 +712,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baSplitBy" => &[CHAR_WIDTH, SPLIT_BY],
         "baParseSigned" => &[PARSE_SIGNED],
         "baParseF64" => &[PARSE_F64],
+        "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
         "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
         "baParseRadixUnsigned" => &[RADIX_DIGIT, PARSE_RADIX_UNSIGNED],
