@@ -33,45 +33,127 @@ pub fn file(location: &Location<'_>) -> String { location.file().to_string() }
 pub fn line(location: &Location<'_>) -> u32 { location.line() }
 pub fn column(location: &Location<'_>) -> u32 { location.column() }
 pub fn caller() -> &'static Location<'static> { Location::caller() }
+
+#[track_caller]
+pub fn tracked() -> &'static Location<'static> { Location::caller() }
+
+pub fn direct() -> &'static Location<'static> { tracked() }
+
+#[track_caller]
+pub fn outer() -> &'static Location<'static> { tracked() }
+
+pub fn direct_outer() -> &'static Location<'static> { outer() }
+
+pub fn closure_boundary() -> &'static Location<'static> {
+    let f = || tracked();
+    f()
+}
+
+macro_rules! inner_call_tracked {
+    () => { tracked() };
+}
+
+macro_rules! outer_call_tracked {
+    () => { inner_call_tracked!() };
+}
+
+pub fn nested_macro() -> &'static Location<'static> {
+    outer_call_tracked!()
+}
+
+pub fn unicode_column() -> &'static Location<'static> { /* 💥💥 */ tracked() }
+
+#[track_caller]
+pub fn tracked_generic<T>(_value: T) -> &'static Location<'static> {
+    Location::caller()
+}
+
+pub fn direct_generic() -> &'static Location<'static> {
+    tracked_generic(7u8)
+}
 '''
 
-ORACLE = SOURCE + r'''
-fn main() {
-    let location = Location::caller();
-    println!("file={}", file(location));
-    println!("line={}", line(location));
-    println!("column={}", column(location));
+ORACLE_MAIN = r'''
+fn print_location(label: &str, location: &Location<'_>) {
+    println!("{}|{}|{}|{}", label, location.file(), location.line(), location.column());
 }
+
+fn main() {
+    print_location("caller", caller());
+    print_location("direct", direct());
+    print_location("direct_outer", direct_outer());
+    print_location("closure", closure_boundary());
+    print_location("nested_macro", nested_macro());
+    print_location("unicode", unicode_column());
+    print_location("direct_generic", direct_generic());
+}
+'''
+
+INDIRECT_SOURCE = r'''
+use std::panic::Location;
+
+#[track_caller]
+pub fn tracked() -> &'static Location<'static> { Location::caller() }
+
+pub fn as_value() -> &'static Location<'static> {
+    let f: fn() -> &'static Location<'static> = tracked;
+    f()
+}
+'''
+
+TRAIT_SOURCE = r'''
+use std::panic::Location;
+
+pub trait TrackedLocation {
+    #[track_caller]
+    fn get(&self) -> &'static Location<'static>;
+}
+
+pub struct S;
+
+impl TrackedLocation for S {
+    #[track_caller]
+    fn get(&self) -> &'static Location<'static> { Location::caller() }
+}
+
+pub fn generic<T: TrackedLocation>(x: &T) -> &'static Location<'static> { x.get() }
+pub fn direct() -> &'static Location<'static> { generic(&S) }
 '''
 
 
 @unittest.skipUnless(installed(), "pinned rust toolchain or blood is unavailable")
 class TypedLocation(unittest.TestCase):
-    def test_location_fields_and_caller_counterexample(self):
+    def translate(self, root: Path, source: str, name: str = "location.rs"):
+        src = root / name
+        src.write_text(source)
+        port = root / (src.stem + "-port")
+        subprocess.run([*CLI, src, port], check=True)
+        report = json.loads((port / "translation.json").read_text())
+        return src, port, report
+
+    def test_track_caller_locations_match_rust(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            oracle_src = root / "oracle.rs"
-            oracle_src.write_text(ORACLE)
-            oracle_bin = root / "oracle-bin"
-            subprocess.run(
-                ["rustc", "+" + TOOLCHAIN, "--edition", "2024", oracle_src, "-o", oracle_bin],
-                check=True,
-            )
-            oracle = subprocess.run([oracle_bin], check=True, capture_output=True, text=True).stdout
-            values = dict(line.split("=", 1) for line in oracle.strip().splitlines())
-            self.assertIn("oracle.rs", values["file"])
-            self.assertTrue(values["line"].isdigit())
-            self.assertTrue(values["column"].isdigit())
-
-            src = root / "location.rs"
-            src.write_text(SOURCE)
-            port = root / "port"
-            subprocess.run([*CLI, src, port], check=True)
-            report = json.loads((port / "translation.json").read_text())
+            src, port, report = self.translate(root, SOURCE)
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["file", "line", "column"]:
+            for name in [
+                "file",
+                "line",
+                "column",
+                "caller",
+                "tracked",
+                "direct",
+                "outer",
+                "direct_outer",
+                "closure_boundary",
+                "nested_macro",
+                "unicode_column",
+                "tracked_generic",
+                "direct_generic",
+            ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
-            self.assertIsNotNone(items["caller"]["todo"])
+            instances = {item["name"]: item for item in report["instances"]}
+            self.assertIsNone(instances["tracked_generic__u8"]["todo"])
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
@@ -83,16 +165,60 @@ class TypedLocation(unittest.TestCase):
             self.assertTrue(json.loads(checked.stdout)["ok"])
             self.assertEqual(json.loads(checked.stdout)["diagnostics"], [])
 
-            file_literal = blood_string(values["file"])
-            (port / "behavior.blood").write_text(f'''namespace baport
+            # Compile the oracle from the same path after translating. Appending
+            # main preserves every original line while making the rustc file!
+            # string identical to the one embedded by the translator.
+            src.write_text(SOURCE + ORACLE_MAIN)
+            oracle_bin = root / "oracle-bin"
+            subprocess.run(
+                ["rustc", "+" + TOOLCHAIN, "--edition", "2024", src, "-o", oracle_bin],
+                check=True,
+            )
+            oracle = subprocess.run([oracle_bin], check=True, capture_output=True, text=True).stdout
+            values = {}
+            for output_line in oracle.strip().splitlines():
+                label, file, line_no, column = output_line.rsplit("|", 3)
+                values[label] = (file, line_no, column)
+            self.assertEqual(values["caller"][0], str(src))
 
-test "location fields match Rust" {{
-    let location = BaLocation {{ file: {file_literal}, line: {values["line"]}u32, column: {values["column"]}u32 }}
-    assert file(location) == {file_literal}
-    assert line(location) == {values["line"]}u32
-    assert column(location) == {values["column"]}u32
-}}
-''')
+            assertions = []
+            for label, function in [
+                ("caller", "caller()"),
+                ("direct", "direct()"),
+                ("direct_outer", "direct_outer()"),
+                ("closure", "closure_boundary()"),
+                ("nested_macro", "nested_macro()"),
+                ("unicode", "unicode_column()"),
+                ("direct_generic", "direct_generic()"),
+            ]:
+                file, line_no, column = values[label]
+                literal = blood_string(file)
+                assertions.extend([
+                    f"    assert file({function}) == {literal}",
+                    f"    assert line({function}) == {line_no}u32",
+                    f"    assert column({function}) == {column}u32",
+                ])
+            assertions.extend([
+                '    let marker = BaLocation { file: "explicit.rs", line: 123u32, column: 45u32 }',
+                '    let propagated = outer(marker)',
+                '    assert file(propagated) == "explicit.rs"',
+                '    assert line(propagated) == 123u32',
+                '    assert column(propagated) == 45u32',
+                '    let boundary = tracked(marker)',
+                '    assert file(boundary) == "explicit.rs"',
+                '    assert line(boundary) == 123u32',
+                '    assert column(boundary) == 45u32',
+                '    let generic = tracked_generic<u8>(move 9u8, marker)',
+                '    assert file(generic) == "explicit.rs"',
+                '    assert line(generic) == 123u32',
+                '    assert column(generic) == 45u32',
+            ])
+            (port / "behavior.blood").write_text(
+                "namespace baport\n\n"
+                + 'test "track caller locations match Rust" {\n'
+                + "\n".join(assertions)
+                + "\n}\n"
+            )
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             result = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", root / "test.db"],
@@ -103,6 +229,23 @@ test "location fields match Rust" {{
             )
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
             self.assertIn("executed=1 passed=1", result.stdout + result.stderr)
+
+    def test_indirect_tracked_function_is_conservative(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, report = self.translate(root, INDIRECT_SOURCE, "indirect.rs")
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["tracked"]["todo"])
+            self.assertIsNotNone(items["as_value"]["todo"])
+
+    def test_tracked_trait_operation_is_conservative(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _, _, report = self.translate(root, TRAIT_SOURCE, "trait.rs")
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertEqual(items["S_get"]["todo"], "track_caller trait operation")
+            self.assertEqual(items["generic"]["todo"], "track_caller trait operation")
+            self.assertIsNotNone(items["direct"]["todo"])
 
 
 if __name__ == "__main__":

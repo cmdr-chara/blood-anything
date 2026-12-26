@@ -29,6 +29,47 @@ use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
+fn returns_caller_location_intrinsic(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    if !tcx.is_mir_available(id) {
+        return false;
+    }
+    use rustc_middle::mir::{RETURN_PLACE, TerminatorKind};
+
+    let body = tcx.optimized_mir(id);
+    let mut produces_return = false;
+    for block in body.basic_blocks.iter() {
+        if !block.statements.is_empty() {
+            return false;
+        }
+        match &block.terminator().kind {
+            TerminatorKind::Call {
+                func,
+                args,
+                destination,
+                target: Some(_),
+                ..
+            } => {
+                if !args.is_empty()
+                    || destination.local != RETURN_PLACE
+                    || !destination.projection.is_empty()
+                {
+                    return false;
+                }
+                let ty::FnDef(callee, _) = *func.ty(body, tcx).kind() else {
+                    return false;
+                };
+                if !tcx.is_intrinsic(callee, sym::caller_location) {
+                    return false;
+                }
+                produces_return = true;
+            }
+            TerminatorKind::Return => {}
+            _ => return false,
+        }
+    }
+    produces_return
+}
+
 struct MutableArrayConversion<'tcx> {
     base: &'tcx Expr<'tcx>,
     start: Option<&'tcx Expr<'tcx>>,
@@ -5360,10 +5401,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !sig.inputs().is_empty() {
             return false;
         }
-        sig.output()
+        if !sig
+            .output()
             .peel_refs()
             .ty_adt_def()
             .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::PanicLocation))
+        {
+            return false;
+        }
+        returns_caller_location_intrinsic(tcx, id)
     }
 
     fn static_caller_location(&self, span: rustc_span::Span) -> Code {
