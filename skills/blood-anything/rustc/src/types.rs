@@ -248,32 +248,98 @@ pub fn nested_array_view<'tcx>(
     scan.shared
 }
 
-// A helper taking &T and observing T only through AsRef<[E]> can use
-// the same slice specialization for [E; N] and &[E; N]. Never substitute
-// a slice if the helper can observe T's layout or another trait impl.
-pub fn array_as_ref<'tcx>(
+// A helper taking &T and observing T only through AsRef<U> can use the
+// shared target view as its instantiation when the original implementor has
+// the same erased representation as that view. This covers the standard
+// transparent text/slice containers without depending on the implementor's
+// concrete layout. Never substitute the view if the helper can observe T's
+// layout or another trait impl.
+pub fn shared_as_ref_view<'tcx>(
     tcx: TyCtxt<'tcx>,
     target: DefId,
     args: ty::GenericArgsRef<'tcx>,
 ) -> Option<ty::GenericArgsRef<'tcx>> {
     let [arg] = args.as_slice() else { return None };
     let actual = arg.as_type()?;
-    let element = match *actual.kind() {
-        ty::Ref(_, inner, hir::Mutability::Not) => scalar_array_element(inner)?,
-        _ => scalar_array_element(actual)?,
-    };
     if tcx.def_kind(target) != hir::def::DefKind::Fn || tcx.generics_of(target).count() != 1 {
         return None;
     }
-    let slice = Ty::new_slice(tcx, element);
+    let mut view = None;
     for clause in tcx.param_env(target).caller_bounds() {
         let bound = clause.as_trait_clause()?.skip_binder();
-        if !tcx.is_lang_item(bound.def_id(), crate::LangItem::Sized)
-            && !(tcx.is_diagnostic_item(sym::AsRef, bound.def_id())
-                && bound.trait_ref.args.type_at(1) == slice)
+        if tcx.is_lang_item(bound.def_id(), crate::LangItem::Sized) {
+            continue;
+        }
+        if !tcx.is_diagnostic_item(sym::AsRef, bound.def_id())
+            || !matches!(bound.trait_ref.args.type_at(0).kind(), ty::Param(_))
         {
             return None;
         }
+        let candidate = bound.trait_ref.args.type_at(1);
+        if candidate.has_non_region_param() {
+            return None;
+        }
+        if view.is_some_and(|view| view != candidate) {
+            return None;
+        }
+        view = Some(candidate);
+    }
+    let view = view?;
+    let viewable = match *view.kind() {
+        ty::Str => true,
+        ty::Slice(element) => element.is_primitive() && !wide_int(element),
+        _ => false,
+    };
+    if !viewable {
+        return None;
+    }
+    // Shared references around a transparent standard container erase to the
+    // same value in Blood. Cow has a different representation, but its
+    // supported read conversion is inserted at the rewritten call boundary.
+    // User implementors stay on the conservative witness path: even when
+    // their AsRef result has the same type, their representation is not the
+    // target view.
+    let mut source = actual;
+    while let ty::Ref(_, inner, hir::Mutability::Not) = source.kind() {
+        source = *inner;
+    }
+    let transparent = match *view.kind() {
+        ty::Str => {
+            source.is_str()
+                || cow_str(tcx, source)
+                || source
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
+                || matches!(source.kind(), ty::Adt(def, args)
+                    if def.is_box() && args.type_at(0).is_str())
+        }
+        ty::Slice(element) => match *source.kind() {
+            ty::Slice(source_element) => source_element == element,
+            ty::Array(source_element, _) => source_element == element,
+            ty::Adt(def, args)
+                if tcx.is_diagnostic_item(sym::Vec, def.did()) && args.len() >= 1 =>
+            {
+                args.type_at(0) == element
+            }
+            ty::Adt(def, args) if def.is_box() => {
+                matches!(
+                    args.type_at(0).kind(),
+                    ty::Slice(source_element) if *source_element == element
+                )
+            }
+            _ => {
+                cow_byte_slice(tcx, source)
+                    && matches!(
+                        view.kind(),
+                        ty::Slice(element)
+                            if matches!(element.kind(), ty::Uint(ty::UintTy::U8))
+                    )
+            }
+        },
+        _ => false,
+    };
+    if !transparent {
+        return None;
     }
     let sig = tcx
         .fn_sig(target)
@@ -295,7 +361,7 @@ pub fn array_as_ref<'tcx>(
         tcx: TyCtxt<'tcx>,
         check: &'tcx ty::TypeckResults<'tcx>,
         binding: hir::HirId,
-        slice: Ty<'tcx>,
+        view: Ty<'tcx>,
         found: bool,
         valid: bool,
     }
@@ -309,7 +375,7 @@ pub fn array_as_ref<'tcx>(
                     .tcx
                     .trait_of_assoc(method)
                     .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::AsRef, tr))
-                && self.check.expr_ty(expr).peel_refs() == self.slice
+                && self.check.expr_ty(expr).peel_refs() == self.view
             {
                 self.found = true;
                 return;
@@ -331,7 +397,7 @@ pub fn array_as_ref<'tcx>(
         tcx,
         check: tcx.typeck_body(body.id()),
         binding,
-        slice,
+        view,
         found: false,
         valid: true,
     };
@@ -339,7 +405,7 @@ pub fn array_as_ref<'tcx>(
     if !uses.valid || !uses.found {
         return None;
     }
-    let view = Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, slice);
+    let view = Ty::new_imm_ref(tcx, tcx.lifetimes.re_erased, view);
     Some(tcx.mk_args(&[view.into()]))
 }
 
