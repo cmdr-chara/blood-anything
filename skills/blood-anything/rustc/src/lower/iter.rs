@@ -1153,6 +1153,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         steps.insert(0, format!("let {}: u64 = {index}", positional.token));
     }
 
+    fn active_positional(
+        &mut self,
+        source: &str,
+        steps: &mut Vec<String>,
+    ) -> Option<PipelinePosition> {
+        let positional = self.pipeline_positions.get(source).cloned();
+        self.seal_positions(source, steps);
+        positional
+    }
+
     fn position_len(
         &mut self,
         source: String,
@@ -4889,10 +4899,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         }
         if let E::MethodCall(zip, left, [right], _) = zip_source.kind
             && zip.ident.name.as_str() == "zip"
-            && self
-                .check
-                .type_dependent_def_id(zip_source.hir_id)
-                .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
+            && self.iterator_method(zip_source, "zip")
             && let PatKind::Tuple([first, second], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
         {
@@ -4943,15 +4950,14 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 let mut other_steps = Vec::new();
                 let (other_source, indexable) =
                     self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
-                self.seal_positions(&other_source, &mut other_steps);
-                let positional_other = !other_steps.is_empty() && other_source.starts_with("0..");
-                if !(indexable || positional_other)
-                    || (!other_steps.is_empty() && !positional_other)
+                let positional_other = self.active_positional(&other_source, &mut other_steps);
+                if !(indexable || positional_other.is_some())
+                    || (!other_steps.is_empty() && positional_other.is_none())
                 {
                     return Err("zip iterable".into());
                 }
                 steps.extend(other_steps);
-                let other_value = if positional_other {
+                let other_value = if positional_other.is_some() {
                     item.clone()
                 } else {
                     format!("{other_source}[{binder}]")
@@ -4974,9 +4980,8 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 setup.push(format!(
                     "let {chunk_len}: u64 = {source_place}.len() / {width}"
                 ));
-                let other_len = other_source
-                    .strip_prefix("0..")
-                    .map(str::to_string)
+                let other_len = positional_other
+                    .map(|positional| positional.len)
                     .unwrap_or_else(|| format!("{other_source}.len()"));
                 if let Some(limit) = zip_take {
                     let limit = self.expr(limit)?;
@@ -4991,13 +4996,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 return Ok(block(&setup));
             }
         }
-        if let E::MethodCall(zip, left, [right], _) = source.kind
+        if let E::MethodCall(zip, left, [right], _) = zip_source.kind
             && zip.ident.name.as_str() == "zip"
-            && [source, left].iter().all(|x| {
-                self.check
-                    .type_dependent_def_id(x.hir_id)
-                    .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
-            })
+            && self.iterator_method(zip_source, "zip")
             && let PatKind::Tuple([first, second], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
         {
@@ -5011,7 +5012,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     && self
                         .check
                         .type_dependent_def_id(expr.hir_id)
-                        .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
+                        .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
                 {
                     return Some(place);
                 }
@@ -5043,15 +5044,14 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         let mut other_steps = Vec::new();
                         let (other_source, indexable) =
                             self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
-                        self.seal_positions(&other_source, &mut other_steps);
-                        let positional_other = !other_steps.is_empty() && other_source.starts_with("0..");
-                        if !(indexable || positional_other)
-                            || (!other_steps.is_empty() && !positional_other)
+                        let positional_other = self.active_positional(&other_source, &mut other_steps);
+                        if !(indexable || positional_other.is_some())
+                            || (!other_steps.is_empty() && positional_other.is_none())
                         {
                             return Err("zip iterable".into());
                         }
                         steps.extend(other_steps);
-                        let other_value = if positional_other {
+                        let other_value = if positional_other.is_some() {
                             item.clone()
                         } else {
                             format!("{other_source}[{binder}]")
@@ -5060,11 +5060,18 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         self.bind_pattern(other_pat, &other_value, &mut steps)?;
                         steps.push(self.expr(some.body)?);
                         let len = self.unique_local(format!("baZipLen{}", source.hir_id.local_id.as_u32()));
-                        let other_len = other_source
-                            .strip_prefix("0..")
-                            .map(str::to_string)
+                        let other_len = positional_other
+                            .map(|positional| positional.len)
                             .unwrap_or_else(|| format!("{other_source}.len()"));
-                        setup.push(format!("let {len} = if {place}.len() < {other_len} {{ {place}.len() }} else {{ {other_len} }}"));
+                        if let Some(limit) = zip_take {
+                            let limit = self.expr(limit)?;
+                            setup.push(format!(
+                                "let {len} = if {place}.len() < {other_len} {{ {place}.len() }} else {{ {other_len} }}"
+                            ));
+                            setup.push(format!("if {limit} < {len} {{ {len} = {limit} }}"));
+                        } else {
+                            setup.push(format!("let {len} = if {place}.len() < {other_len} {{ {place}.len() }} else {{ {other_len} }}"));
+                        }
                         setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
                         return Ok(block(&setup));
                     }
@@ -5075,11 +5082,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && zip.ident.name.as_str() == "zip"
             && let E::MethodCall(iter, place, [], _) = left.kind
             && iter.ident.name.as_str() == "iter_mut"
-            && [source, left].iter().all(|x| {
-                self.check
-                    .type_dependent_def_id(x.hir_id)
-                    .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
-            })
+            && self.iterator_method(source, "zip")
+            && self
+                .check
+                .type_dependent_def_id(left.hir_id)
+                .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
             && let ty = self.check.expr_ty(place).peel_refs()
             && (ty.is_array() || ty.is_slice())
             && let PatKind::Tuple([target, value], dots) = field.pat.kind

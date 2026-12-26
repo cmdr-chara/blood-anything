@@ -209,6 +209,86 @@ test "static float methods direct bodies" {
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
             self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
 
+
+    def test_qualified_float_nan_bits_and_signed_zeroes(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            probe = root / "probe.rs"
+            probe.write_text(
+                r"""
+pub fn edge_bits() -> [u64; 10] {
+    let nan32 = f32::from_bits(0x7fc00001);
+    let nan64 = f64::from_bits(0x7ff8000000000001);
+    [
+        f32::sqrt(-0.0f32).to_bits() as u64,
+        f32::powf(-0.0f32, 3.0).to_bits() as u64,
+        f32::powi(-0.0f32, 3).to_bits() as u64,
+        f32::trunc(-0.5f32).to_bits() as u64,
+        f32::floor(nan32).to_bits() as u64,
+        f32::sqrt(nan32).to_bits() as u64,
+        f64::sqrt(-0.0f64).to_bits(),
+        f64::powf(-0.0f64, 3.0).to_bits(),
+        f64::floor(nan64).to_bits(),
+        f64::powi(-0.0f64, 3).to_bits(),
+    ]
+}
+"""
+            )
+            runner = root / "runner.rs"
+            runner.write_text(
+                """include!("probe.rs");
+fn main() { println!("{:?}", edge_bits()); }
+"""
+            )
+            compile_run = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", str(runner), "-o", str(root / "runner")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(compile_run.returncode, 0, compile_run.stdout + compile_run.stderr)
+            run = subprocess.run([str(root / "runner")], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            values = [
+                part.strip() + "u64"
+                for part in run.stdout.strip().strip("[]").split(",")
+            ]
+            self.assertEqual(len(values), 10)
+
+            port = root / "port"
+            result = subprocess.run([*CLI, probe, port], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["edge_bits"]["todo"])
+            (port / "edge_bits_oracle.blood").write_text(
+                """namespace baport
+
+test "qualified float nan bits and signed zeroes" {
+    assert edge_bits() == [%s]
+}
+"""
+                % ", ".join(values)
+            )
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(
+                ["blood", "--db", str(root / "edge-check-db"), "check", "--json", "--all-errors"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "--db", str(root / "edge-test-db"), "test", "--engine", "native", "edge_bits_oracle.blood"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
+
     def test_unproven_static_float_operation_stays_todo(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
