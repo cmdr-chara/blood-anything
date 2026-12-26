@@ -304,11 +304,42 @@ test "generic in-place reversal" {
 """)
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_owned_temporary(self):
+        port, _ = self.translate("""
+pub struct Block { pub children: Vec<Block>, pub title: String }
+pub fn parse(i: u32) -> Block {
+    let mut children = vec![Block { children: vec![], title: "one".to_string() }];
+    if i > 0 { children.push(Block { children: vec![], title: "twice".to_string() }); }
+    Block { children, title: "root".to_string() }
+}
+pub fn child(i: u32) -> u32 {
+    let mut order = 0u32;
+    let mut b = parse({ order += 1; i }).children.remove({ order *= 2; (i % 2) as usize });
+    b.children.push(parse(0));
+    b.title.len() as u32 + b.children.len() as u32 + order * 10
+}
+pub fn removed(i: usize) -> Block { parse(0).children.remove(i) }
+pub fn inserted(i: usize) { vec![parse(0)].insert(i, parse(1)); }
+""", "child")
+        (port / "temporary.blood").write_text("""namespace baport
+test "owned result" {
+    let b = removed(0)
+    assert b.title == "one"
+    inserted(1)
+}
+test "outside the field" {
+    let b = removed(1)
+}
+test "outside the temporary" {
+    inserted(2)
+}
+""")
+        self.check_bounds(port)
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
-pub fn make() -> Row { Row { data: vec![3] } }
-pub fn temporary() -> u32 { make().data.remove(0) }
+pub fn computed(r: &mut Row) -> u32 { std::hint::black_box(r).data.remove(0) }
 pub struct Guard(u32);
 impl Drop for Guard { fn drop(&mut self) { panic!() } }
 pub fn drop_truncate(v: &mut Vec<Guard>) { Vec::truncate(v, 0); }
@@ -332,7 +363,7 @@ pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
-        self.assertIn("vector edit receiver", todos["temporary"])
+        self.assertIn("vector edit receiver", todos["computed"])
         self.assertIn("Guard", todos["drop_truncate"])
         self.assertIn("append requires owned data", todos["append_views"])
         self.assertIn("vector edit", todos["borrowed"])
