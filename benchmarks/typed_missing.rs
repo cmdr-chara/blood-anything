@@ -1827,6 +1827,34 @@ pub fn imageproc() {
         println!("    assert distance<i32>(dip{case}, diq{case}).to_bits() == {}", point_distance_original::distance(op, oq).to_bits());
     }
     println!("}}");
+    println!("test \"line distance and recursive polygon approximation\" {{");
+    {
+        use point_distance_original::{Line, Point};
+        let line = Line::from_points(Point::new(1.0, 2.0), Point::new(4.0, 6.0));
+        println!("    let line = point__Line_from_points(Point<f64> {{ x: 1.0, y: 2.0 }}, Point<f64> {{ x: 4.0, y: 6.0 }})");
+        for (x, y) in [(1.0, 2.0), (-3.0, 9.0), (13.0, 0.0)] {
+            let bits = line.distance_from_point(Point::new(x, y)).to_bits();
+            println!("    assert point__Line_distance_from_point(line, Point<f64> {{ x: {x:?}, y: {y:?} }}).to_bits() == {bits}u64");
+        }
+    }
+    for (case, (points, epsilon, closed)) in [
+        (vec![(0, 0), (2, 2), (4, 0)], 2.0, false),
+        (vec![(-1, 0), (0, 5), (1, 0), (2, 5), (3, 0)], 0.25, false),
+        (vec![(0, 0), (1, 2), (2, 4), (3, 0)], 0.5, true),
+        (vec![(0, 0), (1, 1), (0, 0)], 1.0, true),
+    ].into_iter().enumerate() {
+        let curve: Vec<_> = points.iter().map(|&(x, y)| imageproc::point::Point::new(x, y)).collect();
+        let expected = imageproc::geometry::approximate_polygon_dp(&curve, epsilon, closed);
+        let values = points.iter().map(|(x, y)| format!("Point<i32> {{ x: {x}, y: {y} }}"))
+            .collect::<Vec<_>>().join(", ");
+        println!("    let curve{case}: Vec<Point<i32>> = [{values}]");
+        println!("    let result{case} = approximate_polygon_dp<i32>(curve{case}, {epsilon:?}f64, {closed})");
+        println!("    assert result{case}.len() == {}", expected.len());
+        for (i, p) in expected.iter().enumerate() {
+            println!("    assert result{case}[{i}].x == {} && result{case}[{i}].y == {}", p.x, p.y);
+        }
+    }
+    println!("}}");
     println!("test \"arc length and contour area\" {{");
     for (case, points) in [
         vec![],

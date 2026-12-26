@@ -5208,6 +5208,25 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         valid && inserts > 0
     }
 
+    fn zip_length(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        left_len: &str,
+        right_len: &str,
+        take: Option<&'tcx Expr<'tcx>>,
+        setup: &mut Vec<String>,
+    ) -> Code {
+        let len = self.unique_local(format!("baZipLen{}", source.hir_id.local_id.as_u32()));
+        setup.push(format!(
+            "let {len} = if {left_len} < {right_len} {{ {left_len} }} else {{ {right_len} }}"
+        ));
+        if let Some(limit) = take {
+            let limit = self.expr(limit)?;
+            setup.push(format!("if {limit} < {len} {{ {len} = {limit} }}"));
+        }
+        Ok(len)
+    }
+
     pub(super) fn for_loop(
         &mut self,
         head: &'tcx Expr<'tcx>,
@@ -5726,7 +5745,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && self.tcx.crate_name(id.krate).as_str() == "core"
             && let ty::Slice(item) = self.check.expr_ty(source).peel_refs().kind()
             && let ty::Array(elem, len) = item.kind()
-            && (elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char())
+            && !wide_int(*elem)
+            && (elem.is_numeric()
+                || elem.is_bool()
+                || elem.is_char()
+                || self.closed_copy(*elem))
             && let Some(count) = crate::types::array_len(self.tcx, *len)
             && count <= 64
         {
@@ -5787,7 +5810,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && self.tcx.crate_name(id.krate).as_str() == "core"
             && let ty::Slice(item) = self.check.expr_ty(field_expr).peel_refs().kind()
             && let ty::Array(elem, len) = item.kind()
-            && (elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char())
+            && !wide_int(*elem)
+            && (elem.is_numeric()
+                || elem.is_bool()
+                || elem.is_char()
+                || self.closed_copy(*elem))
             && let Some(count) = crate::types::array_len(self.tcx, *len)
             && count <= 64
         {
@@ -6073,22 +6100,15 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 steps.push(lowered?);
                 let chunk_len =
                     self.unique_local(format!("baZipChunksLen{}", source.hir_id.local_id.as_u32()));
-                let len = self.unique_local(format!("baZipLen{}", source.hir_id.local_id.as_u32()));
                 setup.push(format!(
                     "let {chunk_len}: u64 = {source_place}.len() / {width}"
                 ));
                 let other_len = positional_other
                     .map(|positional| positional.len)
                     .unwrap_or_else(|| format!("{other_source}.len()"));
-                if let Some(limit) = zip_take {
-                    let limit = self.expr(limit)?;
-                    setup.push(format!(
-                        "let {len} = if {chunk_len} < {other_len} {{ {chunk_len} }} else {{ {other_len} }}"
-                    ));
-                    setup.push(format!("if {limit} < {len} {{ {len} = {limit} }}"));
-                } else {
-                    setup.push(format!("let {len} = if {chunk_len} < {other_len} {{ {chunk_len} }} else {{ {other_len} }}"));
-                }
+                let len = self.zip_length(
+                    source, &chunk_len, &other_len, zip_take, &mut setup,
+                )?;
                 setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
                 return Ok(block(&setup));
             }
@@ -6099,7 +6119,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && let PatKind::Tuple([first, second], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
         {
-            // Exactly one side may be a mutable slice iterator. Whether it is
+            // Either side may be a mutable slice iterator. Whether it is
             // written as iter_mut() or as the mutable slice itself, Rust has
             // already proven its elements disjoint; lower them as direct
             // places instead of materializing the iterator.
@@ -6122,7 +6142,39 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             };
             let left_mutable = mutable_place(left);
             let right_mutable = mutable_place(right);
-            if left_mutable.is_some() != right_mutable.is_some() {
+            if let (Some(left_place_expr), Some(right_place_expr)) = (left_mutable, right_mutable) {
+                // Rust has already proven the two mutable iterators disjoint.
+                // Both are therefore exact as indexed write-through places;
+                // neither iterator has per-item effects to materialize.
+                if let PatKind::Binding(hir::BindingMode::NONE, left_key, _, None) = first.kind
+                    && let PatKind::Binding(hir::BindingMode::NONE, right_key, _, None) = second.kind
+                    && matches!(
+                        self.check.instantiate(self.check.node_type(first.hir_id)).kind(),
+                        ty::Ref(_, _, hir::Mutability::Mut)
+                    )
+                    && matches!(
+                        self.check.instantiate(self.check.node_type(second.hir_id)).kind(),
+                        ty::Ref(_, _, hir::Mutability::Mut)
+                    )
+                {
+                    let mut left_setup = Vec::new();
+                    let mut right_setup = Vec::new();
+                    if let Some(left_place) = self.exclusive_place(left_place_expr, &mut left_setup)?
+                        && let Some(right_place) = self.exclusive_place(right_place_expr, &mut right_setup)?
+                        && left_setup.is_empty()
+                        && right_setup.is_empty()
+                    {
+                        self.bindings.insert(left_key, format!("{left_place}[{binder}]"));
+                        self.bindings.insert(right_key, format!("{right_place}[{binder}]"));
+                        steps.push(self.labeled(head.hir_id, false, |this| this.expr(some.body))?);
+                        let len = self.zip_length(
+                            source, &format!("{left_place}.len()"), &format!("{right_place}.len()"), zip_take, &mut setup,
+                        )?;
+                        setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+                        return Ok(block(&setup));
+                    }
+                }
+            } else if left_mutable.is_some() != right_mutable.is_some() {
                 let mutable_left = left_mutable.is_some();
                 let place_expr = left_mutable.or(right_mutable).unwrap();
                 let mutable_pat = if mutable_left { first } else { second };
@@ -6156,19 +6208,12 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         self.bindings.insert(key, format!("{place}[{binder}]"));
                         self.bind_pattern(other_pat, &other_value, &mut steps)?;
                         steps.push(self.expr(some.body)?);
-                        let len = self.unique_local(format!("baZipLen{}", source.hir_id.local_id.as_u32()));
                         let other_len = positional_other
                             .map(|positional| positional.len)
                             .unwrap_or_else(|| format!("{other_source}.len()"));
-                        if let Some(limit) = zip_take {
-                            let limit = self.expr(limit)?;
-                            setup.push(format!(
-                                "let {len} = if {place}.len() < {other_len} {{ {place}.len() }} else {{ {other_len} }}"
-                            ));
-                            setup.push(format!("if {limit} < {len} {{ {len} = {limit} }}"));
-                        } else {
-                            setup.push(format!("let {len} = if {place}.len() < {other_len} {{ {place}.len() }} else {{ {other_len} }}"));
-                        }
+                        let len = self.zip_length(
+                            source, &format!("{place}.len()"), &other_len, zip_take, &mut setup,
+                        )?;
                         setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
                         return Ok(block(&setup));
                     }

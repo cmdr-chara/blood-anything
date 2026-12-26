@@ -8835,6 +8835,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(crate::lower::block(&lines))
     }
 
+    // `TrivialClone` is rustc's internal unsafe proof that cloning is a
+    // bitwise copy. The standard library specializes slice filling on that
+    // exact proof; consulting trait selection here preserves the same
+    // distinction without relying on a crate or type name.
+    fn trivial_clone(&self, value: Ty<'tcx>) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let tcx = self.tcx;
+        let Some(trivial_clone) = tcx.lang_items().get(LangItem::TrivialClone) else {
+            return false;
+        };
+        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let obligation = Obligation::new(
+            tcx,
+            ObligationCause::dummy(),
+            tcx.param_env(self.id),
+            ty::TraitRef::new(tcx, trivial_clone, [ty::GenericArg::from(value)]),
+        );
+        infcx.predicate_must_hold_modulo_regions(&obligation)
+    }
+
     // The tail expression of the enclosing body block, with compiler
     // wrappers peeled: only there a Result value is the return value.
     pub(super) fn is_body_tail(&self, e: &'tcx Expr<'tcx>) -> bool {
@@ -12254,6 +12278,68 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("({text}[0..{at}].clone(), {text}[{at}..].clone())"),
             ]));
         }
+        // Copy backwards when the destination starts to the right. Even
+        // for overlapping spans, each read precedes the write to that slot.
+        if name == "copy_within"
+            && let [range, dest] = args
+            && self.inherent_slice_method(id, &["copy_within"])
+        {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            let elem = match receiver_ty.kind() {
+                ty::Slice(elem) | ty::Array(elem, _) => Some(*elem),
+                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                    Some(params.type_at(0))
+                }
+                _ => None,
+            };
+            let Some(elem) = elem else {
+                return Err("copy_within receiver".into());
+            };
+            if !self.closed_copy(elem) {
+                return Err("copy_within element".into());
+            }
+            let range_ty = self.check.expr_ty(range).peel_refs();
+            if !self.program.types.integer_range(range_ty)
+                || !matches!(range_ty.kind(), ty::Adt(_, range_args) if range_args.type_at(0) == tcx.types.usize)
+                || self.check.expr_ty(dest).peel_refs() != tcx.types.usize
+            {
+                return Err("copy_within range".into());
+            }
+            let mut lines = Vec::new();
+            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                return Err("copy_within of a non-place".into());
+            };
+            let suffix = e.hir_id.local_id.as_u32();
+            let source = self.unique_local(format!("baCopyWithinRange{suffix}"));
+            let target = self.unique_local(format!("baCopyWithinDest{suffix}"));
+            let len = self.unique_local(format!("baCopyWithinLen{suffix}"));
+            let count = self.unique_local(format!("baCopyWithinCount{suffix}"));
+            let at = self.unique_local(format!("baCopyWithinAt{suffix}"));
+            lines.push(format!("let {source}: (u64, u64) = {}", self.expr(range)?));
+            lines.push(format!("let {target}: u64 = {}", self.expr(dest)?));
+            lines.push(format!("let {len}: u64 = {place}.len()"));
+            lines.push(format!("assert {source}.0 <= {source}.1"));
+            lines.push(format!("assert {source}.1 <= {len}"));
+            lines.push(format!("let {count}: u64 = {source}.1 - {source}.0"));
+            lines.push(format!("assert {target} <= {len} - {count}"));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "if {target} <= {source}.0 {{
+    while {at} < {count} {{
+        {place}[{target} + {at}] = {place}[{source}.0 + {at}]
+        {at} = {at} + 1
+    }}
+}} else {{
+    {at} = {count}
+    while {at} > 0 {{
+        {at} = {at} - 1
+        {place}[{target} + {at}] = {place}[{source}.0 + {at}]
+    }}
+}}"
+            ));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
         // copy_from_slice: exact length check then elementwise copy. Both
         // sides panic on a length mismatch before writing anything.
         if name == "copy_from_slice"
@@ -12425,7 +12511,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 _ => return Err("fill receiver".into()),
             };
-            if !elem.is_numeric() && !elem.is_bool() && !elem.is_char() || wide_int(elem) {
+            let scalar = elem.is_numeric() && !wide_int(elem) || elem.is_bool() || elem.is_char();
+            if !scalar && !(self.trivial_clone(elem) && self.closed_copy(elem)) {
                 return Err("fill of a non-scalar element".into());
             }
             let mut lines = Vec::new();
