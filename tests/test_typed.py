@@ -2280,7 +2280,7 @@ fn owned(data: &mut Vec<String>) -> String { data.remove(0) }
         port = self.root / "port"
         report, items = self.translate(source, port, "--verify", "--edges")
         self.assertEqual(report["verified_samples"], 64)
-        self.assertIn("vector edit", items["owned"]["todo"])
+        self.assertIsNone(items["owned"]["todo"])
         (port / "edits_test.blood").write_text("""namespace baport
 test "valid" { assert remove(1) == 2 && insert(2) == 3 }
 test "missing" { let ignored = remove(2) }

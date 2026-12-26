@@ -76,16 +76,55 @@ test "insert past length" {
         self.assertIn("passed=1 failed=2", output, output)
         self.assertIn("assertion_failed", output, output)
 
+    def test_owned_elements(self):
+        port, _ = self.translate("""
+pub struct Entry { pub tag: String, pub values: Vec<u32> }
+pub struct Store { pub entries: Vec<Entry> }
+pub fn take_text(v: &mut Vec<String>, n: usize) -> String { v.remove(n) }
+pub fn put_text(v: &mut Vec<String>, n: usize, s: String) { v.insert(n, s); }
+pub fn transfer(a: &mut Store, b: &mut Store, n: usize) {
+    let mut owned = a.entries.remove(n);
+    owned.values.push(8);
+    b.entries.insert(b.entries.len(), owned);
+}
+pub fn owned(seed: u32) -> u32 {
+    let mut a = Store { entries: vec![
+        Entry { tag: "ab".to_string(), values: vec![3] },
+        Entry { tag: "xyz".to_string(), values: vec![5] }] };
+    let mut b = Store { entries: Vec::new() };
+    transfer(&mut a, &mut b, (seed % 2) as usize);
+    let mut strings = vec!["alpha".to_string(), "beta".to_string()];
+    let mut text = take_text(&mut strings, (seed % 2) as usize);
+    text.push('x');
+    put_text(&mut strings, 1, text);
+    a.entries[0].values[0] * 100000 + b.entries[0].values[0] * 10000
+        + b.entries[0].values[1] * 1000 + b.entries[0].tag.len() as u32 * 100
+        + strings[0].len() as u32 * 10 + strings[1].len() as u32
+}
+""", "owned")
+        (port / "owned.blood").write_text("""namespace baport
+test "removed text moves back into a different position" {
+    let names: Vec<str> = ["one", "two", "three"]
+    let name = take_text(mut names, 1)
+    put_text(mut names, 0, name)
+    assert names.len() == 3
+    assert names[0] == "two" && names[1] == "one" && names[2] == "three"
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
 pub fn make() -> Row { Row { data: vec![3] } }
 pub fn temporary() -> u32 { make().data.remove(0) }
+pub fn cell(v: &mut Vec<std::cell::Cell<u32>>) { v.remove(0); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
         self.assertIn("vector edit receiver", todos["temporary"])
         self.assertIn("vector edit", todos["borrowed"])
+        self.assertIn("vector edit", todos["cell"])
         self.assertIn("VecDeque", todos["deque"])
 
 
