@@ -90,6 +90,76 @@ pub fn probe(x: u32) -> u32 {
             "LuaBindingSet_as_any": "escaping borrow",
         })
 
+    def test_non_copy_places_and_typed_temporaries(self):
+        items = self.translate(r"""
+use std::any::Any;
+struct Payload(Vec<u32>);
+type Alias = Payload;
+struct Other(Vec<u32>);
+pub fn probe(n: u32) -> u32 {
+    let mut calls = 0u32;
+    let mut obj = Payload(vec![n % 64]);
+    let alias = &obj;
+    let hit = (alias as &dyn Any).downcast_ref::<Alias>().is_some();
+    let miss = ({ calls += 1; alias } as &dyn Any).downcast_ref::<Other>().is_some();
+    obj.0.push(7);
+    let empty = (&Vec::<Payload>::new() as &dyn Any).downcast_ref::<Vec<Alias>>().is_some();
+    let temp = (&{ calls = calls * 10 + 2; Vec::<Alias>::new() } as &dyn Any)
+        .downcast_ref::<Vec<Other>>().is_some();
+    obj.0[0] + obj.0[1] + 1000 * calls + hit as u32 + 2 * miss as u32
+        + 4 * empty as u32 + 8 * temp as u32
+}
+""", verify=True)
+        self.assertIsNone(items["probe"])
+
+    def test_reject_deref_hidden_by_alias_or_callback(self):
+        # A direct Blood field access would read Outer.field0 (100),
+        # while Rust follows two Deref calls and reads Inner.0 (1).
+        items = self.translate(r"""
+use std::any::Any;
+use std::ops::Deref;
+#[derive(Clone, Copy)] struct A(u32);
+type Alias = A;
+struct Inner(A);
+struct Mid { inner: Inner }
+struct Outer { field0: A, mid: Mid }
+impl Deref for Mid {
+    type Target = Inner;
+    fn deref(&self) -> &Inner { assert!(self.inner.0.0 > 0); &self.inner }
+}
+impl Deref for Outer {
+    type Target = Mid;
+    fn deref(&self) -> &Mid { &self.mid }
+}
+pub fn aliases() -> Option<A> {
+    let outer = Outer { field0: A(100), mid: Mid { inner: Inner(A(1)) } };
+    let a = &outer.0;
+    let b = a;
+    (b as &dyn Any).downcast_ref::<Alias>().copied()
+}
+pub fn coerced(outer: &Outer) -> bool {
+    let inner: &Inner = outer;
+    (&inner.0 as &dyn Any).is::<Alias>()
+}
+pub fn pattern(outer: &Outer) -> bool {
+    let (a, _) = (&outer.0, 2);
+    (a as &dyn Any).downcast_ref::<Alias>().is_some()
+}
+pub fn rebind(outer: &Outer, flag: bool) -> bool {
+    let mut a = outer.field0;
+    if flag { a = outer.0; }
+    (&a as &dyn Any).is::<Alias>()
+}
+pub fn callback(outer: &Outer) -> Option<A> {
+    (&Some(1u32).map(|_| outer.0).unwrap() as &dyn Any).downcast_ref::<Alias>().copied()
+}
+pub fn argument(outer: &Outer) -> bool {
+    Some(outer.0).map(|a| (&a as &dyn Any).is::<Alias>()).unwrap_or(false)
+}
+""")
+        for name in ["aliases", "coerced", "pattern", "rebind", "callback", "argument"]:
+            self.assertEqual(items[name], "Any projection through custom dereference", name)
+
     def test_reject_unproven_identity_and_escaping_views(self):
         items = self.translate(r"""
 use std::any::Any;
