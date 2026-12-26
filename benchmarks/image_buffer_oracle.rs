@@ -14,6 +14,7 @@ impl std::ops::Deref for ProbeContainer {
 }
 
 #[derive(Clone, Copy)]
+#[repr(transparent)]
 struct ProbePixel([u8; 1]);
 
 impl Pixel for ProbePixel {

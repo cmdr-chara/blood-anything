@@ -50,8 +50,9 @@ pub(super) fn transparent_array<'tcx>(
 
 impl<'a, 'tcx> Lower<'a, 'tcx> {
     // Recognize `*(slice.as_ptr() as *const Wrapper)` by its memory
-    // operation, not by any enclosing function. The cast target and the
-    // transparent field layout carry the semantics.
+    // operation, not by any enclosing function. The inherent slice method,
+    // both raw-pointer mutabilities and the transparent field layout carry
+    // the semantics.
     fn transparent_slice_cast(
         &self,
         cast: &'tcx Expr<'tcx>,
@@ -59,9 +60,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let E::Cast(inner, _) = cast.kind else {
             return None;
         };
-        let ty::RawPtr(pointee, _) = self.check.expr_ty(cast).kind() else {
+        let ty::RawPtr(pointee, cast_mutability) = self.check.expr_ty(cast).kind() else {
             return None;
         };
+        if cast_mutability.is_mut() {
+            return None;
+        }
         let layout = transparent_array(self.tcx, *pointee)?;
         let mut cursor = inner;
         while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
@@ -71,10 +75,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return None;
         };
         let method = self.check.type_dependent_def_id(cursor.hir_id)?;
-        // A mutable cast is not an immutable snapshot when writes through it
-        // must reach the original lane. Only the shared-pointer cast is the
-        // fixed-width copy represented here.
+        // Only the inherent shared slice pointer is an immutable snapshot:
+        // another as_ptr method, a mutable raw pointer, or a different pointee
+        // can carry writes or unrelated memory rather than the array field.
         if self.tcx.item_name(method).as_str() != "as_ptr" {
+            return None;
+        }
+        let Some(imp) = self.tcx.impl_of_assoc(method) else {
+            return None;
+        };
+        if self.tcx.impl_opt_trait_ref(imp).is_some() {
+            return None;
+        }
+        let impl_self = self
+            .tcx
+            .type_of(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        if !impl_self.is_slice() {
+            return None;
+        }
+        let ty::RawPtr(pointed_element, pointer_mutability) = self.check.expr_ty(cursor).kind()
+        else {
+            return None;
+        };
+        if pointer_mutability.is_mut() || *pointed_element != layout.element {
             return None;
         }
         let ty::Slice(element) = self.check.expr_ty(receiver).peel_refs().kind() else {

@@ -7704,13 +7704,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let code = self.expr(e)?;
         let adjusted_ty = self.check.expr_ty_adjusted(e);
-        let shared_slice = matches!(
-            adjusted_ty.kind(),
-            ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()
-        );
-        if (self.program.types.snapshot_ref(adjusted_ty) && !shared_slice)
-            || self.needs_text_copy(e)
-        {
+        if self.program.types.snapshot_ref(adjusted_ty) || self.needs_text_copy(e) {
             return Ok(format!("({code}).clone()"));
         }
         let ty = self.check.expr_ty(e);
