@@ -220,6 +220,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             if self.tcx.trait_of_assoc(id).is_none() {
                 return ConstantExpr::new(self.tcx, id, args)?.render(self);
             }
+            if let ty::Adt(..) = args.type_at(0).kind()
+                && let ty::Adt(..) = self.check.expr_ty(expr).kind()
+            {
+                return self.record_constant(id, args, self.check.expr_ty(expr));
+            }
             return self.constant_operation(id, args);
         }
         // Preserve the concrete type arguments of e.g. Wrapper::<u16>::TABLE.
@@ -243,6 +248,64 @@ impl<'tcx> Lower<'_, 'tcx> {
             .const_eval_resolve(ty::TypingEnv::fully_monomorphized(), constant, expr.span)
             .map_err(|_| format!("unevaluated constant {}", self.tcx.def_path_str(id)))?;
         self.render_constant(ty, value)
+    }
+
+    // A generic record has no concrete layout for CTFE. Use the initializer
+    // selected by rustc only when every field is an integer literal, so no
+    // computation or dispatch depends on the caller's generic arguments.
+    fn record_constant(&self, id: DefId, args: ty::GenericArgsRef<'tcx>, ty: Ty<'tcx>) -> Code {
+        let unsupported = || format!("generic constant {}", self.tcx.def_path_str(id));
+        let tcx = self.tcx;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let def = ty.ty_adt_def().ok_or_else(unsupported)?;
+        if !def.is_struct() || ty.needs_drop(tcx, env) || !def.did().is_local() {
+            return Err(unsupported());
+        }
+        let instance = ty::Instance::try_resolve(tcx, env, id, args)
+            .ok()
+            .flatten()
+            .ok_or_else(unsupported)?;
+        let local = instance.def_id().as_local().ok_or_else(unsupported)?;
+        if tcx.impl_of_assoc(instance.def_id()).is_none() {
+            return Err(unsupported());
+        }
+        let check = Checked {
+            tcx,
+            raw: tcx.typeck(local),
+            args: Some(instance.args),
+        };
+        let expr = tcx.hir_body_owned_by(local).value;
+        let E::Struct(_, fields, hir::StructTailExpr::None) = expr.kind else {
+            return Err(unsupported());
+        };
+        if check.expr_ty(expr) != ty || fields.len() != def.non_enum_variant().fields.len() {
+            return Err(unsupported());
+        }
+        let mut entries = Vec::new();
+        for field in fields {
+            let E::Lit(lit) = field.expr.kind else {
+                return Err(unsupported());
+            };
+            let inner = check.expr_ty(field.expr);
+            if !matches!(lit.node, LitKind::Int(..))
+                || !inner.is_integral()
+                || wide_int(inner)
+                || !check.expr_adjustments(field.expr).is_empty()
+            {
+                return Err(unsupported());
+            }
+            entries.push(format!(
+                "{}: {}{}",
+                ident(field.ident),
+                literal(&lit)?,
+                self.ty(inner)?
+            ));
+        }
+        Ok(format!(
+            "{} {{ {} }}",
+            self.constructor_ty(ty)?,
+            entries.join(", ")
+        ))
     }
 
     pub(super) fn render_constant(&self, ty: Ty<'tcx>, value: ConstValue) -> Code {
