@@ -668,6 +668,11 @@ cp benchmarks/typed_fmt.rs benchmarks/typed_libm.rs "$probe/src/"
   for f in ceil floor trunc; do
     cat "$probe/src/libm_generic_$f.rs"
   done
+  echo 'pub mod fma_original {'
+  echo 'use libm::support::*;'
+  awk '/^pub fn fma_round</ { emit=1 } /^#\[cfg\(test\)\]/ { exit } emit' "$math/fma.rs" |
+    sed 's/super::generic::scalbn/libm::generic::scalbn/'
+  echo '}'
   echo 'pub mod cbrt_original {'
   echo 'use libm::support::{cold_path, Float, FpResult, Round};'
   echo 'macro_rules! hf64 { ($s:literal) => {{ const X: f64 = libm::support::hf64($s); X }} }'
