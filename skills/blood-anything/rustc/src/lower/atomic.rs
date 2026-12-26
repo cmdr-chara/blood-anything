@@ -49,6 +49,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(key)
     }
 
+    fn atomic_initial_value(&self, key: DefId, ty: Ty<'tcx>) -> Result<u64, String> {
+        let env = ty::TypingEnv::fully_monomorphized();
+        let layout = self
+            .tcx
+            .layout_of(env.as_query_input(ty))
+            .map_err(|_| "atomic static layout".to_owned())?;
+        let word = self.tcx.data_layout.pointer_size();
+        if layout.size != word {
+            return Err("atomic static layout".into());
+        }
+        let allocation = self
+            .tcx
+            .eval_static_initializer(key)
+            .map_err(|_| "atomic static initializer".to_owned())?;
+        if allocation.inner().size() != word {
+            return Err("atomic static initializer width".into());
+        }
+        allocation
+            .inner()
+            .read_scalar(
+                &self.tcx,
+                rustc_middle::mir::interpret::alloc_range(rustc_abi::Size::ZERO, word),
+                false,
+            )
+            .ok()
+            .and_then(|scalar| scalar.to_target_usize(&self.tcx).discard_err())
+            .map(|value| value as u64)
+            .ok_or_else(|| "atomic static initializer value".into())
+    }
+
     // Classify by the resolved inherent method's type signature after proving
     // that the impl belongs to rustc's Atomic type. load/store/compare_exchange
     // are the only operations needed at this boundary. compare_exchange_weak has
@@ -92,6 +122,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         operands: &'tcx [Expr<'tcx>],
         site: hir::HirId,
     ) -> Result<Option<String>, String> {
+        let atomic_ty = self.check.expr_ty(receiver).peel_refs();
         let Some((_, args)) = self.atomic_adt(self.check.expr_ty(receiver)) else {
             return Ok(None);
         };
@@ -106,10 +137,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.unique_local(service.clone()) != service {
             return Err("atomic service name collision".into());
         }
+        let initial = self.atomic_initial_value(key, atomic_ty)?;
         self.program.types.witness_declarations.borrow_mut()
             .entry(service.clone())
             .or_insert_with(|| format!(
-                "// Host cell for rustc static {}\npub service {service} {{\n    fn load(order: std.sync.Ordering) -> u64;\n    fn store(value: u64, order: std.sync.Ordering);\n    fn compare_exchange(expected: u64, desired: u64, ok: std.sync.Ordering, fail_order: std.sync.Ordering) -> (u64, bool);\n}}",
+                "// Host cell for rustc static {}\npub service {service} default {service}Default {{\n    fn load(order: std.sync.Ordering) -> u64;\n    fn store(value: u64, order: std.sync.Ordering);\n    fn compare_exchange(expected: u64, desired: u64, ok: std.sync.Ordering, fail_order: std.sync.Ordering) -> (u64, bool);\n}}\n\n// Exact initializer of the rustc static. Hosts may wrap or replace this\n// layer, but replacing it changes the integration contract.\npub layer {service}Default: {service} {{\n    let state: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>({initial})\n    fn load(order: std.sync.Ordering) -> u64 {{ state.load(order) }}\n    fn store(value: u64, order: std.sync.Ordering) {{ state.store(value, order) }}\n    fn compare_exchange(expected: u64, desired: u64, ok: std.sync.Ordering, fail_order: std.sync.Ordering) -> (u64, bool) {{\n        state.compare_exchange(expected, desired, ok, fail_order)\n    }}\n}}",
                 self.tcx.def_path_str(key)
             ));
         self.effects.needs.insert(service.clone());
@@ -170,6 +202,7 @@ fn mir_spin_block<'tcx>(
     at: rustc_middle::mir::BasicBlock,
     depth: usize,
     path: &mut HashSet<rustc_middle::mir::BasicBlock>,
+    found: &mut bool,
 ) -> bool {
     if !path.insert(at) {
         return false;
@@ -184,7 +217,7 @@ fn mir_spin_block<'tcx>(
     let ok = match &data.terminator().kind {
         rustc_middle::mir::TerminatorKind::Return => true,
         rustc_middle::mir::TerminatorKind::Goto { target } => {
-            mir_spin_block(tcx, body, *target, depth, path)
+            mir_spin_block(tcx, body, *target, depth, path, found)
         }
         rustc_middle::mir::TerminatorKind::Call {
             func,
@@ -194,12 +227,16 @@ fn mir_spin_block<'tcx>(
         } if args.is_empty() => {
             let func_ty = func.ty(&body.local_decls, tcx);
             let valid = if let ty::FnDef(callee, _) = *func_ty.kind() {
-                foreign_spin_hint(tcx, callee)
-                    || (depth > 0 && mir_spin_hint_function(tcx, callee, depth - 1))
+                if foreign_spin_hint(tcx, callee) {
+                    *found = true;
+                    true
+                } else {
+                    depth > 0 && mir_spin_hint_function_seen(tcx, callee, depth - 1, found)
+                }
             } else {
                 false
             };
-            valid && mir_spin_block(tcx, body, *target, depth, path)
+            valid && mir_spin_block(tcx, body, *target, depth, path, found)
         }
         _ => false,
     };
@@ -207,7 +244,12 @@ fn mir_spin_block<'tcx>(
     ok
 }
 
-fn mir_spin_hint_function(tcx: TyCtxt<'_>, id: DefId, depth: usize) -> bool {
+fn mir_spin_hint_function_seen(
+    tcx: TyCtxt<'_>,
+    id: DefId,
+    depth: usize,
+    found: &mut bool,
+) -> bool {
     if depth == 0 || !tcx.is_mir_available(id) || tcx.is_foreign_item(id) {
         return false;
     }
@@ -232,7 +274,13 @@ fn mir_spin_hint_function(tcx: TyCtxt<'_>, id: DefId, depth: usize) -> bool {
         rustc_middle::mir::START_BLOCK,
         depth,
         &mut HashSet::new(),
+        found,
     )
+}
+
+fn mir_spin_hint_function(tcx: TyCtxt<'_>, id: DefId, depth: usize) -> bool {
+    let mut found = false;
+    mir_spin_hint_function_seen(tcx, id, depth, &mut found) && found
 }
 
 

@@ -27,6 +27,7 @@ pub fn load_with<T: Copy>(x: T) -> (Level, T) { (read_a(), x) }
 pub fn load_with_u32(x: u32) -> (Level, u32) { load_with(x) }
 pub fn cas_a(expected: usize, desired: usize) -> Result<usize, usize> { A.compare_exchange(expected, desired, Ordering::AcqRel, Ordering::Acquire) }
 pub fn weak_a(expected: usize, desired: usize) -> Result<usize, usize> { A.compare_exchange_weak(expected, desired, Ordering::AcqRel, Ordering::Acquire) }
+pub fn read_b() -> usize { B.load(Ordering::Relaxed) }
 pub fn separate() -> (usize, usize) { A.store(1, Ordering::Relaxed); B.store(2, Ordering::Relaxed); (A.load(Ordering::Relaxed), B.load(Ordering::Relaxed)) }
 pub fn cas_seen(expected: usize, desired: usize) -> (u64, bool) {
     match A.compare_exchange(expected, desired, Ordering::AcqRel, Ordering::Acquire) {
@@ -44,6 +45,7 @@ pub fn spin_once() { std::hint::spin_loop() }
 ORACLE = r'''
 fn main() {
     println!("    assert level_code(read_a()) == {}u64", level_code(read_a()));
+    println!("    assert read_b() == {}u64", read_b() as u64);
     let g = load_with::<u32>(7);
     println!("    let g = load_with<u32>(7u32)");
     println!("    assert level_code(g.0) == {}u64", level_code(g.0));
@@ -55,9 +57,11 @@ fn main() {
     store_a(Level::High);
     println!("    store_a(Level.High)");
     println!("    assert level_code(read_a()) == {}u64", level_code(read_a()));
+    println!("    assert read_b() == {}u64", read_b() as u64);
     unsafe { store_racy(Level::Low) };
     println!("    provide {{ std.Unsafe }} {{ store_racy(Level.Low) }}");
     println!("    assert level_code(read_a()) == {}u64", level_code(read_a()));
+    println!("    assert read_b() == {}u64", read_b() as u64);
     let sep = separate();
     println!("    let sep = separate()");
     println!("    assert sep.0 == {}u64", sep.0 as u64);
@@ -125,6 +129,10 @@ class AtomicStatics(unittest.TestCase):
         test = f'''
 namespace baport
 
+fn filter_code(x: Level) -> u64 {{
+    match x {{ .Off => 0u64, .Low => 1u64, .High => 5u64 }}
+}}
+
 layer AImpl: {service_a} {{
     let state: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
     fn load(order: std.sync.Ordering) -> u64 {{ state.load(order) }}
@@ -164,6 +172,15 @@ test "atomic statics oracle" {{
         }}
     }}
 }}
+
+test "default layers use rust initializers" {{
+    provide {{ {service_a}Default }} {{
+        provide {{ {service_b}Default }} {{
+            assert filter_code(read_a()) == 0u64
+            assert read_b() == 7u64
+        }}
+    }}
+}}
 '''
         (port / "atomic_test.blood").write_text(test)
         check_db = root / "check.db"
@@ -180,7 +197,30 @@ test "atomic statics oracle" {{
             ["blood", "test", "--db", str(test_db)], cwd=port, text=True, capture_output=True, env=env
         )
         self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-        self.assertIn("executed=1 passed=1", result.stdout + result.stderr)
+        self.assertIn("executed=2 passed=2", result.stdout + result.stderr)
+
+        negative = root / "negative-port"
+        shutil.copytree(port, negative)
+        bad_source = """
+namespace baport
+test \"missing unsafe capability\" {
+    provide { AImpl } {
+        store_racy(Level.Low)
+    }
+}
+"""
+        (negative / "bad_unsafe_test.blood").write_text(bad_source)
+        bad_db = root / "bad-check.db"
+        bad = subprocess.run(
+            ["blood", "check", "--json", "--all-errors", "--db", str(bad_db)],
+            cwd=negative, text=True, capture_output=True, env=env,
+        )
+        self.assertNotEqual(bad.returncode, 0)
+        bad_out = json.loads(bad.stdout)
+        self.assertTrue(
+            any("std.Unsafe" in diagnostic or "cannot provide" in diagnostic for diagnostic in bad_out["diagnostics"]),
+            bad_out["diagnostics"],
+        )
 
     def test_negative_shapes_are_rejected(self):
         source = r'''
@@ -194,6 +234,8 @@ pub fn wide(level: u64) { WIDE.store(level, Ordering::Relaxed) }
 pub fn small_transmute(x: u8) -> Small { unsafe { core::mem::transmute(x) } }
 #[repr(usize)] pub enum Data { A, B(u64) }
 pub fn data_transmute(x: u128) -> Data { unsafe { core::mem::transmute(x) } }
+fn empty() {}
+pub fn call_empty() { empty() }
 '''
         root, port, report = self.translate(source)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
@@ -204,5 +246,7 @@ pub fn data_transmute(x: u128) -> Data { unsafe { core::mem::transmute(x) } }
         self.assertIn("atomic payload width", todos["wide"])
         self.assertIn("enum transmute repr", todos["small_transmute"])
         self.assertTrue("enum transmute target" in todos["data_transmute"] or "intrinsics::transmute" in todos["data_transmute"], todos["data_transmute"])
+        self.assertIsNone(todos["call_empty"])
+        self.assertNotIn("pub service BaAtomicHint", (port / "port.blood").read_text())
         check = subprocess.run(["blood", "check"], cwd=port, text=True, capture_output=True)
         self.assertEqual(check.returncode, 0, check.stderr + check.stdout)
