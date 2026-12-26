@@ -4096,7 +4096,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 << (self.tcx().data_layout.pointer_size().bits() - 1))
                                 - 1;
                             lines.push(format!(
-                                "assert {receiver}.len() + {} <= {max}u64",
+                                "assert {} <= {max}u64 - {receiver}.len()",
                                 value.text
                             ));
                             lines.push(format!("baMbb = {}u32", next.as_u32()));

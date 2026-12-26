@@ -87,7 +87,14 @@ pub fn custom_reserve() -> usize {
 
 pub fn reserve_huge() {
     let mut out = String::new();
-    out.reserve(usize::MAX);
+    out.push('a');
+    out.reserve(isize::MAX as usize);
+}
+
+pub fn reserve_huge_effect(mark: &mut u8) {
+    let mut out = String::new();
+    out.push('a');
+    (*{ *mark += 1; &mut out }).reserve(isize::MAX as usize);
 }
 '''
 
@@ -140,17 +147,29 @@ class TypedStringReserveChars(unittest.TestCase):
             self.assertIn("effects|11|x", oracle_out)
             self.assertIn("custom|3", oracle_out)
 
+            huge_oracle = root / "huge_oracle.rs"
+            huge_oracle.write_text('fn huge() {\n    let mut out = String::new();\n    out.push(\'a\');\n    out.reserve(isize::MAX as usize);\n}\nfn huge_effect(mark: &mut u8) {\n    let mut out = String::new();\n    out.push(\'a\');\n    (*{ *mark += 1; &mut out }).reserve(isize::MAX as usize);\n}\nfn main() {\n    match std::env::args().nth(1).as_deref() {\n        Some("effect") => huge_effect(&mut 0),\n        _ => huge(),\n    }\n}')
+            huge_bin = root / "huge-oracle-bin"
+            subprocess.run(
+                ["rustc", "+" + TOOLCHAIN, "--edition", "2024", huge_oracle, "-o", huge_bin],
+                check=True,
+            )
+            for extra in [[], ["effect"]]:
+                huge_native = subprocess.run([huge_bin, *extra], capture_output=True)
+                self.assertNotEqual(huge_native.returncode, 0)
+
             port = root / "port"
             subprocess.run([*CLI, app / "Cargo.toml", port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             for name in [
                 "escape", "escape_reuse", "reserve_reuse", "reserve_effects",
-                "custom_reserve", "reserve_huge",
+                "custom_reserve", "reserve_huge", "reserve_huge_effect",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             blood = (port / "port.blood").read_text()
-            self.assertIn("assert baReserveLen", blood)
+            self.assertIn("assert baReserve", blood)
+            self.assertNotIn(".len() + baReserve", blood)
             self.assertIn("std.text.scalar_at", blood)
             self.assertIn("std.text.push_scalar", blood)
 
@@ -194,23 +213,25 @@ test "reserve evaluates receiver once before its argument" {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=2 passed=2", result.stdout + result.stderr)
 
-            (port / "huge_test.blood").write_text('''namespace baport
+            huge_cases = [
+                ("huge_test.blood", "namespace baport\n\ntest \"huge reserve traps\" {\n    reserve_huge()\n}\n"),
+                ("huge_effect_test.blood", "namespace baport\n\ntest \"huge reserve evaluates receiver before trapping\" {\n    let mark: u8 = 0u8\n    reserve_huge_effect(mut mark)\n}\n"),
+            ]
+            for filename, source in huge_cases:
+                (port / filename).write_text(source)
+                huge_db = root / ("native-" + filename) / "native.db"
+                huge_db.parent.mkdir()
+                huge = subprocess.run(
+                    ["blood", "test", "--engine", "native", "--db", str(huge_db)],
+                    cwd=port,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(huge.returncode, 0)
+                self.assertIn("failed=1", huge.stdout + huge.stderr)
+                (port / filename).unlink()
 
-test "huge reserve traps" {
-    reserve_huge()
-}
-''')
-            huge_db = root / "huge-native" / "native.db"
-            huge_db.parent.mkdir()
-            huge = subprocess.run(
-                ["blood", "test", "--engine", "native", "--db", str(huge_db)],
-                cwd=port,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(huge.returncode, 0)
-            self.assertIn("failed=1", huge.stdout + huge.stderr)
 
 
 if __name__ == "__main__":

@@ -10404,8 +10404,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if string
             && matches!(name, "reserve" | "reserve_exact")
-            && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
+            && tcx.impl_of_assoc(id).is_some_and(|impl_id| {
+                tcx.type_of(impl_id)
+                    .skip_binder()
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+            })
             && let [additional] = args
         {
             // Text capacity is outside Blood's representation, just as for
@@ -10419,7 +10424,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("let {len}: u64 = ({recv}).len()"));
             lines.push(format!("let {amount}: u64 = {}", self.expr(additional)?));
             let max = (1u64 << (tcx.data_layout.pointer_size().bits() - 1)) - 1;
-            lines.push(format!("assert {len} + {amount} <= {max}u64"));
+            lines.push(format!("assert {amount} <= {max}u64 - {len}"));
             lines.push("()".into());
             return Ok(block(&lines));
         }
