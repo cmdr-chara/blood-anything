@@ -3866,9 +3866,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             && (!self.program.types.borrowed(output) || self.program.types.owned_text(output))
     }
 
-    // Shared slice elements returned by get, first or last are immutable in
-    // Rust. When their payload is cloneable data, return an independent Blood
-    // snapshot while preserving the None bounds behavior exactly.
+    fn slice_view_can_escape(&self) -> Result<bool, String> {
+        let sig = normalized_signature(self.tcx, self.key)?;
+        let can_hold_view = |ty: Ty<'tcx>| {
+            ty.walk().any(|arg| {
+                arg.as_region().is_some() || arg.as_type().is_some_and(|t| t.is_ref())
+            })
+        };
+        let can_store = sig.inputs().iter().any(|t| {
+            matches!(t.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if can_hold_view(*inner))
+        });
+        Ok(can_hold_view(sig.output()) || can_store)
+    }
+
+    // Shared elements can be copied as immutable snapshots. Range access
+    // and split_first also keep a slice view into the original storage.
     fn slice_access(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -3877,7 +3889,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         name: &str,
         id: DefId,
     ) -> Result<Option<String>, String> {
-        if !matches!(name, "get" | "first" | "last")
+        if !matches!(name, "get" | "first" | "last" | "split_first")
             || id.is_local()
             || self.tcx.crate_name(id.krate).as_str() != "core"
             || self.tcx.trait_of_assoc(id).is_some()
@@ -3894,6 +3906,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         let output = self.check.expr_ty(e);
         if !self.program.types.snapshot_output(output) {
             return Err("non-immutable slice access".into());
+        }
+        // The tail borrows the source. In particular, rebinding an &mut &[T]
+        // cursor would overwrite its lender in Blood while the view is live.
+        if name == "split_first"
+            && (!crate::types::shared_slice(self.check.expr_ty_adjusted(receiver))
+                || self.slice_view_can_escape()?)
+        {
+            return Err("escaping split_first view".into());
         }
         let n = e.hir_id.local_id.as_u32();
         let source_name = self.unique_local(format!("baAccess{n}"));
@@ -3956,6 +3976,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     some(index_name.clone())
                 )
             }
+            ("split_first", []) => format!(
+                "if {source_name}.len() > 0 {{ {option}.Some((({source_name}[0]).clone(), {source_name}[1..])) }} else {{ {option}.None }}"
+            ),
             ("first", []) => format!(
                 "if {source_name}.len() > 0 {{ {} }} else {{ {option}.None }}",
                 some("0".into())
@@ -4737,16 +4760,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else if slice {
             // [] borrows local storage in Blood. Neither returning it nor
             // storing it through a mutable parameter can extend its lifetime.
-            let sig = normalized_signature(self.tcx, self.key)?;
-            let can_hold_view = |ty: Ty<'tcx>| {
-                ty.walk().any(|arg| {
-                    arg.as_region().is_some() || arg.as_type().is_some_and(|t| t.is_ref())
-                })
-            };
-            let can_store = sig.inputs().iter().any(|t| {
-                matches!(t.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if can_hold_view(*inner))
-            });
-            if can_hold_view(sig.output()) || can_store || !types.snapshot_ref(payload) {
+            if self.slice_view_can_escape()? || !types.snapshot_ref(payload) {
                 return Err("Option::unwrap_or_default slice borrow".into());
             }
             "[]".into()
