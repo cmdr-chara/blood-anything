@@ -5887,6 +5887,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             E::AddrOf(_, _, x) => x,
                             _ => init,
                         };
+                        let place = self
+                            .program
+                            .types
+                            .rc_projection(self.check.raw, place)
+                            .unwrap_or(place);
                         if !matches!(place.kind, E::Path(_)) {
                             let shared = matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not));
                             let mut checks = Vec::new();
@@ -7038,6 +7043,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn expr_unadjusted(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if let Some(binding) = self.program.types.rc_projection(self.check.raw, e) {
+            return self.expr(binding);
+        }
         let ty = self.check.expr_ty(e);
         if ty.is_box() && self.check.expr_ty_adjusted(e).is_box() {
             self.ty(self.check.expr_ty_adjusted(e))?;

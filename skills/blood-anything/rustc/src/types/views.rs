@@ -365,6 +365,77 @@ impl<'tcx> Types<'tcx> {
             .then(|| args.type_at(0))
     }
 
+    // Both the use checker and lowering must agree on which projections
+    // are transparent. In particular a user-defined as_ref may run code.
+    pub fn rc_projection(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        expr: &'tcx hir::Expr<'tcx>,
+    ) -> Option<&'tcx hir::Expr<'tcx>> {
+        let (receiver, method) = match expr.kind {
+            E::Unary(hir::UnOp::Deref, inner) => (inner, None),
+            E::MethodCall(_, receiver, [], _) => {
+                let id = check.type_dependent_def_id(expr.hir_id)?;
+                (receiver, Some((id, check.node_args(expr.hir_id))))
+            }
+            E::Call(fun, [receiver]) => {
+                let ty::FnDef(id, args) = *check.expr_ty(fun).kind() else {
+                    return None;
+                };
+                // A block evaluating to the same FnDef may have effects.
+                let E::Path(ref path) = fun.kind else {
+                    return None;
+                };
+                if check.qpath_res(path, fun.hir_id) != Res::Def(DefKind::AssocFn, id) {
+                    return None;
+                }
+                (receiver, Some((id, args.skip_binder())))
+            }
+            _ => return None,
+        };
+        let handle = check.expr_ty(receiver);
+        let target = self.rc_target(handle.peel_refs())?;
+        let output = check.expr_ty(expr);
+        if let Some((id, args)) = method {
+            let tr = self.tcx.trait_of_assoc(id)?;
+            if !(self.tcx.is_diagnostic_item(rustc_span::sym::AsRef, tr)
+                || self.tcx.lang_items().deref_trait() == Some(tr))
+                || args.type_at(0) != handle.peel_refs()
+                || !matches!(*output.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner == target)
+            {
+                return None;
+            }
+        } else if output != target && output != handle.peel_refs() {
+            return None;
+        }
+        // Only a fixed shared binding, or its built-in dereference, can
+        // carry the erased input. Never bypass an owned Rc expression.
+        let binding = match receiver.kind {
+            E::Unary(hir::UnOp::Deref, inner) => inner,
+            _ => receiver,
+        };
+        if let E::Path(hir::QPath::Resolved(_, path)) = binding.kind
+            && matches!(path.res, Res::Local(_))
+            && let ty::Ref(_, rc, hir::Mutability::Not) = *check.expr_ty(binding).kind()
+            && rc == handle.peel_refs()
+        {
+            return Some(binding);
+        }
+        None
+    }
+
+    fn borrowed_struct(&self, ty: Ty<'tcx>) -> Option<DefId> {
+        let ty::Ref(_, inner, mutability) = *ty.kind() else {
+            return None;
+        };
+        let target = match self.rc_target(inner) {
+            Some(_) if mutability.is_mut() => return None,
+            Some(target) => target,
+            None => inner,
+        };
+        Some(target.ty_adt_def()?.did())
+    }
+
     pub fn input_type(&self, body: &'tcx hir::Body<'tcx>, index: usize, ty: Ty<'tcx>) -> Code {
         let ty::Ref(_, inner, mutability) = *ty.kind() else {
             return self.signature_type(ty);
@@ -507,8 +578,7 @@ impl<'tcx> Uses<'_, 'tcx> {
                 && local.init.is_some_and(|init| init.hir_id == child)
                 && local.els.is_none()
                 && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
-                && let ty::Ref(_, inner, _) = check.pat_ty(local.pat).kind()
-                && inner.ty_adt_def().is_some_and(|d| d.did() == current)
+                && self.types.borrowed_struct(check.pat_ty(local.pat)) == Some(current)
             {
                 self.places.insert(key, current);
                 return Ok(());
@@ -558,6 +628,7 @@ impl<'tcx> Uses<'_, 'tcx> {
                     }
                 }
                 E::Unary(hir::UnOp::Deref, inner) if check.expr_ty(inner).is_ref() => {}
+                _ if self.types.rc_projection(check, parent).is_some() => {}
                 E::AddrOf(hir::BorrowKind::Ref, ..) | E::DropTemps(_) => {}
                 _ if self.borrowed_input(parent, child) == Some(current) => return Ok(()),
                 _ => break,
@@ -607,9 +678,6 @@ impl<'tcx> Uses<'_, 'tcx> {
             return None;
         }
         let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
-        let ty::Ref(_, inner, _) = sig.inputs().get(index)?.kind() else {
-            return None;
-        };
-        Some(inner.ty_adt_def()?.did())
+        self.types.borrowed_struct(*sig.inputs().get(index)?)
     }
 }
