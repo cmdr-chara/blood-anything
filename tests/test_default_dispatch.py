@@ -110,12 +110,27 @@ class DefaultDispatch(unittest.TestCase):
         return (root / "port/port.blood").read_text()
 
     def test_inherited_and_overridden_methods(self):
+        self.check_dispatch(SOURCE, "DynCounter")
+
+    def test_supertrait_dispatch(self):
+        source = SOURCE.replace("dyn Counter", "dyn Derived") + """
+pub trait Middle: Counter {}
+pub trait Derived: Middle {}
+impl Middle for B {}
+impl Middle for A {}
+impl Derived for B {}
+impl Derived for A {}
+"""
+        self.check_dispatch(source, "DynDerived")
+
+    def check_dispatch(self, source, receiver):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            code = self.translate(root, SOURCE)
+            code = self.translate(root, source)
             self.assertIn("impl BaTrait_Counter for A", code)
             self.assertIn("impl BaTrait_Counter for B", code)
-            (root / "oracle.rs").write_text(SOURCE + """
+            self.assertIn("mutable default dispatch expression", code)
+            (root / "oracle.rs").write_text(source + """
 fn main() {
     for n in [-5, 0, 13] {
         let mut a = A(8);
@@ -132,8 +147,8 @@ fn main() {
                 n, direct, a, b, changed_a, changed_b, after_a, after_b = line.split()
                 checks += f"""
 test "dispatch {n}" {{
-    let a = DynCounter.AsA(A {{ field0: 8 }})
-    let b = DynCounter.AsB(B {{ field0: 21 }})
+    let a = {receiver}.AsA(A {{ field0: 8 }})
+    let b = {receiver}.AsB(B {{ field0: 21 }})
     assert score<B>(B {{ field0: 21 }}, {n}) == {direct}
     assert invoke(a, {n}) == {a}
     assert invoke(b, {n}) == {b}
@@ -153,6 +168,19 @@ test "dispatch {n}" {{
             report = json.loads((root / "port/translation.json").read_text())
             early = next(item for item in report["functions"] if item["name"] == "early")
             self.assertEqual(early["todo"], "mutable default dispatch expression")
+
+    def test_blanket_parent_override_cannot_fall_back_to_default(self):
+        with tempfile.TemporaryDirectory() as directory:
+            code = self.translate(Path(directory), """
+pub trait Parent { fn value(&self) -> u32 { 12 } }
+impl<T> Parent for T { fn value(&self) -> u32 { 27 } }
+pub trait Child: Parent {}
+pub struct Concrete;
+impl Child for Concrete {}
+pub fn through(x: &dyn Child) -> u32 { x.value() }
+""")
+            self.assertIn("default trait method", code)
+            self.assertNotIn("fn through(", code)
 
     def test_private_float_dispatch(self):
         with tempfile.TemporaryDirectory() as directory:
