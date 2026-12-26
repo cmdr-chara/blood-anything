@@ -911,6 +911,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
+    pub(super) fn scalar_constructor(&self, id: DefId, sig: ty::FnSig<'tcx>, item: &str) -> Code {
+        if !matches!(sig.inputs(), [ty] if ty.is_primitive() && !wide_int(*ty))
+            || !self.plain_copy_data(sig.output())
+        {
+            return Err("unsupported constructor callback".into());
+        }
+        let mut name = self.constructor_ty(sig.output())?;
+        let parent = self.tcx.parent(id);
+        if self.tcx.def_kind(parent) == DefKind::Variant {
+            name.push('.');
+            name.push_str(&ident(self.tcx.item_name(parent)));
+        }
+        Ok(format!("{name} {{ field0: {item} }}"))
+    }
+
     fn function_value(&mut self, arg: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
         let mut value = arg;
         while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
@@ -939,6 +954,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.expr(value);
         }
         if let ty::FnDef(id, generic_args) = *self.check.expr_ty(value).kind() {
+            if id.is_local()
+                && matches!(self.tcx.def_kind(id), DefKind::Ctor(..))
+                && generic_args.skip_binder().is_empty()
+                && matches!(value.kind, E::Path(_))
+            {
+                let sig = normalized_signature(self.tcx, Key::original(id))?;
+                let body = self.scalar_constructor(id, sig, "baCallback0")?;
+                let input = self.ty(sig.inputs()[0])?;
+                let output = self.ty(sig.output())?;
+                let mode = if expected_moves == Some(&[true]) {
+                    "move "
+                } else {
+                    ""
+                };
+                return Ok(format!(
+                    "{{ ({mode}baCallback0: {input}) -> {output} => {body} }}"
+                ));
+            }
             if matches!(self.tcx.def_kind(id), DefKind::Ctor(..))
                 && self
                     .tcx

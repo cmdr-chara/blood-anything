@@ -157,18 +157,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [item] = names
         {
             let sig = normalized_signature(self.tcx, Key::original(id))?;
-            if !matches!(sig.inputs(), [ty] if ty.is_primitive() && !wide_int(*ty))
-                || !self.plain_copy_data(sig.output())
-            {
-                return Err("unsupported constructor callback".into());
-            }
-            let mut name = self.constructor_ty(sig.output())?;
-            let parent = self.tcx.parent(id);
-            if self.tcx.def_kind(parent) == hir::def::DefKind::Variant {
-                name.push('.');
-                name.push_str(&ident(self.tcx.item_name(parent)));
-            }
-            return Ok(format!("{name} {{ field0: {item} }}"));
+            return self.scalar_constructor(id, sig, item);
         }
         if id.is_local() || self.program.types.imported_functions.contains(&id) {
             return self.callback(id, args.skip_binder(), names, true);
