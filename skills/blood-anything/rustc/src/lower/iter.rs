@@ -406,7 +406,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         names: &[&str],
         setup: &mut Vec<String>,
     ) -> Code {
-        let expr = match expr.kind {
+        let mut expr = match expr.kind {
             E::Path(ref path)
                 if let Res::Local(key) = self.check.qpath_res(path, expr.hir_id)
                     && let Some(&local) = self.local_closures.get(&key) =>
@@ -415,6 +415,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => expr,
         };
+        // Rust evaluates a block passed as a callback argument before the
+        // combinator runs, including when the selected variant never invokes
+        // the callback. Hoist effect-only expression statements into the
+        // combinator setup, preserving receiver-then-argument order. Local
+        // bindings are intentionally rejected because the closure capture
+        // would need the exact construction-time environment.
+        while let E::Block(block, None) = expr.kind
+            && !block.stmts.is_empty()
+        {
+            for stmt in block.stmts {
+                let (StmtKind::Expr(effect) | StmtKind::Semi(effect)) = stmt.kind else {
+                    return Err("callback construction binding".into());
+                };
+                if !self.check.expr_ty(effect).is_unit() {
+                    return Err("callback construction value".into());
+                }
+                let effect = self.expr(effect)?;
+                setup.push(effect);
+            }
+            let Some(tail) = block.expr else {
+                return Err("callback construction missing closure".into());
+            };
+            expr = tail;
+        }
         if let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind()
             && id.is_local()
         {

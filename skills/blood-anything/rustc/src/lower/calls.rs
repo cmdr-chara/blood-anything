@@ -4242,13 +4242,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.value_result_ty(self.check.expr_ty(e))
                         || self.program.functions[&self.key].error_value
                     {
-                        let mut value = self.expr(arg)?;
-                        if self.program.types.text_snapshot(self.check.expr_ty(arg))
-                            || (!self.check.expr_ty(arg).has_param()
-                                && !self.program.types.is_copy(self.check.expr_ty(arg)))
-                        {
-                            value = format!("({value}).clone()");
-                        }
+                        let value = self.result_constructor_payload(arg)?;
                         let result = self.constructor_name(e)?;
                         return Ok(format!("{result}.Ok({value})"));
                     }
@@ -4260,26 +4254,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .map(|pair| tcx.erase_and_anonymize_regions(pair.1));
                     let own = self.channel_error_ty();
                     if constructed.is_some() && constructed != own {
-                        let mut value = self.expr(arg)?;
-                        if self.program.types.text_snapshot(self.check.expr_ty(arg))
-                            || (!self.check.expr_ty(arg).has_param()
-                                && !self.program.types.is_copy(self.check.expr_ty(arg)))
-                        {
-                            value = format!("({value}).clone()");
-                        }
+                        let value = self.result_constructor_payload(arg)?;
                         let result = self.constructor_name(e)?;
                         return Ok(format!("{result}.Ok({value})"));
                     }
                     return self.text_copy_value(arg);
                 }
                 if tcx.is_lang_item(parent, LangItem::ResultErr) {
-                    let mut value = self.expr(arg)?;
-                    if self.program.types.text_snapshot(self.check.expr_ty(arg))
-                        || (!self.check.expr_ty(arg).has_param()
-                            && !self.program.types.is_copy(self.check.expr_ty(arg)))
-                    {
-                        value = format!("({value}).clone()");
-                    }
+                    let value = self.result_constructor_payload(arg)?;
                     if self.value_result_ty(self.check.expr_ty(e))
                         || self.program.functions[&self.key].error_value
                     {
@@ -6731,6 +6713,126 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.tuple_constructor(id, output, item).map(Some)
     }
 
+    // Payload of a Result constructor is consumed by value in Rust. A
+    // non-Copy local must therefore move instead of invoking Clone; cloning
+    // is observable for a handwritten Clone implementation. Temporaries are
+    // already owned, while unsupported places stay TODO rather than being
+    // copied silently.
+    pub(super) fn result_constructor_payload(&mut self, arg: &'tcx Expr<'tcx>) -> Code {
+        let ty = self.check.expr_ty(arg);
+        if self.program.types.text_snapshot(ty) {
+            let value = self.expr(arg)?;
+            return Ok(format!("({value}).clone()"));
+        }
+        if ty.has_param() {
+            return self.expr(arg);
+        }
+        let mut place = arg;
+        while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+            place = inner;
+        }
+        if let E::Path(ref path) = place.kind
+            && matches!(self.check.qpath_res(path, place.hir_id), Res::Local(_))
+        {
+            // Reference erasure can make an otherwise owned Rust value arrive
+            // as a Blood view when a trait signature cannot express the `from`
+            // relation. Structural inert copies preserve observable ownership
+            // semantics there, while a handwritten Clone makes the copy itself
+            // observable and forces the real affine move. Noncloneable data is
+            // rejected rather than silently duplicated.
+            if self.handwritten_clone(ty) {
+                return Ok(format!("move {}", self.expr(arg)?));
+            }
+            let value = self.expr(arg)?;
+            return Ok(format!("({value}).clone()"));
+        }
+        if self.reads_storage(arg) {
+            return Err("moving non-copy Result payload".into());
+        }
+        self.expr(arg)
+    }
+
+    // A function-item `Into::into` callback is effect-free as a path. The
+    // reflexive conversion is identity; otherwise rustc coherence leaves at
+    // most one local `From` impl for the exact source/target pair, and that
+    // impl is the conversion selected for a direct call as well.
+    fn into_callback(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        item: &str,
+        source: Ty<'tcx>,
+        target: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if !matches!(expr.kind, E::Path(_)) {
+            return Ok(None);
+        }
+        let ty::FnDef(id, _) = *self.check.expr_ty(expr).kind() else {
+            return Ok(None);
+        };
+        let tcx = self.tcx;
+        if tcx.item_name(id).as_str() != "into"
+            || tcx
+                .trait_of_assoc(id)
+                .is_none_or(|tr| !tcx.is_diagnostic_item(sym::Into, tr))
+        {
+            return Ok(None);
+        }
+        let source = tcx.erase_and_anonymize_regions(source);
+        let target = tcx.erase_and_anonymize_regions(target);
+        if source == target {
+            return Ok(Some(format!("move {item}")));
+        }
+        if source.has_non_region_param() || target.has_non_region_param() {
+            return Ok(None);
+        }
+        let Some(from_tr) = tcx.get_diagnostic_item(sym::From) else {
+            return Ok(None);
+        };
+        let mut matches = Vec::new();
+        for imp in tcx.all_impls(from_tr) {
+            let tref = tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            let pair: Vec<_> = tref.args.types().collect();
+            if tref.has_non_region_param() || pair.len() != 2 {
+                continue;
+            }
+            if tcx.erase_and_anonymize_regions(pair[0]) == target
+                && tcx.erase_and_anonymize_regions(pair[1]) == source
+            {
+                matches.push(imp);
+            }
+        }
+        if matches.len() != 1 {
+            return Ok(None);
+        }
+        let Some(method) = tcx
+            .associated_items(matches[0])
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "from")
+        else {
+            return Ok(None);
+        };
+        if !method.def_id.is_local()
+            || !self
+                .program
+                .functions
+                .contains_key(&Key::original(method.def_id))
+        {
+            return Ok(None);
+        }
+        let fname = self.program.functions[&Key::original(method.def_id)]
+            .name
+            .clone();
+        self.calls.push(crate::program::Call {
+            target: Key::original(method.def_id),
+            handles_error: false,
+            origins: vec![None],
+        });
+        Ok(Some(format!("{fname}({item})")))
+    }
+
     // Combinators over a Result kept as a value. The error payload moves
     // through unchanged for and_then/map (same E); every arm reconstructs
     // the output variant so no borrowing of the subject survives.
@@ -6761,7 +6863,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut lines = vec![format!(
             "let {subject}: {} = {}",
             self.ty(ty)?,
-            self.expr(receiver)?
+            self.capture_result(receiver)?
         )];
         let output_ty = self.ty(output)?;
         let (some, none) = match name {
@@ -6770,6 +6872,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("Result combinator arity".into());
                 };
                 let body = if let Some(body) = self.constructor_callback(arg, &payload)? {
+                    Ok(body)
+                } else if name == "map"
+                    && let Some((input_ty, _)) = result_parts(self.tcx, ty)
+                    && let Some((mapped_ty, _)) = result_parts(self.tcx, output)
+                    && let Some(body) = self.into_callback(arg, &payload, input_ty, mapped_ty)?
+                {
                     Ok(body)
                 } else {
                     let previous_cr = self.closure_result_value;
@@ -6784,6 +6892,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     body
                 };
                 (some, format!(".Err({error})"))
+            }
+            "map_err" => {
+                let [arg] = args else {
+                    return Err("Result combinator arity".into());
+                };
+                let body = if let Some(body) = self.constructor_callback(arg, &error)? {
+                    Ok(body)
+                } else {
+                    let previous_cr = self.closure_result_value;
+                    self.closure_result_value = true;
+                    let body = self.closure(arg, &[&error], &mut lines);
+                    self.closure_result_value = previous_cr;
+                    body
+                }?;
+                (format!(".Ok({payload})"), format!(".Err({body})"))
             }
             "or_else" => {
                 let [arg] = args else {
@@ -9938,7 +10061,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if result_adt
             && matches!(
                 name,
-                "and_then" | "map" | "or_else" | "unwrap_or" | "unwrap_or_else"
+                "and_then" | "map" | "map_err" | "or_else" | "unwrap_or" | "unwrap_or_else"
             )
             && !args.is_empty()
             && tcx.trait_of_assoc(id).is_none()

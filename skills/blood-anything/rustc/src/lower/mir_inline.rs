@@ -472,8 +472,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     if matches!(value.ty.kind(), ty::Param(_)) {
                         return Err("machine move of type parameter".into());
                     }
-                    if !self.lower.program.types.cloneable_data(copy_ty)
-                        && !self.lower.mir_partial_view_mirror(copy_ty)
+                    if (!self.lower.program.types.cloneable_data(copy_ty)
+                        && !self.lower.mir_partial_view_mirror(copy_ty))
+                        || self.lower.handwritten_clone(copy_ty)
                     {
                         return Err(format!("machine noncopy operand {copy_ty}"));
                     }

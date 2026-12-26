@@ -8772,16 +8772,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     .tcx
                     .is_lang_item(self.tcx.parent(id), crate::LangItem::ResultOk);
                 let arg_ty = self.check.expr_ty(arg);
-                let mut value = if wide_int(arg_ty) {
+                let value = if wide_int(arg_ty) {
                     self.wide_value(arg)?
                 } else {
-                    self.expr(arg)?
+                    self.result_constructor_payload(arg)?
                 };
-                if self.program.types.text_snapshot(arg_ty)
-                    || (!arg_ty.has_param() && !self.program.types.is_copy(arg_ty))
-                {
-                    value = format!("({value}).clone()");
-                }
                 let result = self.constructor_name(e)?;
                 Ok(format!("{result}.{}({value})", if ok { "Ok" } else { "Err" }))
             }
