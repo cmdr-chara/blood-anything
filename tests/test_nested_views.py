@@ -32,6 +32,7 @@ pub struct Character<T> {
     zombie: Box<Zombie>, player: Box<Player<u32, T>>, shared: Rc<Zombie>,
 }
 pub fn step<T: Copy>(c: &Character<T>) -> T { c.player.step }
+pub fn shared_count<T>(c: &Character<T>) -> u32 { c.shared.count }
 pub fn tick(c: &mut Character<u32>) -> u32 {
     let delta = step(c);
     c.zombie.advance(delta);
@@ -93,7 +94,7 @@ class NestedViews(unittest.TestCase):
 
     def test_boxed_projections_match_rust(self):
         todos = self.translate(SOURCE)
-        for name in ("step", "Zombie_advance", "tick"):
+        for name in ("step", "shared_count", "Zombie_advance", "tick"):
             self.assertIsNone(todos[name])
         oracle = self.root / "oracle.rs"
         oracle.write_text(SOURCE + ORACLE)
@@ -108,16 +109,19 @@ class NestedViews(unittest.TestCase):
 test "nested projections {i}" {{
     let c = CharacterView<u32> {{
         zombie: ZombieView {{ count: {count} }},
-        player: PlayerView<u32> {{ step: {delta} }}
+        player: PlayerView<u32> {{ step: {delta} }},
+        shared: ZombieView {{ count: {count} }}
     }}
     assert step<u32>(c) == {delta}
     assert tick(mut c) == {result}
     assert c.zombie.count == {after}
+    assert shared_count<u32>(c) == {count}
     assert step<u32>(c) == {next_step}
 }}
 """)
         (self.port / "nested_test.blood").write_text("\n".join(tests))
-        subprocess.run(["blood", "test"], cwd=self.port, check=True)
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "nested.db"],
+                       cwd=self.port, check=True)
 
     def test_only_independent_projections(self):
         todos = self.translate(SOURCE + r"""
@@ -127,7 +131,7 @@ pub fn swap(a: &mut Character<u32>, b: &mut Character<u32>) {
     std::mem::swap(&mut a.zombie, &mut b.zombie);
 }
 pub fn replace(a: &mut Character<u32>, b: Box<Zombie>) { a.zombie = b; }
-pub fn alias(c: &Character<u32>) -> u32 { c.shared.count }
+pub fn alias(c: &Character<u32>) -> Rc<Zombie> { Rc::clone(&c.shared) }
 pub fn guard(c: &Character<u32>) -> u32 { c.zombie.guard.0.get() }
 pub fn interior(c: &Character<u32>) { c.zombie.cells[0].set(8); }
 pub fn handle(c: &Character<u32>) -> usize { Rc::strong_count(&c.player.handle) }
@@ -143,4 +147,4 @@ pub fn copied(x: &Outer<u32>) -> u32 { x.payload.number }
             self.assertTrue(todos[name], name)
         self.assertIn("Zombie.guard", todos["guard"])
         self.assertIn("Zombie.cells", todos["interior"])
-        self.assertIn("Character.shared", todos["alias"])
+        self.assertIn("shared", todos["alias"])
