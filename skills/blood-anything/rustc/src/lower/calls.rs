@@ -5746,7 +5746,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.range_full(range) {
             return Ok(None);
         }
-        if !self.owned_vector_element(element) {
+        // A full drain moves every element out exactly once. Unlike a
+        // partial drain/copying edit it does not need a cloneable or Copy
+        // element; it only must not smuggle a non-static reference into
+        // Blood's owned representation.
+        if self.program.types.borrowed(element) {
             return Err("Vec::drain requires owned data".into());
         }
         let place = self.vector_edit_place(receiver, lines)?;

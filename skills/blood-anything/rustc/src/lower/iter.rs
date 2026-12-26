@@ -2429,7 +2429,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             || ty.is_slice()
             || ty
                 .ty_adt_def()
-                .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+                .is_some_and(|def| {
+                    self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                        || self
+                            .tcx
+                            .is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                        || self
+                            .tcx
+                            .is_diagnostic_item(rustc_span::Symbol::intern("LinkedList"), def.did())
+                })
         {
             let mode = if matches!(
                 self.check.expr_ty(x).kind(),
@@ -2443,7 +2451,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("mutable iteration over partial slice".into());
             }
             let source = self.collection(x, before_args, setup)?;
-            return Ok((format!("{mode}{source}"), mode.is_empty()));
+            // A direct owned collection in a for/zip pipeline is consumed by
+            // IntoIterator. Blood otherwise iterates a live view and generic
+            // non-Copy items would escape that view; moving the snapshot is
+            // the ownership transfer rustc selected.
+            let owned = !self.check.expr_ty(x).is_ref()
+                && self.check.expr_ty(x) == self.check.expr_ty_adjusted(x);
+            let source = if owned && mode.is_empty() {
+                format!("move {source}")
+            } else {
+                format!("{mode}{source}")
+            };
+            return Ok((source, mode.is_empty()));
         }
         // `for pair in &map` and `for key in &set` iterate the container
         // through the shared IntoIterator impl without naming a method.
