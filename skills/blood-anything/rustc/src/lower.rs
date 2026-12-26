@@ -2219,6 +2219,109 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .then_some(lookup)
     }
 
+    // `if let Some(x) = owner.loan_mut()` keeps the returned indexed view
+    // scoped to the arm. The binding denotes element zero of that view;
+    // owner overlap and bare escapes are rejected before lowering the arm.
+    fn conditional_indexed_loan(
+        &mut self,
+        cond: &'tcx Expr<'tcx>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+    ) -> Result<Option<String>, String> {
+        let E::Let(local) = cond.kind else {
+            return Ok(None);
+        };
+        let Some((loan, owner)) = self.loan_source(local.init) else {
+            return Ok(None);
+        };
+        if !matches!(loan.kind, crate::program::LoanProjectionKind::Indexed(_)) {
+            return Ok(None);
+        }
+        let PatKind::TupleStruct(ref path, [inner], dots) = local.pat.kind else {
+            return Ok(None);
+        };
+        if dots.as_opt_usize().is_some() {
+            return Err("indexed loan pattern".into());
+        }
+        let Some(ctor) = self.check.qpath_res(path, local.pat.hir_id).opt_def_id() else {
+            return Ok(None);
+        };
+        if !self
+            .tcx
+            .is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+        {
+            return Ok(None);
+        }
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = inner.kind else {
+            return Err("indexed loan binding".into());
+        };
+        if let Some(root) = self.place_root(owner) {
+            let mut scan = KeyUseScan {
+                check: &self.check,
+                key: root,
+                found: false,
+            };
+            intravisit::Visitor::visit_expr(&mut scan, yes);
+            if scan.found {
+                return Err("mutable loan owner overlap".into());
+            }
+        }
+        let mut scan = LoanBindingScan {
+            check: &self.check,
+            key,
+            violation: false,
+        };
+        intravisit::Visitor::visit_expr(&mut scan, yes);
+        if scan.violation {
+            return Err("mutable loan binding escape".into());
+        }
+        // Match arms containing the view cannot smuggle a borrow of it into
+        // the result. A unit statement has no escaping value; otherwise use
+        // the branch type before lowering erases the reference structure.
+        let branch_ty = self.check.expr_ty(yes);
+        let region_escape = branch_ty.walk().any(|arg| {
+            arg.as_region()
+                .is_some_and(|region| region != self.tcx.lifetimes.re_static)
+        });
+        if (no.is_some() || !branch_ty.is_unit())
+            && (self.program.types.borrowed(branch_ty) || region_escape)
+        {
+            return Err("mutable loan escape".into());
+        }
+        self.loan_claimed = true;
+        let subject = self.value(local.init)?;
+        if std::mem::take(&mut self.loan_claimed) {
+            return Err("unresolved mutable loan call".into());
+        }
+        let binding = self.local_name(key);
+        let saved = self.bindings.insert(key, format!("{binding}[0]"));
+        let lowered = (|| {
+            let yes = self.expr(yes)?;
+            let no = no
+                .map(|branch| self.expr(branch))
+                .transpose()?
+                .unwrap_or_else(|| "()".into());
+            Ok::<_, String>((yes, no))
+        })();
+        match saved {
+            Some(previous) => {
+                self.bindings.insert(key, previous);
+            }
+            None => {
+                self.bindings.remove(&key);
+            }
+        }
+        let (yes, no) = lowered?;
+        let no = if no.starts_with('{') {
+            no
+        } else {
+            format!("{{ {no} }}")
+        };
+        Ok(Some(format!(
+            "match {subject} {{ .Some({binding}) => {yes}, .None => {no} }}"
+        )))
+    }
+
     fn option_get_mut_writeback(
         &mut self,
         cond: &'tcx Expr<'tcx>,
@@ -8470,6 +8573,36 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     format!("{owner}[{at}..{at} + 1]"),
                 ]))
             }
+            E::MethodCall(_, source, call_args, _)
+                if self
+                    .check
+                    .type_dependent_def_id(expr.hir_id)
+                    .is_some_and(|id| self.inherent_slice_method(id, &["get_mut"]))
+                    && self.local_field_place(source)
+                    && self.check.expr_ty(expr) == self.check.expr_ty_adjusted(expr) =>
+            {
+                let owner = self.indexed_loan_owner(source, root)?;
+                let id = self
+                    .check
+                    .type_dependent_def_id(expr.hir_id)
+                    .ok_or("mutable lookup method")?;
+                match (self.tcx.item_name(id).as_str(), call_args) {
+                    ("get_mut", [index]) if self.check.expr_ty(index).is_usize() => {
+                        let at = self.unique_local(format!(
+                            "baIndex{}",
+                            expr.hir_id.local_id.as_u32()
+                        ));
+                        let value = self.slice_bound(index)?;
+                        Ok(block(&[
+                            format!("let {at}: u64 = {value}"),
+                            format!(
+                                "if {at} < {owner}.len() {{ .Some({owner}[{at}..{at} + 1]) }} else {{ .None }}"
+                            ),
+                        ]))
+                    }
+                    _ => Err("mutable loan projection".into()),
+                }
+            }
             E::MethodCall(_, lookup, [], _)
                 if self
                     .check
@@ -10506,6 +10639,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 Ok(format!(
                     "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
                 ))
+            }
+            E::If(cond, yes, no)
+                if let Some(code) = self.conditional_indexed_loan(cond, yes, no)? =>
+            {
+                Ok(code)
             }
             E::If(cond, yes, no)
                 if let Some(code) = self.option_get_mut_writeback(cond, yes, no)? =>

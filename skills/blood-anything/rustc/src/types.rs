@@ -1705,7 +1705,7 @@ impl<'tcx> Types<'tcx> {
         };
         self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && args.len() == 1
-            && mutable_view(self.tcx, args.type_at(0))
+            && (mutable_view(self.tcx, args.type_at(0)) || mutable_unit(args.type_at(0)))
     }
 
     pub fn mutable_loan_payload(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {

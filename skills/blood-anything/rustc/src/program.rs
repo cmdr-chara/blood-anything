@@ -2216,6 +2216,39 @@ fn loan_projection<'tcx>(
             kind: LoanProjectionKind::Field(fields),
         });
     }
+    // Forwarding an inherent slice lookup preserves exactly the optional
+    // indexed loan: the standard method only bounds-checks the index and
+    // reborrows one element. Restrict the proof to a vector projection of the
+    // sole mutable input so the caller-side view remains tied to that owner.
+    if let hir::ExprKind::MethodCall(_, receiver, call_args, _) = tail.kind
+        && let Some(method) = check.type_dependent_def_id(tail.hir_id)
+        && !method.is_local()
+        && tcx.crate_name(method.krate).as_str() == "core"
+        && tcx.trait_of_assoc(method).is_none()
+        && tcx.impl_of_assoc(method).is_some_and(|imp| {
+            tcx.type_of(imp)
+                .instantiate_identity()
+                .skip_normalization()
+                .is_slice()
+        })
+        && loan_field_path(check, receiver, root).is_some()
+        && matches!(check.expr_ty(receiver).peel_refs().kind(), ty::Adt(def, args)
+            if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                && types.global_allocator(args))
+    {
+        let symbol = tcx.item_name(method);
+        let direct = match (symbol.as_str(), call_args) {
+            ("get_mut", [index]) => check.expr_ty(index).is_usize(),
+            _ => false,
+        };
+        if direct {
+            return Some(LoanProjection {
+                input: input_index,
+                payload,
+                kind: LoanProjectionKind::Indexed(root),
+            });
+        }
+    }
     let hir::ExprKind::Match(scrutinee, arms, source) = tail.kind else {
         return None;
     };
