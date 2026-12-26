@@ -587,8 +587,6 @@ pub fn libm_trait_defaults() {
     println!("    fn from_T(move x: u8) -> u32 {{ x.to_u32() }}");
     println!("}}");
     for int in ["u32", "u64"] {
-        println!("impl BaTrait_core_fmt_LowerHex for {int} {{  }}");
-        println!("impl BaTrait_core_fmt_Binary for {int} {{  }}");
         println!("impl BaTrait_core_fmt_Display for {int} {{  }}");
     }
     println!("test \"libm direct generic square roots\" {{");

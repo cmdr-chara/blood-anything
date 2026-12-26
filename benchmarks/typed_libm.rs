@@ -139,7 +139,78 @@ macro_rules! shaped {
     };
 }
 
+fn check_hex<T>(ty: &str, value: &str, formatter: &str, input: T)
+where
+    libm::support::Hexf<T>: std::fmt::LowerHex,
+{
+    let expected = libm::support::Hexf(input);
+    let prefix = "math__support__hex_float__Hexf";
+    let lower = format!("{prefix}_{formatter}");
+    let arg = format!("Hexf<{ty}> {{ field0: {value} }}");
+    println!("    assert {lower}({arg}) == \"{expected:x}\"");
+    println!("    assert {prefix}_T__fmt<{ty}>({arg}, {lower}) == \"{expected}\"");
+    println!("    assert {prefix}_T__fmt_debug<{ty}>({arg}, {lower}) == \"{expected:?}\"");
+}
+
+fn hex_formatters() {
+    println!("test \"Hexf integer\" {{");
+    for n in [i32::MIN, -1, 0, 15, i32::MAX] {
+        check_hex("i32", &format!("{n}i32"), "i32__fmt", n);
+    }
+    println!("}}");
+
+    macro_rules! floats {
+        ($float:ident, $int:ident, $signed:ident) => {{
+            let ty = stringify!($float);
+            let args = format!("<{}, {}, {ty}>", stringify!($int), stringify!($signed));
+            let tiny = $float::from_bits(1);
+            let inputs = [
+                0.0,
+                -0.0,
+                tiny,
+                -tiny,
+                $float::MIN_POSITIVE,
+                1.0,
+                -1.5,
+                $float::MAX,
+                $float::INFINITY,
+                $float::NEG_INFINITY,
+                $float::NAN,
+                -$float::NAN,
+            ];
+            println!("test \"Hexf {ty} and pairs\" {{");
+            for (index, x) in inputs.into_iter().enumerate() {
+                let y = inputs[inputs.len() - 1 - index];
+                let n = index as i32 - 6;
+                let a = format!("{ty}.from_bits({})", x.to_bits());
+                let b = format!("{ty}.from_bits({})", y.to_bits());
+                println!(
+                    "    assert fmt_any_hex{args}({a}) == \"{:x}\"",
+                    libm::support::Hexf(x)
+                );
+                check_hex(ty, &a, &format!("F__fmt{args}"), x);
+                check_hex(
+                    &format!("({ty}, {ty})"),
+                    &format!("({a}, {b})"),
+                    &format!("_F__F___fmt{args}"),
+                    (x, y),
+                );
+                check_hex(
+                    &format!("({ty}, i32)"),
+                    &format!("({a}, {n}i32)"),
+                    &format!("_F__i32___fmt{args}"),
+                    (x, n),
+                );
+            }
+            println!("}}");
+        }};
+    }
+    floats!(f32, u32, i32);
+    floats!(f64, u64, i64);
+}
+
 pub fn libm() {
+    hex_formatters();
     let wide = bits64();
     let narrow = bits32();
     unary!(f64, wide; acosh acosh, asinh asinh, atan atan, atanh atanh, cosh cosh, erf erf, erfc erfc,

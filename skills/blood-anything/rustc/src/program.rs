@@ -127,6 +127,9 @@ pub struct Function<'tcx> {
     // infallible, so the written text is a pure function of the input.
     pub display_fmt: bool,
     pub fmt_param: Option<usize>,
+    // A bound on the whole receiver (Wrapper<T>: LowerHex) cannot be
+    // expressed as a bound on T. Carry its formatting operation explicitly.
+    pub fmt_lower_hex: bool,
     // Relaxed affine parameters first; on a lowering failure the legacy
     // Copy-restricted signature is a strictly smaller correct subset.
     pub copy_relaxed: bool,
@@ -153,6 +156,28 @@ pub fn normalized_signature<'tcx>(
         sig
     };
     Ok(tcx.instantiate_bound_regions_with_erased(sig))
+}
+
+pub fn lower_hex_trait(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.crate_name(id.krate).as_str() == "core"
+        && matches!(
+            tcx.def_path_str(id).as_str(),
+            "std::fmt::LowerHex" | "core::fmt::LowerHex"
+        )
+}
+
+// format_args! constructs an Argument rather than calling the selected
+// formatter directly. Both the signature scan and lowering need that edge.
+pub fn lower_hex_fmt(tcx: TyCtxt<'_>) -> Option<DefId> {
+    let tr = tcx
+        .all_local_trait_impls(())
+        .keys()
+        .copied()
+        .find(|id| lower_hex_trait(tcx, *id))?;
+    tcx.associated_items(tr)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "fmt")
+        .map(|item| item.def_id)
 }
 
 // Describe a parameter bounded only by Fn with scalar inputs and a Copy result.
@@ -863,6 +888,19 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             }
             hir::ExprKind::Call(fun, _) => {
                 if let ty::FnDef(method, args) = *self.check.expr_ty(fun).kind() {
+                    if self.tcx.crate_name(method.krate).as_str() == "core"
+                        && self
+                            .tcx
+                            .opt_item_name(method)
+                            .is_some_and(|n| n.as_str() == "new_lower_hex")
+                        && self.tcx.def_path_str(method).contains("fmt::rt::Argument")
+                        && let Some(ty) = args.skip_binder().types().next()
+                        && ty.has_non_region_param()
+                        && matches!(ty.kind(), ty::Adt(..))
+                        && let Some(fmt) = lower_hex_fmt(self.tcx)
+                    {
+                        self.forward_edges(fmt, self.tcx.mk_args(&[ty.into()]), false);
+                    }
                     if let Some(tr) = self.tcx.trait_of_assoc(method)
                         && let Some(self_ty) =
                             args.skip_binder().iter().find_map(|arg| arg.as_type())
@@ -1884,19 +1922,22 @@ impl<'tcx> Function<'tcx> {
         // Any trait method shaped like Display::fmt uses the same in-memory
         // buffer model: exactness does not depend on which trait declared it
         // (serde's Expected::fmt, manual Debug impls, …).
-        let display_fmt = (tcx.trait_of_assoc(id).is_some() || tcx.impl_of_assoc(id).is_some())
-            && sig.inputs().len() == 2
+        // Free helpers with a shared first argument can use this model too.
+        let display_fmt = sig.inputs().len() == 2
+            && (tcx.trait_of_assoc(id).is_some()
+                || tcx.impl_of_assoc(id).is_some()
+                || matches!(sig.inputs()[0].kind(), ty::Ref(_, _, hir::Mutability::Not)))
             && matches!(
                 result_parts(tcx, sig.output()),
                 Some((value, error)) if value.is_unit()
                     && matches!(error.kind(), ty::Adt(def, _) if matches!(tcx.def_path_str(def.did()).as_str(), "core::fmt::Error" | "std::fmt::Error"))
             )
             && matches!(
-                sig.inputs()[1].peel_refs().kind(),
-                ty::Adt(def, _) if matches!(
-                    tcx.def_path_str(def.did()).as_str(),
-                    "core::fmt::Formatter" | "std::fmt::Formatter"
-                )
+                sig.inputs()[1].kind(),
+                ty::Ref(_, formatter, hir::Mutability::Mut)
+                    if matches!(formatter.kind(), ty::Adt(def, _)
+                        if matches!(tcx.def_path_str(def.did()).as_str(),
+                            "core::fmt::Formatter" | "std::fmt::Formatter"))
             );
         self.display_fmt = display_fmt;
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
@@ -1949,7 +1990,22 @@ impl<'tcx> Function<'tcx> {
             };
             if display_fmt && index == 1 {
                 self.fmt_param = Some(index);
-                self.params.push((name, "str".into()));
+                let receiver = sig.inputs()[0].peel_refs();
+                self.fmt_lower_hex = key.args.is_none()
+                    && receiver.has_non_region_param()
+                    && receiver.ty_adt_def().is_some()
+                    && tcx.param_env(id).caller_bounds().any(|clause| {
+                        clause.as_trait_clause().is_some_and(|bound| {
+                            let bound = bound.skip_binder();
+                            bound.self_ty() == receiver && lower_hex_trait(tcx, bound.def_id())
+                        })
+                    });
+                let mapped = if self.fmt_lower_hex {
+                    format!("fn({}) -> str", self.params[0].1)
+                } else {
+                    "str".into()
+                };
+                self.params.push((name, mapped));
                 continue;
             }
             let mapped = match ty.peel_refs().kind() {
@@ -2601,7 +2657,7 @@ impl<'tcx> Function<'tcx> {
             .params
             .iter()
             .enumerate()
-            .filter(|(i, _)| self.fmt_param != Some(*i))
+            .filter(|(i, _)| self.fmt_lower_hex || self.fmt_param != Some(*i))
             .map(|(i, (param, ty))| {
                 let mode = if self.effects.mutable.contains(&i) {
                     "mut "
@@ -3496,7 +3552,7 @@ fn unique_name(base: String, used: &mut HashSet<String>) -> String {
 
 // The type can come from the impl of a supertrait, as MinInt::Unsigned does
 // for Int.
-fn implemented_type<'tcx>(
+pub(crate) fn implemented_type<'tcx>(
     tcx: TyCtxt<'tcx>,
     implementor: Ty<'tcx>,
     item: DefId,
@@ -4513,6 +4569,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         } else {
             program.witness_impls(id)
         };
+        // Projected integers can carry a formatting bound even when the
+        // actual conversion lives on the projection owner's witness.
+        let radix_trait = matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::fmt::LowerHex"
+                | "std::fmt::LowerHex"
+                | "core::fmt::UpperHex"
+                | "std::fmt::UpperHex"
+                | "core::fmt::Octal"
+                | "std::fmt::Octal"
+                | "core::fmt::Binary"
+                | "std::fmt::Binary"
+        );
         let primitive_trait = matches!(
             tcx.def_path_str(id).as_str(),
             "core::clone::Clone"
@@ -4576,16 +4645,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 | "core::ops::BitXorAssign"
                 | "std::ops::BitXorAssign"
         );
-        if primitive_trait
-            && (local_impls.is_empty()
-                || partial_eq
-                || tcx.is_lang_item(id, crate::LangItem::Clone))
+        if (radix_trait
+            || primitive_trait
+                && (local_impls.is_empty()
+                    || partial_eq
+                    || tcx.is_lang_item(id, crate::LangItem::Clone)))
             && tcx.crate_name(id.krate).as_str() == "core"
         {
             let primitive_impls = [
                 "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
             ];
             'implementors: for implementor in primitive_impls {
+                if radix_trait && matches!(implementor, "f32" | "f64") {
+                    continue;
+                }
                 if !primitive_trait_implementor_valid(tcx.def_path_str(id).as_str(), implementor) {
                     continue;
                 }
@@ -4935,6 +5008,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     if dispatch_ty.has_non_region_param() {
                         supported = false;
                         break;
+                    }
+                    if operation.method == assoc {
+                        let Some(bits) = crate::lower::radix_bits(dispatch_ty, "arg0") else {
+                            supported = false;
+                            break;
+                        };
+                        let Ok(input) = program.types.blood(dispatch_ty) else {
+                            supported = false;
+                            break;
+                        };
+                        methods.push(format!(
+                            "fn {}(arg0: {input}) -> u64 {{ {bits} }}",
+                            operation.name
+                        ));
+                        continue;
                     }
                     let Some(method_trait) = tcx.trait_of_assoc(operation.method) else {
                         supported = false;

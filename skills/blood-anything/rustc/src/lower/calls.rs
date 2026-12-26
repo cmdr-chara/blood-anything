@@ -738,7 +738,32 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         }
         self.check_ordering(target, args)?;
-        self.specialization_key(target, args)
+        let key = self.specialization_key(target, args)?;
+        if key.args.is_none()
+            && self
+                .program
+                .functions
+                .get(&key)
+                .is_some_and(|f| f.fmt_lower_hex)
+        {
+            // The generic entry point takes an explicit formatting witness.
+            // For a concrete tuple, specialize the forwarding body so rustc
+            // resolves the actual impl, just as for scalar instantiations.
+            if args.len() == 1
+                && let Some(t) = args[0].as_type()
+                && let ty::Tuple(fields) = t.kind()
+                && fields
+                    .iter()
+                    .all(|t| t.is_primitive() && !wide_int(t) && !t.is_str())
+            {
+                return Ok(Key {
+                    id: target,
+                    args: Some(args),
+                });
+            }
+            return Err("unresolved LowerHex formatter witness".into());
+        }
+        Ok(key)
     }
 
     pub(super) fn specialization_key(
@@ -3049,6 +3074,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => (),
             }
         }
+        if let Some(buf) = self.fmt_buffer()
+            && let [receiver, formatter] = args
+            && self.fmt_param_use(formatter)
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| crate::program::lower_hex_trait(tcx, tr))
+            && tcx.item_name(id).as_str() == "fmt"
+        {
+            let ty = self.check.expr_ty_adjusted(receiver).peel_refs();
+            if ty.is_integral() && self.check.expr_ty(receiver).peel_refs() == ty {
+                return self.push_integer_hex(&buf, ty, receiver);
+            }
+            let (target, types) = self.resolved(id, generic_args.skip_binder());
+            if target.is_local() {
+                let key = self.call_key(target, types)?;
+                let text = self.invoke_instantiated(key, &[receiver], None, Some(types), None)?;
+                return Ok(format!("{{ {buf}.push({text}) }}"));
+            }
+            let caller = &self.program.functions[&self.key];
+            if caller.fmt_lower_hex
+                && generic_args.skip_binder().type_at(0)
+                    == normalized_signature(tcx, self.key)?.inputs()[0].peel_refs()
+            {
+                let witness = &caller.params[1].0;
+                let value = self.expr(receiver)?;
+                return Ok(format!("{{ {buf}.push({witness}({value})) }}"));
+            }
+        }
         // UFCS forwards `fmt::Display::fmt(&x, f)` arrive as plain calls:
         // the inner text lands in the same append-only buffer.
         if self.fmt_buffer().is_some()
@@ -3972,6 +4025,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &[&'tcx Expr<'tcx>],
     ) -> Code {
         let key = self.call_key(target, types)?;
+        if self
+            .program
+            .functions
+            .get(&Key::original(target))
+            .is_some_and(|f| f.display_fmt)
+        {
+            let [value, formatter] = args else {
+                return Err("formatter arguments".into());
+            };
+            if !self.fmt_param_use(formatter) {
+                return Err("forwarding an unrelated formatter".into());
+            }
+            let buf = self.fmt_buffer().ok_or("missing formatter")?;
+            let text = self.invoke_instantiated(key, &[*value], None, Some(types), None)?;
+            return Ok(format!("{{ {buf}.push({text}) }}"));
+        }
         let start = self.calls.len();
         let code = self.invoke_instantiated(key, args, None, Some(types), None)?;
         let callee = &self.program.functions[&key];

@@ -69,7 +69,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Ok(format!("({}u64, {}u64)", n as u64, n >> 64))
             }
             E::Cast(arg, _) => self.wide_cast(arg, dest),
-            E::Field(base, field) => Ok(format!("({}).{field}", self.expr(base)?)),
+            E::Field(base, field) => {
+                let name = match self.check.expr_ty_adjusted(base).peel_refs().kind() {
+                    ty::Adt(..) => ident(field),
+                    ty::Tuple(fields) if fields.len() == 1 => ident(field),
+                    _ => field.to_string(),
+                };
+                Ok(format!("({}).{name}", self.expr(base)?))
+            }
             E::Unary(UnOp::Not, arg) if dest.is_integral() => {
                 let value = self.wide_value(arg)?;
                 let x = self.unique_local(format!("baWide{}", arg.hir_id.local_id.as_u32()));

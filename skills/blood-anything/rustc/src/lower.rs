@@ -57,6 +57,20 @@ struct FmtOperands<'tcx> {
     field_by_ctor: Vec<usize>,
 }
 
+// Radix formatting uses the unsigned bit pattern of the original width.
+// Keep the conversion identical for concrete operands and projected witnesses.
+pub(crate) fn radix_bits(ty: Ty<'_>, value: &str) -> Option<String> {
+    match ty.kind() {
+        ty::Uint(ty::UintTy::U64 | ty::UintTy::Usize) => Some(value.to_owned()),
+        ty::Uint(ty::UintTy::U8 | ty::UintTy::U16 | ty::UintTy::U32)
+        | ty::Int(ty::IntTy::I64 | ty::IntTy::Isize) => Some(format!("({value}).to_u64()")),
+        ty::Int(ty::IntTy::I8) => Some(format!("({value}).to_u8().to_u64()")),
+        ty::Int(ty::IntTy::I16) => Some(format!("({value}).to_u16().to_u64()")),
+        ty::Int(ty::IntTy::I32) => Some(format!("({value}).to_u32().to_u64()")),
+        _ => None,
+    }
+}
+
 #[derive(Default)]
 pub struct FmtSpec {
     pub fill: u32,
@@ -3185,6 +3199,87 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn fmt_lower_hex_text(&mut self, ty: Ty<'tcx>, arg: &'tcx Expr<'tcx>, value: &str) -> Code {
+        // LowerHex has no diagnostic item. Find the core trait, then let
+        // rustc select its impl in the caller's generic environment.
+        let tcx = self.tcx;
+        let fmt = crate::program::lower_hex_fmt(tcx).ok_or("no local LowerHex")?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let instance = ty::Instance::try_resolve(tcx, env, fmt, tcx.mk_args(&[ty.into()]))
+            .ok()
+            .flatten()
+            .filter(|instance| instance.def_id().is_local())
+            .ok_or("unresolved local LowerHex::fmt")?;
+        let key = self.call_key(instance.def_id(), instance.args)?;
+        if let Some(function) = self.program.functions.get(&key) {
+            if !function.effects.mutable.is_empty() {
+                return Err("fmt lower hex effect".into());
+            }
+        }
+        self.invoke_instantiated(key, &[arg], None, Some(instance.args), Some(&[value]))
+    }
+
+    fn fmt_projected_radix(&mut self, ty: Ty<'tcx>, value: &str) -> Code {
+        use crate::types::{projection_name, trait_name};
+        let tcx = self.tcx;
+        let ty::Alias(_, alias) = ty.kind() else {
+            return Err("fmt radix type".into());
+        };
+        let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+            return Err("fmt radix type".into());
+        };
+        let ty::Param(param) = alias.args.type_at(0).kind() else {
+            return Err("fmt radix type".into());
+        };
+        let owner = tcx.parent(assoc);
+        let name = format!("baRadixBits_{}", tcx.item_name(assoc));
+        // A LowerHex bound alone is insufficient: an ADT can print arbitrary
+        // text. Only add the operation if every local witness is an integer.
+        let impls = self
+            .program
+            .types
+            .all_trait_impls
+            .get(&owner)
+            .ok_or("fmt radix trait")?;
+        if !self.projected_receiver(ty)
+            || alias.args.len() != 1
+            || impls.is_empty()
+            || impls.iter().any(|&imp| {
+                let receiver = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                crate::program::implemented_type(tcx, receiver, assoc)
+                    .and_then(|integer| radix_bits(integer, "arg0"))
+                    .is_none()
+            })
+            || tcx
+                .associated_items(owner)
+                .in_definition_order()
+                .any(|item| item.name().as_str() == name)
+        {
+            return Err("fmt non-integer radix projection".into());
+        }
+        let input = projection_name(tcx, "Self", assoc);
+        self.operations.push(Operation {
+            owner,
+            // This intrinsic belongs to the projection itself, not to a
+            // method of the projected type.
+            method: assoc,
+            declaration: format!("fn {name}(arg0: {input}) -> u64"),
+            name: name.clone(),
+            result: "u64".into(),
+            arg_count: 1,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: Some((assoc, alias.args)),
+            concrete_witness: false,
+        });
+        let parameter = type_param_name(param.name, param.index);
+        Ok(format!(
+            "{}.{name}<{parameter}>({value})",
+            trait_name(tcx, owner)
+        ))
+    }
+
     fn fmt_push_typed(
         &mut self,
         buf: &str,
@@ -3220,35 +3315,36 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             if spec.is_some_and(|spec| !spec.zero_pad || spec.sign_plus) {
                 return Err("fmt radix spec".into());
             }
-            let conv = match ty.kind() {
-                ty::Uint(k) if !matches!(k, rustc_middle::ty::UintTy::U128) => {
-                    if matches!(k, rustc_middle::ty::UintTy::U64 | rustc_middle::ty::UintTy::Usize) {
-                        value.clone()
-                    } else {
-                        format!("({value}).to_u64()")
-                    }
+            if ctor == FmtCtor::LowerHex && matches!(ty.kind(), ty::Adt(..)) {
+                if spec.is_some() {
+                    return Err("fmt radix spec".into());
                 }
-                ty::Int(k) if !matches!(k, rustc_middle::ty::IntTy::I128) => match k {
-                    rustc_middle::ty::IntTy::I8 => format!("({value}).to_u8().to_u64()"),
-                    rustc_middle::ty::IntTy::I16 => format!("({value}).to_u16().to_u64()"),
-                    rustc_middle::ty::IntTy::I32 => format!("({value}).to_u32().to_u64()"),
-                    _ => format!("({value}).to_u64()"),
-                },
-                _ => return Err("fmt radix type".into()),
+                let text = self.fmt_lower_hex_text(ty, arg, &value)?;
+                lines.push(format!("{buf}.push({text})"));
+                return Ok(());
+            }
+            let conv = match radix_bits(ty, &value) {
+                Some(bits) => bits,
+                None => self.fmt_projected_radix(ty, &value)?,
             };
             self.program.types.fmt_radix_used.set(true);
             if let Some(spec) = spec {
                 let width = self.fmt_width(spec, ctors, bound)?;
-                let digits = self.unique_local(format!("baFmtDigits{}", arg.hir_id.local_id.as_u32()));
+                let digits =
+                    self.unique_local(format!("baFmtDigits{}", arg.hir_id.local_id.as_u32()));
                 lines.push(format!("let {digits} = \"\".clone()"));
-                lines.push(format!("baFmtRadix(mut {digits}, {conv}, {radix}u64, {upper})"));
+                lines.push(format!(
+                    "baFmtRadix(mut {digits}, {conv}, {radix}u64, {upper})"
+                ));
                 // Radix digits are ASCII. Width is a minimum, even for negative
                 // integers whose full two's complement pattern must be printed.
                 lines.push(format!(
                     "if {width} > {digits}.len() {{ std.text.push_pad_start(mut {buf}, {digits}, {width}, std.text.Char(48u32)) }} else {{ {buf}.push({digits}) }}"
                 ));
             } else {
-                lines.push(format!("baFmtRadix(mut {buf}, {conv}, {radix}u64, {upper})"));
+                lines.push(format!(
+                    "baFmtRadix(mut {buf}, {conv}, {radix}u64, {upper})"
+                ));
             }
             return Ok(());
         }

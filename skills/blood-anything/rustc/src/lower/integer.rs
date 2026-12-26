@@ -23,6 +23,47 @@ fn direct_method(name: &str) -> bool {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Forward the primitive's digits to the current Formatter. A caller
+    // supplying flags must still pass the format-hole checks: forwarding
+    // the formatter is not a write-only use that can ignore a spec.
+    pub(super) fn push_integer_hex(
+        &mut self,
+        buf: &str,
+        ty: Ty<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let value = self.expr(receiver)?;
+        let mut lines = Vec::new();
+        if wide_int(ty) {
+            // A nonzero high limb makes all sixteen low digits significant.
+            let pair = self.unique_local("baHexPair".into());
+            let low = self.unique_local("baHexLow".into());
+            self.program.types.fmt_radix_used.set(true);
+            lines.push(format!("let {pair}: (u64, u64) = {value}"));
+            lines.push(format!(
+                "if {pair}.1 == 0 {{ baFmtRadix(mut {buf}, {pair}.0, 16u64, false) }} else {{
+    baFmtRadix(mut {buf}, {pair}.1, 16u64, false)
+    let {low} = \"\".clone()
+    baFmtRadix(mut {low}, {pair}.0, 16u64, false)
+    std.text.push_pad_start(mut {buf}, {low}, 16u64, std.text.Char(48u32))
+}}"
+            ));
+        } else {
+            self.fmt_push_typed(
+                buf,
+                ty,
+                value,
+                receiver,
+                None,
+                FmtCtor::LowerHex,
+                &[],
+                &[],
+                &mut lines,
+            )?;
+        }
+        Ok(block(&lines))
+    }
+
     // Compare in the original type. Only bounds strictly inside its range
     // need a check, so each emitted constant is representable in Blood.
     pub(super) fn integer_fits(&mut self, value: &'tcx Expr<'tcx>, dest: Ty<'tcx>) -> Code {
