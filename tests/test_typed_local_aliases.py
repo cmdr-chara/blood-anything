@@ -117,9 +117,21 @@ pub fn unstable(i: usize) -> u32 {
     let r = &([room(1), room(2)])[i % 2];
     r.level
 }
+pub struct Proxy<'a> { rooms: &'a [Room] }
+pub fn replace_field<'a>(p: &mut Proxy<'a>, other: &'a [Room], i: usize) -> u32 {
+    let r = &p.rooms[i % 2];
+    p.rooms = other;
+    r.level
+}
+pub fn replace_inner<'a>(p: &mut &'a [Room], other: &'a [Room], i: usize) -> u32 {
+    let r = &p[i % 2];
+    *p = other;
+    r.level
+}
 """)
         self.assertIsNone(todos["levels"])
-        self.assertEqual(todos["unstable"], "borrowed place alias")
+        for name in ("unstable", "replace_field", "replace_inner"):
+            self.assertEqual(todos[name], "borrowed place alias")
 
     def test_shared_field_of_mutable_owner(self):
         todos = self.verify("""

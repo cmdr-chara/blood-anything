@@ -765,15 +765,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         false
     }
 
-    // A local, possibly projected through fields and built-in references.
+    // Allow one fixed reference at the root, then only owned fields.
+    // Borrowing through a shared reference does not pin its storage slot:
+    // after r = &p.rooms[i], Rust may still allow p.rooms = other.
     // Overloaded deref can run code and yield a different place on each use.
     fn local_field_place(&self, place: &Expr<'tcx>) -> bool {
         match place.kind {
             E::Path(_) => {
                 self.place_root(place).is_some()
-                    && (!self.check.expr_ty(place).is_ref() || self.fixed_local(place))
+                    && match self.check.expr_ty(place).kind() {
+                        ty::Ref(_, inner, _) => !inner.is_ref() && self.fixed_local(place),
+                        _ => true,
+                    }
             }
-            E::Field(base, _) => {
+            E::Field(base, _) if !self.check.expr_ty(place).is_ref() => {
                 !self.check.expr_adjustments(base).iter().any(|adjustment| {
                     matches!(
                         adjustment.kind,
@@ -5906,7 +5911,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                     )
                                     || !matches!(place.kind, E::Field(..))
                                     || !self.local_field_place(place)
-                                    || self.check.expr_ty(place).is_ref()
                                 {
                                     return Err("borrowed place alias".into());
                                 }
