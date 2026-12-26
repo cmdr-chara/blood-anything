@@ -94,6 +94,38 @@ fn generic_base(declaration: &str) -> &str {
     declaration.split(':').next().unwrap_or("").trim()
 }
 
+
+fn narrow_monomorph_type<'tcx>(types: &crate::types::Types<'tcx>, ty: Ty<'tcx>, depth: u8) -> bool {
+    if depth > 6 {
+        return false;
+    }
+    if ty.is_primitive() && !wide_int(ty) && !ty.is_str() || matches!(ty.kind(), ty::Closure(..)) {
+        return true;
+    }
+    match ty.kind() {
+        ty::Tuple(fields) => fields
+            .iter()
+            .all(|field| narrow_monomorph_type(types, field, depth + 1)),
+        ty::Array(element, _) => narrow_monomorph_type(types, *element, depth + 1),
+        ty::Adt(def, args) => {
+            if def.has_dtor(types.tcx) || types.blood(ty).is_err() {
+                return false;
+            }
+            if types.tcx.is_diagnostic_item(sym::Vec, def.did()) {
+                let element = args.type_at(0);
+                return element.is_primitive() && !wide_int(element) && !element.is_str();
+            }
+            (def.did().is_local()
+                || types.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                || types.tcx.is_diagnostic_item(sym::Result, def.did()))
+                && args
+                    .types()
+                    .all(|part| narrow_monomorph_type(types, part, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
     fn ordered_pair(
         &mut self,
@@ -822,11 +854,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // so these callees need rustc-style monomorphization. Adapter
                 // iterators are usually affine concrete structs rather than
                 // scalar Copy values.
-                return matches!(t.kind(), ty::Closure(..))
-                    || (!wide_int(t)
-                        && !t.has_non_region_param()
-                        && !t.is_ref()
-                        && self.program.types.blood(t).is_ok());
+                return !t.has_non_region_param()
+                    && !t.is_ref()
+                    && narrow_monomorph_type(&self.program.types, t, 0);
             }
             match t.kind() {
                 ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
