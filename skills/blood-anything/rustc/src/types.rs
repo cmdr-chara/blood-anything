@@ -2715,7 +2715,7 @@ impl<'tcx> Types<'tcx> {
     // concrete impl rather than scanning every implementor in the crate graph.
     // `#[automatically_derived]` can be written manually, so also require the
     // expansion span of the builtin derive exported by the standard trait's crate.
-    fn automatic_impl(&self, ty: Ty<'tcx>, tr: DefId, derive: rustc_span::Symbol) -> bool {
+    pub(crate) fn automatic_impl(&self, ty: Ty<'tcx>, tr: DefId, derive: rustc_span::Symbol) -> bool {
         let erased = self.tcx.erase_and_anonymize_regions(ty);
         self.tcx.local_trait_impls(tr).iter().any(|local| {
             let imp = local.to_def_id();

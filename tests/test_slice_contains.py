@@ -92,6 +92,16 @@ pub struct SneakyClone(pub u64);
 impl Clone for SneakyClone {
     fn clone(&self) -> Self { SneakyClone(99) }
 }
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct BuildingId(pub u64);
+#[derive(Copy, Clone, PartialEq)]
+pub struct Inner(pub u64);
+#[derive(Copy, Clone, PartialEq)]
+pub struct Outer { pub inner: Inner, pub tag: u8 }
+#[derive(Copy, Clone, PartialEq)]
+pub enum Choice { A(Inner), B { x: u8 }, C }
+#[derive(Copy, Clone, PartialEq)]
+pub struct FloatKey(pub f64);
 pub fn generic_contains<T: Copy + PartialEq>(xs: &[T], needle: T) -> bool {
     xs.contains(&needle)
 }
@@ -117,6 +127,28 @@ pub fn clone_probe(n: i32) -> i32 {
     let mut xs: Vec<SneakyClone> = Vec::new();
     let added = push_unique(&mut xs, SneakyClone(2));
     (xs[0].0 + added as u64) as i32
+}
+pub fn id_probe(n: i32) -> i32 {
+    let mut xs = vec![BuildingId(1)];
+    let added = push_unique(&mut xs, BuildingId((n as u64) % 3));
+    (xs.len() as u64 * 10 + added as u64) as i32
+}
+pub fn choice_probe(n: i32) -> i32 {
+    let needle = match (n as u64) % 4 {
+        0 => Choice::A(Inner(1)),
+        1 => Choice::A(Inner(2)),
+        2 => Choice::B { x: 2 },
+        _ => Choice::C,
+    };
+    let xs = [Choice::A(Inner(1)), Choice::B { x: 2 }, Choice::C];
+    generic_contains(&xs, needle) as i32
+}
+pub fn float_probe(n: i32) -> i32 {
+    let _ = n;
+    let nan = f64::from_bits(9221120237041090561);
+    let xs = [FloatKey(nan), FloatKey(-0.0)];
+    (generic_contains(&xs, FloatKey(nan)) as u64 * 2
+        + generic_contains(&xs, FloatKey(0.0)) as u64) as i32
 }
 """
 
@@ -213,9 +245,17 @@ class SliceContains(unittest.TestCase):
         self.assertEqual(report["blocked"], 0)
         self.assertCountEqual(
             report["verified_symbols"],
-            ["reverse_probe", "positional_probe", "early_probe", "clone_probe"],
+            [
+                "reverse_probe",
+                "positional_probe",
+                "early_probe",
+                "clone_probe",
+                "id_probe",
+                "choice_probe",
+                "float_probe",
+            ],
         )
-        self.assertEqual(report["verified_samples"], 128)
+        self.assertEqual(report["verified_samples"], 224)
         generated = self.port.parent / "full"
         result = subprocess.run(
             [*CLI, self.source, generated], capture_output=True, text=True
@@ -236,6 +276,17 @@ class SliceContains(unittest.TestCase):
     assert xs.len() == 2u64
     assert baport.push_unique<u64>(mut xs, 3u64)
     assert xs.len() == 3u64
+    let ids: Vec<baport.BuildingId> = [baport.BuildingId { field0: 1u64 }]
+    assert !baport.push_unique<baport.BuildingId>(mut ids, baport.BuildingId { field0: 1u64 })
+    assert baport.push_unique<baport.BuildingId>(mut ids, baport.BuildingId { field0: 2u64 })
+    assert ids.len() == 2u64
+    assert baport.generic_contains<baport.Outer>([baport.Outer { inner: baport.Inner { field0: 1u64 }, tag: 2u8 }], move baport.Outer { inner: baport.Inner { field0: 1u64 }, tag: 2u8 })
+    assert !baport.generic_contains<baport.Outer>([baport.Outer { inner: baport.Inner { field0: 1u64 }, tag: 2u8 }], move baport.Outer { inner: baport.Inner { field0: 1u64 }, tag: 3u8 })
+    assert baport.generic_contains<baport.Choice>([baport.Choice.A { field0: baport.Inner { field0: 1u64 } }], move baport.Choice.A { field0: baport.Inner { field0: 1u64 } })
+    assert !baport.generic_contains<baport.Choice>([baport.Choice.A { field0: baport.Inner { field0: 1u64 } }], move baport.Choice.C {})
+    let nan = f64.from_bits(9221120237041090561u64)
+    assert !baport.generic_contains<baport.FloatKey>([baport.FloatKey { field0: nan }], move baport.FloatKey { field0: nan })
+    assert baport.generic_contains<baport.FloatKey>([baport.FloatKey { field0: -0.0 }], move baport.FloatKey { field0: 0.0 })
 }
 """)
         native = subprocess.run(

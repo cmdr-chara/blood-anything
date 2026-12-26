@@ -3514,6 +3514,123 @@ pub struct Program<'tcx> {
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
 
+fn derived_witness_native_equality(ty: Ty<'_>) -> bool {
+    match ty.kind() {
+        ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => {
+            !wide_int(ty)
+        }
+        _ => false,
+    }
+}
+
+// Derived PartialEq has no user-written body to reuse. Structural equality
+// is still fully determined by rustc's shallow structural marker: expand it
+// field by field so manual implementations nested inside are never erased.
+pub(crate) fn derived_witness_equality<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    left: &str,
+    ty: Ty<'tcx>,
+    right: &str,
+    depth: usize,
+) -> Option<Vec<String>> {
+    if depth > 24 {
+        return None;
+    }
+    if wide_int(ty) {
+        return Some(vec![
+            format!("({left}).0 == ({right}).0"),
+            format!("({left}).1 == ({right}).1"),
+        ]);
+    }
+    if derived_witness_native_equality(ty) {
+        return Some(vec![format!("{left} == {right}")]);
+    }
+    if let ty::Tuple(fields) = ty.kind() {
+        let mut tests = Vec::new();
+        for (index, field) in fields.iter().enumerate() {
+            let name = if fields.len() == 1 {
+                "field0".to_owned()
+            } else {
+                index.to_string()
+            };
+            tests.extend(derived_witness_equality(
+                tcx,
+                &format!("({left}).{name}"),
+                field,
+                &format!("({right}).{name}"),
+                depth + 1,
+            )?);
+        }
+        return Some(tests);
+    }
+    let ty::Adt(def, args) = ty.kind() else {
+        return None;
+    };
+    if !def.did().is_local() || def.has_dtor(tcx) || !ty.is_structural_eq_shallow(tcx) {
+        return None;
+    }
+    if def.is_struct() {
+        let mut tests = Vec::new();
+        for field in def.all_fields() {
+            let field_ty = field.ty(tcx, args).skip_normalization();
+            let name = ident(field.name);
+            tests.extend(derived_witness_equality(
+                tcx,
+                &format!("({left}).{name}"),
+                field_ty,
+                &format!("({right}).{name}"),
+                depth + 1,
+            )?);
+        }
+        return Some(tests);
+    }
+    if !def.is_enum() {
+        return None;
+    }
+    let mut arms = Vec::new();
+    for variant in def.variants().iter() {
+        let mut lhs = Vec::new();
+        let mut rhs = Vec::new();
+        let mut tests = Vec::new();
+        for (index, field) in variant.fields.iter().enumerate() {
+            let field_ty = field.ty(tcx, args).skip_normalization();
+            let a = format!("baEqL{depth}_{index}");
+            let b = format!("baEqR{depth}_{index}");
+            tests.extend(derived_witness_equality(
+                tcx,
+                &a,
+                field_ty,
+                &b,
+                depth + 1,
+            )?);
+            let name = ident(field.name);
+            lhs.push(format!("{name}: {a}"));
+            rhs.push(format!("{name}: {b}"));
+        }
+        let pattern = |fields: Vec<String>| {
+            let name = ident(variant.name);
+            if fields.is_empty() {
+                format!(".{name}")
+            } else {
+                format!(".{name} {{ {} }}", fields.join(", "))
+            }
+        };
+        let equal = if tests.is_empty() {
+            "true".to_owned()
+        } else {
+            tests.join(" && ")
+        };
+        arms.push(format!("({}, {}) => {equal}", pattern(lhs), pattern(rhs)));
+    }
+    if def.variants().len() > 1 {
+        arms.push("_ => false".into());
+    }
+    Some(vec![format!(
+        "(match ({left}, {right}) {{ {} }})",
+        arms.join(", ")
+    )])
+}
+
 fn private_float_candidate(tcx: TyCtxt<'_>, owner: DefId) -> bool {
     owner.as_local().is_some_and(|local| {
         !tcx.effective_visibilities(()).is_exported(local)
@@ -3529,13 +3646,38 @@ impl<'tcx> Program<'tcx> {
         let tcx = self.types.tcx;
         let mut rows = Vec::new();
         let mut counts = HashMap::<_, usize>::new();
-        for &imp in self
+        let mut implementations: Vec<DefId> = self
             .types
             .trait_implementations
             .get(&tr)
             .into_iter()
             .flatten()
-        {
+            .copied()
+            .collect();
+        if tcx.is_lang_item(tr, crate::LangItem::PartialEq) {
+            // Derived impls are not HIR free items, so the initial impl scan
+            // cannot register them. They are still real rustc witnesses; use
+            // the builtin derive expansion identity before admitting one.
+            for local in tcx.local_trait_impls(tr) {
+                let imp = local.to_def_id();
+                let implementation = tcx
+                    .impl_trait_ref(imp)
+                    .instantiate_identity()
+                    .skip_normalization();
+                let ty = implementation.self_ty();
+                if implementation.args.type_at(1).peel_refs() == ty.peel_refs()
+                    && matches!(ty.kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
+                    && ty.is_structural_eq_shallow(tcx)
+                    && self.types.is_copy(ty)
+                    && self
+                        .types
+                        .automatic_impl(ty, tr, rustc_span::sym::PartialEq)
+                {
+                    implementations.push(imp);
+                }
+            }
+        }
+        for imp in implementations {
             let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
             if ty.has_non_region_param() || wide_int(ty) || crate::types::uninhabited_ty(tcx, ty, 0)
             {
@@ -3795,6 +3937,20 @@ impl<'tcx> Program<'tcx> {
             .filter(|operation| operation.owner == owner)
         {
             if !seen.insert((operation.method, operation.projection.map(|(item, _)| item))) {
+                continue;
+            }
+            if self.types.tcx.is_automatically_derived(imp) {
+                if derived_witness_equality(
+                    self.types.tcx,
+                    "arg0",
+                    implementor_ty,
+                    "arg1",
+                    0,
+                )
+                .is_none()
+                {
+                    return false;
+                }
                 continue;
             }
             let key = self.witness_key(operation, imp, implementor_ty);
@@ -6594,6 +6750,38 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     &trait_substitutions,
                 ) {
                     methods.push(method);
+                    continue;
+                }
+                if partial_eq && tcx.is_automatically_derived(imp) {
+                    let Some(tests) = derived_witness_equality(
+                        tcx,
+                        "arg0",
+                        implementor_ty,
+                        "arg1",
+                        0,
+                    ) else {
+                        supported = false;
+                        break;
+                    };
+                    let equality = if tests.is_empty() {
+                        "true".into()
+                    } else {
+                        tests.join(" && ")
+                    };
+                    let body = match operation.name.as_str() {
+                        "eq" => equality,
+                        // Derived implementations inherit the trait's ne
+                        // default, which is exactly the negation of eq.
+                        "ne" => format!("!({equality})"),
+                        _ => {
+                            supported = false;
+                            break;
+                        }
+                    };
+                    methods.push(format!(
+                        "fn {}(arg0: {implementor}, arg1: {implementor}) -> bool {{ {body} }}",
+                        operation.name
+                    ));
                     continue;
                 }
                 let key = resolved

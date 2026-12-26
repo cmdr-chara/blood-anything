@@ -724,7 +724,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .program
                 .witness_impls(owner)
                 .iter()
-                .any(|(_, implementor, _)| *implementor == elem)
+                .any(|(imp, implementor, _)| {
+                    *implementor == elem
+                        && (!self.tcx.is_automatically_derived(*imp)
+                            || crate::program::derived_witness_equality(
+                                self.tcx, "arg0", elem, "arg1", 0,
+                            )
+                            .is_some())
+                })
         {
             let Some(method) = self
                 .tcx
