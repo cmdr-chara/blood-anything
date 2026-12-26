@@ -8299,6 +8299,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .peel_refs()
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+            && !matches!(ty.peel_refs().kind(), ty::Adt(def, box_args)
+                if def.is_box()
+                    && self.program.types.global_allocator(box_args)
+                    && box_args.type_at(0).is_str())
             && !self.program.types.shared_text(ty.peel_refs())
         {
             return Err("custom string coercion".into());
@@ -9875,12 +9879,52 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     return Err("range match without fallback".into());
                 }
                 let result = result_parts(self.tcx, self.check.expr_ty(head)).is_some();
+                let error_payload_unused = result
+                    && arms.iter().all(|arm| match arm.pat.kind {
+                        PatKind::Wild => true,
+                        PatKind::TupleStruct(ref path, fields, _) => {
+                            let Some(ctor) = self
+                                .check
+                                .qpath_res(path, arm.pat.hir_id)
+                                .opt_def_id()
+                            else {
+                                return false;
+                            };
+                            if self
+                                .tcx
+                                .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultErr)
+                            {
+                                matches!(fields, [inner] if matches!(inner.kind, PatKind::Wild))
+                            } else {
+                                self.tcx
+                                    .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultOk)
+                            }
+                        }
+                        _ => false,
+                    });
+                let parsed_result = if error_payload_unused {
+                    self.parse_number(head)?
+                } else {
+                    None
+                };
                 let loan_match = if result {
                     None
                 } else {
                     self.mutable_loan_match(head)?
                 };
-                let subject = if result {
+                let subject = if let Some(parsed) = parsed_result {
+                    let ok_ty = result_parts(self.tcx, self.check.expr_ty(head))
+                        .map(|pair| pair.0)
+                        .ok_or("parse Result shape")?;
+                    let ok = self.ty(ok_ty)?;
+                    let payload = self.unique_local(format!(
+                        "baParseOk{}",
+                        head.hir_id.local_id.as_u32()
+                    ));
+                    format!(
+                        "match {parsed} {{ .Some({payload}) => std.Result<{ok}, ()>.Ok({payload}), .None => std.Result<{ok}, ()>.Err(()) }}"
+                    )
+                } else if result {
                     self.capture_result(head)?
                 } else if let Some((_, _, _, subject)) = &loan_match {
                     subject.clone()

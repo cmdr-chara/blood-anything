@@ -4672,7 +4672,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     // str::parse as an Option when the error payload is discarded.
-    fn parse_number(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+    pub(super) fn parse_number(
+        &mut self,
+        call: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
         let text = match call.kind {
             E::MethodCall(_, text, [], _)
                 if self
@@ -4686,7 +4689,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if matches!(fun.kind, E::Path(_))
                     && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
                     && self.tcx.def_kind(id) == hir::def::DefKind::AssocFn
-                    && self.str_method(id, "parse") =>
+                    && (self.str_method(id, "parse")
+                        || self.tcx.item_name(id).as_str() == "from_str") =>
             {
                 text
             }
@@ -4695,6 +4699,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some((number, _)) = result_parts(self.tcx, self.check.expr_ty(call)) else {
             return Ok(None);
         };
+        if let E::Call(fun, [_]) = call.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self.tcx.item_name(id).as_str() == "from_str"
+        {
+            let exact_trait = |tr| {
+                matches!(
+                    self.tcx.def_path_str(tr).as_str(),
+                    "core::str::FromStr" | "core::str::traits::FromStr" | "std::str::FromStr"
+                )
+            };
+            let exact_from_str = self.tcx.trait_of_assoc(id).is_some_and(&exact_trait)
+                || self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                    matches!(self.tcx.def_kind(imp), DefKind::Impl { of_trait: true }) && {
+                        let tr = self
+                            .tcx
+                            .impl_trait_ref(imp)
+                            .instantiate_identity()
+                            .skip_normalization();
+                        exact_trait(tr.def_id)
+                            && tr.self_ty() == number
+                            && self.tcx.crate_name(imp.krate).as_str() == "core"
+                    }
+                });
+            if !exact_from_str {
+                return Ok(None);
+            }
+        }
         // Parsing f32 through f64 would introduce double rounding.
         if let ty::Float(width) = number.kind() {
             let helper = match width {
@@ -4715,10 +4746,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             "baParseUnsigned"
         };
         self.helper(helper);
+        let bits = number.int_size_and_signed(self.tcx).0.bits() as u32;
+        let max = u64::MAX >> (64 - bits + signed as u32);
         let number = self.ty(number)?;
         let wide = if signed { "i64" } else { "u64" };
-        let bits: u32 = number[1..].parse().map_err(|_| "integer width")?;
-        let max = u64::MAX >> (64 - bits + signed as u32);
         let call = format!("{helper}({}, {max})", self.expr(text)?);
         Ok(Some(if number == wide {
             call
@@ -7652,7 +7683,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if args.is_empty()
             && matches!(name, "len" | "is_empty")
-            && matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Adt(def, box_args) if def.is_box() && matches!(box_args.type_at(0).kind(), ty::Slice(_)))
+            && matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Adt(def, box_args) if def.is_box() && (matches!(box_args.type_at(0).kind(), ty::Slice(_)) || box_args.type_at(0).is_str()))
         {
             let len = format!("({}).len()", self.expr(receiver)?);
             return Ok(if name == "len" {
@@ -7973,6 +8004,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             // Box<[T]> uses the same contiguous Vec representation here. The
             // exact capacity is not observable through the box interface.
+            let value = self.direct_value(receiver)?;
+            let value = if matches!(receiver.kind, E::Path(_) | E::Field(..)) {
+                format!("move {value}")
+            } else {
+                value
+            };
+            return Ok(value);
+        }
+        if args.is_empty()
+            && name == "into_boxed_str"
+            && !id.is_local()
+            && matches!(tcx.crate_name(id.krate).as_str(), "alloc" | "std")
+            && ty
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+            && matches!(self.check.expr_ty(e).kind(), ty::Adt(def, box_args)
+                if def.is_box()
+                    && self.program.types.global_allocator(box_args)
+                    && box_args.type_at(0).is_str())
+        {
+            // Box<str> is already the Blood text representation. Its spare
+            // capacity cannot be observed through the box interface.
             let value = self.direct_value(receiver)?;
             let value = if matches!(receiver.kind, E::Path(_) | E::Field(..)) {
                 format!("move {value}")
@@ -9081,6 +9134,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "(if {recv}.len() == 0 {{ {output}.None }} else {{ {output}.Some({recv}[{index}].clone()) }})"
                 ));
             }
+        }
+        if string
+            && name == "truncate"
+            && let [at] = args
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let mut lines = Vec::new();
+            let recv = self.vector_edit_place(receiver, &mut lines)?;
+            let len = self.unique_local(format!("baLen{}", at.hir_id.local_id.as_u32()));
+            lines.push(format!("let {len}: u64 = {}", self.expr(at)?));
+            lines.push(format!(
+                "if {len} < {recv}.len() {{ {recv} = ({recv}[0..{len}]).clone() }}"
+            ));
+            return Ok(block(&lines));
         }
         if string
             && matches!(
