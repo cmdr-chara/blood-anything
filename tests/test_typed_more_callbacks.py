@@ -61,6 +61,40 @@ pub fn numeric(n: u32) -> u32 {
         self.assertCountEqual(report["verified_symbols"], ["blank", "ascii", "numeric"])
         self.assertEqual(report["verified_samples"], 120)
 
+    def test_chunk_copy(self):
+        report = self.translate(r"""
+#[derive(Clone, Copy)]
+struct Range { min: u32, max: u32 }
+pub fn ranges(n: u32) -> u32 {
+    let mut calls = 0;
+    let mut xs = [Range { min: 0, max: n }, Range { min: 1, max: 4 }, Range { min: 8, max: 9 }];
+    let parts: Vec<Vec<Range>> = xs.chunks({ calls += 1; (n % 4 + 1) as usize })
+        .map(<[Range]>::to_vec).collect();
+    xs[0].max = 7;
+    let mut hash = calls + xs[0].max;
+    for part in parts {
+        hash = hash.wrapping_mul(17) ^ part.len() as u32;
+        for r in part { hash = hash.wrapping_mul(31) ^ r.min ^ r.max; }
+    }
+    hash
+}
+""", "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 40)
+
+    def test_reject_custom_slice_clone(self):
+        report = self.translate(r"""
+struct Special(u32);
+impl Clone for Special {
+    fn clone(&self) -> Self { Special(self.0.wrapping_add(1)) }
+}
+pub fn custom(xs: &[Special]) -> usize { xs.chunks(1).map(<[Special]>::to_vec).count() }
+pub fn refs(xs: &[&u32]) -> usize { xs.chunks(1).map(<[&u32]>::to_vec).count() }
+""")
+        items = {f["name"]: f for f in report["functions"]}
+        for name in ["custom", "refs"]:
+            self.assertEqual(items[name]["todo"], "unsupported slice clone callback", name)
+
     def test_named_filter_map(self):
         report = self.translate(r"""
 struct Category { value: u32 }
