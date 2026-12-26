@@ -1705,6 +1705,7 @@ impl<'tcx> Types<'tcx> {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("({})", fields.join(", ")))
             }
+            ty::Adt(..) if self.shared_text(ty) => Ok("str".into()),
             ty::Adt(def, args)
                 if tcx.is_diagnostic_item(sym::Vec, def.did())
                     || tcx.is_lang_item(def.did(), crate::LangItem::Option) =>

@@ -98,10 +98,41 @@ impl<'a> Iterator for OptNames<'a> {
         self.it.count()
     }
 }
+
+pub struct Caps {
+    slots: Vec<Option<u32>>,
+}
+impl Caps {
+    pub fn new(slots: Vec<Option<u32>>) -> Caps {
+        Caps { slots }
+    }
+    pub fn get_group(&self, index: usize) -> Option<u32> {
+        self.slots.get(index).copied().flatten()
+    }
+}
+pub struct CaptureIter<'a> {
+    caps: &'a Caps,
+    names: Enumerate<OptNames<'a>>,
+}
+impl<'a> CaptureIter<'a> {
+    pub fn new(caps: &'a Caps, names: OptNames<'a>) -> CaptureIter<'a> {
+        CaptureIter { caps, names: names.enumerate() }
+    }
+}
+impl<'a> Iterator for CaptureIter<'a> {
+    type Item = Option<u32>;
+    fn next(&mut self) -> Option<Option<u32>> {
+        let (group_index, _) = self.names.next()?;
+        Some(self.caps.get_group(group_index))
+    }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.names.size_hint()
+    }
+}
 '''
 
 APP = r'''
-use depiter::{OptNames, PatternSet, PatternSetIter};
+use depiter::{CaptureIter, OptNames, PatternSet, PatternSetIter};
 use std::iter::Enumerate;
 use std::slice::Iter;
 
@@ -144,6 +175,13 @@ impl<'r> Iterator for Names<'r> {
     fn count(self) -> usize {
         self.0.count()
     }
+}
+
+pub fn capture_next_probe(it: &mut CaptureIter<'_>) -> Option<Option<u32>> {
+    it.next()
+}
+pub fn capture_size_probe(it: &CaptureIter<'_>) -> (usize, Option<usize>) {
+    it.size_hint()
 }
 
 pub struct Bits {
@@ -236,8 +274,8 @@ pub fn cell_iter(values: &[std::cell::Cell<bool>]) -> Iter<'_, core::cell::Cell<
 '''
 
 ORACLE = r'''
-use appiter::{counting_probe, effect_probe, literal_probe, make_probe, next_probe, next_back_probe, size_hint_probe, wrap_names, Bits, BitsIter};
-use depiter::{OptNames, PatternSet};
+use appiter::{capture_next_probe, capture_size_probe, counting_probe, effect_probe, literal_probe, make_probe, next_probe, next_back_probe, size_hint_probe, wrap_names, Bits, BitsIter};
+use depiter::{Caps, CaptureIter, OptNames, PatternSet};
 use std::sync::Arc;
 
 fn exercise_bits(mut it: BitsIter<'_>) {
@@ -291,6 +329,16 @@ fn main() {
     let mut partial = wrap_names(OptNames::new(&values));
     assert_eq!(partial.next(), Some(None));
     assert_eq!(partial.count(), 3);
+
+    let caps = Caps::new(vec![Some(7), None, Some(9), Some(11)]);
+    let mut capture = CaptureIter::new(&caps, OptNames::new(&values));
+    assert_eq!(capture_size_probe(&capture), (4, Some(4)));
+    assert_eq!(capture_next_probe(&mut capture), Some(Some(7)));
+    assert_eq!(capture_next_probe(&mut capture), Some(None));
+    assert_eq!(capture_size_probe(&capture), (2, Some(2)));
+    assert_eq!(capture_next_probe(&mut capture), Some(Some(9)));
+    assert_eq!(capture_next_probe(&mut capture), Some(Some(11)));
+    assert_eq!(capture_next_probe(&mut capture), None);
 }
 '''
 
@@ -341,6 +389,8 @@ class TypedSliceIterState(unittest.TestCase):
                 "Names__r__next",
                 "Names__r__size_hint",
                 "Names__r__count",
+                "capture_next_probe",
+                "capture_size_probe",
             }
             for name in positive:
                 self.assertIsNone(items[name]["todo"], name)
@@ -400,6 +450,18 @@ test "slice iterator literals and receiver effects" {
     assert counting_probe() == 1u64
 }
 
+test "nested capture iterator state matches rust" {
+    let vals: Vec<Option<str>> = [Option<str>.None, Option<str>.Some("year"), Option<str>.None, Option<str>.Some("day")]
+    let it = Ext_depiter__CaptureIter { caps: Ext_depiter__Caps { slots: [Option<u32>.Some(7u32), Option<u32>.None, Option<u32>.Some(9u32), Option<u32>.Some(11u32)] }, names: Ext_std__iter__Enumerate<Ext_depiter__OptNames> { iter: Ext_depiter__OptNames { it: (vals, (0u64, 4u64)) }, count: 0u64 } }
+    assert capture_size_probe(it) == (4u64, .Some(4u64))
+    assert capture_next_probe(mut it) == .Some(.Some(7u32))
+    assert capture_next_probe(mut it) == .Some(.None)
+    assert capture_size_probe(it) == (2u64, .Some(2u64))
+    assert capture_next_probe(mut it) == .Some(.Some(9u32))
+    assert capture_next_probe(mut it) == .Some(.Some(11u32))
+    assert capture_next_probe(mut it) == .None
+}
+
 test "plain slice iterator with option deref closure matches rust" {
     let names = Names { field0: Ext_depiter__OptNames { it: ([Option<str>.None, Option<str>.Some("year"), Option<str>.None, Option<str>.Some("day")], (0u64, 4u64)) } }
     assert Names__r__size_hint(names) == (4u64, .Some(4u64))
@@ -426,7 +488,7 @@ test "plain slice iterator with option deref closure matches rust" {
                 capture_output=True,
                 text=True,
             )
-            self.assertIn("executed=4 passed=4", tested.stdout)
+            self.assertIn("executed=5 passed=5", tested.stdout)
 
 
 if __name__ == "__main__":
