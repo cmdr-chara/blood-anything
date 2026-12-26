@@ -40,8 +40,8 @@ class JsonStringSerializer(unittest.TestCase):
                 env=env,
             )
             self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
-            self.assertIn("executed=4", runtime.stdout + runtime.stderr)
-            self.assertIn("passed=4", runtime.stdout + runtime.stderr)
+            self.assertIn("executed=9", runtime.stdout + runtime.stderr)
+            self.assertIn("passed=9", runtime.stdout + runtime.stderr)
 
             oracle_root = root / "oracle"
             (oracle_root / "src").mkdir(parents=True)
@@ -60,6 +60,12 @@ class JsonStringSerializer(unittest.TestCase):
             self.assertIn("compact 22615c22625c5c635c6e5c745c625c665c725c7530303166ceb1f09f98802f22", oracle.stdout)
             self.assertIn("variant 22785c6e7922", oracle.stdout)
             self.assertIn("failure 226162 3 stop", oracle.stdout)
+            self.assertIn("char_a 226122", oracle.stdout)
+            self.assertIn("char_emoji 22f09f988022", oracle.stdout)
+            self.assertIn("char_newline 225c6e22", oracle.stdout)
+            self.assertIn("char_failure1  1 stop", oracle.stdout)
+            self.assertIn("char_failure2 22 2 stop", oracle.stdout)
+            self.assertIn("char_failure3 2261 3 stop", oracle.stdout)
 
 
 if __name__ == "__main__":

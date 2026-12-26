@@ -9338,6 +9338,68 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.helper(helper);
             return Ok(format!("{helper}({})", self.expr(receiver)?));
         }
+        // char::encode_utf8 writes the scalar's UTF-8 bytes into the caller's
+        // buffer and panics before writing when it is too short. Blood text is
+        // immutable, so the result is an owned snapshot of those bytes; write
+        // the prefix back for a simple local buffer. A temporary buffer is
+        // dropped unobserved and needs no writeback.
+        if ty.is_char()
+            && name == "encode_utf8"
+            && let [buffer] = args
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let buffer_ty = self.check.expr_ty(buffer).peel_refs();
+            let element = match buffer_ty.kind() {
+                ty::Array(element, _) | ty::Slice(element) => *element,
+                _ => return Err("encode_utf8 buffer".into()),
+            };
+            if element != tcx.types.u8 {
+                return Err("encode_utf8 buffer".into());
+            }
+            let root = self.place_root(buffer);
+            let mut buffer_place = buffer;
+            loop {
+                match buffer_place.kind {
+                    E::DropTemps(inner) | E::Use(inner, _) => buffer_place = inner,
+                    _ => break,
+                }
+            }
+            let simple_owned_array = match buffer_place.kind {
+                E::AddrOf(_, hir::Mutability::Mut, inner) => {
+                    matches!(inner.kind, E::Path(ref path)
+                        if matches!(self.check.qpath_res(path, inner.hir_id), Res::Local(_)))
+                        && matches!(self.check.expr_ty(inner).kind(), ty::Array(..))
+                }
+                _ => false,
+            };
+            let writeback = root.is_some() && simple_owned_array;
+            if root.is_some() && !writeback {
+                return Err("encode_utf8 buffer writeback".into());
+            }
+            let n = e.hir_id.local_id.as_u32();
+            let scalar = self.unique_local(format!("baEncodeScalar{n}"));
+            let text = self.unique_local(format!("baEncodeText{n}"));
+            let bytes = self.unique_local(format!("baEncodeBytes{n}"));
+            let index = self.unique_local(format!("baEncodeIndex{n}"));
+            let target = self.expr(buffer)?;
+            let mut lines = vec![
+                format!("let {scalar}: u32 = {}", self.expr(receiver)?),
+                format!("let {text}: str = std.text.from_scalar({scalar})"),
+                format!("let {bytes}: [u8] = {{ let x: [u8] = {text}; x }}"),
+                format!("assert {bytes}.len() <= ({target}).len()"),
+            ];
+            if writeback {
+                lines.push(format!("let {index}: u64 = 0"));
+                lines.push(format!(
+                    "while {index} < {bytes}.len() {{ {target}[{index}] = {bytes}[{index}]
+{index} += 1 }}"
+                ));
+            }
+            lines.push(text);
+            return Ok(block(&lines));
+        }
         // char::to_digit folds the three digit ranges exactly like core:
         // values below the radix in their class, letters case-insensitive,
         // everything else None. The radix is asserted in 2..=36 because

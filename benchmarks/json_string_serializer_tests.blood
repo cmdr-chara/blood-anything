@@ -46,3 +46,54 @@ test "JSON string write failure preserves prefix" {
     assert s.writer.bytes == want
     assert s.writer.calls == 3
 }
+
+test "JSON char serialization ASCII and Unicode" {
+    let a = stringSerializer(0)
+    assert (try __a_mut_ser__Serializer_W__F__serialize_char<StringSink, CompactFormatter>(mut a, 97u32)).ok().is_some()
+    let wanta: Vec<u8> = [34u8, 97u8, 34u8]
+    assert a.writer.bytes == wanta
+
+    let emoji = stringSerializer(0)
+    assert (try __a_mut_ser__Serializer_W__F__serialize_char<StringSink, CompactFormatter>(mut emoji, 128512u32)).ok().is_some()
+    let wantemoji: Vec<u8> = [34u8, 240u8, 159u8, 152u8, 128u8, 34u8]
+    assert emoji.writer.bytes == wantemoji
+}
+
+test "JSON map key char escaping" {
+    let s = stringSerializer(0)
+    assert (try ser__MapKeySerializer__a__W__F__serialize_char<StringSink, CompactFormatter>(mut s, 10u32)).ok().is_some()
+    let want: Vec<u8> = [34u8, 92u8, 110u8, 34u8]
+    assert s.writer.bytes == want
+}
+
+test "JSON char write failure at first write" {
+    let s = stringSerializer(1)
+    match (try __a_mut_ser__Serializer_W__F__serialize_char<StringSink, CompactFormatter>(mut s, 97u32)) {
+        .Ok(_) => assert false
+        .Err(e) => assert match e.value.err.code { .Io { field0: io } => io.message == "stop", _ => false }
+    }
+    assert s.writer.bytes == []
+    assert s.writer.calls == 1
+}
+
+test "JSON char write failure at fragment write" {
+    let s = stringSerializer(2)
+    match (try __a_mut_ser__Serializer_W__F__serialize_char<StringSink, CompactFormatter>(mut s, 97u32)) {
+        .Ok(_) => assert false
+        .Err(e) => assert match e.value.err.code { .Io { field0: io } => io.message == "stop", _ => false }
+    }
+    let want: Vec<u8> = [34u8]
+    assert s.writer.bytes == want
+    assert s.writer.calls == 2
+}
+
+test "JSON char write failure at closing quote" {
+    let s = stringSerializer(3)
+    match (try __a_mut_ser__Serializer_W__F__serialize_char<StringSink, CompactFormatter>(mut s, 97u32)) {
+        .Ok(_) => assert false
+        .Err(e) => assert match e.value.err.code { .Io { field0: io } => io.message == "stop", _ => false }
+    }
+    let want: Vec<u8> = [34u8, 97u8]
+    assert s.writer.bytes == want
+    assert s.writer.calls == 3
+}

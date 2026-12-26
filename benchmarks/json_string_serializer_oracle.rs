@@ -25,4 +25,17 @@ fn main() {
     let err = ser.serialize_str("ab\ncd").unwrap_err();
     let sink = ser.into_inner();
     println!("failure {} {} {}", hex(&sink.bytes), sink.calls, err);
+
+    for (name, value) in [("char_a", 'a'), ("char_emoji", '😀'), ("char_newline", '\n')] {
+        let mut ser = serde_json::Serializer::new(Vec::<u8>::new());
+        ser.serialize_char(value).unwrap();
+        println!("{} {}", name, hex(&ser.into_inner()));
+    }
+    for fail_at in 1..=3 {
+        let sink = Sink { bytes: vec![], calls: 0, fail_at };
+        let mut ser = serde_json::Serializer::new(sink);
+        let err = ser.serialize_char('a').unwrap_err();
+        let sink = ser.into_inner();
+        println!("char_failure{} {} {} {}", fail_at, hex(&sink.bytes), sink.calls, err);
+    }
 }
