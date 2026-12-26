@@ -117,6 +117,43 @@ fn main() {
 }
 ''')
 
+    def test_rc_discriminant_only(self):
+        code = """
+#![allow(dead_code)]
+use std::rc::Rc;
+struct Handle<T> { skin: Option<Rc<T>> }
+fn present<T>(g: &Handle<T>) -> bool { g.skin.is_some() }
+fn absent(g: &Handle<u32>) -> bool { g.skin.is_none() }
+fn count(g: &Handle<u32>) -> usize { Rc::strong_count(g.skin.as_ref().unwrap()) }
+fn read(g: &Handle<u32>) -> u32 { **g.skin.as_ref().unwrap() }
+fn copy_handle(g: &Handle<u32>) -> bool { g.skin.clone().is_some() }
+fn take(g: &mut Handle<u32>) -> bool { g.skin.take().is_some() }
+fn clear(g: &mut Handle<u32>) { g.skin = None; }
+"""
+        todos = self.translate(code)
+        self.assertIsNone(todos["present"])
+        self.assertIsNone(todos["absent"])
+        for name in ("count", "read", "copy_handle", "take", "clear"):
+            self.assertTrue(todos[name], name)
+        self.compare(code, r'''
+fn main() {
+    let skin = Rc::new(7);
+    let weak = Rc::downgrade(&skin);
+    for attached in [false, true] {
+        let g = Handle { skin: attached.then(|| skin.clone()) };
+        let tag = if attached { ".Some(())" } else { ".None" };
+        println!("test \"skin {attached}\" {{");
+        println!("    let g = HandleView {{ skin: {tag} }}");
+        println!("    assert present<u32>(g) == {}", present(&g));
+        println!("    assert absent(g) == {}\n}}", absent(&g));
+        assert_eq!(weak.strong_count(), 1 + usize::from(attached));
+        assert_eq!(weak.weak_count(), 1);
+    }
+    drop(skin);
+    assert!(weak.upgrade().is_none());
+}
+''')
+
     def test_reject_unchecked_uses(self):
         todos = self.translate(SOURCE + """
 fn cache(g: &Geometry) -> usize {
