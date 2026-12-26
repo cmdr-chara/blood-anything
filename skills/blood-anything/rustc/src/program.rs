@@ -3665,10 +3665,9 @@ impl<'tcx> Program<'tcx> {
                     .instantiate_identity()
                     .skip_normalization();
                 let ty = implementation.self_ty();
-                if implementation.args.type_at(1).peel_refs() == ty.peel_refs()
+                if implementation.args.type_at(1) == ty
                     && matches!(ty.kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
                     && ty.is_structural_eq_shallow(tcx)
-                    && self.types.is_copy(ty)
                     && self
                         .types
                         .automatic_impl(ty, tr, rustc_span::sym::PartialEq)
@@ -3690,6 +3689,29 @@ impl<'tcx> Program<'tcx> {
         }
         rows.retain(|(_, _, name)| counts[name] == 1);
         rows
+    }
+
+    fn partial_eq_default_ne<'a>(
+        tcx: TyCtxt<'a>,
+        imp: DefId,
+        operation: &crate::lower::Operation<'a>,
+    ) -> Option<crate::lower::Operation<'a>> {
+        if !tcx.is_lang_item(operation.owner, crate::LangItem::PartialEq)
+            || operation.name != "ne"
+            || tcx
+                .impl_item_implementor_ids(imp)
+                .contains_key(&operation.method)
+        {
+            return None;
+        }
+        let eq = tcx
+            .associated_items(operation.owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "eq")?;
+        let mut default = operation.clone();
+        default.method = eq.def_id;
+        default.name = "eq".into();
+        Some(default)
     }
 
     // Equal Blood representations alone cannot prove dispatch. In particular,
@@ -3953,11 +3975,13 @@ impl<'tcx> Program<'tcx> {
                 }
                 continue;
             }
-            let key = self.witness_key(operation, imp, implementor_ty);
+            let default_ne = Self::partial_eq_default_ne(self.types.tcx, imp, operation);
+            let check_operation = default_ne.as_ref().unwrap_or(operation);
+            let key = self.witness_key(check_operation, imp, implementor_ty);
             if !self
                 .functions
                 .get(&key)
-                .is_some_and(|target| target.supports_operation(operation))
+                .is_some_and(|target| target.supports_operation(check_operation))
             {
                 return false;
             }
@@ -5453,14 +5477,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             continue;
         }
         let mut lowered = program.body(id);
+        // PartialEq is exempt from the erased-primitive fallback: equality of
+        // wide integers is bitwise pair equality independent of signedness,
+        // while user witnesses already carry their real implementations.
         let trait_risk = lowered.0.is_ok()
             && lowered.1.operations.iter().any(|operation| {
                 operation.concrete_witness
-                    || primitive_operation(
-                        tcx.item_name(operation.method).as_str(),
-                        operation.arg_count,
-                    )
-                    .is_some()
+                    || (!tcx.is_lang_item(operation.owner, crate::LangItem::PartialEq)
+                        && primitive_operation(
+                            tcx.item_name(operation.method).as_str(),
+                            operation.arg_count,
+                        )
+                        .is_some())
             });
         if (lowered.0.is_err() || trait_risk)
             && program.functions[&id].copy_relaxed
@@ -6095,11 +6123,29 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             declarations.join("\n    ")
         ));
         let partial_eq = tcx.is_lang_item(id, crate::LangItem::PartialEq);
-        let local_impls = if partial_eq && operations.is_empty() {
+        let mut local_impls = if partial_eq && operations.is_empty() {
             Vec::new()
         } else {
             program.witness_impls(id)
         };
+        if partial_eq {
+            // Derived witnesses are pure compiler artifacts. Emit the closed
+            // world subset demanded by a concrete instantiation rather than
+            // every derivable type in the crate. User-written impls are real
+            // API surface and stay available once the trait itself is used.
+            local_impls.retain(|(imp, implementor, _)| {
+                if !tcx.is_automatically_derived(*imp) {
+                    return true;
+                }
+                let erased = tcx.erase_and_anonymize_regions(*implementor);
+                program.functions.values().any(|function| {
+                    function.concrete_witnesses.iter().any(|(owner, actual)| {
+                        *owner == id
+                            && tcx.erase_and_anonymize_regions(*actual) == erased
+                    })
+                })
+            });
+        }
         // Projected integers can carry a formatting bound even when the
         // actual conversion lives on the projection owner's witness.
         let radix_trait = matches!(
@@ -6784,13 +6830,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     ));
                     continue;
                 }
-                let key = resolved
-                    .unwrap_or_else(|| program.witness_key(operation, dispatch_imp, dispatch_ty));
+                let default_ne = if operation.projection.is_none() {
+                    Program::partial_eq_default_ne(tcx, imp, operation)
+                } else {
+                    None
+                };
+                let key_operation = default_ne.as_ref().unwrap_or(operation);
+                let key = resolved.unwrap_or_else(|| {
+                    program.witness_key(key_operation, dispatch_imp, dispatch_ty)
+                });
                 let Some(function) = program.functions.get(&key) else {
                     supported = false;
                     break;
                 };
-                if !function.supports_operation(operation) {
+                if !function.supports_operation(key_operation) {
                     supported = false;
                     break;
                 }
@@ -6967,6 +7020,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         value.to_owned(),
                         format!("{}{}({})", function.name, instantiation, forward.join(", ")),
                     )
+                };
+                let body = if default_ne.is_some() {
+                    format!("!({body})")
+                } else {
+                    body
                 };
                 methods.push(format!(
                     "fn {}({}) -> {} {{ {} }}",

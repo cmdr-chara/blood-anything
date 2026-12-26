@@ -659,19 +659,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         // implementations observe the same calls and early exit as Rust.
         if let ty::Param(param) = elem.kind() {
             let unsupported = "contains of a non-scalar element";
-            let copy_bound = self.tcx.lang_items().copy_trait().is_some_and(|copy| {
-                self.tcx.param_env(self.id).caller_bounds().any(|clause| {
-                    let Some(bound) = clause.as_trait_clause() else {
-                        return false;
-                    };
-                    let tr = bound.skip_binder();
-                    tr.def_id() == copy
-                        && matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
-                })
-            });
-            if !copy_bound || !self.program.types.is_copy(elem) {
-                return Err(unsupported.into());
-            }
             let Some(owner) = self.tcx.lang_items().get(crate::LangItem::PartialEq) else {
                 return Err(unsupported.into());
             };
@@ -682,7 +669,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let tr = bound.skip_binder();
                 tr.def_id() == owner
                     && matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
-                    && tr.trait_ref.args.type_at(1).peel_refs() == elem.peel_refs()
+                    && tr.trait_ref.args.type_at(1) == elem
             });
             if !exact_bound {
                 return Err(unsupported.into());
@@ -2151,7 +2138,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     continue;
                 };
                 let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
-                if owner.is_local() && !actual.has_non_region_param() {
+                if (owner.is_local() || self.tcx.is_lang_item(owner, crate::LangItem::PartialEq))
+                    && !actual.has_non_region_param()
+                {
                     self.concrete_witnesses.push((owner, actual));
                 }
                 let local = actual

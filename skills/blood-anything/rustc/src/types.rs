@@ -2731,7 +2731,7 @@ impl<'tcx> Types<'tcx> {
                 return false;
             }
             if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
-                && implementation.args.type_at(1).peel_refs() != ty.peel_refs()
+                && implementation.args.type_at(1) != ty
             {
                 return false;
             }

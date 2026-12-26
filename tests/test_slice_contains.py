@@ -143,6 +143,11 @@ pub fn choice_probe(n: i32) -> i32 {
     let xs = [Choice::A(Inner(1)), Choice::B { x: 2 }, Choice::C];
     generic_contains(&xs, needle) as i32
 }
+pub fn outer_probe(n: i32) -> i32 {
+    let needle = Outer { inner: Inner((n as u64) % 3), tag: 2 };
+    let xs = [Outer { inner: Inner(1), tag: 2 }, Outer { inner: Inner(2), tag: 3 }];
+    generic_contains(&xs, needle) as i32
+}
 pub fn float_probe(n: i32) -> i32 {
     let _ = n;
     let nan = f64::from_bits(9221120237041090561);
@@ -236,7 +241,8 @@ class SliceContains(unittest.TestCase):
         report = self.translate(NEGATIVE)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertIsNone(todos["manual"])
-        for name in ("nested", "wrapped", "generic"):
+        self.assertIsNone(todos["generic"])
+        for name in ("nested", "wrapped"):
             with self.subTest(name=name):
                 self.assertIn("contains of a non-scalar element", todos[name])
 
@@ -252,10 +258,11 @@ class SliceContains(unittest.TestCase):
                 "clone_probe",
                 "id_probe",
                 "choice_probe",
+                "outer_probe",
                 "float_probe",
             ],
         )
-        self.assertEqual(report["verified_samples"], 224)
+        self.assertEqual(report["verified_samples"], 256)
         generated = self.port.parent / "full"
         result = subprocess.run(
             [*CLI, self.source, generated], capture_output=True, text=True
@@ -364,3 +371,102 @@ pub fn bad_probe() -> bool {
             item for item in report["instances"] if item["name"] == "generic_contains__BadEq"
         )
         self.assertEqual(instance["todo"], "concrete trait witness")
+
+    def test_noncopy_contains_moves_after_borrow_and_divergent_ne(self):
+        report = self.translate(r"""
+#[derive(PartialEq)]
+pub struct BuildingId(pub u32);
+#[derive(Copy, Clone, PartialEq)]
+pub struct UnusedId(pub u64);
+pub struct ReverseEq(pub u64);
+impl PartialEq for ReverseEq {
+    fn eq(&self, other: &Self) -> bool { self.0 != other.0 }
+}
+pub struct Odd(pub u64);
+impl PartialEq for Odd {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+    fn ne(&self, _other: &Self) -> bool { true }
+}
+pub fn push_unique<T: PartialEq>(v: &mut Vec<T>, t: T) {
+    if !v.contains(&t) { v.push(t); }
+}
+pub fn push_unique_id(v: &mut Vec<BuildingId>, t: BuildingId) {
+    push_unique(v, t)
+}
+pub fn generic_contains<T: PartialEq>(xs: &[T], needle: T) -> bool {
+    xs.contains(&needle)
+}
+pub fn generic_ne<T: PartialEq>(a: T, b: T) -> bool { a != b }
+pub fn probe(n: i32) -> i32 {
+    let mut xs = Vec::new();
+    push_unique(&mut xs, BuildingId((n as u32) % 3));
+    push_unique(&mut xs, BuildingId(1));
+    let reverse = {
+        let values = [ReverseEq((n as u64) % 3), ReverseEq(2)];
+        generic_contains(&values, ReverseEq(2))
+    };
+    (xs.len() * 10 + reverse as usize + generic_ne(Odd(1), Odd(1)) as usize) as i32
+}
+""", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["probe"])
+        module = (self.port / "module.blood").read_text()
+        self.assertIn(
+            "pub fn push_unique<T: BaTrait_std_cmp_PartialEq>(mut v: Vec<T>, move t: T)",
+            module,
+        )
+        self.assertIn("impl BaTrait_std_cmp_PartialEq for BuildingId", module)
+        self.assertNotIn("impl BaTrait_std_cmp_PartialEq for UnusedId", module)
+        self.assertIn("fn ne(this: Odd, _other: Odd) -> bool { Odd_ne(this, _other) }", module)
+        test = self.port / "noncopy_test.blood"
+        test.write_text("""test "noncopy contains and divergent ne" {
+    let ids: Vec<baport.BuildingId> = []
+    baport.push_unique<baport.BuildingId>(mut ids, baport.BuildingId { field0: 1u32 })
+    baport.push_unique<baport.BuildingId>(mut ids, baport.BuildingId { field0: 1u32 })
+    baport.push_unique_id(mut ids, baport.BuildingId { field0: 2u32 })
+    assert ids.len() == 2u64
+    assert baport.generic_ne<baport.Odd>(move baport.Odd { field0: 1u64 }, move baport.Odd { field0: 1u64 })
+    assert baport.generic_ne<baport.ReverseEq>(move baport.ReverseEq { field0: 2u64 }, move baport.ReverseEq { field0: 2u64 })
+}
+""")
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.port / "noncopy-db", test],
+            cwd=self.port,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "BLOOD_CC": "/usr/bin/clang-19",
+                "BLOOD_NO_VERDICT_CACHE": "1",
+            },
+        )
+        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+        self.assertIn("executed=1 passed=1", native.stdout)
+
+    def test_fake_automatically_derived_and_reference_rhs_stay_blocked(self):
+        report = self.translate(r"""
+pub struct Fake(pub u64);
+#[automatically_derived]
+impl PartialEq for Fake {
+    fn eq(&self, other: &Self) -> bool { self.0 % 10 == other.0 % 10 }
+}
+pub struct Key(pub u64);
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+impl PartialEq<&Key> for Key {
+    fn eq(&self, _other: &&Key) -> bool { false }
+}
+pub fn fake_probe() -> bool {
+    [Fake(1)].contains(&Fake(11))
+}
+pub fn rhs_probe() -> bool {
+    [Key(1)].contains(&Key(1))
+}
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertEqual(todos["fake_probe"], "contains of a non-scalar element")
+        self.assertEqual(todos["rhs_probe"], "contains of a non-scalar element")
+        module = (self.port / "port.blood").read_text()
+        self.assertNotIn("impl BaTrait_std_cmp_PartialEq for Fake", module)
+
