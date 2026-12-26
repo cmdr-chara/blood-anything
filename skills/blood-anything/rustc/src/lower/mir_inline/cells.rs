@@ -119,6 +119,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             // All non-Copy values here are indices. A MIR move transfers the
             // index without cloning the underlying Rust value.
             machine: false,
+            has_bounds_check: false,
         };
         let rendered = machine.lower.ty(payload)?;
         let zero = machine.machine_zero(payload)?;

@@ -18,6 +18,8 @@ struct MirValue<'tcx> {
 #[derive(Clone)]
 enum MirShape<'tcx> {
     Plain,
+    BoxStorage(Ty<'tcx>),
+    BoxDeref,
     Tuple(Vec<MirValue<'tcx>>),
     Adt {
         variant: rustc_abi::VariantIdx,
@@ -47,6 +49,7 @@ struct MirInline<'a, 'b, 'tcx> {
         >,
     >,
     machine: bool,
+    has_bounds_check: bool,
 }
 
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
@@ -484,6 +487,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         Ok(self.value(format!("{owner_name}.{constant}<{implementor}>()"), ty))
     }
 
+    // rustc borrows a box through a temporary no-retag copy, followed by
+    // BoxDerefTransmute. Only expose the data of a plain boxed slice.
+    fn boxed_slice(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !def.is_box() || !self.lower.program.types.global_allocator(args) {
+            return None;
+        }
+        let inner = args.type_at(0);
+        let ty::Slice(element) = inner.kind() else {
+            return None;
+        };
+        (element.is_primitive() && self.lower.program.types.is_copy(*element)).then_some(inner)
+    }
+
     fn eval_place(
         &mut self,
         place: mir::Place<'tcx>,
@@ -507,7 +526,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     ) -> Result<MirValue<'tcx>, String> {
         match elem {
             mir::PlaceElem::Deref => {
-                if let ty::Ref(_, inner, _) = value.ty.kind() {
+                if matches!(value.shape, MirShape::BoxDeref) {
+                    value.shape = MirShape::Plain;
+                    Ok(value)
+                } else if let ty::Ref(_, inner, _) = value.ty.kind() {
                     value.ty = *inner;
                     Ok(value)
                 } else {
@@ -525,6 +547,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .get(field.as_usize())
                         .cloned()
                         .ok_or_else(|| "mir adt projection".into()),
+                    MirShape::BoxStorage(_) | MirShape::BoxDeref => {
+                        Err("mir box pointer field".into())
+                    }
+                    MirShape::Plain if value.ty.is_box() => {
+                        let inner = self.boxed_slice(value.ty).ok_or("mir opaque box")?;
+                        if field.as_usize() != 0 || self.machine {
+                            return Err("mir box storage".into());
+                        }
+                        // The compiler can copy this projection into a temporary
+                        // before the pointer cast. The Blood field is the slice.
+                        Ok(MirValue {
+                            text: value.text,
+                            ty: field_ty,
+                            shape: MirShape::BoxStorage(inner),
+                        })
+                    }
                     MirShape::Plain => {
                         let access = match value.ty.kind() {
                             ty::Tuple(_) => format!("({}).{}", value.text, field.as_usize()),
@@ -607,6 +645,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         text: format!("{}.clone()", value.text),
                         ty: value.ty,
                         shape: value.shape,
+                    });
+                }
+                // Keep the Rust reference type so later dereferences remove
+                // exactly one layer, even across nested dependency calls.
+                if !self.machine {
+                    return Ok(MirValue {
+                        ty: dest_ty,
+                        ..value
                     });
                 }
                 Ok(value)
@@ -753,6 +799,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     return Err("mir integer negation".into());
                 }
                 Ok(self.value(format!("({operator}{})", operand.text), dest_ty))
+            }
+            mir::Rvalue::Cast(mir::CastKind::BoxDerefTransmute, operand, target) => {
+                let bx = self.eval_operand(operand, env)?;
+                let MirShape::BoxStorage(inner) = bx.shape else {
+                    return Err("mir box pointer projection".into());
+                };
+                if !matches!(*self.instantiate(*target).kind(),
+                    ty::RawPtr(pointee, hir::Mutability::Not) if pointee == inner)
+                {
+                    return Err("mir box pointer type".into());
+                }
+                Ok(MirValue {
+                    text: bx.text,
+                    ty: inner,
+                    shape: MirShape::BoxDeref,
+                })
             }
             mir::Rvalue::Cast(kind, operand, target) => {
                 let operand = self.eval_operand(operand, env)?;
@@ -1115,6 +1177,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             aliases: Default::default(),
             closures: Default::default(),
             machine: false,
+            has_bounds_check: false,
         };
         let env = HashMap::from([(mir::Local::from_usize(2), scalar)]);
         let test = nested.eval_block(mir::BasicBlock::ZERO, env, &mut 64, &mut HashSet::new())?;
@@ -1146,7 +1209,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     }
                     let ty = self.local_ty(dest.local);
                     let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
-                    if ty.needs_drop(self.tcx(), typing_env) {
+                    if ty.needs_drop(self.tcx(), typing_env)
+                        && !(self.boxed_slice(ty).is_some()
+                            && matches!(rvalue, mir::Rvalue::Use(mir::Operand::Copy(_), _)))
+                    {
                         return Err("mir drop-bearing assignment".into());
                     }
                     let value = self.eval_rvalue(rvalue, ty, &env)?;
@@ -1176,6 +1242,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 let out = self.switch_expression(discr, targets, &env, gas, path);
                 path.remove(&start);
                 out
+            }
+            mir::TerminatorKind::Assert {
+                cond,
+                expected,
+                msg,
+                target,
+                ..
+            } if matches!(**msg, mir::AssertKind::BoundsCheck { .. }) => {
+                self.has_bounds_check = true;
+                let cond = self.eval_operand(cond, &env)?;
+                let out = self.eval_block(*target, env, gas, path)?;
+                path.remove(&start);
+                if !matches!(out.shape, MirShape::Plain) || !out.ty.peel_refs().is_primitive() {
+                    return Err("mir bounds check with non-scalar result".into());
+                }
+                Ok(self.value(
+                    format!("{{ assert {} == {expected}\n{}\n}}", cond.text, out.text),
+                    out.ty,
+                ))
             }
             mir::TerminatorKind::Drop { place, target, .. } => {
                 let ty = self.place_ty(*place);
@@ -1235,7 +1320,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 for operand in args.iter() {
                     inputs.push(self.eval_operand(&operand.node, &env)?);
                 }
-                let result = if target.is_none() {
+                let mut checked_call = false;
+                let mut result = if target.is_none() {
                     return Err("mir diverging dependency call".into());
                 } else if self.tcx().intrinsic(id).is_some() {
                     if self
@@ -1319,6 +1405,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         aliases: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
                         machine: false,
+                        has_bounds_check: false,
                     };
                     let mut nested_env = HashMap::new();
                     for (index, input) in inputs.into_iter().enumerate() {
@@ -1326,27 +1413,48 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     }
                     let mut nested_gas = 160;
                     let mut nested_path = HashSet::new();
-                    nested.eval_block(
+                    let value = nested.eval_block(
                         mir::BasicBlock::ZERO,
                         nested_env,
                         &mut nested_gas,
                         &mut nested_path,
-                    )?
+                    )?;
+                    checked_call = nested.has_bounds_check;
+                    value
                 };
                 if !destination.projection.is_empty() {
                     return Err("mir call destination".into());
                 }
-                env.insert(destination.local, result);
-                let Some(next) = target else {
-                    path.remove(&start);
-                    return env
-                        .get(&destination.local)
-                        .cloned()
-                        .ok_or_else(|| "mir diverging call".into());
+                let next = target.ok_or("mir diverging call")?;
+                // A nested bounds check can panic even if the caller discards
+                // the return value. Evaluate it once, before the continuation.
+                let binding = if checked_call {
+                    if !matches!(result.shape, MirShape::Plain)
+                        || !result.ty.peel_refs().is_primitive()
+                    {
+                        return Err("mir checked call with non-scalar result".into());
+                    }
+                    self.has_bounds_check = true;
+                    let name = self.lower.unique_local(format!(
+                        "baChecked{}_{}",
+                        self.depth,
+                        start.as_u32()
+                    ));
+                    let text = std::mem::replace(&mut result.text, name.clone());
+                    Some(format!("let {name} = {text}"))
+                } else {
+                    None
                 };
-                let out = self.eval_block(*next, env, gas, path);
+                env.insert(destination.local, result);
+                let mut out = self.eval_block(next, env, gas, path)?;
                 path.remove(&start);
-                out
+                if let Some(binding) = binding {
+                    if !matches!(out.shape, MirShape::Plain) || !out.ty.peel_refs().is_primitive() {
+                        return Err("mir checked continuation with non-scalar result".into());
+                    }
+                    out.text = block(&[binding, out.text]);
+                }
+                Ok(out)
             }
             _ => {
                 path.remove(&start);
@@ -2109,6 +2217,7 @@ else "
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: true,
+            has_bounds_check: false,
         };
         nested.eval_machine_seeded(env, declarations, None)
     }
@@ -2290,6 +2399,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            has_bounds_check: false,
         };
         let mut nested_env = HashMap::new();
         for (index, input) in inputs.iter().enumerate() {
@@ -2314,6 +2424,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            has_bounds_check: false,
         };
         nested.machine = true;
         let text = nested.eval_machine(inputs)?;
@@ -2386,6 +2497,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            has_bounds_check: false,
         };
         let mut gas = 220;
         let mut path = HashSet::new();
@@ -2406,6 +2518,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         aliases: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
                         machine: true,
+                        has_bounds_check: false,
                     };
                     match machine.eval_machine(inputs) {
                         Ok(text) => {

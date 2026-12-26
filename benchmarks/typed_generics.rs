@@ -5395,6 +5395,38 @@ fn regex_builders() {
     );
 }
 
+fn regex_set_matches() {
+    macro_rules! check_set {
+        ($matches:expr, $kind:literal, $ty:literal, $case:expr) => {{
+            let matches = $matches;
+            let which: Vec<_> = (0..matches.len()).map(|i| matches.matched(i)).collect();
+            let count = which.iter().filter(|&&value| value).count();
+            let prefix = concat!("regexset__", $kind, "__SetMatches");
+            println!("test \"regex set {} {}\" {{", $kind, $case);
+            println!(
+                "    let set = {} {{ field0: Ext_regex_automata__PatternSet {{ len: {count}u64, which: {which:?} }} }}",
+                $ty
+            );
+            println!("    assert {prefix}_matched_any(set) == {}", matches.matched_any());
+            println!("    assert {prefix}_matched_all(set) == {}", matches.matched_all());
+            println!("    assert {prefix}_len(set) == {}u64", matches.len());
+            for i in 0..=matches.len() {
+                println!("    assert {prefix}_matched(set, {i}u64) == {}", matches.matched(i));
+            }
+            println!("}}");
+        }};
+    }
+    let patterns = ["a", "^a", "α$"];
+    let strings = regex::RegexSet::new(patterns).unwrap();
+    let bytes = regex::bytes::RegexSet::new(patterns).unwrap();
+    for (case, text) in ["", "a", "zaα", "aα"].iter().enumerate() {
+        check_set!(strings.matches(text), "string", "SetMatches_2", case);
+        check_set!(bytes.matches(text.as_bytes()), "bytes", "SetMatches", case);
+    }
+    check_set!(regex::RegexSet::empty().matches(""), "string", "SetMatches_2", 4);
+    check_set!(regex::bytes::RegexSet::empty().matches(b""), "bytes", "SetMatches", 4);
+}
+
 fn regex_matches() {
     let string_re = regex::Regex::new("α+").unwrap();
     let bytes_re = regex::bytes::Regex::new("α+").unwrap();
@@ -6643,6 +6675,7 @@ fn main() {
             regex_builders();
             byte_search();
             regex_matches();
+            regex_set_matches();
             regex_cow_snapshots();
             typed_witness::regex();
         }
