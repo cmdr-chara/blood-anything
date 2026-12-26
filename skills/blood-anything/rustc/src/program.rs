@@ -515,29 +515,66 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for MutParamUseScan<'_, 'tcx> {
             self.found |= nested.found;
             return;
         }
-        if let hir::ExprKind::MethodCall(_, receiver, _, _) = expr.kind
-            && matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Param(param) if param.index == self.index)
-            && let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
-        {
-            let sig = self
-                .tcx
-                .fn_sig(method)
-                .instantiate_identity()
-                .skip_normalization()
-                .skip_binder();
-            let trait_method = self
-                .tcx
-                .opt_associated_item(method)
-                .and_then(|item| item.trait_item_def_id())
-                .unwrap_or(method);
-            if self
-                .tcx
-                .is_lang_item(trait_method, crate::LangItem::IteratorNext)
-                && matches!(
-                    sig.inputs().first().map(|ty| ty.kind()),
-                    Some(ty::Ref(_, _, hir::Mutability::Mut))
-                )
+        if let hir::ExprKind::MethodCall(_, receiver, call_args, _) = expr.kind {
+            if matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Param(param) if param.index == self.index)
+                && let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
             {
+                let sig = self
+                    .tcx
+                    .fn_sig(method)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .skip_binder();
+                let trait_method = self
+                    .tcx
+                    .opt_associated_item(method)
+                    .and_then(|item| item.trait_item_def_id())
+                    .unwrap_or(method);
+                if self
+                    .tcx
+                    .is_lang_item(trait_method, crate::LangItem::IteratorNext)
+                    && matches!(
+                        sig.inputs().first().map(|ty| ty.kind()),
+                        Some(ty::Ref(_, _, hir::Mutability::Mut))
+                    )
+                {
+                    self.found = true;
+                    return;
+                }
+            }
+            if call_args.iter().any(|arg| {
+                matches!(arg.kind, hir::ExprKind::Path(_))
+                    && matches!(self.check.expr_ty_adjusted(arg).peel_refs().kind(), ty::Param(param) if param.index == self.index)
+            }) {
+                self.found = true;
+                return;
+            }
+        }
+        if let hir::ExprKind::Call(fun, call_args) = expr.kind {
+            let iterator_next = match self.check.expr_ty(fun).kind() {
+                ty::FnDef(method, _) => {
+                    let trait_method = self
+                        .tcx
+                        .opt_associated_item(*method)
+                        .and_then(|item| item.trait_item_def_id())
+                        .unwrap_or(*method);
+                    self.tcx
+                        .is_lang_item(trait_method, crate::LangItem::IteratorNext)
+                }
+                _ => false,
+            };
+            if iterator_next
+                && call_args.first().is_some_and(|arg| {
+                    matches!(self.check.expr_ty_adjusted(arg).peel_refs().kind(), ty::Param(param) if param.index == self.index)
+                })
+            {
+                self.found = true;
+                return;
+            }
+            if call_args.iter().any(|arg| {
+                matches!(arg.kind, hir::ExprKind::Path(_))
+                    && matches!(self.check.expr_ty_adjusted(arg).peel_refs().kind(), ty::Param(param) if param.index == self.index)
+            }) {
                 self.found = true;
                 return;
             }
