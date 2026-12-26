@@ -2054,6 +2054,7 @@ impl<'tcx> Function<'tcx> {
                         .push((name, types.blood(Ty::new_slice(tcx, *element))?));
                     continue;
                 }
+                ty::Closure(..) => concrete_closure_type(types, ty)?,
                 ty::Param(p) if self.text_queries.contains(&p.index) => "str".into(),
                 ty::Param(p) if let Some(callable) = self.callables.get(&p.index) => {
                     callable.text.clone()
@@ -2088,7 +2089,8 @@ impl<'tcx> Function<'tcx> {
             {
                 self.effects.mutable.insert(index);
             } else if !ty.is_ref() {
-                let callable_input = matches!(ty.kind(), ty::Param(param) if self.callables.contains_key(&param.index));
+                let callable_input = matches!(ty.kind(), ty::Param(param) if self.callables.contains_key(&param.index))
+                    || matches!(ty.kind(), ty::Closure(..));
                 let copy = callable_input
                     || if self.legacy_copy {
                         types.is_copy(ty)
@@ -2851,6 +2853,30 @@ fn private_float_candidate(tcx: TyCtxt<'_>, owner: DefId) -> bool {
             && tcx.generics_of(owner).count() == 1
             && !associated_types(tcx, owner).is_empty()
     })
+}
+
+fn concrete_closure_type<'tcx>(types: &crate::types::Types<'tcx>, ty: Ty<'tcx>) -> Code {
+    let ty::Closure(_, parts) = ty.peel_refs().kind() else {
+        return Err(format!("unsupported type {ty}"));
+    };
+    let sig = parts.as_closure().sig().skip_binder();
+    let inputs: Vec<Ty<'tcx>> = if let [input] = sig.inputs()
+        && let ty::Tuple(fields) = input.kind()
+    {
+        fields.iter().collect()
+    } else {
+        sig.inputs().to_vec()
+    };
+    let mut rendered = Vec::new();
+    for input in inputs {
+        let mode = if matches!(input.kind(), ty::Ref(..)) { "" } else { "move " };
+        rendered.push(format!("{mode}{}", types.signature_type(input)?));
+    }
+    Ok(format!(
+        "({}) -> {}",
+        rendered.join(", "),
+        types.signature_type(sig.output())?
+    ))
 }
 
 impl<'tcx> Program<'tcx> {
