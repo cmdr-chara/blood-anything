@@ -111,8 +111,10 @@ pub fn impure(s: &str, mut count: u32) -> usize {
 test "split and move both UTF-8 halves" {
     assert lengths("é") == 0
     assert lengths("雪é𐀀éq") == 3 + 16 * 7 + 256 * 9 + 4096
+    let pair: Option<(str, str)> = .Some(("雪é", "q"))
+    assert stored(pair) == 5
 }
-""", ["stored", "impure"])
+""", ["impure"])
 
     def test_shortest_exponent(self):
         self.translate(r"""
