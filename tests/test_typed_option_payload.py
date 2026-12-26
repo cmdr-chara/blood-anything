@@ -35,6 +35,78 @@ class TypedOptionPayload(unittest.TestCase):
         report = json.loads((output / "translation.json").read_text())
         return report, {item["name"]: item for item in report["functions"]}
 
+    def test_lazy_default_and_named_mapper(self):
+        source = self.root / "lazy.rs"
+        source.write_text("""
+pub fn mapped(n: u32) -> u32 {
+    let mut calls = 0u32;
+    let input = if n == 0 { None } else { Some(n) };
+    let value = input.map_or_else(
+        || { calls += 1; 42 },
+        |x| 100 / x,
+    );
+    1000 * calls + value
+}
+pub fn count(n: u32) -> u32 {
+    let mut calls = 0u32;
+    let input = if n == 0 { None } else { Some(vec![n, n, n]) };
+    let result = input.as_ref().map_or({ calls += 1; 5 }, Vec::len);
+    calls * 10 + result as u32
+}
+pub fn reject(x: Option<u32>) -> u32 {
+    x.map_or_else({ panic!("eager"); || 1 }, |v| v)
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges", "--count", "64")
+        self.assertEqual(set(report["verified_symbols"]), {"mapped", "count"})
+        self.assertTrue(items["reject"]["todo"])
+
+    def test_result_default_moves_and_evaluates_once(self):
+        source = self.root / "defaults.rs"
+        source.write_text(r"""
+#[derive(Default)]
+pub struct Pair { x: u32, y: bool }
+pub struct Hard(u32);
+impl Default for Hard { fn default() -> Self { Self(77) } }
+pub struct Resource;
+impl Drop for Resource { fn drop(&mut self) { panic!() } }
+pub fn reject(x: Result<Hard, u8>) -> u32 { x.unwrap_or_default().0 }
+pub fn drop_error(x: Result<u32, Resource>) -> u32 { x.unwrap_or_default() }
+pub fn take(x: Result<Pair, u8>) -> u32 { x.unwrap_or_default().x }
+pub fn strings(x: Result<String, u8>) -> String { x.unwrap_or_default() }
+pub fn items<T>(x: Result<Vec<T>, u8>) -> Vec<T> { x.unwrap_or_default() }
+fn make(n: &mut u32) -> Result<u32, u8> {
+    *n += 1;
+    if *n % 2 == 1 { Ok(71) } else { Err(2) }
+}
+pub fn probe(n: u32) -> u32 {
+    let mut x = n % 100;
+    let value = make(&mut x).unwrap_or_default();
+    x * 100 + value
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges", "--count", "64")
+        self.assertEqual(report["verified_symbols"], ["probe"])
+        self.assertEqual(report["verified_samples"], 64)
+        for name in ("take", "strings", "items"):
+            self.assertIsNone(items[name]["todo"])
+        for name in ("reject", "drop_error"):
+            self.assertTrue(items[name]["todo"])
+        (port / "defaults_test.blood").write_text(r"""namespace baport
+test "result default" {
+    assert take(.Err(2)) == 0
+    assert take(.Ok(Pair { x: 123, y: true })) == 123
+    assert strings(.Err(2)) == ""
+    assert strings(.Ok("abc")) == "abc"
+    assert items<str>(.Err(2)).len() == 0
+    assert items<str>(.Ok(["abc"]))[0] == "abc"
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "test.db"],
+                       cwd=port, check=True)
+
     def test_shared_unwrap(self):
         source = self.root / "unwrap.rs"
         source.write_text("""

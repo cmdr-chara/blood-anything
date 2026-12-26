@@ -93,6 +93,43 @@ pub fn debug_bad_interior(values: Vec<std::cell::Cell<u8>>) -> String {
     format!("{values:?}")
 }
 
+pub struct MapPair(pub u32, pub u32);
+impl core::fmt::Debug for MapPair {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut map = f.debug_map();
+        map.entry(&1u32, &self.0);
+        map.entry(&2u32, &self.1);
+        map.finish()
+    }
+}
+pub fn debug_map_values(a: u32, b: u32) -> String {
+    format!("{:?}", MapPair(a, b))
+}
+
+pub struct EmptyMap;
+impl core::fmt::Debug for EmptyMap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut map = f.debug_map();
+        map.finish()
+    }
+}
+pub fn debug_map_empty() -> String {
+    format!("{:?}", EmptyMap)
+}
+
+pub struct ReassignedMap;
+impl core::fmt::Debug for ReassignedMap {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut map = f.debug_map();
+        map = f.debug_map();
+        map.entry(&1u32, &2u32);
+        map.finish()
+    }
+}
+pub fn debug_map_reassigned() -> String {
+    format!("{:?}", ReassignedMap)
+}
+
 pub fn debug_float(x: f64) -> String {
     format!("{x:?}")
 }
@@ -122,6 +159,8 @@ fn main() {
     let sequence_reuse = sample::debug_sequence_reuse(vec!["one".to_string(), s.to_string()]);
     println!("{}|{}", sequence_reuse.0, sequence_reuse.1);
     println!("{}", sample::debug_seq_record(s.to_string()));
+    println!("{}", sample::debug_map_values(5, 7));
+    println!("{}", sample::debug_map_empty());
 }
 '''
 
@@ -165,7 +204,8 @@ class FormatDebugText(unittest.TestCase):
             self.assertEqual(blocked.get("debug_float"), "fmt debug text")
             self.assertIsNotNone(blocked.get("debug_bad_clone"))
             self.assertIsNotNone(blocked.get("debug_bad_interior"))
-            for name in ["debug_values", "debug_record", "debug_option", "debug_result", "debug_result_nested", "debug_result_effect", "debug_literals", "debug_effect", "debug_sequences", "debug_sequence_effect", "debug_sequence_reuse", "debug_seq_record"]:
+            self.assertEqual(blocked.get("ReassignedMap_fmt_debug"), "fmt debug method")
+            for name in ["debug_values", "debug_record", "debug_option", "debug_result", "debug_result_nested", "debug_result_effect", "debug_literals", "debug_effect", "debug_sequences", "debug_sequence_effect", "debug_sequence_reuse", "debug_seq_record", "debug_map_values", "debug_map_empty"]:
                 self.assertIn(name, report["symbols"])
 
             subprocess.run(
@@ -179,7 +219,7 @@ class FormatDebugText(unittest.TestCase):
                 check=True,
             )
             oracle = subprocess.check_output([root / "runner"], text=True).splitlines()
-            self.assertEqual(len(oracle), 15)
+            self.assertEqual(len(oracle), 17)
 
             s = "a'\"" + "\\" + "\n\t\r\x00\x07é\u0301\u200d\u200b🦀"
             bs = blood_string(s)
@@ -214,6 +254,8 @@ class FormatDebugText(unittest.TestCase):
             self.assertEqual(reuse_count, "2")
             lines.insert(-2, f'    assert debug_sequence_reuse(["one", s.clone()]) == (2u64, {blood_string(reuse_text)})')
             lines.insert(-2, f'    assert debug_seq_record(s.clone()) == {blood_string(oracle[14])}')
+            lines.insert(-2, f'    assert debug_map_values(5u32, 7u32) == {blood_string(oracle[15])}')
+            lines.insert(-2, f'    assert debug_map_empty() == {blood_string(oracle[16])}')
             (port / "behavior.blood").write_text("\n".join(lines))
             subprocess.run(["blood", "check"], cwd=port, check=True)
 

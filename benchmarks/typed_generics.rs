@@ -2188,6 +2188,76 @@ fn check_row(name: &str, args: &str, expected: &[i32], pivot: Option<usize>) {
     println!("    }}");
 }
 
+
+fn trial_division_wide() {
+    let cases = [
+        0i128,
+        1,
+        9,
+        -9,
+        10,
+        11,
+        33,
+        2003,
+        100001,
+        (1i128 << 100) * 81 * 35,
+        -((1i128 << 100) * 81 * 35),
+        (1i128 << 96) * 17,
+    ];
+    println!("test \"trial division wide inputs\" {{");
+    for (case_index, case) in cases.iter().enumerate() {
+        let factors = the_algorithms_rust::math::trial_division(*case);
+        println!(
+            "    let r{case_index} = trial_division({})",
+            words(*case as u128)
+        );
+        println!("    assert r{case_index}.len() == {}", factors.len());
+        for (index, factor) in factors.iter().enumerate() {
+            let bits = *factor as u128;
+            println!(
+                "    assert r{case_index}[{index}].0 == {}u64 && r{case_index}[{index}].1 == {}u64",
+                bits as u64,
+                bits >> 64
+            );
+        }
+    }
+    println!("}}");
+}
+
+fn signed_wide_recovered() {
+    println!("test \"recovered signed wide bodies\" {{");
+    // 1 is the smallest accepted input and 8 is the largest Sylvester
+    // number still representable in i128; 9 overflows in Rust.
+    for number in 1..=8 {
+        check_words(
+            &format!("sylvester({number})"),
+            the_algorithms_rust::math::sylvester(number) as u128,
+        );
+    }
+    // m = 1 is the non-panicking boundary of the helper. The public
+    // Fibonacci wrapper needs m >= 2 because it reduces n by the period.
+    for m in [1i64, 2, 3, 10] {
+        let (length, sequence) = get_pisano_sequence_and_period(m);
+        println!("    let pisano{m} = get_pisano_sequence_and_period({m})");
+        check_words(&format!("pisano{m}.0"), length as u128);
+        println!("    assert pisano{m}.1.len() == {}", sequence.len());
+        for (index, value) in sequence.iter().enumerate() {
+            println!("    let entry = pisano{m}.1[{index}]");
+            check_words("entry", *value as u128);
+        }
+    }
+    for m in [2i64, 3, 10] {
+        for n in [0i64, 1, 2, 10, 100, i64::MAX] {
+            check_words(
+                &format!("nth_fibonacci_number_modulo_m({n}, {m})"),
+                the_algorithms_rust::dynamic_programming::nth_fibonacci_number_modulo_m(n, m)
+                    as u128,
+            );
+        }
+    }
+    println!("}}");
+}
+
 fn wide_fibonacci() {
     use the_algorithms_rust::dynamic_programming::{
         classical_fibonacci, fibonacci, logarithmic_fibonacci, matrix_fibonacci,
@@ -2510,6 +2580,8 @@ fn algorithms() {
     println!("}}");
     sudoku::compare();
     wide_fibonacci();
+    signed_wide_recovered();
+    trial_division_wide();
     let words = [
         "", "a", "aa", "kitten", "sitting", "café", "東京", "e\u{301}",
     ];
@@ -6442,6 +6514,13 @@ fn regex_capture_accessors() {
                 $kind,
                 len
             );
+            if !$bytes {
+                println!(
+                    "    assert regex__{}__Captures__h__fmt_debug(state) == {:?}",
+                    $kind,
+                    format!("{:?}", caps)
+                );
+            }
             println!("}}");
         }};
     }
@@ -7976,6 +8055,67 @@ fn image_cow_snapshots() {
     println!("}}");
 }
 
+
+fn operator_mir_algorithms() {
+    use the_algorithms_rust::ciphers::{tea_decrypt, tea_encrypt};
+    use the_algorithms_rust::conversions::int_to_roman;
+    use the_algorithms_rust::math::nthprime;
+
+    let bytes = |data: &[u8]| {
+        format!(
+            "[{}]",
+            data.iter()
+                .map(|byte| format!("{byte}u8"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    println!("test \"external operator mir algorithms\" {{");
+    let key = [
+        0x00u8, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
+    ];
+    for (case, plain) in [
+        vec![0u8; 8],
+        (0u8..16).collect::<Vec<_>>(),
+        vec![255u8; 16],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cipher = tea_encrypt(plain, &key);
+        assert_eq!(tea_decrypt(&cipher, &key), *plain);
+        println!(
+            "    assert tea_encrypt({}, {}) == {}",
+            bytes(plain),
+            bytes(&key),
+            bytes(&cipher)
+        );
+        println!(
+            "    assert tea_decrypt({}, {}) == {}",
+            bytes(&cipher),
+            bytes(&key),
+            bytes(plain)
+        );
+        let _ = case;
+    }
+    for number in [1u32, 4, 900, 1990, 3999] {
+        let roman = int_to_roman(number).unwrap();
+        println!(
+            "    assert match (try int_to_roman({number}u32)) {{ .Ok(text) => text == {roman:?}, .Err(_) => false }}"
+        );
+    }
+    for number in [0u32, 4000] {
+        println!(
+            "    assert match (try int_to_roman({number}u32)) {{ .Ok(_) => false, .Err(_) => true }}"
+        );
+    }
+    for nth in [1u64, 2, 20, 100] {
+        println!("    assert nthprime({nth}) == {}u64", nthprime(nth));
+    }
+    println!("}}\n");
+}
+
 fn byte_arrays(cases: &[&[&[u8]]]) -> Vec<String> {
     cases
         .iter()
@@ -8140,6 +8280,7 @@ fn main() {
         Some("Rust") => {
             typed_merged::rust();
             digests();
+            operator_mir_algorithms();
             text_encoding_oracles();
             typed_external::rust();
             typed_missing::rust();

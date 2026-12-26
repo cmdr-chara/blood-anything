@@ -270,13 +270,34 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Both method syntax and <[T]>::join/concat resolve to the inherent
     // slice methods in alloc. Avoid treating a similarly named trait as one.
-    fn text_join_call(
+    fn text_or_path_call(
         &mut self,
         call: &'tcx Expr<'tcx>,
         id: DefId,
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Option<Code> {
+        // Unix Path and PathBuf snapshots contain the original OsStr bytes.
+        // Cow's variant is observable even if decoding produces the same text.
+        if args.is_empty()
+            && !id.is_local()
+            && self.tcx.opt_item_name(id)?.as_str() == "to_string_lossy"
+            && self.tcx.trait_of_assoc(id).is_none()
+            && self.tcx.sess.target.options.families.iter().any(|family| family == "unix")
+            && let Some(owner) = self.tcx.impl_of_assoc(id)
+            && let Some(path) = self.tcx.type_of(owner).skip_binder().ty_adt_def()
+            && crate::types::is_std_path(self.tcx, path.did())
+            && crate::types::cow_str(self.tcx, self.check.expr_ty(call))
+        {
+            let source = self.check.expr_ty(receiver).peel_refs().ty_adt_def()?;
+            if source != path && !crate::types::is_std_path_buf(self.tcx, source.did()) {
+                return Some(Err("custom Path coercion".into()));
+            }
+            self.helper("baLossyText");
+            return Some(self.ty(self.check.expr_ty(call)).and_then(|_| {
+                self.expr(receiver).map(|base| format!("baLossyText(({base}).encoded[..])"))
+            }));
+        }
         let owner = self.text_join_owner(id)?;
         let sep = match (self.tcx.item_name(id).as_str(), args) {
             ("join", [sep]) => Some(sep),
@@ -755,15 +776,160 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.resolved(id, self.check.node_args(site)).0
     }
 
+    // Type-match the self type of a trait impl, collecting the impl's type
+    // parameters. This is a conservative one-way match: every impl parameter
+    // must be determined by the actual type and all other structure must be
+    // identical.
+    fn match_impl_type(
+        pattern: Ty<'tcx>,
+        actual: Ty<'tcx>,
+        map: &mut HashMap<u32, Ty<'tcx>>,
+    ) -> bool {
+        match (pattern.kind(), actual.kind()) {
+            (ty::Param(param), _) => match map.entry(param.index) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(actual);
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get() == actual,
+            },
+            (ty::Adt(def, pargs), ty::Adt(actual_def, aargs)) => {
+                def == actual_def
+                    && pargs.len() == aargs.len()
+                    && pargs.iter().zip(aargs.iter()).all(|(p, a)| match (p.as_type(), a.as_type()) {
+                        (Some(p), Some(a)) => Self::match_impl_type(p, a, map),
+                        (None, None) => p == a,
+                        _ => false,
+                    })
+            }
+            (ty::Ref(_, pin, pm), ty::Ref(_, ain, am)) => {
+                pm == am && Self::match_impl_type(*pin, *ain, map)
+            }
+            (ty::Array(pin, pc), ty::Array(ain, ac)) => {
+                pc == ac && Self::match_impl_type(*pin, *ain, map)
+            }
+            (ty::Slice(pin), ty::Slice(ain)) => Self::match_impl_type(*pin, *ain, map),
+            (ty::Tuple(pin), ty::Tuple(ain)) => {
+                pin.len() == ain.len()
+                    && pin.iter().zip(ain.iter()).all(|(p, a)| Self::match_impl_type(p, a, map))
+            }
+            _ => pattern == actual,
+        }
+    }
+
+    // A dependency trait implemented for a dependency type is closed by the
+    // orphan rule: downstream crates cannot add another impl for that pair.
+    // Typechecking sometimes selects a redundant caller where-clause instead
+    // of the unique real impl (notably when the clause also fixes an
+    // associated type). In that closed case, resolve the coherent impl after
+    // proving the trait obligation in the caller environment.
+    fn external_coherent_impl_method(
+        &self,
+        tr: DefId,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Option<(DefId, ty::GenericArgsRef<'tcx>)> {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        if tr.is_local() || args.is_empty() {
+            return None;
+        }
+        let actual = args.type_at(0);
+        let implementor = actual.ty_adt_def()?;
+        if implementor.did().is_local() {
+            return None;
+        }
+        let infcx = self.tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let obligation = Obligation::new(
+            self.tcx,
+            ObligationCause::dummy(),
+            self.tcx.param_env(self.id),
+            ty::TraitRef::from_assoc(self.tcx, tr, args),
+        );
+        if !infcx.predicate_must_hold_modulo_regions(&obligation) {
+            return None;
+        }
+        let actual_trait = ty::TraitRef::from_assoc(self.tcx, tr, args);
+        let param_env = self.tcx.param_env(self.id);
+        let mut found = Vec::new();
+        for imp in self.tcx.all_impls(tr) {
+            if self.tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                || !self.tcx.defaultness(imp).is_final()
+            {
+                continue;
+            }
+            let imp_trait = self.tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization();
+            let imp_generics = self.tcx.generics_of(imp);
+            if imp_generics
+                .own_params
+                .iter()
+                .any(|param| !matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+            {
+                continue;
+            }
+            let mut map = HashMap::new();
+            if !Self::match_impl_type(imp_trait.self_ty(), actual, &mut map) {
+                continue;
+            }
+            let imp_count = self.tcx.generics_of(imp).count();
+            let mut instantiation = Vec::new();
+            let mut complete = true;
+            for index in 0..imp_count as u32 {
+                let Some(ty) = map.get(&index) else {
+                    complete = false;
+                    break;
+                };
+                instantiation.push((*ty).into());
+            }
+            if !complete {
+                continue;
+            }
+            let impl_args = self.tcx.mk_args(&instantiation);
+            let instantiated_trait = self.tcx.impl_trait_ref(imp).instantiate(self.tcx, impl_args);
+            if instantiated_trait.skip_normalization() != actual_trait {
+                continue;
+            }
+            let clauses = self.tcx.clauses_of(imp).instantiate(self.tcx, impl_args);
+            if clauses.into_iter().any(|(clause, _)| {
+                let obligation = Obligation::new(
+                    self.tcx,
+                    ObligationCause::dummy(),
+                    param_env,
+                    clause.skip_normalization(),
+                );
+                let holds = infcx.predicate_must_hold_modulo_regions(&obligation);
+                !holds
+            }) {
+                continue;
+            }
+            found.push((imp, impl_args));
+        }
+        if found.len() != 1 {
+            return None;
+        }
+        let (imp, impl_args) = found.pop()?;
+        let target = *self.tcx.impl_item_implementor_ids(imp).get(&id)?;
+        if self.tcx.generics_of(target).count() != self.tcx.generics_of(imp).count() {
+            return None;
+        }
+        Some((target, impl_args))
+    }
+
     pub(super) fn resolved(
         &self,
         id: DefId,
         args: ty::GenericArgsRef<'tcx>,
     ) -> (DefId, ty::GenericArgsRef<'tcx>) {
-        if self.tcx.trait_of_assoc(id).is_some() {
+        if let Some(tr) = self.tcx.trait_of_assoc(id) {
             let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
             if let Ok(Some(instance)) = ty::Instance::try_resolve(self.tcx, env, id, args) {
                 return (instance.def_id(), instance.args);
+            }
+            if let Some(resolved) = self.external_coherent_impl_method(tr, id, args) {
+                return resolved;
             }
         }
         (id, args)
@@ -872,22 +1038,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         // cannot select a trait witness on that tuple. Keep the Rust Self
         // type in the instance key so rustc resolves the individual calls.
         let trait_method = self.tcx.trait_of_assoc(target).is_some();
+        // Blood erases &T to T, but their Rust trait implementations can
+        // differ. Keep the reference in the key so rustc selects its body.
+        let shared_scalar_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
+            matches!(arg.as_type().map(|t| t.kind()),
+                Some(ty::Ref(_, inner, hir::Mutability::Not)) if scalar(*inner))
+                && self.program.functions.get(&Key::original(target)).is_some_and(|f| {
+                    f.traits.iter().any(|(owner, param)| owner.is_local() && *param as usize == index)
+                })
+        };
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
+                    || shared_scalar_witness(index, a)
                     || (trait_method && index == 0 && a.as_type().is_some_and(wide_int))
                     || a.as_region().is_some()
                     || a.as_const()
                         .is_some_and(|c| !c.has_non_region_param() && !c.has_escaping_bound_vars())
             })
         {
-            let args = self.tcx.mk_args_from_iter(args.iter().map(|arg| {
-                if arg.as_region().is_some() {
-                    self.tcx.lifetimes.re_erased.into()
-                } else {
-                    arg
-                }
-            }));
+            let args = self.tcx.erase_and_anonymize_regions(args);
             // Fold equivalent constant expressions before naming or queuing
             // instances so that N and { N } share the same concrete key.
             let args = if args.consts().next().is_some() {
@@ -1240,6 +1410,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                             if self.program.functions[&self.key]
                                 .callables
                                 .contains_key(&param.index))
+                }
+                // Moving a Copy capture duplicates only the small value. A
+                // captured shared reference copies the reference rather than
+                // invoking Clone, but Blood erases that reference as a value
+                // snapshot. The referent therefore has to be immutable,
+                // destructor-inert snapshot data; otherwise an interior or
+                // mutable alias could observe a different value at the call.
+                ty::UpvarCapture::ByValue => {
+                    self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        capture.place.base_ty,
+                    ) && self
+                        .program
+                        .types
+                        .snapshot_cloneable_data(capture.place.base_ty)
                 }
                 _ => false,
             };
@@ -1811,6 +1996,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     continue;
                 };
                 let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
+                if owner.is_local() && !actual.has_non_region_param() {
+                    self.concrete_witnesses.push((owner, actual));
+                }
                 let local = actual
                     .peel_refs()
                     .ty_adt_def()
@@ -1833,6 +2021,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if !concrete_external {
                     continue;
+                }
+                // Orphan impls can implement a local trait for a dependency
+                // type. The emitter only supports an already concrete impl;
+                // it cannot specialize a generic orphan impl at each use yet,
+                // so reject that call instead of emitting an unimplemented
+                // witness requirement.
+                if owner.is_local()
+                    && !local
+                    && self.program.concrete_local_witness(owner, actual).is_none()
+                {
+                    return Err("local trait witness".into());
                 }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
                     // Both String and &str map to Blood str. Only accept the
@@ -3967,7 +4166,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         {
                             value = format!("({value}).clone()");
                         }
-                        return Ok(format!(".Ok({value})"));
+                        let result = self.constructor_name(e)?;
+                        return Ok(format!("{result}.Ok({value})"));
                     }
                     // A constructed Result whose error type is not the
                     // function's own channel error can only be a value: Rust
@@ -3984,7 +4184,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         {
                             value = format!("({value}).clone()");
                         }
-                        return Ok(format!(".Ok({value})"));
+                        let result = self.constructor_name(e)?;
+                        return Ok(format!("{result}.Ok({value})"));
                     }
                     return self.text_copy_value(arg);
                 }
@@ -3999,7 +4200,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.value_result_ty(self.check.expr_ty(e))
                         || self.program.functions[&self.key].error_value
                     {
-                        return Ok(format!(".Err({value})"));
+                        let result = self.constructor_name(e)?;
+                        return Ok(format!("{result}.Err({value})"));
                     }
                     let constructed = result_parts(tcx, self.check.expr_ty(e))
                         .map(|pair| tcx.erase_and_anonymize_regions(pair.1));
@@ -4007,7 +4209,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     // When the enclosing function has no error channel at
                     // all, every constructed Err is necessarily a value.
                     if constructed.is_some() && (own.is_none() || constructed != own) {
-                        return Ok(format!(".Err({value})"));
+                        let result = self.constructor_name(e)?;
+                        return Ok(format!("{result}.Err({value})"));
                     }
                     let wrapper = self.program.functions[&self.key]
                         .error
@@ -4365,7 +4568,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ]));
         }
         if let [receiver, rest @ ..] = args
-            && let Some(code) = self.text_join_call(e, id, receiver, rest)
+            && let Some(code) = self.text_or_path_call(e, id, receiver, rest)
         {
             return code;
         }
@@ -6801,6 +7004,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         let source = self.copy_option_place(receiver, source);
         let mut lines = vec![format!("let {subject}: {} = {source}", self.ty(ty)?)];
         let default = match default {
+            Some(value) if name == "map_or_else" => {
+                // Capture the default before the mapper, but run its body
+                // only inside None. A callback expression with effects
+                // needs its own materialization before the match.
+                if !matches!(value.kind, E::Closure(_))
+                    || !matches!(arg.kind, E::Closure(_) | E::Path(_))
+                    || self.program.types.borrowed(output)
+                {
+                    return Err("lazy option callback".into());
+                }
+                let code = self.closure(value, &[], &mut lines)?;
+                self.copy_option_place(value, code)
+            }
             Some(value) => {
                 let name = self.unique_local(format!("baDefault{n}"));
                 let code = self.expr(value)?;
@@ -6850,6 +7066,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let Some(body) = self.constructor_callback(arg, &payload)?
             {
                 body
+            } else if matches!(name, "map_or" | "map_or_else") && !self.program.types.borrowed(output) {
+                self.iterator_callback(arg, &[&payload], &mut lines)?
             } else {
                 self.closure(arg, &[&payload], &mut lines)?
             };
@@ -7645,40 +7863,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         actual: rustc_middle::ty::Ty<'tcx>,
     ) -> Option<rustc_span::def_id::DefId> {
         let erased = self.tcx.erase_and_anonymize_regions(actual);
-        // Structural match: the impl can be generic (impl<T> Pixel for
-        // Luma<T>) while the instantiation is concrete. The substitution is
-        // sound because the instantiation only arises from Rust code that
-        // already type-checked, so the impl's where-clauses necessarily hold.
-        let shape_matches = |generic: rustc_middle::ty::Ty<'tcx>,
-                             concrete: rustc_middle::ty::Ty<'tcx>| {
-            match (generic.kind(), concrete.kind()) {
-                (rustc_middle::ty::Adt(gdef, gargs), rustc_middle::ty::Adt(cdef, cargs)) => {
-                    gdef.did() == cdef.did()
-                        && gargs.len() == cargs.len()
-                        && gargs.iter().zip(cargs.iter()).all(|(g, c)| {
-                            match (g.as_type(), c.as_type()) {
-                                (Some(g), Some(c)) => {
-                                    matches!(g.kind(), rustc_middle::ty::Param(_))
-                                        || !g.has_non_region_param() && g == c
-                                }
-                                _ => true,
-                            }
-                        })
-                }
-                _ => !generic.has_non_region_param() && generic == concrete,
-            }
-        };
+        // This lookup has only Self, unlike external_coherent_impl_method
+        // which checks the whole trait reference. A blanket impl such as
+        // Into<U> for T cannot determine U from the receiver alone.
         let candidates: Vec<_> = self
             .tcx
             .all_impls(owner)
             .filter(|&imp| {
+                if imp.is_local() || self.tcx.impl_polarity(imp) != ty::ImplPolarity::Positive {
+                    return false;
+                }
                 let self_ty = self.tcx.erase_and_anonymize_regions(
                     self.tcx
                         .type_of(imp)
                         .instantiate_identity()
                         .skip_normalization(),
                 );
-                !imp.is_local() && shape_matches(self_ty, erased)
+                if !self_ty.has_non_region_param() {
+                    return self_ty == erased;
+                }
+                let mut map = HashMap::new();
+                matches!(self_ty.kind(), ty::Adt(..))
+                    && Self::match_impl_type(self_ty, erased, &mut map)
+                    && self.tcx.generics_of(imp).own_params.iter().all(|param| {
+                        matches!(param.kind, ty::GenericParamDefKind::Lifetime)
+                            || map.contains_key(&param.index)
+                    })
             })
             .collect();
         match candidates[..] {
@@ -8436,6 +8646,39 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if let Some(buf) = self.fmt_buffer()
+            && let Some(builder) = self.fmt_debug_map_key(receiver)
+            && !id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            if name == "finish" && args.is_empty() {
+                return Ok(format!("{buf}.push(\"}}\")"));
+            }
+            if name == "entry" && let [key, value] = args {
+                // Evaluate both arguments before invoking either Debug impl.
+                let mut lines = Vec::new();
+                let mut bind = |mut arg: &'tcx Expr<'tcx>| -> Result<_, String> {
+                    while let E::AddrOf(_, _, inner) = arg.kind {
+                        arg = inner;
+                    }
+                    let ty = self.check.expr_ty(arg);
+                    let local = self.unique_local(format!("baFmtArg{}", arg.hir_id.local_id.as_u32()));
+                    let code = self.expr(arg)?;
+                    lines.push(format!("let {local}: {} = {code}", self.ty(ty)?));
+                    Ok((ty, local))
+                };
+                let (key_ty, key) = bind(key)?;
+                let (value_ty, value) = bind(value)?;
+                let first = &self.fmt_debug_maps[&builder];
+                lines.push(format!(
+                    "if {first} {{ {first} = false }} else {{ {buf}.push(\", \") }}"
+                ));
+                self.fmt_debug_push_typed(&buf, key_ty, key, &mut lines)?;
+                lines.push(format!("{buf}.push(\": \")"));
+                self.fmt_debug_push_typed(&buf, value_ty, value, &mut lines)?;
+                return Ok(block(&lines));
+            }
+        }
+        if let Some(buf) = self.fmt_buffer()
             && (name == "finish" || name.starts_with("debug_"))
         {
             let mut lines = Vec::new();
@@ -9057,6 +9300,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ),
             ]));
         }
+        if name == "unwrap_or_default"
+            && args.is_empty()
+            && let Some((payload, error)) = result_parts(tcx, ty)
+            && !id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.impl_of_assoc(id).is_some_and(|owner| {
+                result_parts(tcx, tcx.type_of(owner).skip_binder()).is_some()
+            })
+        {
+            // Err is discarded. Keep custom destructors and borrowed payloads
+            // outside the value representation and evaluate the receiver once.
+            if !self.program.types.cloneable_data(error)
+                || self.program.types.borrowed(payload)
+            {
+                return Err("observable Result default".into());
+            }
+            let default = self.derived_default(payload).ok_or("Result custom Default")?;
+            let ty = self.ty(payload)?;
+            let captured = self.capture_result(receiver)?;
+            let result = self.unique_local(format!("baDefault{}", e.hir_id.local_id.as_u32()));
+            return Ok(block(&[
+                format!("let {result}: {ty} = match {captured} {{ .Ok(v) => v, .Err(_) => {default} }}"),
+                result,
+            ]));
+        }
         // Result::unwrap_or_else with an inline closure. The receiver is
         // captured first, so its effects happen once before the match. map,
         // map_err, and_then and or_else produce a Result value, which has no
@@ -9090,10 +9358,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         // is a length assert followed by an in-order elementwise copy. The
         // slice is materialized first, so its own bounds panics precede the
         // length check exactly as in Rust.
-        if name == "unwrap"
-            && args.is_empty()
-            && let E::MethodCall(conv, conv_receiver, [], _) = receiver.kind
-            && conv.ident.name.as_str() == "try_into"
+        // A literal expect message has no observable evaluation. Resolve
+        // both methods so a local extension trait cannot masquerade as a copy.
+        if (name == "unwrap" && args.is_empty()
+            || name == "expect" && matches!(args, [message] if matches!(message.kind, E::Lit(_))))
+            && !id.is_local()
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.impl_of_assoc(id).is_some_and(|owner| {
+                result_parts(tcx, tcx.type_of(owner).skip_binder()).is_some()
+            })
+            && let E::MethodCall(_, conv_receiver, [], _) = receiver.kind
+            && let Some(conversion) = self.check.type_dependent_def_id(receiver.hir_id)
+            && tcx.trait_of_assoc(conversion).is_some_and(|tr| tcx.is_diagnostic_item(sym::TryInto, tr))
             && let Some((payload, _)) = result_parts(tcx, ty)
             && let ty::Array(elem, len) = payload.kind()
             && (elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char())
@@ -9101,7 +9377,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && count <= 64
         {
             let source_ty = self.check.expr_ty(conv_receiver).peel_refs();
-            if !matches!(source_ty.kind(), ty::Slice(_) | ty::Array(..)) {
+            if !matches!(source_ty.kind(), ty::Slice(inner) | ty::Array(inner, _) if inner == elem) {
                 return Err("try_into array source".into());
             }
             let source = match self.slice_source(conv_receiver)? {
@@ -9691,7 +9967,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ]));
         }
         if option
-            && name == "map_or"
+            && matches!(name, "map_or" | "map_or_else")
             && let [default, callback] = args
             && tcx.trait_of_assoc(id).is_none()
             && tcx.crate_name(id.krate).as_str() == "core"
@@ -10025,7 +10301,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && args.is_empty()
             && tcx
                 .trait_of_assoc(id)
-                .is_some_and(|tr| tcx.def_path_str(tr).ends_with("borrow::ToOwned"))
+                .is_some_and(|tr| tcx.is_diagnostic_item(rustc_span::Symbol::intern("ToOwned"), tr))
         {
             if !self.plain_copy_data(ty) && !text {
                 return Err("to_owned receiver".into());
@@ -10051,7 +10327,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let inherent =
             text && tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
-        if let Some(code) = self.text_join_call(e, id, receiver, args) {
+        if let Some(code) = self.text_or_path_call(e, id, receiver, args) {
             return code;
         }
         if let Some(value) = self.ascii_sequence(id, receiver, args)? {

@@ -160,17 +160,25 @@ impl Workspace {
                 continue;
             }
             let mut effects = f.effects.clone();
-            effects.fails = effects
-                .fails
-                .iter()
-                .map(|name| {
+            // An imported service already names its defining crate. Preserve
+            // that identity when re-exporting through a chain of callers.
+            // Locally required services must have a public declaration here.
+            if effects.needs.iter().any(|name| {
+                !name.contains('.')
+                    && !program.types.witness_declarations.borrow().get(name)
+                        .is_some_and(|declaration| emitted.contains(declaration.as_str()))
+            }) {
+                continue;
+            }
+            for names in [&mut effects.fails, &mut effects.needs] {
+                *names = names.iter().map(|name| {
                     if name.contains('.') {
                         name.clone()
                     } else {
                         qualify(name)
                     }
-                })
-                .collect();
+                }).collect();
+            }
             api.functions.insert(
                 key.id.index.as_u32(),
                 Export {
@@ -207,7 +215,6 @@ fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
         && !f.erased_borrows
         && !f.display_fmt
         && f.fmt_param.is_none()
-        && f.effects.needs.is_empty()
         && f.callables.is_empty()
         && f.streams.is_empty()
         && f.readers.is_empty()

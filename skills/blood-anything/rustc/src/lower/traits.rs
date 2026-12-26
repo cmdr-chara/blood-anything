@@ -249,7 +249,7 @@ fn replace_self_type(ty: &str, replacement: &str) -> String {
     out
 }
 
-fn replace_type_token(ty: &str, token: &str, replacement: &str) -> String {
+pub(super) fn replace_type_token(ty: &str, token: &str, replacement: &str) -> String {
     let mut out = String::new();
     let mut part = String::new();
     let flush = |part: &mut String, out: &mut String| {
@@ -1273,6 +1273,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(code) = self.fuse_iterator_operation(e, tr, method, receiver, args) {
                 return Some(code);
             }
+        }
+        // An iterator implementation inside a dependency is opaque to this
+        // crate's witness emitter: even when its type is nominal, Blood has no
+        // all-or-nothing impl block for it. Do not emit a requirement that can
+        // never be satisfied; static external MIR inlining may still prove the
+        // exact body later in ordinary method lowering.
+        if self.tcx.trait_of_assoc(method) == self.tcx.lang_items().iterator_trait()
+            && receiver_ty
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| !def.did().is_local())
+        {
+            return None;
         }
         if self.tcx.trait_of_assoc(method) == self.tcx.lang_items().iterator_trait()
             && self.tcx.item_name(method).as_str() == "collect"
@@ -2384,7 +2397,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let Some(implementor) = static_implementor {
             let local = self.unique_local(format!("baTrait{}", e.hir_id.local_id.as_u32()));
-            let annotated = replace_self_type(&result, &implementor);
+            let mut annotated = result.clone();
+            for item in tcx.associated_items(owner).in_definition_order() {
+                if matches!(item.kind, ty::AssocKind::Type { .. }) {
+                    annotated = replace_type_token(
+                        &annotated,
+                        &projection_name(tcx, "Self", item.def_id),
+                        &projection_name(tcx, &implementor, item.def_id),
+                    );
+                }
+            }
+            let annotated = replace_self_type(&annotated, &implementor);
             call = format!("{{ let {local}: {annotated} = {call}; {local} }}");
         }
         if capture {

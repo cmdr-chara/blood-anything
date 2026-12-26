@@ -421,6 +421,7 @@ class StdCmp(unittest.TestCase):
                     '    let reference: Reference<u64> = Reference<u64>.Borrowed { field0: 4 }\n'
                     '    assert jsonsnap__Reference__b___c__T__deref<u64>(reference) == 4\n'
                     '    let value: Value = Value.Array { field0: [Value.Null] }\n'
+                    '    assert jsonsnap__Value_get<u64>(value, 0u64).is_some()\n'
                     '    assert _T_index_into<u64>(0, value).is_some()\n'
                     '}\n',
                     ROOT / "benchmarks/body_coverage/borrow_snapshots_expected.tsv",

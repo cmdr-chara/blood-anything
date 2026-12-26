@@ -1,3 +1,5 @@
+mod record;
+
 use super::*;
 use hir::def::DefKind;
 use rustc_middle::hir::nested_filter;
@@ -170,6 +172,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("defer {service}.release()"),
                 format!("if {installed} {{ {service}.invoke({value}) }}"),
             ])));
+        }
+        if tcx.item_name(method).as_str() == "with"
+            && let [callback] = operands
+            && let Some(code) = self.local_record_call(key, args.type_at(0), callback)?
+        {
+            return Ok(Some(code));
         }
         if let E::Block(block, _) = body.kind
             && let [stmt] = block.stmts

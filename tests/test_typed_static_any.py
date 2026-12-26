@@ -32,6 +32,46 @@ class StaticAny(unittest.TestCase):
                 self.assertGreaterEqual(report["verified_samples"], 64)
             return {f["name"]: f["todo"] for f in report["functions"]}
 
+    def test_record_callback_and_independent_closure(self):
+        todos = self.translate(r"""
+#[derive(Clone, Copy)]
+pub struct Point { x: i32, y: i32 }
+#[derive(Clone)]
+pub struct Reading { value: i32, valid: bool }
+pub struct Shared { inner: &'static u32 }
+pub trait Lookup {
+    fn lookup(&self, pos: Point) -> Option<Reading>;
+    fn shared(&self) -> Shared;
+}
+pub fn evaluate(source: &dyn Lookup, n: i32) -> i32 {
+    let found = source.lookup(Point { x: n, y: 7 });
+    found.map(|v| if v.valid { v.value } else { n }).unwrap_or(-1)
+}
+pub fn hidden(source: &dyn Lookup) -> u32 { *source.shared().inner }
+pub fn escapes(source: &dyn Lookup, pos: Point) -> Option<Reading> {
+    (|| source.lookup(pos))()
+}
+""", native="namespace baport\n", oracle=r"""
+struct Map;
+impl Lookup for Map {
+    fn lookup(&self, pos: Point) -> Option<Reading> {
+        if pos.x < 0 { None }
+        else { Some(Reading { value: pos.x + pos.y, valid: pos.x != 0 }) }
+    }
+    fn shared(&self) -> Shared { Shared { inner: &9 } }
+}
+fn main() {
+    println!("test \"record callback\" {{");
+    for n in [-2, 0, 13] {
+        println!("    assert evaluate(|p| if p.x < 0 {{ .None }} else {{ .Some(Reading {{ value: p.x + p.y, valid: p.x != 0 }}) }}, {n}) == {}", evaluate(&Map, n));
+    }
+    println!("}}");
+}
+""")
+        self.assertIsNone(todos["evaluate"])
+        self.assertTrue(todos["hidden"])
+        self.assertTrue(todos["escapes"])
+
     def test_bound_virtual_method(self):
         todos = self.translate(r"""
 use std::rc::Rc;

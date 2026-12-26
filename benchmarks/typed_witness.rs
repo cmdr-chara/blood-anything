@@ -359,6 +359,8 @@ impl BaTrait_serde_de_Visitor<u64> for SeqProbe {
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected str")) }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected f64")) }
     fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected i64")) }
+    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected i128")) }
+    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected u128")) }
     fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected string")) }
     fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected u64")) }
     fn visit_unit_error__Error(move arg0: Self) -> std.Result<u64, Error> { .Err(seq_probe_error("unexpected unit")) }
@@ -404,6 +406,8 @@ impl BaTrait_serde_de_Visitor<u64> for WitnessProbe {
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
+    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
+    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_string_error__Error(move arg0: Self, move arg1: str) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_unit_error__Error(move arg0: Self) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
@@ -1092,6 +1096,82 @@ fn hdr_readers() {
     println!("}}");
 }
 
+fn farbfeld_read_image() {
+    use image::ImageDecoder;
+    use image::codecs::farbfeld::FarbfeldDecoder;
+    use std::io::Cursor;
+
+    let pixel = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let mut encoded = b"farbfeld".to_vec();
+    encoded.extend_from_slice(&1u32.to_be_bytes());
+    encoded.extend_from_slice(&1u32.to_be_bytes());
+    encoded.extend_from_slice(&pixel);
+    let mut decoder = FarbfeldDecoder::new(Cursor::new(&encoded)).unwrap();
+    let mut rust_buf = vec![0u8; 8];
+    decoder.read_image(&mut rust_buf).unwrap();
+    let expected = [2u8, 1, 4, 3, 6, 5, 8, 7];
+    assert_eq!(rust_buf, expected);
+
+    let list = |data: &[u8]| {
+        data.iter()
+            .map(|byte| format!("{byte}u8"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!("test \"farbfeld read image result equality\" {{");
+    println!(
+        "    let decoder = FarbfeldDecoder<WitnessTape> {{ width: 1, height: 1, reader: WitnessTape {{ data: [{}], at: 0, calls: 0, fail_at: 4294967295 }} }}",
+        list(&pixel)
+    );
+    println!("    let buf: Vec<u8> = [{}]", list(&[0u8; 8]));
+    println!("    assert match (try codecs__farbfeld__FarbfeldDecoder_R__read_image<WitnessTape>(mut decoder, mut buf)) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert buf == [{}]", list(&expected));
+    println!("    assert decoder.reader.at == 8 && decoder.reader.calls == 1");
+    println!("}}\n");
+}
+
+fn webp_metadata_setters() {
+    use image::codecs::webp::{WebPDecoder, WebPEncoder};
+    use image::{ExtendedColorType, ImageDecoder, ImageEncoder};
+    use std::io::Cursor;
+
+    let icc = vec![1u8, 2, 3];
+    let exif = vec![4u8, 5, 6, 7];
+    let first_xmp = vec![9u8];
+    let xmp = b"<x:xmpmeta/>".to_vec();
+
+    // Prove against the real codec that these setters store replacement
+    // metadata which survives in the encoded container. The Blood assertions
+    // below inspect the same structural encoder state directly.
+    let mut output = Cursor::new(Vec::new());
+    {
+        let mut encoder = WebPEncoder::new_lossless(&mut output);
+        encoder.set_icc_profile(icc.clone()).unwrap();
+        encoder.set_exif_metadata(exif.clone()).unwrap();
+        encoder.set_xmp_metadata(first_xmp.clone()).unwrap();
+        encoder.set_xmp_metadata(xmp.clone()).unwrap();
+        encoder
+            .write_image(&[255, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+    }
+    let data = output.into_inner();
+    let mut decoder = WebPDecoder::new(Cursor::new(&data)).unwrap();
+    assert_eq!(decoder.icc_profile().unwrap(), Some(icc.clone()));
+    assert_eq!(decoder.exif_metadata().unwrap(), Some(exif.clone()));
+    assert_eq!(decoder.xmp_metadata().unwrap(), Some(xmp.clone()));
+
+    println!("test \"webp metadata setters\" {{");
+    println!("    let encoder = WebPEncoder<WitnessTape> {{ inner: Ext_image_webp__WebPEncoder<WitnessTape> {{ writer: WitnessTape {{ data: [], at: 0, calls: 0, fail_at: 4294967295 }}, icc_profile: [], exif_metadata: [], xmp_metadata: [], params: Ext_image_webp__EncoderParams {{ use_predictor_transform: true, use_lossy: false, lossy_quality: 95 }} }} }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_icc_profile<WitnessTape>(mut encoder, {icc:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_exif_metadata<WitnessTape>(mut encoder, {exif:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_xmp_metadata<WitnessTape>(mut encoder, {first_xmp:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_xmp_metadata<WitnessTape>(mut encoder, {xmp:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert encoder.inner.icc_profile == {icc:?}");
+    println!("    assert encoder.inner.exif_metadata == {exif:?}");
+    println!("    assert encoder.inner.xmp_metadata == {xmp:?}");
+    println!("}}\n");
+}
+
 fn png_xmp_metadata() {
     use image::ImageEncoder;
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -1139,6 +1219,8 @@ fn png_xmp_metadata() {
 
 pub fn image() {
     println!("{IMAGE}");
+    farbfeld_read_image();
+    webp_metadata_setters();
     png_xmp_metadata();
     hdr_readers();
     println!("test \"image chunk swizzles and color conversion\" {{");

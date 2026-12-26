@@ -11,6 +11,7 @@ mod thread_local;
 mod traits;
 mod transparent;
 mod wide;
+mod wide_division;
 
 use crate::program::{Call, Effects, Key, Program, normalized_signature};
 use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
@@ -240,6 +241,7 @@ pub struct Lower<'a, 'tcx> {
     pub effects: Effects,
     pub calls: Vec<Call<'tcx>>,
     pub operations: Vec<Operation<'tcx>>,
+    pub concrete_witnesses: Vec<(DefId, Ty<'tcx>)>,
     pub request: Option<Key<'tcx>>,
     pub fatal: bool,
     pub storable: std::collections::BTreeSet<String>,
@@ -296,6 +298,7 @@ pub struct Lower<'a, 'tcx> {
     loop_labels: HashMap<hir::HirId, usize>,
     fmt_target: Option<(hir::HirId, String)>,
     fmt_lets: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    fmt_debug_maps: HashMap<hir::HirId, String>,
     terminated_blocks: HashSet<hir::HirId>,
     // Expressions whose Result leaves the function: only these ride the fail
     // channel, every other Result is a std.Result value.
@@ -597,6 +600,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             suppress_box_copy: false,
             calls: Vec::new(),
             operations: Vec::new(),
+            concrete_witnesses: Vec::new(),
             request: None,
             fatal: false,
             storable: Default::default(),
@@ -615,6 +619,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             loop_labels: HashMap::new(),
             fmt_target: None,
             fmt_lets: Default::default(),
+            fmt_debug_maps: Default::default(),
             terminated_blocks: HashSet::new(),
             result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
             raw_results: HashSet::new(),
@@ -2754,6 +2759,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             self.fmt_tail(tail, &mut lines)?;
         }
         self.fmt_lets.clear();
+        self.fmt_debug_maps.clear();
         lines.push(buf);
         Ok(block(&lines))
     }
@@ -2799,6 +2805,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Unary(UnOp::Deref, inner) => self.fmt_param_use(inner),
             E::AddrOf(_, _, inner) => self.fmt_param_use(inner),
             _ => false,
+        }
+    }
+
+    // A local bound to Formatter::debug_map is represented only by its
+    // first-entry state. The builder itself has no observable value in the
+    // append-only formatter model.
+    fn fmt_debug_map_key(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {
+        match e.kind {
+            E::Path(ref path) => match self.check.qpath_res(path, e.hir_id) {
+                Res::Local(id) if self.fmt_debug_maps.contains_key(&id) => Some(id),
+                _ => None,
+            },
+            E::DropTemps(inner) | E::Use(inner, _) | E::Unary(UnOp::Deref, inner) | E::AddrOf(_, _, inner) => {
+                self.fmt_debug_map_key(inner)
+            }
+            _ => None,
         }
     }
 
@@ -3891,6 +3913,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 ) =>
             {
                 let text = self.expr(arg)?;
+                let type_name = self.ty(ty)?;
+                let text = self.scalar_atom(arg, &text, &type_name).unwrap_or(text);
                 let conv = self.fmt_int_conv(ty, text)?;
                 let push = if matches!(ty.kind(), ty::Int(..)) {
                     "push_i64"
@@ -6729,6 +6753,29 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     {
                         continue;
                     }
+                    if self.fmt_target.is_some()
+                        && let Some(init) = local.init
+                        && local.els.is_none()
+                        && let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None) = local.pat.kind
+                        && !self.local_reassigned(b, key)
+                        && let E::MethodCall(_, receiver, [], _) = init.kind
+                        && self
+                            .check
+                            .type_dependent_def_id(init.hir_id)
+                            .is_some_and(|id| {
+                                !id.is_local()
+                                    && self.tcx.trait_of_assoc(id).is_none()
+                                    && self.tcx.item_name(id).as_str() == "debug_map"
+                            })
+                        && self.fmt_param_use(receiver)
+                    {
+                        let first = self.unique_local(format!("baFmtMapFirst{}", key.local_id.as_u32()));
+                        self.fmt_debug_maps.insert(key, first.clone());
+                        let buf = self.fmt_buffer().unwrap();
+                        lines.push(format!("let {first}: bool = true"));
+                        lines.push(format!("{buf}.push(\"{{\")"));
+                        continue;
+                    }
                     // The long-record derive binds the field names and
                     // values arrays before the finish call. The elements are
                     // literals and borrow-of-place chains without effects,
@@ -8605,7 +8652,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 {
                     value = format!("({value}).clone()");
                 }
-                Ok(format!(".{}({value})", if ok { "Ok" } else { "Err" }))
+                let result = self.constructor_name(e)?;
+                Ok(format!("{result}.{}({value})", if ok { "Ok" } else { "Err" }))
             }
             E::Call(..) | E::MethodCall(..) => {
                 let start = self.calls.len();
@@ -8662,8 +8710,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     | E::Match(..)
                     | E::Index(..)
                     | E::Path(..)
+                    | E::Lit(..)
                     | E::Cast(..)
-                    | E::Unary(UnOp::Deref, ..)
+                    | E::Unary(UnOp::Deref | UnOp::Neg, ..)
                     | E::DropTemps(..)
                     | E::AddrOf(..)
                     | E::Use(..)
@@ -8733,6 +8782,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             E::Lit(ref lit) if ty.is_floating_point() => {
                 Ok(format!("{}{}", literal(lit)?, self.ty(ty)?))
             }
+            E::Lit(ref lit) if wide_int(ty) => self.wide_value(e),
             E::Lit(ref lit) => {
                 let code = literal(lit)?;
                 // Byte strings are &'static [u8; N] in Rust. Where typeck
@@ -8805,6 +8855,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 self.expr(x)
             }
             E::Unary(UnOp::Deref, _) => Err("overloaded dereference".into()),
+            E::Unary(UnOp::Neg, _) if wide_int(ty) => self.wide_value(e),
             E::Unary(op, x) => {
                 if let Some(id) = self.check.type_dependent_def_id(e.hir_id) {
                     let receiver = self.check.expr_ty(x);
@@ -9044,6 +9095,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         {
                             let call = self.invoke(key, &[x, y], None)?;
                             return Ok(if negate { format!("!({call})") } else { call });
+                        }
+                        if let Some(code) = self.external_mir_call(target, types, e, &[x, y])? {
+                            return Ok(code);
                         }
                         return Err("overloaded binary operation".into());
                     }
@@ -9334,6 +9388,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     if target.is_local() {
                         return self.invoke(self.call_key(target, types)?, &[x, y], None);
                     }
+                    if matches!(x.kind, E::Path(_))
+                        && let Some(code) = self.external_mir_mut_call(target, types, e, &[x, y])?
+                    {
+                        return Ok(code);
+                    }
                     return Err("overloaded compound assignment".into());
                 }
                 if wide_int(place) {
@@ -9345,7 +9404,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     } else if matches!(op, "&=" | "|=" | "^=") {
                         self.wide_bitwise_assign(x, y, &op[..1])?
                     } else if matches!(op, "+=" | "-=" | "*=")
-                        && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
+                        && wide_int(place)
                     {
                         let overflow = if self.tcx.sess.overflow_checks() {
                             wide::Overflow::Trap
@@ -9353,10 +9412,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             wide::Overflow::Wrap
                         };
                         self.wide_arithmetic(x, y, &op[..1], overflow, true)?
-                    } else if matches!(op, "/=" | "%=")
-                        && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
-                    {
-                        self.wide_unsigned_divrem(x, y, &op[..1], true)?
+                    } else if matches!(op, "/=" | "%=") && wide_int(place) {
+                        if place.is_signed() {
+                            self.wide_signed_divrem(x, y, &op[..1], true)?
+                        } else {
+                            self.wide_unsigned_divrem(x, y, &op[..1], true)?
+                        }
                     } else {
                         return Err("compound 128-bit assignment".into());
                     };

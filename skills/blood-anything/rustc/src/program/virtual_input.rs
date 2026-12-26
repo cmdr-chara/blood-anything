@@ -168,12 +168,31 @@ impl<'tcx> Uses<'_, 'tcx> {
             }
         } else if !self.check.expr_adjustments(arg).is_empty()
             || !self.types.is_copy(actual)
-            || !self.types.inert_snapshot_element(actual)
+            || !(self.types.inert_snapshot_element(actual) || self.scalar_record(actual, 0))
             || wide_int(actual)
         {
             return None;
         }
         self.types.blood(actual).ok()
+    }
+
+    // A returned record crosses the callback boundary by value. Inspect
+    // the fields themselves, since a Copy struct can still contain loans.
+    fn scalar_record(&self, ty: Ty<'tcx>, depth: usize) -> bool {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return false;
+        };
+        let tcx = self.types.tcx;
+        depth < 16
+            && def.did().is_local()
+            && (def.is_struct() || def.is_enum())
+            && args.is_empty()
+            && !def.has_dtor(tcx)
+            && self.types.slice_snapshot_element(ty)
+            && def.all_fields().all(|field| {
+                let member = field.ty(tcx, args).skip_normalization();
+                self.scalar(member).is_some() || self.scalar_record(member, depth + 1)
+            })
     }
 
     fn callback_result(&self, output: Ty<'tcx>) -> bool {
@@ -182,7 +201,10 @@ impl<'tcx> Uses<'_, 'tcx> {
             ty::Adt(def, args) if tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
                 self.callback_result(args.type_at(0))
             }
-            ty::Adt(def, _) => tcx.is_lang_item(def.did(), crate::LangItem::String),
+            ty::Adt(def, _) => {
+                tcx.is_lang_item(def.did(), crate::LangItem::String)
+                    || self.scalar_record(output, 0)
+            }
             ty::Tuple(fields) => fields.iter().all(|field| self.callback_result(field)),
             _ => self.scalar(output).is_some(),
         }
@@ -215,7 +237,10 @@ impl<'tcx> Visitor<'tcx> for Uses<'_, 'tcx> {
             return;
         }
         match expr.kind {
-            E::Closure(..) => self.invalid = true,
+            E::Closure(closure) => {
+                self.invalid = self.types.tcx.closure_captures(closure.def_id).iter()
+                    .any(|capture| capture.get_root_variable() == self.binding);
+            }
             E::Path(ref path)
                 if self.check.qpath_res(path, expr.hir_id) == Res::Local(self.binding) =>
             {

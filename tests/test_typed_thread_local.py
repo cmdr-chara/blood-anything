@@ -156,6 +156,76 @@ pub fn effect(n: &mut i32) {
         services = dict(re.findall(r"fn (\w+)\(.*?needs \{ (BaThreadRecord\d+) \}", code))
         self.assertEqual(services["read"], services["write"])
 
+    def test_cell_record_service(self):
+        source = r'''
+use std::cell::{Cell, RefCell};
+struct Record { counter: Cell<i64> }
+struct Other { counter: RefCell<i64> }
+thread_local! {
+    static VALUE: Record = Record { counter: Cell::new(7) };
+    static OTHER: Other = Other { counter: RefCell::new(4) };
+}
+impl Record {
+    fn add(&self, n: i64) -> i64 {
+        let old = self.counter.get();
+        self.counter.set(old.wrapping_add(n));
+        old
+    }
+    fn reenter(&self) -> i64 { bump(4) }
+    fn view(&self) -> &Cell<i64> { &self.counter }
+}
+impl Other {
+    fn add(&self, n: i64) -> i64 { self.counter.replace(n) }
+}
+pub fn bump(n: i64) -> i64 { VALUE.with(|r| r.add(n)) }
+pub fn nested() -> i64 { VALUE.with(|r| r.reenter()) }
+pub fn effect(x: &mut i64) -> i64 { VALUE.with(|r| r.add({ *x += 1; *x })) }
+pub fn unsupported() -> i64 { OTHER.with(|r| r.add(2)) }
+pub fn borrow() -> i64 { VALUE.with(|r| r.view().get()) }
+'''
+        report = self.translate(source)
+        functions = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertIsNone(functions["bump"])
+        for name in ["nested", "effect", "unsupported", "borrow"]:
+            self.assertIsNotNone(functions[name], name)
+        code = (self.port / "port.blood").read_text()
+        service = re.search(r"fn bump\(.*?needs \{ (BaThreadState\d+) \}", code)[1]
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for value in [5, -13, i64::MAX, 28, 0] {
+        println!("        assert bump({value}) == ({})", bump(value));
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        (self.port / "record_test.blood").write_text(r'''
+namespace baport
+layer LocalRecord: StateService {
+    let state: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(7)
+    fn access(f: (mut Record) -> ()) {
+        let value = Record { counter: state.load(.Acquire) }
+        f(mut value)
+        state.store(value.counter, .Release)
+    }
+}
+test "consecutive draws access the same state" {
+    provide { LocalRecord } {
+CHECKS
+    }
+}
+'''.replace("StateService", service).replace("CHECKS", checks))
+        subprocess.run(["blood", "check", "--all-errors", "--json", "--db", self.root / "check.db"],
+                       cwd=self.port, check=True, stdout=subprocess.DEVNULL)
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
     def test_cell_service(self):
         source = r'''
 use std::cell::Cell;

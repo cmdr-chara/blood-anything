@@ -302,6 +302,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             depth: self.depth + 1,
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
             fmt_tail: true,

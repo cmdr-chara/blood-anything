@@ -123,6 +123,9 @@ pub struct Function<'tcx> {
     // std::io::Read parameters received as the bytes a bridge has read.
     pub readers: HashSet<u32>,
     pub operations: Vec<Operation<'tcx>>,
+    // Concrete local trait witnesses required by generic instantiations in
+    // this body. Validation waits until every candidate method body exists.
+    pub concrete_witnesses: Vec<(DefId, Ty<'tcx>)>,
     pub output: String,
     pub loan_projection: Option<LoanProjection<'tcx>>,
     // Shared slice output tied to the sole shared input of the Rust
@@ -716,11 +719,15 @@ struct NestedConstant {
 
 #[derive(Default)]
 struct TraitUses {
+    // Native comparisons need Blood Ord + Eq, while calls to Rust Ord
+    // methods need a dispatch witness for the actual operation.
+    comparisons: HashSet<u32>,
     direct: HashSet<(DefId, u32)>,
     nested: HashSet<(NestedConstant, u32)>,
 }
 
 struct TraitUseScan<'a, 'tcx> {
+    comparisons: HashSet<u32>,
     tcx: TyCtxt<'tcx>,
     check: &'a TypeckResults<'tcx>,
     owner: DefId,
@@ -877,6 +884,29 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
                 }
             }
         }
+        // External MIR may project associated types or dispatch through
+        // Rust Ord. Forward contracts only for the same type parameter.
+        if !target.is_local() && propagates_body && self.tcx.trait_of_assoc(method).is_none() {
+            for clause in self.tcx.param_env(target).caller_bounds() {
+                let Some(bound) = clause.as_trait_clause() else {
+                    continue;
+                };
+                let tr = bound.skip_binder();
+                let ty::Param(callee_param) = tr.self_ty().kind() else {
+                    continue;
+                };
+                let Some(&caller_param) = exact.get(&callee_param.index) else {
+                    continue;
+                };
+                if (self.tcx.is_diagnostic_item(rustc_span::sym::Ord, tr.def_id())
+                    || self.tcx.associated_items(tr.def_id()).in_definition_order()
+                        .any(|item| matches!(item.kind, ty::AssocKind::Type { .. })))
+                    && representable_needed_trait(self.tcx, tr.trait_ref, callee_param.index)
+                {
+                    self.uses.insert((tr.def_id(), caller_param));
+                }
+            }
+        }
         // Fully-qualified trait functions have no statically selected body in
         // a generic caller. Preserve the callee contract visible at that edge;
         // method-call syntax, by contrast, only needs the operation witness and
@@ -924,6 +954,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
             let body = self.tcx.hir_body(closure.body);
             let check = self.tcx.typeck(closure.def_id);
             let mut nested = TraitUseScan {
+                comparisons: HashSet::new(),
                 tcx: self.tcx,
                 check,
                 owner: self.owner,
@@ -933,6 +964,7 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 all_trait_impls: self.all_trait_impls,
             };
             hir::intravisit::Visitor::visit_expr(&mut nested, body.value);
+            self.comparisons.extend(nested.comparisons);
             self.uses.extend(nested.uses);
             self.nested_constants.extend(nested.nested_constants);
             self.edges.extend(nested.edges);
@@ -968,9 +1000,9 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 {
                     let ty = self.check.expr_ty(receiver);
                     let native_comparison = self.native_comparison(tr, ty);
-                    if let Some(ord) = native_comparison {
+                    if native_comparison.is_some() {
                         if let ty::Param(param) = ty.peel_refs().kind() {
-                            self.uses.insert((ord, param.index));
+                            self.comparisons.insert(param.index);
                         }
                     } else {
                         self.record(ty, tr);
@@ -1046,9 +1078,9 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                         && let Some(inner) = option_ref_copy_param(self.tcx, self.owner, ty)
                     {
                         self.record(inner, tr);
-                    } else if let Some(ord) = self.native_comparison(tr, ty) {
+                    } else if self.native_comparison(tr, ty).is_some() {
                         if let ty::Param(param) = ty.peel_refs().kind() {
-                            self.uses.insert((ord, param.index));
+                            self.comparisons.insert(param.index);
                         }
                     } else {
                         self.record(ty, tr);
@@ -1158,6 +1190,7 @@ fn needed_trait_uses<'tcx>(
         let body = tcx.hir_body_owned_by(id.expect_local());
         let check = tcx.typeck(body.id().hir_id.owner.def_id);
         let mut scan = TraitUseScan {
+            comparisons: HashSet::new(),
             tcx,
             check,
             owner: id,
@@ -1182,6 +1215,7 @@ fn needed_trait_uses<'tcx>(
         scans.insert(
             id,
             TraitUses {
+                comparisons: scan.comparisons,
                 direct: scan.uses,
                 nested: scan.nested_constants,
             },
@@ -1197,6 +1231,9 @@ fn needed_trait_uses<'tcx>(
                 let Some(requirements) = needed.get(&callee) else {
                     continue;
                 };
+                if requirements.comparisons.contains(&callee_param) {
+                    additions.comparisons.insert(caller_param);
+                }
                 for &(tr, index) in &requirements.direct {
                     if index == callee_param {
                         additions.direct.insert((tr, caller_param));
@@ -1209,6 +1246,9 @@ fn needed_trait_uses<'tcx>(
                 }
             }
             let entry = needed.entry(caller).or_default();
+            for index in additions.comparisons {
+                changed |= entry.comparisons.insert(index);
+            }
             for addition in additions.direct {
                 changed |= entry.direct.insert(addition);
             }
@@ -2176,8 +2216,7 @@ impl<'tcx> Function<'tcx> {
                             && tcx.is_diagnostic_item(rustc_span::sym::Ord, tr.def_id()))
                         .then(|| tr.def_id())
                     });
-                    let ordered = ordered_trait
-                        .is_some_and(|owner| needed_traits.contains(&(owner, param.index)));
+                    let ordered = ordered_trait.is_some() && uses.comparisons.contains(&param.index);
                     let copy_bound = tcx.param_env(id).caller_bounds().any(|clause| {
                         let Some(bound) = clause.as_trait_clause() else {
                             return false;
@@ -3138,7 +3177,6 @@ impl<'tcx> Function<'tcx> {
             // Debug carries no operation in this encoding; keeping it as an
             // empty synthetic trait only forces meaningless impl boilerplate.
             if marker_or_auto_trait(tcx, owner)
-                || tcx.is_diagnostic_item(rustc_span::sym::Ord, owner)
                 || tcx.is_diagnostic_item(rustc_span::sym::Debug, owner)
             {
                 continue;
@@ -3192,7 +3230,6 @@ impl<'tcx> Function<'tcx> {
                     && Some(owner) != implemented_trait
                     && !self.traits.contains(&(owner, param.index))
                     && !marker_or_auto_trait(tcx, owner)
-                    && !tcx.is_diagnostic_item(rustc_span::sym::Ord, owner)
                     && !tcx.is_diagnostic_item(rustc_span::sym::Debug, owner)
                     && tcx.fn_trait_kind_from_def_id(owner).is_none()
                     && self.implied_trait(types, id, owner, param)
@@ -3461,6 +3498,21 @@ impl<'tcx> Program<'tcx> {
         rows
     }
 
+    // Equal Blood representations alone cannot prove dispatch. In particular,
+    // Rust can select different implementations for T and &T.
+    pub fn concrete_local_witness(
+        &self,
+        tr: DefId,
+        actual: Ty<'tcx>,
+    ) -> Option<(DefId, Ty<'tcx>)> {
+        let tcx = self.types.tcx;
+        let erased = tcx.erase_and_anonymize_regions(actual);
+        self.witness_impls(tr)
+            .into_iter()
+            .find(|(_, ty, _)| tcx.erase_and_anonymize_regions(*ty) == erased)
+            .map(|(imp, ty, _)| (imp, ty))
+    }
+
     // A private trait with only concrete float implementations fixes a finite
     // set of Rust instantiations. Cross-owner projections and repeated trait
     // bounds can then be resolved separately in each concrete body.
@@ -3647,6 +3699,65 @@ impl<'tcx> Program<'tcx> {
                 break;
             }
             self.propagate(ids);
+        }
+    }
+
+    // Blood trait witnesses are all-or-nothing. A generic body can mention a
+    // missing witness while it remains uninstantiated, but a caller that
+    // instantiates it for a concrete local implementor must prove that every
+    // operation row needed by that witness has a compatible body. Otherwise
+    // the emitted package would typecheck only until the caller was used.
+    fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
+        let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        for operation in self
+            .functions
+            .values()
+            .flat_map(|function| function.operations.iter())
+            .filter(|operation| operation.owner == owner)
+        {
+            if !seen.insert((operation.method, operation.projection.map(|(item, _)| item))) {
+                continue;
+            }
+            let key = self.witness_key(operation, imp, implementor_ty);
+            if !self
+                .functions
+                .get(&key)
+                .is_some_and(|target| target.supports_operation(operation))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn validate_concrete_witnesses(&mut self, ids: &[Key<'tcx>]) {
+        loop {
+            let mut changed = false;
+            for &id in ids {
+                let unsupported = {
+                    let function = &self.functions[&id];
+                    function.todo.is_none()
+                        && function
+                            .concrete_witnesses
+                            .iter()
+                            .any(|&(owner, actual)| {
+                                !self.concrete_local_witness_supported(owner, actual)
+                            })
+                };
+                if unsupported {
+                    self.functions.get_mut(&id).unwrap().todo =
+                        Some("concrete trait witness".into());
+                    changed = true;
+                }
+            }
+            if changed {
+                self.propagate(ids);
+            } else {
+                break;
+            }
         }
     }
 
@@ -5186,7 +5297,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         for (target, args) in propagation_edges {
             edge_list.push((id, Key::original(target), args));
         }
-        let (effects, calls, operations) = (lower.effects, lower.calls, lower.operations);
+        let (effects, calls, operations, concrete_witnesses) = (
+            lower.effects,
+            lower.calls,
+            lower.operations,
+            lower.concrete_witnesses,
+        );
         let f = program.functions.get_mut(&id).unwrap();
         for name in storable {
             for declaration in &mut f.generics {
@@ -5239,6 +5355,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
         f.operations = operations;
+        f.concrete_witnesses = concrete_witnesses;
         f.todo = if projection_trait_conflict {
             Some("projected trait witness equality".into())
         } else {
@@ -5488,9 +5605,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut bodies = HashMap::new();
     for &id in &ids {
         if program.functions[&id].todo.is_none() {
-            let initial = program.body(id);
-            let fatal = initial.1.fatal;
-            let mut lowered = initial.0;
+            let (initial_body, initial_lower) = program.body(id);
+            let fatal = initial_lower.fatal;
+            let mut lowered = initial_body;
+            let mut final_operations = initial_lower.operations;
+            let mut final_concrete_witnesses = initial_lower.concrete_witnesses;
             if lowered.is_err() && program.functions[&id].copy_relaxed && !fatal {
                 let name = program.functions[&id].name.clone();
                 let mut retry = Function {
@@ -5506,11 +5625,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if let Some(reason) = signature_todo {
                     lowered = Err(reason);
                 } else {
-                    lowered = program.body(id).0;
+                    let (retried_body, retried_lower) = program.body(id);
+                    lowered = retried_body;
+                    final_operations = retried_lower.operations;
+                    final_concrete_witnesses = retried_lower.concrete_witnesses;
                 }
             }
             match lowered {
                 Ok(body) => {
+                    // The final lowering can differ from the speculative pass
+                    // after copy-signature relaxation. Keep the operations it
+                    // actually emitted; otherwise a virtual call can be missing
+                    // from the trait declaration even though the body uses it.
+                    let function = program.functions.get_mut(&id).unwrap();
+                    function.operations = final_operations;
+                    function.concrete_witnesses = final_concrete_witnesses;
                     bodies.insert(id, body);
                 }
                 Err(reason) => program.functions.get_mut(&id).unwrap().todo = Some(reason),
@@ -5519,6 +5648,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
     program.propagate(&ids);
     program.validate_defaults(&ids);
+    program.validate_concrete_witnesses(&ids);
     // The Clone witness copy insertion is only visible in the lowered body,
     // so the witness requirement propagates to callers here, where every
     // body is available. Copy implies Clone in Rust: the bound only restates
@@ -5832,6 +5962,17 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 for operation in operations.values() {
                     let method_name = tcx.item_name(operation.method).as_str().to_string();
                     let method_name = method_name.as_str();
+                    if tcx.is_diagnostic_item(rustc_span::sym::Ord, id)
+                        && matches!(method_name, "min" | "max")
+                        && operation.arg_count == 2
+                    {
+                        let cmp = if method_name == "min" { "<=" } else { ">" };
+                        methods.push(format!(
+                            "fn {}(arg0: {implementor}, arg1: {implementor}) -> {implementor} {{ if arg0 {cmp} arg1 {{ arg0 }} else {{ arg1 }} }}",
+                            operation.name
+                        ));
+                        continue;
+                    }
                     if operation.name == "clone_op" {
                         methods.push(format!(
                             "fn clone_op(arg0: {implementor}) -> {implementor} {{ arg0 }}"

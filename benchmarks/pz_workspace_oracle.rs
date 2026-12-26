@@ -1765,6 +1765,104 @@ test "shared and exclusive borrows of the player count" {{
     tests
 }
 
+fn random_sequences(standard: &str, outfit: &str) -> String {
+    use pz_core::random::{self, outfit_rng};
+
+    let first = cell_service(standard, "pub fn set_seed(");
+    let second = cell_service(outfit, "pub fn set_seed_2(");
+    assert_ne!(first, second);
+    let mut tests = format!(r#"namespace ba_pz_core
+
+layer StandardSequence: {first} {{
+    let count: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(0)
+    let seed: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    fn access(f: (mut Rand) -> ()) {{
+        let rng = Rand {{ id: count.load(.Acquire), rand: JavaRandom {{ seed: seed.load(.Acquire) }} }}
+        f(mut rng)
+        count.store(rng.id, .Release)
+        seed.store(rng.rand.seed, .Release)
+    }}
+}}
+
+layer OutfitSequence: {second} {{
+    let left: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    let right: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    let seed: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    fn access(f: (mut LocationRng) -> ()) {{
+        let rng = LocationRng {{ s0: left.load(.Acquire), s1: right.load(.Acquire), state: seed.load(.Acquire) }}
+        f(mut rng)
+        left.store(rng.s0, .Release)
+        right.store(rng.s1, .Release)
+        seed.store(rng.state, .Release)
+    }}
+}}
+
+test "standard and outfit generators preserve independent draws across callbacks" {{
+    provide {{ StandardSequence, OutfitSequence }} {{
+"#);
+    for seed in [0, -1, 123456789, 0] {
+        random::set_seed(seed);
+        outfit_rng::set_seed(seed);
+        writeln!(tests, "        set_seed({seed})").unwrap();
+        writeln!(tests, "        set_seed_2({seed})").unwrap();
+        writeln!(tests, "        assert get_seed() == {}", outfit_rng::get_seed()).unwrap();
+        for limit in [0, 1, 128, 997, -9] {
+            writeln!(tests, "        assert next({limit}) == {}", random::next(limit)).unwrap();
+            writeln!(tests, "        assert next_2({limit}) == {}", outfit_rng::next(limit)).unwrap();
+            writeln!(tests, "        assert next_bool({limit}) == {}", outfit_rng::next_bool(limit)).unwrap();
+        }
+        for (low, high) in [(8, 8), (42, -5), (-73, 97)] {
+            writeln!(tests, "        assert next_range({low}, {high}) == {}", random::next_range(low, high)).unwrap();
+            writeln!(tests, "        assert next_range_2({low}, {high}) == {}", outfit_rng::next_range(low, high)).unwrap();
+            let (a, b) = (low as f32, high as f32);
+            writeln!(tests, "        assert next_float({a:?}f32, {b:?}f32).to_bits() == {}u32", random::next_float(a, b).to_bits()).unwrap();
+            writeln!(tests, "        assert next_float_2({a:?}f32, {b:?}f32).to_bits() == {}u32", outfit_rng::next_float(a, b).to_bits()).unwrap();
+        }
+        for list in [&[][..], &[71u32], &[9, 71, 15, 6]] {
+            let expected = match outfit_rng::pick_random(list) {
+                Some(x) => format!(".Some(n) => n == {x}, .None => false"),
+                None => ".Some(_) => false, .None => true".into(),
+            };
+            writeln!(tests, "        assert match pick_random<u32>({list:?}) {{ {expected} }}").unwrap();
+        }
+        for no_black in [true, false] {
+            let rgb = outfit_rng::random_immutable_color(no_black);
+            writeln!(tests, "        {{ let color = random_immutable_color({no_black})").unwrap();
+            for (i, channel) in rgb.iter().enumerate() {
+                writeln!(tests, "          assert color[{i}].to_bits() == {}u32", channel.to_bits()).unwrap();
+            }
+            tests.push_str("        }\n");
+        }
+        linked_population_draws(&mut tests);
+        writeln!(tests, "        assert next_2(1000000) == {}", outfit_rng::next(1000000)).unwrap();
+    }
+    tests.push_str("    }\n}\n");
+    tests
+}
+
+// Interleave dependent-crate calls with the defining crate's draws. Each
+// function must receive the same service, even across module boundaries.
+fn linked_population_draws(tests: &mut String) {
+    use pz_characters::population::{blood_visuals, random_skin_color, zombie_defs};
+    for level in [0, 2, 3, 4, -1] {
+        let bits = blood_visuals::degradation_intensity(level).to_bits();
+        writeln!(tests, "        assert ba_pz_characters.degradation_intensity({level}).to_bits() == {bits}u32").unwrap();
+    }
+    tests.push_str("        { let skin = ba_pz_characters.random_skin_color()\n");
+    for (index, channel) in random_skin_color().iter().enumerate() {
+        writeln!(tests, "          assert skin[{index}].to_bits() == {}u32", channel.to_bits()).unwrap();
+    }
+    tests.push_str("        }\n");
+    for (name, chance) in [("NuLl", 100.0), ("Corto", 100.0), ("Never", 0.0)] {
+        let styles = [zombie_defs::StringChance { str: name.into(), chance }];
+        let expected = match zombie_defs::get_random_hair_or_beard(&styles) {
+            Some(value) => format!(".Some(s) => s == {value:?}, .None => false"),
+            None => ".Some(_) => false, .None => true".into(),
+        };
+        writeln!(tests, "        assert match ba_pz_characters.get_random_hair_or_beard([ba_pz_characters.StringChance_2 {{ str: {name:?}, chance: {chance:?}f32 }}]) {{ {expected} }}").unwrap();
+    }
+}
+
 fn transition_clock(module: &str) -> String {
     use pz_lua_api::bind_misc::{UITransition, set_ui_transition_clock};
 
@@ -2243,6 +2341,37 @@ fn texture_regions() -> String {
 }
 
 #[cfg(unix)]
+fn model_paths() -> String {
+    use pz_model::assets::{AssetKind, MediaIndex, resolve_model_file};
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let mut out = String::from("namespace ba_pz_model\n");
+    for (i, (key, raw, path, kind)) in [
+        ("media/models_x/hat.fbx", "HAT.FBX", &b"model/\xff.fbx"[..], AssetKind::Mesh),
+        ("media/anims_x/walk.glb", "walk.glb", b"\xf0\x90.glb", AssetKind::Animation),
+        ("media/models_x/tool.x", "tool.x", "猫.x".as_bytes(), AssetKind::Mesh),
+        ("media/a.txt", "media/a.txt", b"a.txt", AssetKind::Mesh),
+        ("media/models_x/a.fbx", "unknown", b"a.fbx", AssetKind::Mesh),
+    ].into_iter().enumerate() {
+        let file = std::ffi::OsString::from_vec(path.to_vec()).into();
+        let index = MediaIndex::from_files([(key.into(), file)]);
+        writeln!(out, "test \"model path {i}\" {{").unwrap();
+        writeln!(out, "    let files: Map<str, Ext_std__path__PathBuf> = Map.new()").unwrap();
+        writeln!(out, "    files.insert({key:?}, Ext_std__path__PathBuf {{ encoded: {path:?} }})").unwrap();
+        writeln!(out, "    let found = resolve_model_file(MediaIndex {{ files: files }}, {raw:?}, AssetKind.{kind:?})").unwrap();
+        match resolve_model_file(&index, raw, kind) {
+            Some((value, format)) => {
+                writeln!(out, "    let expected: Vec<u8> = {:?}", value.as_os_str().as_bytes()).unwrap();
+                writeln!(out, "    assert match found {{ .Some(p) => p.0.encoded == expected && (p.1 is .{format:?}), .None => false }}").unwrap();
+            }
+            None => writeln!(out, "    assert found.is_none()").unwrap(),
+        }
+        writeln!(out, "}}").unwrap();
+    }
+    out
+}
+
+#[cfg(unix)]
 fn save_paths() -> (String, String, String) {
     use pz_lua_api::global_objects_save::file_name;
     use pz_world::save::chunk_file::chunk_path;
@@ -2346,6 +2475,48 @@ fn dynamic_random() -> String {
     tests + "}\n"
 }
 
+fn migration_draws() -> String {
+    use pz_animals::migration::{MigrationGroupDefinitions, MigrationGroupDefinitionsGrouped};
+    use pz_world::GameRand;
+
+    struct Draw { value: i32, bounds: Vec<i32> }
+    impl GameRand for Draw {
+        fn next(&mut self, max: i32) -> i32 {
+            self.bounds.push(max);
+            self.value
+        }
+    }
+
+    let mut out = String::from("namespace ba_pz_animals\n");
+    for (i, (count, draw)) in [(None, 0), (Some(0), 0), (Some(2), 0), (Some(2), 3), (Some(2), 4), (Some(2), 7)].into_iter().enumerate() {
+        let mut defs = MigrationGroupDefinitions::default();
+        let mut rand = Draw { value: draw, bounds: Vec::new() };
+        writeln!(out, "test \"migration group {i}\" {{").unwrap();
+        writeln!(out, "    let defs = migration__MigrationGroupDefinitions_default()").unwrap();
+        if let Some(n) = count {
+            let mut groups = Vec::new();
+            let mut fields = Vec::new();
+            for (name, chance) in [("cat", 3), ("鹿", 5)].into_iter().take(n) {
+                groups.push(MigrationGroupDefinitionsGrouped { animal: Some(name.into()), chance });
+                fields.push(format!("MigrationGroupDefinitionsGrouped {{ animal: .Some({name:?}), chance: {chance} }}"));
+            }
+            defs.group = Some(groups);
+            writeln!(out, "    defs.group = .Some([{}])", fields.join(", ")).unwrap();
+        }
+        let result = defs.pick_group(&mut rand);
+        writeln!(out, "    let bounds: Vec<i32> = []").unwrap();
+        writeln!(out, "    let pick = migration__MigrationGroupDefinitions_pick_group(defs, |max| {{ bounds.push(max); {draw} }})").unwrap();
+        writeln!(out, "    let expected: Vec<i32> = {:?}", rand.bounds).unwrap();
+        writeln!(out, "    assert bounds == expected").unwrap();
+        match result {
+            None => writeln!(out, "    assert pick.is_none()"),
+            Some(g) => writeln!(out, "    assert match pick {{ .Some(group) => group.chance == {} && group.animal.unwrap_or(\"\") == {:?}, .None => false }}", g.chance, g.animal.as_deref().unwrap()),
+        }.unwrap();
+        writeln!(out, "}}").unwrap();
+    }
+    out
+}
+
 fn animal_genes() -> String {
     use pz_animals::genome::AnimalGene;
     use pz_world::GameRand;
@@ -2421,6 +2592,55 @@ fn static_states() -> String {
     writeln!(tests, "    assert z.slot != state0.slot").unwrap();
     writeln!(tests, "    assert character__states__zombie__ZombieIdleState_id<u32>(z.value).field0 == {:?}", zombie.id().0).unwrap();
     tests + "}\n"
+}
+
+fn java_primitive_reads() -> String {
+    use pz_kahlua::java_io::JavaReader;
+    let mut code = String::from("namespace ba_pz_kahlua\n");
+    let method = "java_io__JavaReader__a__";
+    let mut bytes = Vec::new();
+    bytes.extend((-128i8).to_be_bytes());
+    bytes.extend((-32257i16).to_be_bytes());
+    bytes.extend(65111u16.to_be_bytes());
+    bytes.extend((-2147483647i32).to_be_bytes());
+    bytes.extend((-9223372036854775807i64).to_be_bytes());
+    bytes.extend(0x7fc12345u32.to_be_bytes());
+    bytes.extend((-0.0f64).to_be_bytes());
+    bytes.push(0xff);
+    bytes.push(0);
+    for limit in [0, 2, 6, 15, 22, bytes.len()] {
+        let mut reader = JavaReader::with_limit(&bytes, limit).unwrap();
+        writeln!(code, "test \"big endian reads with limit {limit}\" {{").unwrap();
+        writeln!(code, "    let reader = {method}new({bytes:?})").unwrap();
+        writeln!(code, "    assert match (try {method}set_limit(mut reader, {limit})) {{ .Ok(_) => true, _ => false }}").unwrap();
+        macro_rules! read {
+            ($get:ident, $predicate:expr) => {{
+                let result = reader.$get();
+                let name = stringify!($get);
+                let cases = match result {
+                    Ok(v) => format!(".Ok(v) => {}", ($predicate)(v)),
+                    Err(err) => {
+                        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+                        format!(".Err(e) => e.value.message == {:?} && (match e.value.kind {{ .UnexpectedEof => true, _ => false }})", err.to_string())
+                    }
+                };
+                writeln!(code, "    assert match (try {method}{name}(mut reader)) {{ {cases}, _ => false }}").unwrap();
+                writeln!(code, "    assert {method}position(reader) == {}", reader.position()).unwrap();
+                writeln!(code, "    assert {method}remaining(reader) == {}", reader.remaining()).unwrap();
+            }};
+        }
+        read!(get_i8, |v: i8| format!("v.to_i64() == {v}i64"));
+        read!(get_i16, |v: i16| format!("v == {v}i16"));
+        read!(get_u16, |v: u16| format!("v == {v}u16"));
+        read!(get_i32, |v: i32| format!("v == {v}i32"));
+        read!(get_i64, |v: i64| format!("v == {v}i64"));
+        read!(get_f32, |v: f32| format!("v.to_bits() == {}u32", v.to_bits()));
+        read!(get_f64, |v: f64| format!("v.to_bits() == {}u64", v.to_bits()));
+        read!(get_bool, |v: bool| format!("v == {v}"));
+        read!(get_bool, |v: bool| format!("v == {v}"));
+        writeln!(code, "}}").unwrap();
+    }
+    code
 }
 
 fn unicode_readers() -> (String, String, String) {
@@ -2512,17 +2732,20 @@ fn main() -> std::io::Result<()> {
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    std::fs::write(output.join("java_primitive_test.blood"), java_primitive_reads())?;
     let (class, lua, sqlite) = unicode_readers();
     std::fs::write(output.join("class_utf_test.blood"), class)?;
     std::fs::write(output.join("lua_utf_test.blood"), lua)?;
     std::fs::write(output.join("sqlite_utf_test.blood"), sqlite)?;
     std::fs::write(output.join("json_int_test.blood"), json_integers())?;
     std::fs::write(output.join("virtual_test.blood"), virtual_context())?;
+    std::fs::write(output.join("migration_test.blood"), migration_draws())?;
     std::fs::write(output.join("genes_test.blood"), animal_genes())?;
     std::fs::write(output.join("random_test.blood"), dynamic_random())?;
     std::fs::write(output.join("static_states_test.blood"), static_states())?;
     #[cfg(unix)]
     {
+        std::fs::write(output.join("model_paths_test.blood"), model_paths())?;
         let (chunks, objects, controllers) = save_paths();
         std::fs::write(output.join("controllers_test.blood"), controllers)?;
         std::fs::write(output.join("chunks_test.blood"), chunks)?;
@@ -2554,6 +2777,9 @@ fn main() -> std::io::Result<()> {
     let env = std::fs::read_to_string(output.join("pz_vehicles/env/mod.blood"))?;
     std::fs::write(output.join("clock_test.blood"), vehicle_clock(&env))?;
     std::fs::write(output.join("options_test.blood"), vehicle_options(&env))?;
+    let standard = std::fs::read_to_string(output.join("pz_core/random/mod.blood"))?;
+    let outfit = std::fs::read_to_string(output.join("pz_core/random/outfit_rng/mod.blood"))?;
+    std::fs::write(output.join("rng_sequences_test.blood"), random_sequences(&standard, &outfit))?;
     let misc = std::fs::read_to_string(output.join("pz_lua_api/bind_misc/mod.blood"))?;
     std::fs::write(output.join("transition_test.blood"), transition_clock(&misc))?;
     let players = std::fs::read_to_string(output.join("pz_lua_api/bind_players/mod.blood"))?;

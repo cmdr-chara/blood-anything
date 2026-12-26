@@ -22,6 +22,10 @@ pub fn replace(c: &mut Cache, dir: PathBuf) -> PathBuf {
 }
 pub fn view(dir: &PathBuf) -> &Path { dir }
 pub fn mutable(dir: &mut PathBuf) -> &mut Path { dir }
+#[cfg(unix)]
+pub fn lossy(dir: &Path) -> std::borrow::Cow<'_, str> { dir.to_string_lossy() }
+#[cfg(unix)]
+pub fn text(dir: &PathBuf) -> String { Path::to_string_lossy(dir).into_owned() }
 pub fn join(dir: &Path) -> PathBuf { dir.join("x") }
 pub fn joined(dir: &PathBuf, part: &Path) -> PathBuf { dir.join(part) }
 pub fn relative(dir: &Path, part: &str) -> PathBuf { Path::join(dir, part) }
@@ -46,6 +50,7 @@ fn main() {
         use std::os::unix::ffi::OsStringExt;
         inputs.push(PathBuf::from(std::ffi::OsString::from_vec(vec![255, 47, 128])));
     }
+    inputs.push("�".into());
     for (i, p) in inputs.into_iter().enumerate() {
         let mut c = Cache { dir: "old".into() };
         println!("test \"snapshot {i}\" {{");
@@ -65,6 +70,12 @@ fn main() {
             }
         }
         #[cfg(unix)] {
+            let decoded = lossy(&before);
+            let borrowed = matches!(decoded, std::borrow::Cow::Borrowed(_));
+            println!("    let decoded = lossy(before)");
+            println!("    assert baCowStrIsBorrowed(decoded) == {borrowed}");
+            println!("    assert baCowStrRead(decoded) == \"{}\"", decoded.escape_unicode());
+            println!("    assert text(c.dir) == \"{}\"", text(&before).escape_unicode());
             let path = chain(&before, -17);
             println!("    let chained = chain(before, -17)");
             println!("    assert chained.encoded.len() == {}", path.as_os_str().len());

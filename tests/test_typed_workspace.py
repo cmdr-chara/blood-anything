@@ -19,6 +19,9 @@ pub mod geom {
         pub fn add_read(&mut self, v: i32) -> i32 { self.inc(v); self.x }
         pub fn read(&self) -> i32 { self.x }
     }
+    thread_local! { static COUNT: std::cell::Cell<i64> = const { std::cell::Cell::new(3) }; }
+    pub fn count() -> i64 { COUNT.with(|c| c.get()) }
+    pub fn update(n: i64) { COUNT.with(|c| c.set(n)) }
     pub fn double(x: i32) -> i32 { x * 2 }
     pub fn mk(x: i32) -> Point { Point { x } }
     pub fn try_mk(x: i32) -> Result<Point, u32> { Ok(mk(checked(x)?)) }
@@ -40,6 +43,11 @@ pub mod geom {
 MID = """
 use renamed::geom::*;
 pub use renamed::geom::{Board, Counter};
+pub fn tick(n: i64) -> i64 {
+    let old = count();
+    update(old + n);
+    old
+}
 pub fn borrowed(s: &str) -> usize { text(s).len() + s.len() }
 pub fn owned(s: String) -> String { text(s) }
 pub struct Prefix;
@@ -63,6 +71,7 @@ pub fn wrong() -> usize { unhandled() }
 """
 
 TOP = """
+pub fn advance(n: i64) -> i64 { mid::tick(n) }
 pub fn again(c: &mut mid::Counter) -> i32 { mid::bump(c) + c.count }
 pub use mid::nested;
 pub fn double(x: i32) -> i32 { mid::answer(x) + mid::point(x).x }
@@ -73,6 +82,11 @@ pub fn blocked() -> usize { mid::wrong() }
 ORACLE = r'''
 fn main() {
     println!("namespace baport\ntest \"linked workspace\" {{");
+    println!("    provide {{ CounterLayer }} {{");
+    for n in [6, -9, 0, 7] {
+        println!("        assert ba_top.advance({n}i64) == {}i64", top::advance(n));
+    }
+    println!("    }}");
     for s in ["", "é", "hello"] {
         println!("    assert ba_low.text<str>(move {s:?}.clone()) == {s:?}");
         println!("    assert ba_mid.borrowed({s:?}) == {}u64", mid::borrowed(s));
@@ -146,9 +160,21 @@ class WorkspaceTranslation(unittest.TestCase):
                 self.assertTrue(functions[name]["todo"])
                 self.assertNotIn(name, report["symbols"])
             self.assertIn("ba_low.Point", (port / "mid/mod.blood").read_text())
-            (port / "linked_test.blood").write_text(oracle)
-            subprocess.run(["blood", "check"], cwd=port, check=True)
-            subprocess.run(["blood", "test"], cwd=port, check=True)
+            service, = functions["ba_low.count"]["needs"]
+            for name in ("ba_mid.tick", "ba_top.advance"):
+                self.assertEqual(functions[name]["needs"], [f"ba_low.{service}"])
+                self.assertIsNone(functions[name]["todo"])
+            layer = f"""
+layer CounterLayer: ba_low.{service} {{
+    let state: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(3)
+    fn get() -> i64 {{ state.load(.Acquire) }}
+    fn set(value: i64) {{ state.store(value, .Release) }}
+}}
+"""
+            (port / "linked_test.blood").write_text(oracle + layer)
+            subprocess.run(["blood", "check", "--db", root / "check"], cwd=port, check=True)
+            subprocess.run(["blood", "test", "--engine", "native", "--db", root / "native"],
+                           cwd=port, check=True)
 
     def test_rejected_body_blocks_callers(self):
         sys.path.insert(0, str(SCRIPTS))

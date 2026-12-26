@@ -100,7 +100,9 @@ pub fn try_into_check(seed: u64) -> u64 {
     let chunk = [1u8, 2, 3, 4, 5, 6, 7, 8];
     let i = (seed % 2) as usize;
     let arr: [u8; 4] = chunk[4 * i..4 * i + 4].try_into().unwrap();
-    arr.iter().fold(0u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))
+    let slice = &chunk[4 * i..4 * i + 4];
+    let value = i32::from_be_bytes(slice.try_into().expect("four bytes"));
+    arr.iter().fold(value as u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))
 }
 pub fn untyped_literal_fill(seed: u64) -> u64 {
     let mut v = vec![0u32; 6];

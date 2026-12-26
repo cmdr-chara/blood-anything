@@ -1337,6 +1337,8 @@ pub fn json() {
             "if arg1 < 0 { 18446744073709551615 - (0 - (arg1 + 1)).to_u64() } else { arg1.to_u64() }",
         ),
         ("u64", ", move arg1: u64", 1, "arg1"),
+        ("i128", ", move arg1: (u64, u64)", 9, "arg1.0"),
+        ("u128", ", move arg1: (u64, u64)", 10, "arg1.0"),
         ("unit", "", 4, "0"),
         ("borrowed_str", ", arg1: str", 5, "arg1.len()"),
         ("string", ", move arg1: str", 6, "arg1.len()"),

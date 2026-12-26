@@ -420,6 +420,12 @@ fn merged_tag(move r: std.Result<i64, MergedError>) -> i64 { match r { .Ok(v) =>
         "    fn visit_u64_error__Error(move arg0: Self, move arg1: u64) -> std.Result<i64, Error> {{ .Ok(3) }}"
     );
     println!(
+        "    fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<i64, Error> {{ .Ok(9) }}"
+    );
+    println!(
+        "    fn visit_u128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<i64, Error> {{ .Ok(10) }}"
+    );
+    println!(
         "    fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<i64, Error> {{ .Ok(5) }}"
     );
     println!(
