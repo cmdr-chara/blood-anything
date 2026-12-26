@@ -8675,7 +8675,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     None
                 };
                 let mut cases = Vec::new();
-                for arm in arms {
+                let mut guarded_text_arm = None;
+                for (index, arm) in arms.iter().enumerate() {
                     let mut destructured_error = None;
                     if result && let PatKind::TupleStruct(ref path, [inner], _) = arm.pat.kind {
                         let ctor = self
@@ -8870,6 +8871,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         pattern = format!("{pattern} {joint} ({})", implicit_guards.join(" && "));
                         has_guard = true;
                     }
+                    let mut text_condition = None;
                     if let Some(guard) = arm.guard {
                         if matches!(guard.kind, E::Let(_)) {
                             return Err("match guard".into());
@@ -8885,7 +8887,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             }
                             _ => guard,
                         };
-                        pattern = format!("{pattern} {joint} ({guard})");
+                        // Blood guards cannot run arbitrary blocks. A final
+                        // string literal followed by an unconditional wildcard
+                        // can test its guard inside the catch-all arm instead.
+                        // A single literal has no bindings or backtracking.
+                        if crate::types::shared_str(self.check.expr_ty(head))
+                            && let [fallback] = &arms[index + 1..]
+                            && fallback.guard.is_none()
+                            && matches!(fallback.pat.kind, PatKind::Wild)
+                            && let PatKind::Expr(p) = arm.pat.kind
+                            && let PatExprKind::Lit { ref lit, .. } = p.kind
+                            && matches!(lit.node, LitKind::Str(..))
+                        {
+                            let serial = arm.pat.hir_id.local_id.as_u32();
+                            let name = self.unique_local(format!("baGuardText{serial}"));
+                            text_condition = Some(format!(
+                                "{name} => if {name} == {pattern} && ({guard})"
+                            ));
+                        } else {
+                            pattern = format!("{pattern} {joint} ({guard})");
+                        }
                     }
                     // A bare integer literal arm in an integral match keeps
                     // its type suffix: inside comparisons and other opaque
@@ -8950,7 +8971,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     } else {
                         Self::prepend_prologue(at_prologues, body)
                     };
-                    cases.push(format!("{pattern} => {body}"));
+                    if let Some(condition) = text_condition {
+                        guarded_text_arm = Some((condition, body));
+                    } else if let Some((condition, yes)) = guarded_text_arm.take() {
+                        cases.push(format!("{condition} {{ {yes} }} else {{ {body} }}"));
+                    } else {
+                        cases.push(format!("{pattern} => {body}"));
+                    }
                 }
                 let move_subject = arms.iter().any(|arm| self.pattern_moves_value(arm.pat))
                     && self.temporary_match_subject(head);
