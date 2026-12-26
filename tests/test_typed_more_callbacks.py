@@ -61,6 +61,43 @@ pub fn numeric(n: u32) -> u32 {
         self.assertCountEqual(report["verified_symbols"], ["blank", "ascii", "numeric"])
         self.assertEqual(report["verified_samples"], 120)
 
+    def test_lengths_and_emptiness(self):
+        report = self.translate(r"""
+pub fn code_units(n: u32) -> u32 {
+    let mut calls = 0;
+    let units: usize = { calls += 1; "\u{0}\u{ffff}\u{10000}\u{10ffff}猫" }
+        .chars().take((n % 6) as usize).map(char::len_utf16).sum();
+    calls + units as u32
+}
+pub fn rows(n: u32) -> u32 {
+    let rows = vec![vec![], vec![n, 2], vec![3]];
+    let mut seen = 0;
+    let empty = rows.iter().take((n % 4) as usize)
+        .map(|x| { seen += 1; x }).all(Vec::is_empty);
+    let len = rows.iter().map(Vec::len).sum::<usize>();
+    let chunks = rows[1].chunks(1).map(<[u32]>::len).sum::<usize>();
+    seen + 4 * empty as u32 + 8 * len as u32 + 64 * chunks as u32
+}
+pub fn text(n: u32) -> u32 {
+    let words = vec!["".to_string(), "猫".to_string()];
+    let len = words.iter().map(String::len).sum::<usize>();
+    let empty = words.iter().skip((n % 2) as usize).any(String::is_empty);
+    len as u32 + 8 * empty as u32
+}
+""", "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 120)
+
+    def test_effectful_length_callback(self):
+        report = self.translate(r"""
+pub fn effect(xs: &[Vec<u32>]) -> usize {
+    let mut count = 0;
+    let n = xs.iter().map({ count += 1; Vec::len }).sum::<usize>();
+    count + n
+}
+""")
+        self.assertEqual(report["functions"][0]["todo"], "iterator callback is not a closure")
+
     def test_named_read_only_callbacks(self):
         report = self.translate(r"""
 struct Part { n: u32 }

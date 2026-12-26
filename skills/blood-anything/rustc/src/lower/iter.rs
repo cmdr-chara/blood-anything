@@ -146,12 +146,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let tcx = self.tcx;
         if let [item] = names
-            && tcx.crate_name(id.krate).as_str() == "core"
+            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc")
             && tcx.trait_of_assoc(id).is_none()
             && let Some(imp) = tcx.impl_of_assoc(id)
         {
             let owner = tcx.type_of(imp).skip_binder();
             let name = tcx.item_name(id);
+            if matches!(name.as_str(), "len" | "is_empty")
+                && (owner.is_slice()
+                    || owner.ty_adt_def().is_some_and(|def| {
+                        tcx.is_diagnostic_item(sym::Vec, def.did())
+                            || tcx.is_lang_item(def.did(), crate::LangItem::String)
+                    }))
+            {
+                return Ok(format!("({item}).{name}()"));
+            }
+            if owner.is_char() && name.as_str() == "len_utf16" {
+                // Rust chars are Unicode scalar values, never surrogates.
+                return Ok(format!("if {item} < 65536 {{ 1u64 }} else {{ 2u64 }}"));
+            }
             if (owner.is_char() || owner == tcx.types.u8)
                 && let Some(predicate) = calls::ascii_predicate(name.as_str())
             {
