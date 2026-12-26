@@ -424,12 +424,21 @@ impl<'tcx> Types<'tcx> {
         None
     }
 
-    fn borrowed_struct(&self, ty: Ty<'tcx>) -> Option<DefId> {
+    pub fn rc_leaf_adjustment(&self, source: Ty<'tcx>, adjusted: Ty<'tcx>) -> bool {
+        matches!((*source.kind(), *adjusted.kind()),
+            (ty::Ref(_, rc, hir::Mutability::Not), ty::Ref(_, target, hir::Mutability::Not))
+                if rc_leaf(target) && self.rc_target(rc) == Some(target))
+    }
+
+    fn borrowed_root(&self, ty: Ty<'tcx>) -> Option<DefId> {
         let ty::Ref(_, inner, mutability) = *ty.kind() else {
             return None;
         };
         let target = match self.rc_target(inner) {
             Some(_) if mutability.is_mut() => return None,
+            // Scalars and text have no fields. Track the handle itself
+            // until a checked projection reaches the immutable value.
+            Some(target) if rc_leaf(target) => inner,
             Some(target) => target,
             None => inner,
         };
@@ -437,21 +446,20 @@ impl<'tcx> Types<'tcx> {
     }
 
     pub fn input_type(&self, body: &'tcx hir::Body<'tcx>, index: usize, ty: Ty<'tcx>) -> Code {
-        let ty::Ref(_, inner, mutability) = *ty.kind() else {
+        let ty::Ref(_, inner, _) = *ty.kind() else {
             return self.signature_type(ty);
         };
         // Erase only a shared Rc input. The handle stays in Rust, and every
         // use must project the pointee without observing the allocation.
         let rc = self.rc_target(inner);
         let inner = rc.unwrap_or(inner);
-        let Some(def) = inner.ty_adt_def() else {
+        let Some(root) = self.borrowed_root(ty) else {
             return self.signature_type(ty);
         };
-        let view = self.views.get(&def.did());
+        let view = self.views.get(&root);
         let env = ty::TypingEnv::post_analysis(self.tcx, body.value.hir_id.owner.def_id);
         if rc.is_some() {
-            if mutability.is_mut()
-                || !def.is_struct()
+            if !self.tcx.adt_def(root).is_struct()
                 || view.is_some_and(|v| v.fields.is_empty())
                 || (view.is_none() && !self.view_field(inner, env))
             {
@@ -462,7 +470,7 @@ impl<'tcx> Types<'tcx> {
         }
         let pat = body.params[index].pat;
         if view.is_some_and(|v| !v.cells.is_empty()) && self.cell_read(body).is_some() {
-            return self.view_type(def.did(), inner);
+            return self.view_type(root, inner);
         }
         match pat.kind {
             PatKind::Binding(hir::BindingMode::NONE, binding, _, None) => {
@@ -470,8 +478,8 @@ impl<'tcx> Types<'tcx> {
                     types: self,
                     check: self.tcx.typeck_body(body.id()),
                     env,
-                    places: HashMap::from([(binding, def.did())]),
-                    complete: view.is_none().then_some(def.did()),
+                    places: HashMap::from([(binding, root)]),
+                    complete: view.is_none().then_some(root),
                     shared_projection: rc.is_some(),
                     error: None,
                 };
@@ -510,11 +518,15 @@ impl<'tcx> Types<'tcx> {
             _ => return Err("destructuring partial struct".into()),
         }
         if view.is_some() {
-            self.view_type(def.did(), inner)
+            self.view_type(root, inner)
         } else {
             self.signature_type(inner)
         }
     }
+}
+
+fn rc_leaf(ty: Ty<'_>) -> bool {
+    ty.is_str() || (ty.is_primitive() && !super::wide_int(ty))
 }
 
 // A fresh late-bound &Rc<Concrete> loan can be as short as this call.
@@ -589,13 +601,19 @@ impl<'tcx> Uses<'_, 'tcx> {
     ) -> Result<(), String> {
         let tcx = self.types.tcx;
         let check = self.check;
+        if self
+            .types
+            .rc_leaf_adjustment(check.expr_ty(expr), check.expr_ty_adjusted(expr))
+        {
+            return Ok(());
+        }
         let mut child = expr.hir_id;
         for (_, parent) in tcx.hir_parent_iter(child) {
             if let hir::Node::LetStmt(local) = parent
                 && local.init.is_some_and(|init| init.hir_id == child)
                 && local.els.is_none()
                 && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
-                && self.types.borrowed_struct(check.pat_ty(local.pat)) == Some(current)
+                && self.types.borrowed_root(check.pat_ty(local.pat)) == Some(current)
             {
                 self.places.insert(key, current);
                 return Ok(());
@@ -645,7 +663,11 @@ impl<'tcx> Uses<'_, 'tcx> {
                     }
                 }
                 E::Unary(hir::UnOp::Deref, inner) if check.expr_ty(inner).is_ref() => {}
-                _ if self.types.rc_projection(check, parent).is_some() => {}
+                _ if self.types.rc_projection(check, parent).is_some() => {
+                    if rc_leaf(check.expr_ty(parent).peel_refs()) {
+                        return Ok(());
+                    }
+                }
                 E::AddrOf(hir::BorrowKind::Ref, ..) | E::DropTemps(_) => {}
                 _ if self.borrowed_input(parent, child) == Some(current) => return Ok(()),
                 _ => break,
@@ -695,6 +717,6 @@ impl<'tcx> Uses<'_, 'tcx> {
             return None;
         }
         let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
-        self.types.borrowed_struct(*sig.inputs().get(index)?)
+        self.types.borrowed_root(*sig.inputs().get(index)?)
     }
 }
