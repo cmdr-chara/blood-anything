@@ -39,6 +39,7 @@ pub fn cas_question(expected: usize, desired: usize) -> Result<u64, usize> {
     let previous = A.compare_exchange(expected, desired, Ordering::AcqRel, Ordering::Acquire)?;
     Ok(previous as u64)
 }
+pub fn seqcst_a() -> usize { A.store(6, Ordering::SeqCst); A.load(Ordering::SeqCst) }
 pub fn spin_once() { std::hint::spin_loop() }
 '''
 
@@ -84,6 +85,7 @@ fn main() {
         Ok(_) => panic!("mismatched question CAS succeeded"),
         Err(actual) => println!("    assert match (try cas_question(2, 9)) {{ .Ok(_) => false, .Err(e) => e.value == {} }}", actual),
     }
+    println!("    assert seqcst_a() == {}u64", seqcst_a() as u64);
     spin_once();
     println!("    spin_once()");
 }
@@ -148,10 +150,16 @@ fn filter_code(x: Level) -> u64 {{
 
 layer AImpl: {service_a} {{
     let state: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
-    fn load(order: std.sync.Ordering) -> u64 {{ state.load(order) }}
+    let load_calls: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0)
+    fn load(order: std.sync.Ordering) -> u64 {{
+        let call = load_calls.fetch_add(1u64, std.sync.Ordering.Relaxed)
+        let code = match order {{ .Relaxed => 0u64, .Acquire => 1u64, .Release => 2u64, .AcqRel => 3u64, .SeqCst => 4u64 }}
+        if call <= 4u64 {{ assert code == 1u64 }} else if call == 5u64 {{ assert code == 0u64 }} else {{ assert code == 4u64 }}
+        state.load(order)
+    }}
     fn store(value: u64, order: std.sync.Ordering) {{
         let code = {order_match}
-        if value == 5u64 {{ assert code == 2u64 }} else {{ assert code == 0u64 }}
+        if value == 5u64 {{ assert code == 2u64 }} else if value == 6u64 {{ assert code == 4u64 }} else {{ assert code == 0u64 }}
         state.store(value, order)
     }}
     fn compare_exchange(expected: u64, desired: u64, ok: std.sync.Ordering, fail_order: std.sync.Ordering) -> (u64, bool) {{
