@@ -133,6 +133,45 @@ pub fn mutate_counting_capture(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8) ->
     apply_bytes(input, append, dst) + seen
 }
 
+pub fn mutate_noncopy_capture(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8) -> usize {
+    let mut seen = String::new();
+    let append = |x: &u8, out: &mut Vec<u8>| {
+        if *x == needle {
+            seen.push('x');
+            out.push(*x);
+        }
+    };
+    apply_bytes(input, append, dst) + seen.len()
+}
+
+pub fn mutate_reassign_closure(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8, pick: bool) -> usize {
+    let mut append = |x: &u8, out: &mut Vec<u8>| {
+        if *x == needle {
+            out.push(*x);
+        }
+    };
+    if pick {
+        append = append;
+    }
+    apply_bytes(input, append, dst)
+}
+
+pub fn mutate_reassign_closure_loop(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8) -> usize {
+    let mut append = |x: &u8, out: &mut Vec<u8>| {
+        if *x == needle {
+            out.push(*x);
+        }
+    };
+    let mut i = 0usize;
+    while i < input.len() {
+        if i == 1 {
+            append = append;
+        }
+        i += 1;
+    }
+    apply_bytes(input, append, dst)
+}
+
 pub fn mutate_two(first: &mut Vec<u8>, input: Vec<u8>, second: &mut Vec<u8>) -> usize {
     first.push(input[0]);
     second.push(input[0]);
@@ -297,6 +336,34 @@ pub fn counting_capture_probe(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8) -> 
 }
 pub fn two_mutable_probe(first: &mut Vec<u8>, input: Vec<u8>, second: &mut Vec<u8>) -> usize {
     depiter::mutate_two(first, input, second)
+}
+
+pub fn noncopy_capture_probe(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8) -> usize {
+    depiter::mutate_noncopy_capture(dst, input, needle)
+}
+pub fn reassign_closure_probe(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8, pick: bool) -> usize {
+    depiter::mutate_reassign_closure(dst, input, needle, pick)
+}
+pub fn reassign_closure_loop_probe(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8) -> usize {
+    depiter::mutate_reassign_closure_loop(dst, input, needle)
+}
+pub fn alias_reassign_probe(first: &mut Vec<u8>, second: &mut Vec<u8>, input: Vec<u8>, pick: bool) -> usize {
+    let mut target = first;
+    if pick {
+        target = second;
+    }
+    depiter::mutate_copy(target, input, 36)
+}
+pub fn alias_reassign_loop_probe(first: &mut Vec<u8>, second: &mut Vec<u8>, input: Vec<u8>, n: usize) -> usize {
+    let mut target = first;
+    let mut i = 0usize;
+    while i < n {
+        if i + 1 == n {
+            target = second;
+        }
+        i += 1;
+    }
+    depiter::mutate_copy(target, input, 36)
 }
 
 pub struct CountingValues {
@@ -464,6 +531,11 @@ class TypedSliceIterState(unittest.TestCase):
                 self.assertIsNone(items[name]["todo"], name)
             self.assertIsNotNone(items["found"]["todo"])
             self.assertIsNotNone(items["counting_capture_probe"]["todo"])
+            self.assertIsNotNone(items["noncopy_capture_probe"]["todo"])
+            self.assertIsNotNone(items["reassign_closure_probe"]["todo"])
+            self.assertIsNotNone(items["reassign_closure_loop_probe"]["todo"])
+            self.assertIsNotNone(items["alias_reassign_probe"]["todo"])
+            self.assertIsNotNone(items["alias_reassign_loop_probe"]["todo"])
             self.assertIsNotNone(items["two_mutable_probe"]["todo"])
             self.assertEqual(items["drop_iter"]["todo"], "unsupported item DropCell")
             self.assertEqual(items["wide_iter"]["todo"], "slice iterator element u128")
