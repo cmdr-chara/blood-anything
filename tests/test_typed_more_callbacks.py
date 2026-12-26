@@ -61,6 +61,42 @@ pub fn numeric(n: u32) -> u32 {
         self.assertCountEqual(report["verified_symbols"], ["blank", "ascii", "numeric"])
         self.assertEqual(report["verified_samples"], 120)
 
+    def test_local_constructors(self):
+        report = self.translate(r"""
+#[derive(Clone, Copy)]
+struct Flag(u8);
+enum Entry { Code(u32), Empty }
+fn keep(f: &Flag) -> bool { f.0 % 2 == 1 }
+pub fn flags(n: u32) -> u32 {
+    let mut calls = 0;
+    let xs: Vec<Flag> = (0..{ calls += 1; (n % 12) as u8 }).map(Flag).filter(keep).collect();
+    let mut sum = calls;
+    for x in xs { sum += x.0 as u32; }
+    sum
+}
+pub fn entries(n: u32) -> u32 {
+    let entries: Vec<Entry> = [n, 3].into_iter().map(Entry::Code).collect();
+    let mut sum = 0u32;
+    for e in entries {
+        match e { Entry::Code(x) => sum ^= x, Entry::Empty => sum += 1 }
+    }
+    sum
+}
+""", "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 80)
+
+    def test_reject_non_scalar_constructors(self):
+        report = self.translate(r"""
+struct Owner(String);
+pub fn names(xs: Vec<String>) -> usize { xs.into_iter().map(Owner).count() }
+struct Borrowed<'a>(&'a u32);
+pub fn borrowed(xs: &[u32]) -> usize { xs.iter().map(Borrowed).count() }
+""")
+        items = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(items["names"]["todo"], "unsupported constructor callback")
+        self.assertTrue(items["borrowed"]["todo"])
+
     def test_integer_strings(self):
         report = self.translate(r"""
 pub fn digits(n: i32, m: u64) -> u32 {
