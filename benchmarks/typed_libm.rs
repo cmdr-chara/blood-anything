@@ -626,21 +626,26 @@ pub fn libm() {
                 (1.5, 2.0, -0.5),
                 (1.0 + eps, 1.0 - eps, -1.0),
                 (-tiny, tiny, 0.0),
+                (-0.0, 1.0, -0.0),
+                ($ty::MAX, 2.0, 1.0),
+                (1.0, 1.0, -$ty::NAN),
                 (1.0, 1.0, $ty::INFINITY),
                 (tiny, tiny, $ty::from_bits($ty::MIN_POSITIVE.to_bits() - 8)),
                 (tiny, tiny, -$ty::MIN_POSITIVE),
             ];
             println!("test \"generic fma_round {ty}\" {{");
-            for (index, (x, y, z)) in cases.into_iter().enumerate() {
-                let result = crate::libm_private::fma_original::fma_round::<$ty>(
-                    x, y, z, libm::support::Round::Nearest,
-                );
-                println!(
-                    "    let r{index} = fma_round<{int}, {signed}, {ty}>({ty}.from_bits({}), {ty}.from_bits({}), {ty}.from_bits({}), Round.Nearest)",
-                    x.to_bits(), y.to_bits(), z.to_bits()
-                );
-                println!("    assert r{index}.val.to_bits() == {}", result.val.to_bits());
-                println!("    assert r{index}.status.field0 == {}u8", status_bits(result.status));
+            use libm::support::Round;
+            for round in [Round::Nearest, Round::Negative, Round::Positive, Round::Zero] {
+                for (index, (x, y, z)) in cases.into_iter().enumerate() {
+                    let result = crate::libm_private::fma_original::fma_round::<$ty>(x, y, z, round);
+                    let var = format!("r{round:?}{index}");
+                    println!(
+                        "    let {var} = fma_round<{int}, {signed}, {ty}>({ty}.from_bits({}), {ty}.from_bits({}), {ty}.from_bits({}), Round.{round:?})",
+                        x.to_bits(), y.to_bits(), z.to_bits()
+                    );
+                    println!("    assert {var}.val.to_bits() == {}", result.val.to_bits());
+                    println!("    assert {var}.status.field0 == {}u8", status_bits(result.status));
+                }
             }
             println!("}}");
         }};
