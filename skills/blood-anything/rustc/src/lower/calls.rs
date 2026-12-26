@@ -4837,7 +4837,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         format!("while {source}.len() > {keep} {step}")
     }
 
-    fn owned_vector_element(&self, element: Ty<'tcx>) -> bool {
+    pub(super) fn owned_vector_element(&self, element: Ty<'tcx>) -> bool {
         !self.program.types.borrowed(element)
             && (self.plain_copy_data(element) || self.program.types.cloneable_data(element))
     }
@@ -4883,6 +4883,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             .ok_or_else(|| "vector edit receiver".into())
     }
 
+    // The structural marker certifies derived PartialEq only at the outer
+    // level. Require primitive fields so no user equality or drop can run.
+    fn retain_enum(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        def.did().is_local()
+            && def.is_enum()
+            && !def.has_dtor(self.tcx)
+            && ty.is_structural_eq_shallow(self.tcx)
+            && def.all_fields().all(|field| {
+                scalar_default(field.ty(self.tcx, args).skip_normalization()).is_some()
+            })
+    }
+
     // Rust repairs the unvisited suffix on unwind. Only inline predicates
     // whose operations cannot panic or propagate a Blood failure.
     fn retain_value(&self, e: &'tcx Expr<'tcx>) -> bool {
@@ -4902,6 +4917,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::Unary(UnOp::Deref, x) => self.check.expr_ty(x).is_ref() && self.retain_value(x),
             E::Unary(UnOp::Not, x) => scalar(x) && self.retain_value(x),
             E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, x) => self.retain_value(x),
+            E::Call(fun, args)
+                if let E::Path(ref path) = fun.kind
+                    && matches!(
+                        self.check.qpath_res(path, fun.hir_id),
+                        Res::Def(DefKind::Ctor(..), _)
+                    )
+                    && self.retain_enum(self.check.expr_ty(e)) =>
+            {
+                args.iter().all(|arg| self.retain_value(arg))
+            }
+            E::Binary(op, x, y)
+                if matches!(op.node, Eq | Ne)
+                    && self.check.expr_ty(x) == self.check.expr_ty(y)
+                    && self.retain_enum(self.check.expr_ty(x)) =>
+            {
+                self.retain_value(x) && self.retain_value(y)
+            }
             E::Binary(op, x, y) => {
                 let total = match op.node {
                     Eq | Ne | Lt | Le | Gt | Ge | And | Or | BitAnd | BitOr | BitXor => true,
@@ -8588,6 +8620,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{place} = {option_ty}.Some({value})"),
                 old,
             ]));
+        }
+        if option
+            && core
+            && name == "take"
+            && args.is_empty()
+            && matches!(receiver.kind, E::Index(..))
+            && self.check.expr_ty(receiver) == ty
+            && !self.program.types.borrowed(ty)
+            && self.program.types.cloneable_data(ty)
+        {
+            // Resolve the checked index once, then move directly out of
+            // the slot. Matching a temporary would clear only the copy.
+            let mut lines = Vec::new();
+            let place = self.vector_edit_place(receiver, &mut lines)?;
+            self.require_storable(ty)?;
+            lines.push(format!(
+                "std.mem.replace(mut {place}, {}.None)",
+                self.ty(ty)?
+            ));
+            return Ok(block(&lines));
         }
         if option && core && name == "take" && args.is_empty() && {
             let mut place = receiver;

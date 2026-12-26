@@ -522,6 +522,44 @@ test "end past length" {
 """)
         self.check_bounds(port)
 
+    def test_owned_map_some_and_indexed_take(self):
+        port, _ = self.translate("""
+pub fn wrap<T: Copy>(v: Vec<T>) -> Vec<Option<T>> {
+    v.into_iter().map(Some).collect()
+}
+pub fn take<T: Copy>(v: &mut [Option<T>], at: usize) -> Option<T> {
+    v[at].take()
+}
+pub fn reorder(v: &mut Vec<String>, order: &[usize]) {
+    let mut slots: Vec<_> = std::mem::take(v).into_iter().map(Option::Some).collect();
+    *v = order.iter().map(|&i| slots[i].take().unwrap()).collect();
+}
+pub fn indexed(seed: u32) -> u32 {
+    let mut count = 0;
+    let mut slots = wrap(vec![4, 5, 6]);
+    let i = (seed % 3) as usize;
+    let first = slots[{count += 1; i}].take().unwrap();
+    let mut more: Vec<_> = { count *= 2; vec![7] }.into_iter().map(Some).collect();
+    first + 100 * count + 10 * take(&mut slots, i).unwrap_or(0) + more[0].take().unwrap()
+}
+""", "indexed")
+        (port / "slots.blood").write_text("""namespace baport
+test "move each owned payload from its original slot" {
+    let rows: Vec<str> = ["one", "two", "three"]
+    let order: [u64; 3] = [2, 0, 1]
+    reorder(mut rows, order)
+    assert rows.len() == 3 && rows[0] == "three" && rows[1] == "one" && rows[2] == "two"
+}
+test "generic take leaves the selected slot empty" {
+    let values: Vec<u32> = [5, 6]
+    let slots = wrap<u32>(move values)
+    assert take<u32>(mut slots, 1) == Option<u32>.Some(6)
+    assert take<u32>(mut slots, 1).is_none()
+    assert take<u32>(mut slots, 0) == Option<u32>.Some(5)
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_drain_map_some(self):
         port, _ = self.translate("""
 pub struct Pool { pub slots: Vec<u32> }
@@ -562,7 +600,7 @@ test "Some wraps every scalar including zero" {
 
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
-pub struct Row { pub data: Vec<u32> }
+pub struct Row { pub data: Vec<u32>, pub slots: Vec<Option<u32>> }
 pub fn computed(r: &mut Row) -> u32 { std::hint::black_box(r).data.remove(0) }
 pub struct Guard(u32);
 impl Drop for Guard { fn drop(&mut self) { panic!() } }
@@ -577,6 +615,15 @@ pub fn mapped_text(v: &mut Vec<String>) -> Vec<Option<String>> {
 pub fn mapped_drop(v: &mut Vec<Guard>) { let _: Vec<_> = v.drain(..).map(Some).collect(); }
 pub fn mapped_effect(v: &mut Vec<u32>, n: &mut u32) -> Vec<Option<u32>> {
     v.drain(..).map({ *n += 1; Some }).collect()
+}
+pub fn owned_effect(v: Vec<u32>, n: &mut u32) -> Vec<Option<u32>> {
+    v.into_iter().map({ *n += 1; Some }).collect()
+}
+pub fn by_ref(v: &Vec<u32>) -> Vec<Option<&u32>> {
+    v.into_iter().map(Some).collect()
+}
+pub fn take_view<'a>(v: &mut Vec<Option<&'a u32>>) -> Option<&'a u32> {
+    v[0].take()
 }
 pub fn partial_owned(v: &mut Vec<String>) -> Vec<String> { v.drain(1..).collect() }
 pub fn partial_drop(v: &mut Vec<Guard>) { let _: Vec<_> = v.drain(1..).collect(); }
@@ -603,6 +650,7 @@ impl std::ops::DerefMut for Wrapped {
 pub fn split_deref(w: &mut Wrapped) { let _ = w.data.split_off(0); }
 pub fn flip_deref(w: &mut Wrapped) { w.data.reverse(); }
 pub fn take_deref(w: &mut Wrapped) { Vec::swap_remove(&mut w.data, 0); }
+pub fn slot_deref(w: &mut Wrapped) -> Option<u32> { w.slots[0].take() }
 pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
@@ -610,6 +658,8 @@ pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(
         self.assertIn("scalar elements", todos["mapped_text"])
         self.assertIn("Guard", todos["mapped_drop"])
         self.assertIn("iterator source", todos["mapped_effect"])
+        for name in ("owned_effect", "by_ref", "take_view"):
+            self.assertIsNotNone(todos[name], name)
         self.assertIn("scalar elements", todos["partial_owned"])
         self.assertIn("Guard", todos["partial_drop"])
         self.assertIn("iterator source", todos["drain_text"])
@@ -625,7 +675,7 @@ pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(
         self.assertIn("vector edit", todos["borrowed"])
         self.assertIn("reverse of a non-scalar", todos["reverse_slice"])
         self.assertIn("split_off of borrowed elements", todos["split_views"])
-        for name in ("split_deref", "flip_deref", "take_deref"):
+        for name in ("split_deref", "flip_deref", "take_deref", "slot_deref"):
             self.assertIn("overloaded dereference", todos[name])
         self.assertIn("vector edit", todos["cell"])
         self.assertIn("VecDeque", todos["deque"])

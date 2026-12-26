@@ -2698,6 +2698,31 @@ impl<'tcx> Lower<'_, 'tcx> {
             if let Some(result) = self.collect_scalar_drain(source, wrap_some)? {
                 return Ok(result);
             }
+            // Consume an owned Vec once. A shared iteration would leave
+            // non-Copy payloads borrowed from the original allocation.
+            if wrap_some
+                && let E::MethodCall(_, vector, [], _) = source.kind
+                && let Some(id) = self.check.type_dependent_def_id(source.hir_id)
+                && self.tcx.is_lang_item(id, crate::LangItem::IntoIterIntoIter)
+                && let vector_ty = self.check.expr_ty(vector)
+                && vector_ty == self.check.expr_ty_adjusted(vector)
+                && let ty::Adt(def, args) = vector_ty.kind()
+                && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                && self.owned_vector_element(args.type_at(0))
+            {
+                let input = self.unique_local(format!("baInput{n}"));
+                let ty = self.ty(vector_ty)?;
+                let result = self.ty(self.check.expr_ty(e))?;
+                let element = self.ty(args.type_at(0))?;
+                return Ok(block(&[
+                    format!("let {input}: {ty} = {}", self.value(vector)?),
+                    format!("let {acc}: {result} = []"),
+                    format!(
+                        "for {binder} in move {input} {{ {acc}.push(Option<{element}>.Some({binder})) }}"
+                    ),
+                    acc,
+                ]));
+            }
             if let Some(pending) = self.full_vec_drain(recv, &mut setup)? {
                 setup.push(format!("{pending}.reverse()"));
                 setup.push(pending);
