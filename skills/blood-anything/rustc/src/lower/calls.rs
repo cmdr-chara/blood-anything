@@ -1865,6 +1865,120 @@ impl<'tcx> Lower<'_, 'tcx> {
         None
     }
 
+    // `<&mut [T; N] as TryFrom<&mut [T]>>::try_into(...).unwrap()` is an
+    // exact-length mutable reborrow, not an element copy. A small loan helper
+    // checks the same bounds and length, then returns a live view of the
+    // original storage so writes remain visible even when the callee traps.
+    fn mutable_array_try_into_view(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let E::MethodCall(_, conversion, [], _) = e.kind else {
+            return Ok(None);
+        };
+        let Some(unwrap) = self.check.type_dependent_def_id(e.hir_id) else {
+            return Ok(None);
+        };
+        if tcx.item_name(unwrap).as_str() != "unwrap"
+            || unwrap.is_local()
+            || tcx.trait_of_assoc(unwrap).is_some()
+            || !tcx.impl_of_assoc(unwrap).is_some_and(|owner| {
+                result_parts(tcx, tcx.type_of(owner).skip_binder()).is_some()
+            })
+        {
+            return Ok(None);
+        }
+        let Some((payload, _)) = result_parts(tcx, self.check.expr_ty(conversion)) else {
+            return Ok(None);
+        };
+        let ty::Ref(_, array, hir::Mutability::Mut) = payload.kind() else {
+            return Ok(None);
+        };
+        let ty::Array(elem, len) = array.kind() else {
+            return Ok(None);
+        };
+        let Some(count) = crate::types::array_len(tcx, *len) else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, source, [], _) = conversion.kind else {
+            return Ok(None);
+        };
+        let Some(try_into) = self.check.type_dependent_def_id(conversion.hir_id) else {
+            return Ok(None);
+        };
+        if try_into.is_local()
+            || !tcx
+                .trait_of_assoc(try_into)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryInto, tr))
+        {
+            return Ok(None);
+        }
+        let source_ty = self.check.expr_ty_adjusted(source);
+        let ty::Ref(_, source_inner, hir::Mutability::Mut) = source_ty.kind() else {
+            return Ok(None);
+        };
+        if !matches!(source_inner.kind(), ty::Slice(inner) if inner == elem) {
+            return Ok(None);
+        }
+        let mut target = source;
+        while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) = target.kind {
+            target = inner;
+        }
+        let (base, start, end) = if let E::Index(base, index, _) = target.kind {
+            if self.range_full(index) {
+                (base, "0u64".into(), None)
+            } else {
+                let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
+                    return Err("mutable array conversion range".into());
+                };
+                use crate::LangItem::{Range, RangeFrom, RangeTo};
+                let Some(range_def) = self.check.expr_ty(index).ty_adt_def() else {
+                    return Err("mutable array conversion range".into());
+                };
+                let ordered: Vec<_> = fields.iter().map(|field| field.ident.name.as_str()).collect();
+                let start;
+                let end;
+                if self.tcx.is_lang_item(range_def.did(), RangeFrom) && ordered == ["start"] {
+                    start = self.expr(fields[0].expr)?;
+                    end = None;
+                } else if self.tcx.is_lang_item(range_def.did(), RangeTo) && ordered == ["end"] {
+                    start = "0u64".into();
+                    end = Some(self.expr(fields[0].expr)?);
+                } else if self.tcx.is_lang_item(range_def.did(), Range) && ordered == ["start", "end"] {
+                    start = self.expr(fields[0].expr)?;
+                    end = Some(self.expr(fields[1].expr)?);
+                } else {
+                    return Err("mutable array conversion range".into());
+                }
+                (base, start, end)
+            }
+        } else {
+            (target, "0u64".into(), None)
+        };
+        // Bound arguments are evaluated before the mutable borrow in the
+        // helper call. That is exact only for a base place whose evaluation is
+        // total and effect-free; computed or overloaded places stay blocked.
+        if !self.local_field_place(base) {
+            return Err("mutable array conversion source".into());
+        }
+        let base_ty = self.check.expr_ty(base).peel_refs();
+        if !matches!(base_ty.kind(), ty::Slice(_) | ty::Array(..))
+            && !base_ty
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+        {
+            return Err("mutable array conversion source".into());
+        }
+        let base = self.expr(base)?;
+        let end = end.unwrap_or_else(|| format!("{base}.len()"));
+        self.program
+            .types
+            .helpers
+            .borrow_mut()
+            .insert("baTryArrayMut".to_owned());
+        Ok(Some(format!(
+            "baTryArrayMut({start}, {end}, {count}, mut {base})"
+        )))
+    }
+
     pub(super) fn invoke(
         &mut self,
         key: Key<'tcx>,
@@ -2302,6 +2416,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .map(|callable| callable.moves.clone())
                 });
                 self.function_value(arg, moves.as_deref())?
+            } else if function.effects.mutable.contains(&index)
+                && let Some(place) = self.mutable_array_try_into_view(arg)?
+            {
+                place
             } else {
                 self.direct_value(arg)?
             };

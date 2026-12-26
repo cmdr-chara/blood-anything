@@ -8147,6 +8147,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     }
 
     fn text_copy_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(copy) = self.mutable_array_read_copy(expr)? {
+            return Ok(copy);
+        }
         let code = self.expr(expr)?;
         if self.needs_text_copy(expr) {
             return Ok(format!("({code}).clone()"));
@@ -8154,9 +8157,54 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(code)
     }
 
+    // Reading `*x` where x is a mutable array reference copies the array in
+    // Rust. The input itself is a mutable slice view after the array-to-slice
+    // coercion, so reconstruct the fixed value with the length that every
+    // valid Rust caller has already proven.
+    fn mutable_array_read_copy(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let mut value = e;
+        while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
+            value = inner;
+        }
+        let E::Unary(UnOp::Deref, reference) = value.kind else {
+            return Ok(None);
+        };
+        let ty::Ref(_, array, hir::Mutability::Mut) = self.check.expr_ty(reference).kind() else {
+            return Ok(None);
+        };
+        let ty::Array(element, len) = array.kind() else {
+            return Ok(None);
+        };
+        if self.check.expr_ty(value) != *array {
+            return Ok(None);
+        }
+        let Some(count) = crate::types::array_len(self.tcx, *len) else {
+            return Ok(None);
+        };
+        if element
+            .walk()
+            .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
+        {
+            return Ok(None);
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        if !self.tcx.type_is_copy_modulo_regions(env, *array) {
+            return Ok(None);
+        }
+        let place = self.expr(reference)?;
+        let elements: Vec<String> = (0..count).map(|index| format!("{place}[{index}]")).collect();
+        Ok(Some(block(&[
+            format!("assert {place}.len() == {count}"),
+            format!("[{}]", elements.join(", ")),
+        ])))
+    }
+
     // A read parameter in Blood is a view. Explicitly copy generic
     // aggregates before storing them or taking ownership of a match payload.
     fn value(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if let Some(copy) = self.mutable_array_read_copy(e)? {
+            return Ok(copy);
+        }
         if self.contains_text_view(e) {
             return self.owned_text_expr(e);
         }

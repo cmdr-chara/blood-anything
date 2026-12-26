@@ -2677,6 +2677,18 @@ impl<'tcx> Function<'tcx> {
                         .push((name, types.blood(Ty::new_slice(tcx, *element))?));
                     continue;
                 }
+                ty::Array(element, _)
+                    if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                        && !element
+                            .walk()
+                            .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref())) =>
+                {
+                    // A mutable array reference coerces to the same contiguous
+                    // mutable slice view. Rust callers still prove the fixed
+                    // length at the source boundary; slice operations inside
+                    // the callee observe exactly that length.
+                    types.blood(Ty::new_slice(tcx, *element))?
+                }
                 ty::Param(p) if self.text_queries.contains(&p.index) => "str".into(),
                 ty::Param(p) if let Some(callable) = self.callables.get(&p.index) => {
                     callable.text.clone()
@@ -6908,6 +6920,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
     let mut emitted = BTreeSet::new();
     for name in program.types.helpers.borrow().iter() {
+        // A conversion can be reached while the rest of its body still fails.
+        // Emit this loan helper only when a translated body refers to it.
+        if name == "baTryArrayMut" {
+            continue;
+        }
         for source in crate::helpers::sources(name) {
             if emitted.insert(source.clone()) {
                 definitions.push(source);
@@ -6935,6 +6952,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if used_external.contains(name) {
             definitions.push(declaration.clone());
         }
+    }
+    if used_external.contains("baTryArrayMut(") {
+        definitions.extend(crate::helpers::sources("baTryArrayMut"));
     }
     // Defer the scalar helper until we know a translated body uses it.
     // An unsupported iterator operation can discard the entire body.
