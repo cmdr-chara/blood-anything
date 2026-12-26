@@ -1,6 +1,7 @@
 mod calls;
 mod constants;
 mod cursors;
+mod derived_debug;
 mod integer;
 mod iter;
 mod mir_inline;
@@ -3489,6 +3490,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if self.fmt_debug_sequence_element(ty).is_some() {
                     return self.fmt_debug_push_typed(buf, ty, value, lines);
                 }
+                if self.fmt_debug_push_derived_struct(buf, ty, value.clone(), lines)? {
+                    return Ok(());
+                }
                 // Use the bound value: invoking Debug on the original
                 // expression would evaluate a constructor a second time.
                 let text = if Self::fmt_repeatable(arg) {
@@ -3715,6 +3719,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             {
                 Some(args.type_at(0))
             }
+            // Box<T> Debug forwards to T. For a boxed slice the structural
+            // representation is the same immutable sequence as Vec<T>.
+            ty::Adt(def, args)
+                if def.is_box()
+                    && self.program.types.global_allocator(args)
+                    && let ty::Slice(element) = args.type_at(0).kind() =>
+            {
+                Some(*element)
+            }
             _ => None,
         }
     }
@@ -3779,6 +3792,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 bind
             };
             return self.fmt_debug_push_sequence(buf, element, value, lines);
+        }
+        if matches!(ty.kind(), ty::Adt(..))
+            && self.fmt_debug_derived_struct_shape(ty).is_some()
+        {
+            let text = self.expr(arg)?;
+            return self
+                .fmt_debug_push_derived_struct(buf, ty, text, lines)
+                .map(|_| ());
         }
         // Option and tuple values destructure into runtime bindings, so the
         // recursion below is type-driven; the other cases lower the operand
@@ -3988,6 +4009,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 return Ok(());
             }
             ty::Adt(..) => {
+                if self.fmt_debug_push_derived_struct(buf, ty, value.clone(), lines)? {
+                    return Ok(());
+                }
                 let text = self.fmt_debug_invoke(ty, value)?;
                 lines.push(format!("{buf}.push({text})"));
                 return Ok(());
@@ -9687,8 +9711,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         snapshot.push_str(&format!(".{}", ident(cell)));
                     }
                     let value = self.unique_local("baState".to_owned());
+                    let copy = if self.check.expr_ty(e).ty_adt_def()
+                        .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+                    {
+                        ".clone()"
+                    } else {
+                        ""
+                    };
                     return Ok(format!(
-                        "match {snapshot} {{ .Some({value}) => {value}.{}, .None => {{ assert false }} }}",
+                        "match {snapshot} {{ .Some({value}) => {value}.{}{copy}, .None => {{ assert false }} }}",
                         ident(field)
                     ));
                 }

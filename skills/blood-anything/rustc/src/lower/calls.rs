@@ -10717,7 +10717,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.program.types.tree_map(ty)
             && matches!(
                 name,
-                "insert" | "remove" | "contains_key" | "get" | "get_key_value"
+                "insert" | "remove" | "remove_entry" | "contains_key" | "get" | "get_key_value"
             )
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
@@ -11374,6 +11374,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!(
                 "if {found} {{ Option<({key_ty}, {value_ty})>.Some((({recv}[{at}].0).clone(), ({recv}[{at}].1).clone())) }} else {{ Option<({key_ty}, {value_ty})>.None }}"
             ));
+            return Ok(block(&lines));
+        }
+        if name == "remove_entry" {
+            let old_pair = self.unique_local(format!("baMapOldPair{suffix}"));
+            lines.push(format!("let {old_pair} = Option<({key_ty}, {value_ty})>.None"));
+            lines.push(format!(
+                "if {found} {{
+    let {pair} = match (try {recv}.remove({at})) {{ .Ok(p) => p, .Err(_) => {{ assert false }} }}
+    {old_pair} = Option<({key_ty}, {value_ty})>.Some({pair})
+}}"
+            ));
+            lines.push(old_pair);
             return Ok(block(&lines));
         }
         lines.push(format!("let {old} = Option<{value_ty}>.None"));

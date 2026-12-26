@@ -2373,6 +2373,10 @@ impl<'tcx> Types<'tcx> {
     // different value. Standard library containers are exempted because their
     // clone implementations are structural for the representable shapes; other
     // manual impls are rejected conservatively.
+    pub fn handwritten_clone_data(&self, ty: Ty<'tcx>) -> bool {
+        self.handwritten_clone_in_tree(ty, 0, &mut HashSet::new())
+    }
+
     fn handwritten_clone_in_tree(
         &self,
         value: Ty<'tcx>,

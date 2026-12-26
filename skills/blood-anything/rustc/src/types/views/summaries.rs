@@ -9,6 +9,7 @@ use rustc_span::sym;
 #[derive(Clone, Copy)]
 pub(super) enum Projection {
     Tag,
+    Payload,
     Length,
     BorrowedLength,
     Presence,
@@ -36,6 +37,7 @@ impl FieldSummary {
                 return format!("{{\n    {tests}\n}}");
             }
             Projection::Length => field,
+            Projection::Payload => format!("{field}.clone()"),
             projection => {
                 let result = match projection {
                     Projection::Member(_, member) => format!("v.{}", ident(member)),
@@ -55,6 +57,19 @@ impl FieldSummary {
 
 impl<'tcx> Types<'tcx> {
     pub fn field_summary(&self, body: &'tcx hir::Body<'tcx>) -> Option<FieldSummary> {
+        if let Some(read) = self.payload_getter(body) {
+            if !self.views.get(&read.owner)?.summaries.contains(&read.name) {
+                return None;
+            }
+            return Some(FieldSummary {
+                owner: read.owner,
+                field: read.field,
+                name: read.name,
+                projection: Projection::Payload,
+                inverted: false,
+                variants: Vec::new(),
+            });
+        }
         let read = self.summary_getter(body)?;
         if let Projection::Member(id, member) = read.projection
             && self.views.get(&id)?.fields.get(&member) != Some(&None)

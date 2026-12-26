@@ -906,8 +906,153 @@ fn inventory(types: &str) -> String {
         }
         tests.push_str("}\n");
     }
+    food_snapshots(types, &mut tests);
     tests
 }
+
+fn food_snapshots(types: &str, tests: &mut String) {
+    use pz_inventory::{InventoryItem, ItemClass, ItemKind, ItemTemplate};
+    let float = |f: f32| format!("f32.from_bits({}u32)", f.to_bits());
+    for (i, age) in [-0.0, 0.0, 2.0, 3.0, 5.0, 12.0, f32::from_bits(0x7fc01234)]
+        .into_iter()
+        .enumerate()
+    {
+        let class = if i == 0 {
+            ItemClass::Normal
+        } else {
+            ItemClass::Food
+        };
+        let mut template = ItemTemplate::new(class, "Mód", "Apple");
+        template.reduce_infection_power = 2.25;
+        template.fatigue_change = 12.0;
+        template.stress_change = -17.0;
+        let template_view = view_record(
+            types,
+            "ItemTemplateView",
+            &[
+                ("class", format!(".{class:?}")),
+                (
+                    "reduce_infection_power",
+                    float(template.reduce_infection_power),
+                ),
+                ("fatigue_change", float(template.fatigue_change)),
+                ("stress_change", float(template.stress_change)),
+            ],
+        );
+        let mut item = InventoryItem::create(Rc::new(template), 0);
+        let (tag, snapshot) = match &mut item.kind {
+            ItemKind::Plain => (0, ".None".into()),
+            ItemKind::Food(f) => {
+                f.age = age;
+                f.off_age = 3;
+                f.off_age_max = 5;
+                f.calories = -0.0;
+                f.proteins = 21.5;
+                f.lipids = 0.125;
+                f.carbohydrates = 17.0;
+                f.hung_change = -0.24;
+                f.base_hunger = -0.42;
+                f.end_change = 0.5;
+                f.thirst_change = -0.03;
+                f.fatigue_change = 1.75;
+                f.stress_change = -2.0;
+                f.pain_reduction = 0.5;
+                f.flu_reduction = -8;
+                f.food_sickness_change = 13;
+                f.poison_power = 40;
+                f.cooked = i == 2;
+                f.burnt = i == 5;
+                f.fertilized = i == 6;
+                f.tainted = i % 2 == 0;
+                f.dangerous_uncooked = i == 1;
+                let data = view_record(
+                    types,
+                    "FoodData",
+                    &[
+                        ("age", float(f.age)),
+                        ("off_age", f.off_age.to_string()),
+                        ("off_age_max", f.off_age_max.to_string()),
+                        ("calories", float(f.calories)),
+                        ("proteins", float(f.proteins)),
+                        ("lipids", float(f.lipids)),
+                        ("carbohydrates", float(f.carbohydrates)),
+                        ("hung_change", float(f.hung_change)),
+                        ("base_hunger", float(f.base_hunger)),
+                        ("end_change", float(f.end_change)),
+                        ("thirst_change", float(f.thirst_change)),
+                        ("fatigue_change", float(f.fatigue_change)),
+                        ("stress_change", float(f.stress_change)),
+                        ("pain_reduction", float(f.pain_reduction)),
+                        ("flu_reduction", f.flu_reduction.to_string()),
+                        ("food_sickness_change", f.food_sickness_change.to_string()),
+                        ("poison_power", f.poison_power.to_string()),
+                        ("cooked", f.cooked.to_string()),
+                        ("burnt", f.burnt.to_string()),
+                        ("fertilized", f.fertilized.to_string()),
+                        ("tainted", f.tainted.to_string()),
+                        ("dangerous_uncooked", f.dangerous_uncooked.to_string()),
+                    ],
+                );
+                (1, format!(".Some({data})"))
+            }
+            _ => unreachable!(),
+        };
+        let view = view_record(
+            types,
+            "InventoryItemView",
+            &[
+                ("template", template_view),
+                ("kind", format!("{tag}u64")),
+                ("uses", item.uses.to_string()),
+                ("baVariant_69_Food", snapshot),
+            ],
+        );
+        writeln!(tests, "test \"food state {i}\" {{\n    let item = {view}").unwrap();
+        macro_rules! check {
+            ($($getter:ident),*) => {$(
+                writeln!(tests, "    assert item__InventoryItem_{}(item) == {}",
+                    stringify!($getter), item.$getter()).unwrap();
+            )*};
+        }
+        check!(
+            is_cooked,
+            is_tainted,
+            is_burnt,
+            is_b_dangerous_uncooked,
+            get_current_uses,
+            get_max_uses,
+            get_poison_power,
+            get_off_age,
+            get_off_age_max,
+            get_food_sickness_change,
+            get_flu_reduction
+        );
+        macro_rules! check_bits {
+            ($($getter:ident),*) => {$(
+                writeln!(tests, "    assert item__InventoryItem_{}(item).to_bits() == {}u32",
+                    stringify!($getter), item.$getter().to_bits()).unwrap();
+            )*};
+        }
+        check_bits!(
+            get_age,
+            get_fatigue_change,
+            get_stress_change,
+            get_thirst_change,
+            get_endurance_change,
+            get_hung_change,
+            get_base_hunger,
+            get_hunger_change,
+            get_calories,
+            get_proteins,
+            get_lipids,
+            get_carbohydrates,
+            get_pain_reduction,
+            get_reduce_infection_power
+        );
+        writeln!(tests, "}}").unwrap();
+    }
+}
+
 
 fn sprite_model() -> String {
     use pz_scripts::ScriptObject;
@@ -2123,6 +2268,55 @@ fn dynamic_random() -> String {
     tests + "}\n"
 }
 
+fn animal_genes() -> String {
+    use pz_animals::genome::AnimalGene;
+    use pz_world::GameRand;
+
+    #[derive(Default)]
+    struct Draws(Vec<i32>);
+    impl GameRand for Draws {
+        fn next(&mut self, max: i32) -> i32 {
+            self.0.push(max);
+            max - 1
+        }
+    }
+
+    let mut tests = String::from("namespace ba_pz_animals\n");
+    for first in [false, true] {
+        for second in [false, true] {
+            let mut draws = Draws::default();
+            let mut gene = AnimalGene::new(&mut draws);
+            gene.allele1.dominant = first;
+            gene.allele2.dominant = second;
+            gene.init_used_gene(&mut draws);
+            writeln!(tests, r#"test "dominance {first} {second}" {{
+    let calls = Vec<i32>.new()
+    let gene = genome__AnimalGene_new(|n| {{ calls.push(n); n - 1 }})
+    gene.allele1.dominant = {first}
+    gene.allele2.dominant = {second}
+    genome__AnimalGene_init_used_gene(mut gene, |n| {{ calls.push(n); n - 1 }})
+    assert gene.id == {}
+    assert gene.allele1.used == {}
+    assert gene.allele2.used == {}
+    assert calls.len() == {}u64"#,
+                gene.id, gene.allele1.used, gene.allele2.used, draws.0.len()).unwrap();
+            for (index, bound) in draws.0.iter().enumerate() {
+                writeln!(tests, "    assert calls[{index}u64] == {bound}").unwrap();
+            }
+            tests.push_str("}\n");
+        }
+    }
+    tests.push_str(r#"test "generic selection" {
+    let items = Vec<i32>.new()
+    assert pick_random<i32>(items[..], |n| 1 / n).is_none()
+    items.push(-3)
+    items.push(17)
+    assert pick_random<i32>(items[..], |n| n - 1).unwrap_or(0) == 17
+}
+"#);
+    tests
+}
+
 fn static_states() -> String {
     use pz_characters::character::states::{animal::AnimalAlertedState, idle, player, zombie};
 
@@ -2157,6 +2351,7 @@ fn main() -> std::io::Result<()> {
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
     std::fs::write(output.join("virtual_test.blood"), virtual_context())?;
+    std::fs::write(output.join("genes_test.blood"), animal_genes())?;
     std::fs::write(output.join("random_test.blood"), dynamic_random())?;
     std::fs::write(output.join("static_states_test.blood"), static_states())?;
     #[cfg(unix)]

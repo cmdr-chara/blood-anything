@@ -66,13 +66,18 @@ impl<'tcx> Uses<'_, 'tcx> {
             _ => self.types.shared_handle_target(stored)?,
         };
         let principal = crate::types::dynamic(object)?;
-        let ty::Ref(_, target, hir::Mutability::Not) =
-            *self.check.expr_ty_adjusted(receiver).kind()
-        else {
+        let ty::Ref(_, target, access) = *self.check.expr_ty_adjusted(receiver).kind() else {
             return None;
         };
         let method = self.check.type_dependent_def_id(call.hir_id)?;
         if target != object || tcx.trait_of_assoc(method) != Some(principal) {
+            return None;
+        }
+        // An exclusive receiver is usable only through a real mutable loan.
+        // The callback closes over this loan for the entire invocation.
+        if access == hir::Mutability::Mut
+            && !matches!(stored.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+        {
             return None;
         }
         let substitutions = self.check.node_args(call.hir_id);
@@ -87,21 +92,20 @@ impl<'tcx> Uses<'_, 'tcx> {
         if sig.safety().is_unsafe()
             || sig.c_variadic()
             || args.len() + 1 != sig.inputs().len()
-            || !matches!(sig.inputs()[0].kind(), ty::Ref(_, _, hir::Mutability::Not))
+            || !matches!(*sig.inputs()[0].kind(), ty::Ref(_, _, m) if m == access)
         {
             return None;
         }
         let inputs = sig.inputs()[1..]
             .iter()
             .zip(args)
-            .map(|(&ty, arg)| {
-                if !self.check.expr_adjustments(arg).is_empty() || self.check.expr_ty(arg) != ty {
-                    return None;
-                }
-                self.scalar(ty)
-            })
+            .map(|(&ty, arg)| self.argument(arg, ty))
             .collect::<Option<Vec<_>>>()?;
-        let output = self.scalar(sig.output())?;
+        let output = self.check.expr_ty(call);
+        if !self.callback_result(output) {
+            return None;
+        }
+        let output = self.types.blood(output).ok()?;
         let signature = format!("({}) -> {output}", inputs.join(", "));
         self.record(call, name, method, signature)
     }
@@ -133,30 +137,11 @@ impl<'tcx> Uses<'_, 'tcx> {
         if params.len() != args.len() {
             return None;
         }
-        let mut inputs = Vec::new();
-        for (arg, param) in args.iter().zip(params.iter()) {
-            let expected = crate::types::erase_bound_regions(tcx, param);
-            let actual = tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(arg));
-            if expected != actual {
-                return None;
-            }
-            let source = self.check.expr_ty(arg);
-            if crate::types::shared_str(actual) {
-                if !crate::types::shared_str(source)
-                    && !matches!(source.kind(), ty::Ref(_, inner, hir::Mutability::Not)
-                        if inner.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String)))
-                {
-                    return None;
-                }
-            } else if !self.check.expr_adjustments(arg).is_empty()
-                || !self.types.is_copy(actual)
-                || !self.types.inert_snapshot_element(actual)
-                || wide_int(actual)
-            {
-                return None;
-            }
-            inputs.push(self.types.blood(actual).ok()?);
-        }
+        let inputs = args
+            .iter()
+            .zip(params.iter())
+            .map(|(arg, param)| self.argument(arg, param))
+            .collect::<Option<Vec<_>>>()?;
         let output = self.check.expr_ty(call);
         if !self.callback_result(output) {
             return None;
@@ -164,6 +149,31 @@ impl<'tcx> Uses<'_, 'tcx> {
         let result = self.types.blood(output).ok()?;
         let signature = format!("({}) -> {result}", inputs.join(", "));
         self.record(call, None, principal.def_id(), signature)
+    }
+
+    fn argument(&self, arg: &hir::Expr<'tcx>, param: Ty<'tcx>) -> Option<String> {
+        let tcx = self.types.tcx;
+        let expected = crate::types::erase_bound_regions(tcx, param);
+        let actual = tcx.erase_and_anonymize_regions(self.check.expr_ty_adjusted(arg));
+        if expected != actual {
+            return None;
+        }
+        let source = self.check.expr_ty(arg);
+        if crate::types::shared_str(actual) {
+            if !crate::types::shared_str(source)
+                && !matches!(source.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                    if inner.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String)))
+            {
+                return None;
+            }
+        } else if !self.check.expr_adjustments(arg).is_empty()
+            || !self.types.is_copy(actual)
+            || !self.types.inert_snapshot_element(actual)
+            || wide_int(actual)
+        {
+            return None;
+        }
+        self.types.blood(actual).ok()
     }
 
     fn callback_result(&self, output: Ty<'tcx>) -> bool {
@@ -222,8 +232,7 @@ pub(super) fn callback<'tcx>(
     index: usize,
     input: Ty<'tcx>,
 ) -> Option<(String, Vec<hir::HirId>)> {
-    // An exclusive loan can also supply the callback. Every use must
-    // reborrow for &self, so the owner stays with Rust for the entire call.
+    // The adapter keeps the original shared or exclusive borrow alive.
     let ty::Ref(_, owner, _) = *input.kind() else {
         return None;
     };

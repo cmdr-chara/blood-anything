@@ -3917,6 +3917,37 @@ fn integers() {
     floats();
 }
 
+fn json_unit_constant_oracles() {
+    println!("test \"json shared default unit constant\" {{");
+    let default = <&serde_json::Value as Default>::default();
+    println!(
+        "    assert match _value__Value_default() {{ .Null => {}, _ => false }}",
+        default.is_null()
+    );
+    println!("}}");
+
+    println!("test \"json value from unit\" {{");
+    let converted = serde_json::Value::from(());
+    println!(
+        "    assert match value__Value_from_22(()) {{ .Null => {}, _ => false }}",
+        converted.is_null()
+    );
+    println!("}}");
+
+    println!("test \"json indexing missing unit static\" {{");
+    let array = serde_json::Value::Array(vec![serde_json::Value::Bool(true)]);
+    println!("    let index_arr = Value.Array {{ field0: [Value.Bool {{ field0: true }}] }}");
+    println!(
+        "    assert match value__Value_index<u64>(index_arr, 0) {{ .Bool {{ field0: b }} => b == {}, _ => false }}",
+        array[0].as_bool().unwrap()
+    );
+    println!(
+        "    assert match value__Value_index<u64>(index_arr, 4) {{ .Null => {}, _ => false }}",
+        array[4].is_null()
+    );
+    println!("}}");
+}
+
 fn json_cursors() {
     use serde_json::{Map, Value};
     const MAP: &str = "map__Map_alloc__string__String__value__Value__";
@@ -3968,6 +3999,20 @@ fn json_cursors() {
     check(map.values(), "map__Values__a__", &format!("{MAP}values(m)"), |v| string("v", v));
     start("owned values");
     check(map.clone().into_values(), "map__IntoValues_", &format!("{MAP}into_values(move m)"), |v| string("v", &v));
+    start("remove entry");
+    let mut remaining = map.clone();
+    for key in ["é", "é", "a", "missing", "", "z"] {
+        let call = format!("{MAP}remove_entry(mut m, {key:?})");
+        match remaining.remove_entry(key) {
+            Some((k, value)) => println!(
+                "    assert match {call} {{ .Some(v) => {}, .None => false }}",
+                pair((&k, &value))
+            ),
+            None => println!("    assert {call}.is_none()"),
+        }
+        println!("    assert {MAP}len(m) == {}u64", remaining.len());
+    }
+    println!("}}");
     start("owned pairs");
     check(map.into_iter(), "map__IntoIter_", &format!("{MAP}into_iter(move m)"), |(k, v)| pair((&k, &v)));
 }
@@ -5831,6 +5876,37 @@ fn regex_debug_text() {
         "    assert _regex__bytes__Captures__h__as_core__fmt__Debug___fmt__Key__a__fmt_debug(Key {{ field0: 1u64, field1: Option<str>.Some(\"year\") }}) == {byte_named_key:?}"
     );
     println!("}}");
+}
+
+fn set_matches_debug() {
+    fn emit<Mask: Fn(usize) -> bool>(label: &str, len: usize, capacity: usize, matched: Mask, expected: String) {
+        let which = (0..capacity)
+            .map(|index| if matched(index) { "true" } else { "false" })
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("test \"{label}\" {{");
+        println!(
+            "    assert regexset__bytes__SetMatches_fmt_debug(SetMatches {{ field0: Ext_regex_automata__PatternSet {{ len: {len}u64, which: [{which}] }} }}) == {expected:?}"
+        );
+        println!(
+            "    assert regexset__string__SetMatches_fmt_debug(SetMatches_2 {{ field0: Ext_regex_automata__PatternSet {{ len: {len}u64, which: [{which}] }} }}) == {expected:?}"
+        );
+        println!("}}\n");
+    }
+
+    let set = regex::RegexSet::new(["a", "b", "x+"]).unwrap();
+    for (name, haystack) in [("none", "ccc"), ("one", "a"), ("two", "ab"), ("repeat", "xxa")] {
+        let matches = set.matches(haystack);
+        let len = matches.iter().count();
+        let expected = format!("{matches:?}");
+        emit(
+            &format!("regexset derived debug {name}"),
+            len,
+            3,
+            |index| matches.matched(index),
+            expected,
+        );
+    }
 }
 
 fn regex_set_matches() {
@@ -8015,6 +8091,7 @@ fn main() {
             regex_matches();
             regex_debug_text();
             regex_set_matches();
+            set_matches_debug();
             regex_capture_names();
             regexset_patterns();
             regex_capture_accessors();
@@ -8155,6 +8232,7 @@ fn main() {
             typed_witness::json_maps();
             json_cursors();
             json_utf8_as_str_oracle();
+            json_unit_constant_oracles();
             json_identity_constructor_oracles();
             typed_fmt::json();
             typed_fmt::debug_json();

@@ -4,12 +4,12 @@ import subprocess
 import tempfile
 import unittest
 
-from test_typed import CLI, installed
+from test_typed import CLI, TOOLCHAIN, installed
 
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class StaticAny(unittest.TestCase):
-    def translate(self, code, *, verify=False, native=None):
+    def translate(self, code, *, verify=False, native=None, oracle=None):
         with tempfile.TemporaryDirectory() as folder:
             source = Path(folder) / "objects.rs"
             source.write_text(code)
@@ -17,6 +17,12 @@ class StaticAny(unittest.TestCase):
             args = ["--verify", "--edges", "--count", "64"] if verify else []
             subprocess.run([*CLI, source, port, *args], check=True, stdout=subprocess.PIPE)
             subprocess.run(["blood", "check", "--db", port.parent / "check-db"], cwd=port, check=True)
+            if oracle:
+                runner = source.parent / "oracle.rs"
+                runner.write_text(code + oracle)
+                binary = source.parent / "oracle"
+                subprocess.run(["rustc", "+" + TOOLCHAIN, runner, "-o", binary], check=True)
+                native += subprocess.check_output([binary], text=True)
             if native:
                 (port / "objects_test.blood").write_text(native)
                 subprocess.run(["blood", "test", "--engine", "native", "--db", port.parent / "native-db"], cwd=port, check=True)
@@ -33,6 +39,8 @@ pub trait Measure {
     fn read(&self, n: i32) -> i32;
     fn ready(&self) -> bool;
     fn update(&mut self) -> bool;
+    fn enter(&mut self, point: (i32, i32));
+    fn previous(&mut self, key: &str) -> Option<String>;
     fn label(&self) -> &str;
 }
 pub struct Source { inner: Rc<dyn Measure>, other: Rc<dyn Measure> }
@@ -43,10 +51,15 @@ pub fn decide(source: &Source, n: i32) -> i32 {
 pub fn check(source: &Source) -> bool { source.inner.ready() }
 pub fn direct(source: &dyn Measure, n: i32) -> i32 { source.read(n) }
 pub fn exclusive(source: &mut dyn Measure) -> bool { source.ready() }
-pub struct Context<'a> { inner: &'a mut dyn Measure }
+pub struct Context<'a> { inner: &'a mut dyn Measure, count: i32 }
 pub fn reborrow(source: &mut Context<'_>) -> i32 { source.inner.read(3) }
 pub fn update(source: &mut Context<'_>) -> bool { source.inner.update() }
 pub fn write(source: &mut dyn Measure) -> bool { source.update() }
+pub fn twice(source: &mut dyn Measure, x: i32) {
+    source.enter((x, 1));
+    source.enter((2, x));
+}
+pub fn pop(source: &mut dyn Measure) -> Option<String> { source.previous("last") }
 pub fn two(source: &Source) -> bool { source.inner.ready() && source.other.ready() }
 pub fn mixed(source: &Source) -> bool { source.inner.ready() && source.inner.read(4) > 0 }
 pub fn leak(source: &Source) -> &str { source.inner.label() }
@@ -67,10 +80,40 @@ test "bound virtual methods" {
     assert exclusive(|| true)
     assert reborrow(|n| n * 4) == 12
 }
+
+""", oracle=r"""
+struct Recorder(i32);
+impl Measure for Recorder {
+    fn read(&self, n: i32) -> i32 { n }
+    fn ready(&self) -> bool { true }
+    fn update(&mut self) -> bool { self.0 += 1; self.0 == 1 }
+    fn enter(&mut self, (a, b): (i32, i32)) { self.0 = self.0 * 100 + a * 10 + b; }
+    fn previous(&mut self, key: &str) -> Option<String> {
+        (key == "last").then(|| "ok".to_owned())
+    }
+    fn label(&self) -> &str { "recorder" }
+}
+fn main() {
+    let mut source = Recorder(0);
+    println!("test \"exclusive virtual methods\" {{");
+    println!("    let state = 0i32");
+    let first = update(&mut Context { inner: &mut source, count: 0 });
+    println!("    assert update(|| {{ state += 1; state == 1 }}) == {first}");
+    println!("    assert state == {}", source.0);
+    let second = write(&mut source);
+    println!("    assert write(|| {{ state += 1; state == 1 }}) == {second}");
+    println!("    assert state == {}", source.0);
+    twice(&mut source, 5);
+    println!("    twice(|p| {{ state = state * 100 + p.0 * 10 + p.1 }}, 5)");
+    println!("    assert state == {}", source.0);
+    println!("    assert pop(|key| if key == \"last\" {{ .Some(\"ok\") }} else {{ .None }}).unwrap_or(\"\") == {:?}",
+        pop(&mut source).unwrap());
+    println!("}}");
+}
 """)
-        for name in ("decide", "check", "direct", "exclusive", "reborrow"):
+        for name in ("decide", "check", "direct", "exclusive", "reborrow", "update", "write", "twice", "pop"):
             self.assertIsNone(todos[name], (name, todos[name]))
-        for name in ("two", "mixed", "leak", "alias", "capture", "call", "update", "write"):
+        for name in ("two", "mixed", "leak", "alias", "capture", "call"):
             self.assertIsNotNone(todos[name], name)
 
     def test_dynamic_callback_input(self):

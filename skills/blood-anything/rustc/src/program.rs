@@ -14,6 +14,7 @@ use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod virtual_input;
+mod direct_result;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {
@@ -2055,6 +2056,7 @@ impl<'tcx> Function<'tcx> {
         };
         self.todo.is_none()
             && !self.erased_borrows
+            && self.output_constructor.is_none()
             && self.cell_setter.is_none()
             && self.any_type_id.is_none()
             && self.static_object.is_none()
@@ -2621,7 +2623,18 @@ impl<'tcx> Function<'tcx> {
                 value_result = Some(format!("std.Result<{vb}, {eb}>"));
                 self.error_value = true;
             } else {
-                let ty = types.blood(error)?;
+                let ty = match types.blood(error) {
+                    Ok(name) => name,
+                    Err(reason) => {
+                        let Some((site, name)) = direct_result::success(types, body, value) else {
+                            return Err(reason);
+                        };
+                        self.output_constructor = Some(site);
+                        self.output = name;
+                        self.error_value = true;
+                        return Ok(());
+                    }
+                };
                 let wrapper = format!("BaError{}", errors.len());
                 let wrapper = errors.entry(ty).or_insert(wrapper).clone();
                 self.error = Some(wrapper.clone());

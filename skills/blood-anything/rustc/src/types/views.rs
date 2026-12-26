@@ -2,7 +2,9 @@
 //! Types::names, so owned types, constructors, returns and snapshots still
 //! require the complete Rust representation.
 
+mod cell_getter;
 mod enums;
+mod payload;
 mod rc_cell;
 mod rc_collection;
 mod summaries;
@@ -181,6 +183,17 @@ impl<'tcx> Types<'tcx> {
                 Some((read.field, read.projection))
             })
             .collect();
+        let mut payloads = HashMap::<DefId, BTreeMap<String, String>>::new();
+        for id in functions {
+            if let Some(local) = id.as_local()
+                && let Some(body) = self.tcx.hir_maybe_body_owned_by(local)
+                && let Some(read) = self.payload_getter(body)
+            {
+                payloads.entry(read.field)
+                    .or_default()
+                    .insert(read.name.to_string(), read.ty);
+            }
+        }
         // A complete record can contain an opaque RefCell. Its value
         // representation cannot express an active borrow or its failure.
         // Also create a checked shared view for such getters and callers.
@@ -210,7 +223,7 @@ impl<'tcx> Types<'tcx> {
         // definitions too. Each external struct is visited at most once.
         let mut discovered = HashSet::new();
         for id in pruned.into_iter().map(|(id, _)| id).chain(roots) {
-            self.prepare_view(id, &mut pending, &summaries, &mut discovered);
+            self.prepare_view(id, &mut pending, &summaries, &payloads, &mut discovered);
         }
     }
 
@@ -219,6 +232,7 @@ impl<'tcx> Types<'tcx> {
         id: DefId,
         pending: &mut HashMap<DefId, String>,
         requested: &HashMap<DefId, Projection>,
+        payloads: &HashMap<DefId, BTreeMap<String, String>>,
         discovered: &mut HashSet<DefId>,
     ) {
         let Some(name) = pending.remove(&id) else {
@@ -297,7 +311,7 @@ impl<'tcx> Types<'tcx> {
                 {
                     pending.insert(child, format!("{}View", self.external_name(child)));
                 }
-                self.prepare_view(child, pending, requested, discovered);
+                self.prepare_view(child, pending, requested, payloads, discovered);
             }
             let nested = nested.filter(|child| {
                 if optional.is_some() || ty.is_ref() {
@@ -366,7 +380,7 @@ impl<'tcx> Types<'tcx> {
                     && (!self.names.contains_key(&inner.did())
                         || matches!(requested.get(&field.did), Some(Projection::Member(..))))
                 {
-                    self.prepare_view(inner.did(), pending, requested, discovered);
+                    self.prepare_view(inner.did(), pending, requested, payloads, discovered);
                     if let Some(state) = self.views.get(&inner.did())
                         && !state.fields.is_empty()
                     {
@@ -389,12 +403,20 @@ impl<'tcx> Types<'tcx> {
                 if fields.contains_key(&field.name) {
                     continue;
                 }
+                if !self.names.contains_key(&id)
+                    && let Some(slots) = payloads.get(&field.did)
+                {
+                    for (name, ty) in slots {
+                        rendered.push(format!("{name}: {ty}"));
+                        summaries.insert(Symbol::intern(name));
+                    }
+                }
                 let ty = match requested.get(&field.did) {
                     Some(Projection::Length | Projection::Tag) if !self.names.contains_key(&id) => "u64".to_owned(),
                     Some(Projection::BorrowedLength) => "Option<u64>".to_owned(),
                     Some(Projection::Presence) => "Option<bool>".to_owned(),
                     Some(Projection::Member(child, _)) if has_direct_field => {
-                        self.prepare_view(*child, pending, requested, discovered);
+                        self.prepare_view(*child, pending, requested, payloads, discovered);
                         let Some(state) = self.views.get(child) else {
                             continue;
                         };
@@ -528,46 +550,6 @@ impl<'tcx> Types<'tcx> {
             params.push(self.blood(arg)?);
         }
         Ok(applied(&self.views[&id].name, &params))
-    }
-
-    // Recognize only a whole getter body, so there is no other operation
-    // between acquiring and dropping the guard. The accessor must itself
-    // be exactly `self.field.borrow()`, with no user code or custom deref.
-    pub fn cell_read(
-        &self,
-        body: &'tcx hir::Body<'tcx>,
-    ) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>, Option<Symbol>)> {
-        if let Some(read) = self.rc_cell_read(body) {
-            return Some((read.field, read.receiver, None));
-        }
-        let (binding, tail) = getter_tail(body)?;
-        let check = self.tcx.typeck_body(body.id());
-        let mut read = match tail.kind {
-            E::Cast(value, _) => value,
-            E::Binary(_, value, rhs)
-                if check.expr_ty(value).is_primitive() && matches!(rhs.kind, E::Lit(_)) =>
-            {
-                value
-            }
-            _ => tail,
-        };
-        // Copy the complete projected field before any further field access.
-        // Only built-in projections can be evaluated after releasing the guard.
-        while let E::Field(base, _) = read.kind
-            && matches!(base.kind, E::Field(..))
-            && check.expr_adjustments(base).is_empty()
-        {
-            read = base;
-        }
-        let E::Field(guard, field) = read.kind else {
-            return None;
-        };
-        let field_ty = check.expr_ty(read);
-        if !self.is_copy(field_ty) || field_ty.walk().any(|arg| arg.as_region().is_some()) {
-            return None;
-        }
-        let (receiver, cell) = self.cell_guard(body, binding, guard, field.name, "borrow")?;
-        Some((read.hir_id, receiver, Some(cell)))
     }
 
     // At a host entry point the caller passes Some(state) iff try_borrow_mut

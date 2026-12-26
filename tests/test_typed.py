@@ -107,7 +107,7 @@ pub fn effects(n: &mut usize) -> [usize; 2] {
 use std::{cell::{Ref, RefCell}, rc::Rc};
 #[derive(Clone, Copy)]
 pub struct Point { x: i32 }
-pub struct State { value: i32, point: Point, hidden: Rc<u32> }
+pub struct State { value: i32, point: Point, label: String, hidden: Rc<u32> }
 pub struct Owner { state: RefCell<State> }
 impl Owner {
     pub fn st(&self) -> Ref<'_, State> { self.state.borrow() }
@@ -117,6 +117,10 @@ impl Owner {
     pub fn nonzero(&self) -> bool { self.st().value != 0 }
     pub fn point(&self) -> Point { self.st().point }
     pub fn nested(&self) -> i32 { self.state.borrow().point.x }
+    pub fn label(&self) -> String { self.st().label.clone() }
+    pub fn has_text(&self) -> bool { !self.st().label.is_empty() }
+    pub fn includes(&self) -> bool { self.st().label.contains("é") }
+    pub fn changed_label(&self) -> String { self.effect().label.clone() }
     pub fn exclusive(&self) -> i32 { self.state.borrow_mut().value }
     pub fn hidden(&self) -> u32 { *self.st().hidden }
     pub fn write(&self) { self.state.borrow_mut().value = 5; }
@@ -135,7 +139,7 @@ impl Owner {
 }
 """)
         _, items = self.translate(source, output)
-        for name in ("st", "hidden", "effect", "changed", "exclusive",
+        for name in ("st", "hidden", "effect", "changed", "changed_label", "exclusive",
                      "forward", "indirect", "side_effect", "overflow"):
             self.assertTrue(items["Owner_" + name]["todo"])
         runner = self.root / "oracle.rs"
@@ -144,10 +148,14 @@ include!("getter.rs");
 fn main() {
     for value in [-17, 0, i32::MAX] {
         let x = !value;
-        let o = Owner { state: RefCell::new(State { value, point: Point { x }, hidden: Rc::new(7) }) };
+        let label = if value == 0 { "" } else { "café" };
+        let o = Owner { state: RefCell::new(State { value, point: Point { x }, label: label.into(), hidden: Rc::new(7) }) };
         println!("test \\"read {value}\\" {{");
-        println!("    let o = OwnerView {{ state: .Some(StateView {{ value: {value}, point: Point {{ x: {x} }} }}) }}");
+        println!("    let o = OwnerView {{ state: .Some(StateView {{ value: {value}, point: Point {{ x: {x} }}, label: {label:?} }}) }}");
         let _shared = o.st();
+        println!("    assert Owner_label(o) == {:?}", o.label());
+        println!("    assert Owner_has_text(o) == {}", o.has_text());
+        println!("    assert Owner_includes(o) == {}", o.includes());
         println!("    assert Owner_read(o) == {}", o.read());
         println!("    assert Owner_direct(o) == {}", o.direct());
         println!("    assert Owner_nonzero(o) == {}", o.nonzero());

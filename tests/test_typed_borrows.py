@@ -654,8 +654,10 @@ pub fn probe(x: u32) -> u32 {
     let pair = match map.get_key_value("z") { Some(pair) => pair.0.len() as u32 + *pair.1, None => 0 };
     let missing = map.contains_key("missing") as u32;
     let removed = map.remove("a").unwrap_or(0);
+    let entry = match map.remove_entry("z") { Some((key, value)) => key.len() as u32 + value, None => 0 };
+    let absent_entry = map.remove_entry("missing").is_none() as u32;
     let absent = map.remove("missing").is_none() as u32;
-    found + pair * 10 + missing * 100 + removed * 1000 + absent * 10000 + map.len() as u32
+    found + pair * 10 + missing * 100 + removed * 1000 + absent * 10000 + entry * 100000 + absent_entry * 1000000 + map.len() as u32
 }
 ''')
         report, items = self.translate(
