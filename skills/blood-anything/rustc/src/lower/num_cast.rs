@@ -1,0 +1,190 @@
+use super::*;
+use crate::program::scalar_width;
+use crate::types::{trait_includes, trait_name};
+
+// The primitive ToPrimitive implementations and NumCast::from are in
+// num-traits 0.2.19 src/cast.rs. Check rustc's source fingerprint as well
+// as the path: a different dependency can export the same trait name.
+fn num_cast_method(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    if method.is_local()
+        || tcx
+            .opt_item_name(method)
+            .is_none_or(|name| name.as_str() != "from")
+        || tcx.crate_name(method.krate).as_str() != "num_traits"
+        || tcx.def_path_str(method) != "num_traits::NumCast::from"
+    {
+        return false;
+    }
+    let file = tcx
+        .sess
+        .source_map()
+        .lookup_source_file(tcx.def_span(method).lo());
+    matches!(
+        file.src_hash.to_string().as_str(),
+        "md5=f1413f80ce59fae1ad21a217017e52b2"
+            | "sha256=d2c9337163c3d594a701bfce21aec56571625fa0117f970f14fd82dcc4504bf6"
+    )
+}
+
+fn numeric(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+    ty.is_numeric()
+        && scalar_width(tcx, ty).is_some()
+        && (!matches!(
+            ty.kind(),
+            ty::Int(ty::IntTy::Isize) | ty::Uint(ty::UintTy::Usize)
+        ) || tcx.data_layout.pointer_size().bits() == 64)
+}
+
+fn number_name(ty: Ty<'_>) -> String {
+    match ty.kind() {
+        ty::Int(ty::IntTy::Isize) => "i64".into(),
+        ty::Uint(ty::UintTy::Usize) => "u64".into(),
+        _ => ty.to_string(),
+    }
+}
+
+// Only call with a bound scalar. The guards and the conversion can read it
+// more than once, whereas Rust evaluates the original argument exactly once.
+fn convert(tcx: TyCtxt<'_>, from: Ty<'_>, to: Ty<'_>, value: &str) -> String {
+    let source = number_name(from);
+    let target = number_name(to);
+    let converted = if source == target {
+        value.to_owned()
+    } else {
+        format!("{value}.to_{target}()")
+    };
+    let some = format!("Option<{target}>.Some({converted})");
+    if to.is_floating_point() || source == target {
+        return some;
+    }
+    let bits = scalar_width(tcx, to).unwrap();
+    let upper = 1i128 << (bits - to.is_signed() as u64);
+    let lower = if to.is_signed() { -upper } else { 0 };
+    let width = scalar_width(tcx, from).unwrap();
+    let guard = if from.is_floating_point() {
+        // Values truncate toward zero. When MIN - 1 isn't representable
+        // there is no representable fraction below MIN either. Both ordered
+        // comparisons must succeed so NaN is never converted to an integer.
+        let low = if width > bits || !to.is_signed() {
+            format!("{value} > {}.0{source}", lower - 1)
+        } else {
+            format!("{value} >= {lower}.0{source}")
+        };
+        format!("{low} && {value} < {upper}.0{source}")
+    } else {
+        let source_upper = 1i128 << (width - from.is_signed() as u64);
+        let mut tests = Vec::new();
+        if from.is_signed() && -source_upper < lower {
+            tests.push(format!("{value} >= {lower}{source}"));
+        }
+        if source_upper > upper {
+            tests.push(format!("{value} < {upper}{source}"));
+        }
+        if tests.is_empty() {
+            return some;
+        }
+        tests.join(" && ")
+    };
+    format!("if {guard} {{ {some} }} else {{ Option<{target}>.None }}")
+}
+
+// A nested channel already has a local trait witness for its constants.
+// Add only the conversions the body actually uses to that same witness.
+pub(crate) fn num_cast_impl<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    operation: &Operation<'tcx>,
+    channel: Ty<'tcx>,
+) -> Option<String> {
+    let (from, to) = match operation.name.as_str() {
+        "baNumCastToI32" => (channel, tcx.types.i32),
+        "baNumCastToF32" => (channel, tcx.types.f32),
+        "baNumCastFromI32" => (tcx.types.i32, channel),
+        "baNumCastFromF32" => (tcx.types.f32, channel),
+        _ => return None,
+    };
+    if !num_cast_method(tcx, operation.method) || !numeric(tcx, channel) {
+        return None;
+    }
+    let declaration = operation.declaration.replace("Self", &number_name(channel));
+    let body = convert(tcx, from, to, "arg0");
+    Some(format!("{declaration} {{ {body} }}"))
+}
+
+impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn num_cast(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        method: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        if args.len() != 2 || !num_cast_method(tcx, method) {
+            return None;
+        }
+        let to = args[0].as_type()?;
+        let from = args[1].as_type()?;
+        if self.check.expr_ty(value) != from || !self.check.expr_adjustments(value).is_empty() {
+            return None;
+        }
+        if numeric(tcx, from) && numeric(tcx, to) {
+            let local = self.unique_local(format!("baNumCast{}", e.hir_id.local_id.as_u32()));
+            return Some(self.expr(value).map(|arg| {
+                block(&[
+                    format!("let {local}: {} = {arg}", number_name(from)),
+                    convert(tcx, from, to, &local),
+                ])
+            }));
+        }
+
+        let (channel, name, input, output) = if to == tcx.types.i32 {
+            (from, "baNumCastToI32", "Self", "i32")
+        } else if to == tcx.types.f32 {
+            (from, "baNumCastToF32", "Self", "f32")
+        } else if from == tcx.types.i32 {
+            (to, "baNumCastFromI32", "i32", "Self")
+        } else if from == tcx.types.f32 {
+            (to, "baNumCastFromF32", "f32", "Self")
+        } else {
+            return None;
+        };
+        let f = &self.program.functions[&self.key];
+        let &(owner, ref parameter) = f.nested_constants.get(&channel)?;
+        // Never substitute a numeric cast for a user-defined conversion.
+        let implementations = self.program.types.all_trait_impls.get(&owner)?;
+        if implementations.is_empty()
+            || !trait_includes(tcx, owner, tcx.trait_of_assoc(method)?)
+            || implementations.iter().any(|&imp| {
+                !numeric(
+                    tcx,
+                    tcx.type_of(imp).instantiate_identity().skip_normalization(),
+                )
+            })
+            || tcx
+                .associated_items(owner)
+                .in_definition_order()
+                .any(|item| item.name().as_str() == name)
+        {
+            return Some(Err("unsupported channel conversion".into()));
+        }
+        let result = format!("Option<{output}>");
+        self.operations.push(Operation {
+            owner,
+            method,
+            name: name.into(),
+            declaration: format!("fn {name}(arg0: {input}) -> {result}"),
+            result,
+            arg_count: 1,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            concrete_witness: false,
+        });
+        let owner = trait_name(tcx, owner);
+        Some(
+            self.expr(value)
+                .map(|arg| format!("{owner}.{name}<{parameter}>({arg})")),
+        )
+    }
+}

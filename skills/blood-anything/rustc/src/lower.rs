@@ -3,6 +3,7 @@ mod constants;
 mod integer;
 mod iter;
 mod mir_inline;
+mod num_cast;
 mod text;
 mod thread_local;
 mod traits;
@@ -24,6 +25,7 @@ use rustc_span::sym;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 pub(crate) use constants::ConstantExpr;
+pub(crate) use num_cast::num_cast_impl;
 pub use traits::Operation;
 pub(crate) use traits::copied_callback;
 

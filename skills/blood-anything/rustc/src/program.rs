@@ -3104,7 +3104,7 @@ impl<'tcx> Program<'tcx> {
     }
 }
 
-fn scalar_width(tcx: TyCtxt<'_>, ty: ty::Ty<'_>) -> Option<u64> {
+pub(crate) fn scalar_width(tcx: TyCtxt<'_>, ty: ty::Ty<'_>) -> Option<u64> {
     match ty.kind() {
         ty::Bool | ty::Int(ty::IntTy::I8) | ty::Uint(ty::UintTy::U8) => Some(8),
         ty::Int(ty::IntTy::I16) | ty::Uint(ty::UintTy::U16) => Some(16),
@@ -4841,6 +4841,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
             let mut methods = Vec::new();
             for operation in operations.values() {
+                if let Some(method) = crate::lower::num_cast_impl(tcx, operation, implementor_ty) {
+                    methods.push(method);
+                    continue;
+                }
                 if operation.constant {
                     let mut dispatch_ty = implementor_ty;
                     let mut dispatch_imp = imp;

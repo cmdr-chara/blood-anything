@@ -2698,6 +2698,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        if let [value] = args
+            && matches!(fun.kind, E::Path(_))
+            && let Some(code) = self.num_cast(e, id, generic_args.skip_binder(), value)
+        {
+            return code;
+        }
         if let [receiver, index] = args
             && let Some(code) = self.vec_index_edit(e, id, receiver, index)?
         {
