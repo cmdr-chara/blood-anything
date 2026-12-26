@@ -1021,16 +1021,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
                 scalar(params.type_at(0))
             }
-            ty::Adt(def, params) if def.did().is_local() && !params.is_empty() => {
-                params.iter().all(|p| p.as_type().is_some_and(scalar))
-                    && self.program.types.is_copy(t)
-            }
-            ty::Adt(def, params) if def.did().is_local() && params.is_empty() => {
+            ty::Adt(def, params)
+                if def.did().is_local()
+                    && params.iter().all(|part| part.as_region().is_some()) =>
+            {
                 self.program.types.is_copy(t)
-                    || (snapshot == Some(t) && self.program.types.snapshot_cloneable_data(t))
+                    || self.program.types.snapshot_cloneable_data(t)
                     || (def.is_struct()
                         && def.non_enum_variant().fields.is_empty()
                         && !def.has_dtor(self.tcx))
+            }
+            ty::Adt(def, params) if def.did().is_local() && !params.is_empty() => {
+                params.iter().all(|p| p.as_type().is_some_and(scalar))
+                    && self.program.types.is_copy(t)
             }
             _ => scalar(t),
         };
@@ -1400,13 +1403,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             if !capture.place.projections.is_empty() {
                 return Err("unsupported closure capture".into());
             }
+            let capture_ty = self.check.instantiate(capture.place.base_ty);
             let supported = match capture.info.capture_kind {
                 ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable) => {
-                    self.program.types.cloneable_data(capture.place.base_ty)
+                    self.program.types.cloneable_data(capture_ty)
                 }
                 ty::UpvarCapture::ByRef(ty::BorrowKind::Mutable) => {
-                    (capture.place.base_ty.is_primitive() && !wide_int(capture.place.base_ty))
-                        || matches!(capture.place.base_ty.kind(), ty::Param(param)
+                    (capture_ty.is_primitive() && !wide_int(capture_ty))
+                        || matches!(capture_ty.kind(), ty::Param(param)
                             if self.program.functions[&self.key]
                                 .callables
                                 .contains_key(&param.index))
@@ -1420,11 +1424,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::UpvarCapture::ByValue => {
                     self.tcx.type_is_copy_modulo_regions(
                         ty::TypingEnv::post_analysis(self.tcx, self.id),
-                        capture.place.base_ty,
+                        capture_ty,
                     ) && self
                         .program
                         .types
-                        .snapshot_cloneable_data(capture.place.base_ty)
+                        .snapshot_cloneable_data(capture_ty)
                 }
                 _ => false,
             };
