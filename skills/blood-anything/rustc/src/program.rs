@@ -143,6 +143,9 @@ pub struct Function<'tcx> {
     // Concrete local trait witnesses required by generic instantiations in
     // this body. Validation waits until every candidate method body exists.
     pub concrete_witnesses: Vec<(DefId, Ty<'tcx>)>,
+    // rustc's track_caller context is explicit at the Blood boundary. This is
+    // the appended parameter carrying the caller location, when required.
+    pub caller_context: Option<usize>,
     pub output: String,
     pub loan_projection: Option<LoanProjection<'tcx>>,
     // Shared slice output tied to the sole shared input of the Rust
@@ -290,6 +293,12 @@ fn proven_shared_view_input<'tcx>(
         }
     }
     Some(*source)
+}
+
+pub fn track_caller(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.codegen_fn_attrs(id)
+        .flags
+        .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::TRACK_CALLER)
 }
 
 // Both the signature and the body need the same concrete Rust types, including
@@ -2813,6 +2822,24 @@ impl<'tcx> Function<'tcx> {
                 }
             }
             self.params.push((name, mapped));
+        }
+        if track_caller(tcx, id) {
+            let trait_impl = tcx.impl_of_assoc(id).is_some_and(|imp| {
+                matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true })
+            });
+            if tcx.trait_of_assoc(id).is_some() || trait_impl {
+                return Err("track_caller trait operation".into());
+            }
+            let mut used: HashSet<_> = self.params.iter().map(|(name, _)| name.clone()).collect();
+            for param in body.params {
+                if let PatKind::Binding(_, _, name, None) = param.pat.kind {
+                    used.insert(ident(name));
+                }
+            }
+            let name = unique_name("baCallerLocation".into(), &mut used);
+            types.panic_location_used.set(true);
+            self.caller_context = Some(self.params.len());
+            self.params.push((name, "BaLocation".into()));
         }
         let mut output = sig.output();
         if key.args.is_none() && let Some((result, value)) = static_object(types, body, output) {

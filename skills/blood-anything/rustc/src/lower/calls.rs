@@ -1713,6 +1713,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || !function.effects.mutable.is_empty()
                 || !function.effects.needs.is_empty()
                 || !function.effects.fails.is_empty()
+                || function.caller_context.is_some()
             {
                 return Err("unsupported function callback".into());
             }
@@ -2128,7 +2129,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &[&'tcx Expr<'tcx>],
         payload: Option<&str>,
     ) -> Code {
-        self.invoke_instantiated(key, args, payload, None, None)
+        self.invoke_instantiated(key, args, payload, None, None, None)
     }
 
     pub(super) fn invoke_instantiated(
@@ -2138,6 +2139,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         payload: Option<&str>,
         instantiation: Option<ty::GenericArgsRef<'tcx>>,
         bound_args: Option<&[&str]>,
+        caller_site: Option<rustc_span::Span>,
     ) -> Code {
         let key = self.array_view_key(key, args, instantiation)?;
         let Some(function) = self.program.functions.get(&key) else {
@@ -2941,6 +2943,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     generic_suffix = format!("<{}>", mapped.join(", "));
                 }
             }
+        }
+        if let Some(context) = function.caller_context {
+            let Some(site) = caller_site else {
+                return Err("indirect track_caller context".into());
+            };
+            values.push(self.caller_location(site)?);
+            debug_assert_eq!(function.params[context].1, "BaLocation");
         }
         let suffix = if function.effects.fails.is_empty() {
             ""
@@ -4169,7 +4178,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let (target, types) = self.resolved(id, generic_args.skip_binder());
             if target.is_local() {
                 let key = self.call_key(target, types)?;
-                let text = self.invoke_instantiated(key, &[receiver], None, Some(types), None)?;
+                let text = self.invoke_instantiated(key, &[receiver], None, Some(types), None, None)?;
                 return Ok(format!("{{ {buf}.push({text}) }}"));
             }
             let caller = &self.program.functions[&self.key];
@@ -5329,6 +5338,69 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.invoke_at(e, target, types, &args.iter().collect::<Vec<_>>())
     }
 
+    fn panic_location_caller(&self, id: DefId) -> bool {
+        let tcx = self.tcx;
+        if !track_caller(tcx, id) || tcx.trait_of_assoc(id).is_some() {
+            return false;
+        }
+        let Some(imp) = tcx.impl_of_assoc(id) else {
+            return false;
+        };
+        if matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true }) {
+            return false;
+        }
+        let owner = tcx.type_of(imp).instantiate_identity().skip_normalization();
+        if !owner
+            .ty_adt_def()
+            .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::PanicLocation))
+        {
+            return false;
+        }
+        let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+        if !sig.inputs().is_empty() {
+            return false;
+        }
+        sig.output()
+            .peel_refs()
+            .ty_adt_def()
+            .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::PanicLocation))
+    }
+
+    fn static_caller_location(&self, span: rustc_span::Span) -> Code {
+        // Mirror rustc_middle::mir::consts::TyCtxt::span_as_caller_location:
+        // use the outermost expansion cause, the macro remap scope, the
+        // 1-based line, and the displayed column plus one.
+        let topmost = span.ctxt().outer_expn().expansion_cause().unwrap_or(span);
+        let line = self
+            .tcx
+            .sess
+            .source_map()
+            .lookup_char_pos(topmost.lo());
+        let file = line
+            .file
+            .name
+            .display(rustc_span::RemapPathScopeComponents::MACRO)
+            .to_string_lossy();
+        let file = string_literal(&file)?;
+        Ok(format!(
+            "BaLocation {{ file: {file}, line: {}u32, column: {}u32 }}",
+            line.line as u32,
+            line.col_display as u32 + 1,
+        ))
+    }
+
+    fn caller_location(&mut self, span: rustc_span::Span) -> Code {
+        let function = &self.program.functions[&self.key];
+        if !self.in_closure
+            && let Some(index) = function.caller_context
+        {
+            // In a tracked body rustc forwards the current caller context to
+            // another tracked callee instead of rebasing it at this line.
+            return Ok(function.params[index].0.clone());
+        }
+        self.static_caller_location(span)
+    }
+
     fn invoke_at(
         &mut self,
         site: &'tcx Expr<'tcx>,
@@ -5336,6 +5408,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         types: ty::GenericArgsRef<'tcx>,
         args: &[&'tcx Expr<'tcx>],
     ) -> Code {
+        if args.is_empty() && self.panic_location_caller(target) {
+            return self.caller_location(site.span);
+        }
         let key = self.call_key(target, types)?;
         if self
             .program
@@ -5350,11 +5425,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("forwarding an unrelated formatter".into());
             }
             let buf = self.fmt_buffer().ok_or("missing formatter")?;
-            let text = self.invoke_instantiated(key, &[*value], None, Some(types), None)?;
+            let text = self.invoke_instantiated(key, &[*value], None, Some(types), None, None)?;
             return Ok(format!("{{ {buf}.push({text}) }}"));
         }
         let start = self.calls.len();
-        let code = self.invoke_instantiated(key, args, None, Some(types), None)?;
+        let code = self.invoke_instantiated(key, args, None, Some(types), None, Some(site.span))?;
         // A local array-view specialization may exist without a matching
         // fixed-array specialization. Only foreign calls need error bridging.
         if target.is_local() {
@@ -7773,7 +7848,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let value = self.unique_local(format!("baBoxMut{serial}"));
         let inner_ty = self.ty(inner)?;
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
-        let call = self.invoke_instantiated(key, &all, None, Some(types), Some(&[&value]))?;
+        let call = self.invoke_instantiated(key, &all, None, Some(types), Some(&[&value]), None)?;
         let scope = block(&[
             format!("let {value}: {inner_ty} = {place}.take()"),
             format!("defer {place}.set(move {value})"),
@@ -9864,6 +9939,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     &[receiver],
                     None,
                     Some(instance.args),
+                    None,
                     None,
                 );
             }
@@ -12035,6 +12111,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         None,
                         Some(ftypes),
                         None,
+                        None,
                     );
                 }
             }
@@ -12628,6 +12705,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             None,
             None,
             Some(&[&left_arg, &right_arg]),
+            None,
         )?;
         let setup = vec![
             format!("let {lk}: {key_ty} = ({left}).clone()"),

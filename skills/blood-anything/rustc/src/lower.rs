@@ -13,7 +13,7 @@ mod transparent;
 mod wide;
 mod wide_division;
 
-use crate::program::{Call, Effects, Key, Program, normalized_signature};
+use crate::program::{Call, Effects, Key, Program, normalized_signature, track_caller};
 use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
 use hir::intravisit;
 use hir::{
@@ -3388,7 +3388,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 return Err("fmt lower hex effect".into());
             }
         }
-        self.invoke_instantiated(key, &[arg], None, Some(instance.args), Some(&[value]))
+        self.invoke_instantiated(key, &[arg], None, Some(instance.args), Some(&[value]), None)
     }
 
     fn fmt_projected_radix(&mut self, ty: Ty<'tcx>, value: &str) -> Code {
@@ -5419,7 +5419,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         {
             return None;
         }
-        Some(self.invoke_instantiated(key, operands, None, None, Some(&[left, right])))
+        Some(self.invoke_instantiated(key, operands, None, None, Some(&[left, right]), None))
     }
 
     // Blood compares these representations by value. Check every leaf so that
@@ -7927,6 +7927,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             None,
             Some(types),
             None,
+            None,
         )?;
         let element = self.ty(self.check.expr_ty(cursor).peel_refs())?;
         Ok(Some((view, element)))
@@ -10426,6 +10427,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         &[x, index],
                         None,
                         Some(types),
+                        None,
                         None,
                     );
                 }

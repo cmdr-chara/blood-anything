@@ -1381,6 +1381,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         site_override: Option<ty::GenericArgsRef<'tcx>>,
     ) -> Code {
         let tcx = self.tcx;
+        if track_caller(tcx, method) {
+            // A dynamic trait operation has no statically proven caller
+            // context channel in the erased Blood witness ABI.
+            return Err("track_caller trait operation".into());
+        }
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
         // A default method no local impl overrides can usually call the
         // extracted free function directly. Copied-callback defaults instead
@@ -1417,7 +1422,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             let key = self.call_key(method, site)?;
             let start = self.calls.len();
-            let code = self.invoke_instantiated(key, args, None, Some(site), None)?;
+            let code = self.invoke_instantiated(key, args, None, Some(site), None, None)?;
             if !capture || (self.calls.len() == start && !code.ends_with('?')) {
                 return Ok(code);
             }
