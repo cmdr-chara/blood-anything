@@ -45,6 +45,37 @@ pub fn early(x: &mut dyn Counter, n: i32) -> i32 {
 """
 
 
+FLOATS = """
+pub trait Convert<T> { fn convert(self) -> T; }
+impl Convert<u32> for u32 { fn convert(self) -> u32 { self + 2 } }
+impl Convert<u32> for u64 { fn convert(self) -> u32 { self as u32 + 7 } }
+pub trait Value: Copy {
+    type Raw: Copy;
+    fn raw(self) -> Self::Raw;
+}
+trait Family: Value {
+    type Word: Copy;
+}
+impl Value for f32 {
+    type Raw = u32;
+    fn raw(self) -> u32 { self.to_bits() }
+}
+impl Value for f64 {
+    type Raw = u64;
+    fn raw(self) -> u64 { self.to_bits() }
+}
+impl Family for f32 { type Word = u32; }
+impl Family for f64 { type Word = u32; }
+
+pub struct Output<T> { pub value: T, pub code: u32 }
+pub fn classify<T: Family>(x: T, mask: u32) -> Output<T>
+where T::Raw: Convert<T::Word>, T::Word: Into<u32> {
+    let word: T::Word = x.raw().convert();
+    Output { value: x, code: word.into() ^ mask }
+}
+"""
+
+
 @unittest.skipUnless(
     shutil.which("blood") and shutil.which("rustup")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -107,3 +138,47 @@ test "dispatch {n}" {{
             report = json.loads((root / "port/translation.json").read_text())
             early = next(item for item in report["functions"] if item["name"] == "early")
             self.assertEqual(early["todo"], "mutable default dispatch expression")
+
+    def test_private_float_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = self.translate(root, FLOATS)
+            self.assertIn("impl BaTrait_Family<u32> for f32", code)
+            self.assertIn("impl BaTrait_Family<u32> for f64", code)
+            (root / "oracle.rs").write_text(FLOATS + """
+fn main() {
+    for bits in [0u32, 1, 0x3f800000, 0x80000000, 0x7fc00001] {
+        let a = classify(f32::from_bits(bits), 15);
+        let b = classify(f64::from_bits(bits as u64), 15);
+        println!("{} {} {}", bits, a.code, b.code);
+    }
+}
+""")
+            self.command("rustc", "+" + TOOLCHAIN, "oracle.rs", cwd=root)
+            expected = self.command(root / "oracle", cwd=root)
+            checks = "namespace baport\n"
+            for line in expected.splitlines():
+                bits, a, b = line.split()
+                checks += f"""
+test "private dispatch {bits}" {{
+    let a = classify<u32, u32, f32>(move f32.from_bits({bits}u32), 15u32)
+    let b = classify<u32, u64, f64>(move f64.from_bits({bits}u64), 15u32)
+    assert a.code == {a}u32 && a.value.to_bits() == {bits}u32
+    assert b.code == {b}u32 && b.value.to_bits() == {bits}u64
+}}
+"""
+            (root / "port/float_test.blood").write_text(checks)
+            self.assertIn("passed=5", self.command("blood", "test", cwd=root / "port"))
+
+    def test_open_or_incomplete_float_dispatch(self):
+        for source in (
+            FLOATS.replace("trait Family", "pub trait Family"),
+            FLOATS.replace("where T::Raw", "where T: Extra, T::Raw")
+            + "pub trait Extra {} impl Extra for f32 {}",
+            FLOATS.replace("self as u32 + 7", "std::process::id()"),
+        ):
+            with self.subTest(source=source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                code = self.translate(root, source)
+                self.assertNotIn("fn classify<", code)
+                self.assertNotIn("baDispatch_classify", code)
