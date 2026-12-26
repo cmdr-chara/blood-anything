@@ -565,8 +565,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         }) {
             return Ok(None);
         }
-        match op {
-            "count" | "next" | "next_back" | "last" | "nth" | "nth_back" => (),
+        let iter = match op {
+            "count" | "next" | "next_back" | "last" | "nth" | "nth_back" => iter,
             "collect" if self.shared_text_vec(self.check.expr_ty(e)) => {
                 if let E::Path(ref path) = iter.kind
                     && let Res::Local(key) = self.check.qpath_res(path, iter.hir_id)
@@ -574,9 +574,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 {
                     return Ok(Some(self.local_name(key)));
                 }
+                iter
+            }
+            "collect" if let Some(source) = self.text_copy_source(iter, self.check.expr_ty(e)) => {
+                source
             }
             _ => return Ok(None),
-        }
+        };
         let (source, receiver, split_args) = match iter.kind {
             E::MethodCall(_, receiver, args, _)
                 if let Some(id) = self.check.type_dependent_def_id(iter.hir_id) =>

@@ -214,6 +214,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&locals))
     }
 
+    // The split helpers already materialize owned strings. Only elide a
+    // map that copies text and whose collect target is exactly Vec<String>.
+    pub(super) fn text_copy_source(
+        &self,
+        iter: &'tcx Expr<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Option<&'tcx Expr<'tcx>> {
+        if let ty::Adt(def, params) = output.kind()
+            && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+            && params.type_at(0).ty_adt_def().is_some_and(|item| {
+                self.tcx.is_lang_item(item.did(), crate::LangItem::String)
+            })
+            && let E::MethodCall(_, source, [f], _) = iter.kind
+            && self.iterator_method(iter, "map")
+            && matches!(self.text_callback(f), Some(TextCallback::Copy))
+        {
+            return Some(source);
+        }
+        None
+    }
+
     // A block producing a function item can have setup effects even
     // though its type is the same as the bare function path.
     fn text_callback(&self, expr: &Expr<'tcx>) -> Option<TextCallback> {

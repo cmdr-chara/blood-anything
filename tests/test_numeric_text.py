@@ -127,3 +127,34 @@ test "parse errors and signed zero" {
     assert (try convert("x")).is_err() && (try convert("1.25")).ok().unwrap_or(0.0) == 1.25
 }
 """, ["narrow", "error"])
+
+    def test_split_to_owned_text(self):
+        self.translate(r"""
+pub fn parts(s: &str, sep: char) -> Vec<String> {
+    s.split(sep).map(str::to_string).collect()
+}
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 6 {
+        0 => "", 1 => "a,,", 2 => ",a,b,,c", 3 => "é,𐀀", 4 => "𐀀𐀀", _ => "\0"
+    };
+    let sep = if x % 2 == 0 { '𐀀' } else { ',' };
+    let v = parts(s, sep);
+    let mut w: Vec<String> = s.rsplitn(3, sep).map(String::from).collect();
+    while w.last().is_some_and(|p| p.is_empty()) { w.pop(); }
+    (v.len() + v[0].len() * 16 + w.len() * 256) as u64
+}
+pub fn effect(s: &str) -> Vec<String> {
+    let mut n = 0;
+    s.split(',').map({ n += 1; str::to_owned }).collect()
+}
+pub fn transformed(s: &str) -> Vec<String> {
+    s.split(',').map(|p| p.replace("a", "b")).collect()
+}
+""", """
+test "owned split keeps empty segments" {
+    let v = parts(",a,,", 44)
+    assert v.len() == 4 && v[0] == "" && v[1] == "a" && v[2] == "" && v[3] == ""
+    assert parts("", 44).len() == 1
+    assert transformed("a,c")[0] == "b"
+}
+""", ["effect"])
