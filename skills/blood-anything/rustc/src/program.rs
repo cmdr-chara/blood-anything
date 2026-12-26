@@ -811,15 +811,17 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 {
                     self.record(self_ty, tr);
                 }
-                if let Res::Def(DefKind::AssocConst, id) = self.check.qpath_res(path, expr.hir_id)
-                    && let Some(tr) = self.tcx.trait_of_assoc(id)
-                    && let Some(self_ty) = self
-                        .check
-                        .node_args(expr.hir_id)
-                        .iter()
-                        .find_map(|arg| arg.as_type())
-                {
-                    self.record(self_ty, tr);
+                if let Res::Def(DefKind::AssocConst, id) = self.check.qpath_res(path, expr.hir_id) {
+                    let args = self.check.node_args(expr.hir_id);
+                    if let Some(tr) = self.tcx.trait_of_assoc(id) {
+                        if let Some(self_ty) = args.iter().find_map(|arg| arg.as_type()) {
+                            self.record(self_ty, tr);
+                        }
+                    } else if args.has_non_region_param()
+                        && let Ok(value) = crate::lower::ConstantExpr::new(self.tcx, id, args)
+                    {
+                        value.visit_bounds(&mut |ty, tr| self.record(ty, tr));
+                    }
                 }
             }
             _ => (),
