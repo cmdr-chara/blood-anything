@@ -13,7 +13,7 @@ mod transparent;
 mod wide;
 mod wide_division;
 
-use crate::program::{Call, Effects, Key, Program, normalized_signature};
+use crate::program::{Call, Effects, Key, Program, builtin_derived_impl, normalized_signature};
 use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
 use hir::intravisit;
 use hir::{
@@ -5463,7 +5463,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         let Some(imp) = tcx.impl_of_assoc(target) else {
             return Ok(None);
         };
-        if tcx.is_automatically_derived(imp) {
+        let trait_impl = tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization()
+            .def_id;
+        if tcx.is_lang_item(trait_impl, crate::LangItem::PartialEq)
+            && builtin_derived_impl(tcx, imp, trait_impl, sym::PartialEq)
+        {
             return Ok(None);
         }
         let Some(clone_method) = tcx.lang_items().clone_fn() else {
@@ -9100,6 +9107,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let lhs = self.slice_operand(x)?;
                     let rhs = self.slice_operand(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
+                }
+                // A handwritten ne is not necessarily !eq. Dispatch it before
+                // structural equality would negate the eq-shaped comparison.
+                if equality
+                    && op.node.as_str() == "!="
+                    && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
+                    && let Some((key, negate)) =
+                        self.local_equality(id, left, self.check.expr_ty(y), true)
+                    && !negate
+                {
+                    return self.invoke(key, &[x, y], None);
                 }
                 // Compare both operands exactly once and in source order.
                 // Only use structural equality when every field supports it.

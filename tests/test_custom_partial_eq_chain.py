@@ -56,6 +56,8 @@ class CustomPartialEqChain(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
+            generated = (port / "port.blood").read_text()
+            self.assertRegex(generated, r"while \w+ && \w+ < \w+\.len\(\)")
             self.assertIsNone(items["compare"]["todo"])
             self.assertIsNone(items["numbers"]["todo"])
             derived = {item["name"]: item for item in report["derived"]}
@@ -116,6 +118,100 @@ fn main() {
                 subprocess.check_output([binary], text=True),
                 "true\ntrue\nfalse\ntrue\ntrue\nfalse\nfalse\ntrue false\n",
             )
+
+    def test_false_automatically_derived_nested_custom_ne_and_short_circuit_shape(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.rs"
+            source.write_text(r"""
+#[derive(Clone)]
+pub struct Inner { pub value: u64 }
+#[automatically_derived]
+impl PartialEq for Inner {
+    fn eq(&self, other: &Self) -> bool { self.value % 2 == other.value % 2 }
+    fn ne(&self, other: &Self) -> bool { self.value / 2 != other.value / 2 }
+}
+impl Eq for Inner {}
+#[derive(Clone, PartialEq, Eq)]
+pub struct Outer { pub inner: Inner, pub tail: u64 }
+pub fn nested(left: &Outer, right: &Outer) -> bool { left == right }
+pub fn inner_eq(left: &Inner, right: &Inner) -> bool { left == right }
+pub fn inner_ne(left: &Inner, right: &Inner) -> bool { left != right }
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            for name in ["nested", "inner_eq", "inner_ne"]:
+                self.assertIsNone(items[name]["todo"], name)
+            support = {item["name"]: item for item in report["derived"]}
+            self.assertIsNone(support["Inner_eq"]["todo"])
+            self.assertIsNone(support["Inner_ne"]["todo"])
+            generated = (port / "port.blood").read_text()
+            self.assertIn("Inner_ne(left, right)", generated)
+            self.assertIn("Inner_eq(((baEqL", generated)
+
+            (port / "direct_test.blood").write_text(r"""namespace baport
+
+test "fake derived handwritten equality and custom ne" {
+    assert nested(Outer { inner: Inner { value: 1u64 }, tail: 4u64 }, Outer { inner: Inner { value: 3u64 }, tail: 4u64 })
+    assert !nested(Outer { inner: Inner { value: 1u64 }, tail: 4u64 }, Outer { inner: Inner { value: 2u64 }, tail: 4u64 })
+    assert inner_eq(Inner { value: 1u64 }, Inner { value: 3u64 })
+    assert inner_ne(Inner { value: 0u64 }, Inner { value: 2u64 })
+    assert !inner_ne(Inner { value: 0u64 }, Inner { value: 1u64 })
+    assert inner_ne(Inner { value: 1u64 }, Inner { value: 2u64 })
+}
+""")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            runtime = subprocess.run(
+                ["blood", "--db", str(root / "test-db"), "test", "--engine", "native", "direct_test.blood"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
+            self.assertIn("passed=1", runtime.stdout + runtime.stderr)
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + r"""
+fn main() {
+    let one = Inner { value: 1 };
+    let two = Inner { value: 2 };
+    let three = Inner { value: 3 };
+    println!("{} {}", inner_eq(&one, &three), inner_eq(&one, &two));
+    println!("{} {} {}", inner_ne(&Inner { value: 0 }, &two), inner_ne(&Inner { value: 0 }, &one), inner_ne(&one, &two));
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
+            self.assertEqual(subprocess.check_output([binary], text=True), "true false\ntrue false true\n")
+
+    def test_panicking_custom_equality_stays_unsupported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.rs"
+            source.write_text(r"""
+#[derive(Clone)]
+pub struct PanicEq { pub value: u64 }
+impl PartialEq for PanicEq {
+    fn eq(&self, other: &Self) -> bool {
+        assert!(self.value < 10 && other.value < 10);
+        self.value == other.value
+    }
+}
+impl Eq for PanicEq {}
+#[derive(Clone, PartialEq, Eq)]
+pub enum Rec { Item(PanicEq), List(Vec<Rec>) }
+pub fn compare(left: &Rec, right: &Rec) -> bool { left == right }
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertEqual(items["compare"]["todo"], "blocked by Rec_eq_derived")
+            derived = {item["name"]: item for item in report["derived"]}
+            self.assertEqual(derived["Rec_eq_derived"]["todo"], "call to std::intrinsics::unreachable")
 
     def test_effectful_clone_and_drop_elements_stay_unsupported(self):
         with tempfile.TemporaryDirectory() as temporary:

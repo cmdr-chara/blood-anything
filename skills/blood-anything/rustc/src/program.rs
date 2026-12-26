@@ -37,6 +37,31 @@ impl Key<'_> {
     }
 }
 
+// #[automatically_derived] is only an attribute and can be written by hand.
+// Treat an impl as a standard derive expansion only when rustc hygiene proves
+// that the impl came from the derive macro for the very trait being examined.
+pub(crate) fn builtin_derived_impl(
+    tcx: TyCtxt<'_>,
+    implementation: DefId,
+    trait_id: DefId,
+    macro_name: rustc_span::Symbol,
+) -> bool {
+    if !tcx.is_automatically_derived(implementation) {
+        return false;
+    }
+    let expansion = tcx
+        .def_span(implementation)
+        .ctxt()
+        .outer_expn_data();
+    matches!(
+        expansion.kind,
+        rustc_span::hygiene::ExpnKind::Macro(
+            rustc_span::hygiene::MacroKind::Derive,
+            macro_name
+        )
+    ) && expansion.macro_def_id.is_some_and(|mac| mac.krate == trait_id.krate)
+}
+
 pub struct Call<'tcx> {
     pub target: Key<'tcx>,
     pub handles_error: bool,
@@ -5109,8 +5134,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 });
             let debug_impl = trait_impl
                 .is_some_and(|tr| tcx.is_diagnostic_item(rustc_span::sym::Debug, tr));
-            let derived_eq_impl = tcx.is_automatically_derived(imp)
-                && trait_impl.is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::PartialEq));
+            let derived_eq_impl = trait_impl
+                .filter(|tr| tcx.is_lang_item(*tr, crate::LangItem::PartialEq))
+                .is_some_and(|tr| builtin_derived_impl(tcx, imp, tr, rustc_span::sym::PartialEq));
             if debug_impl {
                 format!("{stem}_debug")
             } else if derived_eq_impl {
