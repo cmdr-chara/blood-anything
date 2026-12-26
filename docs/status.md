@@ -279,13 +279,11 @@ name = "ba-generics"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
-pz-anim = { path = "$pz_crates/pz-anim" }
-pz-model = { path = "$pz_crates/pz-model" }
 itoa = { path = "$PWD/../clones/itoa" }
 ryu = { path = "$PWD/../clones/ryu" }
 itertools = { path = "$PWD/../clones/itertools" }
 imageproc = { path = "$PWD/../clones/imageproc" }
-image = { path = "$PWD/../clones/image", default-features = false, features = ["hdr", "pnm", "tga"] }
+image = { path = "$PWD/../clones/image", default-features = false, features = ["hdr", "png", "pnm", "tga"] }
 the_algorithms_rust = { path = "$PWD/../clones/Rust" }
 libm = { path = "$PWD/../clones/libm/libm", features = ["unstable-public-internals"] }
 log = { path = "$PWD/../clones/log" }
