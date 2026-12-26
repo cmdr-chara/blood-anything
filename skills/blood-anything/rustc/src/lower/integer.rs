@@ -102,6 +102,112 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // A primitive integer `TryFrom` conversion consumed only by a refutable
+    // `Ok`/`Err` test can use a unit stand-in for the error payload. Coherence
+    // fixes the primitive conversion semantics, and the caller-side pattern
+    // proof shows that the real error value cannot be observed or escape.
+    pub(super) fn integer_try_from_unobserved(
+        &mut self,
+        conversion: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let mut value = None;
+        if let E::Call(fun, [input]) = conversion.kind
+            && let ty::FnDef(callee, _) = *self.check.expr_ty(fun).kind()
+            && self
+                .tcx
+                .trait_of_assoc(callee)
+                .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::TryFrom, tr))
+        {
+            value = Some(input);
+        }
+        if let E::MethodCall(_, input, [], _) = conversion.kind
+            && self
+                .check
+                .type_dependent_def_id(conversion.hir_id)
+                .and_then(|callee| self.tcx.trait_of_assoc(callee))
+                .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::TryInto, tr))
+        {
+            value = Some(input);
+        }
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        let Some((dest, _)) = result_parts(self.tcx, self.check.expr_ty(conversion)) else {
+            return Ok(None);
+        };
+        let source = self.check.expr_ty(value);
+        if !source.is_integral() || !dest.is_integral() {
+            return Ok(None);
+        }
+        let constructor = |pat: &'tcx Pat<'tcx>| {
+            let PatKind::TupleStruct(path, parts, dots) = pat.kind else {
+                return false;
+            };
+            if dots.as_opt_usize().is_some() || parts.len() != 1 {
+                return false;
+            }
+            let Some(ctor) = self.check.qpath_res(&path, pat.hir_id).opt_def_id() else {
+                return false;
+            };
+            let parent = self.tcx.parent(ctor);
+            if self.tcx.is_lang_item(parent, crate::LangItem::ResultOk) {
+                true
+            } else {
+                self.tcx.is_lang_item(parent, crate::LangItem::ResultErr)
+                    && matches!(parts[0].kind, PatKind::Wild)
+            }
+        };
+        let unobserved = match pat.kind {
+            PatKind::Wild => true,
+            PatKind::Or(parts) => parts.iter().all(|part| constructor(part)),
+            _ => constructor(pat),
+        };
+        if !unobserved {
+            return Ok(None);
+        }
+        let target = self.ty(dest)?;
+        let (mut lines, fits, converted) = if wide_int(source) || wide_int(dest) {
+            self.wide_conversion_parts(value, dest)?
+        } else {
+            let source_name = self.ty(source)?;
+            let bounds = |ty: Ty<'tcx>| {
+                let (size, signed) = ty.int_size_and_signed(self.tcx);
+                if signed {
+                    (size.signed_int_min(), size.signed_int_max())
+                } else {
+                    (0, size.unsigned_int_max() as i128)
+                }
+            };
+            let (min, max) = bounds(source);
+            let (lower, upper) = bounds(dest);
+            let temp = self.unique_local(format!("baConvertCond{}", value.hir_id.local_id.as_u32()));
+            let mut checks = Vec::new();
+            if min < lower {
+                checks.push(format!("{temp} >= {lower}"));
+            }
+            if max > upper {
+                checks.push(format!("{temp} <= {upper}"));
+            }
+            let fits = if checks.is_empty() {
+                "true".to_owned()
+            } else {
+                checks.join(" && ")
+            };
+            let converted = if target == source_name {
+                temp.clone()
+            } else {
+                format!("{temp}.to_{target}()")
+            };
+            (vec![format!("let {temp}: {source_name} = {}", self.expr(value)?)], fits, converted)
+        };
+        let result = format!("std.Result<{target}, ()>");
+        lines.push(format!(
+            "if {fits} {{ {result}.Ok({converted}) }} else {{ {result}.Err(()) }}"
+        ));
+        Ok(Some(block(&lines)))
+    }
+
     // `try_from`/`try_into` feeding `.ok()` drops the error entirely, so the
     // conversion can lower straight to an Option: no error representation is
     // ever materialized. The input is evaluated exactly once, before the

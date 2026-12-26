@@ -9215,7 +9215,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if let E::Let(local) = cond.kind
                     && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() =>
             {
-                let subject = self.capture_result(local.init)?;
+                let subject = if let Some(subject) =
+                    self.integer_try_from_unobserved(local.init, local.pat)?
+                {
+                    subject
+                } else {
+                    self.capture_result(local.init)?
+                };
                 let pattern = self.arm_pattern(local.pat)?;
                 let implicit = self.take_pattern_guards();
                 let pattern = if implicit.is_empty() {
@@ -9348,7 +9354,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if let E::Let(local) = cond.kind
                     && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some()
                 {
-                    let subject = self.capture_result(local.init)?;
+                    let subject = if let Some(subject) =
+                        self.integer_try_from_unobserved(local.init, local.pat)?
+                    {
+                        subject
+                    } else {
+                        self.capture_result(local.init)?
+                    };
                     let pattern = self.arm_pattern(local.pat)?;
                     let implicit = self.take_pattern_guards();
                     let pattern = if implicit.is_empty() {

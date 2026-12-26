@@ -76,6 +76,69 @@ pub fn value_result_condition(n: u32) -> u32 {
     }
 }
 
+pub fn unsigned_try_from(n: u32) -> u32 {
+    if let Ok(value) = u16::try_from(n) {
+        value as u32 + 3
+    } else {
+        0
+    }
+}
+
+pub fn signed_try_from(n: u32) -> u32 {
+    let input = (n % 600) as i32 - 300;
+    if let Ok(value) = u8::try_from(input) {
+        value as u32 + 5
+    } else {
+        1
+    }
+}
+
+pub fn unsigned_wide_try_from(n: u64) -> u64 {
+    let input = match n % 4 {
+        0 => n as u128,
+        1 => u64::MAX as u128,
+        2 => u64::MAX as u128 + 1u128,
+        _ => u64::MAX as u128 + n as u128,
+    };
+    if let Ok(value) = u64::try_from(input) {
+        if value == u64::MAX { value } else { value + 1 }
+    } else {
+        0
+    }
+}
+
+pub fn signed_wide_try_from(n: u64) -> u64 {
+    let input = match n % 5 {
+        0 => n as i128,
+        1 => (-1i64) as i128,
+        2 => i64::MIN as i128,
+        3 => 340282366920938463454151235394913435647u128 as i128,
+        _ => 9223372036854775808i128,
+    };
+    if let Ok(value) = i64::try_from(input) {
+        if value < 0 { 1000 + value.unsigned_abs() } else { value as u64 }
+    } else {
+        777
+    }
+}
+
+pub fn signed_wide_to_unsigned(n: u64) -> u64 {
+    let input = if n % 2 == 0 { n as i128 } else { (-1i64) as i128 };
+    if let Ok(value) = u64::try_from(input) { value + 2 } else { 9 }
+}
+
+pub fn error_wildcard_conversion(n: u32) -> u32 {
+    if let Err(_) = u8::try_from(n) { 11 } else { 12 }
+}
+
+pub fn error_payload_conversion(n: u32) -> u32 {
+    if let Err(error) = u8::try_from(n) {
+        error.to_string().len() as u32
+    } else {
+        0
+    }
+}
+
 pub fn wildcard_condition(n: u32) -> u32 {
     let fail = n % 2;
     if let Ok(_) = fail_or_value(n, fail) { 4 } else { 5 }
@@ -84,7 +147,7 @@ pub fn wildcard_condition(n: u32) -> u32 {
             port = root / "port"
             subprocess.run([*CLI, source, port, "--verify"], check=True)
             report = json.loads((port / "translation.json").read_text())
-            self.assertEqual(report["verified_samples"], 160)
+            self.assertEqual(report["verified_samples"], 352)
             items = {item["name"]: item for item in report["functions"]}
             for name in [
                 "conditional",
@@ -92,8 +155,15 @@ pub fn wildcard_condition(n: u32) -> u32 {
                 "nested_loop",
                 "value_result_condition",
                 "wildcard_condition",
+                "unsigned_try_from",
+                "signed_try_from",
+                "unsigned_wide_try_from",
+                "signed_wide_try_from",
+                "signed_wide_to_unsigned",
+                "error_wildcard_conversion",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
+            self.assertTrue(items["error_payload_conversion"]["todo"])
 
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
@@ -117,6 +187,25 @@ test "conditional result literals" {
     assert value_result_condition(1) == 30
     assert wildcard_condition(0) == 4
     assert wildcard_condition(1) == 5
+    assert unsigned_try_from(0) == 3
+    assert unsigned_try_from(65535) == 65538
+    assert unsigned_try_from(65536) == 0
+    assert signed_try_from(300) == 5
+    assert signed_try_from(0) == 1
+    assert signed_try_from(555) == 260
+    assert error_wildcard_conversion(255) == 12
+    assert error_wildcard_conversion(256) == 11
+    assert unsigned_wide_try_from(0) == 1
+    assert unsigned_wide_try_from(1) == 18446744073709551615
+    assert unsigned_wide_try_from(2) == 0
+    assert unsigned_wide_try_from(3) == 0
+    assert signed_wide_try_from(0) == 0
+    assert signed_wide_try_from(1) == 1001
+    assert signed_wide_try_from(2) == 9223372036854776808
+    assert signed_wide_try_from(3) == 777
+    assert signed_wide_try_from(4) == 777
+    assert signed_wide_to_unsigned(2) == 4
+    assert signed_wide_to_unsigned(3) == 9
 }
 """)
             runtime = subprocess.run(
