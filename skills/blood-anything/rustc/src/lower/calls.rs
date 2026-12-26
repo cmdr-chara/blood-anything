@@ -755,15 +755,126 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.resolved(id, self.check.node_args(site)).0
     }
 
+    // Type-match the self type of a trait impl, collecting the impl's type
+    // parameters. This is a conservative one-way match: every impl parameter
+    // must be determined by the actual type and all other structure must be
+    // identical.
+    fn match_impl_type(
+        pattern: Ty<'tcx>,
+        actual: Ty<'tcx>,
+        map: &mut HashMap<u32, Ty<'tcx>>,
+    ) -> bool {
+        match (pattern.kind(), actual.kind()) {
+            (ty::Param(param), _) => match map.entry(param.index) {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    entry.insert(actual);
+                    true
+                }
+                std::collections::hash_map::Entry::Occupied(entry) => *entry.get() == actual,
+            },
+            (ty::Adt(def, pargs), ty::Adt(actual_def, aargs)) => {
+                def == actual_def
+                    && pargs.len() == aargs.len()
+                    && pargs.iter().zip(aargs.iter()).all(|(p, a)| match (p.as_type(), a.as_type()) {
+                        (Some(p), Some(a)) => Self::match_impl_type(p, a, map),
+                        (None, None) => p == a,
+                        _ => false,
+                    })
+            }
+            (ty::Ref(_, pin, pm), ty::Ref(_, ain, am)) => {
+                pm == am && Self::match_impl_type(*pin, *ain, map)
+            }
+            (ty::Array(pin, pc), ty::Array(ain, ac)) => {
+                pc == ac && Self::match_impl_type(*pin, *ain, map)
+            }
+            (ty::Slice(pin), ty::Slice(ain)) => Self::match_impl_type(*pin, *ain, map),
+            (ty::Tuple(pin), ty::Tuple(ain)) => {
+                pin.len() == ain.len()
+                    && pin.iter().zip(ain.iter()).all(|(p, a)| Self::match_impl_type(p, a, map))
+            }
+            _ => pattern == actual,
+        }
+    }
+
+    // A dependency trait implemented for a dependency type is closed by the
+    // orphan rule: downstream crates cannot add another impl for that pair.
+    // Typechecking sometimes selects a redundant caller where-clause instead
+    // of the unique real impl (notably when the clause also fixes an
+    // associated type). In that closed case, resolve the coherent impl after
+    // proving the trait obligation in the caller environment.
+    fn external_coherent_impl_method(
+        &self,
+        tr: DefId,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Option<(DefId, ty::GenericArgsRef<'tcx>)> {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        if tr.is_local() || args.is_empty() {
+            return None;
+        }
+        let actual = args.type_at(0);
+        let implementor = actual.ty_adt_def()?;
+        if implementor.did().is_local() {
+            return None;
+        }
+        let infcx = self.tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let obligation = Obligation::new(
+            self.tcx,
+            ObligationCause::dummy(),
+            self.tcx.param_env(self.id),
+            ty::TraitRef::from_assoc(self.tcx, tr, args),
+        );
+        if !infcx.predicate_must_hold_modulo_regions(&obligation) {
+            return None;
+        }
+        let mut found = Vec::new();
+        for imp in self.tcx.all_impls(tr) {
+            let imp_trait = self.tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization();
+            let imp_generics = self.tcx.generics_of(imp);
+            if imp_generics
+                .own_params
+                .iter()
+                .any(|param| !matches!(param.kind, ty::GenericParamDefKind::Type { .. }))
+            {
+                continue;
+            }
+            let mut map = HashMap::new();
+            if Self::match_impl_type(imp_trait.self_ty(), actual, &mut map) {
+                found.push((imp, map));
+            }
+        }
+        if found.len() != 1 {
+            return None;
+        }
+        let (imp, map) = found.pop()?;
+        let target = *self.tcx.impl_item_implementor_ids(imp).get(&id)?;
+        let imp_count = self.tcx.generics_of(imp).count();
+        if self.tcx.generics_of(target).count() != imp_count {
+            return None;
+        }
+        let mut instantiation = Vec::new();
+        for index in 0..imp_count as u32 {
+            instantiation.push((*map.get(&index)?).into());
+        }
+        Some((target, self.tcx.mk_args(&instantiation)))
+    }
+
     pub(super) fn resolved(
         &self,
         id: DefId,
         args: ty::GenericArgsRef<'tcx>,
     ) -> (DefId, ty::GenericArgsRef<'tcx>) {
-        if self.tcx.trait_of_assoc(id).is_some() {
+        if let Some(tr) = self.tcx.trait_of_assoc(id) {
             let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
             if let Ok(Some(instance)) = ty::Instance::try_resolve(self.tcx, env, id, args) {
                 return (instance.def_id(), instance.args);
+            }
+            if let Some(resolved) = self.external_coherent_impl_method(tr, id, args) {
+                return resolved;
             }
         }
         (id, args)
@@ -1833,6 +1944,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 if !concrete_external {
                     continue;
+                }
+                // Orphan impls can implement a local trait for a dependency
+                // type. The emitter only supports an already concrete impl;
+                // it cannot specialize a generic orphan impl at each use yet,
+                // so reject that call instead of emitting an unimplemented
+                // witness requirement.
+                if owner.is_local()
+                    && !local
+                    && !self.program.concrete_local_witness(owner, actual)
+                {
+                    return Err("local trait witness".into());
                 }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
                     // Both String and &str map to Blood str. Only accept the

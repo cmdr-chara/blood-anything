@@ -1,0 +1,85 @@
+namespace baport
+
+impl BaTrait_image_Primitive for u32 { }
+impl BaTrait_num_Bounded for u32 { }
+impl BaTrait_num_Num<()> for u32 { }
+impl BaTrait_num_NumCast for u32 { }
+impl BaTrait_num_One for u32 { }
+impl BaTrait_rand_distr_num_traits_NumOps for u32 { }
+impl BaTrait_num_Zero for u32 {
+    fn zero() -> u32 { 0 }
+}
+impl BaTrait_num_ToPrimitive for u32 {
+    fn to_f64(arg0: Self) -> Option<f64> { Option<f64>.Some(arg0.to_f64()) }
+    fn to_i16(arg0: Self) -> Option<i16> {
+        if arg0 <= 32767 { Option<i16>.Some(arg0.to_i16()) } else { Option<i16>.None }
+    }
+    fn to_i32(arg0: Self) -> Option<i32> {
+        if arg0 <= 2147483647 { Option<i32>.Some(arg0.to_i32()) } else { Option<i32>.None }
+    }
+}
+
+impl BaTrait_image_Pixel<u32> for Ext_image__Luma<u32> {
+    fn CHANNEL_COUNT() -> u8 { 1u8 }
+    fn from_slice(data: [u32]) -> Self {
+        Ext_image__Luma<u32> { field0: [data[0]] }
+    }
+}
+
+impl BaTrait_std_clone_Clone for Ext_image__Luma<u32> {
+    fn clone_op(arg0: Self) -> Self { arg0 }
+}
+
+impl BaTrait_std_cmp_PartialEq for Ext_image__Luma<u32> {
+    fn eq(arg0: Self, arg1: Self) -> bool { arg0.field0 == arg1.field0 }
+}
+
+impl BaTrait_integral_image_ArrayData<[u32; 1]> for Ext_image__Luma<u32> {
+    fn add(move arg0: [u32; 1], move arg1: [u32; 1]) -> [u32; 1] {
+        image__Luma_T__add<u32>(move arg0, move arg1)
+    }
+    fn data(arg0: Self) -> [u32; 1] { image__Luma_T__data<(), u32>(arg0) }
+    fn sub(move arg0: [u32; 1], move arg1: [u32; 1]) -> [u32; 1] {
+        image__Luma_T__sub<u32>(move arg0, move arg1)
+    }
+}
+
+fn luma_image(width: u32, height: u32, move data: Vec<u32>) -> Ext_image__ImageBuffer<Ext_image__Luma<u32>, Vec<u32>> {
+    Ext_image__ImageBuffer<Ext_image__Luma<u32>, Vec<u32>> {
+        width: width,
+        height: height,
+        _phantom: (),
+        color: Ext_image__metadata__cicp__CicpRgb {
+            primaries: .SRgb,
+            transfer: .SRgb,
+            luminance: .Constant,
+        },
+        data: data,
+    }
+}
+
+test "image mir array data" {
+    assert image__Luma_T__data<(), u32>(Ext_image__Luma<u32> { field0: [9] }) == [9]
+    assert image__Rgb_T__data<u32>(Ext_image__Rgb<u32> { field0: [1, 2, 3] }) == [1, 2, 3]
+    assert image__Rgba_T__data<u32>(Ext_image__Rgba<u32> { field0: [1, 2, 3, 4] }) == [1, 2, 3, 4]
+}
+
+test "image mir pixels and integral sums" {
+    let image = luma_image(2, 1, move [1, 4])
+    assert inside<u32, Ext_image__Luma<u32>>(image, 0, 0, Ext_image__Luma<u32> { field0: [1] })
+    assert !inside<u32, Ext_image__Luma<u32>>(image, 1, 0, Ext_image__Luma<u32> { field0: [1] })
+    assert !inside<u32, Ext_image__Luma<u32>>(image, -1, 0, Ext_image__Luma<u32> { field0: [1] })
+
+    let border_replicate = Border<Ext_image__Luma<u32>>.Replicate
+    assert image__ImageBuffer_P__std__vec__Vec__P_as_image__Pixel___Subpixel___get_pixel_or_extend<u32, Ext_image__Luma<u32>>(image, -4, 0, move border_replicate).field0 == [1]
+    let border_wrap = Border<Ext_image__Luma<u32>>.Wrap
+    assert image__ImageBuffer_P__std__vec__Vec__P_as_image__Pixel___Subpixel___get_pixel_or_extend<u32, Ext_image__Luma<u32>>(image, 3, 0, move border_wrap).field0 == [4]
+
+    let integral = luma_image(3, 3, move [
+        0, 0, 0,
+        0, 1, 5,
+        0, 8, 22,
+    ])
+    assert sum_image_pixels<[u32; 1], u32, Ext_image__Luma<u32>>(integral, 0, 0, 1, 1) == [22]
+    assert sum_image_pixels<[u32; 1], u32, Ext_image__Luma<u32>>(integral, 1, 1, 1, 1) == [10]
+}

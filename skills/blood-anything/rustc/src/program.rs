@@ -877,6 +877,28 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
                 }
             }
         }
+        // External bodies have no local HIR scan from which the fixed point
+        // can learn their operation requirements. Their caller-visible trait
+        // contract is still part of the call edge: when the caller forwards
+        // the same type parameter, the witness requirement is exact rather
+        // than an approximation of the body shape.
+        if !target.is_local() {
+            for clause in self.tcx.param_env(target).caller_bounds() {
+                let Some(bound) = clause.as_trait_clause() else {
+                    continue;
+                };
+                let tr = bound.skip_binder();
+                let ty::Param(callee_param) = tr.self_ty().kind() else {
+                    continue;
+                };
+                let Some(&caller_param) = exact.get(&callee_param.index) else {
+                    continue;
+                };
+                if representable_needed_trait(self.tcx, tr.trait_ref, callee_param.index) {
+                    self.uses.insert((tr.def_id(), caller_param));
+                }
+            }
+        }
         // Fully-qualified trait functions have no statically selected body in
         // a generic caller. Preserve the callee contract visible at that edge;
         // method-call syntax, by contrast, only needs the operation witness and
@@ -3459,6 +3481,19 @@ impl<'tcx> Program<'tcx> {
         }
         rows.retain(|(_, _, name)| counts[name] == 1);
         rows
+    }
+
+    pub fn concrete_local_witness(&self, tr: rustc_span::def_id::DefId, actual: Ty<'tcx>) -> bool {
+        let Ok(actual_name) = self.types.blood(actual) else {
+            return false;
+        };
+        // Blood erases shared references. A blanket implementation for &T is
+        // therefore witnessed by the concrete implementation for T whenever
+        // both have the same representation; witness_impls has already removed
+        // collisions between distinct Rust types sharing that representation.
+        self.witness_impls(tr)
+            .iter()
+            .any(|(_, _, name)| *name == actual_name)
     }
 
     // A private trait with only concrete float implementations fixes a finite
