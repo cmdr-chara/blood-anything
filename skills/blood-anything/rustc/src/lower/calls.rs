@@ -5897,6 +5897,49 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // A tuple constructor used as a callback has no side effects and wraps its
+    // single input exactly once. Unlike a general closure it can therefore be
+    // inlined directly around the payload variable.
+    fn constructor_callback(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        item: &str,
+    ) -> Result<Option<String>, String> {
+        if !matches!(expr.kind, E::Path(_)) {
+            return Ok(None);
+        }
+        let ty::FnDef(id, generic_args) = *self.check.expr_ty(expr).kind() else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.def_kind(id), DefKind::Ctor(..)) {
+            return Ok(None);
+        }
+        let sig = self
+            .tcx
+            .fn_sig(id)
+            .instantiate(self.tcx, generic_args.skip_binder())
+            .skip_binder();
+        if sig.inputs().len() != 1 {
+            return Err("constructor callback arity".into());
+        }
+        let output = sig.output();
+        let mut name = self.constructor_ty(output)?;
+        let parent = self.tcx.parent(id);
+        let body = if self.tcx.def_kind(parent) == DefKind::Variant {
+            let variant = ident(self.tcx.item_name(parent));
+            if self.tcx.is_lang_item(parent, crate::LangItem::OptionSome) {
+                format!("{name}.{variant}({item})")
+            } else {
+                name.push('.');
+                name.push_str(&variant);
+                format!("{name} {{ field0: {item} }}")
+            }
+        } else {
+            format!("{name} {{ field0: {item} }}")
+        };
+        Ok(Some(body))
+    }
+
     // Combinators over a Result kept as a value. The error payload moves
     // through unchanged for and_then/map (same E); every arm reconstructs
     // the output variant so no borrowing of the subject survives.
@@ -5909,24 +5952,13 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let ty = self.check.expr_ty(receiver).peel_refs();
         let output = self.check.expr_ty(e);
-        let Some((ok_ty, err_ty)) = result_parts(self.tcx, ty) else {
+        let Some((_, _)) = result_parts(self.tcx, ty) else {
             return Err("Result combinator receiver".into());
         };
-        // Mirror the representability gate of the existing unwrap_or_else:
-        // scalars and shared str pass by copy, anything else must be data
-        // blood can clone without borrowed views.
-        let representable =
-            |t: Ty<'tcx>| self.program.types.cloneable_data(t) || t.is_primitive() || t.is_str();
-        let out_parts = result_parts(self.tcx, output);
-        let output_parts_ok = match name {
-            "and_then" | "map" | "or_else" => {
-                out_parts.is_some_and(|(o, er)| representable(o) && representable(er))
-            }
-            _ => representable(output),
-        };
-        if !representable(ok_ty) || !representable(err_ty) || !output_parts_ok {
-            return Err("non-cloneable or borrowed Result combinator".into());
-        }
+        // The subject is consumed exactly once and every payload is moved into
+        // the output arm. No cloneability restriction is needed for affine or
+        // opaque associated types; representability is still enforced by the
+        // type translations below.
         let n = e.hir_id.local_id.as_u32();
         let subject = self.unique_local(format!("baResultSubj{n}"));
         let payload = self.unique_local(format!("baPayload{n}"));
@@ -5942,11 +5974,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let [arg] = args else {
                     return Err("Result combinator arity".into());
                 };
-                let previous_cr = self.closure_result_value;
-                self.closure_result_value = true;
-                let body = self.closure(arg, &[&payload], &mut lines);
-                self.closure_result_value = previous_cr;
-                let body = body?;
+                let body = if let Some(body) = self.constructor_callback(arg, &payload)? {
+                    Ok(body)
+                } else {
+                    let previous_cr = self.closure_result_value;
+                    self.closure_result_value = true;
+                    let body = self.closure(arg, &[&payload], &mut lines);
+                    self.closure_result_value = previous_cr;
+                    body
+                }?;
                 let some = if name == "map" {
                     format!(".Ok({body})")
                 } else {
@@ -5958,11 +5994,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let [arg] = args else {
                     return Err("Result combinator arity".into());
                 };
-                let previous_cr = self.closure_result_value;
-                self.closure_result_value = true;
-                let body = self.closure(arg, &[&error], &mut lines);
-                self.closure_result_value = previous_cr;
-                let body = body?;
+                let body = if let Some(body) = self.constructor_callback(arg, &error)? {
+                    Ok(body)
+                } else {
+                    let previous_cr = self.closure_result_value;
+                    self.closure_result_value = true;
+                    let body = self.closure(arg, &[&error], &mut lines);
+                    self.closure_result_value = previous_cr;
+                    body
+                }?;
                 (format!(".Ok({payload})"), body)
             }
             "unwrap_or" => {
