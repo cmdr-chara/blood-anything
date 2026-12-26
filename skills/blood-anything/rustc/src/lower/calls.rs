@@ -366,11 +366,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Adt(def, args) if def.is_box() && self.program.types.global_allocator(args) => {
                 match args.type_at(0).kind() {
                     ty::Slice(inner) => Some(*inner),
+                    ty::Array(inner, _) if self.box_copy_adjustment(expr) => Some(*inner),
+                    ty::Adt(vec, params)
+                        if self.tcx.is_diagnostic_item(sym::Vec, vec.did())
+                            && self.box_copy_adjustment(expr) =>
+                    {
+                        Some(params.type_at(0))
+                    }
                     _ => None,
                 }
             }
             _ => None,
         }
+    }
+
+    // The overloaded step after Box::deref must be Vec's own slice view.
+    // Other Deref implementations may choose different contents.
+    pub(super) fn boxed_vec_join_receiver(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        let ty = self.check.expr_ty(expr).peel_refs();
+        let Some(inner) = self.program.types.boxed_value(ty) else {
+            return false;
+        };
+        inner.ty_adt_def().is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+            && self.box_copy_adjustment(expr)
+            && self.is_join_receiver(expr.hir_id)
     }
 
     fn vec_as_slice_for_join(&self, id: DefId, base: &'tcx Expr<'tcx>) -> bool {
@@ -432,6 +451,11 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Only a shared view is needed for the call. Keep that property through
     // nested ranges of non-Copy Strings and Vec::as_slice.
     fn join_parts(&mut self, mut receiver: &'tcx Expr<'tcx>, item: Ty<'tcx>) -> Code {
+        if self.box_copy_adjustment(receiver) {
+            // A direct slice argument would make Blood infer Box<[str]>
+            // for get(). Project the view after resolving the sized payload.
+            return Ok(format!("{}[..]", self.expr(receiver)?));
+        }
         while let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, inner) = receiver.kind {
             receiver = inner;
         }

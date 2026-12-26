@@ -301,3 +301,40 @@ test "boxed elements and separator" {
 """)
         self.assertIn("join element", todos["bytes"])
         self.assertIn("non-Copy slice element", todos["escape"])
+
+    def test_sized_boxed_inputs(self):
+        todos = self.verify(r"""
+fn consume(parts: Box<[String; 3]>) -> String { parts.concat() }
+pub fn array(n: u32) -> u32 {
+    let fields = Box::new([n.to_string(), "λ".to_string(), "猫".to_owned()]);
+    let mut out = String::new();
+    out.push_str(&fields.join(","));
+    let tail = &fields[(n % 4) as usize..];
+    let y = tail.concat();
+    hash(&out) ^ hash(&y) ^ hash(&consume(fields))
+}
+fn qualified(names: &Box<Vec<String>>) -> String { <[String]>::join(names, ";") }
+pub fn vector(n: u32) -> u32 {
+    let parts = Box::new(vec!["".to_owned(), n.to_string(), "東京".to_string()]);
+    let x = parts.concat();
+    let y = parts[1..].join("λ");
+    let moved = parts;
+    hash(&x) ^ hash(&y) ^ hash(&qualified(&moved))
+}
+pub fn temporary_box(n: u32) -> u32 {
+    let mut i = n % 5;
+    let x = Box::new(vec![{ i += 5; i.to_string() }, "猫".to_owned()])
+        .join(&{ i *= 2; i.to_string() });
+    let empty: Box<[String; 0]> = Box::new([]);
+    hash(&x) ^ hash(&empty.concat()) ^ i
+}
+pub fn bytes(parts: Box<[Vec<u8>; 2]>) -> Vec<u8> { parts.concat() }
+pub struct Wrapper(pub Vec<String>);
+impl std::ops::Deref for Wrapper {
+    type Target = [String];
+    fn deref(&self) -> &[String] { &self.0[1..] }
+}
+pub fn custom(parts: Box<Wrapper>) -> String { parts.join(",") }
+""", ["array", "vector", "temporary_box"])
+        self.assertIn("join element", todos["bytes"])
+        self.assertIn("join receiver", todos["custom"])
