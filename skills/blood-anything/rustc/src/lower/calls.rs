@@ -3049,6 +3049,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => (),
             }
         }
+        if let Some(code) = self.fmt_integer_lower_hex(id, args) {
+            return code;
+        }
         // UFCS forwards `fmt::Display::fmt(&x, f)` arrive as plain calls:
         // the inner text lands in the same append-only buffer.
         if self.fmt_buffer().is_some()
