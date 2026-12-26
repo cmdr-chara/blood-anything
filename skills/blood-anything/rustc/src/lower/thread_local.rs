@@ -1,5 +1,47 @@
 use super::*;
 use hir::def::DefKind;
+use rustc_middle::hir::nested_filter;
+
+// A private key can still be written by an untranslated function or
+// escape via an alias. Inspect the expanded crate, including nested items,
+// constants and closures, and require every use to be a direct get.
+struct ReadOnly<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    key: DefId,
+    get: DefId,
+    reads: usize,
+    rejected: bool,
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for ReadOnly<'tcx> {
+    type NestedFilter = nested_filter::All;
+
+    fn maybe_tcx(&mut self) -> Self::MaybeTyCtxt {
+        self.tcx
+    }
+
+    fn visit_path(&mut self, path: &hir::Path<'tcx>, id: hir::HirId) {
+        if self.rejected {
+            return;
+        }
+        if path.res == Res::Def(DefKind::Const, self.key) {
+            if let hir::Node::Expr(parent) = self.tcx.parent_hir_node(id)
+                && let E::MethodCall(_, receiver, [], _) = parent.kind
+                && receiver.hir_id == id
+                && self
+                    .tcx
+                    .typeck(id.owner.def_id)
+                    .type_dependent_def_id(parent.hir_id)
+                    == Some(self.get)
+            {
+                self.reads += 1;
+            } else {
+                self.rejected = true;
+            }
+        }
+        intravisit::walk_path(self, path);
+    }
+}
 
 fn scalar(ty: Ty<'_>) -> bool {
     ty.is_bool() || ty.is_char() || (ty.is_integral() && !wide_int(ty))
@@ -9,16 +51,19 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Only accept the pinned std thread_local! eager expansion. The macro
     // puts the user's const initializer in a separate const item. Lazy
     // initializers instead contain a function with observable first access.
-    pub(super) fn thread_local_init(
-        &self,
+    pub(super) fn thread_local_call(
+        &mut self,
         method: DefId,
         receiver: &'tcx Expr<'tcx>,
-    ) -> Result<Option<DefId>, String> {
+        operands: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
         let tcx = self.tcx;
         let ty::Adt(def, args) = *self.check.expr_ty(receiver).kind() else {
             return Ok(None);
         };
-        if tcx.crate_name(method.krate).as_str() != "std"
+        if method.is_local()
+            || method.krate != def.did().krate
+            || tcx.crate_name(method.krate).as_str() != "std"
             || tcx.trait_of_assoc(method).is_some()
             || tcx.def_path_str(def.did()) != "std::thread::LocalKey"
         {
@@ -46,7 +91,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.item_name(init).as_str() == "__RUST_STD_INTERNAL_INIT"
             && tcx.type_of(init).skip_binder() == args.type_at(0)
         {
-            return Ok(Some(init));
+            return match operands {
+                [callback] => self.thread_local_with(init, callback),
+                [] => self.thread_local_get(key, init, method, args.type_at(0)),
+                _ => Err("unsupported thread-local access".into()),
+            }
+            .map(Some);
         }
         Err("unproven thread-local initializer".into())
     }
@@ -86,7 +136,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    pub(super) fn thread_local_with(&mut self, init: DefId, callback: &'tcx Expr<'tcx>) -> Code {
+    fn thread_local_with(&mut self, init: DefId, callback: &'tcx Expr<'tcx>) -> Code {
         let ty = self.tcx.type_of(init).skip_binder();
         if !scalar(ty)
             || !matches!(callback.kind, E::Closure(c)
@@ -103,5 +153,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         let result = self.closure(callback, &[&local], &mut lines)?;
         lines.push(result);
         Ok(block(&lines))
+    }
+
+    fn thread_local_get(&self, key: DefId, init: DefId, get: DefId, cell: Ty<'tcx>) -> Code {
+        let tcx = self.tcx;
+        let ty::Adt(def, args) = *cell.kind() else {
+            return Err("expected a thread-local Cell".into());
+        };
+        if !tcx.is_diagnostic_item(sym::Cell, def.did()) || tcx.visibility(key).is_public() {
+            return Err("externally accessible thread-local key".into());
+        }
+        let inner = args.type_at(0);
+        if !scalar(inner) {
+            return Err("non-scalar thread-local cell".into());
+        }
+        let mut scan = ReadOnly {
+            tcx,
+            key,
+            get,
+            reads: 0,
+            rejected: false,
+        };
+        tcx.hir_walk_toplevel_module(&mut scan);
+        if scan.rejected || scan.reads == 0 {
+            return Err("mutable or escaping thread-local key".into());
+        }
+        // Cell<T> has the same in-memory representation as T.
+        let value = tcx
+            .const_eval_poly(init)
+            .map_err(|_| "unevaluated thread-local cell")?;
+        self.render_constant(inner, value)
     }
 }

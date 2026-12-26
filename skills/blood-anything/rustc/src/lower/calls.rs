@@ -5967,11 +5967,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
-        if name == "with"
-            && let [callback] = args
-            && let Some(init) = self.thread_local_init(id, receiver)?
+        if matches!(name, "with" | "get")
+            && let Some(code) = self.thread_local_call(id, receiver, args)?
         {
-            return self.thread_local_with(init, callback);
+            return Ok(code);
         }
         if !self.char_cursors.is_empty()
             && args.is_empty()

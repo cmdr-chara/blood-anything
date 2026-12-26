@@ -16,12 +16,24 @@ CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 
 
 SOURCE = r'''
+use std::cell::Cell;
 const SALT: u32 = 3;
 thread_local! {
     static MASK: u32 = const { 0x805a + SALT };
+    static WORD: Cell<u32> = const { Cell::new(u32::MAX - SALT) };
+    static ENABLED: Cell<bool> = const { Cell::new(false) };
+    static DELTA: Cell<i32> = const { Cell::new(-321) };
     static NEG: i32 = const { -41 };
     static FLAG: bool = const { true };
     static DELIMITER: char = const { '界' };
+}
+pub fn read_word() -> u32 { WORD.get() }
+pub fn read_again(x: u32) -> u32 { WORD.get().wrapping_add(x) }
+pub fn enabled() -> bool { ENABLED.get() }
+pub fn delta() -> i32 { DELTA.get() }
+pub fn inner() -> u32 {
+    thread_local! { static LOCAL: Cell<u32> = const { Cell::new(777) }; }
+    LOCAL.get()
 }
 pub fn mask(x: u32) -> u32 { MASK.with(move |m| x ^ *m) }
 pub fn signed(x:i32) -> i32 { NEG.with(|&n| n.wrapping_add(x)) }
@@ -42,6 +54,13 @@ fn main() {
         println!("    assert next({x}u32) == {n}u32");
         println!("    assert signed({i}) == ({})", signed(i as i32));
         println!("    assert choose({}) == {}", i == 1, choose(i == 1));
+        let word = std::thread::spawn(read_word).join().unwrap();
+        assert_eq!(word, read_word());
+        println!("    assert read_word() == {word}u32");
+        println!("    assert read_again({x}u32) == {}u32", read_again(x));
+        println!("    assert enabled() == {}", enabled());
+        println!("    assert delta() == ({})", delta());
+        println!("    assert inner() == {}", inner());
         println!("    assert inside() == {}", inside());
         for c in ['界', 'x'] {
             println!("    assert delim({}) == {}", c as u32, delim(c));
@@ -99,3 +118,35 @@ pub fn writer() { STATE.set(123) }
         blocked = {f["name"] for f in report["functions"] if f["todo"]}
         self.assertTrue({"address", "writes", "lazy", "capture", "escape", "indirect",
                          "observable", "writer"} <= blocked, blocked)
+
+    def test_reject_cells_with_other_uses(self):
+        report = self.translate(r'''
+use std::cell::Cell;
+use std::thread::LocalKey;
+thread_local! {
+    static WRITTEN: Cell<i32> = const { Cell::new(1) };
+    static ESCAPES: Cell<i32> = const { Cell::new(2) };
+    static ALIASED: Cell<i32> = const { Cell::new(3) };
+    static NESTED: Cell<i32> = const { Cell::new(4) };
+    static LAZY: Cell<i32> = Cell::new(5);
+    pub static EXPORTED: Cell<i32> = const { Cell::new(6) };
+    static CALLBACK: Cell<i32> = const { Cell::new(7) };
+}
+pub fn written() -> i32 { WRITTEN.get() }
+mod other {
+    pub fn set() { super::WRITTEN.set(9); }
+}
+pub fn escaped() -> i32 { ESCAPES.get() }
+pub fn expose() -> &'static LocalKey<Cell<i32>> { &ESCAPES }
+pub fn aliased() -> i32 { ALIASED.get() }
+const ALIAS: &LocalKey<Cell<i32>> = &ALIASED;
+pub fn nested() -> i32 { NESTED.get() }
+pub fn writer() { let f = || NESTED.replace(9); f(); }
+pub fn lazy() -> i32 { LAZY.get() }
+pub fn external() -> i32 { EXPORTED.get() }
+pub fn callback() -> i32 { CALLBACK.get() }
+pub fn update() { CALLBACK.with(|v| v.set(8)) }
+''')
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertTrue({"written", "escaped", "aliased", "nested", "lazy",
+                         "external", "callback"} <= blocked, blocked)
