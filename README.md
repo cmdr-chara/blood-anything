@@ -2,16 +2,17 @@
 
 **Translate Rust into [Blood](https://blood-lang.org/) and check both versions on the same inputs.** The experimental translator generates editable Blood code from supported Rust functions, crates and Cargo workspaces. It marks unsupported functions with `TODO` and points to their Rust source.
 
+**[Watch Rust → Blood with sound (30 seconds)](docs/assets/rust-to-blood.mp4?raw=true)** · [Film credits](docs/assets/film-credits.md)
+
 <a href="docs/assets/rust-to-blood.mp4?raw=true">
   <picture>
     <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/translate-mobile.png">
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/translate.png">
-    <source media="(max-width: 640px)" srcset="docs/assets/translate-mobile.gif">
-    <img src="docs/assets/translate.gif" width="100%" alt="Watch the 30-second demo. Rust and Blood agree on square(-7). Changing multiplication to addition in Blood makes square(1) return 2 instead of 1.">
+    <img src="docs/assets/rust-to-blood.webp" width="100%" alt="Rust and Blood agree on 128 inputs. Changing multiplication to addition makes square(1) return 2 instead of 1. All 128 checks pass again after the fix.">
   </picture>
 </a>
 
-[Watch the 30-second demo](docs/assets/rust-to-blood.mp4?raw=true) · [Film credits](docs/assets/film-credits.md) · [Cargo workspaces](docs/status.md#cargo-workspace-translation) · [Build your first app](#build-your-first-app) · [Install](#install) · [Latest release](https://github.com/cmdr-chara/blood-anything/releases/latest)
+[Run the demo](#see-it-run) · [Cargo workspaces](docs/status.md#cargo-workspace-translation) · [Build your first app](#build-your-first-app) · [Install](#install) · [Latest release](https://github.com/cmdr-chara/blood-anything/releases/latest)
 
 ## See it run
 
