@@ -2503,6 +2503,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && ty
                     .ty_adt_def()
                     .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()));
+            let mut source = source;
+            if owned_vec && !matches!(x.kind, E::Path(_) | E::Field(..)) {
+                // The consuming loop mutates and pops this Vec in several
+                // places. Evaluate a computed receiver exactly once before
+                // those writes; repeating the expression would repeat its
+                // effects and would mutate copies rather than the vector.
+                let stable = self.unique_local(format!("baOwnedSource{}", x.hir_id.local_id.as_u32()));
+                setup.push(format!("let {stable}: {} = {source}", self.ty(ty)?));
+                source = stable;
+            }
             if owned_vec {
                 // An owned Vec consumed by IntoIterator yields each element
                 // by value. Reverse it once, then pop the back element at
