@@ -78,3 +78,39 @@ pub fn bytes(parts: &[Vec<u8>]) -> Vec<u8> { parts.join(&1) }
 """, ["sliced", "views", "effects", "temporary"])
         self.assertIn("join receiver", todos["path"])
         self.assertIn("join element", todos["bytes"])
+
+    def test_concat_borrowed_and_owned_text(self):
+        todos = self.verify(r"""
+fn suffix(parts: &[&str]) -> String { parts[1..].concat() }
+fn lines(s: &str) -> Vec<&str> { s.split('\n').collect() }
+pub fn radio(n: u32) -> u32 {
+    let line = format!("language=Ñ=={}=東京", n);
+    let parts: Vec<&str> = line.split('=').collect();
+    let mut joined = suffix(&parts);
+    joined.push_str(parts[0]);
+    hash(&joined) ^ hash(&parts.concat())
+}
+pub fn mods(n: u32) -> u32 {
+    let mut s = format!("\n🚀\n{}\né\n", n);
+    let result = lines(&s).concat();
+    s.push('!');
+    hash(&result) ^ hash(&s)
+}
+pub fn move_after(n: u32) -> u32 {
+    let mut parts = vec!["".to_string(), n.to_string(), "ß\0猫".to_string()];
+    let x = parts[(n % 4) as usize..].concat();
+    parts.push(x);
+    let moved = parts;
+    hash(&moved.concat()) ^ hash(&moved[2])
+}
+pub fn array(n: u32) -> u32 {
+    let mut i = n % 10;
+    let empty: [&str; 0] = [];
+    let s = [{ i += 1; i.to_string() }, { i *= 2; i.to_string() }].concat();
+    hash(&s) ^ hash(&empty.concat()) ^ i
+}
+pub fn byte_slices(parts: &[&[u8]]) -> Vec<u8> { parts.concat() }
+pub fn nested(parts: &[Vec<String>]) -> Vec<String> { parts.concat() }
+""", ["radio", "mods", "move_after", "array"])
+        self.assertIn("join element", todos["byte_slices"])
+        self.assertIn("join element", todos["nested"])

@@ -250,7 +250,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             })
     }
 
-    fn join_text(&mut self, receiver: &'tcx Expr<'tcx>, sep: &'tcx Expr<'tcx>) -> Code {
+    fn join_text(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        sep: Option<&'tcx Expr<'tcx>>,
+    ) -> Code {
         let tcx = self.tcx;
         let element = |expr| match self.check.expr_ty(expr).peel_refs().kind() {
             ty::Slice(inner) | ty::Array(inner, _) => Some(*inner),
@@ -267,7 +271,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !is_text(item.peel_refs()) {
             return Err("join element".into());
         }
-        if !is_text(self.check.expr_ty(sep).peel_refs()) {
+        if sep.is_some_and(|s| !is_text(self.check.expr_ty(s).peel_refs())) {
             return Err("join separator".into());
         }
 
@@ -283,7 +287,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => self.expr(receiver)?,
         };
-        let separator = self.expr(sep)?;
+        // Text concat is join with an empty separator, including on [].
+        let separator = match sep {
+            Some(s) => self.expr(s)?,
+            None => "\"\"".into(),
+        };
         if self.unique_local("baJoinText".into()) != "baJoinText" {
             return Err("join helper name collision".into());
         }
@@ -7862,11 +7870,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("({}).{name}({})", self.expr(receiver)?, pattern));
         }
-        if name == "join"
-            && let [sep] = args
-            && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc" | "std")
+        if matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc" | "std")
+            && tcx.trait_of_assoc(id).is_none()
         {
-            return self.join_text(receiver, sep);
+            match (name, args) {
+                ("join", [sep]) => return self.join_text(receiver, Some(sep)),
+                ("concat", []) => return self.join_text(receiver, None),
+                _ => {}
+            }
         }
         if let Some(value) = self.ascii_sequence(id, receiver, args)? {
             return Ok(value);
