@@ -2218,26 +2218,51 @@ impl<'tcx> Lower<'_, 'tcx> {
         let receiver = self.expr(args[0])?;
         let mut cases = Vec::new();
         let mut targets = Vec::new();
+        let tcx = self.tcx;
+        let owner = tcx.trait_of_assoc(method).ok_or("default trait method")?;
+        if !crate::types::trait_includes(tcx, tr, owner) {
+            return Err("default trait method".into());
+        }
         for &imp in &self.program.types.implementations[&tr] {
-            let tcx = self.tcx;
-            let target = if let Some(&id) = tcx.impl_item_implementor_ids(imp).get(&method) {
+            // A supertrait owns a separate impl block, including any
+            // overrides. Match the concrete Self, retaining the subtrait
+            // enum variant for the receiver and its writeback.
+            let method_impl = if owner == tr {
+                imp
+            } else {
+                let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+                self.program.types.implementations
+                    .get(&owner)
+                    .ok_or("default trait method")?
+                    .iter()
+                    .copied()
+                    .find(|&candidate| {
+                        tcx.type_of(candidate).instantiate_identity().skip_normalization() == self_ty
+                    })
+                    .ok_or("default trait method")?
+            };
+            let explicit = tcx.impl_item_implementor_ids(method_impl).get(&method);
+            if (owner != tr || explicit.is_none())
+                && (tcx.generics_of(method).count() != 1
+                    || !matches!(
+                        normalized_signature(tcx, Key::original(method))?.inputs()[0].kind(),
+                        ty::Ref(_, inner, _) if *inner == tcx.types.self_param
+                    ))
+            {
+                return Err("default trait method".into());
+            }
+            let target = if let Some(&id) = explicit {
                 Key::original(id)
             } else {
                 // The enum variant fixes Self. Resolve just this variant's
                 // inherited body, so nested calls see its concrete overrides.
-                if tcx.trait_of_assoc(method) != Some(tr)
-                    || !tcx.defaultness(method).has_value()
-                    || tcx.generics_of(method).count() != 1
+                if !tcx.defaultness(method).has_value()
                     || !self.program.functions.contains_key(&Key::original(method))
-                    || !matches!(
-                        normalized_signature(tcx, Key::original(method))?.inputs()[0].kind(),
-                        ty::Ref(_, inner, _) if *inner == tcx.types.self_param
-                    )
                 {
                     return Err("default trait method".into());
                 }
                 let site = tcx
-                    .impl_trait_ref(imp)
+                    .impl_trait_ref(method_impl)
                     .instantiate_identity()
                     .skip_normalization()
                     .args;
@@ -2274,7 +2299,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && fields.iter().all(Self::pure_projection))
         };
         if mutable
-            && targets.iter().any(|(_, target)| target.args.is_some())
+            && (owner != tr || targets.iter().any(|(_, target)| target.args.is_some()))
             && (!matches!(args[0].kind, E::Path(_)) || !args[1..].iter().all(pure_argument))
         {
             // A computed receiver could run twice on restore. An early
