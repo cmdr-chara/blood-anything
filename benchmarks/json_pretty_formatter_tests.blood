@@ -1,0 +1,114 @@
+namespace baport
+
+struct PrettySink { bytes: Vec<u8>, calls: u64, fail_at: u64 }
+
+impl BaTrait_core_io_Write for PrettySink {
+    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
+        s.calls += 1
+        if s.calls == s.fail_at { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
+        for b in bytes { s.bytes.push(b) }
+        .Ok(())
+    }
+}
+
+priv fn sink(fail_at: u64) -> PrettySink {
+    PrettySink { bytes: [], calls: 0, fail_at: fail_at }
+}
+
+priv fn failed(call: u64, s: PrettySink) {
+    assert s.calls == call
+}
+
+test "pretty array sequence bytes and state" {
+    let fmt = ser__PrettyFormatter__a__new()
+    let w = sink(0)
+    assert (try ser__PrettyFormatter__a__begin_array<PrettySink>(mut fmt, mut w)).ok().is_some()
+    assert fmt.current_indent == 1
+    assert !fmt.has_value
+    assert (try ser__PrettyFormatter__a__begin_array_value<PrettySink>(mut fmt, mut w, true)).ok().is_some()
+    assert (try ser__PrettyFormatter__a__end_array_value<PrettySink>(mut fmt, mut w)).ok().is_some()
+    assert fmt.has_value
+    assert (try ser__PrettyFormatter__a__end_array<PrettySink>(mut fmt, mut w)).ok().is_some()
+    assert fmt.current_indent == 0
+    let want: Vec<u8> = [91u8, 10u8, 32u8, 32u8, 10u8, 93u8]
+    assert w.bytes == want
+    assert w.calls == 5
+}
+
+test "pretty begin array failure mutates state first" {
+    let fmt = ser__PrettyFormatter__a__new()
+    let w = sink(1)
+    assert !(try ser__PrettyFormatter__a__begin_array<PrettySink>(mut fmt, mut w)).ok().is_some()
+    assert w.bytes == []
+    assert w.calls == 1
+    assert fmt.current_indent == 1
+    assert !fmt.has_value
+}
+
+test "pretty end array failure points" {
+    let f1 = ser__PrettyFormatter__a__new()
+    f1.current_indent = 1
+    f1.has_value = true
+    let w1 = sink(1)
+    assert !(try ser__PrettyFormatter__a__end_array<PrettySink>(mut f1, mut w1)).ok().is_some()
+    assert w1.bytes == []
+    assert f1.current_indent == 0
+    assert f1.has_value
+
+    let f2 = ser__PrettyFormatter__a__new()
+    f2.current_indent = 2
+    f2.has_value = true
+    let w2 = sink(2)
+    assert !(try ser__PrettyFormatter__a__end_array<PrettySink>(mut f2, mut w2)).ok().is_some()
+    let want2: Vec<u8> = [10u8]
+    assert w2.bytes == want2
+    assert w2.calls == 2
+    assert f2.current_indent == 1
+    assert f2.has_value
+
+    let f3 = ser__PrettyFormatter__a__new()
+    f3.current_indent = 2
+    f3.has_value = true
+    let w3 = sink(3)
+    assert !(try ser__PrettyFormatter__a__end_array<PrettySink>(mut f3, mut w3)).ok().is_some()
+    let want3: Vec<u8> = [10u8, 32u8, 32u8]
+    assert w3.bytes == want3
+    assert w3.calls == 3
+    assert f3.current_indent == 1
+    assert f3.has_value
+}
+
+test "pretty array value failure leaves state" {
+    let f1 = ser__PrettyFormatter__a__new()
+    f1.current_indent = 1
+    let w1 = sink(1)
+    assert !(try ser__PrettyFormatter__a__begin_array_value<PrettySink>(mut f1, mut w1, false)).ok().is_some()
+    assert w1.bytes == []
+    assert f1.current_indent == 1
+    assert !f1.has_value
+
+    let f2 = ser__PrettyFormatter__a__new()
+    f2.current_indent = 1
+    let w2 = sink(2)
+    assert !(try ser__PrettyFormatter__a__begin_array_value<PrettySink>(mut f2, mut w2, false)).ok().is_some()
+    let want2: Vec<u8> = [44u8, 10u8]
+    assert w2.bytes == want2
+    assert f2.current_indent == 1
+    assert !f2.has_value
+}
+
+test "pretty object methods failure state" {
+    let f1 = ser__PrettyFormatter__a__new()
+    let w1 = sink(1)
+    assert !(try ser__PrettyFormatter__a__begin_object<PrettySink>(mut f1, mut w1)).ok().is_some()
+    assert w1.bytes == []
+    assert f1.current_indent == 1
+    assert !f1.has_value
+
+    let f2 = ser__PrettyFormatter__a__new()
+    let w2 = sink(1)
+    assert !(try ser__PrettyFormatter__a__begin_object_value<PrettySink>(mut f2, mut w2)).ok().is_some()
+    assert w2.bytes == []
+    assert f2.current_indent == 0
+    assert !f2.has_value
+}
