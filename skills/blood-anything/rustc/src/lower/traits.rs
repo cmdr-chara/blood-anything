@@ -354,6 +354,53 @@ fn representable_method_ty<'tcx>(
     }
 }
 
+
+// Resolve the exact try_fold implementation rustc selects for an iterator.
+// std forwards Iterator for &mut I to the pointee for sized iterators, so a
+// reference layer is transparent only when the pointee itself uses the
+// default. Unknown or genuinely overridden implementations are conservative
+// rejections: all/any must not silently become a next loop.
+fn iterator_try_fold_overridden<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: ty::TypingEnv<'tcx>,
+    owner: DefId,
+    self_ty: Ty<'tcx>,
+) -> bool {
+    let Some(try_fold) = tcx
+        .associated_items(owner)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "try_fold")
+        .map(|item| item.def_id)
+    else {
+        return false;
+    };
+    let identity = ty::GenericArgs::identity_for_item(tcx, try_fold);
+    let args = tcx.mk_args_from_iter(identity.iter().enumerate().map(|(index, arg)| {
+        if index == 0 { self_ty.into() } else { arg }
+    }));
+    let Ok(Some(instance)) = ty::Instance::try_resolve(tcx, env, try_fold, args) else {
+        return true;
+    };
+    let target = instance.def_id();
+    if target == try_fold {
+        return false;
+    }
+    let reference_forward = tcx.impl_of_assoc(target).is_some_and(|imp| {
+        tcx.crate_name(imp.krate).as_str() == "core"
+            && matches!(
+                tcx.type_of(imp).instantiate_identity().skip_normalization().kind(),
+                ty::Ref(_, inner, hir::Mutability::Mut)
+                    if matches!(inner.kind(), ty::Param(_))
+            )
+    });
+    if reference_forward
+        && let ty::Ref(_, inner, hir::Mutability::Mut) = self_ty.kind()
+    {
+        return iterator_try_fold_overridden(tcx, env, owner, *inner);
+    }
+    true
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
     fn projection_operands(
         &self,
@@ -769,7 +816,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Adt(_, fuse_args) = receiver_ty.kind() else {
             return None;
         };
-        let inner_ty = fuse_args.type_at(0).peel_refs();
+        let inner_raw_ty = fuse_args.type_at(0);
+        let inner_ty = inner_raw_ty.peel_refs();
         if !matches!(receiver.kind, E::Path(_) | E::Field(..)) {
             return None;
         }
@@ -778,44 +826,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if matches!(method_name.as_str(), "all" | "any")
             && let [predicate] = args
         {
-            if !inner_ty.has_non_region_param()
-                && let Some(try_fold) = tcx
-                    .associated_items(tr)
-                    .in_definition_order()
-                    .find(|item| item.name().as_str() == "try_fold")
-            {
-                let shape_matches = |generic: ty::Ty<'tcx>, concrete: ty::Ty<'tcx>| {
-                    match (generic.kind(), concrete.kind()) {
-                        (
-                            rustc_middle::ty::Adt(gdef, gargs),
-                            rustc_middle::ty::Adt(cdef, cargs),
-                        ) => {
-                            gdef.did() == cdef.did()
-                                && gargs.len() == cargs.len()
-                                && gargs.iter().zip(cargs.iter()).all(|(g, c)| {
-                                    match (g.as_type(), c.as_type()) {
-                                        (Some(g), Some(c)) => {
-                                            matches!(g.kind(), rustc_middle::ty::Param(_))
-                                                || !g.has_non_region_param() && g == c
-                                        }
-                                        _ => true,
-                                    }
-                                })
-                        }
-                        _ => !generic.has_non_region_param() && generic == concrete,
-                    }
-                };
-                let overrides_try_fold = tcx.all_impls(tr).any(|imp| {
-                    let self_ty = tcx
-                        .type_of(imp)
-                        .instantiate_identity()
-                        .skip_normalization();
-                    shape_matches(self_ty, inner_ty)
-                        && tcx
-                            .impl_item_implementor_ids(imp)
-                            .contains_key(&try_fold.def_id)
-                });
-                if overrides_try_fold {
+            if !inner_raw_ty.has_non_region_param() {
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                if iterator_try_fold_overridden(tcx, env, tr, inner_raw_ty) {
                     return Some(Err("fused try_fold override".into()));
                 }
             }
@@ -824,6 +837,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let inner = self.unique_local(format!("baFuseInner{serial}"));
             let cur = self.unique_local(format!("baFuseCurrent{serial}"));
             let item = self.unique_local(format!("baFuseItem{serial}"));
+            let outcome = self.unique_local(format!("baFuseOutcome{serial}"));
             let mut setup = Vec::new();
             let test = self
                 .iterator_callback(predicate, &[&item], &mut setup)
@@ -849,44 +863,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 });
             }
             let all = method_name.as_str() == "all";
-            let initial = if all { "true" } else { "false" };
-            let condition = if all {
-                format!("if !{test} {{ out = false; break }}")
-            } else {
-                format!("if {test} {{ out = true; break }}")
-            };
+            let body = crate::program::fuse_reduction_loop(
+                &owner_name,
+                &place,
+                &inner,
+                &cur,
+                &item,
+                &outcome,
+                &test,
+                all,
+            );
             let setup = if setup.is_empty() {
                 String::new()
             } else {
-                format!("{}\n    ", setup.join("\n    "))
+                format!("{}
+    ", setup.join("
+    "))
             };
-            return Some(Ok(format!(
-                "{{
-    {setup}let out = {initial}
-    loop {{
-        match move {place}.iter {{
-            .Some({inner}) => {{
-                let {cur} = {inner}
-                match {owner_name}.next(mut {cur}) {{
-                    .Some({item}) => {{
-                        {place}.iter = .Some({cur})
-                        {condition}
-                    }},
-                    .None => {{
-                        {place}.iter = .None
-                        break
-                    }},
-                }}
-            }},
-            .None => {{
-                {place}.iter = .None
-                break
-            }},
-        }}
-    }}
-    out
-}}"
-            )));
+            return Some(Ok(format!("{{
+    {setup}{body}
+}}")));
         }
         if !matches!(
             method_name.as_str(),
@@ -909,7 +905,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             let env = ty::TypingEnv::post_analysis(tcx, self.id);
             let instance =
-                ty::Instance::try_resolve(tcx, env, method, tcx.mk_args(&[inner_ty.into()]))
+                ty::Instance::try_resolve(tcx, env, method, tcx.mk_args(&[inner_raw_ty.into()]))
                     .ok()??;
             if !instance.def_id().is_local() {
                 return None;

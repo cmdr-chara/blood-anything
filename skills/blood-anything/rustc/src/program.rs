@@ -3637,77 +3637,43 @@ fn iterator_reduction_trait_default(
     operation: &Operation<'_>,
     operations: &BTreeMap<String, Operation<'_>>,
 ) -> Option<String> {
-    let double_ended = tcx.crate_name(operation.owner.krate).as_str() == "core"
-        && tcx.item_name(operation.owner).as_str() == "DoubleEndedIterator";
-    let iterator = tcx.is_lang_item(operation.owner, crate::LangItem::Iterator);
-    if !iterator && !double_ended {
-        return None;
-    }
-    let method_name = tcx.item_name(operation.method).as_str().to_owned();
-    let folding = matches!(method_name.as_str(), "fold" | "rfold");
-    if folding || !matches!(method_name.as_str(), "all" | "any") {
-        return None;
-    }
-    if (method_name.as_str() == "rfold") != double_ended {
-        return None;
-    }
-    let step = if double_ended { "next_back" } else { "next" };
-    if !operations
-        .values()
-        .any(|operation| tcx.item_name(operation.method).as_str() == step)
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        || !matches!(tcx.item_name(operation.method).as_str(), "all" | "any")
+        || !operations
+            .values()
+            .any(|operation| tcx.item_name(operation.method).as_str() == "next")
     {
         return None;
     }
     let inputs = operation_input_parts_named(&operation.declaration)?;
-    if inputs.len() != operation.arg_count || inputs.len() != if folding { 3 } else { 2 } {
+    if inputs.len() != operation.arg_count || inputs.len() != 2 {
         return None;
     }
-    let callback_index = if folding { 2 } else { 1 };
-    let (callback_inputs, callback_result) = function_type_parts(&inputs[callback_index].2)?;
-    let input_name = if folding { "baInput" } else { "arg0" };
-    let step_call = format!("Self.{step}(mut {input_name})");
-    let mut lines = Vec::new();
-    if folding {
-        lines.push("let baInput = arg0".to_owned());
-        if callback_inputs.len() != 2 || callback_result != operation.result {
-            return None;
-        }
-        if inputs[1].2 != operation.result {
-            return None;
-        }
-        lines.push(format!("let baAcc: {} = arg1", operation.result));
-        let acc_mode = callback_inputs[0].0;
-        let item_mode = callback_inputs[1].0;
-        lines.push(format!(
-            "loop {{\n    match {step_call} {{\n        .Some(baItem) => {{ baAcc = arg2({acc_mode}baAcc, {item_mode}baItem) }},\n        .None => break\n    }}\n}}"
-        ));
-        lines.push("baAcc".into());
-    } else {
-        if callback_inputs.len() != 1 || callback_result != "bool" || operation.result != "bool" {
-            return None;
-        }
-        let item_mode = callback_inputs[0].0;
-        let initial = if method_name.as_str() == "all" {
-            "true"
-        } else {
-            "false"
-        };
-        lines.push(format!("let baAcc: bool = {initial}"));
-        let call = format!("arg1({item_mode}baItem)");
-        let update = if method_name.as_str() == "all" {
-            format!("if !{call} {{ baAcc = false; break }}")
-        } else {
-            format!("if {call} {{ baAcc = true; break }}")
-        };
-        lines.push(format!(
-            "loop {{\n    match {step_call} {{\n        .Some(baItem) => {{ {update} }},\n        .None => break\n    }}\n}}"
-        ));
-        lines.push("baAcc".into());
+    let (callback_inputs, callback_result) = function_type_parts(&inputs[1].2)?;
+    if callback_inputs.len() != 1 || callback_result != "bool" || operation.result != "bool" {
+        return None;
     }
+    let item_mode = callback_inputs[0].0;
+    let all = tcx.item_name(operation.method).as_str() == "all";
+    let initial = if all { "true" } else { "false" };
+    let call = format!("arg1({item_mode}baItem)");
+    let update = if all {
+        format!("if !{call} {{ baAcc = false; break }}")
+    } else {
+        format!("if {call} {{ baAcc = true; break }}")
+    };
     Some(format!(
-        "{} {{\n    {}\n}}",
-        operation.declaration,
-        lines.join("\n    ")
+        "{} {{
+    let baAcc: bool = {initial}
+    loop {{
+    match Self.next(mut arg0) {{
+        .Some(baItem) => {{ {update} }},
+        .None => break
+    }}
+}}
+    baAcc
+}}",
+        operation.declaration
     ))
 }
 
@@ -3964,6 +3930,50 @@ pub(crate) fn implemented_type<'tcx>(
 // of `I`. `cycle` is translated structurally at the call site instead: an
 // exact implementation would have to move the receiver into the result,
 // which Blood rejects inside a generic trait impl.
+
+pub(crate) fn fuse_reduction_loop(
+    witness: &str,
+    place: &str,
+    inner: &str,
+    current: &str,
+    item: &str,
+    outcome: &str,
+    test: &str,
+    all: bool,
+) -> String {
+    let initial = if all { "true" } else { "false" };
+    let condition = if all {
+        format!("if !{test} {{ {outcome} = false; break }}")
+    } else {
+        format!("if {test} {{ {outcome} = true; break }}")
+    };
+    format!(
+        "let {outcome} = {initial}
+    loop {{
+        match move {place}.iter {{
+            .Some({inner}) => {{
+                let {current} = {inner}
+                match {witness}.next(mut {current}) {{
+                    .Some({item}) => {{
+                        {place}.iter = .Some({current})
+                        {condition}
+                    }},
+                    .None => {{
+                        {place}.iter = .None
+                        break
+                    }},
+                }}
+            }},
+            .None => {{
+                {place}.iter = .None
+                break
+            }},
+        }}
+    }}
+    {outcome}"
+    )
+}
+
 fn fuse_iterator_implementation<'tcx>(
     tcx: TyCtxt<'tcx>,
     name: &str,
@@ -3981,40 +3991,24 @@ fn fuse_iterator_implementation<'tcx>(
                 }
                 let item_mode = callback_inputs[0].0;
                 let all = tcx.item_name(operation.method).as_str() == "all";
-                let initial = if all { "true" } else { "false" };
-                let condition = if all {
-                    format!("if !arg1({item_mode}v) {{ out = false; break }}")
-                } else {
-                    format!("if arg1({item_mode}v) {{ out = true; break }}")
-                };
+                let body = fuse_reduction_loop(
+                    name,
+                    "arg0",
+                    "baFuseInner",
+                    "baFuseCurrent",
+                    "baFuseItem",
+                    "baFuseReductionOut",
+                    &format!("arg1({item_mode}baFuseItem)"),
+                    all,
+                );
+                let declaration = replace_type_tokens(
+                    &operation.declaration,
+                    &[("Self_Item".into(), "I_Item".into())],
+                );
                 Some(format!(
-                    "fn {}(mut arg0: Self, arg1: ({}I_Item) -> bool) -> bool {{
-    let out = {initial}
-    loop {{
-        match move arg0.iter {{
-            .Some(inner) => {{
-                let cur = inner
-                match {name}.next(mut cur) {{
-                    .Some(v) => {{
-                        arg0.iter = .Some(cur)
-                        {condition}
-                    }},
-                    .None => {{
-                        arg0.iter = .None
-                        break
-                    }},
-                }}
-            }},
-            .None => {{
-                arg0.iter = .None
-                break
-            }},
-        }}
-    }}
-    out
-}}",
-                    operation.name,
-                    if item_mode == "move " { "move " } else { "" },
+                    "{} {{\n    {}\n}}",
+                    declaration,
+                    body.replace('\n', "\n    ")
                 ))
             })
             .flatten();

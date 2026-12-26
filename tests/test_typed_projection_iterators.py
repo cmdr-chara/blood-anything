@@ -516,7 +516,8 @@ pub fn fuse_values_n(left: u64) -> u64 {
 
 pub fn fuse_all_remainder_n(left: u64) -> u64 {
     let mut f = Counter::new((left % 2 + 3) as usize).fuse();
-    if f.all(|x| x < 12) {
+    let all_out = f.all(|x| x < 12);
+    if all_out {
         return 0;
     }
     f.next().unwrap_or(0)
@@ -524,7 +525,8 @@ pub fn fuse_all_remainder_n(left: u64) -> u64 {
 
 pub fn fuse_any_remainder_n(left: u64) -> u64 {
     let mut f = Counter::new((left % 2 + 3) as usize).fuse();
-    if !f.any(|x| x > 11) {
+    let any_out = f.any(|x| x > 11);
+    if !any_out {
         return 0;
     }
     f.next().unwrap_or(0)

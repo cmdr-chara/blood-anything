@@ -2770,7 +2770,8 @@ test "fuse all ignores inner all override" {
 }
 test "fuse reductions keep the remainder after short circuit" {
     let fused_all = baport.Ext_std__iter__Fuse<ScalarProbe> { iter: .Some(scalar_probe(1)) }
-    assert !baport.BaTrait_std_iter_Iterator.all_G(mut fused_all, { (move x: i32) -> bool => x < 2 })
+    let all_out = baport.BaTrait_std_iter_Iterator.all_G(mut fused_all, { (move x: i32) -> bool => x < 2 })
+    assert !all_out
     assert baport.BaTrait_std_iter_Iterator.next(mut fused_all) == .Some(3)
 }
 test "fuse all is exhausted after complete iteration" {
