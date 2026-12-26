@@ -914,6 +914,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(combined)
     }
 
+    // Only the standard collection iteration methods have the direct vector
+    // order modeled here. A same-named local trait method remains user code.
+    fn standard_collection_iter_method(&self, id: DefId, op: &str) -> bool {
+        if id.is_local()
+            || !matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
+        {
+            return false;
+        }
+        if op == "into_iter" {
+            return self
+                .tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::IntoIterator, tr));
+        }
+        matches!(op, "iter" | "iter_mut") && self.tcx.trait_of_assoc(id).is_none()
+    }
+
     fn order_local_source(&self, mut x: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
         if let E::Path(ref path) = x.kind
             && let Res::Local(key) = self.check.qpath_res(path, x.hir_id)
@@ -951,6 +968,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let E::MethodCall(_, recv, [], _) = x.kind
             && let Some(id) = self.check.type_dependent_def_id(x.hir_id)
             && matches!(self.tcx.item_name(id).as_str(), "iter" | "into_iter")
+            && self.standard_collection_iter_method(id, self.tcx.item_name(id).as_str())
         {
             let ty = self.check.expr_ty(recv).peel_refs();
             let direct = (ty.is_array()
@@ -1592,6 +1610,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             if !id.is_local()
                 && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")
+                && self.standard_collection_iter_method(id, op.as_str())
                 && (ty.is_array()
                     || ty.is_slice()
                     || matches!(ty.kind(), ty::Adt(def, args) if def.is_box() && matches!(args.type_at(0).kind(), ty::Slice(_)))

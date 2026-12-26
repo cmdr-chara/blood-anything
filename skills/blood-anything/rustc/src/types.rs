@@ -2709,17 +2709,38 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
-    fn automatic_impl(&self, ty: Ty<'tcx>, tr: DefId) -> bool {
+    // Local non-generic keys have one coherent implementation. Inspect that
+    // concrete impl rather than scanning every implementor in the crate graph.
+    // `#[automatically_derived]` can be written manually, so also require the
+    // expansion span of the builtin derive exported by the standard trait's crate.
+    fn automatic_impl(&self, ty: Ty<'tcx>, tr: DefId, derive: rustc_span::Symbol) -> bool {
         let erased = self.tcx.erase_and_anonymize_regions(ty);
-        self.tcx.all_impls(tr).any(|imp| {
-            self.tcx.is_automatically_derived(imp)
-                && self.tcx.erase_and_anonymize_regions(
-                    self.tcx
-                        .impl_trait_ref(imp)
-                        .instantiate_identity()
-                        .skip_normalization()
-                        .self_ty(),
-                ) == erased
+        self.tcx.local_trait_impls(tr).iter().any(|local| {
+            let imp = local.to_def_id();
+            if !self.tcx.is_automatically_derived(imp) {
+                return false;
+            }
+            let implementation = self
+                .tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            if self.tcx.erase_and_anonymize_regions(implementation.self_ty()) != erased {
+                return false;
+            }
+            if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
+                && implementation.args.type_at(1).peel_refs() != ty.peel_refs()
+            {
+                return false;
+            }
+            let expansion = self.tcx.def_span(imp).ctxt().outer_expn_data();
+            matches!(
+                expansion.kind,
+                rustc_span::hygiene::ExpnKind::Macro(
+                    rustc_span::hygiene::MacroKind::Derive,
+                    name
+                ) if name == derive
+            ) && expansion.macro_def_id.is_some_and(|mac| mac.krate == tr.krate)
         })
     }
 
@@ -2742,9 +2763,9 @@ impl<'tcx> Types<'tcx> {
         let Some(partial_eq) = self.tcx.lang_items().get(crate::LangItem::PartialEq) else {
             return false;
         };
-        if !self.automatic_impl(ty, eq)
-            || !self.automatic_impl(ty, hash)
-            || !self.automatic_impl(ty, partial_eq)
+        if !self.automatic_impl(ty, eq, sym::Eq)
+            || !self.automatic_impl(ty, hash, sym::Hash)
+            || !self.automatic_impl(ty, partial_eq, sym::PartialEq)
         {
             return false;
         }
