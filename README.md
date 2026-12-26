@@ -1,6 +1,6 @@
 # Blood Anything
 
-**Translate Rust into [Blood](https://blood-lang.org/) and compare both versions on the same inputs.** Start with one function or a whole Cargo workspace. You can edit the generated Blood code.
+**Translate Rust into [Blood](https://blood-lang.org/) and compare both versions on the same inputs.** Start with one function or a Cargo library. You can edit the generated Blood code.
 
 [Run the demo](#run-the-demo) · [Translate your code](#translate-your-code) · [Build an app with an agent](#use-a-coding-agent)
 
@@ -47,7 +47,7 @@ Open `math-port/port.blood` to see the code. Look for `"verified_samples": 128` 
 
 For a small file of numeric functions, replace `examples/translate/math.rs` in the command above with your Rust file. Choose a fresh output folder each time.
 
-For a **Cargo library or workspace**, use `--rustc` to read the code after Rust expands macros and checks types. Only run this on projects you trust. Cargo can run build scripts and procedural macros.
+For a **Cargo library**, use `--rustc` to read the code after Rust expands macros and checks types. Only run this on projects you trust. Cargo can run build scripts and procedural macros.
 
 <details>
 <summary>Set up Rust nightly and translate a Cargo project</summary>
@@ -66,27 +66,29 @@ python3 skills/blood-anything/scripts/ba.py translate \
   examples/translate/typed.rs typed-port --rustc --verify
 ~~~
 
-Then replace `../my-project/Cargo.toml` with your manifest path. For a single library, omit `--workspace`.
+Then replace `../my-project/Cargo.toml` with the path to your library’s manifest.
 
 ~~~sh
 python3 skills/blood-anything/scripts/ba.py translate \
-  ../my-project/Cargo.toml my-port --rustc --workspace
+  ../my-project/Cargo.toml my-port --rustc
 ~~~
 
-Check `my-port/translation.json` for functions that still need work. [Workspace example](docs/status.md#cargo-workspace-translation) · [Supported Rust features](skills/blood-anything/references/automation.md#typed-rust-translation)
+Check `my-port/translation.json` for functions that still need work. [Supported Rust features](skills/blood-anything/references/automation.md#typed-rust-translation)
 
 </details>
+
+For a **Cargo workspace**, use the [`feat/workspace-translation` branch](https://github.com/cmdr-chara/blood-anything/tree/feat/workspace-translation). Add `--workspace` to the command above and point it at the workspace manifest. [Workspace example](https://github.com/cmdr-chara/blood-anything/blob/5c51b5f802893ec0380e3692cba6aa33b1dd2b54/docs/status.md#cargo-workspace-translation)
 
 ### How much Rust can it translate?
 
 The translator is experimental. In Cargo projects, it marks functions it can’t translate with a `TODO` pointing to the Rust source.
 
-“Translated” counts active Rust function bodies that the tool converted to Blood and that passed `blood check` on Linux x86-64 with default features.
+These results come from the [workspace preview](https://github.com/cmdr-chara/blood-anything/blob/5c51b5f802893ec0380e3692cba6aa33b1dd2b54/docs/status.md). “Translated” counts active Rust function bodies that passed `blood check` on Linux x86-64 with default features.
 
 | Project | Translated | TODOs | Native tests passed |
 | --- | ---: | ---: | ---: |
-| [Ten libraries](docs/status.md#typed-library-inventory) | 4,229 / 6,692 (63.19%) | 2,463 | 2,190 / 2,190 |
-| [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 12,867 / 29,796 (43.18%) | 16,929 | 348 / 348 |
+| [Ten libraries](https://github.com/cmdr-chara/blood-anything/blob/5c51b5f802893ec0380e3692cba6aa33b1dd2b54/docs/status.md#typed-library-inventory) | 4,229 / 6,692 (63.19%) | 2,463 | 2,190 / 2,190 |
+| [pz-rs workspace](https://github.com/cmdr-chara/blood-anything/blob/5c51b5f802893ec0380e3692cba6aa33b1dd2b54/docs/status.md#cargo-workspace-translation) | 12,867 / 29,796 (43.18%) | 16,929 | 348 / 348 |
 
 Native tests cover a subset of the generated code. Before switching, compare both versions on inputs your app uses, including empty inputs and values near a limit. [How verification works](skills/blood-anything/references/verification.md)
 
