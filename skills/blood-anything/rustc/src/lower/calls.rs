@@ -4131,27 +4131,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         name: &str,
         id: DefId,
     ) -> Result<Option<String>, String> {
-        if !matches!(name, "get" | "first" | "last" | "split_first" | "split_last")
-            || id.is_local()
-            || self.tcx.crate_name(id.krate).as_str() != "core"
-            || self.tcx.trait_of_assoc(id).is_some()
-            || !self.tcx.impl_of_assoc(id).is_some_and(|imp| {
-                self.tcx
-                    .type_of(imp)
-                    .instantiate_identity()
-                    .skip_normalization()
-                    .is_slice()
-            })
-        {
+        if !self.inherent_slice_method(
+            id,
+            &[
+                "get",
+                "first",
+                "last",
+                "split_first",
+                "split_last",
+                "split_at_checked",
+            ],
+        ) {
             return Ok(None);
         }
         let output = self.check.expr_ty(e);
         if !self.program.types.snapshot_output(output) {
             return Err("non-immutable slice access".into());
         }
+        if name == "split_at_checked"
+            && self
+                .check
+                .expr_ty(receiver)
+                .walk()
+                .filter_map(|arg| arg.as_type())
+                .any(|ty| matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)))
+        {
+            return Err("mutable split_at_checked receiver".into());
+        }
         // The remainder borrows the source. Rebinding an &mut &[T]
         // cursor would overwrite its lender in Blood while the view is live.
-        if matches!(name, "split_first" | "split_last")
+        if matches!(name, "split_first" | "split_last" | "split_at_checked")
             && (!crate::types::shared_slice(self.check.expr_ty_adjusted(receiver))
                 || self.slice_view_can_escape()?)
         {
@@ -4218,6 +4227,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     some(index_name.clone())
                 )
             }
+            ("split_at_checked", [index]) => {
+                // Evaluate the receiver before the index, even for an invalid split.
+                let mid = self.unique_local(format!("baMid{n}"));
+                lines.push(format!("let {mid}: u64 = {}", self.expr(index)?));
+                let pair = format!("({source_name}[0..{mid}], {source_name}[{mid}..])");
+                format!(
+                    "if {mid} <= {source_name}.len() {{ {option}.Some({pair}) }} else {{ {option}.None }}"
+                )
+            }
             ("split_first", []) => format!(
                 "if {source_name}.len() > 0 {{ {option}.Some((({source_name}[0]).clone(), {source_name}[1..])) }} else {{ {option}.None }}"
             ),
@@ -4225,7 +4243,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let last = self.unique_local(format!("baLast{n}"));
                 let present = block(&[
                     format!("let {last} = {source_name}.len() - 1u64"),
-                    format!("{option}.Some((({source_name}[{last}]).clone(), {source_name}[0..{last}]))"),
+                    format!(
+                        "{option}.Some((({source_name}[{last}]).clone(), {source_name}[0..{last}]))"
+                    ),
                 ]);
                 format!("if {source_name}.len() > 0 {present} else {{ {option}.None }}")
             }

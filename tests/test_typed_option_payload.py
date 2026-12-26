@@ -556,3 +556,105 @@ test "last and empty prefix" {
 }
 """)
         subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_split_at_checked_bounds_and_evaluation(self):
+        source = self.root / "mid.rs"
+        source.write_text("""
+fn lengths<T: Copy>(a: &[T], i: usize) -> usize {
+    match a.split_at_checked(i) { Some((l, r)) => l.len() * 100 + r.len(), None => 777 }
+}
+fn region(code_units: &[u8], region_len: usize) -> Result<u32, u32> {
+    let Some((head, tail)) = code_units.split_at_checked(region_len) else {
+        return Err(711);
+    };
+    let first = if head.is_empty() { 0 } else { head[0] as u32 };
+    let second = if tail.is_empty() { 0 } else { tail[0] as u32 };
+    Ok(first * 1000 + second)
+}
+pub fn parse(n: u32) -> u32 {
+    let a = [11u8, 21, 31];
+    let i = if n & 4 != 0 { usize::MAX } else { (n & 3) as usize };
+    let value = match region(&a, i) { Ok(score) => score, Err(e) => e };
+    value + lengths(&a, i) as u32
+}
+fn checked(a: &[u32], n: u32, trace: &mut u32) -> Result<u32, u32> {
+    let (left, right) = ({ *trace += 1; a }).split_at_checked({
+        *trace = *trace * 10 + 2;
+        if n & 8 != 0 { return Err(900); }
+        (n & 7) as usize
+    }).ok_or_else(|| { *trace = *trace * 10 + 3; 901u32 })?;
+    Ok(left.len() as u32 * 100 + right.len() as u32)
+}
+pub fn ordered(n: u32) -> u32 {
+    let mut trace = 0u32;
+    let a = [14u32, 34, 44];
+    let result = match checked(&a, n, &mut trace) { Ok(v) => v, Err(e) => e };
+    trace * 1000 + result
+}
+pub fn rebind(n: u32) -> u32 {
+    let a = [71000u32, 11000, 93];
+    let b = [17u32, 35, 41];
+    let mut data = &a[..];
+    let pair = data.split_at_checked({ data = &b[..]; (n & 3) as usize });
+    let value = match pair {
+        Some((left, right)) => if left.len() > 0 { left[0] } else { right[0] },
+        None => 90,
+    };
+    value + data[0]
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["parse", "ordered", "rebind"])
+        self.assertEqual(report["verified_samples"], 96)
+        for file in ["port.blood", "module.blood"]:
+            self.assertNotIn("assert false", (port / file).read_text())
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "immutable split boundaries" {
+    let a: [u16; 3] = [12u16, 15u16, 18u16]
+    assert lengths(a, 0) == 3
+    assert lengths(a, 1) == 102
+    assert lengths(a, 3) == 300
+    assert lengths(a, 4) == 777
+    assert lengths(a, 18446744073709551615u64) == 777
+    assert lengths(a[0..0], 0) == 0
+    assert lengths(a[0..0], 1) == 777
+    assert parse(1) == 11123
+    assert ordered(3) == 12300
+    assert ordered(4) == 123901
+    assert ordered(8) == 12900
+    assert rebind(0) == 71017
+    assert rebind(3) == 71017
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_split_at_checked_rejects_mutable_or_escaping_views(self):
+        source = self.root / "mid_reject.rs"
+        source.write_text("""
+use std::cell::Cell;
+struct Guard(u32);
+impl Drop for Guard { fn drop(&mut self) { println!("dropped"); } }
+fn cells(a: &[Cell<u32>]) -> bool { a.split_at_checked(1).is_some() }
+fn drops(a: &[Guard]) -> bool { a.split_at_checked(1).is_some() }
+fn escape(a: &[u8]) -> Option<(&[u8], &[u8])> { a.split_at_checked(1) }
+fn store<'a>(a: &'a [u8], out: &mut &'a [u8]) {
+    if let Some((_, tail)) = a.split_at_checked(1) { *out = tail; }
+}
+fn mutable(a: &mut [u8]) -> bool { a.split_at_checked(1).is_some() }
+fn mutate(a: &mut [u8]) -> bool { a.split_at_mut_checked(1).is_some() }
+fn nested(a: &[&u8]) -> bool { a.split_at_checked(1).is_some() }
+fn text(a: &str) -> bool { a.split_at_checked(1).is_some() }
+fn identity(a: &[u8]) -> bool {
+    match a.split_at_checked(1) { Some((v, _)) => std::ptr::eq(v, &a[..1]), None => false }
+}
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        _, items = self.translate(source, self.root / "port")
+        for name in ["escape", "store"]:
+            self.assertEqual(items[name]["todo"], "escaping split_at_checked view")
+        self.assertEqual(items["mutable"]["todo"], "mutable split_at_checked receiver")
+        for name in ["cells", "drops", "mutate", "nested", "text", "identity"]:
+            self.assertIsNotNone(items[name]["todo"], name)
