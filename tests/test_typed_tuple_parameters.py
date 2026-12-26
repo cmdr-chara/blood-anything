@@ -48,6 +48,11 @@ pub fn mutate_after_call() -> ((String, u32), u32) {
 pub fn cell_tuple_set(&(ref x,): &(Cell<u32>,)) {
     x.set(3);
 }
+pub struct Heavy { pub text: String, pub n: u32 }
+pub fn local_pair(a: &Heavy, b: &Heavy) -> usize {
+    let (x, y) = (a, b);
+    x.text.len() + y.text.len()
+}
 '''
 
 ORACLE = SOURCE + r'''
@@ -94,6 +99,7 @@ class TypedTupleParameters(unittest.TestCase):
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             self.assertIsNotNone(items["cell_tuple_set"]["todo"])
+            self.assertEqual(items["local_pair"]["todo"], "non-scalar tuple binding")
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],

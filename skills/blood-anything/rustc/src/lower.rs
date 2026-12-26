@@ -5652,11 +5652,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
     }
 
-    fn tuple_binding(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
+    fn tuple_binding(&mut self, pat: &'tcx Pat<'tcx>, input_snapshot: bool) -> Code {
         let ty = self.check.pat_ty(pat);
         if !self.plain_copy_data(ty)
             && !self.program.types.owned_text(ty)
-            && !self.program.types.snapshot_borrowed_data(ty)
+            && !(input_snapshot && self.program.types.snapshot_borrowed_data(ty))
             && self.program.types.borrowed(ty)
         {
             return Err("non-scalar tuple binding".into());
@@ -5665,16 +5665,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             PatKind::Tuple([], rest) if rest.as_opt_usize().is_none() => Ok("()".into()),
             PatKind::Tuple([field], rest) if rest.as_opt_usize().is_none() => Ok(format!(
                 "BaTuple1 {{ field0: {} }}",
-                self.tuple_binding(field)?
+                self.tuple_binding(field, input_snapshot)?
             )),
             PatKind::Tuple(fields, rest) if fields.len() >= 2 && rest.as_opt_usize().is_none() => {
                 let fields = fields
                     .iter()
-                    .map(|field| self.tuple_binding(field))
+                    .map(|field| self.tuple_binding(field, input_snapshot))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("({})", fields.join(", ")))
             }
-            PatKind::Ref(inner, ..) => self.tuple_binding(inner),
+            PatKind::Ref(inner, ..) => self.tuple_binding(inner, input_snapshot),
             PatKind::Binding(hir::BindingMode::MUT, key, _, None)
                 if !self.check.pat_ty(pat).is_ref() =>
             {
@@ -6907,7 +6907,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if matches!(param.pat.kind, PatKind::Tuple(..))
                     || matches!(param.pat.kind, PatKind::Ref(inner, ..) if matches!(inner.kind, PatKind::Tuple(..)))
                 {
-                    let pat = self.tuple_binding(param.pat)?;
+                    let pat = self.tuple_binding(param.pat, true)?;
                     let (name, ty) = &self.program.functions[&self.key].params[index];
                     lines.push(format!("let {pat}: {ty} = {name}"));
                 }
@@ -7655,7 +7655,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     }
                     let pat = match local.pat.kind {
                         PatKind::Tuple(..) if local.els.is_none() => {
-                            self.tuple_binding(local.pat)?
+                            self.tuple_binding(local.pat, false)?
                         }
                         PatKind::Binding(hir::BindingMode::MUT, key, _, None) => {
                             self.local_name(key)
