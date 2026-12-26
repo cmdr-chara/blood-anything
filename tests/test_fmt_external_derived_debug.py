@@ -42,6 +42,42 @@ impl core::fmt::Debug for Manual {
     }
 }
 
+pub struct GenericManual<T>(pub usize, pub T);
+impl<T> core::fmt::Debug for GenericManual<T> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "generic{}", self.0)
+    }
+}
+
+pub struct StaticManual;
+impl core::fmt::Debug for StaticManual {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "static")
+    }
+}
+
+pub struct ManualText<'a>(pub &'a str);
+impl<'a> core::fmt::Debug for ManualText<'a> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "text{}", self.0)
+    }
+}
+
+pub struct Branchy(pub usize);
+impl core::fmt::Debug for Branchy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == 0 { write!(f, "zero") } else { write!(f, "n{}", self.0) }
+    }
+}
+
+pub struct MultiWrite(pub usize);
+impl core::fmt::Debug for MultiWrite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "a")?;
+        write!(f, "{}", self.0)
+    }
+}
+
 #[derive(Debug)]
 pub struct CloneEffect(pub u8);
 impl Clone for CloneEffect {
@@ -55,7 +91,7 @@ pub struct Interior(pub std::cell::Cell<u8>);
 '''
 
 APP = r'''
-use depfmt::{CloneEffect, ExtNamed, ExtTuple, ExtUnit, Interior, Manual};
+use depfmt::{Branchy, CloneEffect, ExtNamed, ExtTuple, ExtUnit, GenericManual, Interior, Manual, ManualText, MultiWrite, StaticManual};
 
 pub fn named(x: ExtNamed) -> String {
     format!("{x:?}")
@@ -92,6 +128,40 @@ pub fn manual(x: Manual) -> String {
     format!("{x:?}")
 }
 
+pub fn manual_static() -> String {
+    format!("{:?}", StaticManual)
+}
+
+pub fn manual_text(x: ManualText<'_>) -> String {
+    format!("{x:?}")
+}
+
+pub fn manual_literal() -> String {
+    format!("{:?}", Manual(3))
+}
+
+pub fn manual_effect() -> (usize, String) {
+    let mut calls = 0usize;
+    let text = format!("{:?}", { calls += 1; Manual(8) });
+    (calls, text)
+}
+
+pub fn manual_generic<T>(x: GenericManual<T>) -> String {
+    format!("{x:?}")
+}
+
+pub fn generic_u32() -> String {
+    manual_generic(GenericManual(5, 1u32))
+}
+
+pub fn branchy(x: Branchy) -> String {
+    format!("{x:?}")
+}
+
+pub fn multi_write(x: MultiWrite) -> String {
+    format!("{x:?}")
+}
+
 pub fn bad_clone(x: CloneEffect) -> String {
     format!("{x:?}")
 }
@@ -102,7 +172,7 @@ pub fn interior(x: Interior) -> String {
 '''
 
 ORACLE = r'''
-use depfmt::{make, ExtTuple, ExtUnit};
+use depfmt::{make, ExtTuple, ExtUnit, Manual, ManualText, GenericManual, StaticManual};
 fn main() {
     println!("{}", app::named(make(7, "a\n'é".to_string())));
     println!("{}", app::tuple(ExtTuple(9, vec![false, true].into_boxed_slice())));
@@ -113,6 +183,13 @@ fn main() {
     let effect = app::effect(5);
     println!("{}|{}", effect.0, effect.1);
     println!("{}", app::literal());
+    println!("{}", app::manual(Manual(42)));
+    println!("{}", app::manual_literal());
+    let me = app::manual_effect();
+    println!("{}|{}", me.0, me.1);
+    println!("{}", app::manual_generic(GenericManual(5, true)));
+    println!("{}", app::manual_text(ManualText("é🦀")));
+    println!("{}", app::manual_static());
 }
 '''
 
@@ -160,15 +237,15 @@ class ExternalDerivedDebug(unittest.TestCase):
             (app / "src/lib.rs").write_text(APP)
             (app / "src/main.rs").write_text(ORACLE)
             oracle = subprocess.check_output(["cargo", "run", "--quiet"], cwd=app, text=True).splitlines()
-            self.assertEqual(len(oracle), 7)
+            self.assertEqual(len(oracle), 13)
 
             port = root / "port"
             subprocess.run([*CLI, app / "Cargo.toml", port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ("named", "tuple", "unit", "no_clone", "reuse", "effect", "literal"):
+            for name in ("named", "tuple", "unit", "no_clone", "reuse", "effect", "literal", "manual", "manual_literal", "manual_effect", "manual_generic", "generic_u32", "manual_text", "manual_static"):
                 self.assertIsNone(items[name]["todo"], name)
-            for name in ("manual", "bad_clone", "interior"):
+            for name in ("bad_clone", "interior", "branchy", "multi_write"):
                 self.assertIsNotNone(items[name]["todo"], name)
 
             checked = subprocess.run(
@@ -192,6 +269,13 @@ class ExternalDerivedDebug(unittest.TestCase):
                 '    assert reuse(Ext_depfmt__ExtNamed { len: 4u64, which: [true, false, false], text: "keep" }) == (4u64, ' + blood_string(reuse_text) + ')',
                 '    assert effect(5u64) == (1u64, ' + blood_string(effect_text) + ')',
                 '    assert literal() == ' + blood_string(oracle[6]),
+                '    assert manual(Ext_depfmt__Manual { field0: 42u64 }) == ' + blood_string(oracle[7]),
+                '    assert manual_literal() == ' + blood_string(oracle[8]),
+                '    assert manual_effect() == (1u64, ' + blood_string(oracle[9].split('|', 1)[1]) + ')',
+                '    assert manual_generic<bool>(Ext_depfmt__GenericManual { field0: 5u64, field1: true }) == ' + blood_string(oracle[10]),
+                '    assert manual_text(Ext_depfmt__ManualText { field0: "é🦀" }) == ' + blood_string(oracle[11]),
+                '    assert manual_static() == ' + blood_string(oracle[12]),
+
                 '}',
                 '',
             ]))

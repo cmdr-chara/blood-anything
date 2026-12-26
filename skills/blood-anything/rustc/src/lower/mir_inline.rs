@@ -2825,27 +2825,43 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     return Ok(self.diverging(self.instantiate(self.local_ty(destination.local))));
                 }
                 if self.fmt_tail {
-                    let mut inputs = Vec::new();
-                    for operand in args.iter() {
-                        let input = self.eval_operand(&operand.node, &env)?;
-                    if Self::shape_has_box_address(&input.shape) {
-                        return Err("mir observable box address call".into());
-                    }
-                    inputs.push(input);
-                    }
-                    if self.is_formatter_write_str(id)
-                        && inputs.len() == 2
-                        && destination.local == mir::Local::ZERO
-                        && destination.projection.is_empty()
-                        && target.is_some_and(|next| self.tail_returns(self.body, next))
-                    {
-                        let mut write = inputs[1].clone();
-                        write.shape = MirShape::FormattedText;
+                    let format_constructor = self.tcx().crate_name(id.krate).as_str() == "core"
+                        && ((self.tcx().def_path_str(id).contains("fmt::rt::Argument")
+                            && self.tcx().item_name(id).as_str() == "new_display")
+                            || (self.tcx().def_path_str(id).contains("fmt::Arguments")
+                                && matches!(
+                                    self.tcx().item_name(id).as_str(),
+                                    "new" | "from_str"
+                                )));
+                    if !format_constructor {
+                        let mut inputs = Vec::new();
+                        for operand in args.iter() {
+                            let input = self.eval_operand(&operand.node, &env)?;
+                            if Self::shape_has_box_address(&input.shape) {
+                                return Err("mir observable box address call".into());
+                            }
+                            inputs.push(input);
+                        }
+                        let direct_write = self.is_formatter_write_str(id);
+                        let fmt_write = self.is_formatter_write_fmt(id)
+                            && matches!(
+                                inputs.get(1).map(|input| &input.shape),
+                                Some(MirShape::FormattedText)
+                            );
+                        if (direct_write || fmt_write)
+                            && inputs.len() == 2
+                            && destination.local == mir::Local::ZERO
+                            && destination.projection.is_empty()
+                            && target.is_some_and(|next| self.tail_returns(self.body, next))
+                        {
+                            let mut write = inputs[1].clone();
+                            write.shape = MirShape::FormattedText;
+                            path.remove(&start);
+                            return Ok(write);
+                        }
                         path.remove(&start);
-                        return Ok(write);
+                        return Err("fmt write or effect".into());
                     }
-                    path.remove(&start);
-                    return Err("fmt write or effect".into());
                 }
                 if let [source, pattern] = args.as_ref()
                     && self.place_ty_of(&source.node).peel_refs().is_str()
@@ -2978,6 +2994,17 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         &inputs[1],
                         destination.local.as_usize(),
                     )?
+                } else if self.tcx().crate_name(id.krate).as_str() == "core"
+                    && self.tcx().def_path_str(id).contains("fmt::Arguments")
+                    && self.tcx().item_name(id).as_str() == "from_str"
+                    && inputs.len() == 1
+                    && inputs[0].ty.peel_refs().is_str()
+                {
+                    MirValue {
+                        text: inputs[0].text.clone(),
+                        ty: self.tcx().types.str_,
+                        shape: MirShape::FormattedText,
+                    }
                 } else if self.tcx().intrinsic(id).is_some() {
                     if self
                         .tcx()
@@ -5556,6 +5583,39 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.std_results.insert(site.hir_id);
         }
         Ok(Some(block(&lines)))
+    }
+
+    // Evaluate a non-local Debug/Display-style implementation as the exact
+    // text written to the infallible in-memory formatter. The receiver is
+    // already bound by the caller, so this never re-evaluates its expression.
+    pub(super) fn external_fmt_text(
+        &mut self,
+        instance: ty::Instance<'tcx>,
+        receiver_ty: Ty<'tcx>,
+        receiver_text: String,
+    ) -> Result<String, String> {
+        if instance.def_id().is_local() || !self.tcx.is_mir_available(instance.def_id()) {
+            return Err("fmt external metadata".into());
+        }
+        let body = self.tcx.optimized_mir(instance.def_id());
+        let mut shell = MirInline {
+            lower: self,
+            body,
+            args: instance.args,
+            depth: 0,
+            aliases: std::cell::RefCell::new(HashMap::new()),
+            closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
+            machine: false,
+            has_bounds_check: false,
+            fmt_tail: false,
+        };
+        let receiver = MirValue {
+            text: receiver_text,
+            ty: receiver_ty,
+            shape: MirShape::Plain,
+        };
+        shell.eval_single_write_fmt(instance, &receiver)
     }
 
     // Inline a small acyclic dependency body from MIR. This is deliberately a
