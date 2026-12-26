@@ -83,6 +83,9 @@ pub struct Function<'tcx> {
     // Traits whose associated types are passed as extra parameters.
     pub traits: Vec<(DefId, u32)>,
     pub projections: BTreeSet<String>,
+    // Two successive associated types used as a constant receiver, keyed
+    // by the exact Rust type so identically named items cannot alias.
+    pub nested_constants: HashMap<Ty<'tcx>, (DefId, String)>,
     pub projection_types: BTreeMap<String, String>,
     // Type parameters exactly equal to an associated projection are printed
     // as that projection so operation witnesses typecheck.
@@ -532,11 +535,25 @@ pub(crate) fn option_ref_copy_param<'tcx>(
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct NestedConstant {
+    first: DefId,
+    second: DefId,
+    owner: DefId,
+}
+
+#[derive(Default)]
+struct TraitUses {
+    direct: HashSet<(DefId, u32)>,
+    nested: HashSet<(NestedConstant, u32)>,
+}
+
 struct TraitUseScan<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     check: &'a TypeckResults<'tcx>,
     owner: DefId,
     uses: HashSet<(DefId, u32)>,
+    nested_constants: HashSet<(NestedConstant, u32)>,
     edges: Vec<(u32, DefId, u32)>,
     all_trait_impls: &'a HashMap<DefId, Vec<DefId>>,
 }
@@ -567,6 +584,25 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
                 }
             }
             _ => (),
+        }
+    }
+
+    fn record_nested_constant(&mut self, receiver: Ty<'tcx>, owner: DefId) {
+        if let ty::Alias(_, outer) = receiver.kind()
+            && let ty::AliasTyKind::Projection { def_id: second } = outer.kind
+            && outer.args.len() == 1
+            && let ty::Alias(_, inner) = outer.args.type_at(0).kind()
+            && let ty::AliasTyKind::Projection { def_id: first } = inner.kind
+            && inner.args.len() == 1
+            && let ty::Param(param) = inner.args.type_at(0).kind()
+        {
+            self.record(outer.args.type_at(0), self.tcx.parent(second));
+            let path = NestedConstant {
+                first,
+                second,
+                owner,
+            };
+            self.nested_constants.insert((path, param.index));
         }
     }
 
@@ -720,11 +756,13 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 check,
                 owner: self.owner,
                 uses: HashSet::new(),
+                nested_constants: HashSet::new(),
                 edges: Vec::new(),
                 all_trait_impls: self.all_trait_impls,
             };
             hir::intravisit::Visitor::visit_expr(&mut nested, body.value);
             self.uses.extend(nested.uses);
+            self.nested_constants.extend(nested.nested_constants);
             self.edges.extend(nested.edges);
             return;
         }
@@ -843,6 +881,16 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     if let Some(tr) = self.tcx.trait_of_assoc(id) {
                         if let Some(self_ty) = args.iter().find_map(|arg| arg.as_type()) {
                             self.record(self_ty, tr);
+                            if args.len() == 1
+                                && self
+                                    .tcx
+                                    .type_of(id)
+                                    .instantiate_identity()
+                                    .skip_normalization()
+                                    == self.tcx.types.self_param
+                            {
+                                self.record_nested_constant(self_ty, tr);
+                            }
                         }
                     } else if args.has_non_region_param()
                         && let Ok(value) = crate::lower::ConstantExpr::new(self.tcx, id, args)
@@ -890,7 +938,7 @@ fn needed_trait_uses<'tcx>(
     tcx: TyCtxt<'tcx>,
     ids: &[DefId],
     all_trait_impls: &HashMap<DefId, Vec<DefId>>,
-) -> HashMap<DefId, HashSet<(DefId, u32)>> {
+) -> HashMap<DefId, TraitUses> {
     let mut scans = HashMap::new();
     let mut edges: HashMap<DefId, Vec<(u32, DefId, u32)>> = HashMap::new();
     for &id in ids {
@@ -904,6 +952,7 @@ fn needed_trait_uses<'tcx>(
             check,
             owner: id,
             uses: HashSet::new(),
+            nested_constants: HashSet::new(),
             edges: Vec::new(),
             all_trait_impls,
         };
@@ -920,29 +969,41 @@ fn needed_trait_uses<'tcx>(
                 }
             }
         }
-        scans.insert(id, scan.uses);
+        scans.insert(
+            id,
+            TraitUses {
+                direct: scan.uses,
+                nested: scan.nested_constants,
+            },
+        );
         edges.insert(id, scan.edges);
     }
-    let mut needed: HashMap<DefId, HashSet<(DefId, u32)>> = scans;
+    let mut needed = scans;
     loop {
         let mut changed = false;
         for (&caller, caller_edges) in &edges {
-            let mut additions = Vec::new();
+            let mut additions = TraitUses::default();
             for &(caller_param, callee, callee_param) in caller_edges {
-                let requirements: Vec<_> = needed
-                    .get(&callee)
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|(_, param)| *param == callee_param)
-                    .collect();
-                for (tr, _) in requirements {
-                    additions.push((tr, caller_param));
+                let Some(requirements) = needed.get(&callee) else {
+                    continue;
+                };
+                for &(tr, index) in &requirements.direct {
+                    if index == callee_param {
+                        additions.direct.insert((tr, caller_param));
+                    }
+                }
+                for &(path, index) in &requirements.nested {
+                    if index == callee_param {
+                        additions.nested.insert((path, caller_param));
+                    }
                 }
             }
             let entry = needed.entry(caller).or_default();
-            for addition in additions {
-                changed |= entry.insert(addition);
+            for addition in additions.direct {
+                changed |= entry.direct.insert(addition);
+            }
+            for addition in additions.nested {
+                changed |= entry.nested.insert(addition);
             }
         }
         if !changed {
@@ -1532,7 +1593,7 @@ impl<'tcx> Function<'tcx> {
         types: &Types<'tcx>,
         key: Key<'tcx>,
         errors: &mut BTreeMap<String, String>,
-        needed_traits: &HashSet<(DefId, u32)>,
+        uses: &TraitUses,
     ) -> Result<(), String> {
         let tcx = types.tcx;
         let id = key.id;
@@ -1554,6 +1615,8 @@ impl<'tcx> Function<'tcx> {
         }
         types.projections.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
+        types.nested_constants.borrow_mut().clear();
+        let needed_traits = &uses.direct;
         let generics = tcx.generics_of(id);
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_trait_clause() else {
@@ -1713,6 +1776,22 @@ impl<'tcx> Function<'tcx> {
                     self.generics.push(format!("{name}: {bound}"));
                 }
             }
+        }
+        if key.args.is_none() {
+            let mut nested: Vec<_> = uses.nested.iter().copied().collect();
+            nested.sort_by_key(|(path, index)| {
+                (
+                    *index,
+                    tcx.def_path_str(path.first),
+                    tcx.def_path_str(path.second),
+                )
+            });
+            for (path, index) in nested {
+                self.nested_constant(tcx, id, generics.param_at(index as usize, tcx), path)?;
+            }
+            types
+                .nested_constants
+                .replace(self.nested_constants.clone());
         }
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_projection_clause() else {
@@ -2090,6 +2169,78 @@ impl<'tcx> Function<'tcx> {
             ty::TraitRef::new(tcx, owner, [param_ty]),
         );
         infcx.predicate_must_hold_modulo_regions(&obligation)
+    }
+
+    // For T::Pixel::Subpixel, tie both synthetic parameters to their
+    // respective Rust witnesses before dispatching the constant on Subpixel.
+    fn nested_constant(
+        &mut self,
+        tcx: TyCtxt<'tcx>,
+        id: DefId,
+        param: &ty::GenericParamDef,
+        path: NestedConstant,
+    ) -> Result<(), String> {
+        let NestedConstant {
+            first,
+            second,
+            owner,
+        } = path;
+        let middle = tcx.parent(second);
+        let root = tcx.parent(first);
+        let first_name =
+            projection_name(tcx, projection_owner_name(param.name, param.index), first);
+        let name = projection_name(tcx, &first_name, second);
+        let unsupported = || format!("unsupported nested constant {name}");
+        if ![root, middle, owner]
+            .iter()
+            .all(|&tr| tr.is_local() && tcx.generics_of(tr).count() == 1)
+            || associated_types(tcx, middle) != [second]
+            || !associated_types(tcx, owner).is_empty()
+            || !projection_copy(tcx, second)
+            || !self.projections.contains(&first_name)
+            || !self
+                .projection_sources
+                .get(&first_name)
+                .is_some_and(|&(_, index, item)| index == param.index && item == first)
+            || self
+                .generics
+                .iter()
+                .any(|g| g.split(':').next() == Some(&name))
+            || self
+                .generics
+                .iter()
+                .filter(|g| g.split(':').next() == Some(&first_name))
+                .count()
+                != 1
+        {
+            return Err(unsupported());
+        }
+        let first_ty = normalize_param_projection(tcx, id, param, first).ok_or_else(unsupported)?;
+        if !same_projection(first_ty, first, param) {
+            return Err(unsupported());
+        }
+        let ty = Ty::new_projection(tcx, ty::IsRigid::No, second, [first_ty]);
+        let env = ty::TypingEnv::post_analysis(tcx, id);
+        let ty = tcx
+            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
+            .map_err(|_| unsupported())?;
+        if !matches!(ty.kind(), ty::Alias(_, alias)
+            if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == second)
+                && alias.args.type_at(0) == first_ty)
+        {
+            return Err(unsupported());
+        }
+        ensure_generic_bound(
+            &mut self.generics,
+            &first_name,
+            &format!("{}<{name}>", trait_name(tcx, middle)),
+        );
+        self.generics
+            .push(format!("{name}: Copy + {}", trait_name(tcx, owner)));
+        self.nested_traits.extend([middle, owner]);
+        self.projection_copies.insert(name.clone());
+        self.nested_constants.insert(ty, (owner, name));
+        Ok(())
     }
 
     fn emit_projected_trait(
@@ -2827,6 +2978,10 @@ impl<'tcx> Program<'tcx> {
         self.types
             .projection_types
             .replace(self.functions[&key].projection_types.clone());
+        let previous_nested = self
+            .types
+            .nested_constants
+            .replace(self.functions[&key].nested_constants.clone());
         let previous_substitutions = self
             .types
             .projection_substitutions
@@ -2875,6 +3030,7 @@ impl<'tcx> Program<'tcx> {
         {
             code = Err(blocked.clone());
         }
+        self.types.nested_constants.replace(previous_nested);
         self.types.typing_env.replace(previous_env);
         if matches!(&code, Err(reason) if reason == "generic trait operation")
             && lower.request.is_none()
@@ -3499,6 +3655,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         cow_bytes_used: false.into(),
         projections: Default::default(),
         projection_types: Default::default(),
+        nested_constants: Default::default(),
         projection_substitutions: Default::default(),
         typing_env: std::cell::RefCell::new(None),
         external_definitions: Default::default(),
@@ -3660,7 +3817,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     types.prepare_views(pruned_structs, |name| unique_name(name, &mut used));
     let mut errors = BTreeMap::new();
     let needed_trait_map = needed_trait_uses(tcx, &ids, &types.all_trait_impls);
-    let empty_traits = HashSet::new();
+    let empty_traits = TraitUses::default();
     let required_traits = |id: DefId| needed_trait_map.get(&id).unwrap_or(&empty_traits);
     let mut ids: Vec<_> = ids.into_iter().map(Key::original).collect();
     let mut program = Program {

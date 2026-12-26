@@ -1800,6 +1800,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     } else if type_index < rust_names.len() && name == rust_names[type_index] {
                         mapped.push(self.ty(types[type_index])?);
                         type_index += 1;
+                    } else if let Some((&term, _)) = function
+                        .nested_constants
+                        .iter()
+                        .find(|(_, (_, declared))| declared == name)
+                    {
+                        let projected = ty::EarlyBinder::bind(self.tcx, term)
+                            .instantiate(self.tcx, instantiation)
+                            .skip_normalization();
+                        mapped.push(self.ty(projected)?);
                     } else if caller.iter().any(|generic| base(generic) == name)
                         && (!function.projection_sources.contains_key(name) || {
                             let same_projection = function

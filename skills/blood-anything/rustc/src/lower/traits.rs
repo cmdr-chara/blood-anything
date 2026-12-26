@@ -578,6 +578,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             .ok_or_else(|| format!("generic constant {}", tcx.def_path_str(id)))?;
         let function = &self.program.functions[&self.key];
         let type_param = |param: ty::ParamTy| type_param_name(param.name, param.index);
+        let raw_ty = tcx.type_of(id).instantiate(tcx, args).skip_normalization();
         let implementor_index = match self_ty.kind() {
             ty::Param(param) => Some(param.index),
             ty::Alias(_, alias)
@@ -612,10 +613,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 (owner, Some(assoc), type_param(*param))
             }
+            ty::Alias(..)
+                if let Some((owner, name)) = function.nested_constants.get(&self_ty)
+                    && *owner == const_trait
+                    && args.len() == 1
+                    && raw_ty == self_ty =>
+            {
+                (const_trait, None, name.clone())
+            }
             _ => return Err(format!("generic constant {}", tcx.def_path_str(id))),
         };
-        let raw_ty = tcx.type_of(id).instantiate(tcx, args).skip_normalization();
         let output = match raw_ty.kind() {
+            ty::Alias(..) if projection.is_none() && raw_ty == self_ty => "Self".into(),
             ty::Param(param)
                 if param.name == rustc_span::kw::SelfUpper
                     || Some(param.index) == implementor_index =>

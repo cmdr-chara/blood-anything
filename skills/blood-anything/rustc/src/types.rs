@@ -810,6 +810,7 @@ pub struct Types<'tcx> {
     pub witness_declarations: RefCell<BTreeMap<String, String>>,
     // Associated types declared as parameters of the current function.
     pub projections: RefCell<BTreeSet<String>>,
+    pub nested_constants: RefCell<HashMap<Ty<'tcx>, (DefId, String)>>,
     pub projection_types: RefCell<std::collections::BTreeMap<String, String>>,
     // Exact associated-type equalities in the current Rust caller, printed
     // using the projection because operation witnesses use that namespace.
@@ -1396,7 +1397,9 @@ impl<'tcx> Types<'tcx> {
             .collect();
         let outer = self.projections.replace(own);
         let outer_types = self.projection_types.replace(Default::default());
+        let nested = self.nested_constants.take();
         let mapped = map(self);
+        self.nested_constants.replace(nested);
         self.projections.replace(outer);
         self.projection_types.replace(outer_types);
         mapped
@@ -1721,6 +1724,9 @@ impl<'tcx> Types<'tcx> {
         if cow_byte_slice(tcx, ty) {
             self.cow_bytes_used.set(true);
             return Ok("BaCowBytes".into());
+        }
+        if let Some((_, name)) = self.nested_constants.borrow().get(&ty) {
+            return Ok(name.clone());
         }
         if let Some(projected) = into_iterator_item_projection(tcx, ty) {
             return self.blood(projected);
