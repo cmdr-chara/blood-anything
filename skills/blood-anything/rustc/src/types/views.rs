@@ -18,6 +18,8 @@ use rustc_span::Symbol;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub const RC_IDENTITY: &str = "BaOpaqueRcIdentity";
+
 pub struct View {
     pub(super) name: String,
     pub(super) declaration: String,
@@ -485,6 +487,123 @@ impl<'tcx> Types<'tcx> {
             .then(|| args.type_at(0))
     }
 
+    fn rc_cell(&self, ty: Ty<'tcx>) -> bool {
+        self.rc_target(ty)
+            .and_then(|target| target.ty_adt_def())
+            .is_some_and(|cell| {
+                self.tcx
+                    .is_diagnostic_item(rustc_span::sym::RefCell, cell.did())
+            })
+    }
+
+    pub fn rc_identity_input(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Ref(_, inner, hir::Mutability::Not) = *ty.kind() else {
+            return false;
+        };
+        if self.rc_cell(inner) {
+            return true;
+        }
+        let ty::Adt(def, args) = *inner.kind() else {
+            return false;
+        };
+        if !def.is_struct() {
+            return false;
+        }
+        let [field] = def.non_enum_variant().fields.raw.as_slice() else {
+            return false;
+        };
+        self.rc_cell(field.ty(self.tcx, args).skip_normalization())
+    }
+
+    // The input boundary assigns the same opaque token to aliases and distinct
+    // tokens to distinct live allocations. Neither an address nor the contents
+    // of the cell are available, even when the latter are mutably borrowed.
+    fn rc_identity_binding(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        arg: &'tcx hir::Expr<'tcx>,
+    ) -> Option<hir::HirId> {
+        let ty::Ref(_, rc, hir::Mutability::Not) = *check.expr_ty(arg).kind() else {
+            return None;
+        };
+        if !self.rc_cell(rc)
+            || check.expr_adjustments(arg).iter().any(|a| {
+                !matches!(
+                    a.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+        {
+            return None;
+        }
+        let mut root = arg;
+        if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = arg.kind {
+            root = place;
+            if let E::Field(base, _) = place.kind {
+                root = base;
+            }
+            // Field lookup may call a custom Deref, even when both wrappers
+            // erase to the same token. Only peel built-in reference loads.
+            if check
+                .expr_adjustments(root)
+                .iter()
+                .any(|a| !matches!(a.kind, Adjust::Deref(DerefAdjustKind::Builtin)))
+            {
+                return None;
+            }
+            if let E::Unary(hir::UnOp::Deref, inner) = root.kind {
+                if !check.expr_ty(inner).is_ref() || !check.expr_adjustments(inner).is_empty() {
+                    return None;
+                }
+                root = inner;
+            }
+        }
+        let E::Path(hir::QPath::Resolved(_, path)) = root.kind else {
+            return None;
+        };
+        let Res::Local(binding) = path.res else {
+            return None;
+        };
+        (self.rc_identity_input(check.expr_ty(root))
+            && matches!(self.tcx.parent_hir_node(binding), hir::Node::Param(_))
+            && self.tcx.hir_enclosing_body_owner(binding) == binding.owner.def_id)
+            .then_some(binding)
+    }
+
+    pub fn rc_ptr_eq(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        expr: &'tcx hir::Expr<'tcx>,
+    ) -> Option<[hir::HirId; 2]> {
+        let E::Call(fun, [left, right]) = expr.kind else {
+            return None;
+        };
+        let E::Path(ref path) = fun.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::AssocFn, id) = check.qpath_res(path, fun.hir_id) else {
+            return None;
+        };
+        let tcx = self.tcx;
+        if id.is_local()
+            || tcx.item_name(id).as_str() != "ptr_eq"
+            || tcx.trait_of_assoc(id).is_some()
+        {
+            return None;
+        }
+        let owner = tcx
+            .type_of(tcx.impl_of_assoc(id)?)
+            .instantiate_identity()
+            .skip_normalization();
+        if !tcx.is_diagnostic_item(rustc_span::sym::Rc, owner.ty_adt_def()?.did()) {
+            return None;
+        }
+        Some([
+            self.rc_identity_binding(check, left)?,
+            self.rc_identity_binding(check, right)?,
+        ])
+    }
+
     // Both the use checker and lowering must agree on which projections
     // are transparent. In particular a user-defined as_ref may run code.
     pub fn rc_projection(
@@ -577,6 +696,36 @@ impl<'tcx> Types<'tcx> {
                 return Err("specialized Rc cell snapshot".into());
             }
             return Ok(read.input);
+        }
+        if self.rc_identity_input(ty) {
+            let generics = self.tcx.generics_of(body.value.hir_id.owner.def_id);
+            if (0..generics.count())
+                .any(|i| generics.param_at(i, self.tcx).name.as_str() == RC_IDENTITY)
+            {
+                return Err("shadowed Rc identity type".into());
+            }
+            let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) =
+                body.params[index].pat.kind
+            else {
+                return Err("expected shared Rc identity binding".into());
+            };
+            let mut uses = IdentityUses {
+                types: self,
+                check: self.tcx.typeck_body(body.id()),
+                binding,
+                invalid: false,
+            };
+            uses.visit_expr(body.value);
+            if uses.invalid {
+                return Err("unsupported use of Rc allocation identity".into());
+            }
+            self.witness_declarations
+                .borrow_mut()
+                .entry(RC_IDENTITY.into())
+                .or_insert_with(|| {
+                    format!("@derive(Copy)\npub struct {RC_IDENTITY} {{ token: u64 }}")
+                });
+            return Ok(RC_IDENTITY.into());
         }
         // Erase only a shared Rc input. The handle stays in Rust, and every
         // use must project the pointee without observing the allocation.
@@ -694,6 +843,28 @@ fn getter_tail<'tcx>(body: &'tcx hir::Body<'tcx>) -> Option<(hir::HirId, &'tcx h
 
 fn local_path(expr: &hir::Expr<'_>, binding: hir::HirId) -> bool {
     matches!(expr.kind, E::Path(hir::QPath::Resolved(_, path)) if path.res == Res::Local(binding))
+}
+
+struct IdentityUses<'a, 'tcx> {
+    types: &'a Types<'tcx>,
+    check: &'a ty::TypeckResults<'tcx>,
+    binding: hir::HirId,
+    invalid: bool,
+}
+
+impl<'tcx> Visitor<'tcx> for IdentityUses<'_, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if self.invalid || self.types.rc_ptr_eq(self.check, expr).is_some() {
+            return;
+        }
+        if local_path(expr, self.binding) {
+            self.invalid = true;
+        } else if let E::Closure(closure) = expr.kind {
+            self.visit_expr(self.types.tcx.hir_body(closure.body).value);
+        } else {
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
 }
 
 // Check the source HIR, including operands that a lowering shortcut might
