@@ -50,73 +50,115 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(None);
         };
         let receiver_ty = self.check.expr_ty(receiver).peel_refs();
-        let Some((key, value)) = self.program.types.tree_map_parts(receiver_ty) else {
-            return Ok(None);
-        };
-        let shape_ok = match name {
-            "iter" => pair_shape(item)
-                .is_some_and(|(k, v)| shared_ref_to(k, key) && shared_ref_to(v, value)),
-            "keys" => shared_ref_to(item, key),
-            "values" => shared_ref_to(item, value),
-            "into_iter" => pair_shape(item).is_some_and(|(k, v)| k == key && v == value),
-            "into_values" => item == value,
-            _ => false,
-        };
-        if !shape_ok {
-            return Err("ordered cursor item shape".into());
-        }
-        let ordered_key = key.is_integral()
-            || key.is_bool()
-            || key.is_char()
-            || key.is_str()
-            || key
-                .ty_adt_def()
-                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
-            || matches!(key.kind(), ty::Param(param)
-                if self.program.functions[&self.key].ordered.contains(&param.index));
-        if !ordered_key {
-            return Err("ordered cursor key ordering".into());
-        }
-        let owned = matches!(name, "into_iter" | "into_values");
-        if !owned && (self.handwritten_clone(key) || self.handwritten_clone(value)) {
-            return Err("ordered cursor snapshot clone".into());
+        if let Some((key, value)) = self.program.types.tree_map_parts(receiver_ty) {
+            let shape_ok = match name {
+                "iter" => pair_shape(item)
+                    .is_some_and(|(k, v)| shared_ref_to(k, key) && shared_ref_to(v, value)),
+                "keys" => shared_ref_to(item, key),
+                "values" => shared_ref_to(item, value),
+                "into_iter" => pair_shape(item).is_some_and(|(k, v)| k == key && v == value),
+                "into_values" => item == value,
+                _ => false,
+            };
+            if !shape_ok {
+                return Err("ordered cursor item shape".into());
+            }
+            let ordered_key = key.is_integral()
+                || key.is_bool()
+                || key.is_char()
+                || key.is_str()
+                || key
+                    .ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+                || matches!(key.kind(), ty::Param(param)
+                    if self.program.functions[&self.key].ordered.contains(&param.index));
+            if !ordered_key {
+                return Err("ordered cursor key ordering".into());
+            }
+            let owned = matches!(name, "into_iter" | "into_values");
+            if !owned && (self.handwritten_clone(key) || self.handwritten_clone(value)) {
+                return Err("ordered cursor snapshot clone".into());
+            }
+
+            let item_ty = self.program.types.blood(item)?;
+            let key_ty = self.program.types.blood(key)?;
+            let value_ty = self.program.types.blood(value)?;
+            let pair_ty = format!("({key_ty}, {value_ty})");
+            let receiver = self.expr(receiver)?;
+            let source = self.unique_local(format!("baSeqSource{}", e.hir_id.local_id.as_u32()));
+            let input = if owned {
+                format!("move {receiver}")
+            } else {
+                format!("({receiver}).clone()")
+            };
+            let mut lines = vec![format!("let {source}: Vec<{pair_ty}> = {input}")];
+            let items = if matches!(name, "iter" | "into_iter") {
+                source.clone()
+            } else {
+                let out = self.unique_local(format!("baSeqItems{}", e.hir_id.local_id.as_u32()));
+                let pair = self.unique_local(format!("baSeqPair{}", e.hir_id.local_id.as_u32()));
+                let (element_ty, field) = if name == "keys" {
+                    (key_ty, "0")
+                } else {
+                    (value_ty, "1")
+                };
+                lines.push(format!("let {out}: Vec<{element_ty}> = []"));
+                lines.push(format!(
+                    "while {source}.len() != 0 {}",
+                    block(&[
+                        format!(
+                            "let {pair}: {pair_ty} = match (try {source}.remove(0)) {{ .Ok(p) => p, .Err(_) => {{ assert false }} }}"
+                        ),
+                        format!("{out}.push({pair}.{field})"),
+                    ])
+                ));
+                out
+            };
+            lines.push(format!("BaSeqCursor<{item_ty}> {{ items: {items} }}"));
+            return Ok(Some(block(&lines)));
         }
 
+        // Shared slice iteration snapshots immutable elements into a Vec.
+        // The snapshot is valid only for structural data: a handwritten Clone
+        // would be user code Rust does not run when creating an iterator.
+        // Owned vector iteration keeps the backing-Vec representation and is
+        // constructed by the identity conversion elsewhere.
+        let element = if receiver_ty
+            .ty_adt_def()
+            .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+        {
+            let ty::Adt(_, args) = receiver_ty.kind() else {
+                return Ok(None);
+            };
+            args.type_at(0)
+        } else if let ty::Slice(element) = receiver_ty.kind() {
+            *element
+        } else {
+            return Ok(None);
+        };
+        let slice_cursor = self.program.types.slice_iter_item(cursor_ty) == Some(element);
+        let shape_ok = matches!(name, "iter" | "into_iter")
+            && slice_cursor
+            && shared_ref_to(item, element);
+        if !shape_ok {
+            return Err("sequence cursor item shape".into());
+        }
+        if self.handwritten_clone(element) {
+            return Err("sequence cursor snapshot clone".into());
+        }
         let item_ty = self.program.types.blood(item)?;
-        let key_ty = self.program.types.blood(key)?;
-        let value_ty = self.program.types.blood(value)?;
-        let pair_ty = format!("({key_ty}, {value_ty})");
+        let element_ty = self.program.types.blood(element)?;
         let receiver = self.expr(receiver)?;
         let source = self.unique_local(format!("baSeqSource{}", e.hir_id.local_id.as_u32()));
-        let input = if owned {
-            format!("move {receiver}")
+        let input = if matches!(receiver_ty.kind(), ty::Slice(_)) {
+            format!("({receiver}).to_vec()")
         } else {
             format!("({receiver}).clone()")
         };
-        let mut lines = vec![format!("let {source}: Vec<{pair_ty}> = {input}")];
-        let items = if matches!(name, "iter" | "into_iter") {
-            source.clone()
-        } else {
-            let out = self.unique_local(format!("baSeqItems{}", e.hir_id.local_id.as_u32()));
-            let pair = self.unique_local(format!("baSeqPair{}", e.hir_id.local_id.as_u32()));
-            let (element_ty, field) = if name == "keys" {
-                (key_ty, "0")
-            } else {
-                (value_ty, "1")
-            };
-            lines.push(format!("let {out}: Vec<{element_ty}> = []"));
-            lines.push(format!(
-                "while {source}.len() != 0 {}",
-                block(&[
-                    format!(
-                        "let {pair}: {pair_ty} = match (try {source}.remove(0)) {{ .Ok(p) => p, .Err(_) => {{ assert false }} }}"
-                    ),
-                    format!("{out}.push({pair}.{field})"),
-                ])
-            ));
-            out
-        };
-        lines.push(format!("BaSeqCursor<{item_ty}> {{ items: {items} }}"));
+        let lines = vec![
+            format!("let {source}: Vec<{element_ty}> = {input}"),
+            format!("BaSeqCursor<{item_ty}> {{ items: {source} }}"),
+        ];
         Ok(Some(block(&lines)))
     }
 
@@ -156,18 +198,30 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(None);
         }
         let cursor_ty = self.check.expr_ty(receiver).peel_refs();
-        let Some(item) = self.program.types.sequence_cursor_item(cursor_ty) else {
+        let (item, direct_vec) = if let Some(item) = self.program.types.sequence_cursor_item(cursor_ty) {
+            (item, false)
+        } else if let Some(item) = self.program.types.vec_into_iter_item(cursor_ty) {
+            // The owned vector cursor is already represented by its remaining
+            // Vec, so removal mutates that vector directly rather than going
+            // through BaSeqCursor's `items` field.
+            (item, true)
+        } else {
             return Ok(None);
         };
         let item_ty = self.program.types.blood(item)?;
         let mut lines = Vec::new();
         let place = if matches!(name, "next" | "next_back") {
             let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
-                return Err("ordered cursor receiver place".into());
+                return Err("sequence cursor receiver place".into());
             };
             place
         } else {
             self.expr(receiver)?
+        };
+        let items = if direct_vec {
+            place.clone()
+        } else {
+            format!("{place}.items")
         };
         let result = match name {
             "next" | "next_back" => {
@@ -176,16 +230,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let index = if name == "next" {
                     "0".into()
                 } else {
-                    format!("{place}.items.len() - 1")
+                    format!("{items}.len() - 1")
                 };
                 lines.push(format!(
                     "let {out}: Option<{item_ty}> = Option<{item_ty}>.None"
                 ));
                 lines.push(format!(
-                    "if {place}.items.len() != 0 {}",
+                    "if {items}.len() != 0 {}",
                     block(&[
                         format!(
-                            "let {value}: {item_ty} = match (try {place}.items.remove({index})) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+                            "let {value}: {item_ty} = match (try {items}.remove({index})) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
                         ),
                         format!("{out} = Option<{item_ty}>.Some({value})"),
                     ])
@@ -194,10 +248,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             "size_hint" => {
                 let len = self.unique_local(format!("baSeqLen{}", e.hir_id.local_id.as_u32()));
-                lines.push(format!("let {len}: u64 = {place}.items.len()"));
+                lines.push(format!("let {len}: u64 = {items}.len()"));
                 format!("({len}, Option<u64>.Some({len}))")
             }
-            "len" => format!("{place}.items.len()"),
+            "len" => format!("{items}.len()"),
             _ => unreachable!(),
         };
         Ok(Some(with_setup(lines, result)))

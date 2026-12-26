@@ -1707,7 +1707,10 @@ impl<'tcx> Types<'tcx> {
         let ty::Adt(def, _) = ty.kind() else {
             return None;
         };
-        if !matches!(tcx.crate_name(def.did().krate).as_str(), "alloc" | "std") {
+        if !matches!(
+            tcx.crate_name(def.did().krate).as_str(),
+            "alloc" | "std" | "core"
+        ) {
             return None;
         }
         let path = tcx.def_path_str(def.did());
@@ -1716,7 +1719,10 @@ impl<'tcx> Types<'tcx> {
             .any(|name| {
                 path.ends_with(&format!("collections::btree::map::{name}"))
                     || path.ends_with(&format!("collections::btree_map::{name}"))
-            });
+            })
+            // A shared slice iterator is also a finite remaining-sequence
+            // cursor. It has no ordering requirement and no stored mutable loan.
+            || matches!(path.as_str(), "core::slice::Iter" | "std::slice::Iter");
         if !supported {
             return None;
         }
@@ -2149,16 +2155,44 @@ impl<'tcx> Types<'tcx> {
         self.tree_map_parts(ty).is_some()
     }
 
-    // `std::vec::IntoIter<T>` is represented as its backing Vec. That is
+    // `alloc::vec::IntoIter<T>` is represented as its backing Vec. That is
     // exact for construction and whole-collection ownership; cursor-moving
     // operations still need a separate index and remain TODO. The exact std
     // type is recognized by crate and canonical path; user types with the
     // same path in another crate do not match.
+    pub fn vec_into_iter_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        (matches!(
+                self.tcx.crate_name(def.did().krate).as_str(),
+                "alloc" | "std"
+            ) && matches!(
+                self.tcx.def_path_str(def.did()).as_str(),
+                "alloc::vec::IntoIter" | "std::vec::IntoIter"
+            )
+            && self.global_allocator(args))
+        .then(|| args.type_at(0))
+    }
+
     pub fn vec_into_iter(&self, ty: Ty<'tcx>) -> bool {
-        matches!(ty.kind(), ty::Adt(def, args)
-            if self.tcx.crate_name(def.did().krate).as_str() == "alloc"
-                && self.tcx.def_path_str(def.did()).as_str() == "std::vec::IntoIter"
-                && self.global_allocator(args))
+        self.vec_into_iter_item(ty).is_some()
+    }
+
+    pub fn slice_iter_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !matches!(
+            self.tcx.crate_name(def.did().krate).as_str(),
+            "core" | "std"
+        ) || !matches!(
+            self.tcx.def_path_str(def.did()).as_str(),
+            "core::slice::Iter" | "std::slice::Iter"
+        ) {
+            return None;
+        }
+        args.types().next()
     }
 
     // Blood hashes these types with the same equality as Rust. Nominal keys
