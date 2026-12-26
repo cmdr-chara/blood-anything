@@ -1031,6 +1031,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return None;
             }
         }
+        // A nominal implementor has a concrete Clone implementation or a
+        // structural snapshot in the method lowering. Projection-bearing type
+        // arguments do not make the receiver itself virtual, so do not force
+        // this through the static trait-operation path.
+        if self.tcx.is_lang_item(tr, crate::LangItem::Clone)
+            && self.tcx.item_name(method).as_str() == "clone"
+            && !matches!(receiver_ty.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
+        {
+            return None;
+        }
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
         Some(self.call_operation(e, tr, method, &all, capture))
     }

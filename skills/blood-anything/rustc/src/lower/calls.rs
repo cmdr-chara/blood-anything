@@ -10631,18 +10631,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::Array(inner, _) | ty::Slice(inner) => scan(*inner, visiting),
                 ty::Ref(_, inner, _) => scan(*inner, visiting),
                 ty::Adt(def, args) => {
-                    if def.did().is_local() {
-                        let env = ty::TypingEnv::post_analysis(tcx, lower.id);
-                        let targs = tcx.mk_args(&[value.into()]);
-                        if let Ok(Some(instance)) =
-                            ty::Instance::try_resolve(tcx, env, clone_method, targs)
-                            && instance.def_id().is_local()
-                            && tcx
-                                .impl_of_assoc(instance.def_id())
-                                .is_some_and(|imp| !tcx.is_automatically_derived(imp))
-                            && !lower.structural_clone_body(instance.def_id())
-                        {
-                            return true;
+                    let env = ty::TypingEnv::post_analysis(tcx, lower.id);
+                    let targs = tcx.mk_args(&[value.into()]);
+                    if let Ok(Some(instance)) =
+                        ty::Instance::try_resolve(tcx, env, clone_method, targs)
+                        && tcx
+                            .impl_of_assoc(instance.def_id())
+                            .is_some_and(|imp| !tcx.is_automatically_derived(imp))
+                    {
+                        if instance.def_id().is_local() {
+                            if !lower.structural_clone_body(instance.def_id()) {
+                                return true;
+                            }
+                        } else {
+                            let std_impl = matches!(
+                                tcx.crate_name(instance.def_id().krate).as_str(),
+                                "alloc" | "core" | "std"
+                            );
+                            if !std_impl
+                                && !super::clone_proof::external_structural_clone_body(
+                                    tcx,
+                                    instance.def_id(),
+                                )
+                            {
+                                return true;
+                            }
                         }
                     }
                     // A container such as Vec<T> reaches T only through raw
