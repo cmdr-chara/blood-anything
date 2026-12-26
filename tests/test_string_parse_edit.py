@@ -100,6 +100,16 @@ pub fn generic_text(n: u32) -> u32 {
     generic_to_string(if n % 2 == 0 { "ab" } else { "abc" }).len() as u32
 }
 
+fn double_deref(key: &String) -> &str {
+    &**key
+}
+
+pub fn string_deref_len(n: u32) -> u32 {
+    let mut text = String::from("ab");
+    if n % 2 == 1 { text.push('c') }
+    double_deref(&text).len() as u32
+}
+
 pub fn payload_is_used(n: u32) -> u32 {
     match usize::from_str(if n == 0 { "1" } else { "x" }) {
         Ok(value) => value as u32,
@@ -108,9 +118,9 @@ pub fn payload_is_used(n: u32) -> u32 {
 }
 """)
             port, report = self.translate(root, source)
-            self.assertEqual(report["verified_samples"], 128)
+            self.assertEqual(report["verified_samples"], 160)
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["parse_and_truncate", "parse_discard", "boxed_len", "generic_text"]:
+            for name in ["parse_and_truncate", "parse_discard", "boxed_len", "generic_text", "string_deref_len"]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertTrue(items["payload_is_used"]["todo"])
 
@@ -122,6 +132,8 @@ test "string parse edit literals" {
     assert boxed_len(0) == 1
     assert boxed_len(1) == 2
     assert generic_to_string<str>("abc").len() == 3
+    assert string_deref_len(0) == 2
+    assert string_deref_len(1) == 3
 }
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

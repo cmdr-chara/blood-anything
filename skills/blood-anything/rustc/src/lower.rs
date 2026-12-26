@@ -8400,6 +8400,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let value = self.expr(x)?;
                 Ok(format!("baCowBytesRead(({value}).clone())"))
             }
+            E::Unary(UnOp::Deref, x)
+                if self.check.expr_ty(e).is_str()
+                    && self
+                        .check
+                        .expr_ty(x)
+                        .peel_refs()
+                        .ty_adt_def()
+                        .is_some_and(|def| {
+                            self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                        }) =>
+            {
+                // String's standard Deref exposes exactly its contiguous UTF-8
+                // text. Blood uses that representation for String already, so
+                // the place dereference is an identity on the erased value.
+                self.expr(x)
+            }
             E::Unary(UnOp::Deref, _) => Err("overloaded dereference".into()),
             E::Unary(op, x) => {
                 if let Some(id) = self.check.type_dependent_def_id(e.hir_id) {
