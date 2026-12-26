@@ -7942,6 +7942,67 @@ fn image_cow_snapshots() {
     println!("}}");
 }
 
+
+fn operator_mir_algorithms() {
+    use the_algorithms_rust::ciphers::{tea_decrypt, tea_encrypt};
+    use the_algorithms_rust::conversions::int_to_roman;
+    use the_algorithms_rust::math::nthprime;
+
+    let bytes = |data: &[u8]| {
+        format!(
+            "[{}]",
+            data.iter()
+                .map(|byte| format!("{byte}u8"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    println!("test \"external operator mir algorithms\" {{");
+    let key = [
+        0x00u8, 0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd,
+        0xef, 0xcd, 0xab, 0x89, 0x67, 0x45, 0x23, 0x01,
+    ];
+    for (case, plain) in [
+        vec![0u8; 8],
+        (0u8..16).collect::<Vec<_>>(),
+        vec![255u8; 16],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cipher = tea_encrypt(plain, &key);
+        assert_eq!(tea_decrypt(&cipher, &key), *plain);
+        println!(
+            "    assert tea_encrypt({}, {}) == {}",
+            bytes(plain),
+            bytes(&key),
+            bytes(&cipher)
+        );
+        println!(
+            "    assert tea_decrypt({}, {}) == {}",
+            bytes(&cipher),
+            bytes(&key),
+            bytes(plain)
+        );
+        let _ = case;
+    }
+    for number in [1u32, 4, 900, 1990, 3999] {
+        let roman = int_to_roman(number).unwrap();
+        println!(
+            "    assert match (try int_to_roman({number}u32)) {{ .Ok(text) => text == {roman:?}, .Err(_) => false }}"
+        );
+    }
+    for number in [0u32, 4000] {
+        println!(
+            "    assert match (try int_to_roman({number}u32)) {{ .Ok(_) => false, .Err(_) => true }}"
+        );
+    }
+    for nth in [1u64, 2, 20, 100] {
+        println!("    assert nthprime({nth}) == {}u64", nthprime(nth));
+    }
+    println!("}}\n");
+}
+
 fn byte_arrays(cases: &[&[&[u8]]]) -> Vec<String> {
     cases
         .iter()
@@ -8105,6 +8166,7 @@ fn main() {
         Some("Rust") => {
             typed_merged::rust();
             digests();
+            operator_mir_algorithms();
             text_encoding_oracles();
             typed_external::rust();
             typed_missing::rust();
