@@ -165,3 +165,23 @@ pub fn boxed_bytes(parts: Box<[Vec<u8>]>) -> Vec<u8> { parts.join(&0) }
 """, ["box_case", "vec_slice", "borrowed"])
         self.assertIsNone(todos["boxed_text"])
         self.assertIn("join element", todos["boxed_bytes"])
+
+    def test_borrowed_and_owned_cow(self):
+        todos = self.verify(r"""
+use std::borrow::Cow;
+pub fn mixed(n: u32) -> u32 {
+    let mut parts = vec![Cow::Borrowed("猫"), Cow::Owned(n.to_string())];
+    let s = parts.join("ß");
+    parts.push(Cow::Borrowed("🌍"));
+    let t = parts[(n % 4) as usize..].concat();
+    let owned = match parts[1] { Cow::Borrowed(_) => 0, Cow::Owned(_) => 1 };
+    hash(&s) ^ hash(&t) ^ owned
+}
+pub fn separator(n: u32) -> u32 {
+    let sep: Cow<str> = if n % 2 == 0 { Cow::Borrowed("語") } else { Cow::Owned(n.to_string()) };
+    let result = ["!", "", "ü"].join(&sep);
+    hash(&result) ^ hash(&sep.into_owned())
+}
+pub fn bytes(parts: &[Cow<'_, [u8]>]) -> Vec<u8> { parts.concat() }
+""", ["mixed", "separator"])
+        self.assertIn("join element", todos["bytes"])
