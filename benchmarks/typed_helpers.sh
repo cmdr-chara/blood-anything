@@ -396,7 +396,7 @@ sed 's/^    fn make_decrypt_key/    pub fn make_decrypt_key/; s/^    fn process_
   sed -n '/^pub struct Item {/,/^}/p; /^pub struct KnapsackSolution {/,/^}/p; /^pub fn knapsack(/,/^}/p; /^fn generate_knapsack_matrix(/,/^}/p' "$alg/dynamic_programming/knapsack.rs"
   sed -n '/^pub struct YinResult {/,/^}/p; /^impl YinResult {/,/^}/p; /^fn parabolic_interpolation(/,/^}/p' "$alg/signal_analysis/yin.rs"
 } >> "$probe/src/main.rs"
-sed -n '/^fn _recursive_fibonacci(/,/^}/p; /^fn _logarithmic_fibonacci(/,/^}/p' "$alg/dynamic_programming/fibonacci.rs" >> "$probe/src/main.rs"
+sed -n '/^fn _recursive_fibonacci(/,/^}/p; /^fn _logarithmic_fibonacci(/,/^}/p; /^fn get_pisano_sequence_and_period(/,/^}/p' "$alg/dynamic_programming/fibonacci.rs" >> "$probe/src/main.rs"
 sed -n '/^pub fn compute_suffix(/,/^}/p; /^pub fn compute_prefix_match(/,/^}/p' "$alg/string/shortest_palindrome.rs" >> "$probe/src/typed_vectors.rs"
 cat "$src/Rust/src/backtracking/n_queens.rs" | sed 's|^//!|//|' | sed 's/^    fn /    pub fn /; s/^struct NQueensSolver/pub struct NQueensSolver/; s/^    board:/    pub board:/; s/^    solutions:/    pub solutions:/; s/^    size:/    pub size:/' > "$probe/src/batch86_nq.rs"
 { cat "$src/Rust/src/string/jaro_winkler_distance.rs" | sed 's|^//!|//|; s/^fn /pub fn /'

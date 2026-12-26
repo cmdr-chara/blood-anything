@@ -2188,6 +2188,41 @@ fn check_row(name: &str, args: &str, expected: &[i32], pivot: Option<usize>) {
     println!("    }}");
 }
 
+
+fn signed_wide_recovered() {
+    println!("test \"recovered signed wide bodies\" {{");
+    // 1 is the smallest accepted input and 8 is the largest Sylvester
+    // number still representable in i128; 9 overflows in Rust.
+    for number in 1..=8 {
+        check_words(
+            &format!("sylvester({number})"),
+            the_algorithms_rust::math::sylvester(number) as u128,
+        );
+    }
+    // m = 1 is the non-panicking boundary of the helper. The public
+    // Fibonacci wrapper needs m >= 2 because it reduces n by the period.
+    for m in [1i64, 2, 3, 10] {
+        let (length, sequence) = get_pisano_sequence_and_period(m);
+        println!("    let pisano{m} = get_pisano_sequence_and_period({m})");
+        check_words(&format!("pisano{m}.0"), length as u128);
+        println!("    assert pisano{m}.1.len() == {}", sequence.len());
+        for (index, value) in sequence.iter().enumerate() {
+            println!("    let entry = pisano{m}.1[{index}]");
+            check_words("entry", *value as u128);
+        }
+    }
+    for m in [2i64, 3, 10] {
+        for n in [0i64, 1, 2, 10, 100, i64::MAX] {
+            check_words(
+                &format!("nth_fibonacci_number_modulo_m({n}, {m})"),
+                the_algorithms_rust::dynamic_programming::nth_fibonacci_number_modulo_m(n, m)
+                    as u128,
+            );
+        }
+    }
+    println!("}}");
+}
+
 fn wide_fibonacci() {
     use the_algorithms_rust::dynamic_programming::{
         classical_fibonacci, fibonacci, logarithmic_fibonacci, matrix_fibonacci,
@@ -2510,6 +2545,7 @@ fn algorithms() {
     println!("}}");
     sudoku::compare();
     wide_fibonacci();
+    signed_wide_recovered();
     let words = [
         "", "a", "aa", "kitten", "sitting", "café", "東京", "e\u{301}",
     ];
