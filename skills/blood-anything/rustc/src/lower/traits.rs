@@ -1303,11 +1303,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tr = self.bound_trait(method, receiver_ty).or_else(|| {
             let tr = self.tcx.trait_of_assoc(method)?;
             let parents = self.tcx.generics_of(tr).count();
+            let has_receiver = self.tcx
+                .opt_associated_item(method)
+                .is_some_and(|item| item.is_method());
             let projected_trait_argument = self
                 .check
                 .node_args(e.hir_id)
                 .iter()
                 .take(parents)
+                .skip(usize::from(has_receiver))
                 .filter_map(|arg| arg.as_type())
                 .any(|ty| {
                     ty.walk()
@@ -1451,7 +1455,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if projection.is_none() {
             let function = &self.program.functions[&self.key];
-            let site_types = site.iter().filter_map(|arg| arg.as_type());
+            // Exact projection receivers are recognized above. For methods
+            // with a receiver, do not reinterpret the operation as a method
+            // of an associated type merely because that associated type is
+            // nested inside the receiver's implementor (for example inside
+            // ImageBuffer<P, Vec<P::Subpixel>>). Static operations still scan
+            // the implementing type because they have no exact receiver.
+            let site_types = site
+                .iter()
+                .skip(usize::from(method_has_receiver))
+                .filter_map(|arg| arg.as_type());
             'site_args: for arg in site_types {
                 if matches!(arg.peel_refs().kind(), ty::Closure(..)) {
                     continue;

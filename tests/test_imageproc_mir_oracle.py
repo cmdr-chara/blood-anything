@@ -231,13 +231,14 @@ pub fn unused_output<P: Pixel, F: Fn(u8) -> P::Subpixel>(_f: F) -> u8 { 0 }
                 if source.exists():
                     shutil.copy(source, patched / name)
             geometry = patched / "src/geometric_transformations.rs"
-            geometry.write_text(
-                geometry.read_text().replace(
-                    "fn blend_bilinear<P>",
-                    "/// Test visibility for the private bilinear helper.\npub fn blend_bilinear<P>",
+            geometry_text = geometry.read_text()
+            for name in ["blend_bilinear", "interpolate_bilinear", "interpolate_nearest"]:
+                geometry_text = geometry_text.replace(
+                    f"fn {name}<",
+                    f"/// Test visibility for the private interpolation helper.\npub fn {name}<",
                     1,
                 )
-            )
+            geometry.write_text(geometry_text)
 
             oracle = root / "oracle"
             (oracle / "src").mkdir(parents=True)
@@ -255,7 +256,7 @@ image = { version = "0.25.8", default-features = false }
             )
             (oracle / "src/main.rs").write_text(
                 """use image::Rgb;
-use imageproc::geometric_transformations::blend_bilinear;
+use imageproc::geometric_transformations::{blend_bilinear, interpolate_bilinear, interpolate_nearest, Border};
 use imageproc::pixelops::{interpolate, weighted_sum};
 
 fn main() {
@@ -268,6 +269,22 @@ fn main() {
     let bl = Rgb([50u8, 60, 70]);
     let br = Rgb([200u8, 150, 100]);
     println!("bb={:?}", blend_bilinear(&tl, &tr, &bl, &br, 0.25, 0.75).0);
+    let image = image::ImageBuffer::<Rgb<u8>, Vec<u8>>::from_vec(
+        2,
+        2,
+        vec![10, 20, 30, 100, 80, 60, 50, 60, 70, 200, 150, 100],
+    )
+    .unwrap();
+    let border = Border::Constant(Rgb([0u8, 0, 0]));
+    println!(
+        "ib={:?}",
+        interpolate_bilinear(&image, 0.25, 0.75, border).0
+    );
+    println!("in={:?}", interpolate_nearest(&image, 0.25, 0.75, border).0);
+    println!(
+        "out={:?}",
+        interpolate_nearest(&image, -4.0, 8.0, border).0
+    );
 }
 """
             )
@@ -279,7 +296,7 @@ fn main() {
             for line in run.stdout.splitlines():
                 name, data = line.split("=", 1)
                 values[name] = data.strip()
-            self.assertEqual(set(values), {"ws", "it", "bb"})
+            self.assertEqual(set(values), {"ws", "it", "bb", "ib", "in", "out"})
 
             port = root / "port"
             result = subprocess.run(
@@ -341,6 +358,20 @@ test "weighted sum and interpolate direct generics" {
     assert it.field0 == %(it)s
 }
 
+fn rgb_image(width: u32, height: u32, move data: Vec<u8>) -> Ext_image__ImageBuffer<Ext_image__Rgb<u8>, Vec<u8>> {
+    Ext_image__ImageBuffer<Ext_image__Rgb<u8>, Vec<u8>> {
+        width: width,
+        height: height,
+        _phantom: (),
+        color: Ext_image__metadata__cicp__CicpRgb {
+            primaries: .SRgb,
+            transfer: .SRgb,
+            luminance: .Constant,
+        },
+        data: data,
+    }
+}
+
 test "blend bilinear direct generic" {
     let tl = Ext_image__Rgb<u8> { field0: [10, 20, 30] }
     let tr = Ext_image__Rgb<u8> { field0: [100, 80, 60] }
@@ -348,6 +379,18 @@ test "blend bilinear direct generic" {
     let br = Ext_image__Rgb<u8> { field0: [200, 150, 100] }
     let bb = blend_bilinear<u8, Ext_image__Rgb<u8>>(tl, tr, bl, br, 0.25f32, 0.75f32)
     assert bb.field0 == %(bb)s
+}
+
+test "interpolate bilinear and nearest direct generics" {
+    let image = rgb_image(2, 2, move [10, 20, 30, 100, 80, 60, 50, 60, 70, 200, 150, 100])
+    let zero = Ext_image__Rgb<u8> { field0: [0, 0, 0] }
+    let border = Border<Ext_image__Rgb<u8>>.Constant { field0: zero }
+    let ib = interpolate_bilinear<u8, Ext_image__Rgb<u8>>(image, 0.25f32, 0.75f32, move border)
+    assert ib.field0 == %(ib)s
+    let inside = interpolate_nearest<u8, Ext_image__Rgb<u8>>(image, 0.25f32, 0.75f32, move border)
+    assert inside.field0 == %(in)s
+    let outside = interpolate_nearest<u8, Ext_image__Rgb<u8>>(image, -4.0f32, 8.0f32, move border)
+    assert outside.field0 == %(out)s
 }
 """ % values
             (port / "pixelops_oracle.blood").write_text(blood)
@@ -369,7 +412,7 @@ test "blend bilinear direct generic" {
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=2 passed=2 failed=0", native.stdout + native.stderr)
+            self.assertIn("executed=3 passed=3 failed=0", native.stdout + native.stderr)
 
     def test_operation_closure_rejects_mutable_capture(self):
         with tempfile.TemporaryDirectory() as temporary:

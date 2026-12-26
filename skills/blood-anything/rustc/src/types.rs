@@ -984,6 +984,7 @@ impl<'tcx> Types<'tcx> {
                 return false;
             }
             let mut copy_params = std::collections::HashSet::new();
+            let adt_clauses = tcx.explicit_clauses_of(def.did()).clauses;
             for (clause, _) in tcx.explicit_clauses_of(imp).clauses {
                 match clause.kind().skip_binder() {
                     ty::ClauseKind::Trait(pred) => {
@@ -991,12 +992,28 @@ impl<'tcx> Types<'tcx> {
                         if Some(tr) == sized {
                             continue;
                         }
-                        if tr != copy
-                            || !matches!(pred.trait_ref.self_ty().kind(), ty::Param(param) if {
-                                copy_params.insert(param.index);
-                                true
-                            })
-                        {
+                        if tr != copy {
+                            // Bounds already required for the ADT itself are
+                            // inert here: no well-formed value of the type can
+                            // exist without satisfying them. Other bounds make
+                            // the implementation conditional in a way Blood's
+                            // structural Copy cannot represent.
+                            let implied_by_type = adt_clauses.iter().any(|(adt_clause, _)| {
+                                matches!(
+                                    adt_clause.kind().skip_binder(),
+                                    ty::ClauseKind::Trait(adt_pred)
+                                        if adt_pred.trait_ref == pred.trait_ref
+                                )
+                            });
+                            if !implied_by_type {
+                                return false;
+                            }
+                            continue;
+                        }
+                        if !matches!(pred.trait_ref.self_ty().kind(), ty::Param(param) if {
+                            copy_params.insert(param.index);
+                            true
+                        }) {
                             return false;
                         }
                     }

@@ -340,9 +340,13 @@ impl<T: Copy + Extra> Copy for ExtraBound<T> {}
 impl<T: Clone + Extra> Clone for ExtraBound<T> {
     fn clone(&self) -> Self { Self(self.0.clone()) }
 }
+pub trait Bound: Copy {}
+#[derive(Clone, Copy)]
+pub enum DerivedBound<T: Bound> { Empty, One(T) }
 #[derive(Clone, Copy)]
 pub struct HasExtra;
 impl Extra for HasExtra {}
+impl Bound for HasExtra {}
 """)
             app = root / "app"
             (app / "src").mkdir(parents=True)
@@ -351,10 +355,11 @@ impl Extra for HasExtra {}
                 '[dependencies]\ndepcopy = { path = "../dep" }\n'
             )
             (app / "src/lib.rs").write_text(r"""
-use depcopy::{Conditional, ExtraBound, HasExtra, Specialized};
+use depcopy::{Conditional, DerivedBound, ExtraBound, HasExtra, Specialized};
 pub fn useit(x: Conditional<u8>) -> Conditional<u8> { x }
 pub fn uses(x: Specialized<i32>) -> Specialized<i32> { x }
 pub fn usee(x: ExtraBound<HasExtra>) -> ExtraBound<HasExtra> { x }
+pub fn used(x: DerivedBound<HasExtra>) -> DerivedBound<HasExtra> { x }
 """)
             (app / "src/main.rs").write_text(r"""
 use depcopy::Conditional;
@@ -379,6 +384,7 @@ fn main() {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             blood = (port / "port.blood").read_text()
             self.assertIn("@derive(Copy)\npub struct Ext_depcopy__Conditional<T>", blood)
+            self.assertIn("@derive(Copy)\npub enum Ext_depcopy__DerivedBound<T>", blood)
             self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__Specialized<T>", blood)
             self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__ExtraBound<T>", blood)
             (port / "copy_test.blood").write_text("""namespace baport
