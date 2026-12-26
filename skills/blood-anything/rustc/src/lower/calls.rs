@@ -6890,11 +6890,16 @@ impl<'tcx> Lower<'_, 'tcx> {
     // including inside a block evaluating the operand of an explicit cast.
     fn any_source_has_custom_deref(&self, source: &'tcx Expr<'tcx>) -> bool {
         struct Scan<'tcx> {
+            tcx: TyCtxt<'tcx>,
             check: &'tcx TypeckResults<'tcx>,
+            seen: HashSet<hir::HirId>,
             found: bool,
         }
         impl<'tcx> intravisit::Visitor<'tcx> for Scan<'tcx> {
             fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if self.found || !self.seen.insert(e.hir_id) {
+                    return;
+                }
                 if self
                     .check
                     .expr_adjustments(e)
@@ -6903,13 +6908,41 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || matches!(e.kind, E::Unary(UnOp::Deref, x) if !self.check.expr_ty(x).is_ref())
                 {
                     self.found = true;
-                } else {
-                    intravisit::walk_expr(self, e);
+                    return;
                 }
+                // Inlined closures have separate bodies. A local alias can
+                // also hide an adjustment in its initializer or a later write.
+                if let E::Closure(closure) = e.kind {
+                    self.visit_expr(self.tcx.hir_body(closure.body).value);
+                    return;
+                }
+                if let E::Path(ref path) = e.kind
+                    && let Res::Local(key) = self.check.qpath_res(path, e.hir_id)
+                    && let hir::Node::Pat(pat) = self.tcx.hir_node(key)
+                    && let PatKind::Binding(mode, ..) = pat.kind
+                {
+                    match self.tcx.parent_hir_node(key) {
+                        hir::Node::LetStmt(local)
+                            if mode.1.is_not()
+                                && let Some(init) = local.init =>
+                        {
+                            self.visit_expr(init);
+                        }
+                        hir::Node::Param(_)
+                            if mode.1.is_not()
+                                && self.tcx.hir_enclosing_body_owner(key) == key.owner.def_id => {}
+                        // A rebind, pattern or closure parameter can select
+                        // a value from elsewhere in the enclosing function.
+                        _ => self.visit_expr(self.tcx.hir_body_owned_by(key.owner.def_id).value),
+                    }
+                }
+                intravisit::walk_expr(self, e);
             }
         }
         let mut scan = Scan {
+            tcx: self.tcx,
             check: self.check.raw,
+            seen: HashSet::new(),
             found: false,
         };
         intravisit::Visitor::visit_expr(&mut scan, source);
@@ -6985,9 +7018,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             "is_none" => (!hit).to_string(),
             _ => hit.to_string(),
         };
-        // Even a miss must evaluate the receiver once. Match a non-Copy
-        // place by reference so the original owner stays available.
-        if !self.program.types.is_copy(actual) {
+        // Even a miss must evaluate the receiver once. Borrow non-Copy
+        // places, but give temporaries like Vec::new() a typed slot.
+        let operand = match source.kind {
+            E::AddrOf(_, _, inner) => inner,
+            _ => source,
+        };
+        if !self.program.types.is_copy(actual)
+            && (self.check.expr_ty(operand).is_ref() || !self.temporary_match_subject(operand))
+        {
             return Ok(Some(format!("(match ({code}) {{ _ => {answer} }})")));
         }
         let value = self.unique_local(format!("baAny{}", e.hir_id.local_id.as_u32()));
