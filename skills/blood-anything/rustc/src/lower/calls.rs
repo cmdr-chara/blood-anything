@@ -2032,6 +2032,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             self.string_substitution(actual, declared, index, &mut borrowed_text)?;
         }
+        // A specialized call can bypass the witness internally while the
+        // corresponding public generic remains callable with the same
+        // concrete arguments. Register the exact standard Deref impl for
+        // that instantiation as part of normal witness propagation.
+        if key.args.is_some()
+            && let Some(instantiation) = instantiation
+            && let Some(original) = self.program.functions.get(&Key::original(key.id))
+        {
+            for &(owner, index) in &original.traits {
+                let Some(actual) = instantiation
+                    .get(index as usize)
+                    .and_then(|arg| arg.as_type())
+                else {
+                    continue;
+                };
+                if !actual.has_non_region_param()
+                    && self.tcx.lang_items().deref_trait() == Some(owner)
+                {
+                    self.register_std_deref_impl(owner, actual);
+                }
+            }
+        }
         if key.args.is_none()
             && let Some(instantiation) = instantiation
         {
@@ -8026,9 +8048,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         e: &'tcx Expr<'tcx>,
         receiver: &'tcx Expr<'tcx>,
     ) -> Result<Option<String>, String> {
-        let ty::Param(param) = self.check.expr_ty(receiver).peel_refs().kind() else {
-            return Ok(None);
-        };
         if !self
             .check
             .expr_adjustments(receiver)
@@ -8044,6 +8063,42 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(None);
         }
+        self.param_deref_witness_inner(e, receiver)
+    }
+
+    // The explicit borrow in `&value` can carry the overloaded adjustment on
+    // the outer expression even though `value` is the witness receiver.
+    pub(super) fn param_deref_witness_adjusted(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if !self
+            .check
+            .expr_adjustments(e)
+            .iter()
+            .any(|adjustment| {
+                matches!(
+                    adjustment.kind,
+                    rustc_middle::ty::adjustment::Adjust::Deref(
+                        rustc_middle::ty::adjustment::DerefAdjustKind::Overloaded(_)
+                    )
+                )
+            })
+        {
+            return Ok(None);
+        }
+        self.param_deref_witness_inner(e, receiver)
+    }
+
+    fn param_deref_witness_inner(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let ty::Param(param) = self.check.expr_ty(receiver).peel_refs().kind() else {
+            return Ok(None);
+        };
         let tcx = self.tcx;
         let Some(deref_tr) = tcx.lang_items().deref_trait() else {
             return Ok(None);

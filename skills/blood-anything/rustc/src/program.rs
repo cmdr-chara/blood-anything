@@ -950,6 +950,24 @@ impl<'tcx> TraitUseScan<'_, 'tcx> {
 
 impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        // An overloaded deref adjustment is a use of the Deref witness even
+        // when the method eventually resolved on the slice is inherent. The
+        // witness requirement must therefore participate in the normal
+        // signature propagation like any other trait operation.
+        let mut source = self.check.expr_ty(expr);
+        for adjustment in self.check.expr_adjustments(expr) {
+            if matches!(
+                adjustment.kind,
+                rustc_middle::ty::adjustment::Adjust::Deref(
+                    rustc_middle::ty::adjustment::DerefAdjustKind::Overloaded(_)
+                )
+            ) && let ty::Param(param) = source.peel_refs().kind()
+            && let Some(deref) = self.tcx.lang_items().deref_trait()
+            {
+                self.uses.insert((deref, param.index));
+            }
+            source = adjustment.target;
+        }
         if let hir::ExprKind::Closure(closure) = expr.kind {
             let body = self.tcx.hir_body(closure.body);
             let check = self.tcx.typeck(closure.def_id);
@@ -5302,17 +5320,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         for (target, args) in propagation_edges {
             edge_list.push((id, Key::original(target), args));
         }
-        let (effects, calls, operations, concrete_witnesses, extra_generic_bounds) = (
+        let (effects, calls, operations, concrete_witnesses) = (
             lower.effects,
             lower.calls,
             lower.operations,
             lower.concrete_witnesses,
-            lower.extra_generic_bounds,
         );
         let f = program.functions.get_mut(&id).unwrap();
-        for (owner, bound) in extra_generic_bounds {
-            ensure_generic_bound(&mut f.generics, &owner, &bound);
-        }
         for name in storable {
             for declaration in &mut f.generics {
                 if declaration == &name {
@@ -5619,7 +5633,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let mut lowered = initial_body;
             let mut final_operations = initial_lower.operations;
             let mut final_concrete_witnesses = initial_lower.concrete_witnesses;
-            let mut final_extra_generic_bounds = initial_lower.extra_generic_bounds;
             if lowered.is_err() && program.functions[&id].copy_relaxed && !fatal {
                 let name = program.functions[&id].name.clone();
                 let mut retry = Function {
@@ -5639,7 +5652,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     lowered = retried_body;
                     final_operations = retried_lower.operations;
                     final_concrete_witnesses = retried_lower.concrete_witnesses;
-                    final_extra_generic_bounds = retried_lower.extra_generic_bounds;
                 }
             }
             match lowered {
@@ -5649,9 +5661,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     // actually emitted; otherwise a virtual call can be missing
                     // from the trait declaration even though the body uses it.
                     let function = program.functions.get_mut(&id).unwrap();
-                    for (owner, bound) in final_extra_generic_bounds {
-                        ensure_generic_bound(&mut function.generics, &owner, &bound);
-                    }
                     function.operations = final_operations;
                     function.concrete_witnesses = final_concrete_witnesses;
                     bodies.insert(id, body);

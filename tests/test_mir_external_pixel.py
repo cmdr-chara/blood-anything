@@ -178,10 +178,6 @@ impl BaTrait_dep_Pix<u8> for Band {
 }
 
 impl BaTrait_std_clone_Clone for Band { }
-
-impl BaTrait_std_ops_Deref<[u8]> for Vec<u8> {
-    fn deref(data: Self) -> [u8] { data }
-}
 '''
 
 PANIC_TESTS = {
@@ -225,6 +221,7 @@ class MirExternalPixel(unittest.TestCase):
             self.assertIsNone(functions["triplefirst"]["todo"])
             blood = (port / "port.blood").read_text()
             self.assertIn("BaTrait_dep_Pix", blood)
+            self.assertIn("impl BaTrait_std_ops_Deref<[u8]> for Vec<u8>", blood)
 
             ub_port = root / "ubport"
             ub_env = os.environ.copy()

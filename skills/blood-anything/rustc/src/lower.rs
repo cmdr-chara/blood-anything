@@ -247,8 +247,6 @@ pub struct Lower<'a, 'tcx> {
     pub storable: std::collections::BTreeSet<String>,
     pub fused_iterator_params: RefCell<BTreeSet<u32>>,
     pub propagated_refs: RefCell<Vec<ty::TraitRef<'tcx>>>,
-    pub extra_generic_bounds: Vec<(String, String)>,
-    shared_deref_adjustments: HashSet<hir::HirId>,
     pub propagation_edges: RefCell<Vec<(DefId, ty::GenericArgsRef<'tcx>)>>,
     pub blocked: Option<String>,
     prologues: Vec<String>,
@@ -608,8 +606,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             storable: Default::default(),
             fused_iterator_params: RefCell::new(BTreeSet::new()),
             propagated_refs: RefCell::new(Vec::new()),
-            extra_generic_bounds: Vec::new(),
-            shared_deref_adjustments: HashSet::new(),
             propagation_edges: RefCell::new(Vec::new()),
             blocked: None,
             prologues,
@@ -8497,109 +8493,25 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(format!("{source}[{start}..{end}]"))
     }
 
-    // Typeck has already selected the exact overloaded Deref impl for a
-    // shared slice coercion. Render that adjustment as the same witness call:
-    // the trait contract is precisely a shared view of the receiver, so this
-    // preserves both provenance and impl selection without guessing a shape.
-    fn shared_overloaded_slice_deref(&mut self, e: &'tcx Expr<'tcx>) -> Option<Ty<'tcx>> {
-        use rustc_infer::infer::TyCtxtInferExt;
-        use rustc_infer::traits::Obligation;
-        use rustc_middle::traits::ObligationCause;
-        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
-
-        let adjustments = self.check.expr_adjustments(e);
-        let index = adjustments.iter().position(|adjustment| {
-            matches!(
-                adjustment.kind,
-                Adjust::Deref(DerefAdjustKind::Overloaded(ref overloaded))
-                    if overloaded.mutbl == hir::Mutability::Not
-            )
-        })?;
-        if !self.check.expr_ty_adjusted(e).peel_refs().is_slice() {
-            return None;
+    fn overloaded_slice_witness(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        if self.suppress_deref_adjust_error
+            || !self.check.expr_ty_adjusted(e).peel_refs().is_slice()
+            || !self.check.expr_adjustments(e).iter().any(|adjustment| {
+                matches!(
+                    adjustment.kind,
+                    Adjust::Deref(DerefAdjustKind::Overloaded(ref overloaded))
+                        if overloaded.mutbl == hir::Mutability::Not
+                )
+            })
+        {
+            return Ok(None);
         }
-        let target = adjustments[index].target;
-        if !target.is_slice() {
-            return None;
-        }
-        let source = if index == 0 {
-            self.check.expr_ty(e)
+        let receiver = if let E::AddrOf(_, hir::Mutability::Not, inner) = e.kind {
+            inner
         } else {
-            adjustments[index - 1].target
+            e
         };
-        // Concrete custom impls need a concrete witness row. Keep those
-        // conservative here; the generic caller case is the one whose witness
-        // is already part of the function contract.
-        if !matches!(source.peel_refs().kind(), ty::Param(_)) {
-            return None;
-        }
-        let owner = self.tcx.lang_items().deref_trait()?;
-        let infcx = self.tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
-        let obligation = Obligation::new(
-            self.tcx,
-            ObligationCause::dummy(),
-            self.tcx.param_env(self.id),
-            ty::TraitRef::new(self.tcx, owner, [source]),
-        );
-        if !infcx.predicate_must_hold_modulo_regions(&obligation) {
-            return None;
-        }
-        let targets: Vec<_> = self
-            .tcx
-            .associated_items(owner)
-            .in_definition_order()
-            .filter(|item| !item.is_method())
-            .collect();
-        let [target_item] = targets.as_slice() else {
-            return None;
-        };
-        let projection = Ty::new_projection(
-            self.tcx,
-            ty::IsRigid::No,
-            target_item.def_id,
-            [source],
-        );
-        let Ok(normalized) = self.tcx.try_normalize_erasing_regions(
-            ty::TypingEnv::post_analysis(self.tcx, self.id),
-            ty::Unnormalized::new_wip(projection),
-        ) else {
-            return None;
-        };
-        if normalized != target {
-            return None;
-        }
-        if let ty::Param(param) = source.peel_refs().kind() {
-            let owner_name = crate::types::trait_name(self.tcx, owner);
-            let generic_name = type_param_name(param.name, param.index);
-            let target_name = self.ty(target).ok()?;
-            self.extra_generic_bounds
-                .push((generic_name, format!("{owner_name}<{target_name}>")));
-        }
-        self.shared_deref_adjustments.insert(e.hir_id);
-        let methods: Vec<_> = self
-            .tcx
-            .associated_items(owner)
-            .in_definition_order()
-            .filter(|item| item.is_method())
-            .collect();
-        let [method] = methods.as_slice() else {
-            return None;
-        };
-        self.operations.push(Operation {
-            owner,
-            method: method.def_id,
-            name: "deref".into(),
-            declaration: "fn deref(arg0: Self) -> Self_Target from { arg0 }".into(),
-            result: "Self_Target".into(),
-            arg_count: 1,
-            fallible: false,
-            error_value: false,
-            constant: false,
-            projection: None,
-            method_types: Vec::new(),
-            concrete_witness: false,
-        });
-        Some(source)
+        self.param_deref_witness_adjusted(e, receiver)
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
@@ -8667,25 +8579,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         {
             return Err("mutable Box dereference".into());
         }
+        if let Some(witness) = self.overloaded_slice_witness(e)? {
+            return Ok(witness);
+        }
         let code = if self.fallible(self.check.expr_ty(e)) && !self.raw_results.remove(&e.hir_id) {
             self.result_expr(e)?
         } else {
             self.expr_unadjusted(e)?
         };
-        let code = if box_copy {
-            format!("({code}).get()")
-        } else {
-            code
-        };
-        if self.shared_deref_adjustments.contains(&e.hir_id) {
-            let owner = crate::types::trait_name(
-                self.tcx,
-                self.tcx.lang_items().deref_trait().expect("Deref is a lang item"),
-            );
-            return Ok(format!("{owner}.deref({code})"));
-        }
         if box_copy {
-            return Ok(code);
+            return Ok(format!("({code}).get()"));
         }
         // A PathBuf deref-coercion borrows its unchanged platform bytes.
         // Only a shared Path can use the driver's immutable snapshot model.
@@ -8881,7 +8784,6 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             && !crate::types::cow_byte_slice(self.tcx, ty.peel_refs())
             && !self.program.types.shared_handle_slice(ty.peel_refs())
             && !self.boxed_vec_join_receiver(e)
-            && self.shared_overloaded_slice_deref(e).is_none()
         {
             return Err("overloaded slice dereference".into());
         }
