@@ -9879,6 +9879,41 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
         }
     }
 
+    // The indexed if-let lowering projects the element directly into
+    // the vector. Track its mutations as stores of the outer payload too.
+    fn element_writes(&mut self, lookup: &'tcx Expr<'tcx>) -> bool {
+        let mut parents = self.tcx.hir_parent_iter(lookup.hir_id);
+        let Some((_, hir::Node::Expr(cond))) = parents.next() else {
+            return false;
+        };
+        let Some((_, hir::Node::Expr(branch))) = parents.next() else {
+            return false;
+        };
+        let (E::Let(local), E::If(test, yes, _)) = (&cond.kind, &branch.kind) else {
+            return false;
+        };
+        // Slice lookup returns Option<&mut T>. Some is its only tuple variant.
+        let PatKind::TupleStruct(_, [inner], _) = local.pat.kind else {
+            return false;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = inner.kind else {
+            return false;
+        };
+        if test.hir_id != cond.hir_id || local.init.hir_id != lookup.hir_id {
+            return false;
+        }
+        let mut element = PayloadUses {
+            tcx: self.tcx,
+            check: self.check,
+            key,
+            writes: Vec::new(),
+            violation: false,
+        };
+        intravisit::Visitor::visit_expr(&mut element, yes);
+        self.writes.extend(element.writes);
+        !element.violation
+    }
+
     fn projection(&mut self, path: &'tcx Expr<'tcx>) -> bool {
         let mut parents = self.tcx.hir_parent_iter(path.hir_id);
         let Some((_, hir::Node::Expr(place))) = parents.next() else {
@@ -9907,6 +9942,7 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                     true
                 }
                 ("alloc", "len" | "is_empty") => true,
+                ("core", "get_mut" | "first_mut" | "last_mut") => self.element_writes(place),
                 _ => false,
             };
         }

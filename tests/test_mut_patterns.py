@@ -479,3 +479,72 @@ pub fn valid() -> i32 { 1 }
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertEqual(todos["text"], "fill of a non-scalar element")
         self.assertEqual(todos["alias"], "unsafe Option::as_mut alias use")
+
+    def test_nested_mutable_elements(self):
+        report = self.translate("""
+struct Cells { values: Option<Vec<i8>> }
+impl Cells {
+    fn write(&mut self, i: usize, n: i8) -> Result<i32, i32> {
+        let mut calls = 0;
+        if let Some(r) = self.values.as_mut() {
+            if let Some(v) = r.get_mut({ calls += 1; i }) {
+                *v = 4;
+                if n < 0 { return Err(calls); }
+                return { *v += 2; Ok(calls + 1) };
+            } else {
+                r.push(9);
+            }
+        }
+        Ok(calls)
+    }
+}
+pub fn slot(n: i8) -> i32 {
+    let mut c = Cells { values: if n == 0 { None } else { Some(vec![1, 2]) } };
+    let k = match c.write((n as u8 % 3) as usize, n) { Ok(k) => k, Err(k) => 3 + k };
+    match &c.values {
+        Some(v) => k * 1000 + v.len() as i32 * 100 + v[0] as i32 * 10 + v[1] as i32,
+        None => k,
+    }
+}
+pub fn edges(n: i32) -> i32 {
+    let mut data = Some(if n == 0 { Vec::new() } else { vec![1, 2] });
+    if let Some(v) = &mut data {
+        if let Some(x) = v.first_mut() { *x = 7; }
+        if let Some(y) = v.last_mut() { *y += 1; }
+    }
+    match data { Some(v) if !v.is_empty() => v[0] * 10 + v[1], _ => 0 }
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["slot", "edges"])
+        self.assertEqual(report["verified_samples"], 256)
+        (self.port / "nested_test.blood").write_text("""namespace baport
+test "both levels observe nested element assignment on exit" {
+    assert slot(0) == 0 && slot(1) == 2216
+    assert slot(2) == 1312 && slot(-1) == 4242
+    assert edges(0) == 0 && edges(1) == 73
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_nested_mutable_alias_rejections(self):
+        report = self.translate("""
+fn alias(values: &mut Option<Vec<i8>>) {
+    if let Some(v) = values.as_mut() {
+        if let Some(x) = v.get_mut(0) {
+            let a = &mut *x;
+            *a = 3;
+        }
+    }
+}
+fn saved(values: &mut Option<Vec<i8>>) {
+    if let Some(v) = values.as_mut() {
+        let first = v.first_mut();
+        if let Some(x) = first { *x += 1; }
+    }
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        for name in ["alias", "saved"]:
+            self.assertEqual(todos[name], "unsafe Option::as_mut alias use")
