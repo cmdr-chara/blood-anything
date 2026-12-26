@@ -756,6 +756,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         tr: DefId,
         method: DefId,
         receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
     ) -> Option<Code> {
         let tcx = self.tcx;
         if !tcx.is_lang_item(tr, crate::LangItem::Iterator) {
@@ -765,15 +766,134 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !crate::types::is_std_iter_fuse(tcx, receiver_ty) {
             return None;
         }
-        let ty::Adt(_, args) = receiver_ty.kind() else {
+        let ty::Adt(_, fuse_args) = receiver_ty.kind() else {
             return None;
         };
-        let inner_ty = args.type_at(0).peel_refs();
+        let inner_ty = fuse_args.type_at(0).peel_refs();
         if !matches!(receiver.kind, E::Path(_) | E::Field(..)) {
             return None;
         }
         let owner_name = trait_name(tcx, tr);
         let method_name = tcx.item_name(method);
+        if matches!(method_name.as_str(), "all" | "any")
+            && let [predicate] = args
+        {
+            if !inner_ty.has_non_region_param()
+                && let Some(try_fold) = tcx
+                    .associated_items(tr)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "try_fold")
+            {
+                let shape_matches = |generic: ty::Ty<'tcx>, concrete: ty::Ty<'tcx>| {
+                    match (generic.kind(), concrete.kind()) {
+                        (
+                            rustc_middle::ty::Adt(gdef, gargs),
+                            rustc_middle::ty::Adt(cdef, cargs),
+                        ) => {
+                            gdef.did() == cdef.did()
+                                && gargs.len() == cargs.len()
+                                && gargs.iter().zip(cargs.iter()).all(|(g, c)| {
+                                    match (g.as_type(), c.as_type()) {
+                                        (Some(g), Some(c)) => {
+                                            matches!(g.kind(), rustc_middle::ty::Param(_))
+                                                || !g.has_non_region_param() && g == c
+                                        }
+                                        _ => true,
+                                    }
+                                })
+                        }
+                        _ => !generic.has_non_region_param() && generic == concrete,
+                    }
+                };
+                let overrides_try_fold = tcx.all_impls(tr).any(|imp| {
+                    let self_ty = tcx
+                        .type_of(imp)
+                        .instantiate_identity()
+                        .skip_normalization();
+                    shape_matches(self_ty, inner_ty)
+                        && tcx
+                            .impl_item_implementor_ids(imp)
+                            .contains_key(&try_fold.def_id)
+                });
+                if overrides_try_fold {
+                    return Some(Err("fused try_fold override".into()));
+                }
+            }
+            let place = self.direct_value(receiver).ok()?;
+            let serial = e.hir_id.local_id.as_u32();
+            let inner = self.unique_local(format!("baFuseInner{serial}"));
+            let cur = self.unique_local(format!("baFuseCurrent{serial}"));
+            let item = self.unique_local(format!("baFuseItem{serial}"));
+            let mut setup = Vec::new();
+            let test = self
+                .iterator_callback(predicate, &[&item], &mut setup)
+                .ok()?;
+            if let Some(next) = tcx
+                .associated_items(tr)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == "next")
+            {
+                self.operations.push(Operation {
+                    owner: tr,
+                    method: next.def_id,
+                    name: "next".into(),
+                    declaration: "fn next(mut arg0: Self) -> Option<Self_Item>".into(),
+                    result: "Option<Self_Item>".into(),
+                    arg_count: 1,
+                    fallible: false,
+                    error_value: false,
+                    constant: false,
+                    projection: None,
+                    method_types: Vec::new(),
+                    concrete_witness: false,
+                });
+            }
+            let all = method_name.as_str() == "all";
+            let initial = if all { "true" } else { "false" };
+            let condition = if all {
+                format!("if !{test} {{ out = false; break }}")
+            } else {
+                format!("if {test} {{ out = true; break }}")
+            };
+            let setup = if setup.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n    ", setup.join("\n    "))
+            };
+            return Some(Ok(format!(
+                "{{
+    {setup}let out = {initial}
+    loop {{
+        match move {place}.iter {{
+            .Some({inner}) => {{
+                let {cur} = {inner}
+                match {owner_name}.next(mut {cur}) {{
+                    .Some({item}) => {{
+                        {place}.iter = .Some({cur})
+                        {condition}
+                    }},
+                    .None => {{
+                        {place}.iter = .None
+                        break
+                    }},
+                }}
+            }},
+            .None => {{
+                {place}.iter = .None
+                break
+            }},
+        }}
+    }}
+    out
+}}"
+            )));
+        }
+        if !matches!(
+            method_name.as_str(),
+            "count" | "last" | "next" | "size_hint"
+        ) {
+            return None;
+        }
         let place = self.direct_value(receiver).ok()?;
         let result_ty = self.ty(self.check.expr_ty(e)).ok()?;
         let serial = e.hir_id.local_id.as_u32();
@@ -973,7 +1093,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Some(code);
             }
-            if let Some(code) = self.fuse_iterator_operation(e, tr, method, receiver) {
+            if let Some(code) = self.fuse_iterator_operation(e, tr, method, receiver, args) {
                 return Some(code);
             }
         }
@@ -1868,6 +1988,37 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.request = Some(key);
                 return Err("inherited trait operation witness".into());
             }
+        }
+        let reduction_step = if tcx.crate_name(operation.owner.krate).as_str() == "core"
+            && tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+            && matches!(tcx.item_name(operation.method).as_str(), "all" | "any")
+        {
+            Some("next")
+        } else {
+            None
+        };
+        if let Some(step_name) = reduction_step
+            && let Some(step) = tcx
+                .associated_items(operation.owner)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == step_name)
+        {
+            self.operations.push(Operation {
+                owner: operation.owner,
+                method: step.def_id,
+                name: step_name.into(),
+                declaration: format!(
+                    "fn {step_name}(mut arg0: Self) -> Option<Self_Item>"
+                ),
+                result: "Option<Self_Item>".into(),
+                arg_count: 1,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: None,
+                method_types: Vec::new(),
+                concrete_witness: false,
+            });
         }
         self.operations.push(operation);
         let static_implementor =

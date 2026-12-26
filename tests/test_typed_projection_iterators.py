@@ -270,7 +270,29 @@ pub fn generic_all<I: Iterator, F: FnMut(I::Item) -> bool>(mut it: I, f: F) -> b
 pub fn generic_any<I: Iterator, F: FnMut(I::Item) -> bool>(mut it: I, f: F) -> bool { it.any(f) }
 pub fn try_all_case() -> i32 { if generic_all(TryCustom::new(), small) { 1 } else { 0 } }
 pub fn try_any_case() -> i32 { if generic_any(TryCustom::new(), hundred) { 1 } else { 0 } }
+pub fn try_fused_all_case() -> i32 {
+    let mut fused = TryCustom::new().fuse();
+    if fused.all(small) { 1 } else { 0 }
+}
 """)
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + r"""
+fn main() {
+    let mut continuing = TryCustom::new().fuse();
+    assert!(continuing.all(hundred));
+    assert_eq!(continuing.next(), None);
+    let mut breaking = TryCustom::new().fuse();
+    assert!(!breaking.all(small));
+    assert_eq!(breaking.next(), Some(1));
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition", "2024", oracle, "-o", binary],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run([binary], check=True, capture_output=True)
             port = root / "port"
             result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -287,6 +309,9 @@ pub fn try_any_case() -> i32 { if generic_any(TryCustom::new(), hundred) { 1 } e
             self.assertFalse(report["ok"])
             diagnostics = "\n".join(report["diagnostics"])
             self.assertIn("no impl of `baport.BaTrait_std_iter_Iterator`", diagnostics)
+            translation = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in translation["functions"]}
+            self.assertEqual(functions["try_fused_all_case"]["todo"], "fused try_fold override")
 
     def test_projection_operations_hidden_fields_and_clone_witnesses_differentially(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -488,6 +513,30 @@ pub fn fuse_values_n(left: u64) -> u64 {
     let b = f.next().unwrap_or(0);
     a * 100 + b * 10 + hint
 }
+
+pub fn fuse_all_remainder_n(left: u64) -> u64 {
+    let mut f = Counter::new((left % 2 + 3) as usize).fuse();
+    if f.all(|x| x < 12) {
+        return 0;
+    }
+    f.next().unwrap_or(0)
+}
+
+pub fn fuse_any_remainder_n(left: u64) -> u64 {
+    let mut f = Counter::new((left % 2 + 3) as usize).fuse();
+    if !f.any(|x| x > 11) {
+        return 0;
+    }
+    f.next().unwrap_or(0)
+}
+
+pub fn fuse_complete_exhausts_n(left: u64) -> u64 {
+    let mut f = Counter::new((left % 2 + 1) as usize).fuse();
+    if !f.all(|x| x > 0) {
+        return 0;
+    }
+    f.next().unwrap_or(99)
+}
 """)
             port = root / "port"
             result = subprocess.run(
@@ -503,10 +552,21 @@ pub fn fuse_values_n(left: u64) -> u64 {
                 "FuseWrap_I__size_hint",
                 "fuse_new",
                 "fuse_values_n",
+                "fuse_all_remainder_n",
+                "fuse_any_remainder_n",
+                "fuse_complete_exhausts_n",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
-            self.assertEqual(report["verified_symbols"], ["fuse_values_n"])
-            self.assertEqual(report["verified_samples"], 10)
+            self.assertEqual(
+                report["verified_symbols"],
+                [
+                    "fuse_values_n",
+                    "fuse_all_remainder_n",
+                    "fuse_any_remainder_n",
+                    "fuse_complete_exhausts_n",
+                ],
+            )
+            self.assertEqual(report["verified_samples"], 40)
             check = subprocess.run(
                 ["blood", "check"], cwd=port, capture_output=True, text=True
             )

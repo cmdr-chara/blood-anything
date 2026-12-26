@@ -883,7 +883,7 @@ mkdir -p "$probe/package"
 cp "$package/port.blood" "$probe/package/port.blood"
 cp "$package/package.blood" "$probe/package/package.blood"
 cat benchmarks/iterator_tests.append.blood >> "$probe/package/port.blood"
-(cd "$probe/package" && blood test port.blood)
+(cd "$probe/package" && BLOOD_NO_VERDICT_CACHE=1 blood test port.blood --engine native --db "$probe/iterator.db")
 
 mkdir -p "$probe/panicpackage"
 cp "$package/port.blood" "$probe/panicpackage/port.blood"
@@ -892,7 +892,8 @@ cat benchmarks/iterator_panic_tests.append.blood >> "$probe/panicpackage/port.bl
 for panic_test in 'tuple count overflow' 'inclusive range index start zero end max panics'; do
     panic_log="$probe/panic-$(printf '%s' "$panic_test" | tr ' ' '-').out"
     set +e
-    (cd "$probe/panicpackage" && blood test "$panic_test" --engine native) > "$panic_log" 2>&1
+    rm -rf "$probe/panic.db"
+    (cd "$probe/panicpackage" && BLOOD_NO_VERDICT_CACHE=1 blood test "$panic_test" --engine native --db "$probe/panic.db") > "$panic_log" 2>&1
     panic_status=$?
     set -e
     if [ "$panic_status" -eq 0 ]; then

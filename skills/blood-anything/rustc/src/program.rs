@@ -3645,7 +3645,7 @@ fn iterator_reduction_trait_default(
     }
     let method_name = tcx.item_name(operation.method).as_str().to_owned();
     let folding = matches!(method_name.as_str(), "fold" | "rfold");
-    if !folding && !matches!(method_name.as_str(), "all" | "any") {
+    if folding || !matches!(method_name.as_str(), "all" | "any") {
         return None;
     }
     if (method_name.as_str() == "rfold") != double_ended {
@@ -4005,10 +4005,12 @@ fn fuse_iterator_implementation<'tcx>(
                     }},
                 }}
             }},
-            .None => break,
+            .None => {{
+                arg0.iter = .None
+                break
+            }},
         }}
     }}
-    arg0.iter = .None
     out
 }}",
                     operation.name,
@@ -5546,6 +5548,32 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         result,
                         body
                     ));
+                    continue;
+                }
+                let try_fold_overridden = matches!(
+                    tcx.item_name(operation.method).as_str(),
+                    "all" | "any"
+                ) && tcx
+                    .associated_items(operation.owner)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "try_fold")
+                    .is_some_and(|try_fold| {
+                        tcx.impl_item_implementor_ids(imp)
+                            .contains_key(&try_fold.def_id)
+                    });
+                if try_fold_overridden && fuse_type_used {
+                    supported = false;
+                    break;
+                }
+                if iterator_reduction_trait_default(tcx, operation, &operations).is_some()
+                    && !tcx
+                        .impl_item_implementor_ids(imp)
+                        .contains_key(&operation.method)
+                {
+                    if try_fold_overridden {
+                        supported = false;
+                        break;
+                    }
                     continue;
                 }
                 if let Some(method) = synthesized_iterator_reduction(

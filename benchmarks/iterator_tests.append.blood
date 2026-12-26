@@ -2764,11 +2764,17 @@ test "putback all consumes top before dispatching inner override" {
     let top = baport.PutBack<ReductionOverrideProbe, i32> { top: .Some(-1), iter: ReductionOverrideProbe { at: 0, forced: true } }
     assert !baport.adaptors__PutBack_I__all<i32, ReductionOverrideProbe>(mut top, reduction_positive_i32)
 }
-test "fuse all ignores inner all override and exhausts fuse" {
+test "fuse all ignores inner all override" {
     let fused = baport.Ext_std__iter__Fuse<ReductionOverrideProbe> { iter: .Some(ReductionOverrideProbe { at: 0, forced: false }) }
     assert baport.BaTrait_std_iter_Iterator.all_G(mut fused, reduction_positive_i32)
-    assert fused.iter.is_none()
-    let stopped = baport.Ext_std__iter__Fuse<ReductionOverrideProbe> { iter: .Some(ReductionOverrideProbe { at: 0, forced: false }) }
-    assert !baport.BaTrait_std_iter_Iterator.all_G(mut stopped, reduction_negative_i32)
-    assert stopped.iter.is_none()
+}
+test "fuse reductions keep the remainder after short circuit" {
+    let fused_all = baport.Ext_std__iter__Fuse<ScalarProbe> { iter: .Some(scalar_probe(1)) }
+    assert !baport.BaTrait_std_iter_Iterator.all_G(mut fused_all, { (move x: i32) -> bool => x < 2 })
+    assert baport.BaTrait_std_iter_Iterator.next(mut fused_all) == .Some(3)
+}
+test "fuse all is exhausted after complete iteration" {
+    let fused = baport.Ext_std__iter__Fuse<ScalarProbe> { iter: .Some(scalar_probe(1)) }
+    assert baport.BaTrait_std_iter_Iterator.all_G(mut fused, reduction_positive_i32)
+    assert baport.BaTrait_std_iter_Iterator.next(mut fused) == .None
 }
