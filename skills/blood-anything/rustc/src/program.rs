@@ -1943,8 +1943,14 @@ impl<'tcx> Function<'tcx> {
         // In the fail-channel representation an Err constructor diverges while
         // lowering, so cloning the lowered result only ever copies successful
         // output data.
-        self.snapshot_text =
-            types.snapshot_output(output) || forwards_input_slice(tcx, types, body, output);
+        self.snapshot_text = types.snapshot_output(output)
+            || forwards_input_slice(tcx, types, body, output)
+            // The fail channel leaves only the Ok payload to snapshot. A
+            // collection of shared strings already has an owned Blood type.
+            || (self.error.is_some()
+                && types.borrowed(output)
+                && types.owned_text(output)
+                && types.snapshot_borrowed_output(output));
         let snapshot_borrow_type = if self.error.is_none()
             && types.snapshot_borrowed_data(output)
             && (types.static_borrowed_output(output)
