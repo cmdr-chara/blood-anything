@@ -112,6 +112,9 @@ pub fn as_value() -> &'static Location<'static> {
     let f: fn() -> &'static Location<'static> = tracked;
     f()
 }
+
+pub fn use_it(f: fn() -> &'static Location<'static>) -> &'static Location<'static> { f() }
+pub fn pass() -> &'static Location<'static> { use_it(tracked) }
 '''
 
 TRAIT_SOURCE = r'''
@@ -257,7 +260,9 @@ class TypedLocation(unittest.TestCase):
             _, _, report = self.translate(root, INDIRECT_SOURCE, "indirect.rs")
             items = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(items["tracked"]["todo"])
+            self.assertIsNone(items["use_it"]["todo"])
             self.assertIsNotNone(items["as_value"]["todo"])
+            self.assertEqual(items["pass"]["todo"], "unsupported function callback")
 
     def test_tracked_trait_operation_is_conservative(self):
         with tempfile.TemporaryDirectory() as tmp:
