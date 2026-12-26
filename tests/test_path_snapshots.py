@@ -21,6 +21,12 @@ pub fn replace(c: &mut Cache, dir: PathBuf) -> PathBuf {
     std::mem::replace(&mut c.dir, dir)
 }
 pub fn view(dir: &PathBuf) -> &Path { dir }
+pub fn explicit(dir: &PathBuf) -> &Path { dir.as_path() }
+pub fn duplicate(dir: &Path) -> PathBuf { Path::to_path_buf(dir) }
+pub fn optional(dir: &Option<PathBuf>) -> Option<&Path> { dir.as_deref() }
+pub fn selected(dir: &PathBuf, calls: &mut u32) -> PathBuf {
+    ({ *calls += 1; Path::to_path_buf })({ *calls *= 2; dir })
+}
 pub fn mutable(dir: &mut PathBuf) -> &mut Path { dir }
 #[cfg(unix)]
 pub fn lossy(dir: &Path) -> std::borrow::Cow<'_, str> { dir.to_string_lossy() }
@@ -41,6 +47,7 @@ impl std::ops::Deref for Wrapped {
     fn deref(&self) -> &Path { self.0.as_path() }
 }
 pub fn custom(p: &Wrapped) -> &Path { p }
+pub fn custom_copy(p: &Wrapped) -> PathBuf { p.to_path_buf() }
 """
 
 ORACLE = r"""
@@ -60,6 +67,19 @@ fn main() {
         println!("    Cache_set<Ext_std__path__PathBuf>(mut c, move p)");
         println!("    let before = Cache_path(c)");
         let before = c.path().to_owned();
+        println!("    let calls: u32 = 0");
+        println!("    let picked = selected(c.dir, mut calls)");
+        let mut calls = 0;
+        let picked = selected(&c.dir, &mut calls);
+        println!("    assert calls == {calls}");
+        println!("    let owned = duplicate(before)");
+        let owned = duplicate(&before);
+        println!("    let present: Option<Ext_std__path__PathBuf> = .Some(c.dir.clone())");
+        println!("    let absent: Option<Ext_std__path__PathBuf> = .None");
+        println!("    let shown = match optional(present) {{ .Some(v) => v, .None => {{ assert false }} }}");
+        println!("    assert optional(absent).is_none() == {}", optional(&None).is_none());
+        let present = Some(before.clone());
+        let shown = optional(&present).unwrap();
         #[cfg(unix)]
         for (n, part) in ["", "foo//../bar", "/root", "a\\b", "λ/猫", "a\0b"].iter().enumerate() {
             let value = relative(&before, part);
@@ -92,7 +112,9 @@ fn main() {
         let old = replace(&mut c, "new".into());
         println!("    let old = replace(mut c, Ext_std__path__PathBuf {{ encoded: [110, 101, 119] }})");
         println!("    let after = Cache_path(c)");
-        for (var, path) in [("before", before.as_path()), ("view(old)", view(&old)), ("after", c.path())] {
+        for (var, path) in [("before", before.as_path()), ("view(old)", view(&old)),
+                            ("explicit(old)", explicit(&old)), ("owned", &owned), ("shown", shown),
+                            ("picked", &picked), ("after", c.path())] {
             let bytes = path.as_os_str().as_encoded_bytes();
             println!("    assert {var}.encoded.len() == {}", bytes.len());
             for (j, byte) in bytes.iter().enumerate() {
@@ -121,7 +143,7 @@ class PathSnapshots(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"]}
-            for name in ("mutable", "unproven", "custom"):
+            for name in ("mutable", "unproven", "custom", "custom_copy"):
                 self.assertTrue(todos[name], name)
             for name in ("join", "joined", "relative"):
                 self.assertEqual(todos[name], None if os.name == "posix" else "join receiver", name)

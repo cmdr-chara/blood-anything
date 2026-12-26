@@ -223,7 +223,105 @@ fn regions() -> String {
     tests
 }
 
+fn check_path(tests: &mut String, call: &str, expected: Option<&Path>) {
+    if let Some(path) = expected {
+        writeln!(
+            tests,
+            "    let path = match {call}(state) {{ .Some(p) => p, .None => {{ assert false }} }}"
+        )
+        .unwrap();
+        check_items(tests, "path.encoded", path.as_os_str().as_encoded_bytes());
+    } else {
+        writeln!(tests, "    assert {call}(state).is_none()").unwrap();
+    }
+}
+
+fn directories(output: &Path) -> std::io::Result<()> {
+    use super::view_record;
+    use pz_core::core::Core;
+    use pz_core::debug::{DebugLog, MemorySink};
+
+    let core_types = std::fs::read_to_string(output.join("pz_core/mod.blood"))?;
+    let world_types = std::fs::read_to_string(output.join("pz_world/mod.blood"))?;
+    let mut cache = String::from("namespace ba_pz_core\n");
+    let mut regions = String::from("namespace ba_pz_world\n");
+    let mut inputs = vec![
+        None,
+        Some("".into()),
+        Some("a//../猫/".into()),
+        Some("a\0b".into()),
+    ];
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        inputs.push(Some(
+            std::ffi::OsString::from_vec(vec![255, 47, 128]).into(),
+        ));
+    }
+    let root = view_record(&world_types, "DataRoot", &[]);
+    for (case, dir) in inputs.into_iter().enumerate() {
+        let region = RegionDirectory { dir };
+        let mut core = Core::new();
+        let mut log = DebugLog::new();
+        log.set_sink(MemorySink::new());
+        log.set_cache_dir(region.dir.clone());
+        let value = match &region.dir {
+            None => ".None".into(),
+            Some(path) => {
+                core.set_cache_dir(path.clone());
+                let bytes = path.as_os_str().as_encoded_bytes();
+                format!(".Some(Ext_std__path__PathBuf {{ encoded: {bytes:?} }})")
+            }
+        };
+        let state = view_record(&core_types, "CoreView", &[("cache_dir", value.clone())]);
+        writeln!(
+            cache,
+            "test \"core cache {case}\" {{\n    let state = {state}"
+        )
+        .unwrap();
+        check_path(&mut cache, "core__Core_cache_dir", core.cache_dir());
+        cache.push_str("}\n");
+
+        let logger = view_record(
+            &core_types,
+            "DebugLogView",
+            &[
+                ("cache_dir", value.clone()),
+                ("severities", format!("[{}]", [".Off"; 76].join(", "))),
+                ("general_err_severity", ".Trace".into()),
+            ],
+        );
+        writeln!(
+            cache,
+            "test \"debug cache {case}\" {{\n    let state = {logger}"
+        )
+        .unwrap();
+        check_path(&mut cache, "debug__DebugLog_cache_dir", log.cache_dir());
+        cache.push_str("}\n");
+
+        let state = view_record(
+            &world_types,
+            "IsoRegions",
+            &[("dir", value), ("roots", format!("[{root}, {root}]"))],
+        );
+        writeln!(
+            regions,
+            "test \"region directory {case}\" {{\n    let state = {state}"
+        )
+        .unwrap();
+        check_path(
+            &mut regions,
+            "isoregion__IsoRegions_directory",
+            region.directory(),
+        );
+        regions.push_str("}\n");
+    }
+    std::fs::write(output.join("bytes_cache_test.blood"), cache)?;
+    std::fs::write(output.join("bytes_directory_test.blood"), regions)
+}
+
 pub fn generate(output: &Path) -> std::io::Result<()> {
+    directories(output)?;
     for (name, tests) in [
         ("zones", zones()),
         ("audio", audio()),

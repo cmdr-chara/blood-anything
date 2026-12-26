@@ -293,6 +293,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Option<Code> {
+        // Both snapshots store platform bytes. Only the nominal type changes.
+        if args.is_empty()
+            && !id.is_local()
+            && let Some(name) = self.tcx.opt_item_name(id)
+            && matches!(name.as_str(), "as_path" | "to_path_buf")
+            && self.tcx.trait_of_assoc(id).is_none()
+            && let Some(owner) = self.tcx.impl_of_assoc(id)
+            && let Some(def) = self.tcx.type_of(owner).skip_binder().ty_adt_def()
+            && match name.as_str() {
+                "as_path" => crate::types::is_std_path_buf(self.tcx, def.did()),
+                _ => crate::types::is_std_path(self.tcx, def.did()),
+            }
+        {
+            let source = self.check.expr_ty(receiver).peel_refs().ty_adt_def()?;
+            if source != def && !crate::types::is_std_path_buf(self.tcx, source.did()) {
+                return Some(Err("custom Path coercion".into()));
+            }
+            return Some((|| {
+                let dest = self.ty(self.check.expr_ty(call).peel_refs())?;
+                let base = self.expr(receiver)?;
+                Ok(format!("{dest} {{ encoded: ({base}).encoded.clone() }}"))
+            })());
+        }
         // Unix Path and PathBuf snapshots contain the original OsStr bytes.
         // Cow's variant is observable even if decoding produces the same text.
         if args.is_empty()
@@ -7336,6 +7359,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if name == "unwrap_or_default" {
             return self.option_default(e, receiver, payload);
+        }
+        if let ty::Adt(buf, _) = payload.kind()
+            && crate::types::is_std_path_buf(self.tcx, buf.did())
+            && let ty::Adt(_, output) = self.check.expr_ty(e).kind()
+        {
+            let path = self.ty(output.type_at(0).peel_refs())?;
+            let source = self.expr(receiver)?;
+            let item = self.unique_local(format!("baPath{}", e.hir_id.local_id.as_u32()));
+            return Ok(format!(
+                "match {source} {{ .Some({item}) => Option<{path}>.Some({path} {{ encoded: {item}.encoded.clone() }}), .None => Option<{path}>.None }}"
+            ));
         }
         // The output type alone cannot identify a built-in Deref. A user
         // implementation returning str or [T] can have observable effects.

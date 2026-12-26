@@ -11,6 +11,11 @@ debug=$crates/pz-core/src/debug.rs
     echo '}'
     sed -n '/^        fn be32(/,/^        }/p; /^        fn be64(/,/^        }/p; /^        fn counts(/,/^        }/p' "$debug"
     sed -n '/^fn get_i32(/,/^}/p' "$crates/pz-world/src/isoregion.rs"
+    # Exercise the private directory field without loading a save from disk.
+    echo 'struct RegionDirectory { dir: Option<std::path::PathBuf> }'
+    echo 'impl RegionDirectory {'
+    sed -n '/^    pub fn directory(/,/^    }/p' "$crates/pz-world/src/isoregion.rs"
+    echo '}'
 } > "$out/byte_readers.rs"
 audio=$crates/pz-audio/src
 sed '/^\/\/!/d' "$audio/riff.rs" > "$out/riff.rs"
