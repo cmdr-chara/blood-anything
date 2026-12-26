@@ -11341,6 +11341,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
         if self.program.types.tree_map(ty)
+            && name == "clone_from"
+            && args.len() == 1
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Clone))
+        {
+            if !matches!(receiver.kind, E::Path(_) | E::Field(..))
+                || !self.program.types.cloneable_data(ty)
+                || self.handwritten_clone_in_tree(
+                    ty,
+                    tcx.lang_items().clone_fn().ok_or("Clone::clone")?,
+                    0,
+                    &mut HashSet::new(),
+                )
+            {
+                return Err("map clone_from requires inert cloneable data".into());
+            }
+            let recv = self.expr(receiver)?;
+            let source = self.expr(&args[0])?;
+            return Ok(format!("{recv} = ({source}).clone()"));
+        }
+        if self.program.types.tree_map(ty)
             && matches!(
                 name,
                 "insert" | "remove" | "remove_entry" | "append" | "contains_key" | "get" | "get_key_value" | "index"
