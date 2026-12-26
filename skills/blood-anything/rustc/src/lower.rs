@@ -940,7 +940,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let E::Index(base, index, _) = target.kind else {
             return Ok(None);
         };
-        if !self.partial_range(index) || self.range_full(index) {
+        if !self.partial_range(index)
+            || !matches!(index.kind, E::Struct(_, _, hir::StructTailExpr::None))
+        {
             return Ok(None);
         }
         let base_ty = self.check.expr_ty(base).peel_refs();
@@ -951,10 +953,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Ok(None);
         }
-        let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
+        let Some(base_place) = self.exclusive_place(base, lines)? else {
             return Ok(None);
         };
-        let Some(base_place) = self.exclusive_place(base, lines)? else {
+        Ok(self
+            .checked_edit_range(&base_place, index, lines)?
+            .map(|(start, end)| (base_place, start, end)))
+    }
+
+    fn checked_edit_range(
+        &mut self,
+        base_place: &str,
+        index: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<(String, String)>, String> {
+        if self.range_full(index) {
+            return Ok(Some(("0u64".into(), format!("{base_place}.len()"))));
+        }
+        let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
             return Ok(None);
         };
         let n = index.hir_id.local_id.as_u32();
@@ -1018,7 +1034,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             lines.push(format!("assert {start} <= {end_expr}"));
         }
         lines.push(format!("assert {end_expr} <= {base_place}.len()"));
-        Ok(Some((base_place, start_expr, end_expr)))
+        Ok(Some((start_expr, end_expr)))
     }
 
     // Destructuring `as_chunks_mut::<N>()` makes two disjoint symbolic

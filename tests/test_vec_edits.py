@@ -336,6 +336,54 @@ test "outside the temporary" {
 """)
         self.check_bounds(port)
 
+    def test_discarded_drain(self):
+        port, _ = self.translate("""
+pub struct Row { pub names: Vec<String> }
+pub fn discard(v: &mut Vec<String>, start: usize, end: usize) { v.drain(start..end); }
+pub fn trim<T: Copy>(v: &mut Vec<T>, n: usize) { v.drain(..n); }
+pub fn compact(seed: u32) -> u32 {
+    let mut rows = vec![Row { names: vec!["a".to_string(), "bc".to_string(),
+        "def".to_string(), "ghij".to_string(), "klmno".to_string()] }];
+    let start = (seed % 6) as usize;
+    let end = start + ((seed / 6) as usize % (6 - start));
+    let mut order = 0u32;
+    rows[{ order += 2; 0 }].names.drain({ order *= 3; start }..{ order += 1; end });
+    let mut score = order;
+    for name in &rows[0].names { score = score * 10 + name.len() as u32; }
+    score
+}
+pub fn open_ranges(seed: u32) -> u32 {
+    let mut rows = vec![vec![1u32, 2, 3, 4, 5]];
+    rows[0].drain(..(seed % 3) as usize);
+    rows[0].drain(3..);
+    trim(&mut rows[0], 1);
+    let score = rows[0][0] * 10 + rows[0][1];
+    rows[0].drain(..);
+    score + rows[0].len() as u32
+}
+""", "compact", "open_ranges")
+        (port / "drain.blood").write_text("""namespace baport
+test "remove only the selected interval" {
+    let v: Vec<str> = ["a", "b", "c", "d"]
+    discard(mut v, 2, 2)
+    assert v.len() == 4 && v[2] == "c"
+    discard(mut v, 1, 3)
+    assert v.len() == 2 && v[0] == "a" && v[1] == "d"
+    let ids: Vec<u32> = [1, 2, 3]
+    trim<u32>(mut ids, 1)
+    assert ids.len() == 2 && ids[0] == 2 && ids[1] == 3
+}
+test "reversed range" {
+    let v: Vec<str> = ["a", "b"]
+    discard(mut v, 2, 1)
+}
+test "end past length" {
+    let v: Vec<str> = ["a", "b"]
+    discard(mut v, 0, 3)
+}
+""")
+        self.check_bounds(port)
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
@@ -347,6 +395,9 @@ pub fn cell(v: &mut Vec<std::cell::Cell<u32>>) { v.remove(0); }
 pub fn append_views<'a>(dst: &mut Vec<&'a u32>, src: &mut Vec<&'a u32>) {
     dst.append(src);
 }
+pub fn held(v: &mut Vec<u32>) { let _drain = v.drain(..); }
+pub fn inclusive(v: &mut Vec<u32>) { v.drain(..=1); }
+pub fn borrowed_drain(v: &mut Vec<&u32>) { v.drain(..); }
 pub fn split_views(v: &mut Vec<&u32>) { let _ = v.split_off(0); }
 pub struct Wrapped { pub inner: Row }
 impl std::ops::Deref for Wrapped {
@@ -363,6 +414,9 @@ pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
+        self.assertIn("Vec::drain iterator escapes", todos["held"])
+        self.assertIn("unsupported Vec::drain bounds", todos["inclusive"])
+        self.assertIn("Vec::drain requires owned data", todos["borrowed_drain"])
         self.assertIn("vector edit receiver", todos["computed"])
         self.assertIn("Guard", todos["drop_truncate"])
         self.assertIn("append requires owned data", todos["append_views"])

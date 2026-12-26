@@ -3922,10 +3922,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let at = self.unique_local(format!("baAt{n}"));
         lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
         if name == "truncate" {
-            let gone = self.unique_local(format!("baGone{n}"));
-            lines.push(format!(
-                "while {place}.len() > {at} {{ let {gone}: bool = (try {place}.pop()).is_ok() }}"
-            ));
+            lines.push(self.truncate_vec(n, &place, &at));
             return Ok(Some(block(&lines)));
         }
         if name == "split_off" {
@@ -3951,6 +3948,49 @@ impl<'tcx> Lower<'_, 'tcx> {
             "match (try {place}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
         ));
         Ok(Some(block(&lines)))
+    }
+
+    fn truncate_vec(&mut self, n: u32, place: &str, keep: &str) -> String {
+        let gone = self.unique_local(format!("baGone{n}"));
+        format!("while {place}.len() > {keep} {{ let {gone}: bool = (try {place}.pop()).is_ok() }}")
+    }
+
+    // Rust drops an unused Drain at the semicolon. Compact the suffix in
+    // place, then discard the removed values without needing a Drain object.
+    fn discard_vec_range(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        range: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let Some((_, hir::Node::Stmt(stmt))) = self.tcx.hir_parent_iter(e.hir_id).next() else {
+            return Err("Vec::drain iterator escapes".into());
+        };
+        if !matches!(stmt.kind, StmtKind::Semi(_)) {
+            return Err("Vec::drain iterator escapes".into());
+        }
+        let mut lines = Vec::new();
+        let place = self.vector_edit_place(receiver, &mut lines)?;
+        let (start, end) = self
+            .checked_edit_range(&place, range, &mut lines)?
+            .ok_or("unsupported Vec::drain bounds")?;
+        let n = e.hir_id.local_id.as_u32();
+        let read = self.unique_local(format!("baRead{n}"));
+        let write = self.unique_local(format!("baWrite{n}"));
+        lines.push(format!("let {read}: u64 = {end}"));
+        lines.push(format!("let {write}: u64 = {start}"));
+        let step = block(&[
+            format!("{place}.swap({write}, {read})"),
+            format!("{write} += 1"),
+            format!("{read} += 1"),
+        ]);
+        let compact = block(&[
+            format!("while {read} < {place}.len() {step}"),
+            self.truncate_vec(n, &place, &write),
+        ]);
+        lines.push(format!("if {write} < {read} {compact}"));
+        lines.push("()".into());
+        Ok(block(&lines))
     }
 
     // Pop into the destination in reverse order without cloning the elements.
@@ -7351,6 +7391,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let deque = is(rustc_span::Symbol::intern("VecDeque"))
             || is(rustc_span::Symbol::intern("LinkedList"));
         let vector = is(sym::Vec) || deque;
+        if name == "drain"
+            && is(sym::Vec)
+            && let [range] = args
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+            && let ty::Adt(_, params) = ty.kind()
+        {
+            if !self.owned_vector_element(params.type_at(0)) {
+                return Err("Vec::drain requires owned data".into());
+            }
+            return self.discard_vec_range(e, receiver, range);
+        }
         if name == "retain"
             && is(sym::Vec)
             && let [callback] = args
