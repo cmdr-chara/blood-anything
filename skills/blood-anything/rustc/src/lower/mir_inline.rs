@@ -1519,6 +1519,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         // scalar transmute is the identity in this representation.
                         Ok(self.value(operand.text, target))
                     }
+                    mir::CastKind::PtrToPtr | mir::CastKind::Transmute
+                        if matches!(operand.ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
+                            && matches!(target.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                                if matches!(inner.kind(), ty::Slice(element) if *element == self.tcx().types.u8)) =>
+                    {
+                        // str is UTF-8 bytes by definition and &[u8] observes exactly
+                        // that byte sequence. Blood keeps the text representation, so
+                        // materialise the same immutable byte view explicitly.
+                        let rendered = self.machine_local_type(target)?;
+                        let local = format!("baStrBytes{}_{}", self.depth, operand.text.len());
+                        Ok(MirValue {
+                            text: block(&[
+                                format!("let {local}: {rendered} = {}", operand.text),
+                                local,
+                            ]),
+                            ty: target,
+                            shape: MirShape::Plain,
+                        })
+                    }
                     mir::CastKind::PtrToPtr | mir::CastKind::Transmute => Err(format!(
                         "mir pointer cast {} from {} to {} kind {:?}",
                         operand.text, operand.ty, target, kind
