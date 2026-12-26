@@ -586,6 +586,7 @@ pub fn libm_trait_defaults() {
         println!("    fn EXP_BIAS() -> u32 {{ {bias}u32 }}");
         println!("    fn EXP_BITS() -> u32 {{ {}u32 }}", bits - sigbits - 1);
         println!("    fn EXP_SAT() -> u32 {{ {expsat}u32 }}");
+        println!("    fn IMPLICIT_BIT() -> {int} {{ {}{int} }}", 1u64 << sigbits);
         println!("    fn EXP_MAX() -> i32 {{ {expmax} }}");
         println!("    fn EXP_MIN() -> i32 {{ {expmin} }}");
         println!("    fn EXP_MIN_SUBNORM() -> i32 {{ {} }}", expmin - sigbits as i32);
@@ -685,6 +686,33 @@ pub fn libm_trait_defaults() {
             "    fn is_sign_positive(move this: {float}) -> bool {{ !{float}_is_sign_negative(this) }}"
         );
         println!("    fn to_bits(move this: {float}) -> {int} {{ {float}_to_bits(this) }}");
+        println!("}}");
+        // Exercise the generic normalization path even on targets where
+        // only f64 has a separate specialized body.
+        let params = format!("<{int}, {signed}, {float}>");
+        let norm = "math__fma__Norm_F__";
+        println!("test \"libm normalization {float}\" {{");
+        for (name, raw, zero, special) in [
+            ("unit", onebits, false, false),
+            ("negative_zero", negzerobits, true, true),
+            ("infinity", expmask, false, true),
+            ("subnormal", "1", false, false),
+        ] {
+            println!("    let {name} = {norm}from_float{params}({float}.from_bits({raw}{int}))");
+            println!("    assert {norm}is_zero{params}({name}.clone()) == {zero}");
+            println!("    assert {norm}is_zero_nan_inf{params}({name}.clone()) == {special}");
+            if float == "f64" {
+                println!("    let concrete_{name} = {norm}from_float__f64(f64.from_bits({raw}u64))");
+                println!("    assert concrete_{name}.m == {name}.m");
+                println!("    assert concrete_{name}.e == {name}.e");
+                println!("    assert concrete_{name}.neg == {name}.neg");
+                println!("    assert {norm}is_zero__f64(concrete_{name}.clone()) == {zero}");
+                println!("    assert {norm}is_zero_nan_inf__f64(concrete_{name}.clone()) == {special}");
+            }
+        }
+        println!("    assert unit.m == {}{int}", 1u64 << (sigbits + 1));
+        println!("    assert unit.e == -{}", sigbits + 1);
+        println!("    assert negative_zero.neg");
         println!("}}");
     }
     println!("impl BaTrait_math_support_int_traits_CastInto<u32> for u16 {{");
