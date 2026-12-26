@@ -2299,6 +2299,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(code);
         }
         if matches!(fun.kind, E::Path(_))
+            && let [callback] = args
+            && tcx.item_name(id).as_str() == "from_fn"
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && matches!(tcx.def_path_str(id).as_str(), "core::array::from_fn" | "std::array::from_fn")
+            && matches!(callback.kind, E::Closure(_) | E::Path(_))
+        {
+            return self.array_map(e, None, tcx.types.usize, callback);
+        }
+        if matches!(fun.kind, E::Path(_))
             && let [value] = args
             && tcx.item_name(id).as_str() == "from_u32"
             && self.inherent_char_method(id)
@@ -6659,7 +6668,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && !id.is_local()
             && tcx.trait_of_assoc(id).is_none()
         {
-            return self.array_map(e, receiver, element, callback);
+            return self.array_map(e, Some(receiver), element, callback);
         }
         if ty.is_char()
             && args.is_empty()
@@ -8915,7 +8924,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn array_map(
         &mut self,
         e: &'tcx Expr<'tcx>,
-        receiver: &'tcx Expr<'tcx>,
+        receiver: Option<&'tcx Expr<'tcx>>,
         element: Ty<'tcx>,
         callback: &'tcx Expr<'tcx>,
     ) -> Code {
@@ -8929,17 +8938,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         let suffix = e.hir_id.local_id.as_u32();
         let source = self.unique_local(format!("baArray{suffix}"));
         let mapped = self.ty(element)?;
-        let mut lines = vec![format!(
-            "let {source}: [{mapped}; {len}] = {}",
-            self.expr(receiver)?
-        )];
+        let mut lines = Vec::new();
+        if let Some(receiver) = receiver {
+            lines.push(format!(
+                "let {source}: [{mapped}; {len}] = {}",
+                self.expr(receiver)?
+            ));
+        }
+        // Construct the callback once. A move closure can mutate its captured
+        // state across invocations, including when from_fn supplies indices.
+        let item = self.unique_local(format!("baItem{suffix}"));
+        let value = self.closure(callback, &[item.as_str()], &mut lines)?;
         let mut items = Vec::new();
         for i in 0..len {
-            let item = self.unique_local(format!("baItem{suffix}_{i}"));
             let result = self.unique_local(format!("baMapped{suffix}_{i}"));
-            let mut body = vec![format!("let {item}: {mapped} = {source}[{i}]")];
-            let value = self.closure(callback, &[item.as_str()], &mut body)?;
-            body.push(value);
+            let input = if receiver.is_some() {
+                format!("{source}[{i}]")
+            } else {
+                i.to_string()
+            };
+            let body = [format!("let {item}: {mapped} = {input}"), value.clone()];
             lines.push(format!(
                 "let {result}: {} = {}",
                 self.ty(output)?,

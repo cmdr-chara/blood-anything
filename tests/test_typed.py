@@ -35,6 +35,42 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_array_from_fn_and_deferred_tuple_bindings(self):
+        source = self.root / "array_init.rs"
+        source.write_text("""
+pub fn accumulate(n: u32) -> u32 {
+    let (start, mut next);
+    if n & 1 == 0 {
+        start = n % 19;
+        next = 2;
+    } else {
+        start = n % 13;
+        next = 5;
+    }
+    let a: [u32; 4] = std::array::from_fn(move |i| {
+        next += i as u32 + start;
+        next
+    });
+    a[0] + 2 * a[1] + 3 * a[2] + 4 * a[3] + next
+}
+pub fn indexed(n: u32) -> u32 {
+    let mut calls = 0;
+    let values = [n, 2, 1];
+    let out: [u32; 3] = core::array::from_fn(|i| {
+        calls += 1;
+        values[2 - i] ^ calls
+    });
+    out[0] ^ out[1] ^ out[2] ^ calls
+}
+pub fn effects(n: &mut usize) -> [usize; 2] {
+    std::array::from_fn({ *n += 1; |i| i })
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["translated"], 2)
+        self.assertTrue(items["effects"]["todo"])
+        self.assertEqual(report["verified_samples"], 64)
+
     def test_refcell_scalar_getter(self):
         source = self.root / "getter.rs"
         output = self.root / "port"

@@ -5669,6 +5669,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     {
                         return Err("reassignable reference".into());
                     }
+                    if local.init.is_none()
+                        && let PatKind::Tuple(parts, _) = local.pat.kind
+                    {
+                        // rustc proves definite initialization independently for
+                        // each binding. No tuple value exists before assignment.
+                        for part in parts {
+                            let PatKind::Binding(
+                                hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None,
+                            ) = part.kind else {
+                                return Err("uninitialized tuple pattern".into());
+                            };
+                            let ty = self.check.pat_ty(part);
+                            let default = scalar_default(ty).ok_or("uninitialized tuple element")?;
+                            lines.push(format!(
+                                "let {}: {} = {default}",
+                                self.local_name(key),
+                                self.ty(ty)?
+                            ));
+                        }
+                        continue;
+                    }
                     let value = if let Some(init) = local.init {
                         self.text_copy_value(init)?
                     } else {
