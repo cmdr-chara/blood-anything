@@ -4705,6 +4705,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ("mul_add", [_, _]) => {
                     return self.float_operation(e, float, arg, "mul_add", "fma", rest);
                 }
+                (name @ ("min" | "max"), [_]) => {
+                    return self.float_operation(e, float, arg, name, name, rest);
+                }
                 ("from_bits", []) => {
                     return Ok(format!(
                         "{}.from_bits({})",
