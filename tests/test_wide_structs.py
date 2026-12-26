@@ -128,10 +128,9 @@ pub fn signed_diff(x: i128, y: i128) -> u128 {
         for name in [
             "construct", "zero_or_input", "bitops", "add", "shr", "unsigned_wide_mul",
             "unsigned_checked_add", "unsigned_checked_sub", "unsigned_checked_mul",
-            "signed_abs", "unsigned_diff", "signed_diff",
+            "signed_wide_mul", "signed_abs", "unsigned_diff", "signed_diff",
         ]:
             self.assertIsNone(items[name]["todo"], name)
-        self.assertEqual(items["signed_wide_mul"]["todo"], "unsupported 128-bit method overflowing_mul")
         code = (port / "port.blood").read_text()
         self.assertIn("pub struct Wide2 { lo: (u64, u64), hi: (u64, u64) }", code)
 
@@ -216,6 +215,19 @@ pub fn signed_diff(x: i128, y: i128) -> u128 {
         def wide_input(value):
             low, high = words(signed_bits(value))
             return f"({low}u64, {high}u64)"
+        signed_mul_cases = [
+            (0, 0), (1, (1 << 127) - 1), (-1, (1 << 127) - 1),
+            (1 << 64, 1 << 64), (-(1 << 64), 1 << 64),
+            (-(1 << 127), -1), (-(1 << 127), 1),
+            ((1 << 100) + 3, -((1 << 27) + 5)),
+        ]
+        for index, (mx, my) in enumerate(signed_mul_cases):
+            raw = mx * my
+            expected = signed_bits(raw)
+            ex0, ex1 = words(expected)
+            overflow = raw < -(1 << 127) or raw > (1 << 127) - 1
+            lines.append(f"    let sm{index} = signed_wide_mul({wide_input(mx)}, {wide_input(my)})")
+            lines.append(f"    assert sm{index}.0.0 == {ex0}u64 && sm{index}.0.1 == {ex1}u64 && sm{index}.1 == {str(overflow).lower()}")
         for index, value in enumerate([0, 1, -1, (1 << 127) - 1, -(1 << 127) + 1]):
             expected = abs(value)
             ex0, ex1 = words(expected)
@@ -240,7 +252,7 @@ pub fn signed_diff(x: i128, y: i128) -> u128 {
         lines.append("}")
         (port / "wide_test.blood").write_text("namespace baport\n\n" + "\n".join(lines) + "\n")
         subprocess.run(["blood", "test"], cwd=port, check=True)
-        self.assertEqual(report["blocked"], 1)
+        self.assertEqual(report["blocked"], 0)
 
 
     def test_integer_debug_assert_eq_and_negative_cases(self):

@@ -9976,7 +9976,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && args.is_empty()
             && tcx
                 .trait_of_assoc(id)
-                .is_some_and(|tr| tcx.def_path_str(tr).ends_with("borrow::ToOwned"))
+                .is_some_and(|tr| tcx.is_diagnostic_item(rustc_span::Symbol::intern("ToOwned"), tr))
         {
             if !self.plain_copy_data(ty) && !text {
                 return Err("to_owned receiver".into());

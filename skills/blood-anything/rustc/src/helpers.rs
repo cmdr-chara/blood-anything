@@ -10,6 +10,85 @@ const OPTION_SLICE: &str =
 // so ownership moves out instead of copying a generic element out of a view.
 const SEQ_CURSOR: &str = "pub struct BaSeqCursor<T> { items: Vec<T> }";
 
+const WIDE_MUL_U128: &str = r#"fn baWideMulU128(x: (u64, u64), y: (u64, u64)) -> ((u64, u64), bool) {
+    let a: u64 = x.0 & 4294967295u64
+    let b: u64 = x.0 >> 32
+    let c: u64 = y.0 & 4294967295u64
+    let d: u64 = y.0 >> 32
+    let mid: u64 = b * c + ((a * c) >> 32)
+    let upper: u64 = a * d + (mid & 4294967295u64)
+    let carry: u64 = b * d + (mid >> 32) + (upper >> 32)
+    let low: u64 = x.0.wrapping_mul(y.0)
+    let cross_low_a: u64 = x.1.wrapping_mul(y.0)
+    let cross_low_b: u64 = x.0.wrapping_mul(y.1)
+    let high_partial: u64 = carry.wrapping_add(cross_low_a)
+    let high: u64 = high_partial.wrapping_add(cross_low_b)
+
+    let caa: u64 = x.1 & 4294967295u64
+    let cba: u64 = x.1 >> 32
+    let cca: u64 = y.0 & 4294967295u64
+    let cda: u64 = y.0 >> 32
+    let cmida: u64 = cba * cca + ((caa * cca) >> 32)
+    let cuppera: u64 = caa * cda + (cmida & 4294967295u64)
+    let chigha: u64 = cba * cda + (cmida >> 32) + (cuppera >> 32)
+
+    let cab: u64 = x.0 & 4294967295u64
+    let cbb: u64 = x.0 >> 32
+    let ccb: u64 = y.1 & 4294967295u64
+    let cdb: u64 = y.1 >> 32
+    let cmidb: u64 = cbb * ccb + ((cab * ccb) >> 32)
+    let cupperb: u64 = cab * cdb + (cmidb & 4294967295u64)
+    let chighb: u64 = cbb * cdb + (cmidb >> 32) + (cupperb >> 32)
+
+    let overflow = (x.1 != 0 && y.1 != 0) || chigha != 0 || chighb != 0
+        || high_partial < carry || high < high_partial
+    ((low, high), overflow)
+}"#;
+
+const WIDE_NEG128: &str = r#"fn baWideNeg128(x: (u64, u64)) -> (u64, u64) {
+    let low: u64 = 0u64.wrapping_sub(x.0)
+    let high: u64 = 0u64.wrapping_sub(x.1)
+    (low, if low == 0 { high } else { high.wrapping_sub(1) })
+}"#;
+
+const WIDE_ABS_I128: &str = r#"fn baWideAbsI128(x: (u64, u64)) -> (u64, u64) {
+    if (x.1 >> 63) == 1 { baWideNeg128(x) } else { x }
+}"#;
+
+const WIDE_MUL_I128: &str = r#"fn baWideMulI128(x: (u64, u64), y: (u64, u64)) -> ((u64, u64), bool) {
+    let negative = ((x.1 >> 63) == 1) != ((y.1 >> 63) == 1)
+    let ax: (u64, u64) = baWideAbsI128(x)
+    let ay: (u64, u64) = baWideAbsI128(y)
+    let product = baWideMulU128(ax, ay)
+    let magnitude: (u64, u64) = product.0
+    let exact_min = magnitude.0 == 0 && magnitude.1 == 9223372036854775808u64
+    let overflow = product.1 || (((magnitude.1 >> 63) != 0) && (!negative || !exact_min))
+    let out: (u64, u64) = if negative { baWideNeg128(magnitude) } else { magnitude }
+    (out, overflow)
+}"#;
+
+// Mirror core::num::checked_pow: multiply into the accumulator for each set
+// bit, square between bits, and skip the unnecessary final square.
+const WIDE_POW128: &str = r#"fn baWidePow128(x: (u64, u64), exponent: u32, signed: bool, checked: bool) -> (u64, u64) {
+    let base: (u64, u64) = x
+    let acc: (u64, u64) = (1u64, 0u64)
+    let remaining: u32 = exponent
+    while remaining > 0 {
+        if (remaining & 1) == 1 {
+            let product = if signed { baWideMulI128(acc, base) } else { baWideMulU128(acc, base) }
+            if checked { assert !product.1 }
+            acc = product.0
+        }
+        remaining = remaining >> 1
+        if remaining > 0 {
+            let square = if signed { baWideMulI128(base, base) } else { baWideMulU128(base, base) }
+            if checked { assert !square.1 }
+            base = square.0
+        }
+    }
+    acc
+}"#;
+
 // Blood's own trim stops at ASCII. Rust removes the Unicode White_Space set.
 const WHITESPACE: &str = "fn baWhitespace(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
@@ -934,6 +1013,7 @@ pub fn sources(name: &str) -> Vec<String> {
 
 fn fixed(name: &str) -> &'static [&'static str] {
     match name {
+        "baWidePow128" => &[WIDE_MUL_U128, WIDE_NEG128, WIDE_ABS_I128, WIDE_MUL_I128, WIDE_POW128],
         "baOptionSlice" => &[OPTION_SLICE],
         "baSeqCursor" => &[SEQ_CURSOR],
         "baReplace" => &[REPLACE],

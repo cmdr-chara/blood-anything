@@ -463,7 +463,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = self.tcx.item_name(id);
         let name = name.as_str();
         if wide_int(integer) {
-            return self.wide_method(receiver, name, args);
+            return self.wide_method(receiver, name, args, id);
         }
         if matches!(name, "to_be_bytes" | "to_le_bytes" | "to_ne_bytes") && args.is_empty() {
             return self.encode_bytes(e, integer, receiver, name);

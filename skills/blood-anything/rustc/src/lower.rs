@@ -10,6 +10,7 @@ mod thread_local;
 mod traits;
 mod transparent;
 mod wide;
+mod wide_division;
 
 use crate::program::{Call, Effects, Key, Program, normalized_signature};
 use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
@@ -9321,7 +9322,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     } else if matches!(op, "&=" | "|=" | "^=") {
                         self.wide_bitwise_assign(x, y, &op[..1])?
                     } else if matches!(op, "+=" | "-=" | "*=")
-                        && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
+                        && wide_int(place)
                     {
                         let overflow = if self.tcx.sess.overflow_checks() {
                             wide::Overflow::Trap
@@ -9329,10 +9330,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             wide::Overflow::Wrap
                         };
                         self.wide_arithmetic(x, y, &op[..1], overflow, true)?
-                    } else if matches!(op, "/=" | "%=")
-                        && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
-                    {
-                        self.wide_unsigned_divrem(x, y, &op[..1], true)?
+                    } else if matches!(op, "/=" | "%=") && wide_int(place) {
+                        if place.is_signed() {
+                            self.wide_signed_divrem(x, y, &op[..1], true)?
+                        } else {
+                            self.wide_unsigned_divrem(x, y, &op[..1], true)?
+                        }
                     } else {
                         return Err("compound 128-bit assignment".into());
                     };

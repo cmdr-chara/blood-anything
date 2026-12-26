@@ -4076,8 +4076,8 @@ pub fn float(a: u128) -> f64 { a as f64 }
         report, items = self.translate(source, port, "--verify", "--edges")
         self.assertEqual(report["verified_symbols"], ["order"])
         self.assertEqual(report["verified_samples"], 32)
-        self.assertEqual(report["blocked"], 1)
-        self.assertIn("128-bit", items["unsupported"]["todo"])
+        self.assertEqual(report["blocked"], 0)
+        self.assertIsNone(items["unsupported"]["todo"])
         self.assertIsNone(items["quotient"]["todo"])
         self.assertIsNone(items["float"]["todo"])
         (port / "wide_test.blood").write_text("""namespace baport
@@ -4137,8 +4137,8 @@ pub fn too_large(a: u64, b: u64) -> i128 { (a as i128) * (b as i128) }
         report, items = self.translate(source, port, "--verify", "--edges")
         self.assertCountEqual(report["verified_symbols"], ["product", "order", "widened"])
         self.assertEqual(report["verified_samples"], 96)
-        self.assertIn("128-bit", items["signed"]["todo"])
-        self.assertIn("128-bit", items["too_large"]["todo"])
+        self.assertIsNone(items["signed"]["todo"])
+        self.assertIsNone(items["too_large"]["todo"])
         (port / "arithmetic_test.blood").write_text("""namespace baport
 test "carry, borrow and cross products" {
     let ones = 18446744073709551615u64
@@ -4150,6 +4150,10 @@ test "carry, borrow and cross products" {
     assert square.0 == 1 && square.1 == ones - 1
     let cross = mul((ones, 1u64), (2u64, 0u64))
     assert cross.0 == ones - 1 && cross.1 == 3
+    let signed_small = signed((6u64, 0u64), (7u64, 0u64))
+    assert signed_small.0 == 42 && signed_small.1 == 0
+    let widened_small = too_large(6, 7)
+    assert widened_small.0 == 42 && widened_small.1 == 0
 }
 test "carry overflow" { let ignored = add((18446744073709551615u64, 18446744073709551615u64), (1u64, 0u64)) }
 test "borrow overflow" { let ignored = sub((0u64, 0u64), (1u64, 0u64)) }

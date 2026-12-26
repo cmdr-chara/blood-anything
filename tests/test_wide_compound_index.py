@@ -82,6 +82,10 @@ pub fn compound_order(mut out: u128) -> u128 {
 pub fn signed_compound(a: i128, b: i128) -> i128 {
     let mut out = a;
     out += b;
+    out *= 3;
+    out -= 7;
+    out /= 5;
+    out %= 1000000007;
     out
 }
 """)
@@ -99,13 +103,20 @@ pub fn signed_compound(a: i128, b: i128) -> i128 {
             self.assertIsNone(items["matrix_multiply"]["todo"])
             self.assertIsNone(items["matrix_power"]["todo"])
             self.assertIsNone(items["direct_compound"]["todo"])
-            self.assertIsNotNone(items["signed_compound"]["todo"])
+            self.assertIsNone(items["signed_compound"]["todo"])
 
             cases = [
                 (0, 0),
                 (1 << 80, (1 << 65) + 3),
                 ((1 << 64) - 1, (1 << 64) - 1),
                 (123456789, 987654321),
+            ]
+            signed_cases = [
+                (0, 0),
+                (1 << 80, -((1 << 65) + 3)),
+                (-(1 << 70), (1 << 40) - 9),
+                (123456789, -987654321),
+                (-123456789, 987654321),
             ]
             oracle = root / "compound_oracle.rs"
             oracle.write_text("""fn direct_compound(a: u128, b: u128) -> u128 {
@@ -116,21 +127,37 @@ pub fn signed_compound(a: i128, b: i128) -> i128 {
     out %= 1000000007;
     out
 }
+fn signed_compound(a: i128, b: i128) -> i128 {
+    let mut out = a;
+    out += b;
+    out *= 3;
+    out -= 7;
+    out /= 5;
+    out %= 1000000007;
+    out
+}
 fn main() {
-""" + "".join(f'    println!("{{}}", direct_compound({a}u128, {b}u128));\n' for a, b in cases) + "}\n")
+""" + "".join(f'    println!("{{}}", direct_compound({a}u128, {b}u128));\n' for a, b in cases) + "".join(f'    println!("{{}}", signed_compound({a}i128, {b}i128));\n' for a, b in signed_cases) + "}\n")
             binary = root / "compound-oracle"
             subprocess.run(
                 ["rustup", "run", TOOLCHAIN, "rustc", oracle, "-O", "-o", binary],
                 check=True,
             )
-            expected_rows = [int(row) for row in subprocess.check_output([binary], text=True).splitlines()]
+            all_rows = [int(row) for row in subprocess.check_output([binary], text=True).splitlines()]
+            expected_rows = all_rows[:len(cases)]
+            signed_expected_rows = all_rows[len(cases):]
             lines = ['test "direct u128 compound assignment" {']
             mask = (1 << 64) - 1
+            def pair(value):
+                value %= 1 << 128
+                return f"({value & mask}u64, {value >> 64}u64)"
             for (a, b), expected in zip(cases, expected_rows):
-                left = f"({a & mask}u64, {a >> 64}u64)"
-                right = f"({b & mask}u64, {b >> 64}u64)"
                 lines.append(
-                    f"    assert baport.direct_compound({left}, {right}) == ({expected & mask}u64, {expected >> 64}u64)"
+                    f"    assert baport.direct_compound({pair(a)}, {pair(b)}) == {pair(expected)}"
+                )
+            for (a, b), expected in zip(signed_cases, signed_expected_rows):
+                lines.append(
+                    f"    assert baport.signed_compound({pair(a)}, {pair(b)}) == {pair(expected)}"
                 )
             lines.append("    assert baport.compound_order((1u64, 0u64)) == (24u64, 0u64)")
             lines.append("}")
@@ -143,6 +170,7 @@ fn main() {
                 text=True,
                 env={
                     **os.environ,
+                    "BLOOD_CC": "/usr/bin/clang-19",
                     "BLOOD_NO_VERDICT_CACHE": "1",
                 },
             )
