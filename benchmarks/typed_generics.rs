@@ -4022,6 +4022,115 @@ mod typed_traits;
 mod typed_values;
 mod typed_vectors;
 
+fn json_identity_constructor_oracles() {
+    fn float_or_null(value: &serde_json::Value) -> u64 {
+        match value {
+            serde_json::Value::Number(number) => number.as_f64().unwrap().to_bits(),
+            serde_json::Value::Null => 9000,
+            _ => 8000,
+        }
+    }
+    println!("priv fn jsonFloatOrNull(v: Value) -> u64 {{");
+    println!("    match v {{");
+    println!("        .Number {{ field0: n }} => match n.n {{ .Float {{ field0: f }} => f.to_bits(), _ => 0u64 }},");
+    println!("        .Null => 9000u64,");
+    println!("        _ => 8000u64,");
+    println!("    }}");
+    println!("}}");
+
+    println!("test \"json bool equality impls\" {{");
+    for (case, (value, other)) in [
+        (serde_json::Value::Bool(true), true),
+        (serde_json::Value::Bool(true), false),
+        (serde_json::Value::Bool(false), false),
+        (serde_json::Value::Null, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = if matches!(value, serde_json::Value::Null) {
+            "Value.Null".to_owned()
+        } else {
+            format!("Value.Bool {{ field0: {} }}", value.as_bool().unwrap())
+        };
+        let direct = value == other;
+        let reverse = other == value;
+        let shared = (&value) == other;
+        let mut mutable = value.clone();
+        let mutable_ref = (&mut mutable) == other;
+        println!("    let eq{case} = {input}");
+        println!("    assert value__Value_eq_16(eq{case}, {other}) == {direct}");
+        println!("    assert bool_eq({other}, eq{case}) == {reverse}");
+        println!("    assert __a_value__Value_eq_13(eq{case}, {other}) == {shared}");
+        println!("    assert __a_mut_value__Value_eq_13(eq{case}, {other}) == {mutable_ref}");
+    }
+    println!("}}");
+
+    for (name, function, values) in [
+        ("from f32", "value__Value_from_11", vec![1.5f64, -0.0, f64::INFINITY, f64::NAN]),
+        ("from f64", "value__Value_from_12", vec![1.5, -0.0, f64::INFINITY, f64::NAN]),
+    ] {
+        println!("test \"json value {name} constructor callback\" {{");
+        for (case, value) in values.into_iter().enumerate() {
+            let (input, expected) = if name == "from f32" {
+                let value = value as f32;
+                (
+                    format!("f32.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::Value::from(value)),
+                )
+            } else {
+                (
+                    format!("f64.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::Value::from(value)),
+                )
+            };
+            println!("    assert jsonFloatOrNull({function}({input})) == {expected}");
+            let _ = case;
+        }
+        println!("}}");
+    }
+
+    println!("test \"json visitor visit_f64 constructor callback\" {{");
+    for value in [1.5f64, -0.0, f64::INFINITY, f64::NAN] {
+        use serde_core::de::value::{Error as ValueError, F64Deserializer};
+        type Vd<E> = Result<serde_json::Value, E>;
+        let deserialized: Vd<_> = serde_core::de::Deserialize::deserialize(F64Deserializer::<ValueError>::new(value));
+        let expected = float_or_null(&deserialized.unwrap());
+        println!(
+            "    assert match value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_f64<Error>(ValueVisitor {{ }}, f64.from_bits({})) {{ .Ok(v) => jsonFloatOrNull(v) == {}, .Err(_) => false }}",
+            value.to_bits(),
+            expected
+        );
+    }
+    println!("}}");
+
+    for (name, function, values) in [
+        ("f32", "value__ser__Serializer_serialize_f32", vec![1.5f64, f64::NEG_INFINITY]),
+        ("f64", "value__ser__Serializer_serialize_f64", vec![2.5, f64::NAN]),
+    ] {
+        println!("test \"json value serializer {name} constructor callback\" {{");
+        for value in values {
+            let (input, expected) = if name == "f32" {
+                let value = value as f32;
+                (
+                    format!("f32.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::to_value(value).unwrap()),
+                )
+            } else {
+                (
+                    format!("f64.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::to_value(value).unwrap()),
+                )
+            };
+            println!(
+                "    assert match (try {function}(move Serializer_2 {{}}, {input})) {{ .Ok(v) => jsonFloatOrNull(v) == {}, .Err(_) => false }}",
+                expected
+            );
+        }
+        println!("}}");
+    }
+}
+
 fn json_reader_snapshots() {
     println!("test \"json slice reader immutable offsets\" {{");
     for (case, input) in [
@@ -7586,6 +7695,7 @@ fn main() {
             typed_witness::json();
             typed_witness::json_maps();
             json_cursors();
+            json_identity_constructor_oracles();
             typed_fmt::json();
             typed_fmt::debug_json();
             json_numbers();
