@@ -4644,6 +4644,78 @@ impl<'tcx> Lower<'_, 'tcx> {
         matches!(parent.kind, E::MethodCall(_, receiver, ..) if receiver.hir_id == e.hir_id)
     }
 
+    // An ok_or_else error is created only on None and moved straight into
+    // Err. The alternative on Some discards the closure, not the error.
+    fn option_io_error(&self, error: Ty<'tcx>, arg: &'tcx Expr<'tcx>, lazy: bool) -> bool {
+        let tcx = self.tcx;
+        let types = &self.program.types;
+        let ty::Adt(def, args) = *error.kind() else {
+            return false;
+        };
+        let io = crate::types::is_io_error(tcx, def.did());
+        if !io {
+            // Other variants of a local error enum may carry plain data,
+            // even when the enum as a whole cannot be cloned.
+            if !def.is_enum() || def.has_dtor(tcx) {
+                return false;
+            }
+            for field in def.all_fields() {
+                let ty = tcx
+                    .type_of(field.did)
+                    .instantiate(tcx, args)
+                    .skip_normalization();
+                if !types.owned_text(ty)
+                    && !ty
+                        .ty_adt_def()
+                        .is_some_and(|d| crate::types::is_io_error(tcx, d.did()))
+                {
+                    return false;
+                }
+            }
+        }
+        if lazy {
+            return match self.check.expr_ty(arg).kind() {
+                ty::FnDef(..) => true,
+                ty::Closure(id, _) if id.is_local() => tcx
+                    .closure_captures(id.expect_local())
+                    .iter()
+                    .all(|c| c.is_by_ref() || types.cloneable_data(c.place.ty())),
+                _ => false,
+            };
+        }
+        // Eager errors can be discarded on Some. Only accept a fresh
+        // variant with plain fields or a supported text-only io constructor.
+        // An arbitrary io::Error may own a user-defined destructor.
+        let mut value = arg;
+        while let E::Block(block, _) = value.kind
+            && let Some(tail) = block.expr
+        {
+            value = tail;
+        }
+        let E::Call(callee, fields) = value.kind else {
+            return false;
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(callee).kind() else {
+            return false;
+        };
+        if io {
+            return tcx.def_kind(id) == DefKind::AssocFn
+                && tcx.trait_of_assoc(id).is_none()
+                && matches!(tcx.item_name(id).as_str(), "new" | "other")
+                && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                    tcx.type_of(imp)
+                        .instantiate_identity()
+                        .skip_normalization()
+                        .ty_adt_def()
+                        == Some(def)
+                });
+        }
+        matches!(tcx.def_kind(id), DefKind::Ctor(..))
+            && fields
+                .iter()
+                .all(|f| types.owned_text(self.check.expr_ty_adjusted(f)))
+    }
+
     fn exact_option_snapshot(&self, value: Ty<'tcx>) -> Result<bool, String> {
         let types = &self.program.types;
         Ok(types.snapshot_borrowed_output(value)
@@ -7209,7 +7281,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some((ok_out, err_out)) = result_parts(tcx, output) else {
                 return Err("ok_or output".into());
             };
-            if !representable(inner) || !representable(err_out) || !representable(ok_out) {
+            if !representable(inner)
+                || !representable(ok_out)
+                || (!representable(err_out)
+                    && !self.option_io_error(err_out, arg, name == "ok_or_else"))
+            {
                 return Err("non-cloneable or borrowed ok_or".into());
             }
             let n = e.hir_id.local_id.as_u32();
