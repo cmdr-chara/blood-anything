@@ -2912,23 +2912,72 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // Template positions index the constructor array, not the source tuple.
     fn fmt_parse_write(
         &self,
-        e: &'tcx Expr<'tcx>,
+        mut e: &'tcx Expr<'tcx>,
     ) -> Option<(Vec<FmtToken>, Vec<FmtCtor>, FmtOperands<'tcx>)> {
+        // Only scan rustc's format_args! expansion. Searching a projection,
+        // call or statement block can discard effects or select another template.
+        while let E::Block(block, None) = e.kind
+            && block.stmts.is_empty()
+            && block.rules == hir::BlockCheckMode::DefaultBlock
+        {
+            e = block.expr?;
+        }
+        if let E::Call(fun, [arg]) = e.kind
+            && matches!(fun.kind, E::Path(_))
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self.tcx.crate_name(id.krate).as_str() == "core"
+            && matches!(
+                self.tcx.item_name(id).as_str(),
+                "from_str" | "from_str_nonconst"
+            )
+            && let E::Lit(lit) = arg.kind
+            && let LitKind::Str(text, _) = lit.node
+        {
+            return Some((
+                vec![FmtToken::Lit(text.as_str().to_string())],
+                vec![],
+                FmtOperands {
+                    values: vec![],
+                    field_by_ctor: vec![],
+                },
+            ));
+        }
+        // With operands, two super lets bind the source tuple and constructor
+        // array before the compiler-generated unsafe Arguments::new call.
+        let E::Block(block, None) = e.kind else {
+            return None;
+        };
+        let tail = if block.stmts.is_empty() {
+            block
+        } else {
+            let [first, second] = block.stmts else {
+                return None;
+            };
+            if !matches!(first.kind, StmtKind::Let(local) if local.super_.is_some())
+                || !matches!(second.kind, StmtKind::Let(local) if local.super_.is_some())
+            {
+                return None;
+            }
+            let E::Block(tail, None) = block.expr?.kind else {
+                return None;
+            };
+            tail
+        };
+        if tail.rules != hir::BlockCheckMode::UnsafeBlock(hir::UnsafeSource::CompilerGenerated) {
+            return None;
+        }
+
         struct Scan<'a, 'tcx> {
             check: &'a Checked<'tcx>,
             tcx: TyCtxt<'tcx>,
             template: Option<Vec<u8>>,
             args: Vec<(FmtCtor, &'tcx Expr<'tcx>)>,
             tuple: Vec<&'tcx Expr<'tcx>>,
-            strs: Vec<String>,
             bad: bool,
         }
         impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
             fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
                 match e.kind {
-                    E::Lit(lit) if let LitKind::Str(sym, ..) = lit.node => {
-                        self.strs.push(sym.as_str().to_string());
-                    }
                     E::Tup(items)
                         if self.tuple.is_empty()
                             && !items.is_empty()
@@ -3008,23 +3057,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             template: None,
             args: Vec::new(),
             tuple: Vec::new(),
-            strs: Vec::new(),
             bad: false,
         };
         intravisit::walk_expr(&mut scan, e);
         if scan.bad {
             return None;
         }
-        let template = match scan.template.as_deref() {
-            Some(bytes) => Self::fmt_template(bytes)?,
-            // A hole-free template is a single literal: `Arguments::from_str`.
-            None if scan.args.is_empty() => match scan.strs.as_slice() {
-                [] => vec![],
-                [piece] => vec![FmtToken::Lit(piece.clone())],
-                _ => return None,
-            },
-            None => return None,
-        };
+        let template = Self::fmt_template(scan.template.as_deref()?)?;
         if scan.args.is_empty() && template.iter().any(|t| matches!(t, FmtToken::Hole { .. })) {
             return None;
         }
