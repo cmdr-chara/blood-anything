@@ -7557,29 +7557,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 // slice.get(i) and Some(&x) each lower to an Option of values.
                 let equality =
                     matches!(op.node.as_str(), "==" | "!=") && left == self.check.expr_ty(y);
-                if equality
-                    && let ty::Adt(def, _) = left.peel_refs().kind()
-                    && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
-                    && self.native_equality(left)
-                {
-                    let option = self.ty(left)?;
-                    let n = e.hir_id.local_id.as_u32();
-                    let [a, b] =
-                        ["baLeft", "baRight"].map(|x| self.unique_local(format!("{x}{n}")));
-                    return Ok(block(&[
-                        format!("let {a}: {option} = {}", self.expr(x)?),
-                        format!("let {b}: {option} = {}", self.expr(y)?),
-                        format!("({a} {} {b})", op.node.as_str()),
-                    ]));
-                }
-                if equality && self.native_equality(left) {
+                // Option needs typed bindings below so Blood can infer None.
+                let comparison = left.peel_refs();
+                let optional = comparison
+                    .ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::Option));
+                if equality && !optional && self.native_equality(left) {
                     let lhs = self.expr(x)?;
                     let rhs = self.expr(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
                 // Compare both operands exactly once and in source order.
                 // Only use structural equality when every field supports it.
-                let comparison = left.peel_refs();
                 if equality
                     && matches!(
                         comparison.kind(),
@@ -7608,8 +7597,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         } else {
                             format!("!({joined})")
                         };
+                        // For two reads of the same owned place, a second let
+                        // can move the value while the first view is still live.
+                        // Snapshot the first read, preserving NaN comparisons.
+                        let mut lhs = self.expr(x)?;
+                        if self
+                            .place_root(x)
+                            .is_some_and(|root| self.place_root(y) == Some(root))
+                            && !comparison.has_non_region_param()
+                            && !tycode.starts_with('[')
+                        {
+                            lhs = format!("({lhs}).clone()");
+                        }
                         return Ok(block(&[
-                            format!("let {a}: {tycode} = {}", self.expr(x)?),
+                            format!("let {a}: {tycode} = {lhs}"),
                             format!("let {b}: {tycode} = {}", self.expr(y)?),
                             format!("({result})"),
                         ]));
