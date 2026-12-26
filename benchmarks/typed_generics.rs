@@ -5598,6 +5598,14 @@ fn regex_test_meta_config_expr() -> &'static str {
 }
 
 fn regex_test_meta_expr(pattern_len: usize) -> String {
+    regex_test_meta_expr_detail(pattern_len, 0, None)
+}
+
+fn regex_test_meta_expr_detail(
+    pattern_len: usize,
+    explicit_len: usize,
+    static_len: Option<usize>,
+) -> String {
     let props = if pattern_len == 0 {
         "[]".to_owned()
     } else {
@@ -5613,7 +5621,12 @@ fn regex_test_meta_expr(pattern_len: usize) -> String {
         regex_test_meta_config_expr()
     ));
     out.push_str("        let look = Ext_regex_syntax__hir__LookSet { bits: 0 }\n");
-    out.push_str("        let prop = Ext_regex_syntax__hir__Properties { field0: std.Box.new(Ext_regex_syntax__hir__PropertiesI { minimum_len: .None, maximum_len: .None, look_set: look, look_set_prefix: look, look_set_suffix: look, look_set_prefix_any: look, look_set_suffix_any: look, utf8: true, explicit_captures_len: 0u64, static_explicit_captures_len: .None, literal: false, alternation_literal: false }) }\n");
+    let static_text = static_len.map_or("Option<u64>.None".to_owned(), |len| {
+        format!("Option<u64>.Some({len}u64)")
+    });
+    out.push_str(&format!(
+        "        let prop = Ext_regex_syntax__hir__Properties {{ field0: std.Box.new(Ext_regex_syntax__hir__PropertiesI {{ minimum_len: .None, maximum_len: .None, look_set: look, look_set_prefix: look, look_set_suffix: look, look_set_prefix_any: look, look_set_suffix_any: look, utf8: true, explicit_captures_len: {explicit_len}u64, static_explicit_captures_len: {static_text}, literal: false, alternation_literal: false }}) }}\n"
+    ));
     out.push_str(&format!("        let info = Ext_regex_automata__meta__regex__RegexInfoView {{ field0: Ext_regex_automata__meta__regex__RegexInfoIView {{ config: config, props: {props}, props_union: prop }} }}\n"));
     out.push_str("        Ext_regex_automata__meta__RegexView { imp: Ext_regex_automata__meta__regex__RegexIView { info: info } }\n    }");
     out
@@ -5698,6 +5711,51 @@ fn regexset_patterns() {
     );
 }
 
+
+fn regex_static_captures_len() {
+    fn render(value: Option<usize>) -> String {
+        value.map_or("Option<u64>.None".to_owned(), |len| {
+            format!("Option<u64>.Some({len}u64)")
+        })
+    }
+    for (case, (pattern, explicit, internal)) in [
+        ("a", 0usize, Some(0usize)),
+        ("(a)", 1, Some(1)),
+        ("(a)(b)?", 2, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let string_re = regex::Regex::new(pattern).unwrap();
+        let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
+        let expected = string_re.static_captures_len();
+        assert_eq!(bytes_re.static_captures_len(), expected);
+        let internal_total = internal.map(|len| len + 1);
+        assert_eq!(expected, internal_total);
+        let meta = regex_test_meta_expr_detail(1, explicit, internal);
+        let expected_text = render(expected);
+        println!("test \"regex static captures string {case}\" {{");
+        println!(
+            "    let re = Regex_2View {{ meta: {}, pattern: {:?} }}",
+            meta, pattern
+        );
+        println!("    assert regex__string__Regex_static_captures_len(re) == {expected_text}");
+        println!(
+            "    assert regex__string__Regex_static_captures_len({{ let effect = re.clone(); effect }}) == {expected_text}"
+        );
+        println!("}}");
+        println!("test \"regex static captures bytes {case}\" {{");
+        println!(
+            "    let re = RegexView {{ meta: {}, pattern: {:?} }}",
+            meta, pattern
+        );
+        println!("    assert regex__bytes__Regex_static_captures_len(re) == {expected_text}");
+        println!(
+            "    assert regex__bytes__Regex_static_captures_len({{ let effect = re.clone(); effect }}) == {expected_text}"
+        );
+        println!("}}");
+    }
+}
 
 fn regex_splitn_size_hint() {
     macro_rules! emit {
@@ -7419,6 +7477,7 @@ fn main() {
             regexset_patterns();
             regex_capture_accessors();
             regex_subcapture_iterator_state();
+            regex_static_captures_len();
             regex_splitn_size_hint();
             regex_replacer_ref_forwarding();
             regex_cow_snapshots();
