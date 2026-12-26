@@ -2272,8 +2272,46 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         let mut setup = Vec::new();
         let mut values = Vec::new();
+        let mut uninit_writebacks = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
+            if key.args.is_none()
+                && self
+                    .program
+                    .types
+                    .unsafe_outparams
+                    .get(&key.id)
+                    .is_some_and(|indexes| indexes.contains(&index))
+            {
+                let Some(local) = crate::program::unsafe_outparams::uninit_as_mut_ptr_local(
+                    self.tcx, self.check.raw, arg,
+                ) else {
+                    return Err("unproven raw out-parameter argument".into());
+                };
+                let place = self
+                    .bindings
+                    .get(&local)
+                    .cloned()
+                    .unwrap_or_else(|| self.local_name(local));
+                let ty::RawPtr(pointee, hir::Mutability::Mut) = *declared[index].kind() else {
+                    return Err("proved raw out-parameter pointee".into());
+                };
+                let blood = self.ty(pointee)?;
+                let default = scalar_default(pointee).ok_or("proved raw out-parameter scalar")?;
+                let temporary = self.unique_local(format!(
+                    "baOut{}x{}",
+                    arg.hir_id.local_id.as_u32(),
+                    index
+                ));
+                // The MaybeUninit itself stays an explicit Option. This scalar
+                // temporary is only the write slot for a callee proved to
+                // overwrite it unconditionally before a normal return; after
+                // that writeback the local becomes initialized.
+                setup.push(format!("let {temporary}: {blood} = {default}"));
+                uninit_writebacks.push((place, blood, temporary.clone()));
+                values.push(format!("mut {temporary}"));
+                continue;
+            }
             // The same Rust input may lower to a snapshot or an identity.
             // Forward only the original token to its exact local parameter.
             let token = function
@@ -2695,6 +2733,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             "?"
         };
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
+        if !uninit_writebacks.is_empty() {
+            let result = self.unique_local(format!("baOutResult{}", values.len()));
+            let mut lines = setup;
+            lines.push(format!("let {result} = {invocation}"));
+            for (place, blood, temporary) in uninit_writebacks {
+                lines.push(format!("{place} = Option<{blood}>.Some({temporary})"));
+            }
+            lines.push(result);
+            return Ok(block(&lines));
+        }
         Ok(with_setup(setup, invocation))
     }
 
@@ -4253,13 +4301,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("{}.from_bits({value})", self.ty(dest)?)
             });
         }
-        if !id.is_local()
-            && tcx.item_name(id).as_str() == "uninit"
-            && args.is_empty()
-            && matches!(
-                tcx.def_path_str(id).as_str(),
-                "core::mem::MaybeUninit::<T>::uninit" | "std::mem::MaybeUninit::<T>::uninit"
-            )
+        if args.is_empty()
+            && Self::inherent_lang_method(tcx, id, LangItem::MaybeUninit, &["uninit"])
         {
             return Ok(format!("{}.None", self.ty(self.check.expr_ty(e))?));
         }
@@ -4570,10 +4613,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let [bytes] = args
             && !id.is_local()
-            && matches!(
-                tcx.def_path_str(id).as_str(),
-                "core::str::from_utf8_unchecked" | "std::str::from_utf8_unchecked"
-            )
+            && tcx.is_diagnostic_item(sym::str_from_utf8_unchecked, id)
         {
             let input_ty = self.check.expr_ty(bytes).peel_refs();
             if !matches!(input_ty.kind(), ty::Slice(element) if *element == tcx.types.u8) {
@@ -4583,6 +4623,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             // trap if the contract is violated; valid inputs are exact.
             let suffix = e.hir_id.local_id.as_u32();
             let input = self.unique_local(format!("baUtf8Unchecked{suffix}"));
+            if let Some(uninit) = crate::program::unsafe_utf8::byte_source(
+                self.tcx,
+                self.check.raw,
+                bytes,
+            ) {
+                let copied = self.unique_local(format!("baUtf8Bytes{suffix}"));
+                let at = self.unique_local(format!("baUtf8At{suffix}"));
+                let byte = self.unique_local(format!("baUtf8Byte{suffix}"));
+                return Ok(block(&[
+                    format!("let {input}: [Option<u8>] = {}", self.expr(uninit)?),
+                    format!("let {copied}: Vec<u8> = []"),
+                    format!(
+                        "for {at} in 0u64..{input}.len() {{ match {input}[{at}] {{ .Some({byte}) => {copied}.push({byte}), .None => {{ assert false }} }} }}"
+                    ),
+                    format!(
+                        "match (try std.text.from_utf8_slice({copied}[..])) {{ .Ok(baUtf8Text) => baUtf8Text, .Err(_) => {{ assert false }} }}"
+                    ),
+                ]));
+            }
             return Ok(block(&[
                 format!("let {input}: [u8] = {}", self.expr(bytes)?),
                 format!(
@@ -8587,6 +8646,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if args.is_empty()
+            && Self::inherent_lang_method(tcx, id, LangItem::MaybeUninit, &["assume_init"])
+            && let ty::Adt(def, args) = self.check.expr_ty(receiver).peel_refs().kind()
+            && tcx.is_lang_item(def.did(), LangItem::MaybeUninit)
+            && scalar_default(args.type_at(0)).is_some()
+        {
+            // The payload exists exactly when a proven initialization wrote it.
+            // A premature read is already Rust UB; trap rather than inventing
+            // a default scalar value.
+            let value = self.expr(receiver)?;
+            return Ok(format!(
+                "(match {value} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
+            ));
+        }
         if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
             return Ok(code);
         }

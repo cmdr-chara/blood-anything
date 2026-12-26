@@ -150,23 +150,39 @@ fn body_writes(tcx: TyCtxt<'_>, id: DefId, indexes: &BTreeSet<usize>) -> bool {
     !scan.invalid && scan.written == scan.params
 }
 
-fn maybe_uninit_as_mut_ptr(tcx: TyCtxt<'_>, method: DefId) -> bool {
-    if tcx.item_name(method).as_str() != "as_mut_ptr" {
-        return false;
-    }
-    let Some(implementation) = tcx.impl_of_assoc(method) else {
-        return false;
+// Require the unadjusted receiver to be an owned local. Autoderef of
+// different wrappers does not prove that the underlying storage differs.
+fn uninit_local(
+    tcx: TyCtxt<'_>,
+    check: &TypeckResults<'_>,
+    expr: &Expr<'_>,
+    name: &str,
+) -> Option<hir::HirId> {
+    let E::MethodCall(_, receiver, [], _) = expr.kind else {
+        return None;
     };
-    if !matches!(
-        tcx.def_kind(implementation),
-        DefKind::Impl { of_trait: false }
-    ) {
-        return false;
+    let method = check.type_dependent_def_id(expr.hir_id)?;
+    let owner = check.expr_ty(receiver).ty_adt_def()?;
+    if !tcx.is_lang_item(owner.did(), LangItem::MaybeUninit)
+        || tcx.item_name(method).as_str() != name
+        || tcx.trait_of_assoc(method).is_some()
+        || tcx
+            .type_of(tcx.impl_of_assoc(method)?)
+            .skip_binder()
+            .ty_adt_def()?
+            != owner
+    {
+        return None;
     }
-    let owner = tcx.type_of(implementation).skip_binder();
-    owner
-        .ty_adt_def()
-        .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::MaybeUninit))
+    path_local(check, receiver)
+}
+
+pub(crate) fn uninit_as_mut_ptr_local(
+    tcx: TyCtxt<'_>,
+    check: &TypeckResults<'_>,
+    expr: &Expr<'_>,
+) -> Option<hir::HirId> {
+    uninit_local(tcx, check, expr, "as_mut_ptr")
 }
 
 fn calls_prove_distinct_uninit(
@@ -181,43 +197,44 @@ fn calls_prove_distinct_uninit(
         target: DefId,
         indexes: &'a BTreeSet<usize>,
         valid: bool,
-        seen: bool,
-    }
-    impl<'a, 'tcx> Scan<'a, 'tcx> {
-        fn distinct_outputs(&self, args: &[Expr<'tcx>]) -> bool {
-            let mut locals = HashSet::new();
-            self.indexes.iter().all(|&index| {
-                let Some(arg) = args.get(index) else {
-                    return false;
-                };
-                let E::MethodCall(_, receiver, [], _) = arg.kind else {
-                    return false;
-                };
-                // Check the unadjusted receiver. Autoderef of two different
-                // pointer wrappers would not prove distinct storage.
-                self.check
-                    .type_dependent_def_id(arg.hir_id)
-                    .is_some_and(|method| maybe_uninit_as_mut_ptr(self.tcx, method))
-                    && self
-                        .check
-                        .expr_ty(receiver)
-                        .ty_adt_def()
-                        .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::MaybeUninit))
-                    && path_local(self.check, receiver).is_some_and(|local| locals.insert(local))
-            })
-        }
+        destinations: HashSet<hir::HirId>,
+        other_uses: HashSet<hir::HirId>,
     }
     impl<'a, 'tcx> Visitor<'tcx> for Scan<'a, 'tcx> {
         fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
             if let E::Call(fun, args) = expr.kind
                 && fn_def(self.check, fun) == Some(self.target)
             {
-                self.seen = true;
-                self.valid &= self.distinct_outputs(args);
-                for arg in args {
-                    self.visit_expr(arg);
+                let mut locals = HashSet::new();
+                for (index, arg) in args.iter().enumerate() {
+                    if self.indexes.contains(&index) {
+                        let Some(local) = uninit_as_mut_ptr_local(self.tcx, self.check, arg) else {
+                            self.valid = false;
+                            return;
+                        };
+                        self.valid &= locals.insert(local);
+                    } else {
+                        self.visit_expr(arg);
+                    }
                 }
+                self.valid &= locals.len() == self.indexes.len();
+                self.destinations.extend(locals);
                 return;
+            }
+            // Destination reads are checked Option extractions. Every other
+            // use, including taking another address, can expose an alias.
+            if uninit_local(self.tcx, self.check, expr, "assume_init").is_some() {
+                return;
+            }
+            if let Some(local) = path_local(self.check, expr) {
+                self.other_uses.insert(local);
+            }
+            if let E::Closure(closure) = expr.kind {
+                // The visitor skips nested bodies. Account for captured
+                // destinations even when the closure only borrows a field.
+                for capture in self.tcx.closure_captures(closure.def_id) {
+                    self.other_uses.insert(capture.get_root_variable());
+                }
             }
             if let E::Path(path) = expr.kind
                 && let Res::Def(kind, id) = self.check.qpath_res(&path, expr.hir_id)
@@ -245,11 +262,17 @@ fn calls_prove_distinct_uninit(
             target,
             indexes,
             valid: true,
-            seen: false,
+            destinations: HashSet::new(),
+            other_uses: HashSet::new(),
         };
         scan.visit_expr(body.value);
-        called |= scan.seen;
-        if !scan.valid {
+        called |= !scan.destinations.is_empty();
+        // A call inside a closure cannot prove exclusive use of storage
+        // captured from an enclosing body.
+        if !scan.valid
+            || (!scan.destinations.is_empty() && tcx.def_kind(owner) == DefKind::Closure)
+            || !scan.destinations.is_disjoint(&scan.other_uses)
+        {
             return false;
         }
     }

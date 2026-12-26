@@ -7568,11 +7568,18 @@ fn integer_digits() {
                 let arg = if $ty::BITS == 128 {
                     format!("({}u64, {}u64)", x as u64, (x as u128) >> 64)
                 } else {
-                    format!("{x}{ty}")
+                    format!("{x}u{}", $ty::BITS)
                 };
-                println!("test \"{ty} decimal {x}\" {{");
+                if ty != "usize" {
+                    println!("test \"{ty} decimal {x}\" {{");
+                    println!("    let buf = [Option<u8>.Some(255); {len}]");
+                    println!("    assert {ty}_fmt({arg}, mut buf) == {}", len - text.len());
+                    check_bytes(len, len - text.len(), text);
+                    println!("}}");
+                }
+                println!("test \"{ty} write {x}\" {{");
                 println!("    let buf = [Option<u8>.Some(255); {len}]");
-                println!("    assert {ty}_fmt({arg}, mut buf) == {}", len - text.len());
+                println!("    assert {ty}_write({arg}, mut buf) == \"{text}\"");
                 check_bytes(len, len - text.len(), text);
                 println!("}}");
             }
@@ -7583,6 +7590,7 @@ fn integer_digits() {
     unsigned!(u32);
     unsigned!(u64);
     unsigned!(u128);
+    unsigned!(usize);
 
     println!("struct Seven {{}}");
     println!("impl BaConst_usize for Seven {{ fn value() -> u64 {{ 7 }} }}");

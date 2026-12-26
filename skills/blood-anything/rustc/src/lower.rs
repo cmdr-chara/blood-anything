@@ -8990,6 +8990,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         {
             return Err("overloaded slice dereference".into());
         }
+        if let Some((table, index)) =
+            crate::program::unsafe_utf8::unchecked_range(self.tcx, self.check.raw, e)
+        {
+            let source = self.expr(table)?;
+            return self.slice_range_expr(table, index, source);
+        }
         if let Some((table, index)) = self.checked_slice_read(e) {
             let source = match self.static_table_field(table) {
                 Some(data) => data,

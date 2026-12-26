@@ -2298,10 +2298,19 @@ impl<'tcx> Types<'tcx> {
                 Err(format!("unsupported box {ty}"))
             }
             ty::Adt(def, args)
-                if tcx.is_lang_item(def.did(), crate::LangItem::MaybeUninit)
-                    && args.type_at(0) == tcx.types.u8 =>
+                if tcx.is_lang_item(def.did(), crate::LangItem::MaybeUninit) =>
             {
-                Ok("Option<u8>".into())
+                let inner = args.type_at(0);
+                // MaybeUninit is explicit initialization state everywhere.
+                // Proven raw out-parameter calls fill the Some payload; a
+                // premature assume_init traps rather than inventing a zero.
+                if matches!(
+                    inner.kind(),
+                    ty::Bool | ty::Char | ty::Int(..) | ty::Uint(..) | ty::Float(..)
+                ) {
+                    return Ok(format!("Option<{}>", self.blood(inner)?));
+                }
+                Err(format!("unsupported type {ty}"))
             }
             ty::Adt(def, args) => {
                 let id = def.did();

@@ -271,27 +271,7 @@ impl<'tcx> Types<'tcx> {
                 fields.insert(field.name, None);
                 continue;
             }
-            let projected = match *ty.kind() {
-                // Only project a shared loan through a nested view, whose
-                // fields are checked at each use. A mutable loan would also
-                // need writeback to its owner.
-                ty::Ref(_, inner, hir::Mutability::Not) => inner,
-                // A built-in Box deref projects a unique place, so we can store
-                // the pointee's view inline. Exclude boxes whose lowering inserts
-                // std.Box.get(), which would copy the payload instead.
-                ty::Adt(def, args)
-                    if def.is_box()
-                        && self.global_allocator(args)
-                        && self.boxed_value(ty).is_none() =>
-                {
-                    args.type_at(0)
-                }
-                _ => self
-                    .rc_target(ty)
-                    .or_else(|| self.shared_handle_target(ty))
-                    .or(optional)
-                    .unwrap_or(ty),
-            };
+            let projected = self.partial_view_projection(ty);
             let nested = projected.ty_adt_def().map(|d| d.did());
             if let Some(child) = nested {
                 if !child.is_local()
@@ -1026,11 +1006,43 @@ impl<'tcx> Types<'tcx> {
     // is exact for an immutable Rust borrow only when every represented field
     // is inert data: interior mutability or host-cell projections could make
     // the live referent diverge from the snapshot during the call.
-    pub fn partial_view_snapshot_stable(&self, payload: Ty<'tcx>) -> bool {
-        self.partial_view_snapshot_stable_at(payload, 0)
+    pub fn partial_view_snapshot_stable(
+        &self,
+        payload: Ty<'tcx>,
+        env: ty::TypingEnv<'tcx>,
+    ) -> bool {
+        self.partial_view_snapshot_stable_at(payload, env, 0)
     }
 
-    fn partial_view_snapshot_stable_at(&self, payload: Ty<'tcx>, depth: u32) -> bool {
+    // The projection shape must mirror prepare_view: a nested view may be
+    // reached through an immutable borrow, a unique Box, a shared handle, or
+    // an Option payload. Treating the outer type as the child would either
+    // reject valid inert projections or skip the child check entirely.
+    fn partial_view_projection(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
+        let optional = self.option_payload(ty);
+        match *ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => inner,
+            ty::Adt(def, args)
+                if def.is_box()
+                    && self.global_allocator(args)
+                    && self.boxed_value(ty).is_none() =>
+            {
+                args.type_at(0)
+            }
+            _ => self
+                .rc_target(ty)
+                .or_else(|| self.shared_handle_target(ty))
+                .or(optional)
+                .unwrap_or(ty),
+        }
+    }
+
+    fn partial_view_snapshot_stable_at(
+        &self,
+        payload: Ty<'tcx>,
+        env: ty::TypingEnv<'tcx>,
+        depth: u32,
+    ) -> bool {
         if depth > 64 {
             return false;
         }
@@ -1056,12 +1068,13 @@ impl<'tcx> Types<'tcx> {
                 .instantiate(self.tcx, args)
                 .skip_normalization();
             if let Some(child) = nested {
-                field_ty
+                let projected = self.partial_view_projection(field_ty);
+                projected
                     .ty_adt_def()
                     .is_some_and(|def| def.did() == *child)
-                    && self.partial_view_snapshot_stable_at(field_ty, depth + 1)
+                    && self.partial_view_snapshot_stable_at(projected, env, depth + 1)
             } else {
-                self.snapshot_cloneable_data(field_ty)
+                self.snapshot_cloneable_data(field_ty) && field_ty.is_freeze(self.tcx, env)
             }
         })
     }
