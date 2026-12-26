@@ -21,12 +21,23 @@ struct State<T> { value: T, ticket: Ticket }
 type Shared<T> = Rc<RefCell<State<T>>>;
 struct Handle(Shared<u32>);
 struct Pair { x: i32, y: i32 }
+struct Reading<T> { tag: T, enabled: bool, weight: f32 }
+type Sensor<T> = Rc<RefCell<Reading<T>>>;
+struct Switch(Sensor<u32>);
 
 fn read<T: Copy>(state: &Shared<T>) -> T { state.borrow().value }
 fn first(pair: &Rc<RefCell<Pair>>) -> i32 { pair.borrow().x }
 impl Handle {
     fn get(&self) -> u32 { self.0.borrow().value }
 }
+impl Switch {
+    fn disabled(&self) -> bool { !self.0.borrow().enabled }
+}
+fn remaining<T: Copy>(s: &Sensor<T>) -> f32 { 50.0f32 - s.borrow().weight }
+fn negative<T: Copy>(s: &Sensor<T>) -> bool { s.borrow().weight < 0.0 }
+fn high_bit(s: &Shared<u32>) -> bool { (s.borrow().value as u8) >= 128 }
+fn flipped(s: &Shared<u32>) -> u32 { !s.borrow().value }
+fn zero(s: &Shared<u32>) -> bool { 0 == s.borrow().value }
 """
 
 
@@ -45,16 +56,43 @@ fn main() {
         println!("    let s: Option<StateView<u32>> = .Some(StateView<u32> {{ value: {value} }})");
         println!("    assert read<u32>(s) == {}", read(&state));
         println!("    assert Handle_get(s) == {}", alias.get());
+        println!("    assert high_bit(s) == {}", high_bit(&state));
+        println!("    assert flipped(s) == {}u32", flipped(&state));
+        println!("    assert zero(s) == {}", zero(&state));
         println!("    let p: Option<Pair> = .Some(Pair {{ x: {}, y: 99 }})", n as i32);
         println!("    assert first(p) == {}\n}}", first(&pair));
         assert_eq!(guard.value, n);
         assert_eq!(Rc::strong_count(&state), 2);
+    }
+    let sensor = Rc::new(RefCell::new(Reading { tag: 7u32, enabled: false, weight: 0.0 }));
+    let switch = Switch(sensor.clone());
+    for (i, weight) in [-0.0, 50.0, 50.25, -3.5, f32::INFINITY, f32::NAN].into_iter().enumerate() {
+        let enabled = i % 2 == 0;
+        *sensor.borrow_mut() = Reading { tag: 7, enabled, weight };
+        let guard = sensor.try_borrow().unwrap();
+        println!("test \"expression {i}\" {{");
+        println!("    let s: Option<Reading<u32>> = .Some(Reading<u32> {{ tag: 7u32, enabled: {enabled}, weight: f32.from_bits({}u32) }})", guard.weight.to_bits());
+        println!("    assert Switch_disabled(s) == {}", switch.disabled());
+        println!("    assert negative<u32>(s) == {}", negative::<u32>(&sensor));
+        let value = remaining::<u32>(&sensor);
+        if value.is_nan() {
+            println!("    let result = remaining<u32>(s)");
+            println!("    assert result != result");
+        } else {
+            println!("    assert remaining<u32>(s).to_bits() == {}u32", value.to_bits());
+        }
+        println!("}}");
     }
     let writer = alias.0.borrow_mut();
     assert!(state.try_borrow().is_err());
     std::panic::set_hook(Box::new(|_| {}));
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&state))).is_err());
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| alias.get())).is_err());
+    let sensor_writer = sensor.borrow_mut();
+    assert!(sensor.try_borrow().is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| switch.disabled())).is_err());
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| remaining::<u32>(&sensor))).is_err());
+    drop(sensor_writer);
     drop(writer);
     assert_eq!(read(&state), u32::MAX);
     drop(state);
@@ -83,7 +121,8 @@ class RcCellReads(unittest.TestCase):
 
     def test_shared_reads_and_borrow_conflict(self):
         todos = self.translate(SOURCE)
-        for name in ("read", "first", "Handle_get"):
+        for name in ("read", "first", "Handle_get", "Switch_disabled", "remaining",
+                     "negative", "high_bit", "flipped", "zero"):
             self.assertIsNone(todos[name], name)
         oracle = self.root / "oracle.rs"
         oracle.write_text(SOURCE + ORACLE)
@@ -102,11 +141,19 @@ test "wrapper conflict" {
     let s: Option<StateView<u32>> = .None
     let ignored = Handle_get(s)
 }
+test "negated conflict" {
+    let s: Option<Reading<u32>> = .None
+    let ignored = Switch_disabled(s)
+}
+test "right operand conflict" {
+    let s: Option<Reading<u32>> = .None
+    let ignored = remaining<u32>(s)
+}
 """)
         result = subprocess.run(["blood", "test"], cwd=self.port, capture_output=True, text=True)
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("passed=0 failed=2", output, output)
+        self.assertIn("passed=0 failed=4", output, output)
         self.assertIn("assertion_failed", output, output)
 
     def test_reject_unchecked_access(self):
@@ -130,6 +177,27 @@ impl std::ops::Deref for Proxy {
     fn deref(&self) -> &Handle { panic!("effect") }
 }
 fn custom_deref(s: &Proxy) -> u32 { s.0.borrow().value }
+fn custom_receiver(s: &Proxy) -> bool { s.0.borrow().value != 0 }
+fn custom_payload(s: &Rc<RefCell<Proxy>>) -> bool { s.borrow().0.borrow().value != 0 }
+struct Indirect(Reading<u32>);
+impl std::ops::Deref for Indirect {
+    type Target = Reading<u32>;
+    fn deref(&self) -> &Self::Target { panic!("effect") }
+}
+fn implicit(s: &Rc<RefCell<Indirect>>) -> bool { !s.borrow().enabled }
+#[derive(Clone, Copy)]
+struct Flag(bool);
+impl std::ops::Not for Flag {
+    type Output = bool;
+    fn not(self) -> bool { panic!("effect") }
+}
+fn overloaded(s: &Shared<Flag>) -> bool { !s.borrow().value }
+fn changed(s: &Sensor<u32>) -> bool { !s.borrow_mut().enabled }
+fn skipped(s: &Sensor<u32>) -> bool { false && s.borrow().enabled }
+fn before(s: &Sensor<u32>) -> f32 { ({ s.borrow_mut().weight = 0.0; 50.0 }) - s.borrow().weight }
+fn after(s: &Sensor<u32>) -> bool { s.borrow().weight == { s.borrow_mut().weight = 0.0; 1.0 } }
+fn twice(s: &Sensor<u32>) -> bool { s.borrow().weight == s.borrow().weight }
+fn ambiguous(s: &TwoCells) -> bool { s.left.borrow().value > 0 }
 struct Fake;
 impl Fake { fn borrow(&self) -> Pair { Pair { x: 3, y: 4 } } }
 fn other(s: &Rc<Fake>) -> i32 { s.borrow().x }
@@ -142,7 +210,8 @@ mod shadow {
 """)
         for name in ("take", "exclusive", "write", "escape", "clone_value", "reference",
                      "duplicate", "alias", "effect", "indirect", "left", "right",
-                     "custom_deref", "custom"):
+                     "custom_deref", "custom_receiver", "custom_payload", "implicit", "overloaded",
+                     "changed", "skipped", "before", "after", "twice", "ambiguous", "custom"):
             self.assertTrue(todos[name], name)
         self.assertIsNone(todos["other"])
         self.assertIn("Fake_borrow(s).x", (self.port / "port.blood").read_text())
