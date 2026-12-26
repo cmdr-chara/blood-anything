@@ -328,8 +328,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             None => ascii_ranges(&c, u8::is_ascii_whitespace),
         };
         self.helper(helper);
+        let options = if options.is_empty() {
+            String::new()
+        } else {
+            format!("{options}, ")
+        };
         let call =
-            |text: &str| format!("{helper}({text}, {options}, {{ ({c}: u32) -> bool => {test} }})");
+            |text: &str| format!("{helper}({text}, {options}{{ ({c}: u32) -> bool => {test} }})");
         if setup.is_empty() {
             return Ok(call(&text));
         }
@@ -494,6 +499,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         pattern: &'tcx Expr<'tcx>,
     ) -> Code {
+        let pat = self.check.expr_ty(pattern).peel_refs();
+        let set = matches!(pat.kind(), ty::Array(c, _) | ty::Slice(c) if c.is_char());
+        // scalar_test checks the predicate body for purity and totality.
+        let predicate =
+            matches!(pattern.kind, E::Closure(c) if self.tcx.closure_captures(c.def_id).is_empty());
+        if set || predicate {
+            match method {
+                "starts_with" | "ends_with" => {
+                    let last = if method == "ends_with" {
+                        "true"
+                    } else {
+                        "false"
+                    };
+                    return self.pattern_call(receiver, Some(pattern), "baEdgeBy", last, vec![]);
+                }
+                "find" | "contains" => {
+                    let found =
+                        self.pattern_call(receiver, Some(pattern), "baFindBy", "", vec![])?;
+                    return Ok(if method == "contains" {
+                        format!("({found}).is_some()")
+                    } else {
+                        found
+                    });
+                }
+                _ => {}
+            }
+        }
         let mut input = self.expr(receiver)?;
         // Evaluating the pattern can rebind a Rust &str. Blood would then
         // read the replacement through the first argument's view.
@@ -502,19 +534,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             input = format!("({input})[0..].clone()");
         }
-        let pat = self.check.expr_ty(pattern).peel_refs();
-        if matches!(pat.kind(), ty::Array(c, _) | ty::Slice(c) if c.is_char()) {
+        if set {
             let set = self.char_set_expr(pattern);
-            if matches!(method, "starts_with" | "ends_with") {
-                self.helper("baEdgeChar");
-                return Ok(format!(
-                    "baEdgeChar({input}, {}, {})",
-                    self.expr(set)?,
-                    method == "ends_with"
-                ));
-            }
             let helper = match method {
-                "find" | "contains" => "baFindChars",
                 "matches" => "baCountMatchesChars",
                 "rfind" => "baRfindChars",
                 "strip_suffix" => "baStripSuffixChars",
@@ -522,12 +544,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => return Err(format!("{method} pattern")),
             };
             self.helper(helper);
-            let call = format!("{helper}({input}, {})", self.expr(set)?);
-            return Ok(if method == "contains" {
-                format!("{call}.is_some()")
-            } else {
-                call
-            });
+            return Ok(format!("{helper}({input}, {})", self.expr(set)?));
         }
         let by = if pat.is_char() {
             format!("std.text.from_scalar({})", self.expr(pattern)?)
