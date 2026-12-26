@@ -135,6 +135,7 @@ pub struct Function<'tcx> {
     pub copy_relaxed: bool,
     pub cow_observed: std::cell::Cell<bool>,
     pub legacy_copy: bool,
+    pub read_dispatch: std::cell::Cell<bool>,
 }
 
 // Both the signature and the body need the same concrete Rust types, including
@@ -2632,9 +2633,11 @@ impl<'tcx> Function<'tcx> {
         public: bool,
         called_in_crate: bool,
         clone_witness: Option<&str>,
+        read_dispatch: bool,
     ) -> String {
         let vis = if public { "pub" } else { "priv" };
-        let mut head = format!("{vis} fn {}", self.name);
+        let prefix = if read_dispatch { "baRead_" } else { "" };
+        let mut head = format!("{vis} fn {prefix}{}", self.name);
         // Copy implies Clone in Rust, and the witness copy insertion clones
         // parameter operands through the Clone witness operation. The
         // insertion is only known once the body is lowered, so the witness
@@ -2666,7 +2669,7 @@ impl<'tcx> Function<'tcx> {
             .map(|(i, (param, ty))| {
                 let mode = if self.effects.mutable.contains(&i) {
                     "mut "
-                } else if self.owned.contains(&i) {
+                } else if !read_dispatch && self.owned.contains(&i) {
                     "move "
                 } else {
                     ""
@@ -4432,6 +4435,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .sess
             .source_map()
             .span_to_diagnostic_string(tcx.def_span(id.id).source_callsite());
+        if f.todo.is_none() && f.read_dispatch.get() {
+            definitions.push(f.code(&bodies[&id], false, true, None, true));
+        }
         let code = match &f.todo {
             Some(reason) => format!("// TODO {path} at {loc}: {reason}").replace(['\n', '\r'], " "),
             None => f.code(
@@ -4446,6 +4452,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 } else {
                     None
                 },
+                false,
             ),
         };
         let calls: Vec<_> = f

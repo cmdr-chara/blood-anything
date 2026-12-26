@@ -23,6 +23,69 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class AffineGenerics(unittest.TestCase):
+    def test_shared_trait_forwarding_requires_transparent_impl(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            source = Path(temporary) / "forward.rs"
+            port = Path(temporary) / "port"
+            source.write_text(r"""
+pub trait Read { fn read(&self) -> u64; }
+impl<T: Read> Read for &T { fn read(&self) -> u64 { (**self).read() } }
+pub fn observe<T: Read>(x: T) -> u64 { x.read() }
+pub fn twice<T: Read>(x: &T) -> u64 { observe(x) + x.read() }
+pub struct Data { pub xs: Vec<u8> }
+impl Read for Data { fn read(&self) -> u64 { self.xs.len() as u64 } }
+pub fn concrete(x: Data) -> u64 { twice(&x) + observe(x) }
+pub fn store(dst: &mut Vec<Data>, src: Option<Data>) {
+    dst.push(match src { Some(v) => v, None => return });
+}
+
+pub trait Different { fn get(&self) -> u64; }
+impl<T: Different> Different for &T { fn get(&self) -> u64 { (**self).get() + 1 } }
+pub fn take<T: Different>(x: T) -> u64 { x.get() }
+pub fn reject<T: Different>(x: &T) -> u64 { take(x) }
+pub fn consume<T: Read>(x: T) -> u64 { let a = x.read(); drop(x); a }
+pub fn reject_drop<T: Read>(x: &T) -> u64 { consume(x) }
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+static DROPS: AtomicUsize = AtomicUsize::new(0);
+struct Guard;
+impl Drop for Guard {
+    fn drop(&mut self) { DROPS.fetch_add(1, Ordering::Relaxed); }
+}
+pub trait Guarded { fn inspect(&self) -> u64; }
+impl<T: Guarded> Guarded for &T {
+    fn inspect(&self) -> u64 { let _guard = Guard; (**self).inspect() }
+}
+pub fn guarded<T: Guarded>(x: T) -> u64 { x.inspect() }
+pub fn reject_guard<T: Guarded>(x: &T) -> u64 { guarded(x) }
+""")
+            subprocess.run([*CLI, source, port], capture_output=True, text=True, check=True)
+            blood = (port / "port.blood").read_text()
+            self.assertIn("pub fn observe<T: BaTrait_Read>(move x: T)", blood)
+            self.assertIn("pub fn twice<T: BaTrait_Read>(x: T)", blood)
+            for name in ["reject", "reject_drop", "reject_guard"]:
+                self.assertRegex(blood, rf"// TODO {name} .*generic argument that moves")
+            (port / "direct_test.blood").write_text("""namespace baport
+
+test "borrowed forwarding preserves reuse" {
+    let xs: Vec<u8> = Vec.new()
+    xs.push(2)
+    let data = Data { xs: move xs }
+    assert twice<Data>(data) == 2
+    assert data.xs[0] == 2
+    assert observe<Data>(move data) == 1
+    let dst: Vec<Data> = Vec.new()
+    let item: Option<Data> = .Some(Data { xs: Vec.new() })
+    store(mut dst, move item)
+    assert dst.len() == 1
+}
+""")
+            subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", Path(temporary) / "db"],
+                cwd=port,
+                check=True,
+            )
+
     def test_noncopy_borrow_mut_move_and_generic_fields(self):
         with tempfile.TemporaryDirectory() as temporary:
             source = Path(temporary) / "affine.rs"
