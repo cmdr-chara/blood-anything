@@ -3,6 +3,7 @@ use pz_engine::world_hud::WorldHudCamera;
 use pz_inventory::device::DevicePresetsRef;
 use pz_kahlua::TableRef;
 use pz_kahlua::java_io::JavaWrite;
+use pz_kahlua::table::TableAccessError;
 use pz_kahlua::table_save::{Flavor, TableSaveWriter};
 use pz_lua_api::hud::host::HudCamera;
 use pz_world_render::SharedCameraFrame;
@@ -34,6 +35,68 @@ fn identity() -> String {
         }
     }
     test + "}\n"
+}
+
+fn table_sizes() -> String {
+    let table = TableRef::new();
+    let alias = table.clone();
+    let mut tests = String::from("namespace ba_pz_kahlua\n");
+    let mut check = |state: &str| {
+        writeln!(tests, "test \"table size {state}\" {{").unwrap();
+        // Count the keys independently of the four methods under test.
+        match alias.try_keys() {
+            Ok(keys) => writeln!(
+                tests,
+                "    let view: Option<u64> = .Some({}u64)\n    \
+                 assert table__TableRef_size(view) == {}u64\n    \
+                 assert table__TableRef_is_empty(view) == {}\n    \
+                 assert (try table__TableRef_try_size(view)).ok() == Option<u64>.Some({}u64)\n    \
+                 assert (try table__TableRef_try_is_empty(view)).ok() == Option<bool>.Some({})",
+                keys.len(),
+                table.size(),
+                table.is_empty(),
+                table.try_size().unwrap(),
+                table.try_is_empty().unwrap(),
+            )
+            .unwrap(),
+            Err(error) => {
+                assert_eq!(error, TableAccessError::Borrowed);
+                assert_eq!(table.try_size(), Err(TableAccessError::Borrowed));
+                assert_eq!(table.try_is_empty(), Err(TableAccessError::Borrowed));
+                // The infallible getters panic during a write.
+                tests.push_str("    let view: Option<u64> = .None\n");
+                for method in ["try_size", "try_is_empty"] {
+                    writeln!(
+                        tests,
+                        "    assert (try {{ table__TableRef_{method}(view)?; false }} \
+                         catch {{ TableAccessError.Borrowed => true, _ => false }})"
+                    )
+                    .unwrap();
+                }
+            }
+        }
+        tests.push_str("}\n");
+    };
+
+    check("empty");
+    alias.set_int(42, 1);
+    check("sparse key");
+    alias.set_str("label", 2);
+    alias.set_int(42, 3);
+    let first = table.try_borrow_body().unwrap();
+    let second = alias.try_borrow_body().unwrap();
+    check("two readers");
+    drop(first);
+    check("one reader");
+    drop(second);
+    check("after readers");
+    let writer = alias.try_borrow_body_mut().unwrap();
+    check("writer");
+    drop(writer);
+    check("after writer");
+    alias.wipe();
+    check("cleared");
+    tests
 }
 
 fn presets() -> String {
@@ -134,6 +197,7 @@ fn main() -> std::io::Result<()> {
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
     std::fs::write(output.join("identity_test.blood"), identity())?;
+    std::fs::write(output.join("table_sizes_test.blood"), table_sizes())?;
     std::fs::write(output.join("presets_test.blood"), presets())?;
     std::fs::write(output.join("wire_test.blood"), writers())?;
     std::fs::write(output.join("hud_test.blood"), camera())
