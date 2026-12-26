@@ -1465,6 +1465,11 @@ fn indexed_loan_tail(tail: &hir::Expr<'_>) -> bool {
         }
         E::Call(_, [arg]) => indexed_loan_tail(arg),
         E::AddrOf(_, hir::Mutability::Mut, place) => matches!(place.kind, E::Index(..)),
+        E::MethodCall(segment, lookup, [], _) => {
+            segment.ident.name.as_str() == "unwrap"
+                && matches!(lookup.kind, E::MethodCall(method, _, [], _)
+                    if method.ident.name.as_str() == "last_mut")
+        }
         E::MethodCall(segment, _, [_], _) => segment.ident.name.as_str() == "unwrap_or_else",
         _ => false,
     }
