@@ -9511,6 +9511,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Ok(format!("({}).clone()", self.expr(receiver)?));
             }
+            // A partial view omits part of the Rust value. Cloning only the
+            // represented view is exact only when the selected Clone instance
+            // is a fieldwise structural clone and every field clone, including
+            // the omitted ones, is itself effect-free structural/copying.
+            // The representationally empty constructor domain alone is not a
+            // proof: views may arrive from elsewhere and a handwritten impl
+            // can carry the automatically_derived attribute.
+            if self.program.types.is_partial_view(ty)
+                && self.partial_view_clone_exact(ty, id, 0, &mut HashSet::new())
+            {
+                return Ok(format!("({}).clone()", self.expr(receiver)?));
+            }
             return Err("clone of a type with a handwritten Clone impl".into());
         }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
@@ -12524,6 +12536,47 @@ impl<'tcx> Lower<'_, 'tcx> {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Require the compiler's built-in derive expansion for each user type.
+    // A partial view can hide fields, so even a hidden field must be safe to
+    // clone without invoking user code.
+    fn partial_view_clone_exact(
+        &self,
+        value: Ty<'tcx>,
+        clone_method: DefId,
+        depth: u32,
+        seen: &mut HashSet<Ty<'tcx>>,
+    ) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        if !seen.insert(value) {
+            return true;
+        }
+        let tcx = self.tcx;
+        let mut exact = |ty| self.partial_view_clone_exact(ty, clone_method, depth + 1, seen);
+        match *value.kind() {
+            ty::Ref(_, _, hir::Mutability::Not) => true,
+            ty::Tuple(fields) => fields.iter().all(exact),
+            ty::Array(inner, _) => exact(inner),
+            ty::Adt(def, _) if tcx.is_lang_item(def.did(), LangItem::FormatArguments) => true,
+            ty::Adt(def, args) if tcx.is_lang_item(def.did(), LangItem::Option) => exact(args.type_at(0)),
+            ty::Adt(def, args) => {
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                let targs = tcx.mk_args(&[value.into()]);
+                let Ok(Some(instance)) = ty::Instance::try_resolve(tcx, env, clone_method, targs)
+                else {
+                    return false;
+                };
+                tcx.impl_of_assoc(instance.def_id())
+                    .is_some_and(|imp| self.program.types.derived_clone(imp, clone_method))
+                    && def.all_fields().all(|field| {
+                        exact(tcx.type_of(field.did).instantiate(tcx, args).skip_normalization())
+                    })
+            }
+            _ => value.is_primitive(),
+        }
+    }
+
     // A handwritten Clone impl that only clones or copies each field into the
     // same field of Self is observably equal to the structural clone.
     fn structural_clone_body(&self, impl_fn: DefId) -> bool {

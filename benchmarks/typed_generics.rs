@@ -5823,10 +5823,17 @@ test "MaybeStaticStr reference snapshots" {
 
 fn record_snapshots() {
     let mut builder = log::Record::builder();
+    let default = builder.build();
+    assert_eq!(default.args().to_string(), "");
     println!("test \"record setters return the updated view\" {{");
-    println!(
-        "    let b = RecordBuilderView {{ record: RecordView {{ metadata: Metadata {{ level: .Info, target: \"\" }}, module_path: .None, file: .None, line: .None }} }}"
-    );
+    println!("    let b = Record__a__builder()");
+    println!("    let initial = RecordBuilder__a__build(b)");
+    for ctor in ["RecordBuilder__a__new", "RecordBuilder_____default"] {
+        println!("    let fresh = RecordBuilder__a__build({ctor}())");
+        println!("    assert Record__a__target(fresh) == {:?}", default.target());
+        println!("    assert match Record__a__level(fresh) {{ .{:?} => true, _ => false }}", default.level());
+        println!("    assert Record__a__line(fresh) == Option<u32>.{:?}", default.line());
+    }
     macro_rules! update {
         ($field:ident, $value:expr, $input:expr) => {{
             let snapshot = builder.$field($value).build();
@@ -5836,7 +5843,8 @@ fn record_snapshots() {
                 $input
             );
             println!("    assert updated_{field}.len() == 1");
-            for source in ["b.record".to_string(), format!("updated_{field}[0].record")] {
+            println!("    let built_{field} = RecordBuilder__a__build(b)");
+            for source in ["b.record".to_string(), format!("updated_{field}[0].record"), format!("built_{field}")] {
                 println!(
                     "    assert match Record__a__level({source}) {{ .{:?} => true, _ => false }}",
                     snapshot.level()
@@ -5864,7 +5872,7 @@ fn record_snapshots() {
         .level(log::Level::Error)
         .target("α")
         .build();
-    update!(metadata, meta, r#"Metadata { level: .Error, target: "α" }"#);
+    update!(metadata, meta.clone(), r#"Metadata { level: .Error, target: "α" }"#);
     update!(level, log::Level::Trace, ".Trace");
     update!(target, "é", r#""é""#);
     update!(module_path_static, Some("core"), r#".Some("core")"#);
@@ -5872,6 +5880,9 @@ fn record_snapshots() {
     update!(file, Some("test.rs"), r#".Some("test.rs")"#);
     update!(file_static, None, ".None");
     update!(line, Some(37), ".Some(37)");
+    println!("    assert Record__a__target(initial) == {:?}", default.target());
+    println!("    assert Record__a__line(initial) == Option<u32>.{:?}", default.line());
+    println!("    assert Record__a__target(built_metadata) == {:?}", meta.target());
     println!("}}");
     for (i, line) in [None, Some(0), Some(u32::MAX)].into_iter().enumerate() {
         let mut builder = log::Record::builder();
