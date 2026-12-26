@@ -73,6 +73,9 @@ pub struct Function<'tcx> {
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub copied_callback: Option<DefId>,
+    // Repeated trait instances require a verified dispatch body. Never
+    // lower the generic expression with just the first instance.
+    pub(crate) repeated_bound: bool,
     pub generics: Vec<String>,
     pub ordered: BTreeSet<u32>,
     // Type parameters for which the generated Blood signature requires Copy.
@@ -1618,6 +1621,11 @@ impl<'tcx> Function<'tcx> {
         types.nested_constants.borrow_mut().clear();
         let needed_traits = &uses.direct;
         let generics = tcx.generics_of(id);
+        self.repeated_bound =
+            key.args.is_none() && crate::types::repeated_parameterized_bound(tcx, id);
+        if self.repeated_bound && (tcx.def_kind(id) != DefKind::Fn || generics.count() != 1) {
+            return Err(REPEATED_BOUND.into());
+        }
         for clause in tcx.param_env(id).caller_bounds() {
             let Some(bound) = clause.as_trait_clause() else {
                 continue;
@@ -1705,7 +1713,20 @@ impl<'tcx> Function<'tcx> {
                         }
                         bounds.push_str("Ord + Eq");
                     }
-                    let mut traits = self.projected_traits(types, id, param, sig, needed_traits);
+                    let mut traits = if self.repeated_bound {
+                        // Only the dispatch witness is needed in the wrapper.
+                        // The instances resolve all other bounds with rustc.
+                        let owner = tcx.param_env(id).caller_bounds().find_map(|clause| {
+                            let tr = clause.as_trait_clause()?.skip_binder();
+                            let owner = tr.def_id();
+                            (matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                                && private_float_candidate(tcx, owner))
+                                .then_some(owner)
+                        }).ok_or(REPEATED_BOUND)?;
+                        self.emit_projected_trait(types, id, param, owner)
+                    } else {
+                        self.projected_traits(types, id, param, sig, needed_traits)
+                    };
                     if param.name == kw::SelfUpper
                         && matches!(tcx.def_kind(tcx.parent(id)), DefKind::Trait)
                     {
@@ -2090,11 +2111,6 @@ impl<'tcx> Function<'tcx> {
         } else {
             None
         };
-        // Blood cannot choose between two witnesses on the same parameter.
-        // A concrete instance resolves each trait call with rustc instead.
-        if key.args.is_none() && crate::types::repeated_parameterized_bound(tcx, id) {
-            return Err("two instances of one parameterized trait".into());
-        }
         // A loan wrapper inside the return type cannot be represented: the
         // writeback discipline ends at the function boundary, so a wrapper
         // escaping as a value would sever the mutation chain.
@@ -2757,6 +2773,16 @@ pub struct Program<'tcx> {
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId, String)>>,
 }
 
+const REPEATED_BOUND: &str = "two instances of one parameterized trait";
+
+fn private_float_candidate(tcx: TyCtxt<'_>, owner: DefId) -> bool {
+    owner.as_local().is_some_and(|local| {
+        !tcx.effective_visibilities(()).is_exported(local)
+            && tcx.generics_of(owner).count() == 1
+            && !associated_types(tcx, owner).is_empty()
+    })
+}
+
 impl<'tcx> Program<'tcx> {
     // Specialization and emission must agree on the concrete witnesses.
     // In particular, usize/u64 and isize/i64 can collide after erasure.
@@ -2786,9 +2812,8 @@ impl<'tcx> Program<'tcx> {
     }
 
     // A private trait with only concrete float implementations fixes a finite
-    // set of Rust instantiations. If an operation crosses two projection
-    // owners, neither witness can name both types. Dispatch the free function
-    // on this private bound and lower each instance with rustc instead.
+    // set of Rust instantiations. Cross-owner projections and repeated trait
+    // bounds can then be resolved separately in each concrete body.
     fn float_dispatch(&self, key: Key<'tcx>) -> Option<(Operation<'tcx>, String)> {
         use rustc_infer::infer::TyCtxtInferExt;
         use rustc_infer::traits::Obligation;
@@ -2803,7 +2828,6 @@ impl<'tcx> Program<'tcx> {
             || f.error.is_some()
             || f.error_value
             || !f.owned.contains(&0)
-            || f.owned.len() != 1
             || !f.effects.mutable.is_empty()
         {
             return None;
@@ -2814,30 +2838,29 @@ impl<'tcx> Program<'tcx> {
             return None;
         };
         if !rest.iter().all(|ty| {
-            !ty.has_non_region_param()
-                && (ty.is_primitive()
-                    || matches!(ty.kind(), ty::Adt(def, args)
+            (f.repeated_bound && *ty == first)
+                || !ty.has_non_region_param()
+                    && (ty.is_primitive()
+                        || matches!(ty.kind(), ty::Adt(def, args)
                     if def.is_enum() && args.is_empty()))
-                && self.types.is_copy(*ty)
+                    && self.types.is_copy(*ty)
         }) || !matches!(sig.output().kind(), ty::Adt(def, args)
                 if def.did().is_local() && args.len() == 1 && args[0].as_type() == Some(first))
         {
             return None;
         }
         let owner = f.traits.iter().find_map(|&(owner, index)| {
-            let local = owner.as_local()?;
-            let associated = associated_types(tcx, owner);
             if index != param.index
-                || tcx.effective_visibilities(()).is_exported(local)
-                || tcx.generics_of(owner).count() != 1
-                || associated.is_empty()
-                || tcx
-                    .associated_items(owner)
-                    .in_definition_order()
-                    .any(|item| item.is_fn())
+                || !private_float_candidate(tcx, owner)
+                || (!f.repeated_bound
+                    && tcx
+                        .associated_items(owner)
+                        .in_definition_order()
+                        .any(|item| item.is_fn()))
             {
                 return None;
             }
+            let associated = associated_types(tcx, owner);
             let rows = self.witness_impls(owner);
             if rows.is_empty() || rows.len() != tcx.all_impls(owner).count() {
                 return None;
@@ -2871,11 +2894,16 @@ impl<'tcx> Program<'tcx> {
             Some(owner)
         })?;
         let name = format!("baDispatch_{}", f.name);
-        let mut inputs = vec!["move arg0: Self".to_owned()];
-        let mut values = vec![format!("move {}", f.params[0].0)];
-        for (index, (arg, ty)) in f.params.iter().enumerate().skip(1) {
-            inputs.push(format!("arg{index}: {ty}"));
-            values.push(arg.clone());
+        let mut inputs = Vec::new();
+        let mut values = Vec::new();
+        for (index, (arg, ty)) in f.params.iter().enumerate() {
+            if sig.inputs()[index] == first {
+                inputs.push(format!("move arg{index}: Self"));
+                values.push(format!("move {arg}"));
+            } else {
+                inputs.push(format!("arg{index}: {ty}"));
+                values.push(arg.clone());
+            }
         }
         let result = replace_type_tokens(&f.output, &[(f.params[0].1.clone(), "Self".into())]);
         let call = format!(
@@ -2996,7 +3024,10 @@ impl<'tcx> Program<'tcx> {
             });
         let mut lower = Lower::new(self, key);
         let body = self.types.tcx.hir_body_owned_by(key.id.expect_local());
-        let mut code = (if self.functions[&key].display_fmt {
+        let dispatch_only = self.functions[&key].repeated_bound;
+        let mut code = (if dispatch_only {
+            Err(REPEATED_BOUND.into())
+        } else if self.functions[&key].display_fmt {
             lower.fmt_root(body.value)
         } else if self.functions[&key]
             .loan_projection
@@ -3032,7 +3063,7 @@ impl<'tcx> Program<'tcx> {
         }
         self.types.nested_constants.replace(previous_nested);
         self.types.typing_env.replace(previous_env);
-        if matches!(&code, Err(reason) if reason == "generic trait operation")
+        if (dispatch_only || matches!(&code, Err(reason) if reason == "generic trait operation"))
             && lower.request.is_none()
             && !lower.fatal
             && let Some((operation, call)) = self.float_dispatch(key)

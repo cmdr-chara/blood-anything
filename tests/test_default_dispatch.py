@@ -76,6 +76,36 @@ where T::Raw: Convert<T::Word>, T::Word: Into<u32> {
 """
 
 
+REPEATED = """
+pub trait Convert<S> { fn convert(src: S) -> Self; }
+trait Format: Copy {
+    type Word: Copy;
+    fn word(self) -> Self::Word;
+}
+impl Format for f32 {
+    type Word = i32;
+    fn word(self) -> i32 { self as i32 }
+}
+impl Format for f64 {
+    type Word = i64;
+    fn word(self) -> i64 { self as i64 }
+}
+impl Convert<i32> for f32 { fn convert(v: i32) -> Self { v as f32 + 3.0 } }
+impl Convert<i64> for f64 { fn convert(v: i64) -> Self { v as f64 - 9.0 } }
+impl Convert<i8> for f32 { fn convert(v: i8) -> Self { v as f32 * 2.0 } }
+impl Convert<i8> for f64 { fn convert(v: i8) -> Self { v as f64 * 5.0 } }
+pub struct Value<T> { pub result: T }
+pub fn mix<T>(a: T, b: T, c: T, n: i8) -> Value<T>
+where T: Format + Convert<T::Word> + Convert<i8>
+       + std::ops::Add<Output = T> + std::ops::Sub<Output = T>
+{
+    Value { result: T::convert(a.word()) + b - c + T::convert(n) }
+}
+pub fn caller(x: f64) -> f64 { mix(x, 2.0, 4.0, -1).result }
+pub fn word<T: Format>(x: T) -> T::Word { x.word() }
+"""
+
+
 TEXT = """
 pub struct Message(pub String);
 pub fn make(x: impl Into<String>) -> Message { Message(x.into()) }
@@ -276,6 +306,64 @@ test "private dispatch {bits}" {{
                 code = self.translate(root, source)
                 self.assertNotIn("fn classify<", code)
                 self.assertNotIn("baDispatch_classify", code)
+
+    def test_repeated_bound_dispatch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = self.translate(root, REPEATED)
+            self.assertIn("mix__f64(x,", code)
+            self.assertIn("fn mix__f32(", code)
+            self.assertIn("fn mix<", code)
+            (root / "oracle.rs").write_text(REPEATED + """
+fn main() {
+    for x in [-7.75f64, -0.0, 3.5, 16777217.0] {
+        let a = mix::<f32>(x as f32, 1.25, 5.5, -7).result;
+        let b = mix::<f64>(x, 1.25, 5.5, -7).result;
+        println!("{} {} {} {} {}", x, a.to_bits(), b.to_bits(), caller(x).to_bits(), word(x));
+    }
+}
+""")
+            self.command("rustc", "+" + TOOLCHAIN, "oracle.rs", cwd=root)
+            checks = "namespace baport\n"
+            for line in self.command(root / "oracle", cwd=root).splitlines():
+                value, a, b, concrete, word = line.split()
+                x = value if "." in value else value + ".0"
+                checks += f"""
+test "repeated bounds {x}" {{
+    let a = mix<i32, f32>(move {x}f32, move 1.25f32, move 5.5f32, -7)
+    let b = mix<i64, f64>(move {x}f64, move 1.25f64, move 5.5f64, -7)
+    assert a.result.to_bits() == {a}u32
+    assert b.result.to_bits() == {b}u64
+    assert caller({x}f64).to_bits() == {concrete}u64
+    assert word<i64, f64>(move {x}f64) == {word}i64
+}}
+"""
+            (root / "port/repeated_test.blood").write_text(checks)
+            self.assertIn("passed=4", self.command("blood", "test", cwd=root / "port"))
+
+    def test_repeated_bound_needs_all_private_instances(self):
+        cases = {
+            "open": REPEATED.replace("trait Format", "pub trait Format"),
+            "non-float": REPEATED + """
+impl Format for i32 {
+    type Word = i32;
+    fn word(self) -> i32 { self }
+}
+impl Convert<i32> for i32 { fn convert(v: i32) -> Self { v } }
+impl Convert<i8> for i32 { fn convert(v: i8) -> Self { v as i32 } }
+""",
+            "missing conversion": REPEATED.replace("impl Convert<i8> for f32", "// omitted"),
+            "blocked conversion": REPEATED.replace("v as f32 * 2.0", "std::thread::yield_now(); v as f32"),
+        }
+        for case, source in cases.items():
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                code = self.translate(Path(directory), source)
+                self.assertNotIn("baDispatch_mix", code)
+                self.assertNotIn("fn mix<", code)
+                self.assertIn("fn mix__f64(", code)
+                self.assertIn("fn caller(", code)
+                self.assertIn("impl BaTrait_Format<i64> for f64", code)
+                self.assertIn("impl BaTrait_Format<i32> for f32", code)
 
     def test_string_witness(self):
         with tempfile.TemporaryDirectory() as directory:

@@ -545,8 +545,10 @@ pub fn libm() {
 
     // Public fmaf uses the wide algorithm and discards the status.
     macro_rules! check_fma_round {
-        ($ty:ident) => {{
+        ($ty:ident, $int:ident, $signed:ident) => {{
             let ty = stringify!($ty);
+            let int = stringify!($int);
+            let signed = stringify!($signed);
             let tiny = $ty::from_bits(16);
             let eps = $ty::EPSILON;
             let cases = [
@@ -563,7 +565,7 @@ pub fn libm() {
                     x, y, z, libm::support::Round::Nearest,
                 );
                 println!(
-                    "    let r{index} = fma_round<{ty}>({ty}.from_bits({}), {ty}.from_bits({}), {ty}.from_bits({}), Round.Nearest)",
+                    "    let r{index} = fma_round<{int}, {signed}, {ty}>({ty}.from_bits({}), {ty}.from_bits({}), {ty}.from_bits({}), Round.Nearest)",
                     x.to_bits(), y.to_bits(), z.to_bits()
                 );
                 println!("    assert r{index}.val.to_bits() == {}", result.val.to_bits());
@@ -572,8 +574,8 @@ pub fn libm() {
             println!("}}");
         }};
     }
-    check_fma_round!(f32);
-    check_fma_round!(f64);
+    check_fma_round!(f32, u32, i32);
+    check_fma_round!(f64, u64, i64);
 
     println!("test \"generic rounding status instances\" {{");
     for (index, &bits) in narrow.iter().step_by(8).enumerate() {
