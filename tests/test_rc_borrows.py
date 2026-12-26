@@ -107,3 +107,81 @@ fn dropped(a: &Rc<Guard>) -> u32 { a.0.get() }
         self.assertIn("Entry.flags", todos["interior"])
         self.assertIn("borrowed result", todos["escape"])
         self.assertIn("borrowed writeback", todos["store"])
+
+    def test_reborrow_and_forward_across_methods(self):
+        code = SOURCE + """
+use std::ops::Deref;
+impl<T> Entry<T> {
+    fn next(&self) -> u32 { self.step.wrapping_add(1) }
+}
+fn inspect(e: &Entry<u32>) -> u32 { e.count.wrapping_add(e.step) }
+fn forward<T: Copy>(e: &Rc<Entry<T>>) -> T {
+    let handle = &*e;
+    value(handle)
+}
+fn reborrow(e: &Rc<Entry<u32>>) -> u32 {
+    let handle = e;
+    let a = handle.as_ref();
+    let b = &**e;
+    if a.count == 0 { return b.next(); }
+    let n = handle.step().wrapping_add(inspect(e));
+    let m = Rc::as_ref(e).next().wrapping_add(inspect(&**handle));
+    n.wrapping_add(m).wrapping_add(handle.deref().count)
+}
+fn via_trait(e: &Rc<Entry<u32>>) -> u32 { inspect(Deref::deref(e)) }
+fn via_generic(e: &Rc<Entry<u32>>) -> u32 { forward(e) }
+"""
+        todos = self.translate(code)
+        for name in ("forward", "reborrow", "via_trait", "via_generic"):
+            self.assertIsNone(todos[name], name)
+        self.compare(code, r'''
+fn main() {
+    println!("namespace baport");
+    for (i, (x, y)) in [(0, u32::MAX), (11, 31), (u32::MAX, 9)].into_iter().enumerate() {
+        let drops = Rc::new(Cell::new(0));
+        let e = Rc::new(Entry {
+            count: x, step: y, guard: Guard(drops.clone()), flags: vec![],
+        });
+        println!("test \"Rc reborrows {i}\" {{");
+        println!("    let e = EntryView<u32> {{ count: {x}, step: {y} }}");
+        println!("    assert forward<u32>(e) == {}", forward(&e));
+        println!("    assert via_generic(e) == {}", via_generic(&e));
+        println!("    assert via_trait(e) == {}", via_trait(&e));
+        println!("    assert Entry_T__next<u32>(e) == {}", e.next());
+        println!("    assert reborrow(e) == {}", reborrow(&e));
+        println!("}}");
+        assert_eq!(Rc::strong_count(&e), 1);
+        assert_eq!(drops.get(), 0);
+        drop(e);
+        assert_eq!(drops.get(), 1);
+    }
+}
+''')
+
+    def test_reject_unchecked_reborrows(self):
+        todos = self.translate(SOURCE + """
+fn hidden(e: &Rc<Entry<u32>>) -> u32 { let a = e.as_ref(); a.guard.0.get() }
+fn interior(e: &Rc<Entry<u32>>) { let a = &**e; a.flags[0].set(9); }
+fn escape(e: &Rc<Entry<u32>>) -> &u32 { &Rc::as_ref(e).step }
+fn identity(a: &Rc<Pair>, b: &Rc<Pair>) -> bool { std::ptr::eq::<Pair>(a.as_ref(), b.as_ref()) }
+fn count(a: &Rc<Pair>) -> usize { let b = &*a; Rc::strong_count(b) }
+fn rebind<'a>(a: &'a Rc<Pair>, b: &'a Rc<Pair>, change: bool) -> u32 {
+    let mut m = a; if change { m = b; } AsRef::<Pair>::as_ref(m).x
+}
+fn leak(a: &Rc<Pair>) -> &Pair { &**a }
+fn call_leak(a: &Rc<Pair>) -> u32 { leak(a).x }
+struct Other { x: u32 }
+static OTHER: Other = Other { x: 79 };
+impl AsRef<Other> for Rc<Pair> {
+    fn as_ref(&self) -> &Other { &OTHER }
+}
+fn custom(a: &Rc<Pair>) -> u32 { AsRef::<Other>::as_ref(a).x }
+fn effect(a: &Rc<Entry<u32>>, n: &mut u32) -> u32 {
+    ({ *n = 8; Rc::as_ref })(a).step
+}
+""")
+        for name in ("hidden", "interior", "escape", "identity", "count", "rebind",
+                     "leak", "call_leak", "custom", "effect"):
+            self.assertTrue(todos[name], name)
+        self.assertIn("Entry.guard", todos["hidden"])
+        self.assertIn("Entry.flags", todos["interior"])
