@@ -1726,6 +1726,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let place = match peeled.kind {
                 E::Path(_) | E::Field(..) => true,
+                // Compound-assignment places are indexed only after their
+                // indices were stabilized in receiver-evaluation order.
+                E::Index(..) if self.expr_substitutions.contains_key(&peeled.hir_id) => true,
                 // A full slice of a local array or slice lowers directly to
                 // a writable view. Custom indexing and computed bounds may
                 // instead produce a temporary.

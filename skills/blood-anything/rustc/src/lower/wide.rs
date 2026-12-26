@@ -553,7 +553,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.path(place, path)
             }
             E::Field(base, field)
-                if matches!(base.kind, E::Path(_) | E::Field(..))
+                if matches!(base.kind, E::Path(_) | E::Field(..) | E::Index(..))
                     && !self.check.expr_ty(place).is_ref()
                     && !self.check.expr_adjustments(base).iter().any(|adjustment| {
                         matches!(

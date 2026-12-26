@@ -6497,6 +6497,18 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         ]))
     }
 
+    fn place_contains_index(&self, place: &'tcx Expr<'tcx>) -> bool {
+        let mut current = place;
+        loop {
+            match current.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => current = inner,
+                E::Field(base, _) => current = base,
+                E::Index(..) => return true,
+                _ => return false,
+            }
+        }
+    }
+
     // Both plain and primitive compound assignments evaluate the RHS before
     // the place. Hold it across the loan call, then project from the same
     // single-element view used for a method receiver.
@@ -9438,7 +9450,28 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         && place.is_numeric()
                         && (place == operand || shift && operand.is_integral()))
                 {
-                    if matches!(x.kind, E::Path(_)) {
+                    // Overloaded assignment evaluates the receiver before the
+                    // operand, just like an explicit AddAssign::add_assign call.
+                    // Stabilize computed indices at that point; the witness
+                    // call itself then evaluates only the RHS before dispatch.
+                    let computed_place = self.place_contains_index(x);
+                    let mut setup = Vec::new();
+                    let stable = if computed_place {
+                        Some(
+                            self.stable_compound_place(
+                                x,
+                                &mut setup,
+                                CompoundReference::DirectMutableParameter,
+                            )
+                            .map_err(|_| "overloaded compound place")?,
+                        )
+                    } else {
+                        None
+                    };
+                    let old_place = stable.as_ref().map(|stable| {
+                        self.expr_substitutions.insert(x.hir_id, stable.clone())
+                    });
+                    let lowered = (|| {
                         if let Some(owner) = self.bound_trait(id, place) {
                             return self.call_operation(e, owner, id, &[x, y], false);
                         }
@@ -9447,19 +9480,26 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         {
                             return self.call_operation(e, owner, id, &[x, y], false);
                         }
+                        let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+                        if target.is_local() {
+                            return self.invoke_instantiated(self.call_key(target, types)?, &[x, y], None, Some(types), None);
+                        }
+                        if let Some(code) = self.external_mir_mut_call(target, types, e, &[x, y])? {
+                            return Ok(code);
+                        }
+                        Err("overloaded compound assignment".into())
+                    })();
+                    if let Some(old) = old_place.flatten() {
+                        self.expr_substitutions.insert(x.hir_id, old);
+                    } else if stable.is_some() {
+                        self.expr_substitutions.remove(&x.hir_id);
                     }
-                    // Overloaded assignment evaluates the receiver before the
-                    // operand, just like an explicit AddAssign::add_assign call.
-                    let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
-                    if target.is_local() {
-                        return self.invoke_instantiated(self.call_key(target, types)?, &[x, y], None, Some(types), None);
+                    let call = lowered?;
+                    if computed_place {
+                        setup.push(call);
+                        return Ok(block(&setup));
                     }
-                    if matches!(x.kind, E::Path(_))
-                        && let Some(code) = self.external_mir_mut_call(target, types, e, &[x, y])?
-                    {
-                        return Ok(code);
-                    }
-                    return Err("overloaded compound assignment".into());
+                    return Ok(call);
                 }
                 if wide_int(place) {
                     if !matches!(x.kind, E::Path(_) | E::Field(..)) {
