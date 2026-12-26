@@ -1092,8 +1092,54 @@ fn hdr_readers() {
     println!("}}");
 }
 
+fn png_xmp_metadata() {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+
+    println!("test \"png xmp utf8 metadata\" {{");
+    for (case, input) in [
+        b"<x:xmpmeta/>".as_slice(),
+        "héllo🙂".as_bytes(),
+        &[0xff],
+        &[b'a', 0xe1, 0x80],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (writer, blood_writer) = tape(&[], u32::MAX);
+        let mut encoder = PngEncoder::new_with_quality(
+            writer,
+            CompressionType::Fast,
+            FilterType::Adaptive,
+        );
+        let result = encoder.set_xmp_metadata(input.to_vec());
+        println!("    let xmp{case}: Vec<u8> = {input:?}");
+        println!("    let encoder{case} = codecs__png__PngEncoder_W__new_with_quality<WitnessTape>({blood_writer}, CompressionType.Fast, FilterType_2.Adaptive)");
+        match result {
+            Ok(()) => {
+                let text = std::str::from_utf8(input).expect("valid xmp");
+                println!("    assert match (try codecs__png__PngEncoder_W__set_xmp_metadata<WitnessTape>(mut encoder{case}, xmp{case})) {{");
+                println!("        .Ok(_) => match encoder{case}.xmp_metadata {{ .Some(text) => text == {text:?}, .None => false }},");
+                println!("        .Err(_) => false");
+                println!("    }}");
+            }
+            Err(error) => {
+                let image::error::UnsupportedErrorKind::GenericFeature(message) = &error.kind() else {
+                    panic!("unexpected xmp error kind")
+                };
+                println!("    assert match (try codecs__png__PngEncoder_W__set_xmp_metadata<WitnessTape>(mut encoder{case}, xmp{case})) {{");
+                println!("        .Err(e) => match e.value.kind {{ .GenericFeature {{ field0: message }} => message == {message:?}, _ => false }},");
+                println!("        .Ok(_) => false");
+                println!("    }}");
+            }
+        }
+    }
+    println!("}}\n");
+}
+
 pub fn image() {
     println!("{IMAGE}");
+    png_xmp_metadata();
     hdr_readers();
     println!("test \"image chunk swizzles and color conversion\" {{");
     // `reverse_encoding_in_output` is private: the goldens use its two calls.

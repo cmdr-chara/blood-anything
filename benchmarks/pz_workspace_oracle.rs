@@ -2020,21 +2020,30 @@ fn texture_regions() -> String {
 }
 
 #[cfg(unix)]
-fn save_paths() -> (String, String) {
+fn save_paths() -> (String, String, String) {
     use pz_lua_api::global_objects_save::file_name;
     use pz_world::save::chunk_file::chunk_path;
     use std::os::unix::ffi::OsStrExt;
 
     let mut chunks = String::from("namespace ba_pz_world\ntest \"chunk paths\" {\n");
     let mut objects = String::from("namespace ba_pz_lua_api\ntest \"object paths\" {\n");
+    let mut controllers = String::from("namespace ba_pz_input\ntest \"controller paths\" {\n");
+    let slots = [".None"; 16].join(", ");
     let cases: &[(&[u8], i32, i32, &str)] = &[
         (b"", 0, -1, ""),
         (b"/", i32::MIN, i32::MAX, "abc"),
         (b"./save//", -17, -8, "cat/猫"),
         (b"\xff/\x80", 1, 2, "x/y"),
+        (b"relative", 1, -2, "/absolute"),
     ];
     for (i, &(bytes, x, y, name)) in cases.iter().enumerate() {
         let dir = Path::new(std::ffi::OsStr::from_bytes(bytes));
+        // config_path is private. Use the same two Rust Path joins as a reference.
+        let expected = dir.join("joypads").join(format!("{name}.config"));
+        writeln!(controllers, "    let manager{i} = JoypadManager {{ joypads: [.None, .None, .None, .None], by_controller: [{slots}], list: [], active_guids: Set.new(), cache_dir: Ext_std__path__PathBuf {{ encoded: {bytes:?} }} }}").unwrap();
+        writeln!(controllers, "    let path{i} = controller__JoypadManager_config_path(manager{i}, {name:?})").unwrap();
+        writeln!(controllers, "    let expected{i}: Vec<u8> = {:?}", expected.as_os_str().as_bytes()).unwrap();
+        writeln!(controllers, "    assert path{i}.encoded == expected{i}").unwrap();
         for (test, call, result) in [
             (&mut chunks, format!("chunk_path(dir{i}, {x}, {y})"), chunk_path(dir, x, y)),
             (&mut objects, format!("file_name(dir{i}, {name:?})"), file_name(dir, name)),
@@ -2048,7 +2057,70 @@ fn save_paths() -> (String, String) {
             }
         }
     }
-    (chunks + "}\n", objects + "}\n")
+    (chunks + "}\n", objects + "}\n", controllers + "}\n")
+}
+
+fn virtual_context() -> String {
+    use pz_characters::character::context::SimContext;
+
+    struct Context(f64);
+    impl SimContext for Context {
+        fn world_age_hours(&self) -> f64 { self.0 }
+        fn is_listener_in_range(&self, x: f32, y: f32, range: f32) -> bool {
+            x - y < range
+        }
+        fn rand_next_range(&self, min: i32, max: i32) -> i32 { max - min }
+        fn rand_next(&self, max: i32) -> i32 { max - 1 }
+    }
+    let mut tests = String::from("namespace ba_pz_characters\ntest \"bound simulation methods\" {\n");
+    for bits in [0, (-0.0f64).to_bits(), 0x7ff8000012345678, 12.5f64.to_bits()] {
+        let ctx: &dyn SimContext = &Context(f64::from_bits(bits));
+        writeln!(tests, "    assert ba_pz_lua_api.bind_character_sim__CallContext_world_age_hours(|| f64.from_bits({bits}u64)).to_bits() == {}u64", ctx.world_age_hours().to_bits()).unwrap();
+    }
+    let ctx: &dyn SimContext = &Context(0.0);
+    for (x, y, range) in [(3.0, 1.0, 2.0), (-1.0, 3.0, 1.0), (1.0, 3.0, -3.0)] {
+        writeln!(tests, "    assert ba_pz_lua_api.bind_character_sim__CallContext_is_listener_in_range(|x, y, r| x - y < r, {x:?}, {y:?}, {range:?}) == {}", ctx.is_listener_in_range(x, y, range)).unwrap();
+    }
+    for (lo, hi) in [(-10, 1), (5, 13)] {
+        writeln!(tests, "    assert ba_pz_lua_api.bind_character_sim__CallContext_rand_next_range(|lo, hi| hi - lo, {lo}, {hi}) == {}", ctx.rand_next_range(lo, hi)).unwrap();
+        writeln!(tests, "    assert next_bool<u32>(|n| n - 1, {hi}) == {}", ctx.rand_next(hi) == 0).unwrap();
+    }
+    let samples = [5, 2, -7];
+    let selected = samples[ctx.rand_next(samples.len() as i32) as usize];
+    writeln!(tests, "    let values = Vec<i32>.new()").unwrap();
+    writeln!(tests, "    assert pick_random<i32, u64>(values[..], |n| 1 / n).is_none()").unwrap();
+    for value in samples {
+        writeln!(tests, "    values.push({value})").unwrap();
+    }
+    writeln!(tests, "    assert pick_random<i32, u64>(values[..], |n| n - 1).unwrap_or(0) == {selected}").unwrap();
+    for time in [0.0f32, 11.999, 12.0, 23.75, -0.25] {
+        let seconds = ((time * 3600.0) as f64).floor();
+        let hour = (seconds / 3600.0).floor() as i32;
+        writeln!(tests, "    assert character__animal__CtxClock_____hour(|| {time:?}f32) == {hour}").unwrap();
+    }
+    tests + "}\n"
+}
+
+fn dynamic_random() -> String {
+    use pz_lua_api::item_picker::loot_zombie_intensity;
+
+    let mut tests = String::from("namespace ba_pz_lua_api\ntest \"loot intensity callback order\" {\n");
+    for (i, (intensity, disabled, draw)) in [
+        (0, false, 0), (0, false, 1), (1, false, 299), (127, false, 5),
+        (255, false, 10), (255, false, 11), (255, true, 299),
+    ].into_iter().enumerate() {
+        let mut calls = Vec::new();
+        let result = loot_zombie_intensity(intensity, disabled, &mut |bound| {
+            calls.push(bound);
+            draw
+        });
+        assert_eq!(calls.len(), 1);
+        writeln!(tests, "    let calls{i} = 0i32").unwrap();
+        writeln!(tests, "    let result{i} = loot_zombie_intensity({intensity}u8, {disabled}, |bound| {{ assert bound == {}; calls{i} += 1; {draw} }})", calls[0]).unwrap();
+        writeln!(tests, "    assert result{i}.to_bits() == {}u32", result.to_bits()).unwrap();
+        writeln!(tests, "    assert calls{i} == {}", calls.len()).unwrap();
+    }
+    tests + "}\n"
 }
 
 fn static_states() -> String {
@@ -2071,7 +2143,10 @@ fn static_states() -> String {
         writeln!(tests, "    assert sync{i}.in_idle == {}", flags.in_idle).unwrap();
     }
     let zombie = zombie::idle::<u32>();
+    // The workspace exports zombie::idle as idle in ba_pz_characters.
     writeln!(tests, "    let z = idle<u32>()").unwrap();
+    writeln!(tests, "    assert z.slot == idle<i64>().slot").unwrap();
+    writeln!(tests, "    assert z.slot != state0.slot").unwrap();
     writeln!(tests, "    assert character__states__zombie__ZombieIdleState_id<u32>(z.value).field0 == {:?}", zombie.id().0).unwrap();
     tests + "}\n"
 }
@@ -2081,10 +2156,13 @@ fn main() -> std::io::Result<()> {
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    std::fs::write(output.join("virtual_test.blood"), virtual_context())?;
+    std::fs::write(output.join("random_test.blood"), dynamic_random())?;
     std::fs::write(output.join("static_states_test.blood"), static_states())?;
     #[cfg(unix)]
     {
-        let (chunks, objects) = save_paths();
+        let (chunks, objects, controllers) = save_paths();
+        std::fs::write(output.join("controllers_test.blood"), controllers)?;
         std::fs::write(output.join("chunks_test.blood"), chunks)?;
         std::fs::write(output.join("objects_test.blood"), objects)?;
     }

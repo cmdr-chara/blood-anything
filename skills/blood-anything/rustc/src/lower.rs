@@ -3480,8 +3480,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 // Option prints through its structure: Some(x) or None.
                 self.fmt_debug_push_typed(buf, ty, value, lines)
             }
+            ty::Adt(..) if debug && result_parts(self.tcx, ty).is_some() => {
+                self.fmt_debug_push_typed(buf, ty, value, lines)
+            }
             ty::Tuple(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
+            ty::Slice(_) | ty::Array(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Adt(..) if debug => {
+                if self.fmt_debug_sequence_element(ty).is_some() {
+                    return self.fmt_debug_push_typed(buf, ty, value, lines);
+                }
                 // Use the bound value: invoking Debug on the original
                 // expression would evaluate a constructor a second time.
                 let text = if Self::fmt_repeatable(arg) {
@@ -3699,6 +3706,55 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn fmt_debug_sequence_element(&self, ty: ty::Ty<'tcx>) -> Option<ty::Ty<'tcx>> {
+        match ty.kind() {
+            ty::Slice(element) | ty::Array(element, _) => Some(*element),
+            ty::Adt(def, args)
+                if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    && self.program.types.global_allocator(args) =>
+            {
+                Some(args.type_at(0))
+            }
+            _ => None,
+        }
+    }
+
+    // Sequence Debug is a read-only scan. Blood has no borrowed element
+    // iterator for every representable element type, so clone each structural
+    // element out of the immutable sequence. That copy is unobservable for the
+    // same data types admitted by cloneable_data; handwritten Clone stays out.
+    fn fmt_debug_push_sequence(
+        &mut self,
+        buf: &str,
+        element: ty::Ty<'tcx>,
+        value: String,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        if !element.is_freeze(self.tcx, env)
+            || !self.program.types.cloneable_data(element)
+            || self.handwritten_clone(element)
+        {
+            return Err("fmt debug sequence element".into());
+        }
+        let at = self.unique_local("baFmtSeqAt".into());
+        let mut inner = Vec::new();
+        self.fmt_debug_push_typed(buf, element, format!("{value}[{at}].clone()"), &mut inner)?;
+        lines.push(format!(
+            "{{ let {at}: u64 = 0u64
+{buf}.push(\"[\")
+while {at} < {value}.len() {{
+if {at} != 0u64 {{ {buf}.push(\", \") }}
+{}
+{at} = {at} + 1u64
+}}
+{buf}.push(\"]\")
+}}",
+            inner.join("\n")
+        ));
+        Ok(())
+    }
+
     // Emit the Debug text of one value into the buffer. Integers and bool
     // are their Display text byte for byte; local types forward to their
     // translated Debug implementation. Strings, chars and floats escape or
@@ -3713,6 +3769,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // type is the concrete one, whose implementation the dynamic
         // dispatch selects anyway.
         let ty = self.check.expr_ty(arg).peel_refs();
+        if let Some(element) = self.fmt_debug_sequence_element(ty) {
+            let text = self.expr(arg)?;
+            let value = if Self::fmt_repeatable(arg) {
+                text
+            } else {
+                let bind = self.unique_local(format!("baFmtSeq{}", arg.hir_id.local_id.as_u32()));
+                lines.push(format!("let {bind} = {text}"));
+                bind
+            };
+            return self.fmt_debug_push_sequence(buf, element, value, lines);
+        }
         // Option and tuple values destructure into runtime bindings, so the
         // recursion below is type-driven; the other cases lower the operand
         // expression once and recurse the same way.
@@ -3727,6 +3794,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             let body = inner.join("; ");
             lines.push(format!(
                 "{{ match {text} {{ .Some({bind}) => {{ {buf}.push(\"Some(\"); {body}; {buf}.push(\")\") }}, .None => {{ {buf}.push(\"None\") }} }} }}"
+            ));
+            return Ok(());
+        }
+        if let Some((ok_ty, err_ty)) = result_parts(self.tcx, ty) {
+            let text = self.expr(arg)?;
+            let ok_bind = self.unique_local(format!("baFmtResOk{}", arg.hir_id.local_id.as_u32()));
+            let err_bind = self.unique_local(format!("baFmtResErr{}", arg.hir_id.local_id.as_u32()));
+            let mut ok_lines = Vec::new();
+            let mut err_lines = Vec::new();
+            self.fmt_debug_push_typed(buf, ok_ty, ok_bind.clone(), &mut ok_lines)?;
+            self.fmt_debug_push_typed(buf, err_ty, err_bind.clone(), &mut err_lines)?;
+            let ok_body = ok_lines.join("; ");
+            let err_body = err_lines.join("; ");
+            lines.push(format!(
+                "{{ match {text} {{ .Ok({ok_bind}) => {{ {buf}.push(\"Ok(\"); {ok_body}; {buf}.push(\")\") }}, .Err({err_bind}) => {{ {buf}.push(\"Err(\"); {err_body}; {buf}.push(\")\") }} }} }}"
             ));
             return Ok(());
         }
@@ -3817,6 +3899,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     ) -> Result<(), String> {
         // Debug for every reference type forwards to its referent.
         let ty = ty.peel_refs();
+        if let Some(element) = self.fmt_debug_sequence_element(ty) {
+            return self.fmt_debug_push_sequence(buf, element, value, lines);
+        }
         if ty.is_bool() {
             lines.push(format!(
                 "if {value} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }}"
@@ -3865,7 +3950,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 ));
                 return Ok(());
             }
-            ty::Tuple(elements) if !elements.is_empty() => {
+            ty::Adt(..) if result_parts(self.tcx, ty).is_some() => {
+                let (ok_ty, err_ty) = result_parts(self.tcx, ty).expect("result parts");
+                let ok_bind = self.unique_local(format!("baFmtResOkN{}", lines.len()));
+                let err_bind = self.unique_local(format!("baFmtResErrN{}", lines.len()));
+                let mut ok_lines = Vec::new();
+                let mut err_lines = Vec::new();
+                self.fmt_debug_push_typed(buf, ok_ty, ok_bind.clone(), &mut ok_lines)?;
+                self.fmt_debug_push_typed(buf, err_ty, err_bind.clone(), &mut err_lines)?;
+                let ok_body = ok_lines.join("; ");
+                let err_body = err_lines.join("; ");
+                lines.push(format!(
+                    "{{ match {value} {{ .Ok({ok_bind}) => {{ {buf}.push(\"Ok(\"); {ok_body}; {buf}.push(\")\") }}, .Err({err_bind}) => {{ {buf}.push(\"Err(\"); {err_body}; {buf}.push(\")\") }} }} }}"
+                ));
+                return Ok(());
+            }
+            ty::Tuple(elements) => {
+                if elements.is_empty() {
+                    lines.push(format!("{buf}.push(\"()\")"));
+                    return Ok(());
+                }
                 let names: Vec<String> = (0..elements.len())
                     .map(|index| self.unique_local(format!("baFmtTupN{index}_{}", lines.len())))
                     .collect();
@@ -5365,6 +5469,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Err("non-scalar tuple binding".into());
         }
         match pat.kind {
+            PatKind::Tuple([], rest) if rest.as_opt_usize().is_none() => Ok("()".into()),
             PatKind::Tuple([field], rest) if rest.as_opt_usize().is_none() => Ok(format!(
                 "BaTuple1 {{ field0: {} }}",
                 self.tuple_binding(field)?
@@ -8531,6 +8636,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 E::Block(..)
                     | E::If(..)
                     | E::Match(..)
+                    | E::Index(..)
+                    | E::Path(..)
                     | E::Cast(..)
                     | E::Unary(UnOp::Deref, ..)
                     | E::DropTemps(..)
@@ -9161,7 +9268,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let operand = self.check.expr_ty(y);
                 let op = op.node.as_str();
                 let shift = matches!(op, "<<=" | ">>=");
+                // The standard forwarding impl delegates to the primitive
+                // operation. A plain local has no receiver evaluation effects.
+                // Computed places still need the trait's receiver-first order.
+                let reference_forward = matches!(x.kind, E::Path(_))
+                    && place.is_numeric()
+                    && matches!(operand.kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == place)
+                    && self.check.type_dependent_def_id(e.hir_id).is_some_and(|id| {
+                        let (target, _) = self.resolved(id, self.check.node_args(e.hir_id));
+                        let Some(imp) = self.tcx.impl_of_assoc(target) else {
+                            return false;
+                        };
+                        let args = self.tcx.impl_trait_ref(imp)
+                            .instantiate_identity().skip_normalization().args;
+                        matches!(self.tcx.crate_name(target.krate).as_str(), "core" | "std")
+                            && args.len() == 2
+                            && args.type_at(0) == place
+                            && matches!(args.type_at(1).kind(),
+                                ty::Ref(_, inner, hir::Mutability::Not) if *inner == place)
+                    });
                 if let Some(id) = self.check.type_dependent_def_id(e.hir_id)
+                    && !reference_forward
                     && !(self.key.args.is_some()
                         && matches!(x.kind, E::Path(_))
                         && place.is_numeric()
@@ -9193,6 +9320,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         self.wide_shift_ordered(x, current, count, &op[..2], true)?
                     } else if matches!(op, "&=" | "|=" | "^=") {
                         self.wide_bitwise_assign(x, y, &op[..1])?
+                    } else if matches!(op, "+=" | "-=" | "*=")
+                        && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
+                    {
+                        let overflow = if self.tcx.sess.overflow_checks() {
+                            wide::Overflow::Trap
+                        } else {
+                            wide::Overflow::Wrap
+                        };
+                        self.wide_arithmetic(x, y, &op[..1], overflow, true)?
+                    } else if matches!(op, "/=" | "%=")
+                        && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
+                    {
+                        self.wide_unsigned_divrem(x, y, &op[..1], true)?
                     } else {
                         return Err("compound 128-bit assignment".into());
                     };
@@ -9785,6 +9925,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     self.ty(ty.peel_refs())?
                 ))
             }
+            // A cast with the same source and target type is a no-op in Rust;
+            // preserving the operand also preserves its single evaluation.
+            E::Cast(x, _) if self.check.expr_ty(x) == ty => self.expr(x),
             E::Cast(x, _) if ty.is_integral() && self.check.expr_ty(x).is_enum() => {
                 self.enum_cast(x, ty)
             }

@@ -3046,12 +3046,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])));
     }
 
+    fn bound_callback(&mut self, index: usize, args: &'tcx [Expr<'tcx>]) -> Code {
+        let callback = &self.program.functions[&self.key].params[index].0;
+        let operands = args.iter().map(|arg| self.expr(arg)).collect::<Result<Vec<_>, _>>()?;
+        Ok(format!("{callback}({})", operands.join(", ")))
+    }
+
     pub(super) fn call(
         &mut self,
         e: &'tcx Expr<'tcx>,
         fun: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let Some(&index) = self.program.functions[&self.key].virtual_calls.get(&e.hir_id) {
+            return self.bound_callback(index, args);
+        }
         if let E::Path(ref path) = fun.kind
             && let Res::Local(key) = self.check.qpath_res(path, fun.hir_id)
             && let Some(&closure) = self.local_closures.get(&key)
@@ -4175,6 +4184,120 @@ impl<'tcx> Lower<'_, 'tcx> {
                 found,
             ]));
         }
+        if let [bytes] = args
+            && !id.is_local()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "core::str::from_utf8" | "std::str::from_utf8"
+            )
+            && let Some((payload, error)) = result_parts(tcx, self.check.expr_ty(e))
+            && payload.peel_refs().is_str()
+        {
+            let input_ty = self.check.expr_ty(bytes).peel_refs();
+            if !matches!(input_ty.kind(), ty::Slice(element) if *element == tcx.types.u8) {
+                return Err("utf8 input".into());
+            }
+            let result_ty = self.ty(self.check.expr_ty(e))?;
+            let error_ty = self.ty(error)?;
+            self.helper("baUtf8ErrorInfo");
+            let suffix = e.hir_id.local_id.as_u32();
+            let input = self.unique_local(format!("baUtf8Input{suffix}"));
+            let info = self.unique_local(format!("baUtf8Info{suffix}"));
+            let error_len = self.unique_local(format!("baUtf8ErrorLen{suffix}"));
+            self.std_results.insert(e.hir_id);
+            return Ok(block(&[
+                format!("let {input}: [u8] = {}", self.expr(bytes)?),
+                format!(
+                    "match (try std.text.from_utf8_slice({input})) {{ .Ok(baUtf8Text) => {result_ty}.Ok(baUtf8Text), .Err(_) => {{ let {info} = baUtf8ErrorInfo({input}); if {info}[0] == 0 {{ assert false }}; let {error_len}: Option<u8> = if {info}[2] == 255 {{ Option<u8>.None }} else {{ Option<u8>.Some(({info}[2]).to_u8()) }}; {result_ty}.Err({error_ty} {{ valid_up_to: {info}[1], error_len: {error_len} }}) }} }}"
+                ),
+            ]));
+        }
+        if let [bytes] = args
+            && !id.is_local()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "alloc::string::String::from_utf8" | "std::string::String::from_utf8"
+            )
+            && let Some((payload, error)) = result_parts(tcx, self.check.expr_ty(e))
+            && payload
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+        {
+            let ty::Adt(vec_def, vec_args) = self.check.expr_ty(bytes).kind() else {
+                return Err("owned utf8 input".into());
+            };
+            if !tcx.is_diagnostic_item(rustc_span::sym::Vec, vec_def.did())
+                || vec_args.type_at(0) != tcx.types.u8
+                || !self.program.types.global_allocator(vec_args)
+            {
+                return Err("owned utf8 input".into());
+            }
+            let result_ty = self.ty(self.check.expr_ty(e))?;
+            let error_ty = self.ty(error)?;
+            let ty::Adt(error_def, error_args) = error.kind() else {
+                return Err("owned utf8 error".into());
+            };
+            let variant = error_def.non_enum_variant();
+            let Some(utf8_error_field) = variant
+                .fields
+                .iter()
+                .find(|field| tcx.item_name(field.did).as_str() == "error")
+            else {
+                return Err("owned utf8 error".into());
+            };
+            let Some(bytes_field) = variant
+                .fields
+                .iter()
+                .find(|field| tcx.item_name(field.did).as_str() == "bytes")
+            else {
+                return Err("owned utf8 error".into());
+            };
+            let bytes_field_ty = bytes_field.ty(tcx, error_args).skip_normalization();
+            if !matches!(bytes_field_ty.kind(), ty::Adt(def, args)
+                if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    && args.type_at(0) == tcx.types.u8
+                    && self.program.types.global_allocator(args))
+            {
+                return Err("owned utf8 error bytes".into());
+            }
+            let utf8_error_ty = self.ty(utf8_error_field.ty(tcx, error_args).skip_normalization())?;
+            self.helper("baUtf8ErrorInfo");
+            let suffix = e.hir_id.local_id.as_u32();
+            let input = self.unique_local(format!("baOwnedUtf8Input{suffix}"));
+            let info = self.unique_local(format!("baOwnedUtf8Info{suffix}"));
+            let error_len = self.unique_local(format!("baOwnedUtf8ErrorLen{suffix}"));
+            let utf8_error = self.unique_local(format!("baOwnedUtf8Error{suffix}"));
+            self.std_results.insert(e.hir_id);
+            return Ok(block(&[
+                format!("let {input}: Vec<u8> = {}", self.expr(bytes)?),
+                format!(
+                    "match (try std.text.from_utf8_slice({input}[..])) {{ .Ok(baUtf8Text) => {result_ty}.Ok(baUtf8Text), .Err(_) => {{ let {info} = baUtf8ErrorInfo({input}[..]); if {info}[0] == 0 {{ assert false }}; let {error_len}: Option<u8> = if {info}[2] == 255 {{ Option<u8>.None }} else {{ Option<u8>.Some(({info}[2]).to_u8()) }}; let {utf8_error} = {utf8_error_ty} {{ valid_up_to: {info}[1], error_len: {error_len} }}; {result_ty}.Err({error_ty} {{ bytes: {input}, error: {utf8_error} }}) }} }}"
+                ),
+            ]));
+        }
+        if let [count] = args
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "std::string::String::with_capacity" | "alloc::string::String::with_capacity"
+            )
+            && matches!(self.check.expr_ty(e).kind(), ty::Adt(def, _)
+                if tcx.is_lang_item(def.did(), LangItem::String))
+        {
+            // Text capacity is not part of Blood's string representation and
+            // capacity() is not translated. Evaluate the request exactly once;
+            // the observable contents start empty.
+            let suffix = e.hir_id.local_id.as_u32();
+            let capacity = self.unique_local(format!("baStringCapacity{suffix}"));
+            // RawVec rejects byte requests above isize::MAX before allocation.
+            let max = (1u64 << (tcx.data_layout.pointer_size().bits() - 1)) - 1;
+            return Ok(block(&[
+                format!("let {capacity}: u64 = {}", self.expr(count)?),
+                format!("assert {capacity} <= {max}u64"),
+                "\"\"".into(),
+            ]));
+        }
         if let [count] = args
             && !id.is_local()
             && tcx.crate_name(id.krate).as_str() == "alloc"
@@ -4985,6 +5108,41 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!("let {local}: BaIoErrorKind = {kind}"),
             format!("BaIoError {{ kind: {local}, message: baIoErrorKindMessage({local}) }}"),
         ])
+    }
+
+    // std::str::from_utf8(bytes) collapses to an Option in positions where
+    // the error payload is either dropped or proven unread. The malformed
+    // case is still observable as failure, unlike the replacement text of
+    // from_utf8_lossy.
+    fn utf8_text(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let E::Call(fun, [bytes]) = call.kind else {
+            return Ok(None);
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return Ok(None);
+        };
+        if id.is_local()
+            || !matches!(
+                self.tcx.def_path_str(id).as_str(),
+                "core::str::from_utf8" | "std::str::from_utf8"
+            )
+        {
+            return Ok(None);
+        }
+        let Some((payload, _)) = result_parts(self.tcx, self.check.expr_ty(call)) else {
+            return Ok(None);
+        };
+        if !payload.peel_refs().is_str() {
+            return Ok(None);
+        }
+        let input = self.check.expr_ty(bytes).peel_refs();
+        if !matches!(input.kind(), ty::Slice(element) if *element == self.tcx.types.u8) {
+            return Ok(None);
+        }
+        let input = self.expr(bytes)?;
+        Ok(Some(format!(
+            "match (try std.text.from_utf8_slice({input})) {{ .Ok(baUtf8Text) => Option<str>.Some(baUtf8Text), .Err(_) => Option<str>.None }}"
+        )))
     }
 
     // u64::from_str_radix(text, radix) and kin collapse to the same Option
@@ -6669,7 +6827,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             (some, self.copy_option_place(arg, body))
         } else {
-            let body = self.closure(arg, &[&payload], &mut lines)?;
+            // A constructor retains its input. Borrowed fields require a
+            // lifetime proof before the result can be stored by the caller.
+            let body = if !self.program.types.borrowed(ty)
+                && !self.program.types.borrowed(output)
+                && let Some(body) = self.constructor_callback(arg, &payload)?
+            {
+                body
+            } else {
+                self.closure(arg, &[&payload], &mut lines)?
+            };
             match name {
                 "filter" => (
                     if affine {
@@ -7058,7 +7225,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         // fail channel. The conversion still runs only on the failure path,
         // so the shapes coincide exactly when the conversion never reads the
         // unobservable parse error payload.
-        if let Some(parsed) = self.parse_number(receiver)?.or(self.parse_radix(receiver)?) {
+        if let Some(parsed) = self
+            .parse_number(receiver)?
+            .or(self.parse_radix(receiver)?)
+            .or(self.utf8_text(receiver)?)
+        {
             if let ty::FnDef(..) = *self.check.expr_ty(conversion).kind() {
                 return Err("map_err parse fn-path payload".into());
             }
@@ -7356,6 +7527,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        let function = &self.program.functions[&self.key];
+        if let Some(&index) = function.virtual_calls.get(&e.hir_id) {
+            return self.bound_callback(index, args);
+        }
         if self
             .check
             .type_dependent_def_id(e.hir_id)
@@ -8816,6 +8991,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(integer) = self.integer_impl(id) {
             return self.integer(e, integer, id, receiver, args);
         }
+        if wide_int(ty) && tcx.trait_of_assoc(id).is_some() {
+            return Err("wide integer trait method".into());
+        }
         if matches!(name, "min" | "max" | "cmp")
             && let [right] = args
             && tcx
@@ -9010,7 +9188,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("not a Result".into());
                 };
                 let expect_message = name == "expect" && !matches!(args[0].kind, E::Lit(_));
-                if !expect_message && let Some(parsed) = self.parse_number(receiver)? {
+                if !expect_message
+                    && let Some(parsed) = self
+                        .parse_number(receiver)?
+                        .or(self.parse_radix(receiver)?)
+                        .or(self.utf8_text(receiver)?)
+                {
                     return self.unwrap_option(payload, &parsed);
                 }
                 let captured = self.capture_result(receiver)?;
@@ -9114,7 +9297,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "unwrap_or"
             && let [default] = args
             && result_parts(tcx, ty).is_some()
-            && let Some(parsed) = self.parse_number(receiver)?.or(self.parse_radix(receiver)?)
+            && let Some(parsed) = self
+                .parse_number(receiver)?
+                .or(self.parse_radix(receiver)?)
+                .or(self.utf8_text(receiver)?)
         {
             return Ok(format!("({parsed}).unwrap_or({})", self.expr(default)?));
         }

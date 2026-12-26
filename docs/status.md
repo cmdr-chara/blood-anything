@@ -19,9 +19,9 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 12,338 checked bodies out of 29,796 (41.41%) across 49 libraries and one binary. The remaining 17,458 bodies have TODOs. The checked subset includes 1,086 of 1,560 bodies in `pz-core` (69.62%) and 656 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 12,434 checked bodies out of 29,796 (41.73%) across 49 libraries and one binary. The remaining 17,362 bodies have TODOs. The checked subset includes 1,087 of 1,560 bodies in `pz-core` (69.68%) and 660 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
-The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 255 native Blood tests passed. The fixtures contain 3,717 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
+The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 258 native Blood tests passed. The fixtures contain 3,812 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
 
 ~~~sh
 git clone https://github.com/H4ZM47/pz-rs.git ../pz-rs
@@ -39,7 +39,7 @@ For optional fields with a projected payload, the host supplies `Option<ChildVie
 
 ### Shared allocations and serialization in pz-rs
 
-The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generates 136 of the native tests for the linked package. Cases include parser searches, bitwise float packet round trips, inventory item methods and the state returned by `SpriteModel::set`. Four network tests compare each returned writer and its receiver byte for byte after chained writes and check the final access-denied packet. Eight exercise `TableRef` length and emptiness, including the fallible getters during a write. Another 30 cover chat, Java maps, global objects and retired table values. It checks 48 pairs of table handles against `TableRef::ptr_eq` with no borrow, a reader or a writer. Rust owns the tables and assigns one token per allocation. Two more getters use snapshots after changes through aliases (seven preset limits and four frame indices). The three serialization tests compare 15 byte buffers, including supplementary Unicode characters. The table map and garbage collector remain in Rust.
+The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generates 144 of the native tests for the linked package. Cases include parser searches, bitwise float packet round trips, inventory item methods and the state returned by `SpriteModel::set`. Four network tests compare each returned writer and its receiver byte for byte after chained writes and check the final access-denied packet. Eight exercise `TableRef` length and emptiness, including the fallible getters during a write. Another 30 cover chat, Java maps, global objects and retired table values. It checks 48 pairs of table handles against `TableRef::ptr_eq` with no borrow, a reader or a writer. Rust owns the tables and assigns one token per allocation. Two more getters use snapshots after changes through aliases (seven preset limits and four frame indices). The three serialization tests compare 15 byte buffers, including supplementary Unicode characters. The table map and garbage collector remain in Rust.
 
 Run from the repository root after translating the workspace above. The Rust oracle builds `pz-engine` and needs the native build dependencies of pz-rs.
 
@@ -55,6 +55,8 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+pz-anim = { path = "$pz_crates/pz-anim" }
+pz-model = { path = "$pz_crates/pz-model" }
 pz-bullet = { path = "$pz_crates/pz-bullet" }
 pz-characters = { path = "$pz_crates/pz-characters" }
 pz-core = { path = "$pz_crates/pz-core" }
@@ -73,7 +75,7 @@ pz-world = { path = "$pz_crates/pz-world" }
 pz-world-render = { path = "$pz_crates/pz-world-render" }
 EOF
 cargo +nightly-2026-10-01 run --manifest-path "$oracle_dir/Cargo.toml" -- pz-port
-(cd pz-port && blood check --json --all-errors && BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --db "$oracle_dir/native.db")
+(cd pz-port && blood check --json --all-errors --db "$oracle_dir/check.db" && BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --db "$oracle_dir/native.db")
 ~~~
 
 For a checked getter, supply a fresh snapshot from Rust for each call. A collection length can use `Option<u64>` with `.Some(0u64)` for an empty collection and `.None` for a conflicting borrow. Infallible getters trap on a conflict. The fallible table getters return `TableAccessError.Borrowed`. Separate fields have independent borrow states, so a write to the chat messages can coexist with a read of the chat settings.
@@ -99,25 +101,25 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 60.76% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in one library, `libm`.** It left 2,626 bodies (39.24%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 61.43% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in one library, `libm`.** It left 2,581 bodies (38.57%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,072 native Blood tests with Clang 19. The separate fixtures passed 60 iterator tests, 41 tuple-image tests and six image buffer tests. Both iterator overflow cases and the image buffer overflow trapped as expected.
+All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,081 native Blood tests with Clang 19. The separate fixtures passed 60 iterator tests, 41 tuple-image tests and six image buffer tests. Both iterator overflow cases and the image buffer overflow trapped as expected.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 858 | 479 | 64.17% | 437 |
-| imageproc | 504 | 210 | 294 | 41.67% | 90 |
+| Rust | 1,337 | 883 | 454 | 66.04% | 438 |
+| imageproc | 504 | 212 | 292 | 42.06% | 90 |
 | itertools | 914 | 448 | 466 | 49.02% | 51 |
 | itoa | 26 | 6 | 20 | 23.08% | 1 |
 | ryu | 40 | 28 | 12 | 70.00% | 1 |
-| regex | 311 | 169 | 142 | 54.34% | 63 |
+| regex | 311 | 172 | 139 | 55.31% | 63 |
 | log | 81 | 57 | 24 | 70.37% | 22 |
-| json | 1,009 | 615 | 394 | 60.95% | 544 |
-| image | 1,441 | 646 | 795 | 44.83% | 221 |
+| json | 1,009 | 628 | 381 | 62.24% | 551 |
+| image | 1,441 | 648 | 793 | 44.97% | 222 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **4,066** | **2,626** | **60.76%** | **2,072** |
+| **Total** | **6,692** | **4,111** | **2,581** | **61.43%** | **2,081** |
 
-The ten translations took 26.20 seconds in sequence. The native test commands took 15.09 seconds with fresh databases. The regex byte replacement trait now requires both `no_expansion` and `replace_append`. The standalone `no_expansion` body for byte slices is available, but the driver cannot generate a complete trait implementation for them yet.
+The ten translations took 19.21 seconds in sequence. The native test commands took 20.56 seconds with fresh databases. The regex byte replacement trait now requires both `no_expansion` and `replace_append`. The standalone `no_expansion` body for byte slices is available, but the driver cannot generate a complete trait implementation for them yet.
 
 The JSON fixtures call 58 generic deserializer bodies with owned and borrowed maps. They compare the error text for unconsumed entries against Rust. The iterator fixtures compare predicate calls as well as the result of `find_or_first`.
 
@@ -277,6 +279,8 @@ name = "ba-generics"
 version = "0.1.0"
 edition = "2024"
 [dependencies]
+pz-anim = { path = "$pz_crates/pz-anim" }
+pz-model = { path = "$pz_crates/pz-model" }
 itoa = { path = "$PWD/../clones/itoa" }
 ryu = { path = "$PWD/../clones/ryu" }
 itertools = { path = "$PWD/../clones/itertools" }

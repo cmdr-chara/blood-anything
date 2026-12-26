@@ -1639,15 +1639,18 @@ pub fn forward(_: &Resource) -> i32 {
 """)
         out = self.root / "port"
         _, functions = self.translate(source, out)
-        for name in ("constant", "shadowed", "ignore_callback"):
+        for name in ("constant", "shadowed", "ignore_callback", "invoke"):
             self.assertIsNone(functions[name]["todo"], name)
-        for name in ("consumed", "read", "capture", "forward", "invoke"):
+        for name in ("consumed", "read", "capture", "forward"):
             self.assertTrue(functions[name]["todo"], name)
         (out / "unused_test.blood").write_text("""
 namespace baport
 test "opaque unused borrows" {
     assert constant(()) == 7
     assert ignore_callback((), 31) == 31
+    let count = 0i32
+    invoke(|n| { count += n })
+    assert count == 1
     assert shadowed((), 9) == 12
 }
 """)
@@ -4065,7 +4068,8 @@ pub fn order(n: i32) -> i32 {
     let x = ({ k += 2; i128::from })({ k *= 3; n }) as i32;
     if u128::try_from({ k += 1; x }).is_ok() { k } else { -k }
 }
-pub fn unsupported(a: u128, b: u128) -> u128 { a / b }
+pub fn quotient(a: u128, b: u128) -> u128 { a / b }
+pub fn unsupported(a: i128, b: i128) -> i128 { a / b }
 pub fn float(a: u128) -> f64 { a as f64 }
 """)
         port = self.root / "port"
@@ -4074,6 +4078,7 @@ pub fn float(a: u128) -> f64 { a as f64 }
         self.assertEqual(report["verified_samples"], 32)
         self.assertEqual(report["blocked"], 1)
         self.assertIn("128-bit", items["unsupported"]["todo"])
+        self.assertIsNone(items["quotient"]["todo"])
         self.assertIsNone(items["float"]["todo"])
         (port / "wide_test.blood").write_text("""namespace baport
 test "word order and signs" {
@@ -4090,6 +4095,7 @@ test "word order and signs" {
     assert too_high((0u64, 9223372036854775808u64))
     assert !too_high((ones, 9223372036854775807u64))
     assert narrow((255u64, 0u64)) == 255
+    assert quotient((0u64, 1u64), (2u64, 0u64)) == (9223372036854775808u64, 0u64)
     assert float((0u64, 0u64)).to_bits() == 0u64
     assert float((1u64, 0u64)).to_bits() == 4607182418800017408u64
     assert float((0u64, 1u64)).to_bits() == 4895412794951729152u64
@@ -4097,10 +4103,11 @@ test "word order and signs" {
 }
 test "low overflow" { let ignored = narrow((256u64, 0u64)) }
 test "high overflow" { let ignored = narrow((0u64, 1u64)) }
+test "zero divisor" { let ignored = quotient((1u64, 0u64), (0u64, 0u64)) }
 """)
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("passed=1 failed=2", result.stdout + result.stderr)
+        self.assertIn("passed=1 failed=3", result.stdout + result.stderr)
         self.assertIn("assertion_failed", result.stdout + result.stderr)
 
     def test_wide_unsigned_arithmetic(self):

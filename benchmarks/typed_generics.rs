@@ -2190,7 +2190,8 @@ fn check_row(name: &str, args: &str, expected: &[i32], pivot: Option<usize>) {
 
 fn wide_fibonacci() {
     use the_algorithms_rust::dynamic_programming::{
-        classical_fibonacci, fibonacci, logarithmic_fibonacci, recursive_fibonacci,
+        classical_fibonacci, fibonacci, logarithmic_fibonacci, matrix_fibonacci,
+        recursive_fibonacci,
     };
     for n in 0..=186 {
         if n % 10 == 0 {
@@ -2201,8 +2202,9 @@ fn wide_fibonacci() {
             &format!("logarithmic_fibonacci({n})"),
             logarithmic_fibonacci(n),
         );
-        // These four functions also compute F(n + 1), which overflows at n = 186.
+        // These functions also compute F(n + 1), which overflows at n = 186.
         if n < 186 {
+            check_words(&format!("matrix_fibonacci({n})"), matrix_fibonacci(n));
             check_words(&format!("fibonacci({n})"), fibonacci(n));
             check_words(&format!("recursive_fibonacci({n})"), recursive_fibonacci(n));
             check_words(
@@ -4084,6 +4086,115 @@ mod typed_traits;
 mod typed_values;
 mod typed_vectors;
 
+fn json_identity_constructor_oracles() {
+    fn float_or_null(value: &serde_json::Value) -> u64 {
+        match value {
+            serde_json::Value::Number(number) => number.as_f64().unwrap().to_bits(),
+            serde_json::Value::Null => 9000,
+            _ => 8000,
+        }
+    }
+    println!("priv fn jsonFloatOrNull(v: Value) -> u64 {{");
+    println!("    match v {{");
+    println!("        .Number {{ field0: n }} => match n.n {{ .Float {{ field0: f }} => f.to_bits(), _ => 0u64 }},");
+    println!("        .Null => 9000u64,");
+    println!("        _ => 8000u64,");
+    println!("    }}");
+    println!("}}");
+
+    println!("test \"json bool equality impls\" {{");
+    for (case, (value, other)) in [
+        (serde_json::Value::Bool(true), true),
+        (serde_json::Value::Bool(true), false),
+        (serde_json::Value::Bool(false), false),
+        (serde_json::Value::Null, true),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let input = if matches!(value, serde_json::Value::Null) {
+            "Value.Null".to_owned()
+        } else {
+            format!("Value.Bool {{ field0: {} }}", value.as_bool().unwrap())
+        };
+        let direct = value == other;
+        let reverse = other == value;
+        let shared = (&value) == other;
+        let mut mutable = value.clone();
+        let mutable_ref = (&mut mutable) == other;
+        println!("    let eq{case} = {input}");
+        println!("    assert value__Value_eq_16(eq{case}, {other}) == {direct}");
+        println!("    assert bool_eq({other}, eq{case}) == {reverse}");
+        println!("    assert __a_value__Value_eq_13(eq{case}, {other}) == {shared}");
+        println!("    assert __a_mut_value__Value_eq_13(eq{case}, {other}) == {mutable_ref}");
+    }
+    println!("}}");
+
+    for (name, function, values) in [
+        ("from f32", "value__Value_from_11", vec![1.5f64, -0.0, f64::INFINITY, f64::NAN]),
+        ("from f64", "value__Value_from_12", vec![1.5, -0.0, f64::INFINITY, f64::NAN]),
+    ] {
+        println!("test \"json value {name} constructor callback\" {{");
+        for (case, value) in values.into_iter().enumerate() {
+            let (input, expected) = if name == "from f32" {
+                let value = value as f32;
+                (
+                    format!("f32.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::Value::from(value)),
+                )
+            } else {
+                (
+                    format!("f64.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::Value::from(value)),
+                )
+            };
+            println!("    assert jsonFloatOrNull({function}({input})) == {expected}");
+            let _ = case;
+        }
+        println!("}}");
+    }
+
+    println!("test \"json visitor visit_f64 constructor callback\" {{");
+    for value in [1.5f64, -0.0, f64::INFINITY, f64::NAN] {
+        use serde_core::de::value::{Error as ValueError, F64Deserializer};
+        type Vd<E> = Result<serde_json::Value, E>;
+        let deserialized: Vd<_> = serde_core::de::Deserialize::deserialize(F64Deserializer::<ValueError>::new(value));
+        let expected = float_or_null(&deserialized.unwrap());
+        println!(
+            "    assert match value__de___impl_serde__Deserialize__de__for_value__Value___deserialize__ValueVisitor_visit_f64<Error>(ValueVisitor {{ }}, f64.from_bits({})) {{ .Ok(v) => jsonFloatOrNull(v) == {}, .Err(_) => false }}",
+            value.to_bits(),
+            expected
+        );
+    }
+    println!("}}");
+
+    for (name, function, values) in [
+        ("f32", "value__ser__Serializer_serialize_f32", vec![1.5f64, f64::NEG_INFINITY]),
+        ("f64", "value__ser__Serializer_serialize_f64", vec![2.5, f64::NAN]),
+    ] {
+        println!("test \"json value serializer {name} constructor callback\" {{");
+        for value in values {
+            let (input, expected) = if name == "f32" {
+                let value = value as f32;
+                (
+                    format!("f32.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::to_value(value).unwrap()),
+                )
+            } else {
+                (
+                    format!("f64.from_bits({})", value.to_bits()),
+                    float_or_null(&serde_json::to_value(value).unwrap()),
+                )
+            };
+            println!(
+                "    assert match (try {function}(move Serializer_2 {{}}, {input})) {{ .Ok(v) => jsonFloatOrNull(v) == {}, .Err(_) => false }}",
+                expected
+            );
+        }
+        println!("}}");
+    }
+}
+
 fn json_reader_snapshots() {
     println!("test \"json slice reader immutable offsets\" {{");
     for (case, input) in [
@@ -5938,6 +6049,11 @@ fn regexset_patterns() {
             for (index, pattern) in actual.iter().enumerate() {
                 println!("    assert {prefix}(set)[{index}] == {pattern:?}");
             }
+            let debug_prefix = concat!("regexset__", $kind, "__RegexSet_fmt_debug");
+            println!(
+                "    assert {debug_prefix}(set) == {:?}",
+                format!("{:?}", set)
+            );
             println!("}}");
         }};
     }
@@ -6662,12 +6778,20 @@ fn byte_search() {
             "    assert error__Error_description(Error.Syntax {{ field0: {text:?} }}) == {:?}",
             err.description()
         );
+        println!(
+            "    assert error__Error_fmt_debug(Error.Syntax {{ field0: {text:?} }}) == {:?}",
+            format!("{:?}", err)
+        );
     }
     for limit in [0, 1024, usize::MAX] {
         let err = regex::Error::CompiledTooBig(limit);
         println!(
             "    assert error__Error_description(Error.CompiledTooBig {{ field0: {limit} }}) == {:?}",
             err.description()
+        );
+        println!(
+            "    assert error__Error_fmt_debug(Error.CompiledTooBig {{ field0: {limit} }}) == {:?}",
+            format!("{:?}", err)
         );
     }
     println!("}}");
@@ -7021,6 +7145,94 @@ fn comparison_results() {
         );
         println!("}}");
     }
+}
+
+fn text_encoding_oracles() {
+    use the_algorithms_rust::ciphers::{base32_decode, base32_encode, base85_decode, decode_ascii};
+    use the_algorithms_rust::hashing::md5_hex;
+
+    println!("test \"base encodings and hex digest\" {{");
+    for (case, input) in [
+        b"".as_slice(),
+        b"Hello World!",
+        b"123456",
+        b"some long complex string",
+        &[0, 1, 2, 250, 255],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let encoded = base32_encode(input);
+        println!("    let input{case}: Vec<u8> = {input:?}");
+        println!("    assert base32_encode(input{case}) == {encoded:?}");
+        let decoded = base32_decode(&encoded).expect("roundtrip");
+        println!("    let encoded{case}: Vec<u8> = {encoded:?}");
+        println!("    assert match (try base32_decode(encoded{case})) {{ .Ok(v) => v == {decoded:?}, .Err(_) => false }}");
+        println!("    assert md5_hex(input{case}) == {:?}", md5_hex(input));
+    }
+    for (case, input) in [b"".as_slice(), b"0etOA2#", b"@UX=h+?24"].iter().enumerate() {
+        println!("    let b85input{case}: Vec<u8> = {input:?}");
+        println!("    assert base85_decode(b85input{case}) == {:?}", base85_decode(input));
+    }
+    for (case, input) in [b"!".as_slice(), &[0xff, b'A']].iter().enumerate() {
+        let expected = base32_decode(input).expect_err("invalid input");
+        println!("    let bad{case}: Vec<u8> = {input:?}");
+        println!("    assert match (try base32_decode(bad{case})) {{ .Err(e) => e.value == {expected:?}, .Ok(_) => false }}");
+    }
+    for (case, input) in [
+        "",
+        "44 23 24 43 24 43 11 44 15 43 44 ",
+        "94 63 64 83 64 48 77 00 05 47 48 ",
+        "11 22 33 4",
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("    assert decode_ascii({input:?}) == {:?}", decode_ascii(input));
+    }
+    println!("}}\n");
+}
+
+fn json_utf8_as_str_oracle() {
+    println!("pub struct WitnessJsonRead {{ line: u64, column: u64, failed: bool }}");
+    println!("fn witness_json_error() -> Error {{ Error {{ err: ErrorImpl {{ code: ErrorCode.EofWhileParsingString, line: 0, column: 0 }} }} }}");
+    println!("impl BaTrait_read_Read for WitnessJsonRead {{");
+    println!("    fn byte_offset(arg0: Self) -> u64 {{ 0 }}");
+    println!("    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {{ .Err(witness_json_error()) }}");
+    println!("    fn discard(mut arg0: Self) -> () {{ () }}");
+    println!("    fn ignore_str(mut arg0: Self) -> std.Result<(), Error> {{ .Ok(()) }}");
+    println!("    fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> {{ .Ok(Option<u8>.None) }}");
+    println!("    fn peek(mut arg0: Self) -> std.Result<Option<u8>, Error> {{ .Ok(Option<u8>.None) }}");
+    println!("    fn peek_position(arg0: Self) -> Position {{ Position {{ line: arg0.line, column: arg0.column }} }}");
+    println!("    fn position(arg0: Self) -> Position {{ Position {{ line: arg0.line, column: arg0.column }} }}");
+    println!("    fn set_failed(mut arg0: Self, mut arg1: bool) -> () {{ arg0.failed = arg1 }}");
+    println!("}}");
+    println!("test \"json as_str utf8 positions\" {{");
+    for (case, (bytes, line, column)) in [
+        (b"text".as_slice(), 3u64, 10u64),
+        (&[0xff], 4, 10),
+        (&[b'a', 0xff], 5, 12),
+        (&[b'a', 0xe1, 0x80], 6, 20),
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("    let bytes{case}: Vec<u8> = {bytes:?}");
+        println!("    let reader{case} = WitnessJsonRead {{ line: {line}, column: {column}, failed: false }}");
+        match std::str::from_utf8(bytes) {
+            Ok(text) => println!(
+                "    assert match (try as_str<WitnessJsonRead>(reader{case}, bytes{case})) {{ .Ok(s) => s == {text:?}, .Err(_) => false }}"
+            ),
+            Err(error) => {
+                let expected_column = column.saturating_sub(bytes.len() as u64 - error.valid_up_to() as u64);
+                println!("    assert match (try as_str<WitnessJsonRead>(reader{case}, bytes{case})) {{");
+                println!("        .Err(e) => e.value.err.line == {line} && e.value.err.column == {expected_column} && match e.value.err.code {{ .InvalidUnicodeCodePoint => true, _ => false }},");
+                println!("        .Ok(_) => false");
+                println!("    }}");
+            }
+        }
+    }
+    println!("}}\n");
 }
 
 fn digests() {
@@ -7816,6 +8028,7 @@ fn main() {
         Some("Rust") => {
             typed_merged::rust();
             digests();
+            text_encoding_oracles();
             typed_external::rust();
             typed_missing::rust();
             typed_traits::rust_generic_counting_sort();
@@ -7941,6 +8154,8 @@ fn main() {
             typed_witness::json();
             typed_witness::json_maps();
             json_cursors();
+            json_utf8_as_str_oracle();
+            json_identity_constructor_oracles();
             typed_fmt::json();
             typed_fmt::debug_json();
             json_numbers();

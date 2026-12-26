@@ -340,6 +340,27 @@ impl<'tcx> Lower<'_, 'tcx> {
         (element.is_primitive() || crate::types::shared_str(element) || unit_enum).then_some(element)
     }
 
+    // A unit variant value carries no owned payload even when other variants
+    // of its type do. Duplicating that tag cannot run a destructor, move heap
+    // ownership or observe an address in Blood's reference-erased semantics,
+    // so it is a safe constant for both by-value constants and shared statics.
+    fn unit_variant_constant(&self, ty: Ty<'tcx>, value: ConstValue) -> Option<String> {
+        let ty::Adt(def, _) = *ty.kind() else {
+            return None;
+        };
+        if !def.is_enum() || def.has_dtor(self.tcx) {
+            return None;
+        }
+        let parts = self
+            .tcx
+            .try_destructure_mir_constant_for_user_output(value, ty)?;
+        let variant = def.variant(parts.variant?);
+        if !variant.fields.is_empty() {
+            return None;
+        }
+        self.constant_adt(ty, def, variant, Vec::new()).ok()
+    }
+
     pub(super) fn render_constant(&self, ty: Ty<'tcx>, value: ConstValue) -> Code {
         let env = ty::TypingEnv::fully_monomorphized();
         let ty = self
@@ -695,13 +716,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .eval_static_initializer(id)
                 .map_err(|_| format!("unevaluated static {}", tcx.def_path_str(id)))?;
             if self.scalar_width(ty).is_none() && self.array_shape(ty).is_none() {
-                if !self.program.types.is_copy(ty) {
-                    return Err(format!("constant type {ty}"));
-                }
                 let value = ConstValue::Indirect {
                     alloc_id: tcx.reserve_and_set_memory_alloc(allocation),
                     offset: Size::ZERO,
                 };
+                if let Some(unit) = self.unit_variant_constant(ty, value) {
+                    return Ok(unit);
+                }
+                if !self.program.types.is_copy(ty) {
+                    return Err(format!("constant type {ty}"));
+                }
                 return self.render_constant(ty, value);
             }
             return self
@@ -713,6 +737,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             .map_err(|_| format!("unevaluated constant {}", tcx.def_path_str(id)))?;
         // Keep the compact first-row suffixes for flat numeric tables.
         if self.array_shape(ty).is_none() {
+            if let Some(unit) = self.unit_variant_constant(ty, value) {
+                return Ok(unit);
+            }
             return self.render_constant(ty, value);
         }
         let ConstValue::Indirect { alloc_id, offset } = value else {

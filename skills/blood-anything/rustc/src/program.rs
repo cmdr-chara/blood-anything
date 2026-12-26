@@ -13,6 +13,7 @@ use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+mod virtual_input;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {
@@ -75,6 +76,7 @@ pub struct Function<'tcx> {
     // when other variants have opaque owners. This is an output-only ABI.
     pub output_constructor: Option<hir::HirId>,
     pub erased_borrows: bool,
+    pub virtual_calls: HashMap<hir::HirId, usize>,
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
@@ -2542,6 +2544,14 @@ impl<'tcx> Function<'tcx> {
                 }
                 _ => match types.input_type(body, index, ty, view_tail) {
                     Ok(mapped) => mapped,
+                    Err(_) if key.args.is_none() && !self.copy_relaxed
+                        && let Some((signature, sites)) = virtual_input::callback(types, body, index, ty) =>
+                    {
+                        self.erased_borrows = true;
+                        self.virtual_calls.extend(sites.into_iter().map(|site| (site, index)));
+                        self.params.push((name, signature));
+                        continue;
+                    }
                     Err(_) if !self.copy_relaxed && unused_borrow(body, param.pat, ty) => {
                         self.erased_borrows = true;
                         self.params.push((name, "()".into()));

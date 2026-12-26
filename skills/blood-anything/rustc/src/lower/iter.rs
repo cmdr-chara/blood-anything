@@ -11,6 +11,19 @@ enum TextCallback {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    fn repeatable_clone_element(&self, element_ty: Ty<'tcx>) -> bool {
+        if element_ty.is_primitive() && !wide_int(element_ty) {
+            return true;
+        }
+        if matches!(element_ty.kind(), ty::Param(_) | ty::Alias(..)) {
+            return false;
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        element_ty.is_freeze(self.tcx, env)
+            && self.program.types.snapshot_cloneable_data(element_ty)
+            && !self.handwritten_clone(element_ty)
+    }
+
     // Text that keeps its storage while views into it are alive. A `&str`
     // local can be pointed elsewhere during the loop; Blood stores it by value.
     fn steady_text(&self, e: &'tcx Expr<'tcx>) -> bool {
@@ -1158,7 +1171,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "core::iter::repeat_n" | "std::iter::repeat_n"
             )
             && let ty = self.check.expr_ty(value)
-            && (ty.is_numeric() || ty.is_char() || ty.is_bool())
+            && self.repeatable_clone_element(ty)
         {
             let n = x.hir_id.local_id.as_u32();
             let element = self.unique_local(format!("baRepeatValue{n}"));
@@ -1169,7 +1182,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.expr(value)?
             ));
             setup.push(format!("let {len}: u64 = {}", self.expr(count)?));
-            *item = element;
+            *item = if ty.is_primitive() && !wide_int(ty) {
+                element
+            } else {
+                format!("({element}).clone()")
+            };
             return Ok((format!("0..{len}"), false));
         }
         if let E::MethodCall(_, recv, args, _) = x.kind {
@@ -1179,6 +1196,45 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
+            // `repeat(value).take(count)` is finite even though Repeat itself
+            // is infinite. Evaluate value and count once, in method-call order,
+            // then iterate that many copies of the immutable scalar value.
+            if op.as_str() == "take"
+                && self
+                    .tcx
+                    .trait_of_assoc(id)
+                    .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
+                && let [count] = args
+                && let E::Call(fun, [value]) = recv.kind
+                && let ty::FnDef(repeat_id, _) = *self.check.expr_ty(fun).kind()
+                && !repeat_id.is_local()
+                && self.tcx.crate_name(repeat_id.krate).as_str() == "core"
+                && matches!(
+                    self.tcx.def_path_str(repeat_id).as_str(),
+                    "core::iter::repeat" | "std::iter::repeat"
+                )
+            {
+                let element_ty = self.check.expr_ty(value);
+                let scalar = element_ty.is_primitive() && !wide_int(element_ty);
+                if !self.repeatable_clone_element(element_ty) {
+                    return Err("repeat element".into());
+                }
+                let n = x.hir_id.local_id.as_u32();
+                let element = self.unique_local(format!("baRepeatValue{n}"));
+                let len = self.unique_local(format!("baRepeatLen{n}"));
+                setup.push(format!(
+                    "let {element}: {} = {}",
+                    self.ty(element_ty)?,
+                    self.expr(value)?
+                ));
+                setup.push(format!("let {len}: u64 = {}", self.expr(count)?));
+                *item = if scalar {
+                    element
+                } else {
+                    format!("({element}).clone()")
+                };
+                return Ok((format!("0..{len}"), false));
+            }
             if args.is_empty()
                 && self.inherent_slice_method(id, &["iter", "iter_mut"])
                 && let E::Path(ref path) = recv.kind

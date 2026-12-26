@@ -16,15 +16,96 @@ class StaticAny(unittest.TestCase):
             port = source.parent / "port"
             args = ["--verify", "--edges", "--count", "64"] if verify else []
             subprocess.run([*CLI, source, port, *args], check=True, stdout=subprocess.PIPE)
-            subprocess.run(["blood", "check"], cwd=port, check=True)
+            subprocess.run(["blood", "check", "--db", port.parent / "check-db"], cwd=port, check=True)
             if native:
                 (port / "objects_test.blood").write_text(native)
-                subprocess.run(["blood", "test", "--engine", "native"], cwd=port, check=True)
+                subprocess.run(["blood", "test", "--engine", "native", "--db", port.parent / "native-db"], cwd=port, check=True)
             report = json.loads((port / "translation.json").read_text())
             if verify:
                 self.assertIn("probe", report["verified_symbols"])
                 self.assertGreaterEqual(report["verified_samples"], 64)
             return {f["name"]: f["todo"] for f in report["functions"]}
+
+    def test_bound_virtual_method(self):
+        todos = self.translate(r"""
+use std::rc::Rc;
+pub trait Measure {
+    fn read(&self, n: i32) -> i32;
+    fn ready(&self) -> bool;
+    fn update(&mut self) -> bool;
+    fn label(&self) -> &str;
+}
+pub struct Source { inner: Rc<dyn Measure>, other: Rc<dyn Measure> }
+pub fn decide(source: &Source, n: i32) -> i32 {
+    if n == 0 { return 0; }
+    source.inner.read(n) + source.inner.read(n + 1)
+}
+pub fn check(source: &Source) -> bool { source.inner.ready() }
+pub fn direct(source: &dyn Measure, n: i32) -> i32 { source.read(n) }
+pub fn exclusive(source: &mut dyn Measure) -> bool { source.ready() }
+pub struct Context<'a> { inner: &'a mut dyn Measure }
+pub fn reborrow(source: &mut Context<'_>) -> i32 { source.inner.read(3) }
+pub fn update(source: &mut Context<'_>) -> bool { source.inner.update() }
+pub fn write(source: &mut dyn Measure) -> bool { source.update() }
+pub fn two(source: &Source) -> bool { source.inner.ready() && source.other.ready() }
+pub fn mixed(source: &Source) -> bool { source.inner.ready() && source.inner.read(4) > 0 }
+pub fn leak(source: &Source) -> &str { source.inner.label() }
+pub fn alias(source: &Source) -> bool {
+    let other = &source.inner;
+    other.ready()
+}
+pub fn capture(source: &Source) -> bool { (|| source.inner.ready())() }
+pub fn call(source: &Source) -> bool { check(source) }
+""", native=r"""
+namespace baport
+test "bound virtual methods" {
+    assert decide(|n| n * 2, 4) == 18
+    assert decide(|n| 1 / n, 0) == 0
+    assert check(|| true)
+    assert !check(|| false)
+    assert direct(|n| n + 1, 12) == 13
+    assert exclusive(|| true)
+    assert reborrow(|n| n * 4) == 12
+}
+""")
+        for name in ("decide", "check", "direct", "exclusive", "reborrow"):
+            self.assertIsNone(todos[name], (name, todos[name]))
+        for name in ("two", "mixed", "leak", "alias", "capture", "call", "update", "write"):
+            self.assertIsNotNone(todos[name], name)
+
+    def test_dynamic_callback_input(self):
+        todos = self.translate(r"""
+pub fn repeat(f: &mut dyn FnMut(i32) -> i32, n: i32) -> i32 {
+    if n == 0 { return 0; }
+    f(n) * 10 + f(n + 1)
+}
+pub fn accepts(f: &dyn Fn(&str) -> bool, s: &str) -> bool {
+    f(s) || f("fallback")
+}
+pub fn name(f: &dyn Fn(&str) -> Option<String>) -> Option<String> {
+    f(&String::from("item"))
+}
+pub fn returns_ref<'a>(f: &dyn Fn() -> &'a str) -> &'a str { f() }
+pub fn mutates(f: &dyn Fn(&mut i32), n: &mut i32) { f(n); }
+pub fn stored(f: &dyn Fn(i32) -> i32) -> i32 { let g = f; g(3) }
+pub fn forwarded(f: &mut dyn FnMut(i32) -> i32) -> i32 { repeat(f, 3) }
+""", native=r"""
+namespace baport
+test "dynamic callbacks" {
+    let calls = 0i32
+    let value = repeat(|n| { calls += 1; n + calls }, 2)
+    assert value == 35
+    assert calls == 2
+    assert repeat(|n| 1 / n, 0) == 0
+    assert accepts(|s| s == "fallback", "other")
+    assert !accepts(|s| s == "no", "other")
+    assert name(|s| if s == "item" { .Some("ok") } else { .None }).unwrap_or("") == "ok"
+}
+""")
+        for key in ("repeat", "accepts", "name"):
+            self.assertIsNone(todos[key], (key, todos[key]))
+        for key in ("returns_ref", "mutates", "stored", "forwarded"):
+            self.assertIsNotNone(todos[key], key)
 
     def test_static_trait_objects(self):
         items = self.translate(r"""
