@@ -350,13 +350,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty.ty_adt_def()
                 .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
         };
-        let copy = match tcx.item_name(id).as_str() {
-            "as_str" => {
-                tcx.trait_of_assoc(id).is_none()
-                    && tcx
-                        .impl_of_assoc(id)
-                        .is_some_and(|imp| string(tcx.type_of(imp).skip_binder()))
-            }
+        let method = tcx.item_name(id);
+        if matches!(method.as_str(), "as_str" | "is_empty")
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx
+                .impl_of_assoc(id)
+                .is_some_and(|imp| string(tcx.type_of(imp).skip_binder()))
+        {
+            return Some(if method.as_str() == "is_empty" {
+                TextCallback::IsEmpty
+            } else {
+                TextCallback::Copy
+            });
+        }
+        let copy = match method.as_str() {
             "from" => {
                 tcx.trait_of_assoc(id)
                     .is_some_and(|tr| tcx.is_diagnostic_item(sym::From, tr))

@@ -158,3 +158,29 @@ test "owned split keeps empty segments" {
     assert transformed("a,c")[0] == "b"
 }
 """, ["effect"])
+
+    def test_string_empty_callback(self):
+        self.translate(r"""
+pub fn fields(s: &str) -> Vec<String> {
+    let mut parts: Vec<String> = s.split(',').map(str::to_owned).collect();
+    while parts.last().is_some_and(String::is_empty) { parts.pop(); }
+    parts
+}
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 6 {
+        0 => "", 1 => ",,", 2 => ",a,", 3 => "é,\0,", 4 => " , ", _ => ",𐀀,,"
+    };
+    fields(s).len() as u64
+}
+pub fn effect(s: &str) -> bool {
+    let mut n = 0;
+    let parts = fields(s);
+    let empty = parts.last().is_some_and({ n += 1; String::is_empty });
+    empty && n == 1
+}
+""", """
+test "trim trailing empty strings only" {
+    assert fields(",a,,").len() == 2 && fields(",a,,")[0] == ""
+    assert fields(",,").len() == 0 && fields(" , ").len() == 2
+}
+""", ["effect"])
