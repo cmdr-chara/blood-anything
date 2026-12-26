@@ -1,5 +1,10 @@
+mod atomic;
+mod byte_cursor;
+pub(crate) use atomic::atomic_store_wrapper;
 mod calls;
 mod constants;
+mod global_objects;
+pub(crate) use global_objects::static_handle_writer;
 mod cursors;
 mod derived_debug;
 mod integer;
@@ -13,13 +18,16 @@ mod transparent;
 mod wide;
 mod wide_division;
 
-use crate::program::{Call, Effects, Key, Program, normalized_signature};
+use crate::program::{Call, Effects, Key, Program, normalized_signature, track_caller};
 use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
+use byte_cursor::ByteCursor;
+pub(crate) use constants::ConstantExpr;
 use hir::intravisit;
 use hir::{
     Expr, ExprKind as E, LoopSource, MatchSource, Pat, PatExprKind, PatKind, StmtKind, UnOp,
-    def::Res, def::DefKind, def_id::DefId,
+    def::DefKind, def::Res, def_id::DefId,
 };
+pub(crate) use num_cast::num_cast_impl;
 use rustc_ast::{AsmMacro, InlineAsmOptions, InlineAsmTemplatePiece, LitIntType, LitKind};
 use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::consts::ConstExt;
@@ -28,8 +36,6 @@ use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_span::sym;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
-pub(crate) use constants::ConstantExpr;
-pub(crate) use num_cast::num_cast_impl;
 pub use traits::Operation;
 pub(crate) use traits::{callback_bounds, copied_callback};
 
@@ -232,6 +238,11 @@ impl LocalNames {
     }
 }
 
+pub(super) struct RawByteSlice<'tcx> {
+    pub source: &'tcx Expr<'tcx>,
+    pub len: String,
+}
+
 pub struct Lower<'a, 'tcx> {
     program: &'a Program<'tcx>,
     tcx: TyCtxt<'tcx>,
@@ -259,6 +270,9 @@ pub struct Lower<'a, 'tcx> {
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    byte_cursors: HashMap<hir::HirId, ByteCursor>,
+    byte_const_sources: HashMap<hir::HirId, (String, String)>,
+    raw_byte_slices: HashMap<hir::HirId, RawByteSlice<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
@@ -568,6 +582,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
             }
         }
+        let mut byte_cursors = HashMap::new();
+        if let Some(index) = program.functions[&key].byte_cursor_input
+            && let Some(param) = tcx.hir_body_owned_by(id.expect_local()).params.get(index)
+            && let PatKind::Binding(_, binding, _, None) = param.pat.kind
+        {
+            let buffer = program.functions[&key].params[index].0.clone();
+            let cursor_input = program.functions[&key].params[index + 1].0.clone();
+            let cursor = local_names.name(program, binding);
+            prologues.push(format!("let {cursor}: i64 = {cursor_input}"));
+            byte_cursors.insert(binding, ByteCursor { buffer, cursor });
+            bindings.remove(&binding);
+        }
         Self {
             program,
             tcx,
@@ -586,6 +612,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             byte_buffer_casts: HashMap::new(),
+            byte_cursors,
+            byte_const_sources: HashMap::new(),
+            raw_byte_slices: HashMap::new(),
             lazy_iterators: HashMap::new(),
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
@@ -3388,7 +3417,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 return Err("fmt lower hex effect".into());
             }
         }
-        self.invoke_instantiated(key, &[arg], None, Some(instance.args), Some(&[value]))
+        self.invoke_instantiated(key, &[arg], None, Some(instance.args), Some(&[value]), None)
     }
 
     fn fmt_projected_radix(&mut self, ty: Ty<'tcx>, value: &str) -> Code {
@@ -5419,7 +5448,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         {
             return None;
         }
-        Some(self.invoke_instantiated(key, operands, None, None, Some(&[left, right])))
+        Some(self.invoke_instantiated(key, operands, None, None, Some(&[left, right]), None))
     }
 
     // Blood compares these representations by value. Check every leaf so that
@@ -6884,6 +6913,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     lines.push(format!("let {pat}: {ty} = {name}"));
                 }
                 if let PatKind::Binding(hir::BindingMode::MUT, key, _, _) = param.pat.kind
+                    && self.program.functions[&self.key].byte_cursor_input != Some(index)
                     && !self.check.pat_ty(param.pat).is_ref()
                     && !matches!(
                         self.check.pat_ty(param.pat).kind(),
@@ -6910,6 +6940,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         continue;
                     }
                     let ty = self.check.pat_ty(local.pat);
+                    if !self.byte_cursors.is_empty()
+                        && local.els.is_none()
+                        && let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && matches!(self.check.expr_ty(init).kind(), ty::RawPtr(pointee, hir::Mutability::Not)
+                            if matches!(pointee.kind(), ty::Uint(ty::UintTy::U8)))
+                    {
+                        let (source, offset) = self
+                            .byte_constant_source(init)?
+                            .ok_or("immutable byte source provenance")?;
+                        let bound =
+                            self.unique_local(format!("baSourceOffset{}", key.local_id.as_u32()));
+                        lines.push(format!("let {bound}: i64 = {offset}"));
+                        self.byte_const_sources.insert(key, (source, bound));
+                        continue;
+                    }
                     if let Some(init) = local.init
                         && local.els.is_none()
                         && let PatKind::Binding(mode, key, _, None) = local.pat.kind
@@ -6920,7 +6967,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     if self.fmt_target.is_some()
                         && let Some(init) = local.init
                         && local.els.is_none()
-                        && let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None) = local.pat.kind
+                        && let PatKind::Binding(
+                            hir::BindingMode::NONE | hir::BindingMode::MUT,
+                            key,
+                            _,
+                            None,
+                        ) = local.pat.kind
                         && !self.local_reassigned(b, key)
                         && let E::MethodCall(_, receiver, [], _) = init.kind
                         && self
@@ -7489,11 +7541,33 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     if let Some(init) = local.init
                         && local.els.is_none()
                         && matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice())
-                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
                         && let Some(view) = self.stored_join_view(b, key, init)
                     {
                         let local_ty = self.program.types.signature_type(ty)?;
-                        lines.push(format!("let {}: {local_ty} = {}", self.local_name(key), view?));
+                        lines.push(format!(
+                            "let {}: {local_ty} = {}",
+                            self.local_name(key),
+                            view?
+                        ));
+                        continue;
+                    }
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && let Some((source, len)) = self.raw_parts_byte_source(init)
+                        && self.single_pointer_use(b, key)
+                    {
+                        let bound = self.unique_local(format!(
+                            "baRawSliceLen{}",
+                            init.hir_id.local_id.as_u32()
+                        ));
+                        let len = self.expr(len)?;
+                        lines.push(format!("let {bound}: u64 = {len}"));
+                        self.raw_byte_slices
+                            .insert(key, RawByteSlice { source, len: bound });
                         continue;
                     }
                     if let Some(init) = local.init
@@ -7927,6 +8001,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             None,
             Some(types),
             None,
+            None,
         )?;
         let element = self.ty(self.check.expr_ty(cursor).peel_refs())?;
         Ok(Some((view, element)))
@@ -8214,6 +8289,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             Res::Local(id) if self.mutable_slice_chunks.contains_key(&id) => {
                 Err("mutable slice chunk value".into())
             }
+            Res::Local(id) if self.byte_const_sources.contains_key(&id) => {
+                Err("immutable byte pointer value".into())
+            }
+            Res::Local(id) if self.byte_cursors.contains_key(&id) => {
+                Err("raw byte cursor value".into())
+            }
             Res::Local(id) => {
                 let name = self
                     .bindings
@@ -8249,6 +8330,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             }
             Res::Def(hir::def::DefKind::AssocConst, id) => self.associated_constant(id, e),
             Res::Def(hir::def::DefKind::Const, id) => self.constant(id),
+            Res::Def(DefKind::Static { .. }, id)
+                if self.program.types.global_objects.contains_key(&id) =>
+            {
+                self.global_object_access(id, None)
+            }
             Res::Def(hir::def::DefKind::Static { .. }, id) => self.constant(id),
             Res::Def(hir::def::DefKind::ConstParam, id) => self.const_param(id),
             Res::Def(_, id) => Err(format!("value {}", self.tcx.def_path_str(id))),
@@ -9203,6 +9289,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             }
             return Ok(format!("({source})[{index}]"));
         }
+        if let Some(code) = self.byte_memory_call(e)? {
+            return Ok(code);
+        }
+        if let Some(code) = self.byte_read(e)? {
+            return Ok(code);
+        }
         match e.kind {
             E::Block(b, None) => self.statements(b),
             E::Lit(ref lit) if ty.is_floating_point() => {
@@ -9228,6 +9320,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 }
             }
             E::Path(ref path) => self.path(e, path),
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place)
+                if let Some(value) = self.static_unit_object(e, place)? =>
+            {
+                Ok(value)
+            }
             E::DropTemps(x) | E::AddrOf(_, _, x) | E::Use(x, _)
                 if wide_int(self.check.expr_ty(x)) =>
             {
@@ -9597,6 +9694,19 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let Some(code) = self.byte_cursor_assignment(x, y)? {
+                    return Ok(code);
+                }
+                if let Some(code) = self.byte_write_assignment(x, y)? {
+                    return Ok(code);
+                }
+                if let E::Path(ref path) = x.kind
+                    && let Res::Def(DefKind::Static { .. }, id) =
+                        self.check.qpath_res(path, x.hir_id)
+                    && self.program.types.global_objects.contains_key(&id)
+                {
+                    return self.global_object_access(id, Some(y));
+                }
                 if let Some(code) = self.mutable_array_whole_assignment(x, y)? {
                     return Ok(code);
                 }
@@ -10427,6 +10537,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         None,
                         Some(types),
                         None,
+                        None,
                     );
                 }
                 let base = self.slice_operand(x)?;
@@ -11089,6 +11200,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                     }
                                     destructured_error = Some(format!(".Err({outer})"));
                                 }
+                                PatKind::Expr(_) if self.check.pat_ty(inner).is_integral() => (),
                                 _ => return Err("destructured error".into()),
                             }
                         }

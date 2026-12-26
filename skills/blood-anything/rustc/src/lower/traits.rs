@@ -1417,7 +1417,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             let key = self.call_key(method, site)?;
             let start = self.calls.len();
-            let code = self.invoke_instantiated(key, args, None, Some(site), None)?;
+            let code = self.invoke_instantiated(key, args, None, Some(site), None, None)?;
             if !capture || (self.calls.len() == start && !code.ends_with('?')) {
                 return Ok(code);
             }
@@ -1684,7 +1684,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("generic trait operation".into());
         }
-        if sig.safety().is_unsafe() || sig.inputs().len() != args.len() {
+        if sig.inputs().len() != args.len() {
+            return Err("unsupported trait operation".into());
+        }
+        // Keep the unsafe ABI confined to a closed trait with a by-value
+        // receiver and one byte writer. A downstream impl could retain the
+        // address or observe aliases that are absent in the Blood view.
+        let raw_writer = sig.safety().is_unsafe()
+            && tr.is_local()
+            && !tcx
+                .effective_visibilities(())
+                .is_exported(tr.expect_local())
+            && matches!(declaration_sig.inputs(), [receiver, dest]
+                if *receiver == tcx.types.self_param
+                    && matches!(dest.kind(), ty::RawPtr(byte, hir::Mutability::Mut)
+                        if *byte == tcx.types.u8))
+            && sig.output().is_usize();
+        if sig.safety().is_unsafe() && !raw_writer {
             return Err("unsupported trait operation".into());
         }
         let this = tcx.types.self_param;
@@ -1723,7 +1739,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 while let E::Use(inner, _) | E::DropTemps(inner) = function_arg.kind {
                     function_arg = inner;
                 }
-                lowered[index] = Some(if let Some(assoc) = self.byte_buffer_projection(self.check.expr_ty(arg)) {
+                lowered[index] = Some(if raw_writer && index == 1 {
+                    let source = self
+                        .byte_raw_pointer_source(arg, hir::Mutability::Mut)
+                        .ok_or("raw byte buffer provenance")?;
+                    let base = self.expr(source)?;
+                    format!("({base})[..]")
+                } else if let Some(assoc) = self.byte_buffer_projection(self.check.expr_ty(arg)) {
                     let formal = declaration_sig.inputs()[index];
                     if self.byte_buffer_projection(formal) != Some(assoc)
                         || !matches!(formal.peel_refs().kind(), ty::Alias(_, alias)
@@ -1737,7 +1759,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 } else if let E::Closure(closure) = function_arg.kind {
                     // The operation's callback ABI consumes by-value inputs,
                     // including concrete Copy items and generic Copy projections.
-                    let moves: Vec<_> = tcx.hir_body(closure.body).params.iter()
+                    let moves: Vec<_> = tcx
+                        .hir_body(closure.body)
+                        .params
+                        .iter()
                         .map(|param| !self.check.pat_ty(param.pat).is_ref())
                         .collect();
                     self.function_value(function_arg, Some(&moves))?
@@ -1830,6 +1855,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 continue;
             }
             let ty = operand_type(raw_ty);
+            if raw_writer && index == 1 {
+                params.push(format!("mut arg{index}: [Option<u8>]"));
+                params.push(format!("baCursor{index}: i64"));
+                values.push(format!("mut {}", lowered[index].take().unwrap()));
+                values.push("0i64".into());
+                continue;
+            }
             let byte_buffer_input = byte_buffer_args.iter().any(|&(slot, _)| slot == index);
             if self.byte_buffer_projection(ty).is_some() != byte_buffer_input {
                 return Err("associated buffer input".into());
@@ -1844,20 +1876,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             let place = byte_buffer_input
                 || match peeled.kind {
-                E::Path(_) | E::Field(..) => true,
-                // A full slice of a local array or slice lowers directly to
-                // a writable view. Custom indexing and computed bounds may
-                // instead produce a temporary.
-                E::Index(base, range, _) if self.range_full(range) => {
-                    matches!(base.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
-                        && matches!(
-                            self.check.expr_ty(base).peel_refs().kind(),
-                            ty::Array(..) | ty::Slice(_)
-                        )
-                        && matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice())
-                }
-                _ => false,
-            };
+                    E::Path(_) | E::Field(..) => true,
+                    // A full slice of a local array or slice lowers directly to
+                    // a writable view. Custom indexing and computed bounds may
+                    // instead produce a temporary.
+                    E::Index(base, range, _) if self.range_full(range) => {
+                        matches!(base.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
+                            && matches!(
+                                self.check.expr_ty(base).peel_refs().kind(),
+                                ty::Array(..) | ty::Slice(_)
+                            )
+                            && matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice())
+                    }
+                    _ => false,
+                };
             let mut value = lowered[index].clone().unwrap();
             let self_input = implementor_is_contextual_self
                 && implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
@@ -2413,7 +2445,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             declaration: format!("fn {name}({}) -> {result}{view_row}", params.join(", ")),
             result: result.clone(),
             name: name.clone(),
-            arg_count: args.len(),
+            arg_count: args.len() + usize::from(raw_writer),
             fallible: channel_error || error_value,
             error_value,
             constant: false,

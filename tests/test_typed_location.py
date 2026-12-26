@@ -33,11 +33,15 @@ pub fn file(location: &Location<'_>) -> String { location.file().to_string() }
 pub fn line(location: &Location<'_>) -> u32 { location.line() }
 pub fn column(location: &Location<'_>) -> u32 { location.column() }
 pub fn caller() -> &'static Location<'static> { Location::caller() }
+pub fn indirect() -> &'static Location<'static> {
+    let read: fn() -> &'static Location<'static> = Location::caller;
+    read()
+}
 '''
 
 ORACLE = SOURCE + r'''
 fn main() {
-    let location = Location::caller();
+    let location = caller();
     println!("file={}", file(location));
     println!("line={}", line(location));
     println!("column={}", column(location));
@@ -63,15 +67,15 @@ class TypedLocation(unittest.TestCase):
             self.assertTrue(values["line"].isdigit())
             self.assertTrue(values["column"].isdigit())
 
-            src = root / "location.rs"
-            src.write_text(SOURCE)
+            # Compile and translate the caller at the same source path.
+            oracle_src.write_text(SOURCE)
             port = root / "port"
-            subprocess.run([*CLI, src, port], check=True)
+            subprocess.run([*CLI, oracle_src, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["file", "line", "column"]:
+            for name in ["file", "line", "column", "caller"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
-            self.assertIsNotNone(items["caller"]["todo"])
+            self.assertIsNotNone(items["indirect"]["todo"])
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
@@ -87,7 +91,7 @@ class TypedLocation(unittest.TestCase):
             (port / "behavior.blood").write_text(f'''namespace baport
 
 test "location fields match Rust" {{
-    let location = BaLocation {{ file: {file_literal}, line: {values["line"]}u32, column: {values["column"]}u32 }}
+    let location = caller()
     assert file(location) == {file_literal}
     assert line(location) == {values["line"]}u32
     assert column(location) == {values["column"]}u32
@@ -102,7 +106,7 @@ test "location fields match Rust" {{
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr + result.stdout)
-            self.assertIn("executed=1 passed=1", result.stdout + result.stderr)
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":

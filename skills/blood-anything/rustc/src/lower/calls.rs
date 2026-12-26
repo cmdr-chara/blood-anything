@@ -25,6 +25,7 @@
 
 use super::*;
 use crate::LangItem;
+use crate::program::strip_trivial_hir;
 use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
@@ -204,7 +205,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         // rustc already proved equal sizes. Integral transmutes are therefore
         // same-width integer rewrites, exactly like scalar casts.
         let integer_pair = source.is_integral() && dest.is_integral();
-        (float_pair || integer_pair).then_some((arg, source, dest))
+        let integer_enum_pair = source.is_usize()
+            && dest.ty_adt_def().is_some_and(|def| {
+                def.is_enum()
+                    && !def.variants().is_empty()
+                    && def.all_fields().next().is_none()
+                    && def.repr().int == Some(rustc_abi::IntegerType::Pointer(false))
+            });
+        (float_pair || integer_pair || integer_enum_pair).then_some((arg, source, dest))
     }
 
     pub(super) fn direct_volatile_read(&self, e: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
@@ -1490,6 +1498,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         if tries.0 {
             return Err("try operator in function closure".into());
         }
+        // A reborrow of a static object may appear as a dereference projection
+        // in the capture list. Only a direct static parameter can be returned
+        // this way. Cloning the handle keeps the original object identity.
+        if body.params.is_empty()
+            && let E::Path(ref path) = body.value.kind
+            && let Res::Local(binding) = self.check.qpath_res(path, body.value.hir_id)
+            && let Some(index) = self
+                .tcx
+                .hir_body_owned_by(self.id.expect_local())
+                .params
+                .iter()
+                .position(|arg| arg.pat.hir_id == binding)
+            && let Some(&ty) = normalized_signature(self.tcx, Key::original(self.id))?
+                .inputs()
+                .get(index)
+            && self.program.types.static_handle(ty).is_some()
+            && self
+                .program
+                .types
+                .handle_trait(self.check.expr_ty_adjusted(body.value))
+                == dynamic(ty)
+        {
+            let value = self.expr(body.value)?;
+            return Ok(format!("{{ () -> {} => ({value}).clone() }}", self.ty(ty)?));
+        }
         for capture in self.tcx.closure_captures(closure.def_id) {
             if !capture.place.projections.is_empty() {
                 return Err("unsupported closure capture".into());
@@ -1713,6 +1746,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || !function.effects.mutable.is_empty()
                 || !function.effects.needs.is_empty()
                 || !function.effects.fails.is_empty()
+                || function.caller_context.is_some()
             {
                 return Err("unsupported function callback".into());
             }
@@ -2128,7 +2162,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &[&'tcx Expr<'tcx>],
         payload: Option<&str>,
     ) -> Code {
-        self.invoke_instantiated(key, args, payload, None, None)
+        self.invoke_instantiated(key, args, payload, None, None, None)
     }
 
     pub(super) fn invoke_instantiated(
@@ -2138,12 +2172,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         payload: Option<&str>,
         instantiation: Option<ty::GenericArgsRef<'tcx>>,
         bound_args: Option<&[&str]>,
+        caller_site: Option<rustc_span::Span>,
     ) -> Code {
         let key = self.array_view_key(key, args, instantiation)?;
         let Some(function) = self.program.functions.get(&key) else {
-            if !key.is_original()
-                && self.program.functions.contains_key(&Key::original(key.id))
-            {
+            if !key.is_original() && self.program.functions.contains_key(&Key::original(key.id)) {
                 // A concrete Result may need a different error wrapper, and a
                 // conversion call needs the callee's dedicated array-view
                 // variant. Resume this body once that signature is available.
@@ -2478,6 +2511,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut uninit_writebacks = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
+            if function.byte_cursor_input == Some(index) {
+                if let Some(source) = self.byte_raw_pointer_source(arg, hir::Mutability::Mut) {
+                    if payload.is_some() || bound_args.is_some() {
+                        return Err("indirect byte writer argument".into());
+                    }
+                    values.push(format!("mut ({})[..]", self.expr(source)?));
+                    values.push("0i64".into());
+                    continue;
+                }
+                let Some((buffer, cursor)) = self.byte_cursor_code(arg)? else {
+                    return Err("unproven byte writer argument".into());
+                };
+                values.push(format!("mut {buffer}"));
+                values.push(cursor);
+                continue;
+            }
             if key.args.is_none()
                 && self
                     .program
@@ -2487,7 +2536,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|indexes| indexes.contains(&index))
             {
                 let Some(local) = crate::program::unsafe_outparams::uninit_as_mut_ptr_local(
-                    self.tcx, self.check.raw, arg,
+                    self.tcx,
+                    self.check.raw,
+                    arg,
                 ) else {
                     return Err("unproven raw out-parameter argument".into());
                 };
@@ -2942,6 +2993,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
+        if let Some(context) = function.caller_context {
+            let Some(site) = caller_site else {
+                return Err("indirect track_caller context".into());
+            };
+            values.push(self.caller_location(site)?);
+            debug_assert_eq!(function.params[context].1, "BaLocation");
+        }
         let suffix = if function.effects.fails.is_empty() {
             ""
         } else {
@@ -3343,6 +3401,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             cases.push(format!(".As{variant}(baPayload) => {call}"));
         }
+        if self
+            .program
+            .types
+            .global_objects
+            .values()
+            .any(|&id| id == tr)
+        {
+            if mutable || capture {
+                return Err("mutable or fallible global object dispatch".into());
+            }
+            cases.push(self.host_dispatch(tr, method, &args[1..])?);
+        }
         let mode = if mutable { "move " } else { "" };
         Ok(format!("match {mode}{receiver} {{ {} }}", cases.join(", ")))
     }
@@ -3354,7 +3424,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             && matches!(inner.kind, E::Path(_))
             && let ty::Ref(_, target, hir::Mutability::Mut) = self.check.expr_ty(inner).kind()
             && let ty::Param(param) = target.kind()
-            && self.program.functions[&self.key].callables.contains_key(&param.index)
+            && self.program.functions[&self.key]
+                .callables
+                .contains_key(&param.index)
         {
             return Some(inner);
         }
@@ -3711,6 +3783,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        if args.is_empty() && matches!(fun.kind, E::Path(_)) && atomic::spin_hint(tcx, id) {
+            // A processor hint carries no Rust memory or scheduling effects.
+            return Ok("()".into());
+        }
         // The out-parameter proof excludes reads, aliasing and indirect uses.
         if tcx.is_diagnostic_item(rustc_span::Symbol::intern("ptr_write"), id)
             && let [dest, value] = args
@@ -4169,7 +4245,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             let (target, types) = self.resolved(id, generic_args.skip_binder());
             if target.is_local() {
                 let key = self.call_key(target, types)?;
-                let text = self.invoke_instantiated(key, &[receiver], None, Some(types), None)?;
+                let text =
+                    self.invoke_instantiated(key, &[receiver], None, Some(types), None, None)?;
                 return Ok(format!("{{ {buf}.push({text}) }}"));
             }
             let caller = &self.program.functions[&self.key];
@@ -4538,6 +4615,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             if source.is_integral() && dest.is_integral() {
                 return self.scalar_conversion(arg, dest);
             }
+            if source.is_integral() && dest.is_enum() {
+                return self.checked_enum_transmute(arg, source, dest);
+            }
             let value = self.expr(arg)?;
             return Ok(if source.is_floating_point() {
                 format!("({value}).to_bits()")
@@ -4867,11 +4947,61 @@ impl<'tcx> Lower<'_, 'tcx> {
             // trap if the contract is violated; valid inputs are exact.
             let suffix = e.hir_id.local_id.as_u32();
             let input = self.unique_local(format!("baUtf8Unchecked{suffix}"));
-            if let Some(uninit) = crate::program::unsafe_utf8::byte_source(
-                self.tcx,
-                self.check.raw,
-                bytes,
-            ) {
+            let mut raw_parts = None;
+            let bytes_path = strip_trivial_hir(bytes);
+            if let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) = bytes_path.kind
+                && let hir::def::Res::Local(local) = path.res
+                && self.raw_byte_slices.contains_key(&local)
+            {
+                // A single HIR use inside a loop or closure can read the raw
+                // slice repeatedly or after the stack frame that justified
+                // its provenance. Those uses need a separate lifetime proof.
+                if self
+                    .tcx
+                    .hir_parent_iter(bytes_path.hir_id)
+                    .any(|(_, node)| {
+                        matches!(
+                            node,
+                            hir::Node::Expr(Expr {
+                                kind: E::Loop(..) | E::Closure(..),
+                                ..
+                            })
+                        )
+                    })
+                {
+                    return Err("raw byte slice repeated use".into());
+                }
+                raw_parts = self.raw_byte_slices.remove(&local);
+            }
+            if raw_parts.is_none()
+                && let Some((source, len_expr)) = self.raw_parts_byte_source(bytes)
+            {
+                raw_parts = Some(RawByteSlice {
+                    source,
+                    len: self.expr(len_expr)?,
+                });
+            }
+            if let Some(RawByteSlice { source, len }) = raw_parts {
+                let copied = self.unique_local(format!("baUtf8Bytes{suffix}"));
+                let at = self.unique_local(format!("baUtf8At{suffix}"));
+                let byte = self.unique_local(format!("baUtf8Byte{suffix}"));
+                let mut lines = Vec::new();
+                lines.push(format!(
+                    "let {input}: [Option<u8>] = ({})[..]",
+                    self.expr(source)?
+                ));
+                lines.push(format!("let {copied}: Vec<u8> = []"));
+                lines.push(format!(
+                    "for {at} in 0u64..{len} {{ match {input}[{at}] {{ .Some({byte}) => {copied}.push({byte}), .None => {{ assert false }} }} }}"
+                ));
+                lines.push(format!(
+                    "match (try std.text.from_utf8_slice({copied}[..])) {{ .Ok(baUtf8Text) => baUtf8Text, .Err(_) => {{ assert false }} }}"
+                ));
+                return Ok(block(&lines));
+            }
+            if let Some(uninit) =
+                crate::program::unsafe_utf8::byte_source(self.tcx, self.check.raw, bytes)
+            {
                 let copied = self.unique_local(format!("baUtf8Bytes{suffix}"));
                 let at = self.unique_local(format!("baUtf8At{suffix}"));
                 let byte = self.unique_local(format!("baUtf8Byte{suffix}"));
@@ -5329,6 +5459,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.invoke_at(e, target, types, &args.iter().collect::<Vec<_>>())
     }
 
+    fn static_caller_location(&self, span: rustc_span::Span) -> Code {
+        // Mirror rustc_middle::mir::consts::TyCtxt::span_as_caller_location:
+        // use the outermost expansion cause, the macro remap scope, the
+        // 1-based line, and the displayed column plus one.
+        let topmost = span.ctxt().outer_expn().expansion_cause().unwrap_or(span);
+        let line = self.tcx.sess.source_map().lookup_char_pos(topmost.lo());
+        let file = line
+            .file
+            .name
+            .display(rustc_span::RemapPathScopeComponents::MACRO)
+            .to_string_lossy();
+        let file = string_literal(&file)?;
+        Ok(format!(
+            "BaLocation {{ file: {file}, line: {}u32, column: {}u32 }}",
+            line.line as u32,
+            line.col_display as u32 + 1,
+        ))
+    }
+
+    fn caller_location(&mut self, span: rustc_span::Span) -> Code {
+        let function = &self.program.functions[&self.key];
+        if !self.in_closure
+            && let Some(index) = function.caller_context
+        {
+            // In a tracked body rustc forwards the current caller context to
+            // another tracked callee instead of rebasing it at this line.
+            return Ok(function.params[index].0.clone());
+        }
+        if !self.in_closure && track_caller(self.tcx, self.id) {
+            return Err("missing caller context".into());
+        }
+        self.static_caller_location(span)
+    }
+
     fn invoke_at(
         &mut self,
         site: &'tcx Expr<'tcx>,
@@ -5336,6 +5500,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         types: ty::GenericArgsRef<'tcx>,
         args: &[&'tcx Expr<'tcx>],
     ) -> Code {
+        if args.is_empty() && crate::program::panic_location_caller(self.tcx, target) {
+            return self.caller_location(site.span);
+        }
         let key = self.call_key(target, types)?;
         if self
             .program
@@ -5350,11 +5517,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("forwarding an unrelated formatter".into());
             }
             let buf = self.fmt_buffer().ok_or("missing formatter")?;
-            let text = self.invoke_instantiated(key, &[*value], None, Some(types), None)?;
+            let text = self.invoke_instantiated(key, &[*value], None, Some(types), None, None)?;
             return Ok(format!("{{ {buf}.push({text}) }}"));
         }
         let start = self.calls.len();
-        let code = self.invoke_instantiated(key, args, None, Some(types), None)?;
+        // Rust reports the method name, excluding the receiver and dot.
+        let span = match site.kind {
+            E::MethodCall(segment, ..) => segment.ident.span,
+            _ => site.span,
+        };
+        let code = self.invoke_instantiated(key, args, None, Some(types), None, Some(span))?;
         // A local array-view specialization may exist without a matching
         // fixed-array specialization. Only foreign calls need error bridging.
         if target.is_local() {
@@ -7773,7 +7945,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let value = self.unique_local(format!("baBoxMut{serial}"));
         let inner_ty = self.ty(inner)?;
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
-        let call = self.invoke_instantiated(key, &all, None, Some(types), Some(&[&value]))?;
+        let call = self.invoke_instantiated(key, &all, None, Some(types), Some(&[&value]), None)?;
         let scope = block(&[
             format!("let {value}: {inner_ty} = {place}.take()"),
             format!("defer {place}.set(move {value})"),
@@ -8983,6 +9155,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(code);
         }
+        if let Some(code) = self.atomic_call(e, id, receiver, args)? {
+            return Ok(code);
+        }
         if !self.char_cursors.is_empty()
             && args.is_empty()
             && let Some(code) = self.char_cursor_read(receiver, id, name)?
@@ -9864,6 +10039,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     &[receiver],
                     None,
                     Some(instance.args),
+                    None,
                     None,
                 );
             }
@@ -12035,6 +12211,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         None,
                         Some(ftypes),
                         None,
+                        None,
                     );
                 }
             }
@@ -12628,6 +12805,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             None,
             None,
             Some(&[&left_arg, &right_arg]),
+            None,
         )?;
         let setup = vec![
             format!("let {lk}: {key_ty} = ({left}).clone()"),

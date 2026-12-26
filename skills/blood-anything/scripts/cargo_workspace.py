@@ -73,8 +73,14 @@ def analyze_workspace(source, stage, rustup, config, env):
 def write_package(pkg, files):
     pkg.mkdir(exist_ok=True)
     externs = r'fn \w+\([^)]*\) -> f(?:32|64) = "([^"]+)"'
-    symbols = sorted(set(re.findall(externs, "\n".join(files.values()))))
-    ffi = "    ffi: Ffi { symbols: " + json.dumps(symbols) + " }\n" if symbols else ""
+    joined = "\n".join(files.values())
+    symbols = sorted(set(re.findall(externs, joined)))
+    if symbols:
+        ffi = "    ffi: Ffi { symbols: " + json.dumps(symbols) + " }\n"
+    elif re.search(r"(?m)^(?:pub |priv )?fn .*? needs \{ [^}]*\bstd\.Unsafe\b", joined):
+        ffi = "    ffi: Ffi {}\n"
+    else:
+        ffi = ""
     (pkg / "package.blood").write_text(package_manifest("baport", ffi))
     for filename, text in files.items():
         path = pkg / filename

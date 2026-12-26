@@ -13,10 +13,11 @@ use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_span::kw;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-mod virtual_input;
 mod direct_result;
+mod unsafe_bytes;
 pub(crate) mod unsafe_outparams;
 pub(crate) mod unsafe_utf8;
+mod virtual_input;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {
@@ -98,6 +99,10 @@ pub struct Function<'tcx> {
     pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
     pub any_type_id: Option<u128>,
     pub static_object: Option<String>,
+    // Rust input index of the sole trailing *mut u8 writer parameter.
+    // Its Blood ABI is a mutable Option byte view followed by a by-value
+    // signed cursor input.
+    pub byte_cursor_input: Option<usize>,
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub copied_callback: Option<DefId>,
@@ -143,6 +148,9 @@ pub struct Function<'tcx> {
     // Concrete local trait witnesses required by generic instantiations in
     // this body. Validation waits until every candidate method body exists.
     pub concrete_witnesses: Vec<(DefId, Ty<'tcx>)>,
+    // rustc's track_caller context is explicit at the Blood boundary. This is
+    // the appended parameter carrying the caller location, when required.
+    pub caller_context: Option<usize>,
     pub output: String,
     pub loan_projection: Option<LoanProjection<'tcx>>,
     // Shared slice output tied to the sole shared input of the Rust
@@ -292,6 +300,95 @@ fn proven_shared_view_input<'tcx>(
     Some(*source)
 }
 
+pub fn track_caller(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    tcx.codegen_fn_attrs(id)
+        .flags
+        .contains(rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::TRACK_CALLER)
+}
+
+pub fn panic_location_caller(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    if !track_caller(tcx, id) || tcx.trait_of_assoc(id).is_some() {
+        return false;
+    }
+    let Some(imp) = tcx.impl_of_assoc(id) else {
+        return false;
+    };
+    if matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true }) {
+        return false;
+    }
+    let owner = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    if !owner
+        .ty_adt_def()
+        .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::PanicLocation))
+    {
+        return false;
+    }
+    let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+    if !sig.inputs().is_empty() {
+        return false;
+    }
+    sig.output()
+        .peel_refs()
+        .ty_adt_def()
+        .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::PanicLocation))
+}
+
+// Index and other trait methods may inherit track_caller without ever
+// observing the location. Only introduce the extra parameter at a read
+// or a call that can forward it. Closures have their own caller boundary.
+fn forwards_location<'tcx>(tcx: TyCtxt<'tcx>, id: DefId) -> bool {
+    struct Scan<'tcx> {
+        tcx: TyCtxt<'tcx>,
+        check: &'tcx TypeckResults<'tcx>,
+        pending: Vec<DefId>,
+        found: bool,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+            let target = match expr.kind {
+                ExprKind::Call(fun, _) => match *self.check.expr_ty(fun).kind() {
+                    ty::FnDef(id, _) => Some(id),
+                    _ => None,
+                },
+                ExprKind::MethodCall(..) => self.check.type_dependent_def_id(expr.hir_id),
+                _ => None,
+            };
+            if let Some(callee) = target
+                && matches!(self.tcx.def_kind(callee), DefKind::Fn | DefKind::AssocFn)
+                && track_caller(self.tcx, callee)
+            {
+                if panic_location_caller(self.tcx, callee) {
+                    self.found = true;
+                    return;
+                }
+                if callee.is_local() {
+                    self.pending.push(callee);
+                }
+            }
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan {
+        tcx,
+        check: tcx.typeck(id.expect_local()),
+        pending: vec![id],
+        found: false,
+    };
+    let mut visited = HashSet::new();
+    while let Some(callee) = scan.pending.pop() {
+        if visited.insert(callee)
+            && let Some(body) = tcx.hir_maybe_body_owned_by(callee.expect_local())
+        {
+            scan.check = tcx.typeck(callee.expect_local());
+            hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+            if scan.found {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // Both the signature and the body need the same concrete Rust types, including
 // references hidden behind associated types and the error type used by '?'.
 pub fn normalized_signature<'tcx>(
@@ -376,6 +473,7 @@ fn callable<'tcx>(
         .iter()
         .map(|ty| crate::types::erase_bound_regions(tcx, ty))
         .collect();
+    let static_factory = inputs.is_empty() && types.static_handle(output).is_some();
     let output = crate::types::erase_bound_regions(tcx, output);
     let input_ok = |ty: ty::Ty<'tcx>| {
         let inner = ty.peel_refs();
@@ -390,7 +488,10 @@ fn callable<'tcx>(
         .walk()
         .filter_map(|arg| arg.as_type())
         .any(|ty| result_parts(tcx, ty).is_some());
-    if inputs.iter().any(|ty| !input_ok(*ty)) || types.borrowed(output) || fallible {
+    if inputs.iter().any(|ty| !input_ok(*ty))
+        || (types.borrowed(output) && !static_factory)
+        || fallible
+    {
         if kinds.contains(&ty::ClosureKind::Fn) {
             return Err("unsupported function parameter".into());
         }
@@ -2275,12 +2376,27 @@ impl<'tcx> Function<'tcx> {
         } else {
             BTreeSet::new()
         };
-        if sig.c_variadic()
-            || (sig.safety().is_unsafe()
-                && unsafe_outparams.is_empty()
-                && !unsafe_utf8::proven(tcx, id))
-        {
+        let byte_cursor_input = if sig.safety().is_unsafe() && unsafe_outparams.is_empty() {
+            unsafe_bytes::writer_input(types, sig)
+        } else {
+            None
+        };
+        self.byte_cursor_input = byte_cursor_input;
+        if sig.c_variadic() {
             return Err("unsafe or variadic function".into());
+        }
+        if sig.safety().is_unsafe()
+            && unsafe_outparams.is_empty()
+            && byte_cursor_input.is_none()
+            && !unsafe_utf8::proven(tcx, id)
+        {
+            if !crate::lower::static_handle_writer(types, id)
+                && !crate::lower::atomic_store_wrapper(tcx, id)
+            {
+                return Err("unsafe or variadic function".into());
+            }
+            // Callers must uphold the synchronization contract of racy setters.
+            self.effects.needs.insert("std.Unsafe".into());
         }
         let body = tcx.hir_body_owned_by(id.expect_local());
         if key.args.is_none() {
@@ -2685,6 +2801,22 @@ impl<'tcx> Function<'tcx> {
                 self.params.push((name, mapped));
                 continue;
             }
+            if byte_cursor_input == Some(index) {
+                let ty::RawPtr(pointee, hir::Mutability::Mut) = *ty.kind() else {
+                    return Err("byte writer pointer type".into());
+                };
+                if !matches!(pointee.kind(), ty::Uint(ty::UintTy::U8)) {
+                    return Err("byte writer pointee".into());
+                }
+                self.effects.mutable.insert(index);
+                self.params.push((name, "[Option<u8>]".into()));
+                let mut cursor = format!("baCursor{index}");
+                while self.params.iter().any(|(used, _)| *used == cursor) {
+                    cursor.push('_');
+                }
+                self.params.push((cursor, "i64".into()));
+                continue;
+            }
             if unsafe_outparams.contains(&index) {
                 let ty::RawPtr(pointee, hir::Mutability::Mut) = *ty.kind() else {
                     return Err("proved raw out-parameter type".into());
@@ -2814,8 +2946,32 @@ impl<'tcx> Function<'tcx> {
             }
             self.params.push((name, mapped));
         }
+        if track_caller(tcx, id) && forwards_location(tcx, id) {
+            let trait_impl = tcx
+                .impl_of_assoc(id)
+                .is_some_and(|imp| matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true }));
+            if tcx.trait_of_assoc(id).is_some() || trait_impl {
+                return Err("track_caller trait operation".into());
+            }
+            let mut used: HashSet<_> = self.params.iter().map(|(name, _)| name.clone()).collect();
+            for param in body.params {
+                if let PatKind::Binding(_, _, name, None) = param.pat.kind {
+                    used.insert(ident(name));
+                }
+            }
+            let name = unique_name("baCallerLocation".into(), &mut used);
+            types.panic_location_used.set(true);
+            self.caller_context = Some(self.params.len());
+            self.params.push((name, "BaLocation".into()));
+        }
         let mut output = sig.output();
-        if key.args.is_none() && let Some((result, value)) = static_object(types, body, output) {
+        if types.static_handle(output).is_some() {
+            self.output = types.blood(output)?;
+            return Ok(());
+        }
+        if key.args.is_none()
+            && let Some((result, value)) = static_object(types, body, output)
+        {
             self.static_object = Some(value);
             self.output = result;
             return Ok(());
@@ -5465,6 +5621,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         external_definitions: Default::default(),
         external_validating: Default::default(),
         implementations: HashMap::new(),
+        global_objects: HashMap::new(),
         trait_implementations: HashMap::new(),
         all_trait_impls: HashMap::new(),
         unsafe_outparams: HashMap::new(),
@@ -5551,6 +5708,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             _ => (),
         }
     }
+    types.collect_global_objects(&body_owners);
     let mut traits: Vec<_> = types.implementations.keys().copied().collect();
     traits.sort_by_key(|&id| tcx.def_path_str(id));
     data.extend(traits);

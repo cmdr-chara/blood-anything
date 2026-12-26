@@ -4715,6 +4715,16 @@ fn log_kvs_forwarding() {
 }
 
 fn levels() {
+    let caller = log::__private_api::loc();
+    println!("test \"log forwards the caller location\" {{");
+    println!(
+        "    let site = BaLocation {{ file: {:?}, line: {}u32, column: {}u32 }}",
+        caller.file(), caller.line(), caller.column()
+    );
+    println!("    let got = loc(site)");
+    println!("    assert got.file == site.file && got.line == site.line && got.column == site.column");
+    println!("}}");
+
     println!("test \"level iterator initial ranges\" {{");
     for (constructor, range) in [
         ("Level_iter", log::Level::iter().map(|level| level as usize).collect::<Vec<_>>()),
@@ -7677,6 +7687,99 @@ fn integer_digits() {
     }
 }
 
+fn floating_digits() {
+    // Exponents advance from the start. Mantissas write backwards from
+    // the end. Compare both guarded ranges to Rust's decimal digits.
+    fn guarded(name: &str, value: i64, suffix: &str, backwards: bool) {
+        let text = value.to_string();
+        let mut bytes = [0xff; 24];
+        bytes[2..2 + text.len()].copy_from_slice(text.as_bytes());
+        let cursor = if backwards { 2 + text.len() } else { 2 };
+        println!("test \"{name} {value}\" {{");
+        println!("    let buf = [Option<u8>.Some(255u8); 24]");
+        let call = format!("{name}({value}{suffix}, mut buf, {cursor}i64)");
+        if backwards {
+            println!("    {call}");
+        } else {
+            println!("    assert {call} == {}u64", text.len());
+        }
+        for (i, byte) in bytes.iter().enumerate() {
+            println!("    assert buf[{i}] == Option<u8>.Some({byte}u8)");
+        }
+        println!("}}");
+    }
+    for exponent in [-324, -100, -99, -9, 0, 9, 10, 99, 100, 308] {
+        guarded("write_exponent3", exponent, "i64", false);
+        if (-99..=99).contains(&exponent) {
+            guarded("write_exponent2", exponent, "i64", false);
+        }
+    }
+    for mantissa in [0, 9, 10, 99, 100, 9999, 10000, 123456789, 98765432101234567] {
+        guarded("write_mantissa_long", mantissa, "u64", true);
+        if u32::try_from(mantissa).is_ok() {
+            guarded("write_mantissa", mantissa, "u32", true);
+        }
+    }
+    // Use the Rust writer on initialized storage so even writes outside
+    // the returned text are observable. Keep guards on both ends.
+    macro_rules! check {
+        ($ty:ident, $writer:ident) => {{
+            let ty = stringify!($ty);
+            let mut original = ryu::Buffer::new();
+            for method in ["format", "format_finite"] {
+                println!("test \"{ty} generic {method} with reused storage\" {{");
+                println!("    let storage = buffer__Buffer_new()");
+                let mut expected = [0xffu8; 32];
+                for value in [
+                    $ty::MIN, 0.0, -0.0, $ty::from_bits(1), -$ty::MIN_POSITIVE, 1.25,
+                    12345.678, 1e10, 1e-5, 1e-8, $ty::MAX, $ty::INFINITY,
+                    $ty::NEG_INFINITY, -$ty::NAN,
+                ] {
+                    if method == "format_finite" && !value.is_finite() {
+                        continue;
+                    }
+                    let text = if method == "format" {
+                        original.format(value)
+                    } else {
+                        original.format_finite(value)
+                    };
+                    let arg = format!("{ty}.from_bits({})", value.to_bits());
+                    println!("    assert buffer__Buffer_{method}<{ty}>(mut storage, {arg}) == \"{text}\"");
+                    if value.is_finite() {
+                        // The pinned writer needs at most 24 writable bytes.
+                        let n = unsafe { ryu::raw::$writer(value, expected[4..28].as_mut_ptr()) };
+                        assert_eq!(&expected[4..4 + n], text.as_bytes());
+                    }
+                    for (i, &byte) in expected[4..28].iter().enumerate() {
+                        if byte == 0xff {
+                            println!("    assert storage.bytes[{i}].is_none()");
+                        } else {
+                            println!("    assert storage.bytes[{i}] == Option<u8>.Some({byte}u8)");
+                        }
+                    }
+                }
+                println!("}}");
+            }
+            for value in [$ty::MIN, -0.0, $ty::from_bits(1), 1.25, 1e10, 12345.678, $ty::MAX] {
+                let mut bytes = [0xffu8; 32];
+                let n = unsafe { ryu::raw::$writer(value, bytes[4..28].as_mut_ptr()) };
+                let arg = format!("{ty}.from_bits({})", value.to_bits());
+                for name in [stringify!($writer), concat!(stringify!($ty), "_write_to_ryu_buffer")] {
+                    println!("test \"{name} guarded output {}\" {{", value.to_bits());
+                    println!("    let buf = [Option<u8>.Some(255u8); 32]");
+                    println!("    assert {name}({arg}, mut buf, 4i64) == {n}u64");
+                    for (i, byte) in bytes.iter().enumerate() {
+                        println!("    assert buf[{i}] == Option<u8>.Some({byte}u8)");
+                    }
+                    println!("}}");
+                }
+            }
+        }};
+    }
+    check!(f32, format32);
+    check!(f64, format64);
+}
+
 fn buffer_sizes<T: Clone + Default>(prefix: &str, new: T) {
     // Both pinned buffers contain a single byte array. Compare its length
     // without inspecting any uninitialized Rust storage.
@@ -8731,7 +8834,10 @@ fn main() {
             buffer_sizes("", itoa::Buffer::new());
             integer_digits();
         }
-        Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
+        Some("ryu") => {
+            buffer_sizes("buffer__", ryu::Buffer::new());
+            floating_digits();
+        }
         Some("imageproc-panics") => rect_tryfrom_panic_tests(),
         Some("imageproc") => {
             typed_fmt::imageproc();

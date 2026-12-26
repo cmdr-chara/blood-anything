@@ -933,6 +933,8 @@ pub struct Types<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub names: HashMap<DefId, String>,
     pub implementations: HashMap<DefId, Vec<DefId>>,
+    // Traits used through shared, static handles in mutable global slots.
+    pub global_objects: HashMap<DefId, DefId>,
     pub trait_implementations: HashMap<DefId, Vec<DefId>>,
     pub all_trait_impls: HashMap<DefId, Vec<DefId>>,
     // Private unsafe functions whose raw mutable scalar parameters are
@@ -3406,7 +3408,10 @@ impl<'tcx> Types<'tcx> {
             if !variants.iter().all(|(ty, _)| seen.insert(ty.clone())) {
                 return Err(format!("colliding witness implementors for {name}"));
             }
-            let variants: Vec<_> = variants.into_iter().map(|(_, v)| v).collect();
+            let mut variants: Vec<_> = variants.into_iter().map(|(_, v)| v).collect();
+            if self.global_objects.values().any(|&owner| owner == id) {
+                variants.push("Host { token: u64 }".into());
+            }
             if variants.is_empty() {
                 // Every implementor is uninhabited, so no value of this
                 // witness can ever be constructed or named by a reachable
