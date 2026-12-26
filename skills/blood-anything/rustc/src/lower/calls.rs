@@ -8474,6 +8474,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                 }
             };
+            if name == "as_ref" {
+                let output = self.check.expr_ty(e).peel_refs();
+                let read = if output.is_str() && crate::types::cow_str(tcx, ty) {
+                    Some("baCowStrRead")
+                } else if matches!(output.kind(), ty::Slice(element) if *element == tcx.types.u8)
+                    && crate::types::cow_byte_slice(tcx, ty)
+                {
+                    Some("baCowBytesRead")
+                } else {
+                    None
+                };
+                if let Some(read) = read {
+                    return Ok(format!("{read}(({}).clone())", self.expr(receiver)?));
+                }
+            }
             let output_element = match self.check.expr_ty(e).peel_refs().kind() {
                 ty::Slice(element) => Some(*element),
                 _ => None,

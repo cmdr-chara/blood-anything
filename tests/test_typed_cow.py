@@ -79,6 +79,97 @@ pub fn run(n: u32) -> u32 {
         self.assertIn("Owned {", blood)
         self.assertIn("baCowStrRead((x.key).clone()) == \"true\"", blood)
 
+
+    def test_cow_as_ref_read_in_trait_impls(self):
+        source = self.root / "cow_asref.rs"
+        source.write_text(r"""
+use std::borrow::Cow;
+
+pub trait AppendLen {
+    fn append_len(&mut self, out: &mut String) -> usize;
+}
+impl<'a> AppendLen for Cow<'a, str> {
+    fn append_len(&mut self, out: &mut String) -> usize {
+        out.push_str(self.as_ref());
+        self.as_ref().len()
+    }
+}
+impl<'a> AppendLen for &'a Cow<'a, str> {
+    fn append_len(&mut self, out: &mut String) -> usize {
+        out.push_str(self.as_ref());
+        self.as_ref().len()
+    }
+}
+fn make_owned(calls: &mut u32) -> Cow<'static, str> {
+    *calls += 1;
+    Cow::Owned("abc".to_string())
+}
+pub fn asref_effect(calls: &mut u32) -> usize {
+    let mut cow = make_owned(calls);
+    let mut out = String::new();
+    let len = cow.append_len(&mut out);
+    len + out.len() + (*calls as usize) + if out == "abc" { 100 } else { 0 }
+}
+pub fn asref_literal() -> usize {
+    let mut cow = Cow::Borrowed("xy");
+    let mut out = String::new();
+    let len = cow.append_len(&mut out);
+    len + out.len() + if out == "xy" { 100 } else { 0 }
+}
+pub fn bytes_asref(x: Cow<'static, [u8]>) -> usize {
+    x.as_ref().len() + x.as_ref()[0] as usize
+}
+pub fn bytes_owned() -> usize {
+    bytes_asref(Cow::Owned(vec![7, 8]))
+}
+pub fn bytes_borrowed() -> usize {
+    bytes_asref(Cow::Borrowed(&[7, 8]))
+}
+pub struct Odd(Cow<'static, str>);
+impl AsRef<str> for Odd {
+    fn as_ref(&self) -> &str { "odd" }
+}
+pub fn custom_asref() -> usize {
+    Odd(Cow::Owned("longer".into())).as_ref().len()
+}
+""")
+        output = self.root / "port"
+        report, items = self.translate(source, output)
+        self.assertEqual(report["blocked"], 0)
+        for name in [
+            "std__borrow__Cow__a__str__append_len",
+            "__a_std__borrow__Cow__a__str__append_len",
+            "asref_effect",
+            "asref_literal",
+            "bytes_asref",
+            "bytes_owned",
+            "bytes_borrowed",
+            "custom_asref",
+        ]:
+            self.assertIsNone(items[name]["todo"], name)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + r"""
+fn main() {
+    println!("namespace baport");
+    let mut calls = 0u32;
+    let effect = asref_effect(&mut calls);
+    println!("test \"cow as_ref effect and content\" {{");
+    println!("    let calls: u32 = 0");
+    println!("    assert asref_effect(mut calls) == {effect}u64");
+    println!("    assert calls == {calls}u32");
+    println!("}}");
+    println!("test \"cow as_ref literal\" {{ assert asref_literal() == {}u64 }}", asref_literal());
+    println!("test \"cow bytes as_ref owned\" {{ assert bytes_owned() == {}u64 }}", bytes_owned());
+    println!("test \"cow bytes as_ref borrowed\" {{ assert bytes_borrowed() == {}u64 }}", bytes_borrowed());
+    println!("test \"custom as_ref impl remains direct\" {{ assert custom_asref() == {}u64 }}", custom_asref());
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition", "2024", oracle, "-o", binary], check=True)
+        (output / "cow_asref_test.blood").write_bytes(subprocess.check_output([binary]))
+        subprocess.run(["blood", "check", "--db", self.root / "check.db"], cwd=output, check=True)
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "test.db"], cwd=output, check=True)
+
     def test_lossy_utf8_keeps_variant_and_consumes_input_once(self):
         source = self.root / "lossy.rs"
         source.write_text(r"""
