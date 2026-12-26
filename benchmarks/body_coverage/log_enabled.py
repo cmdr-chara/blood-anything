@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differentially validate log::__private_api::enabled on a translated log port."""
+"""Differentially validate enabled, record builders, and reference log forwarding."""
 
 import argparse
 import os
@@ -17,8 +17,18 @@ impl Log for Tape {
     fn enabled(&self, metadata: &Metadata<'_>) -> bool {
         metadata.level() <= Level::Info && metadata.target().len() != 4
     }
-    fn log(&self, _record: &Record<'_>) {}
+    fn log(&self, record: &Record<'_>) {
+        assert_eq!(record.level(), Level::Warn);
+        assert_eq!(record.target(), "hité🦀");
+        assert_eq!(record.module_path(), Some("server"));
+        assert_eq!(record.file(), Some("app.rs"));
+        assert_eq!(record.line(), Some(433));
+    }
     fn flush(&self) {}
+}
+
+fn forward<T: ?Sized + Log>(logger: &T, record: &Record<'_>) {
+    <&T as Log>::log(&logger, record)
 }
 
 fn main() {
@@ -82,6 +92,11 @@ fn main() {
             && static_record.file() == Some("staticfile")
             && static_record.level() == Level::Info
     );
+
+    let mut effects = 0u32;
+    forward::<Tape>(&{ effects += 1; Tape }, &custom);
+    <&Tape as Log>::log(&&Tape, &{ effects += 1; custom });
+    println!("forward={}", effects == 2);
 }
 '''
 
@@ -101,6 +116,13 @@ def behavior(results: list[bool]) -> str:
         "impl BaTrait_Log for Tape {",
         "    fn enabled(arg0: Self, arg1: Metadata) -> bool {",
         "        (match arg1.level { .Error => true, .Warn => true, .Info => true, _ => false }) && arg1.target.len() != 4",
+        "    }",
+        "    fn log(arg0: Self, arg1: RecordView) -> () {",
+        "        match Record__a__level(arg1) { .Warn => (), _ => assert false }",
+        "        assert Record__a__target(arg1) == \"hité🦀\"",
+        "        assert Record__a__module_path(arg1) == Option<str>.Some(\"server\")",
+        "        assert Record__a__file(arg1) == Option<str>.Some(\"app.rs\")",
+        "        assert Record__a__line(arg1) == Option<u32>.Some(433u32)",
         "    }",
         "    fn flush(arg0: Self) -> () { () }",
         "}",
@@ -150,6 +172,20 @@ def behavior(results: list[bool]) -> str:
         '    assert Record__a__file(static_record) == Option<str>.Some("staticfile")',
         "    match Record__a__level(static_record) { .Info => (), _ => assert false }",
         "}",
+        "",
+        'test "reference blanket log forwards a partial record view" {',
+        "    let builder = Record__a__builder()",
+        "    let ignored_level = RecordBuilder__a__level(mut builder, Level.Warn)",
+        '    let ignored_target = RecordBuilder__a__target(mut builder, "hité🦀")',
+        '    let ignored_module = RecordBuilder__a__module_path(mut builder, Option<str>.Some("server"))',
+        '    let ignored_file = RecordBuilder__a__file(mut builder, Option<str>.Some("app.rs"))',
+        "    let ignored_line = RecordBuilder__a__line(mut builder, Option<u32>.Some(433u32))",
+        "    let custom = RecordBuilder__a__build(builder)",
+        "    let effects = 0u32",
+        "    _T_log<Tape>({ effects += 1u32; Tape { marker: 0 } }, custom)",
+        "    _T_log<Tape>(Tape { marker: 0 }, { effects += 1u32; custom })",
+        "    assert effects == 2u32",
+        "}",
     ])
     return "\n".join(lines) + "\n"
 
@@ -180,11 +216,11 @@ def main() -> int:
             capture_output=True,
         )
         lines_out = run.stdout.splitlines()
-        if len(lines_out) != 9:
-            raise RuntimeError(f"expected 9 oracle results, got {len(lines_out)}")
+        if len(lines_out) != 10:
+            raise RuntimeError(f"expected 10 oracle results, got {len(lines_out)}")
         results = [line == "true" for line in lines_out[:5]]
         record_checks = lines_out[5:]
-        if record_checks != ["default=true", "custom=true", "reused=true", "static=true"]:
+        if record_checks != ["default=true", "custom=true", "reused=true", "static=true", "forward=true"]:
             raise RuntimeError(f"Rust record oracle failed: {record_checks}")
         port_copy = work / "port"
         shutil.copytree(args.port, port_copy)
@@ -209,10 +245,10 @@ def main() -> int:
         print(test.stdout + test.stderr, end="")
         if test.returncode != 0:
             return test.returncode
-        if "executed=2 passed=2" not in test.stdout + test.stderr:
-            print("expected executed=2 passed=2", file=sys.stderr)
+        if "executed=3 passed=3" not in test.stdout + test.stderr:
+            print("expected executed=3 passed=3", file=sys.stderr)
             return 1
-    print("log enabled and record builders: Rust oracle and native Blood matched 5 logger cases plus default/custom/reused/static records")
+    print("log enabled, record builders, and reference log forwarding: Rust oracle and native Blood matched 5 logger cases plus default/custom/reused/static/forward records")
     return 0
 
 

@@ -1022,6 +1022,50 @@ impl<'tcx> Types<'tcx> {
         self.view_type(def.did(), payload)
     }
 
+    // A trait operation receives the partial input as a value snapshot. That
+    // is exact for an immutable Rust borrow only when every represented field
+    // is inert data: interior mutability or host-cell projections could make
+    // the live referent diverge from the snapshot during the call.
+    pub fn partial_view_snapshot_stable(&self, payload: Ty<'tcx>) -> bool {
+        self.partial_view_snapshot_stable_at(payload, 0)
+    }
+
+    fn partial_view_snapshot_stable_at(&self, payload: Ty<'tcx>, depth: u32) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        let Some(def) = payload.ty_adt_def() else {
+            return false;
+        };
+        let Some(view) = self.views.get(&def.did()) else {
+            return false;
+        };
+        if !view.cells.is_empty() || !view.summaries.is_empty() || !def.is_struct() {
+            return false;
+        }
+        let ty::Adt(_, args) = payload.kind() else {
+            return false;
+        };
+        def.non_enum_variant().fields.iter().all(|field| {
+            let Some(nested) = view.fields.get(&field.name) else {
+                return true;
+            };
+            let field_ty = self
+                .tcx
+                .type_of(field.did)
+                .instantiate(self.tcx, args)
+                .skip_normalization();
+            if let Some(child) = nested {
+                field_ty
+                    .ty_adt_def()
+                    .is_some_and(|def| def.did() == *child)
+                    && self.partial_view_snapshot_stable_at(field_ty, depth + 1)
+            } else {
+                self.cloneable_data(field_ty)
+            }
+        })
+    }
+
     pub fn input_type(
         &self,
         body: &'tcx hir::Body<'tcx>,
