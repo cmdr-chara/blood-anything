@@ -4878,10 +4878,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             let suffix = e.hir_id.local_id.as_u32();
             let input = self.unique_local(format!("baUtf8Unchecked{suffix}"));
             let mut raw_parts = None;
-            if let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) =
-                strip_trivial_hir(bytes).kind
+            let bytes_path = strip_trivial_hir(bytes);
+            if let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) = bytes_path.kind
                 && let hir::def::Res::Local(local) = path.res
+                && self.raw_byte_slices.contains_key(&local)
             {
+                // A single HIR use inside a loop or closure can read the raw
+                // slice repeatedly or after the stack frame that justified
+                // its provenance. Those uses need a separate lifetime proof.
+                if self.tcx.hir_parent_iter(bytes_path.hir_id).any(|(_, node)| {
+                    matches!(
+                        node,
+                        hir::Node::Expr(Expr { kind: E::Loop(..) | E::Closure(..), .. })
+                    )
+                }) {
+                    return Err("raw byte slice repeated use".into());
+                }
                 raw_parts = self.raw_byte_slices.remove(&local);
             }
             if raw_parts.is_none()

@@ -81,6 +81,28 @@ impl Buffer {
         }
     }
 
+
+    pub fn slice_in_closure<T: Bytes>(&mut self, value: T) -> usize {
+        unsafe {
+            let n = value.write_bytes(self.bytes.as_mut_ptr().cast::<u8>());
+            let slice = slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>(), n);
+            let read = || str::from_utf8_unchecked(slice);
+            read().len()
+        }
+    }
+
+    pub fn slice_in_loop<T: Bytes>(&mut self, value: T) -> usize {
+        unsafe {
+            let n = value.write_bytes(self.bytes.as_mut_ptr().cast::<u8>());
+            let slice = slice::from_raw_parts(self.bytes.as_ptr().cast::<u8>(), n);
+            let mut total = 0;
+            for _ in 0..1 {
+                total += str::from_utf8_unchecked(slice).len();
+            }
+            total
+        }
+    }
+
     pub fn indirect_pointer<T: Bytes>(&mut self, value: T) -> &str {
         unsafe {
             let ptr = self.bytes.as_mut_ptr().cast::<u8>();
