@@ -425,3 +425,57 @@ pub fn valid() -> i32 { 1 }
 """)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertEqual(todos["escape"], "mutable pattern alias")
+
+    def test_indexed_optional_fill(self):
+        report = self.translate("""
+struct Table { slots: [Option<Vec<i8>>; 2], calls: i32 }
+impl Table {
+    fn apply(&mut self, mut i: usize, n: i32) -> Result<i32, i32> {
+        if let Some(v) = &mut self.slots[{ self.calls += 1; i }] {
+            i = 1;
+            v.fill({ self.calls += 2; 7 });
+            if n == 0 { return { v.fill(9); Ok(i as i32) }; }
+            let next = value(n)?;
+            v.fill(next);
+            return Ok(2);
+        }
+        Ok(0)
+    }
+}
+fn value(n: i32) -> Result<i8, i32> {
+    if n < 0 { Err(3) } else { Ok(4) }
+}
+pub fn indexed_fill(n: i32) -> i32 {
+    let mut table = Table { slots: [Some(vec![1, 2]), None], calls: 0 };
+    let result = match table.apply((n == 1) as usize, n) { Ok(k) => k, Err(k) => k };
+    let sum = match &table.slots[0] { Some(v) => v[0] as i32 + v[1] as i32, None => 99 };
+    1000 * table.calls + 100 * result + sum
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["indexed_fill"])
+        self.assertEqual(report["verified_samples"], 128)
+        (self.port / "fill_test.blood").write_text("""namespace baport
+test "fill writes the selected slot before return and error propagation" {
+    assert indexed_fill(-1) == 3314 && indexed_fill(0) == 3118
+    assert indexed_fill(1) == 1003 && indexed_fill(2) == 3208
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_indexed_optional_fill_rejections(self):
+        report = self.translate("""
+fn text(slots: &mut [Option<Vec<String>>]) {
+    if let Some(v) = &mut slots[0] { v.fill(String::new()); }
+}
+fn alias(slots: &mut [Option<Vec<i8>>]) {
+    if let Some(v) = &mut slots[0] {
+        let other = &mut *v;
+        other.fill(1);
+    }
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertEqual(todos["text"], "fill of a non-scalar element")
+        self.assertEqual(todos["alias"], "unsafe Option::as_mut alias use")
