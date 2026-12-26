@@ -159,6 +159,7 @@ impl<'tcx> Types<'tcx> {
         let mut used_params = HashSet::new();
         let mut rendered = Vec::new();
         let mut partial = false;
+        let mut has_direct_field = false;
         for field in tcx.adt_def(id).all_fields() {
             let ty = tcx
                 .type_of(field.did)
@@ -224,6 +225,9 @@ impl<'tcx> Types<'tcx> {
                 None
             };
             if let Some(mapped) = mapped {
+                // Optional projections and resolved array aliases must not
+                // displace an existing cell-only getter snapshot.
+                has_direct_field |= !ty.has_aliases() && (optional.is_none() || nested.is_none());
                 rendered.push(format!("{}: {mapped}", ident(field.name)));
                 fields.insert(field.name, nested);
                 let mut record_params = |field: Ty<'tcx>| {
@@ -247,9 +251,8 @@ impl<'tcx> Types<'tcx> {
             }
         }
         let mut cells = HashMap::new();
-        if fields.is_empty() && !self.names.contains_key(&id) {
+        if !has_direct_field && !self.names.contains_key(&id) {
             // A host taking this snapshot passes None when try_borrow fails.
-            // Keep existing nonempty views and their construction ABI intact.
             for field in tcx.adt_def(id).all_fields() {
                 let ty = tcx
                     .type_of(field.did)
@@ -266,6 +269,11 @@ impl<'tcx> Types<'tcx> {
                     if let Some(state) = self.views.get(&inner.did())
                         && !state.fields.is_empty()
                     {
+                        if cells.is_empty() {
+                            fields.clear();
+                            rendered.clear();
+                            used_params.clear();
+                        }
                         rendered.push(format!("{}: Option<{}>", ident(field.name), state.name));
                         cells.insert(field.name, inner.did());
                     }

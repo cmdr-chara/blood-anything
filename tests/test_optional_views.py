@@ -204,6 +204,42 @@ fn main() {
 }
 ''')
 
+    def test_optional_fields_preserve_cell_getter(self):
+        source = """
+use std::{cell::{Ref, RefCell}, rc::Rc};
+pub struct State { value: u32, hidden: Rc<u32> }
+pub struct Owner {
+    state: RefCell<State>,
+    skin: Option<Rc<u32>>,
+    texture: Option<State>,
+}
+impl Owner {
+    pub fn state(&self) -> Ref<'_, State> { self.state.borrow() }
+    pub fn read(&self) -> u32 { self.state().value }
+    pub fn hidden(&self) -> u32 { *self.state().hidden }
+    pub fn count(&self) -> usize { Rc::strong_count(self.skin.as_ref().unwrap()) }
+}
+"""
+        todos = self.translate(source)
+        self.assertIsNone(todos["Owner_read"])
+        for name in ("Owner_hidden", "Owner_count", "Owner_state"):
+            self.assertTrue(todos[name], name)
+        self.compare(source, r'''
+fn main() {
+    let handle = Rc::new(8);
+    let owner = Owner {
+        state: RefCell::new(State { value: 37, hidden: handle.clone() }),
+        skin: Some(handle.clone()),
+        texture: None,
+    };
+    let guard = owner.state();
+    println!("test \"cell getter\" {{");
+    println!("    let o = OwnerView {{ state: .Some(StateView {{ value: {} }}) }}", guard.value);
+    println!("    assert Owner_read(o) == {}\n}}", owner.read());
+    assert_eq!(Rc::strong_count(&handle), 3);
+}
+''')
+
     def test_reject_unchecked_uses(self):
         todos = self.translate(SOURCE + """
 fn cache(g: &Geometry) -> usize {
