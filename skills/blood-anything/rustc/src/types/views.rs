@@ -805,6 +805,56 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // Only a direct, represented subobject can be projected by a getter.
+    // Reject implicit conversions, custom derefs and pointer-backed fields.
+    pub fn nested_view_getter(
+        &self,
+        body: &'tcx hir::Body<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Option<(String, hir::HirId)> {
+        let ty::Ref(_, payload, mutability) = *output.kind() else {
+            return None;
+        };
+        if !self.is_partial_view(payload) {
+            return None;
+        }
+        let (binding, tail) = getter_tail(body)?;
+        let E::AddrOf(hir::BorrowKind::Ref, borrow, place) = tail.kind else {
+            return None;
+        };
+        let E::Field(base, field) = place.kind else {
+            return None;
+        };
+        let check = self.tcx.typeck_body(body.id());
+        let ty::Ref(_, owner, _) = *check.expr_ty(base).kind() else {
+            return None;
+        };
+        if borrow != mutability
+            || !local_path(base, binding)
+            || !self.is_partial_view(owner)
+            || check.expr_ty_adjusted(base) != owner
+            || check.expr_adjustments(tail).iter().any(|adj| {
+                !matches!(
+                    adj.kind,
+                    Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_)
+                )
+            })
+            || !check.expr_adjustments(place).is_empty()
+            || self.tcx.erase_and_anonymize_regions(check.expr_ty(place))
+                != self.tcx.erase_and_anonymize_regions(check.expr_ty_adjusted(tail).peel_refs())
+        {
+            return None;
+        }
+        let view = self.views.get(&owner.ty_adt_def()?.did())?;
+        let nested = view.fields.get(&field.name)?;
+        (*nested == Some(payload.ty_adt_def()?.did())).then(|| (ident(field), tail.hir_id))
+    }
+
+    pub fn partial_view_type(&self, payload: Ty<'tcx>) -> Code {
+        let def = payload.ty_adt_def().ok_or("expected a partial struct")?;
+        self.view_type(def.did(), payload)
+    }
+
     pub fn input_type(
         &self,
         body: &'tcx hir::Body<'tcx>,

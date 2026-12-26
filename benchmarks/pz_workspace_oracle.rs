@@ -638,6 +638,8 @@ fn inventory(types: &str) -> String {
 }
 
 fn sprite_model() -> String {
+    use pz_scripts::ScriptObject;
+    use pz_scripts::objects::entity::{ComponentScript, components::combat::DurabilityScript};
     use pz_scripts::objects::models::SpriteModel;
     let mut source = SpriteModel::new();
     source.scale = 1.5;
@@ -693,6 +695,33 @@ test "sprite setter preserves receiver state" {
     check(&mut tests, "returned[0]", owner.set(&source));
     check(&mut tests, "owner", &owner);
     check(&mut tests, "source", &source);
+    let mut durability = DurabilityScript::new();
+    tests.push_str(
+        r#"    let component_base = BaseScriptObjectView { loaded_script_bodies: [], script_object_type: .EntityComponent, script_object_name: .Some("Durability"), script_version: -1, enabled: true, debug_only: false }
+    let component = ComponentBaseView { base: component_base, type_: .Durability, parent_name: .None }
+    let durability = DurabilityScriptView { component: component, max_hit_points: 0.0f32, current_hit_points: 0.0f32, material: .None }
+"#,
+    );
+    for (i, enabled) in [true, false, true].into_iter().enumerate() {
+        owner.base_mut().enabled = enabled;
+        durability.component_mut().base.enabled = !enabled;
+        writeln!(
+            tests,
+            r#"    let b{i} = objects__models__sprite_model__SpriteModel_base_mut(mut owner)
+    let c{i} = objects__entity__components__combat__durability_script__DurabilityScript_component_mut(mut durability)
+    assert b{i}.len() == 1 && c{i}.len() == 1
+    b{i}[0].enabled = {enabled}
+    c{i}[0].base.enabled = {}
+    owner.base = b{i}[0].clone()
+    durability.component = c{i}[0].clone()
+    assert objects__models__sprite_model__SpriteModel_base(owner).enabled == {}
+    assert objects__entity__components__combat__durability_script__DurabilityScript_component(durability).base.enabled == {}"#,
+            !enabled,
+            owner.base().enabled,
+            durability.component().base.enabled,
+        )
+        .unwrap();
+    }
     tests.push_str("}\n");
     tests
 }

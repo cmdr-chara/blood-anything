@@ -308,6 +308,61 @@ test "update the same owner" {
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "loan.db"],
                        cwd=self.port, check=True)
 
+    def test_nested_partial_field_borrows(self):
+        source = r"""
+use std::rc::Rc;
+pub struct Leaf<T> { count: T, hidden: Rc<u32> }
+pub struct Holder<T> { leaf: Leaf<T>, flag: bool }
+impl<T: Copy> Holder<T> {
+    pub fn leaf(&self) -> &Leaf<T> { &self.leaf }
+    pub fn leaf_mut(&mut self) -> &mut Leaf<T> { &mut self.leaf }
+    pub fn side(&mut self) -> &mut Leaf<T> { self.flag = true; &mut self.leaf }
+}
+impl Leaf<u32> {
+    pub fn bump(&mut self, n: u32) { self.count += n; }
+    pub fn count(&self) -> u32 { self.count }
+}
+pub fn update(h: &mut Holder<u32>, n: u32) -> Result<u32, u32> {
+    h.leaf_mut().bump(n);
+    if n == 2 { return Err(2); }
+    Ok(h.leaf().count())
+}
+pub fn hidden(h: &Holder<u32>) -> Rc<u32> { h.leaf().hidden.clone() }
+pub struct Handle { shared: Rc<Leaf<u32>> }
+pub fn escape(h: &Handle) -> &Leaf<u32> { &h.shared }
+"""
+        todos = self.translate(source)
+        for name in ("Holder_T__leaf", "Holder_T__leaf_mut", "update"):
+            self.assertIsNone(todos[name], todos)
+        for name in ("Holder_T__side", "hidden", "escape"):
+            self.assertTrue(todos[name], name)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r"""
+fn main() {
+    let mut h = Holder { leaf: Leaf { count: 3u32, hidden: Rc::new(5) }, flag: false };
+    for n in [0, 2, 7] {
+        let result = update(&mut h, n).unwrap_or(999);
+        println!("{n} {result} {}", h.leaf.count);
+    }
+}
+""")
+        binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
+        lines = ['namespace baport', 'test "field loans survive both returns" {',
+                 '    let h = HolderView<u32> { leaf: LeafView<u32> { count: 3 }, flag: false }']
+        for row in subprocess.check_output([binary], text=True).splitlines():
+            n, result, count = row.split()
+            lines.extend([
+                f"    let value{n} = update(mut h, {n}) catch {{ _ => 999u32 }}",
+                f"    assert value{n} == {result}",
+                f"    assert Holder_T__leaf<u32>(h).count == {count}",
+                f"    assert Holder_T__leaf_mut<u32>(mut h)[0].count == {count}",
+                "    assert !h.flag",
+            ])
+        (self.port / "fields_test.blood").write_text("\n".join(lines + ["}", ""]))
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "fields.db"],
+                       cwd=self.port, check=True)
+
     def test_whole_or_hidden_uses_are_blocked(self):
         todos = self.translate(SOURCE + r"""
 pub fn consume(s: State<u32>) -> u32 { s.counter.n }

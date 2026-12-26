@@ -1951,13 +1951,22 @@ impl<'tcx> Function<'tcx> {
                             "core::fmt::Formatter" | "std::fmt::Formatter"))
             );
         self.display_fmt = display_fmt;
-        // A partial view may cross the return boundary only as the exact
-        // input place. Keep the proven tail separate from all other uses.
+        // Only exempt the proven return place from the partial-view use
+        // checks. Mutable borrows write back to the input or its direct field.
+        let getter = types.nested_view_getter(body, sig.output());
         let view_loan = if let ty::Ref(_, inner, hir::Mutability::Mut) = *sig.output().kind()
             && types.is_partial_view(inner)
         {
-            loan_projection(tcx, types, key, sig)
-                .filter(|loan| matches!(loan.kind, LoanProjectionKind::Whole(_)))
+            if let Some((field, _)) = &getter {
+                Some(LoanProjection {
+                    input: 0,
+                    payload: inner,
+                    kind: LoanProjectionKind::Field(vec![field.clone()]),
+                })
+            } else {
+                loan_projection(tcx, types, key, sig)
+                    .filter(|loan| matches!(loan.kind, LoanProjectionKind::Whole(_)))
+            }
         } else {
             None
         };
@@ -1968,7 +1977,7 @@ impl<'tcx> Function<'tcx> {
                     kind: LoanProjectionKind::Whole(tail),
                     ..
                 }) if *input == index => Some(*tail),
-                _ => None,
+                _ => getter.as_ref().map(|(_, tail)| *tail),
             };
             let rebindable_shared = matches!(
                 param.pat.kind,
@@ -2183,6 +2192,7 @@ impl<'tcx> Function<'tcx> {
             && !self.error_value
             && types.borrowed(output)
             && view_loan.is_none()
+            && getter.is_none()
             && !types.mutable_view_output(output)
             && !types.mutable_loan_output(output)
         {
@@ -2210,6 +2220,13 @@ impl<'tcx> Function<'tcx> {
         }
         self.output = if let Some(result) = value_result {
             result
+        } else if getter.is_some() {
+            let view = types.partial_view_type(output.peel_refs())?;
+            if self.loan_projection.is_some() {
+                format!("Vec<{view}>")
+            } else {
+                view
+            }
         } else if let Some(snapshot) = snapshot_borrow_type {
             snapshot
         } else if let Some(LoanProjection {
@@ -3132,6 +3149,12 @@ impl<'tcx> Program<'tcx> {
             read.render(&function.params[0].0, function.error.as_deref())
         } else if let Some(read) = self.types.field_summary(body) {
             Ok(read.render(&self.functions[&key].params[0].0))
+        } else if self.functions[&key].loan_projection.is_none()
+            && let Ok(sig) = normalized_signature(self.types.tcx, key)
+            && let Some((field, _)) = self.types.nested_view_getter(body, sig.output())
+        {
+            let owner = &self.functions[&key].params[0].0;
+            Ok(format!("{{\n    ({owner}.{field}).clone()\n}}"))
         } else if self.functions[&key]
             .loan_projection
             .as_ref()

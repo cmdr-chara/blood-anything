@@ -7221,7 +7221,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .as_ref()
             .ok_or("mutable loan projection")?;
         let owner = function.params[loan.input].0.clone();
-        let payload_ty = self.ty(loan.payload)?;
         match &loan.kind {
             crate::program::LoanProjectionKind::Whole(_)
             | crate::program::LoanProjectionKind::Indexed(_) => Err("expected copy-out loan".into()),
@@ -7234,6 +7233,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(block(&[format!("[({place}).clone()]")]))
             }
             crate::program::LoanProjectionKind::EnumVariant(variant) => {
+                let payload_ty = self.ty(loan.payload)?;
                 let option = format!("Option<Vec<{payload_ty}>>");
                 Ok(block(&[format!(
                     "match {owner} {{ .{variant} {{ field0: baLoanPayload }} => {option}.Some([(baLoanPayload).clone()]), _ => {option}.None }}"
