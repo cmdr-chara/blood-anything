@@ -4171,7 +4171,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
-        if !matches!(name, "swap_remove" | "truncate")
+        if !matches!(name, "swap_remove" | "truncate" | "split_off")
             || id.is_local()
             || tcx.crate_name(id.krate).as_str() != "alloc"
             || tcx.trait_of_assoc(id).is_some()
@@ -4217,6 +4217,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             return Ok(Some(block(&lines)));
         }
+        if name == "split_off" {
+            let output = self.check.expr_ty(e);
+            if self.program.types.borrowed(output) {
+                return Err("split_off of borrowed elements".into());
+            }
+            let tail = self.unique_local(format!("baTail{n}"));
+            lines.push(format!("assert {at} <= {place}.len()"));
+            lines.push(format!("let {tail}: {} = []", self.ty(output)?));
+            lines.push(self.move_vec_tail(n, &place, &tail, &at));
+            lines.push(format!("{tail}.reverse()"));
+            lines.push(tail);
+            return Ok(Some(block(&lines)));
+        }
         // Swap with the last element, then move out the old value. Check
         // first so an empty vector cannot underflow when computing the end.
         let len = self.unique_local(format!("baLen{n}"));
@@ -4227,6 +4240,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             "match (try {place}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
         ));
         Ok(Some(block(&lines)))
+    }
+
+    // Pop into the destination in reverse order without cloning the elements.
+    fn move_vec_tail(&mut self, n: u32, source: &str, dest: &str, keep: &str) -> String {
+        let item = self.unique_local(format!("baMoved{n}"));
+        let step = block(&[
+            format!(
+                "let {item} = match (try {source}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+            ),
+            format!("{dest}.push({item})"),
+        ]);
+        format!("while {source}.len() > {keep} {step}")
     }
 
     fn owned_vector_element(&self, element: Ty<'tcx>) -> bool {
@@ -8695,13 +8720,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             // Reverse then pop to move values in original order. The source
             // keeps its allocation and ends empty even when it is a field.
-            let item = self.unique_local(format!("baAppendItem{n}"));
             lines.push(format!("{values}.reverse()"));
-            let step = block(&[
-                format!("let {item} = match (try {values}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"),
-                format!("{recv}.push({item})"),
-            ]);
-            lines.push(format!("while !{values}.is_empty() {step}"));
+            lines.push(self.move_vec_tail(n, &values, &recv, "0"));
             lines.push("()".into());
             return Ok(block(&lines));
         }
