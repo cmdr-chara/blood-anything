@@ -124,6 +124,95 @@ pub fn sample(n: u32) -> u32 {
         self.assertEqual(report["blocked"], 0, report["functions"])
         self.assertEqual(report["verified_samples"], 60)
 
+    def test_captures_and_callback_writes(self):
+        report, _ = self.translate(r"""
+use std::cell::Cell;
+
+// take runs after the move but before the first call, even for take(0).
+pub fn moved_string(n: u32) -> u32 {
+    let mut text = "x".to_string();
+    let out: Vec<String> = (0..4).filter_map(move |i| {
+        text.push_str("x");
+        if i % 2 == 0 { Some(text.clone()) } else { None }
+    }).take({ text = "changed".to_string(); (n % 3) as usize }).collect();
+    out.iter().fold(text.len() as u32, |a, b| a * 10 + b.len() as u32)
+}
+struct Row { id: u32, next: Option<Box<Row>> }
+fn read(x: &Row) -> u32 { x.id }
+fn row(id: u32) -> Option<Box<Row>> { Some(Box::new(Row { id, next: None })) }
+pub fn moved_box(n: u32) -> u32 {
+    let mut next = row(7);
+    let out: Vec<Box<Row>> = (0..4).filter_map(move |_| next.take())
+        .take({ next = row(9); (n % 5) as usize }).collect();
+    out.iter().fold(next.as_deref().map(read).unwrap_or(0), |s, x| s * 10 + x.id)
+}
+pub fn moved_cell(n: u32) -> u32 {
+    let mut a = Cell::new(1);
+    let sum = (0..3).filter_map(move |_| {
+        a.set(a.get() + 1);
+        Some(a.get())
+    }).take({ a = Cell::new(7); (n % 4) as usize }).sum::<u32>();
+    a.get() * 100 + sum
+}
+pub fn shared_cell(n: u32) -> u32 {
+    let a = Cell::new(1);
+    let reference = &a;
+    let sum = (0..3).filter_map(move |_| {
+        reference.set(reference.get() + 1);
+        Some(reference.get())
+    }).take((n % 4) as usize).sum::<u32>();
+    a.get() * 100 + sum
+}
+pub fn write_through(n: u32) -> u32 {
+    let mut xs = [1u32, 2, 3, 4, 5];
+    let mut visits = 0;
+    let out: Vec<String> = xs.iter_mut().filter_map(|x| {
+        visits += 1;
+        *x += 10;
+        if *x % 2 == 0 { None } else { Some(x.to_string()) }
+    }).take((n % 5) as usize).collect();
+    out.len() as u32 * 1000 + xs.iter().sum::<u32>() + visits * 100
+}
+""", "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 200)
+
+    def test_reject_boxed_drop_and_detached_cell_writes(self):
+        report, _ = self.translate(r"""
+use std::cell::Cell;
+struct Guard(u32);
+impl Drop for Guard { fn drop(&mut self) { assert!(self.0 != 0); } }
+fn boxed(n: u32) -> Option<Box<Guard>> { Some(Box::new(Guard(n))) }
+pub fn drop_item(n: u32) -> usize { (0..n).filter_map(boxed).count() }
+pub fn drop_capture(n: u32) -> usize {
+    let guard = Box::new(Guard(n));
+    (0..3).filter_map(move |_| Some(guard.0.to_string())).take(0).count()
+}
+pub fn array_capture() -> u32 {
+    let a = Cell::new(1u32);
+    let refs = [&a];
+    let sum = (0..3).filter_map(move |_| {
+        let x = refs[0];
+        x.set(x.get() + 1);
+        Some(x.get())
+    }).sum::<u32>();
+    a.get() * 100 + sum
+}
+pub fn shared_input() -> u32 {
+    let xs = [Cell::new(1u32), Cell::new(2)];
+    let sum = xs.iter().filter_map(|x| {
+        x.set(x.get() + 1);
+        Some(x.get())
+    }).sum::<u32>();
+    xs[0].get() * 100 + sum
+}
+""")
+        items = {f["name"]: f["todo"] for f in report["functions"]}
+        self.assertEqual(items["drop_item"], "filter_map item")
+        self.assertTrue(items["drop_capture"])
+        self.assertEqual(items["array_capture"], "iterator capture with interior borrow")
+        self.assertEqual(items["shared_input"], "filter_map input with interior borrow")
+
     def test_reject_box_loan_escape_callback_setup_and_custom_deref(self):
         report, _ = self.translate(r"""
 struct Row { id: u32, next: Option<Box<Row>> }
