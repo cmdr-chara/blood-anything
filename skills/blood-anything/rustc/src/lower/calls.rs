@@ -10885,13 +10885,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&lines));
         }
         // <[u8; N] as TryFrom<&[u8]>> copies the elements; try_into errors
-        // unless the slice length is exactly N. Unwrap on that conversion
-        // is a length assert followed by an in-order elementwise copy. The
+        // unless the slice length is exactly N. Result::ok returns None
+        // on mismatch, whereas unwrap and expect assert the length. The
         // slice is materialized first, so its own bounds panics precede the
         // length check exactly as in Rust.
         // A literal expect message has no observable evaluation. Resolve
         // both methods so a local extension trait cannot masquerade as a copy.
-        if (name == "unwrap" && args.is_empty()
+        if (matches!(name, "unwrap" | "ok") && args.is_empty()
             || name == "expect" && matches!(args, [message] if matches!(message.kind, E::Lit(_))))
             && !id.is_local()
             && tcx.trait_of_assoc(id).is_none()
@@ -10919,11 +10919,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             let held = self.unique_local(format!("baTrySlice{suffix}"));
             let elements: Vec<String> =
                 (0..count).map(|i| format!("{held}[{i}].clone()")).collect();
-            return Ok(block(&[
-                format!("let {held} = {source}"),
-                format!("assert {held}.len() == {count}"),
-                format!("[{}]", elements.join(", ")),
-            ]));
+            let array = format!("[{}]", elements.join(", "));
+            let mut lines = vec![format!("let {held} = {source}")];
+            if name == "ok" {
+                let option = self.ty(self.check.expr_ty(e))?;
+                lines.push(format!(
+                    "if {held}.len() == {count} {{ {option}.Some({array}) }} else {{ {option}.None }}"
+                ));
+            } else {
+                lines.push(format!("assert {held}.len() == {count}"));
+                lines.push(array);
+            }
+            return Ok(block(&lines));
         }
         // The standard String writer cannot fail for primitive formatters.
         // Keep the receiver a local place so evaluating it has no effects.

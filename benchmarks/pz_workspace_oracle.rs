@@ -3626,6 +3626,7 @@ fn double_formats() -> (String, String) {
 }
 
 mod pz_geometry;
+mod pz_bytes;
 mod pz_slice_ends;
 
 // Extract the private functions from the same checkout as the translation.
@@ -3887,6 +3888,7 @@ fn main() -> std::io::Result<()> {
     let output = Path::new(&output);
     numeric_methods(output)?;
     pz_geometry::generate(output)?;
+    pz_bytes::generate(output)?;
     pz_slice_ends::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;

@@ -1,0 +1,23 @@
+#!/bin/sh
+# Run the private parsers from the translated checkout in the Rust oracle.
+set -eu
+crates=$1
+out=$2
+debug=$crates/pz-core/src/debug.rs
+{
+    sed -n '/^struct TzInfo {/,/^}/p' "$debug"
+    echo 'impl TzInfo {'
+    sed -n '/^    fn parse(data: .*Option<TzInfo> {/,/^    }/p' "$debug"
+    echo '}'
+    sed -n '/^        fn be32(/,/^        }/p; /^        fn be64(/,/^        }/p; /^        fn counts(/,/^        }/p' "$debug"
+    sed -n '/^fn get_i32(/,/^}/p' "$crates/pz-world/src/isoregion.rs"
+} > "$out/byte_readers.rs"
+audio=$crates/pz-audio/src
+sed '/^\/\/!/d' "$audio/riff.rs" > "$out/riff.rs"
+{
+    echo 'mod fsb5 {'
+    sed -n '/^pub mod chunk {/,/^}/p; /^pub struct Sample {/,/^}/p; /^impl Sample {/,/^}/p' "$audio/fsb5.rs"
+    echo '}'
+    echo 'use fsb5::Sample;'
+    sed -n '/^pub fn setup_crc(/,/^}/p' "$audio/vorbis.rs"
+} > "$out/vorbis.rs"

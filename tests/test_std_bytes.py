@@ -162,6 +162,49 @@ pub fn extend_strings(seed: u64) -> u64 {
             functions["extend_strings"]["todo"], "extend_from_slice element"
         )
 
+    def test_try_into_ok_exact_length_and_early_returns(self):
+        source = self.root / "optional_array.rs"
+        source.write_text("""
+fn be32(b: &[u8], i: usize) -> Option<i64> {
+    Some(i32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?) as i64)
+}
+fn be64(b: &[u8], i: usize) -> Option<i64> {
+    Some(i64::from_be_bytes(b.get(i..i + 8)?.try_into().ok()?))
+}
+pub fn words(seed: u64) -> i64 {
+    let bytes = seed.to_le_bytes();
+    be32(&bytes, (seed % 8) as usize).unwrap_or(-99)
+        ^ be64(&bytes, (seed % 2) as usize).unwrap_or(-1)
+}
+pub fn lengths(seed: u64) -> u64 {
+    let bytes = seed.to_le_bytes();
+    let mut calls = 0;
+    let mut result = 0u64;
+    for n in 0..=8 {
+        let word: Option<[u8; 4]> = bytes[..{ calls += 1; n }].try_into().ok();
+        result = result.wrapping_mul(31).wrapping_add(match word {
+            Some(a) => u32::from_be_bytes(a) as u64,
+            None => calls,
+        });
+    }
+    result ^ calls
+}
+pub struct Source;
+impl TryInto<[u8; 4]> for Source {
+    type Error = ();
+    fn try_into(self) -> Result<[u8; 4], ()> { Err(()) }
+}
+pub fn custom(source: Source) -> Option<[u8; 4]> {
+    source.try_into().ok()
+}
+""")
+        report, functions = self.translate(
+            source, self.root / "optional-out", "--verify", "--edges", "--count", "128"
+        )
+        self.assertCountEqual(report["verified_symbols"], ["words", "lengths"])
+        self.assertEqual(report["verified_samples"], 256)
+        self.assertIsNotNone(functions["custom"]["todo"])
+
     def test_try_into_non_array_stays_todo(self):
         source = self.root / "neg2.rs"
         source.write_text("""
