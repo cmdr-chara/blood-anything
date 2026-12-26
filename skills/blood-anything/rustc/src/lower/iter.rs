@@ -4635,10 +4635,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && (elem.is_numeric()
                 || elem.is_bool()
                 || elem.is_char()
-                || self.tcx.type_is_copy_modulo_regions(
-                    ty::TypingEnv::post_analysis(self.tcx, self.id),
-                    *elem,
-                ))
+                || self.closed_copy(*elem))
             && let Some(count) = crate::types::array_len(self.tcx, *len)
             && count <= 64
         {
@@ -4703,10 +4700,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && (elem.is_numeric()
                 || elem.is_bool()
                 || elem.is_char()
-                || self.tcx.type_is_copy_modulo_regions(
-                    ty::TypingEnv::post_analysis(self.tcx, self.id),
-                    *elem,
-                ))
+                || self.closed_copy(*elem))
             && let Some(count) = crate::types::array_len(self.tcx, *len)
             && count <= 64
         {

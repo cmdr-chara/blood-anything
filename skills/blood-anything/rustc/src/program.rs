@@ -2491,7 +2491,7 @@ impl<'tcx> Function<'tcx> {
                         let tr = bound.skip_binder();
                         matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
                             && Some(tr.def_id()) == tcx.lang_items().copy_trait()
-                    });
+                    }) || types.closed_copy_param(id, param.index, param.name);
                     let mut bounds = String::new();
                     if copy_bound || self.legacy_copy {
                         self.copies.insert(param.index);

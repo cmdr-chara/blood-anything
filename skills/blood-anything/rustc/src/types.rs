@@ -943,6 +943,66 @@ pub struct Types<'tcx> {
 }
 
 impl<'tcx> Types<'tcx> {
+    // A private trait cannot gain downstream implementations. When every
+    // implementation rustc resolves in this crate is concrete, positive and
+    // Copy, a type parameter known to implement that trait is Copy too. This
+    // is a closed-world rustc coherence fact, not a property inferred from
+    // the trait or crate name.
+    pub fn closed_copy_param(
+        &self,
+        id: DefId,
+        index: u32,
+        name: rustc_span::Symbol,
+    ) -> bool {
+        let tcx = self.tcx;
+        let mut candidates = Vec::new();
+        if name == rustc_span::kw::SelfUpper
+            && let Some(owner) = tcx.trait_of_assoc(id)
+        {
+            candidates.push(owner);
+        }
+        for clause in tcx.param_env(id).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else {
+                continue;
+            };
+            let tr = bound.skip_binder();
+            if matches!(tr.self_ty().kind(), ty::Param(param) if param.index == index) {
+                candidates.push(tr.def_id());
+            }
+        }
+        candidates.into_iter().any(|owner| {
+            if !owner.is_local()
+                || tcx.generics_of(owner).count() != 1
+                || tcx
+                    .effective_visibilities(())
+                    .is_exported(owner.expect_local())
+            {
+                return false;
+            }
+            let Some(impls) = self.all_trait_impls.get(&owner) else {
+                return false;
+            };
+            !impls.is_empty()
+                && impls.iter().all(|&imp| {
+                    if tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                        || tcx.generics_of(imp).count() != 0
+                    {
+                        return false;
+                    }
+                    let implementor = tcx
+                        .impl_trait_ref(imp)
+                        .instantiate_identity()
+                        .skip_normalization()
+                        .self_ty();
+                    !implementor.has_non_region_param()
+                        && tcx.type_is_copy_modulo_regions(
+                            ty::TypingEnv::fully_monomorphized(),
+                            implementor,
+                        )
+                })
+        })
+    }
+
     // Every concrete implementation of a local trait whose associated type is
     // a fixed array of real `core::mem::MaybeUninit<u8>`. The layout queries
     // rule out padding or alignment changing the byte view; type identity is

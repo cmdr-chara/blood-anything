@@ -1602,6 +1602,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(true)
     }
 
+    pub(super) fn closed_copy(&self, value: Ty<'tcx>) -> bool {
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        if self.tcx.type_is_copy_modulo_regions(env, value) {
+            return true;
+        }
+        let ty::Param(param) = value.kind() else {
+            return false;
+        };
+        self.program
+            .types
+            .closed_copy_param(self.id, param.index, param.name)
+    }
+
     fn direct_array_chunks_parts(
         &self,
         expr: &Expr<'tcx>,
@@ -1628,10 +1641,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return None;
         };
         let size = size.try_to_target_usize(self.tcx)?;
-        let copy_element = self.tcx.type_is_copy_modulo_regions(
-            ty::TypingEnv::post_analysis(self.tcx, self.id),
-            *element,
-        );
+        let copy_element = self.closed_copy(*element);
         if size == 0
             || size > 64
             || scalar_default(*element).is_none() && !copy_element
@@ -1849,10 +1859,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return None;
         };
         let width = width.try_to_target_usize(self.tcx)?;
-        let copy_element = self.tcx.type_is_copy_modulo_regions(
-            ty::TypingEnv::post_analysis(self.tcx, self.id),
-            *element,
-        );
+        let copy_element = self.closed_copy(*element);
         if width == 0
             || width > 64
             || wide_int(*element)
