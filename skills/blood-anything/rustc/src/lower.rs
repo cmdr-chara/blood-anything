@@ -5359,6 +5359,26 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             .find(|item| item.name().as_str() == "eq")
             .map(|item| item.def_id)
             .ok_or("PartialEq::eq")?;
+        if let ty::Param(_) = ty.peel_refs().kind()
+            && let Some(owner) = self.bound_trait(method, ty)
+        {
+            self.operations.push(Operation {
+                owner,
+                method,
+                name: "eq".into(),
+                declaration: "fn eq(arg0: Self, arg1: Self) -> bool".into(),
+                result: "bool".into(),
+                arg_count: 2,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: None,
+                method_types: Vec::new(),
+                concrete_witness: false,
+            });
+            let name = crate::types::trait_name(self.tcx, owner);
+            return Ok(format!("{name}.eq({left}, {right})"));
+        }
         let Some((key, negate)) = self.local_equality(method, ty, ty, false) else {
             return Err("equality element implementation".into());
         };
@@ -5384,10 +5404,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             return Ok(None);
         }
         let elem = args.type_at(0);
+        // The operator loop only reads elements. Keep the existing inert-data
+        // restriction as a conservative proof until non-Copy generic witnesses
+        // are represented without the legacy Copy fallback.
         let Some(clone_method) = self.tcx.lang_items().clone_fn() else {
             return Err("Clone::clone".into());
         };
-        if !self.program.types.cloneable_data(elem)
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let unproven_generic_copy = matches!(elem.kind(), ty::Param(_) | ty::Alias(..))
+            && !self.tcx.type_is_copy_modulo_regions(env, elem);
+        if unproven_generic_copy
+            || !self.program.types.cloneable_data(elem)
             || self.handwritten_clone_in_tree(elem, clone_method, 0, &mut HashSet::new())
         {
             return Err("vector equality element is not clone-inert".into());
@@ -5397,13 +5424,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         let right = self.unique_local(format!("baVecEqR{suffix}"));
         let at = self.unique_local(format!("baVecEqAt{suffix}"));
         let equal = self.unique_local(format!("baVecEq{suffix}"));
-        let le = self.unique_local(format!("baVecEqEL{suffix}"));
-        let re = self.unique_local(format!("baVecEqER{suffix}"));
         let same = self.unique_local(format!("baVecEqSame{suffix}"));
-        let elem_ty = self.ty(elem)?;
         let vector_ty = self.ty(vector.peel_refs())?;
-        let left_item = format!("({le}).clone()");
-        let right_item = format!("({re}).clone()");
+        let left_item = format!("{left}[{at}]");
+        let right_item = format!("{right}[{at}]");
         let item_test = self.typed_equality_test(&[x, y], elem, &left_item, &right_item)?;
         let body = block(&[
             format!("let {left}: {vector_ty} = {}", self.expr(x)?),
@@ -5413,8 +5437,6 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             format!(
                 "while {equal} && {at} < {left}.len() {}",
                 block(&[
-                    format!("let {le}: {elem_ty} = ({left}[{at}]).clone()"),
-                    format!("let {re}: {elem_ty} = ({right}[{at}]).clone()"),
                     format!("let {same}: bool = {item_test}"),
                     format!("if !{same} {{ {equal} = false }}"),
                     format!("{at} += 1"),
@@ -5429,10 +5451,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(Some(body))
     }
 
-    // Resolve a handwritten PartialEq implementation for a leaf type. The
-    // call is part of the surrounding structural comparison, so the inputs
-    // must be immutable data whose deep clone has no user-observable effect.
-    // Derived implementations are deliberately left to the structural walker.
+    // Resolve a handwritten PartialEq implementation for a leaf type.
+    // PartialEq receives shared references in Rust, so Blood's default read
+    // passing uses the existing values without copying them. Derived
+    // implementations are deliberately left to the structural walker.
     fn handwritten_equality(
         &mut self,
         left: &str,
@@ -5491,9 +5513,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             handles_error: false,
             origins: vec![None],
         });
-        Ok(Some(format!(
-            "{name}(({left}).clone(), ({right}).clone())"
-        )))
+        Ok(Some(format!("{name}({left}, {right})")))
     }
 
     fn structural_comparison(

@@ -12237,24 +12237,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let n = e.hir_id.local_id.as_u32();
-        let [left, right, at, equal, lp, rp, lk, rk, lv, rv, same] = [
-            "L", "R", "At", "Eq", "PairL", "PairR", "KeyL", "KeyR", "ValueL", "ValueR", "Same",
-        ]
-        .map(|part| self.unique_local(format!("baTreeEq{part}{n}")));
+        let [left, right, at, equal, same] = ["L", "R", "At", "Eq", "Same"]
+            .map(|part| self.unique_local(format!("baTreeEq{part}{n}")));
         let pair_ty = format!("({}, {})", self.ty(key)?, self.ty(value)?);
-        let key_ty = self.ty(key)?;
-        let value_ty = self.ty(value)?;
         let key_test = self.typed_equality_test(
             &[receiver, &args[0]],
             key,
-            &format!("({lk}).clone()"),
-            &format!("({rk}).clone()"),
+            &format!("({left}[{at}]).0"),
+            &format!("({right}[{at}]).0"),
         )?;
         let value_test = self.typed_equality_test(
             &[receiver, &args[0]],
             value,
-            &format!("({lv}).clone()"),
-            &format!("({rv}).clone()"),
+            &format!("({left}[{at}]).1"),
+            &format!("({right}[{at}]).1"),
         )?;
         Ok(block(&[
             format!("let {left}: Vec<{pair_ty}> = {}", self.expr(receiver)?),
@@ -12264,18 +12260,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!(
                 "while {equal} && {at} < {left}.len() {}",
                 block(&[
-                    format!("let {lp}: {pair_ty} = ({left}[{at}]).clone()"),
-                    format!("let {rp}: {pair_ty} = ({right}[{at}]).clone()"),
-                    format!("let {lk}: {key_ty} = ({lp}.0).clone()"),
-                    format!("let {rk}: {key_ty} = ({rp}.0).clone()"),
                     format!("let {same}: bool = {key_test}"),
                     format!(
                         "if {same} {}",
-                        block(&[
-                            format!("let {lv}: {value_ty} = ({lp}.1).clone()"),
-                            format!("let {rv}: {value_ty} = ({rp}.1).clone()"),
-                            format!("{same} = {value_test}"),
-                        ])
+                        block(&[format!("{same} = {value_test}")])
                     ),
                     format!("if !{same} {{ {equal} = false }}"),
                     format!("{at} += 1"),

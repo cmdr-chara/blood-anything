@@ -435,9 +435,15 @@ test "direct generic map dispatches payload equality" {
     def test_unsupported_operators(self):
         report = self.translate(NEGATIVE)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
-        self.assertIn("<Keys as std::cmp::PartialEq>::eq", todos["custom_array"])
+        self.assertTrue(
+            "<Keys as std::cmp::PartialEq>::eq" in todos["custom_array"]
+            or "blocked by Keys_eq_derived" in todos["custom_array"]
+        )
         self.assertTrue(todos["unsupported"])
         self.assertIn("blocked by Host_eq", todos["unavailable"])
-        for name in ("nested", "unknown", "borrowed", "custom_option", "custom_filter"):
+        for name in ("nested", "custom_option", "custom_filter"):
+            with self.subTest(name=name):
+                self.assertIsNone(todos[name])
+        for name in ("unknown", "borrowed"):
             with self.subTest(name=name):
                 self.assertIn("overloaded binary operation", todos[name])

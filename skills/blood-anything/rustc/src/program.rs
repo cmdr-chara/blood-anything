@@ -1098,11 +1098,25 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     let ty = self.check.expr_ty(left);
                     // Option<&H> forwards equality to H through two library
                     // impls. The generic function needs the payload witness.
+                    let vec_eq_param = |value: ty::Ty<'tcx>| -> Option<ty::Ty<'tcx>> {
+                        let ty::Adt(def, args) = *value.peel_refs().kind() else {
+                            return None;
+                        };
+                        self.tcx
+                            .is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                            .then(|| args.type_at(0).peel_refs())
+                            .filter(|elem| matches!(elem.kind(), ty::Param(_)))
+                    };
                     if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
                         && ty == self.check.expr_ty(right)
                         && let Some(inner) = option_ref_copy_param(self.tcx, self.owner, ty)
                     {
                         self.record(inner, tr);
+                    } else if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
+                        && ty == self.check.expr_ty(right)
+                        && let Some(elem) = vec_eq_param(ty)
+                    {
+                        self.record(elem, tr);
                     } else if self.native_comparison(tr, ty).is_some() {
                         if let ty::Param(param) = ty.peel_refs().kind() {
                             self.comparisons.insert(param.index);

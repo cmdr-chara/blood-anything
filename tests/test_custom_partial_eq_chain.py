@@ -149,7 +149,8 @@ pub fn inner_ne(left: &Inner, right: &Inner) -> bool { left != right }
             self.assertIsNone(support["Inner_ne"]["todo"])
             generated = (port / "port.blood").read_text()
             self.assertIn("Inner_ne(left, right)", generated)
-            self.assertIn("Inner_eq(((baEqL", generated)
+            self.assertIn("Inner_eq((baEqL6).inner", generated)
+            self.assertNotIn("Inner_eq(((baEqL6).inner).clone()", generated)
 
             (port / "direct_test.blood").write_text(r"""namespace baport
 
@@ -212,6 +213,60 @@ pub fn compare(left: &Rec, right: &Rec) -> bool { left == right }
             self.assertEqual(items["compare"]["todo"], "blocked by Rec_eq_derived")
             derived = {item["name"]: item for item in report["derived"]}
             self.assertEqual(derived["Rec_eq_derived"]["todo"], "call to std::intrinsics::unreachable")
+
+    def test_recursive_equality_reads_without_element_copies_and_generic_witness(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.rs"
+            source.write_text(CHAIN + r"""
+pub fn vec_eq<T: PartialEq + Copy>(left: &Vec<T>, right: &Vec<T>) -> bool { left == right }
+pub fn vec_eq_affine<T: PartialEq>(left: &Vec<T>, right: &Vec<T>) -> bool { left == right }
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["vec_eq"]["todo"])
+            self.assertEqual(items["vec_eq_affine"]["todo"], "vector equality element is not clone-inert")
+            generated = (port / "port.blood").read_text()
+            value_eq = generated[generated.index("pub fn Value_eq_derived"):]
+            value_eq = value_eq[:value_eq.index("\n}\n") + 3]
+            self.assertIn("Value_eq_derived(baVecEqL", value_eq)
+            self.assertNotIn("baVecEqEL", value_eq)
+            self.assertNotIn(".clone()", value_eq)
+            self.assertIn(
+                "BaTrait_std_cmp_PartialEq.eq(baVecEqL",
+                generated,
+            )
+            (port / "generic_test.blood").write_text(r"""namespace baport
+
+test "direct generic vector equality witness" {
+    assert vec_eq<u64>([1u64, 2u64], [1u64, 2u64])
+    assert !vec_eq<u64>([1u64, 2u64], [1u64, 3u64])
+    assert !vec_eq<u64>([1u64], [1u64, 2u64])
+    assert compare(Value.List([Value.Number(Number { n: N.Pos(2) })]), Value.List([Value.Number(Number { n: N.Pos(2) })]))
+}
+""")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            runtime = subprocess.run(
+                ["blood", "--db", str(root / "generic-db"), "test", "--engine", "native", "generic_test.blood"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
+            self.assertIn("passed=1", runtime.stdout + runtime.stderr)
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + r"""
+fn main() {
+    println!("{} {}", vec_eq(&vec![1u64, 2], &vec![1u64, 2]), vec_eq(&vec![1u64, 2], &vec![1u64, 3]));
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
+            self.assertEqual(subprocess.check_output([binary], text=True), "true false\n")
 
     def test_effectful_clone_and_drop_elements_stay_unsupported(self):
         with tempfile.TemporaryDirectory() as temporary:
