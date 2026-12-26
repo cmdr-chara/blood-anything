@@ -1,6 +1,8 @@
 # Blood Anything
 
-**Translate Rust into [Blood](https://blood-lang.org/) and compare both versions on the same inputs.** Start with one function or a Cargo library. You can edit the generated Blood code.
+**Blood Anything**, also known as **Tetanus**, translates Rust into [Blood](https://blood-lang.org/).
+
+Start with one function or a Cargo library. Edit the generated code and compare both versions on the same inputs.
 
 [Run the demo](#run-the-demo) · [Translate your code](#translate-your-code) · [Build an app with an agent](#use-a-coding-agent)
 
