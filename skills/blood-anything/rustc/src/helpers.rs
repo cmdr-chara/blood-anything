@@ -18,7 +18,8 @@ const WHITESPACE: &str = "fn baWhitespace(c: u32) -> bool {
 }";
 
 fn join_text(name: &str, item: &str, read: &str) -> String {
-    format!(r#"fn {name}(parts: [{item}], separator: str) -> str {{
+    format!(
+        r#"fn {name}(parts: [{item}], separator: str) -> str {{
     let text: str = ""
     let i: u64 = 0
     while i < parts.len() {{
@@ -27,7 +28,8 @@ fn join_text(name: &str, item: &str, read: &str) -> String {
         i += 1
     }}
     text
-}}"#)
+}}"#
+    )
 }
 
 const TRIM_START: &str = "fn baTrimStart(s: str) -> u64 {
@@ -101,7 +103,8 @@ const TRIM_TEXT: &str = "fn baTrimText(s: str, by: str, left: bool) -> str {
     (s[start..end]).clone()
 }";
 
-const SPLIT_ONCE_BY: &str = "fn baSplitOnceBy(s: str, last: bool, by: u32 -> bool) -> Option<(str, str)> {
+const SPLIT_ONCE_BY: &str =
+    "fn baSplitOnceBy(s: str, last: bool, by: u32 -> bool) -> Option<(str, str)> {
     let at: u64 = 0
     let start: u64 = 0
     let end: u64 = 0
@@ -716,7 +719,6 @@ const STABLE_ORDER: &str =
     order
 }";
 
-
 // Rust Debug text uses the Unicode printable table of the pinned toolchain.
 // Quotes and the reverse solidus are printable scalar values even though the
 // debug escaper always writes them in escaped form.
@@ -743,7 +745,9 @@ const DEBUG_TEXT: &str = r#"fn baFmtDebugText(s: str, string: bool) -> str {
     let quote: str = if string { "\"" } else { "'" }
     let out: str = quote.clone()
     for c in s.chars() {
-        if c == 9 {
+        if c == 0 {
+            out.push("\\0")
+        } else if c == 9 {
             out.push("\\t")
         } else if c == 10 {
             out.push("\\n")
@@ -863,9 +867,11 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baCaseMapping" => &[CASE_MAPPING],
         "baReadCase" => &[CASE_CURSOR],
         "baReadChar" => &[CHAR_WIDTH, CHAR_CURSOR],
-        "baChunkMut" => &["fn baChunkMut<T>(mut source: [T], start: u64, end: u64) -> [T] from { source } {
+        "baChunkMut" => &[
+            "fn baChunkMut<T>(mut source: [T], start: u64, end: u64) -> [T] from { source } {
     source[start..end]
-}"],
+}",
+        ],
         "baSplit" => &[SPLIT],
         "baSplitOwned" => &[SPLIT, SPLIT_OWNED],
         "baAsciiCase" => &[ASCII_CASE],

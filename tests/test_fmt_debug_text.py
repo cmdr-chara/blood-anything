@@ -48,8 +48,8 @@ pub fn debug_float(x: f64) -> String {
 RUNNER = r'''
 extern crate sample;
 fn main() {
-    let s = "a'\"\\\n\t\r\u{7}é\u{200b}🦀";
-    let c = '\'';
+    let s = "a'\"\\\n\t\r\u{0}\u{7}é\u{301}\u{200d}\u{200b}🦀";
+    let c = '\0';
     println!("{}", sample::debug_values(s, c, 42));
     println!("{}", sample::debug_record(s, c, 42));
     println!("{}", sample::debug_option(Some(s), Some(c)));
@@ -114,16 +114,16 @@ class FormatDebugText(unittest.TestCase):
             oracle = subprocess.check_output([root / "runner"], text=True).splitlines()
             self.assertEqual(len(oracle), 6)
 
-            s = "a'\"" + "\\" + "\n\t\r\x07é\u200b🦀"
+            s = "a'\"" + "\\" + "\n\t\r\x00\x07é\u0301\u200d\u200b🦀"
             bs = blood_string(s)
             lines = [
                 "namespace baport",
                 "",
                 'test "debug text unicode oracle" {',
                 f"    let s = {bs}",
-                f"    assert debug_values(s.clone(), 39u32, 42u32) == {blood_string(oracle[0])}",
-                f"    assert debug_record(s.clone(), 39u32, 42u32) == {blood_string(oracle[1])}",
-                f"    assert debug_option(.Some(s.clone()), .Some(39u32)) == {blood_string(oracle[2])}",
+                f"    assert debug_values(s.clone(), 0u32, 42u32) == {blood_string(oracle[0])}",
+                f"    assert debug_record(s.clone(), 0u32, 42u32) == {blood_string(oracle[1])}",
+                f"    assert debug_option(.Some(s.clone()), .Some(0u32)) == {blood_string(oracle[2])}",
                 f"    assert debug_option(.None, .None) == {blood_string(oracle[3])}",
                 f"    assert debug_literals() == {blood_string(oracle[4])}",
                 "}",
@@ -131,7 +131,7 @@ class FormatDebugText(unittest.TestCase):
             ]
             effect_count, effect_text = oracle[5].split("|", 1)
             self.assertEqual(effect_count, "2")
-            lines.insert(-2, f"    assert debug_effect(s.clone(), 39u32) == (2u64, {blood_string(effect_text)})")
+            lines.insert(-2, f"    assert debug_effect(s.clone(), 0u32) == (2u64, {blood_string(effect_text)})")
             (port / "behavior.blood").write_text("\n".join(lines))
             subprocess.run(["blood", "check"], cwd=port, check=True)
 
