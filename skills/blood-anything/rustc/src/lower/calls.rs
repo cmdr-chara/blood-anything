@@ -4191,21 +4191,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let n = e.hir_id.local_id.as_u32();
         let mut lines = Vec::new();
-        let place = if !ty.is_ref()
-            && matches!(
-                receiver.kind,
-                E::Call(..) | E::MethodCall(..) | E::Block(..)
-            ) {
-            let tmp = self.unique_local(format!("baVec{n}"));
-            lines.push(format!(
-                "let {tmp}: {} = {}",
-                self.ty(ty)?,
-                self.expr(receiver)?
-            ));
-            tmp
-        } else {
-            self.vector_edit_place(receiver, &mut lines)?
-        };
+        let place = self.vector_edit_place(receiver, &mut lines)?;
         let at = self.unique_local(format!("baAt{n}"));
         lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
         if name == "truncate" {
@@ -4258,7 +4244,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     // A field reached through user DerefMut can select a different vector
-    // or run arbitrary code. Only project directly from local storage.
+    // or run arbitrary code. Only project directly from owned storage.
     fn vector_edit_place(&mut self, receiver: &'tcx Expr<'tcx>, lines: &mut Vec<String>) -> Code {
         let mut base = receiver;
         loop {
@@ -4276,6 +4262,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                 | E::AddrOf(hir::BorrowKind::Ref, _, parent) => base = parent,
                 _ => break,
             }
+        }
+        // An owned temporary or its direct Vec field can be moved into a
+        // local before evaluating the arguments, e.g. parse(s).children.
+        let ty = self.check.expr_ty(receiver);
+        if matches!(base.kind, E::Call(..) | E::MethodCall(..) | E::Block(..))
+            && (base.hir_id == receiver.hir_id
+                || matches!(receiver.kind, E::Field(owner, _) if owner.hir_id == base.hir_id))
+            && !self.check.expr_ty(base).is_ref()
+            && !ty.is_ref()
+        {
+            let tmp = self.unique_local(format!("baVec{}", receiver.hir_id.local_id.as_u32()));
+            lines.push(format!(
+                "let {tmp}: {} = {}",
+                self.ty(ty)?,
+                self.expr(receiver)?
+            ));
+            return Ok(tmp);
         }
         self.exclusive_place(receiver, lines)?
             .ok_or_else(|| "vector edit receiver".into())
