@@ -109,3 +109,44 @@ pub fn stored(a: &[u8], r: std::ops::RangeInclusive<usize>) -> Option<&[u8]> {
 pub fn cells(a: &[std::cell::Cell<u8>]) -> bool { a.get(1..2).is_some() }
 """)
         self.assertEqual(report["blocked"], 2)
+
+    def test_fail_channel_text_snapshots(self):
+        self.differential(r"""
+fn parts(token: &str) -> Result<Vec<&str>, u32> {
+    if token.is_empty() { return Err(42); }
+    let mut out = Vec::new();
+    out.push(&token[..2]);
+    out.push(&token[2..]);
+    Ok(out)
+}
+fn forward(token: &str) -> Result<Vec<&str>, u32> {
+    let result = parts(token)?;
+    Ok(result)
+}
+fn head(token: &str) -> Result<(&str, usize), u32> {
+    if token.is_empty() { Err(3) } else { Ok((&token[..2], token.len())) }
+}
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 3 { 0 => "", 1 => "é", _ => "abé🦀" };
+    let a = match forward(s) {
+        Ok(v) => v[1].len() + if v[0] == "é" { 20 } else { 40 },
+        Err(e) => e as usize,
+    };
+    let b = match head(s) {
+        Ok((prefix, n)) => if prefix == "ab" { n } else { n + 10 },
+        Err(e) => e as usize,
+    };
+    (a * 100 + b) as u64
+}
+""")
+
+    def test_fail_channel_rejects_aliased_data(self):
+        report = self.translate(r"""
+use std::cell::Cell;
+pub fn cells(a: &Cell<u32>) -> Result<Vec<&Cell<u32>>, u32> { Ok(vec![a]) }
+pub fn mixed<'a>(s: &'a str, c: &'a Cell<u32>) -> Result<(&'a str, &'a Cell<u32>), u32> {
+    Ok((s, c))
+}
+""")
+        self.assertEqual(report["blocked"], 2)
+        self.assertEqual({f["todo"] for f in report["functions"]}, {"escaping borrow"})
