@@ -866,7 +866,7 @@ rx="$src/regex"
   echo '}'
 } > "$probe/src/fmt_sources.rs"
 {
-  sed -n '786,809p' "$src/log/src/lib.rs" | sed 's/^enum/pub enum/; s/^    fn get/    pub fn get/'
+  sed -n '786,821p' "$src/log/src/lib.rs" | sed 's/^enum/pub enum/; s/^    fn get/    pub fn get/'
 } > "$probe/src/log_sources.rs"
 {
   sed -n '144,157p' "$src/json/src/value/index.rs" | sed "s/^struct Type/pub struct Type/; s/(&'a Value)/(pub \&'a Value)/"

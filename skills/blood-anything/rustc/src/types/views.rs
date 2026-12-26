@@ -267,9 +267,10 @@ impl<'tcx> Types<'tcx> {
                 } else {
                     record_params(ty);
                 }
-            } else if ty.needs_drop(tcx, env) || ty.is_ref() || self.names.contains_key(&id) {
-                // A loan can stay in Rust just like a field with drop glue.
-                // The HIR check rejects access to either through this view.
+            } else {
+                // Even a Copy field can be opaque (e.g. fmt::Arguments).
+                // Keep it in Rust. Uses rejects access to omitted fields
+                // and whole-value operations through this borrow.
                 partial = true;
             }
         }

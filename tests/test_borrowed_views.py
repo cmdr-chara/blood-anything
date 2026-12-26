@@ -215,6 +215,31 @@ test "borrowed stack stays outside the projection" {
 """)
         subprocess.run(["blood", "test"], cwd=self.port, check=True)
 
+    def test_opaque_copy_field_stays_in_rust(self):
+        todos = self.translate("""
+pub struct Entry<'a> { args: std::fmt::Arguments<'a>, level: u32 }
+pub fn read(e: &Entry) -> u32 { e.level }
+pub fn bump(e: &mut Entry) { e.level += 1; }
+pub fn hidden(e: &Entry) -> bool { e.args.as_str().is_some() }
+pub fn replace(e: &mut Entry) { e.args = format_args!("changed"); }
+pub fn swap<'a>(a: &mut Entry<'a>, b: &mut Entry<'a>) { std::mem::swap(a, b); }
+pub fn consume(e: Entry) -> u32 { e.level }
+""")
+        for name in ("read", "bump"):
+            self.assertIsNone(todos[name])
+        for name in ("hidden", "replace", "swap", "consume"):
+            self.assertTrue(todos[name], name)
+        (self.port / "entry_test.blood").write_text("""
+namespace baport
+test "independent field beside opaque arguments" {
+    let entry = EntryView { level: 7 }
+    bump(mut entry)
+    assert read(entry) == 8
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "entry.db"],
+                       cwd=self.port, check=True)
+
     def test_whole_or_hidden_uses_are_blocked(self):
         todos = self.translate(SOURCE + r"""
 pub fn consume(s: State<u32>) -> u32 { s.counter.n }

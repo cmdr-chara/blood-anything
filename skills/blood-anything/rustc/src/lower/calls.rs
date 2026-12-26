@@ -105,7 +105,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty = self.check.expr_ty(left).peel_refs();
         let generic = matches!(ty.kind(), ty::Param(p)
             if self.program.functions[&self.key].ordered.contains(&p.index));
-        if !(ty.is_integral() || ty.is_char() || ty.is_bool() || generic)
+        let text_cmp = name == "cmp" && ty.is_str();
+        if !(ty.is_integral() || ty.is_char() || ty.is_bool() || generic || text_cmp)
             || self.check.expr_ty(right).peel_refs() != ty
             || (name != "cmp" && self.check.expr_ty(e) != ty)
         {
@@ -133,7 +134,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
-    // `PartialOrd::partial_cmp` on scalars. The result is exact for every
+    // `PartialOrd::partial_cmp` on scalars and text. The result is exact for every
     // input including NaN: the final None is the unordered case for floats
     // and unreachable for totally ordered types, matching Rust bit for bit.
     pub(super) fn partial_ordered_pair(
@@ -143,7 +144,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         right: &'tcx Expr<'tcx>,
     ) -> Code {
         let ty = self.check.expr_ty(left).peel_refs();
-        if !(ty.is_integral() || ty.is_char() || ty.is_bool() || ty.is_floating_point())
+        if !(ty.is_integral()
+            || ty.is_char()
+            || ty.is_bool()
+            || ty.is_floating_point()
+            || ty.is_str())
             || self.check.expr_ty(right).peel_refs() != ty
         {
             return Err("unsupported partial ordering operands".into());

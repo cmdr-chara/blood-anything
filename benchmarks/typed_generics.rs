@@ -4882,6 +4882,22 @@ fn maybe_static_str_snapshots() {
     let owned = String::from("borrowed text");
     let cases = [
         (
+            MaybeStaticStr::Static(""),
+            "MaybeStaticStr.Static { field0: \"\" }",
+        ),
+        (
+            MaybeStaticStr::Borrowed("é"),
+            "MaybeStaticStr.Borrowed { field0: \"é\" }",
+        ),
+        (
+            MaybeStaticStr::Static("é"),
+            "MaybeStaticStr.Static { field0: \"é\" }",
+        ),
+        (
+            MaybeStaticStr::Static("é水"),
+            "MaybeStaticStr.Static { field0: \"é水\" }",
+        ),
+        (
             MaybeStaticStr::Static("static text"),
             "MaybeStaticStr.Static { field0: \"static text\" }",
         ),
@@ -4901,9 +4917,73 @@ fn maybe_static_str_snapshots() {
                 "    assert MaybeStaticStr_____eq({left_input}, {right_input}) == {}",
                 left == right
             );
+            let order = left.cmp(right);
+            println!(
+                "    assert match MaybeStaticStr_____cmp({left_input}, {right_input}) {{ .{order:?} => true, _ => false }}"
+            );
+            let partial = left.partial_cmp(right).unwrap();
+            println!(
+                "    assert match MaybeStaticStr_____partial_cmp({left_input}, {right_input}) {{ .Some(.{partial:?}) => true, _ => false }}"
+            );
         }
     }
     println!("}}");
+}
+
+fn record_snapshots() {
+    for (i, line) in [None, Some(0), Some(u32::MAX)].into_iter().enumerate() {
+        let mut builder = log::Record::builder();
+        builder.level(log::Level::Warn).target("é").line(line);
+        let (module, file) = match i {
+            0 => (".None", ".None"),
+            1 => {
+                builder.module_path_static(Some("core")).file(Some("水"));
+                (
+                    ".Some(.Static { field0: \"core\" })",
+                    ".Some(.Borrowed { field0: \"水\" })",
+                )
+            }
+            _ => {
+                builder
+                    .module_path(Some(""))
+                    .file_static(Some("src/lib.rs"));
+                (
+                    ".Some(.Borrowed { field0: \"\" })",
+                    ".Some(.Static { field0: \"src/lib.rs\" })",
+                )
+            }
+        };
+        let record = builder.build();
+        log::logger().log(&record);
+        println!("test \"borrowed record {i}\" {{");
+        println!("    let meta = Metadata {{ level: .Warn, target: \"é\" }}");
+        println!(
+            "    let r = RecordView {{ metadata: meta, module_path: {module}, file: {file}, line: .{line:?} }}"
+        );
+        println!("    NopLogger_log(NopLogger {{}}, r)");
+        println!(
+            "    assert Record__a__metadata(r).target == {:?}",
+            record.metadata().target()
+        );
+        println!(
+            "    assert match Record__a__level(r) {{ .{:?} => true, _ => false }}",
+            record.level()
+        );
+        println!("    assert Record__a__target(r) == {:?}", record.target());
+        println!(
+            "    assert Record__a__line(r) == Option<u32>.{:?}",
+            record.line()
+        );
+        for (field, expected) in [
+            ("module_path", record.module_path()),
+            ("module_path_static", record.module_path_static()),
+            ("file", record.file()),
+            ("file_static", record.file_static()),
+        ] {
+            println!("    assert Record__a__{field}(r) == Option<str>.{expected:?}");
+        }
+        println!("}}");
+    }
 }
 
 fn view_flat_snapshots() {
@@ -6561,6 +6641,7 @@ fn main() {
             log_kvs_forwarding();
             typed_missing::log();
             maybe_static_str_snapshots();
+            record_snapshots();
         }
         Some("json") => {
             typed_merged::json();
