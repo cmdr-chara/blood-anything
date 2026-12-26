@@ -307,3 +307,62 @@ pub fn valid() -> i32 { 1 }
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         for name in ["escape", "nested"]:
             self.assertEqual(todos[name], "unsafe Option::as_mut alias use", name)
+
+    def test_chained_get_mut(self):
+        report = self.translate("""
+struct Cloud { active: bool }
+struct Sky { clouds: [Cloud; 2] }
+impl Sky {
+    fn stop(&mut self, id: i32) {
+        if let Some(c) = usize::try_from(id).ok().and_then(|i| self.clouds.get_mut(i)) {
+            c.active = false;
+        }
+    }
+}
+pub fn stop_at(n: i32) -> i32 {
+    let mut sky = Sky { clouds: [Cloud { active: true }, Cloud { active: true }] };
+    sky.stop(n % 4);
+    sky.clouds[0].active as i32 * 2 + sky.clouds[1].active as i32
+}
+pub fn indexed(n: i32) -> i32 {
+    let mut calls = 0;
+    let mut values = vec![1, 2];
+    if let Some(x) = usize::try_from({ calls += 1; n }).ok().and_then(|i| values.get_mut(i)) {
+        *x += { calls += 2; 3 };
+        if n == 1 { return calls * 100 + values[1]; }
+    } else {
+        calls += 9;
+    }
+    calls * 100 + values[0] * 10 + values[1]
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["stop_at", "indexed"])
+        self.assertEqual(report["verified_samples"], 256)
+        (self.port / "index_test.blood").write_text("""namespace baport
+test "present, absent and out-of-bounds indices" {
+    assert stop_at(-1) == 3 && stop_at(0) == 1 && stop_at(1) == 2 && stop_at(2) == 3
+    assert indexed(-1) == 1012 && indexed(0) == 342
+    assert indexed(1) == 305 && indexed(2) == 1012
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_chained_get_mut_rejects_hidden_effects(self):
+        report = self.translate("""
+fn callback(v: &mut [i32], pos: Option<usize>, calls: &mut i32) {
+    if let Some(x) = pos.and_then(|i| { *calls += 1; v.get_mut(i) }) {
+        *x = 4;
+    }
+}
+fn reborrow(v: &mut [i32], pos: Option<usize>) {
+    if let Some(x) = pos.and_then(|i| v.get_mut(i)) {
+        let alias = &mut *x;
+        *alias += 1;
+    }
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertEqual(todos["callback"], "borrowed Option callback")
+        self.assertEqual(todos["reborrow"], "unsafe chained get_mut alias use")
