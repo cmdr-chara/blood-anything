@@ -262,6 +262,82 @@ test "generic mutable element" {
 """)
         subprocess.run(["blood", "test"], cwd=self.port, check=True)
 
+    def test_rebinding_in_blocks_loops_and_closures(self):
+        todos = self.verify("""
+use std::cell::Cell;
+pub struct Slot { count: u32, _marker: Cell<bool> }
+fn slot(x: u32) -> Slot { Slot { count: x, _marker: Cell::new(false) } }
+pub fn probe(x: u32) -> u32 {
+    let mut a = [slot(x % 32), slot(2)];
+    let mut i = 0;
+    let mut score = 0;
+    while i < 3 {
+        let at = i % 2;
+        {
+            let mut r = &mut a[at];
+            r.count += 5;
+            let _ = Some(1u32).map(|v| { r.count += v; 0u32 });
+        }
+        {
+            let r = &a[i % 2];
+            score = score * 10 + r.count;
+        }
+        a = [slot(score % 7), slot(score % 5)];
+        i += 1;
+    }
+    score
+}
+pub fn indirect<'a>(x: &'a mut u32, y: &'a mut u32) {
+    let mut r = x;
+    { *r += 1; *(&mut r) = y; }
+    *r += 10;
+}
+pub fn shift<'a>(x: &'a mut u32, y: &'a mut u32) {
+    loop {
+        let mut r = x;
+        *r += 1;
+        *(&mut r) = y;
+        *r += 10;
+        break;
+    }
+}
+pub fn closure<'a>(x: &'a mut u32, y: &'a mut u32) {
+    let mut r = x;
+    let _ = Some(2).map(|_| { r = y; 1 });
+    *r += 10;
+}
+pub fn shared<'a>(mut a: &'a [Slot], b: &'a [Slot], i: usize) -> u32 {
+    let r = &a[i % 2];
+    { a = b; }
+    r.count + a[0].count
+}
+pub fn shared_loop<'a>(mut a: &'a [Slot], b: &'a [Slot], i: usize) -> u32 {
+    let mut n = 0;
+    let mut s = 0;
+    while n < 2 {
+        let r = &a[i % 2];
+        a = b;
+        s += r.count;
+        n += 1;
+    }
+    s
+}
+pub trait Retarget<'a> { fn retarget(&mut self, y: &'a mut u32); }
+impl<'a> Retarget<'a> for &'a mut u32 {
+    fn retarget(&mut self, y: &'a mut u32) { *self = y; }
+}
+pub fn auto<'a>(x: &'a mut u32, y: &'a mut u32) {
+    let mut r = x;
+    r.retarget(y);
+    *r += 10;
+}
+""")
+        for name in ("indirect", "shift", "closure", "auto"):
+            self.assertEqual(todos[name], "local mutable reference alias")
+        for name in ("shared", "shared_loop"):
+            self.assertEqual(todos[name], "borrowed place alias")
+        self.assertIn("mutable reference slot assignment", todos.values())
+
     def test_overlapping_field_borrows_fail_before_emission(self):
         self.source.write_text("""
 struct Stats { sum: u32 }
