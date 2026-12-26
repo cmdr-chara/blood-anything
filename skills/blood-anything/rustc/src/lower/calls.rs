@@ -4821,7 +4821,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
-    // Sort a permutation of precomputed keys, then rebuild the elements.
+    // Sort a permutation of precomputed keys, then apply it in place.
     fn sort_by_key(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -4869,10 +4869,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("sort receiver".into());
         };
         self.helper("baStableOrder");
+        self.helper("baApplyOrder");
         let n = e.hir_id.local_id.as_u32();
-        let [item, keys, some, order, old, at] =
-            ["baItem", "baKeys", "baSome", "baOrder", "baOld", "baAt"]
-                .map(|x| self.unique_local(format!("{x}{n}")));
+        let [item, keys, some, order, at] = ["baItem", "baKeys", "baSome", "baOrder", "baAt"]
+            .map(|x| self.unique_local(format!("{x}{n}")));
         let mut steps = Vec::new();
         let value = self.closure(callback, &[&item], &mut steps)?;
         if optional {
@@ -4889,10 +4889,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!("let {some}: Vec<bool> = []"),
             format!("for {item} in {place} {}", block(&steps)),
             format!("let {order}: Vec<u64> = baStableOrder({some}, {keys})"),
-            format!("let {old}: Vec<{}> = []", self.ty(element)?),
-            format!("for {item} in {place} {{ {old}.push({item}.clone()) }}"),
             format!(
-                "for {at} in 0..{order}.len() {{ {place}[{at}] = {old}[{order}[{at}]].clone() }}"
+                "baApplyOrder<{}>(mut {place}, mut {order})",
+                self.ty(element)?
             ),
         ]);
         // Rust never calls the key function for fewer than two elements.
@@ -4905,8 +4904,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // of comparisons are unobservable. A stable bottom-up merge sort then
     // produces exactly Rust's result, because stability and the comparator
     // fully determine the output for any consistent total order. The merge
-    // runs over indices into a snapshot copy, so elements move exactly once
-    // per position in the final writeback.
+    // reads the original elements by index until the permutation is complete.
     fn sort_by(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -4947,9 +4945,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("sort receiver".into());
         };
         let n = e.hir_id.local_id.as_u32();
+        self.helper("baApplyOrder");
         let [
-            item,
-            old,
             order,
             width,
             next,
@@ -4964,8 +4961,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             cb,
             cmp,
         ] = [
-            "baItem", "baOld", "baOrder", "baWidth", "baNext", "baFrom", "baLeft", "baMid",
-            "baRight", "baEnd", "baTake", "baAt", "baCa", "baCb", "baCmp",
+            "baOrder", "baWidth", "baNext", "baFrom", "baLeft", "baMid", "baRight", "baEnd",
+            "baTake", "baAt", "baCa", "baCb", "baCmp",
         ]
         .map(|x| self.unique_local(format!("{x}{n}")));
         let mut cmp_steps = Vec::new();
@@ -4977,10 +4974,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let elem_ty = self.ty(element)?;
         let sorted = block(&[
-            format!("let {old}: Vec<{elem_ty}> = []"),
-            format!("for {item} in {place} {{ {old}.push({item}.clone()) }}"),
             format!("let {order}: Vec<u64> = []"),
-            format!("for {at} in 0..{old}.len() {{ {order}.push({at}) }}"),
+            format!("for {at} in 0..{place}.len() {{ {order}.push({at}) }}"),
             format!("let {width}: u64 = 1"),
             format!(
                 "while {width} < {order}.len() {}",
@@ -5005,10 +5000,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                                         "let {take}: bool = if {left} == {mid} {{ false }} else if {right} == {end} {{ true }} else {}",
                                         block(&[
                                             format!(
-                                                "let {ca}: {elem_ty} = {old}[{order}[{left}]].clone()"
+                                                "let {ca}: {elem_ty} = {place}[{order}[{left}]].clone()"
                                             ),
                                             format!(
-                                                "let {cb}: {elem_ty} = {old}[{order}[{right}]].clone()"
+                                                "let {cb}: {elem_ty} = {place}[{order}[{right}]].clone()"
                                             ),
                                             format!("let {cmp} = {setup}{compared}"),
                                             format!(
@@ -5036,9 +5031,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("{width} = {width} * 2"),
                 ])
             ),
-            format!(
-                "for {at} in 0..{order}.len() {{ {place}[{at}] = {old}[{order}[{at}]].clone() }}"
-            ),
+            format!("baApplyOrder<{elem_ty}>(mut {place}, mut {order})"),
         ]);
         lines.push(format!("if {place}.len() > 1 {sorted}"));
         lines.push("()".into());

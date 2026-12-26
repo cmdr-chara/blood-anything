@@ -639,6 +639,21 @@ const READ_TEXT: &str =
     }
 }";
 
+// order[dst] is the original source index. Follow each cycle, marking
+// visited slots as fixed points. The last slot already holds the start value.
+const APPLY_ORDER: &str = "fn baApplyOrder<T>(mut values: [T], mut order: [u64]) {
+    for start in 0..order.len() {
+        let at = start
+        while order[at] != start {
+            let next = order[at]
+            order[at] = at
+            values.swap(at, next)
+            at = next
+        }
+        order[at] = at
+    }
+}";
+
 // Stable merge order. Equal keys keep their original positions.
 const STABLE_ORDER: &str =
     "fn baStableOrder<T: Copy + Ord + Eq>(some: [bool], keys: [T]) -> Vec<u64> {
@@ -780,6 +795,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baReadUtf16" => &[UTF16_CURSOR],
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],
+        "baApplyOrder" => &[APPLY_ORDER],
         "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
         "baTrimBy" => &[CHAR_WIDTH, TRIM_BY],
         "baTrimText" => &[TRIM_TEXT],
