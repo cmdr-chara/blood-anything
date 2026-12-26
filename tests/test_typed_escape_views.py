@@ -195,6 +195,41 @@ pub fn cells(a: &[std::cell::Cell<u8>]) -> bool { a.get(1..2).is_some() }
 """)
         self.assertEqual(report["blocked"], 2)
 
+    def test_stored_slice_bounds(self):
+        self.differential(r"""
+use std::ops::Range;
+struct Sample { chunks: Vec<(u8, Range<usize>)> }
+impl Sample {
+    fn chunk<'a>(&self, data: &'a [u8], kind: u8) -> Option<&'a [u8]> {
+        self.chunks.iter().find(|(t, _)| *t == kind).map(|(_, r)| &data[r.clone()])
+    }
+}
+fn slice(data: &[u8], range: Range<usize>) -> &[u8] { &data[range] }
+pub fn probe(x: u32) -> u64 {
+    let sample = Sample { chunks: vec![(0, 1..3), (1, 4..4), (0, 0..5)] };
+    let data = [1u8, 3, 5, 7];
+    let n = match sample.chunk(&data, (x % 3) as u8) {
+        Some(s) if !s.is_empty() => s[0] + s[1],
+        Some(_) => 10,
+        None => 20,
+    };
+    let range = (x % 4) as usize..4;
+    let mut calls = 0u64;
+    let source = slice(&data, 0..4);
+    let result = &({ calls = calls * 10 + 1; source })[{ calls = calls * 10 + 2; range }];
+    n as u64 + result[0] as u64 * 100 + calls * 10000
+}
+""")
+
+    def test_stored_bounds_require_shared_slice(self):
+        report = self.translate(r"""
+pub fn partial(data: &[u8], r: std::ops::RangeFrom<usize>) -> &[u8] { &data[r] }
+pub fn cell(data: &[std::cell::Cell<u8>], r: std::ops::Range<usize>) -> bool {
+    data[r].is_empty()
+}
+""")
+        self.assertEqual(report["blocked"], 2)
+
     def test_fail_channel_text_snapshots(self):
         self.differential(r"""
 fn parts(token: &str) -> Result<Vec<&str>, u32> {
