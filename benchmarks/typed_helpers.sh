@@ -307,6 +307,8 @@ done
   sed -n '/^enum TransformationClass {/,/^}/p; /^pub struct Projection {/,/^}/p; /^impl Mul<Projection> for Projection/,/^}/p' "$src"/imageproc/src/geometric_transformations.rs | sed 's/^enum/pub enum/; s/^    \([a-z]*: .*,\)$/    pub \1/'
   echo 'use std::ops::Range;'
   sed -n '/^fn start_positions(/,/^}/p' "$src"/imageproc/src/haar.rs
+  echo 'use std::collections::VecDeque;'
+  sed -n '/^fn rotate_to_value</,/^}/p' "$src"/imageproc/src/contours.rs
   sed -n '/^fn index(/,/^}/p' "$src"/Rust/src/big_integer/fast_factorial.rs
   sed -n '/^fn floor(/,/^}/p; /^fn double_to_int(/,/^}/p' "$src"/Rust/src/math/trial_division.rs
   sed -n '/^fn bc_cubic_spline(/,/^}/p; /^pub(crate) fn catmullrom_kernel(/,/^}/p' "$src"/image/src/imageops/sample.rs

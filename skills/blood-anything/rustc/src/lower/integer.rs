@@ -666,7 +666,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ("div_ceil", [_]) if !integer.is_signed() => {
                 format!("(if {x} % {y} > 0 {{ {x} / {y} + 1 }} else {{ {x} / {y} }})")
             }
-            ("leading_zeros" | "trailing_zeros" | "count_ones" | "ilog2", []) => {
+            ("leading_zeros" | "trailing_zeros" | "count_ones" | "ilog2" | "bit_width", []) => {
                 let bits = self.unique_local(format!("baBits{suffix}"));
                 let count = self.unique_local(format!("baCount{suffix}"));
                 let raw = if integer.is_signed() {

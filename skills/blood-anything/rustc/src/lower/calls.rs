@@ -5849,6 +5849,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(can_hold_view(sig.output()) || can_store)
     }
 
+    fn rotation_place(&mut self, receiver: &'tcx Expr<'tcx>, lines: &mut Vec<String>) -> Code {
+        let mut target = receiver;
+        while let E::AddrOf(_, _, inner) | E::DropTemps(inner) = target.kind {
+            target = inner;
+        }
+        if let E::Index(base, range, _) = target.kind
+            && (self.partial_range(range) || self.range_full(range))
+        {
+            let base_ty = self.check.expr_ty(base).peel_refs();
+            if !matches!(base_ty.kind(), ty::Slice(_) | ty::Array(..))
+                && !base_ty
+                    .ty_adt_def()
+                    .is_some_and(|d| self.tcx.is_diagnostic_item(sym::Vec, d.did()))
+            {
+                return Err("rotate through overloaded index".into());
+            }
+            let base = self
+                .exclusive_place(base, lines)?
+                .ok_or("rotate of a non-place")?;
+            let (start, end, valid) = self.slice_bounds(&base, range, lines)?;
+            lines.push(format!("assert {valid}"));
+            // For an open end, evaluate base.len() before the mutable borrow.
+            let limit = self.unique_local(format!("baLimit{}", range.hir_id.local_id.as_u32()));
+            lines.push(format!("let {limit}: u64 = {end}"));
+            return Ok(format!("{base}[{start}..{limit}]"));
+        }
+        self.exclusive_place(receiver, lines)?
+            .ok_or_else(|| "rotate of a non-place".into())
+    }
+
     fn slice_bounds(
         &mut self,
         source_name: &str,
@@ -11415,8 +11445,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // VecDeque and LinkedList are emulated on Blood's Vec, so they share
         // the vector paths. The emulated front operations cost O(n).
-        let deque = is(rustc_span::Symbol::intern("VecDeque"))
-            || is(rustc_span::Symbol::intern("LinkedList"));
+        let vec_deque = is(rustc_span::Symbol::intern("VecDeque"));
+        let deque = vec_deque || is(rustc_span::Symbol::intern("LinkedList"));
         let vector = is(sym::Vec) || deque;
         if name == "drain"
             && is(sym::Vec)
@@ -11450,6 +11480,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             name
         };
         let string = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::String));
+        // Both the slice methods and the VecDeque methods permute the
+        // logical sequence. Borrow its storage only after evaluating shift.
+        if matches!(name, "rotate_left" | "rotate_right")
+            && let [shift] = args
+            && (self.inherent_slice_method(id, &["rotate_left", "rotate_right"])
+                || (vec_deque
+                    && tcx.trait_of_assoc(id).is_none()
+                    && tcx.crate_name(id.krate).as_str() == "alloc"))
+        {
+            let mut lines = Vec::new();
+            let (elem, place) = match ty.kind() {
+                ty::Adt(_, params) if vector => (
+                    params.type_at(0),
+                    self.vector_edit_place(receiver, &mut lines)?,
+                ),
+                ty::Slice(elem) | ty::Array(elem, _) => {
+                    (*elem, self.rotation_place(receiver, &mut lines)?)
+                }
+                _ => return Err("rotate of a non-slice".into()),
+            };
+            let at = self.unique_local(format!("baShift{}", e.hir_id.local_id.as_u32()));
+            lines.push(format!("let {at}: u64 = {}", self.expr(shift)?));
+            self.helper("baRotate");
+            lines.push(format!(
+                "baRotate<{}>(mut {place}, {at}, {})",
+                self.ty(elem)?,
+                name == "rotate_right"
+            ));
+            return Ok(block(&lines));
+        }
         if deque && tcx.trait_of_assoc(id).is_none() {
             // Other methods, such as `remove`, differ from their Vec namesakes.
             if !matches!(
@@ -11923,97 +11983,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("{place}.sort()"));
             lines.push("()".into());
             return Ok(block(&lines));
-        }
-        // rotate_left/rotate_right permute in place. The copy-out/copy-back
-        // mirrors the reverse lowering: exact because a rotation is a
-        // bijection on positions, elements are scalars copied bitwise, and
-        // the receiver place is exclusive. A shift longer than the slice
-        // panics in Rust, so it is asserted rather than reduced.
-        if matches!(name, "rotate_left" | "rotate_right")
-            && let [shift] = args
-            && self.inherent_slice_method(id, &["rotate_left", "rotate_right"])
-        {
-            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
-            let elem = match receiver_ty.kind() {
-                ty::Slice(elem) => Some(*elem),
-                ty::Array(elem, _) => Some(*elem),
-                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
-                    Some(params.type_at(0))
-                }
-                _ => None,
-            };
-            let Some(elem) = elem else {
-                return Err("rotate of a non-slice".into());
-            };
-            let scalar = elem.is_numeric() && !wide_int(elem)
-                || elem.is_bool()
-                || elem.is_char()
-                || elem.peel_refs().is_str();
-            if !scalar {
-                return Err("rotate of a non-scalar element".into());
-            }
-            if !self.check.expr_ty(shift).peel_refs().is_integral() {
-                return Err("rotate shift".into());
-            }
-            let suffix = e.hir_id.local_id.as_u32();
-            let src = self.unique_local(format!("baRotSrc{suffix}"));
-            let tmp = self.unique_local(format!("baRotTmp{suffix}"));
-            let at = self.unique_local(format!("baRotAt{suffix}"));
-            let kk = self.unique_local(format!("baRotK{suffix}"));
-            let len = self.unique_local(format!("baRotLen{suffix}"));
-            let shift_ty = self.check.expr_ty(shift).peel_refs();
-            let shift_code = self.expr(shift)?;
-            let shift_code = if shift_ty == tcx.types.u64 || shift_ty == tcx.types.usize {
-                shift_code
-            } else {
-                format!("({shift_code}).to_u64()")
-            };
-            let tyname = self.ty(elem)?;
-            let index = if name == "rotate_left" {
-                format!("({at} + {kk}) % {len}")
-            } else {
-                format!("({at} + {len} - {kk}) % {len}")
-            };
-            let mut lines = Vec::new();
-            let emit = |vec_source: String| -> Vec<String> {
-                vec![
-                    format!("let {kk}: u64 = {shift_code}"),
-                    format!("let {src}: Vec<{tyname}> = {vec_source}"),
-                    format!("let {len}: u64 = {src}.len()"),
-                    format!("assert {kk} <= {len}"),
-                    format!("let {tmp}: Vec<{tyname}> = []"),
-                    format!("let {at}: u64 = 0"),
-                    format!(
-                        "while {at} < {len} {{ {tmp}.push({src}[{index}].clone()); {at} = {at} + 1 }}"
-                    ),
-                ]
-            };
-            if let ty::Adt(def, _) = receiver_ty.kind()
-                && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
-            {
-                let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
-                    return Err("rotate of a non-place".into());
-                };
-                let mut body = emit(format!("{place}.clone()"));
-                lines.append(&mut body);
-                lines.push(format!("{at} = 0"));
-                lines.push(format!(
-                    "while {at} < {len} {{ {place}[{at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
-                ));
-                lines.push("()".into());
-                return Ok(block(&lines));
-            }
-            if let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? {
-                let mut body = emit(format!("{base}[{start}..{end}].to_vec()"));
-                lines.append(&mut body);
-                lines.push(format!("{at} = 0"));
-                lines.push(format!(
-                    "while {at} < {len} {{ {base}[{start} + {at}] = {tmp}[{at}].clone(); {at} = {at} + 1 }}"
-                ));
-                lines.push("()".into());
-                return Ok(block(&lines));
-            }
-            return Err("rotate of a non-place".into());
         }
         if name == "reverse" && args.is_empty() && self.inherent_slice_method(id, &["reverse"]) {
             let receiver_ty = self.check.expr_ty(receiver).peel_refs();

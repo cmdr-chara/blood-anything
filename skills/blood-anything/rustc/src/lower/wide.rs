@@ -846,7 +846,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ));
                 lines.push(count);
             }
-            ("leading_zeros" | "ilog2", []) => {
+            ("leading_zeros" | "ilog2" | "bit_width", []) => {
                 let bits = self.unique_local(format!("baBits{suffix}"));
                 let count = self.unique_local(format!("baCount{suffix}"));
                 if name == "ilog2" && ty.is_signed() {
@@ -864,6 +864,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if name == "ilog2" {
                     lines.push(format!("assert {count} > 0"));
                     lines.push(format!("{count} - 1"));
+                } else if name == "bit_width" {
+                    lines.push(count);
                 } else {
                     lines.push(format!("128u32 - {count}"));
                 }

@@ -165,6 +165,95 @@ pub fn rot_subslice(seed: u64) -> u64 {
             self.assertIsNone(functions[name]["todo"], name)
         self.assertEqual(sorted(report["verified_symbols"]), sorted(names))
 
+    def test_rotate_generic_storage(self):
+        source = self.root / "storage.rs"
+        source.write_text("""
+use std::collections::VecDeque;
+pub struct Token { pub id: u64 }
+pub fn left<T>(values: &mut VecDeque<T>, n: usize) { values.rotate_left(n); }
+pub fn right<T>(values: &mut VecDeque<T>, n: usize) { values.rotate_right(n); }
+pub fn window<T>(values: &mut [T], n: usize) { values[1..=4].rotate_right(n); }
+pub fn sequence(seed: u64) -> u64 {
+    let mut queue = VecDeque::new();
+    for i in 0..5 { queue.push_back(Token { id: i }); }
+    left(&mut queue, (seed % 6) as usize);
+    right(&mut queue, ((seed / 6) % 6) as usize);
+    let mut result = 0;
+    for _ in 0..5 { result = result * 10 + queue.pop_front().unwrap().id; }
+    result
+}
+pub fn effects(seed: u64) -> u64 {
+    let mut values = [1u64, 2, 3, 4, 5];
+    let mut count = 0;
+    values[{ count += 1; 1 }..{ count = count * 10 + 2; 5 }]
+        .rotate_left({ count = count * 10 + 3; (seed % 5) as usize });
+    window(&mut values, 2);
+    for i in 0..5 { count = count * 10 + values[i]; }
+    count
+}
+""")
+        output = self.root / "storage-out"
+        report, functions = self.translate(source, output, "--verify", "--edges", "--count", "80")
+        self.assertEqual(set(report["verified_symbols"]), {"sequence", "effects"})
+        for name in ("left", "right", "window"):
+            self.assertIsNone(functions[name]["todo"])
+        tests = output / "rotation_test.blood"
+        tests.write_text("""
+namespace baport
+test "move elements without a Clone witness" {
+    let queue: Vec<Token> = [Token { id: 1 }, Token { id: 2 }, Token { id: 3 }]
+    left<Token>(mut queue, 1)
+    assert queue[0].id == 2 && queue[1].id == 3 && queue[2].id == 1
+    right<Token>(mut queue, 2)
+    assert queue[0].id == 3 && queue[1].id == 1 && queue[2].id == 2
+    right<Token>(mut queue, 3)
+    assert queue[0].id == 3 && queue[1].id == 1 && queue[2].id == 2
+    let empty: Vec<Token> = []
+    left<Token>(mut empty, 0)
+    right<Token>(mut empty, 0)
+}
+test "inclusive window preserves both neighbors" {
+    let values: Vec<u64> = [0, 1, 2, 3, 4, 5]
+    window<u64>(mut values, 1)
+    assert values[0] == 0 && values[1] == 4 && values[4] == 3 && values[5] == 5
+    window__u64(mut values, 3)
+    for i in 0..6 { assert values[i] == i }
+}
+""")
+        cmd = ["blood", "test", "--engine", "native", "--db"]
+        subprocess.run([*cmd, self.root / "valid.db"], cwd=output, check=True)
+        for direction in ("left", "right"):
+            tests.write_text(f"""
+namespace baport
+test "shift exceeds length" {{
+    let values: Vec<u64> = [1, 2]
+    {direction}<u64>(mut values, 3)
+}}
+""")
+            result = subprocess.run(
+                [*cmd, self.root / f"{direction}.db"], cwd=output, text=True, capture_output=True
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("assertion_failed", result.stdout + result.stderr)
+
+    def test_bit_width(self):
+        source = self.root / "width.rs"
+        source.write_text("""
+pub fn widths(seed: u64) -> u64 {
+    let mut calls = 0u64;
+    let bits = ({ calls += 1; seed }).bit_width();
+    let wide = (seed as u128) << 64;
+    let small = ({ calls = calls * 10 + 2; u8::bit_width })({
+        calls = calls * 10 + 3;
+        seed as u8
+    });
+    (calls << 32) | ((bits as u64) << 24) | ((small as u64) << 16)
+        | (((seed as u128).bit_width() as u64) << 8) | wide.bit_width() as u64
+}
+""")
+        report, _ = self.translate(source, self.root / "width-out", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["verified_symbols"], ["widths"])
+
     def test_to_digit_verify(self):
         source = self.root / "digit.rs"
         source.write_text("""
@@ -372,13 +461,23 @@ pub fn sieve_real(seed: u64) -> u64 {
             self.assertIsNone(functions[name]["todo"], name)
             self.assertIn(name, report["verified_symbols"])
 
-    def test_rotate_negative_probes(self):
-        source = self.root / "rotneg.rs"
+    def test_rotate_borrowed_slice(self):
+        source = self.root / "borrowed.rs"
         source.write_text("""
 pub fn rot_bare_slice(v: &mut [u32], k: usize) { v.rotate_right(k) }
+pub fn rotate_view(seed: u64) -> u64 {
+    let mut values = [9, 1, 2, 3, 4, 8];
+    rot_bare_slice(&mut values[1..5], (seed % 5) as usize);
+    let mut result = 0;
+    for i in 0..6 { result = result * 10 + values[i] as u64; }
+    result
+}
 """)
-        _, functions = self.translate(source, self.root / "rotneg-out")
-        self.assertIsNotNone(functions["rot_bare_slice"]["todo"])
+        report, functions = self.translate(
+            source, self.root / "borrowed-out", "--verify", "--edges", "--count", "64"
+        )
+        self.assertIsNone(functions["rot_bare_slice"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["rotate_view"])
 
 
 if __name__ == "__main__":

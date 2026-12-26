@@ -922,6 +922,17 @@ const READ_TEXT: &str =
     }
 }";
 
+// Reverse each half, then reverse the whole sequence. Swaps never clone T.
+const ROTATE: &str = "fn baRotate<T>(mut values: [T], shift: u64, right: bool) {
+    let len = values.len()
+    assert shift <= len
+    if shift == 0 || shift == len { return }
+    let cut = if right { len - shift } else { shift }
+    for i in 0..(cut / 2) { values.swap(i, cut - 1 - i) }
+    for i in 0..((len - cut) / 2) { values.swap(cut + i, len - 1 - i) }
+    for i in 0..(len / 2) { values.swap(i, len - 1 - i) }
+}";
+
 // order[dst] is the original source index. Follow each cycle, marking
 // visited slots as fixed points. The last slot already holds the start value.
 const APPLY_ORDER: &str = "fn baApplyOrder<T>(mut values: [T], mut order: [u64]) {
@@ -1152,6 +1163,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baReadUtf16" => &[UTF16_CURSOR],
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],
+        "baRotate" => &[ROTATE],
         "baApplyOrder" => &[APPLY_ORDER],
         "baTrim" => &[WHITESPACE, CHAR_WIDTH, TRIM_START, TRIM_END, TRIM],
         "baTrimBy" => &[CHAR_WIDTH, TRIM_BY],

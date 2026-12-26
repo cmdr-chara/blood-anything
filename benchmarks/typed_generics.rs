@@ -2271,7 +2271,7 @@ fn signed_wide_recovered() {
 
 fn wide_fibonacci() {
     use the_algorithms_rust::dynamic_programming::{
-        classical_fibonacci, fibonacci, logarithmic_fibonacci, matrix_fibonacci,
+        binary_lifting_fibonacci, classical_fibonacci, fibonacci, logarithmic_fibonacci, matrix_fibonacci,
         memoized_fibonacci, recursive_fibonacci,
     };
     println!("test \"integer partitions with wide indexed updates\" {{");
@@ -2292,6 +2292,10 @@ fn wide_fibonacci() {
         );
         // These functions also compute F(n + 1), which overflows at n = 186.
         if n < 186 {
+            check_words(
+                &format!("binary_lifting_fibonacci({n})"),
+                binary_lifting_fibonacci(n as u32),
+            );
             check_words(&format!("matrix_fibonacci({n})"), matrix_fibonacci(n));
             check_words(&format!("fibonacci({n})"), fibonacci(n));
             check_words(&format!("recursive_fibonacci({n})"), recursive_fibonacci(n));
@@ -2514,12 +2518,15 @@ fn generic_slice_clones() {
 }
 
 fn generic_merge_sorts() {
-    use the_algorithms_rust::sorting::{bottom_up_merge_sort, tim_sort, top_down_merge_sort};
+    use the_algorithms_rust::sorting::{
+        binary_insertion_sort, bottom_up_merge_sort, tim_sort, top_down_merge_sort,
+    };
     let long = (0..73).map(|i| (i * 17) % 29 - 8).collect();
     for (case, input) in [vec![], vec![4], vec![2, 2, 5, -3, 1, 2], long].iter().enumerate() {
         println!("test \"owned copies of mutable subranges {case}\" {{");
         for (label, sort) in [
             ("tim_sort", tim_sort::<i32> as fn(&mut [i32])),
+            ("binary_insertion_sort", binary_insertion_sort::<i32>),
             ("top_down_merge_sort", top_down_merge_sort::<i32>),
             ("bottom_up_merge_sort", bottom_up_merge_sort::<i32>),
         ] {
