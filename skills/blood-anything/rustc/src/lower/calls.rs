@@ -9358,7 +9358,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             if element != tcx.types.u8 {
                 return Err("encode_utf8 buffer".into());
             }
-            let root = self.place_root(buffer);
+            if !matches!(self.check.expr_ty_adjusted(e).kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str()) {
+                return Err("mutable utf8 result alias".into());
+            }
             let mut buffer_place = buffer;
             loop {
                 match buffer_place.kind {
@@ -9366,17 +9368,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                     _ => break,
                 }
             }
-            let simple_owned_array = match buffer_place.kind {
-                E::AddrOf(_, hir::Mutability::Mut, inner) => {
-                    matches!(inner.kind, E::Path(ref path)
-                        if matches!(self.check.qpath_res(path, inner.hir_id), Res::Local(_)))
-                        && matches!(self.check.expr_ty(inner).kind(), ty::Array(..))
-                }
-                _ => false,
+            let E::AddrOf(_, hir::Mutability::Mut, buffer_inner) = buffer_place.kind else {
+                return Err("encode_utf8 buffer temporary".into());
             };
-            let writeback = root.is_some() && simple_owned_array;
-            if root.is_some() && !writeback {
-                return Err("encode_utf8 buffer writeback".into());
+            let simple_owned_array = matches!(buffer_inner.kind, E::Path(ref path)
+                if matches!(self.check.qpath_res(path, buffer_inner.hir_id), Res::Local(_)))
+                && matches!(self.check.expr_ty(buffer_inner).kind(), ty::Array(..));
+            let writeback = simple_owned_array;
+            if !writeback {
+                match buffer_inner.kind {
+                    // These are places in the caller rather than fresh array
+                    // temporaries. Without a general mutable-slice writeback
+                    // representation, changing them through the returned text
+                    // would lose writes or duplicate the storage.
+                    E::Path(..) | E::Field(..) | E::Index(..) | E::Unary(UnOp::Deref, _) => {
+                        return Err("encode_utf8 buffer writeback".into());
+                    }
+                    _ => {}
+                }
             }
             let n = e.hir_id.local_id.as_u32();
             let scalar = self.unique_local(format!("baEncodeScalar{n}"));
