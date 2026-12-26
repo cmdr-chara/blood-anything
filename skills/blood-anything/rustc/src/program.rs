@@ -108,6 +108,7 @@ pub struct Function<'tcx> {
     pub loan_projection: Option<LoanProjection<'tcx>>,
     pub snapshot_text: bool,
     pub snapshot_borrows: bool,
+    pub slice_remainder: Option<hir::HirId>,
     pub error: Option<String>,
     // The error type depends on type parameters or borrows, so the Result is
     // a real Blood value (std.Result) instead of a fail channel.
@@ -510,6 +511,86 @@ fn forwards_input_slice<'tcx>(
     }
     let check = tcx.typeck(body.id().hir_id.owner.def_id);
     forwarded_output_expr(tcx, check, &inputs, optional, body.value)
+}
+
+// A decoder can move its result out together with the unconsumed part of
+// its input. Keep the slice as a view: snapshotting the tuple would change
+// the remainder to a Vec and clone the decoded value as well.
+fn slice_remainder<'tcx>(types: &Types<'tcx>, body: &'tcx hir::Body<'tcx>) -> Option<hir::HirId> {
+    use hir::ExprKind as E;
+    let [param] = body.params else {
+        return None;
+    };
+    let PatKind::Binding(_, key, _, None) = param.pat.kind else {
+        return None;
+    };
+    let E::Block(block, None) = body.value.kind else {
+        return None;
+    };
+    let E::Tup([_, tail]) = block.expr?.kind else {
+        return None;
+    };
+    let check = types.tcx.typeck(body.id().hir_id.owner.def_id);
+    fn source<'tcx>(check: &TypeckResults<'tcx>, expr: &hir::Expr<'tcx>) -> Option<hir::HirId> {
+        match expr.kind {
+            E::AddrOf(_, hir::Mutability::Not, borrow) if let E::Index(base, ..) = borrow.kind => {
+                loan_path_local(check, base)
+            }
+            _ => loan_path_local(check, expr),
+        }
+    }
+    let cursor = source(check, tail)?;
+    if !crate::types::shared_slice(check.node_type(cursor)) {
+        return None;
+    }
+    // A second decoder may continue reading from the first decoder's
+    // remainder. Both signatures must follow the single-input convention.
+    if cursor != key {
+        let from_decoder = block.stmts.iter().any(|stmt| {
+            let hir::StmtKind::Let(local) = stmt.kind else { return false };
+            let PatKind::Tuple([_, part], _) = local.pat.kind else { return false };
+            let Some(E::Call(_, [arg])) = local.init.map(|expr| expr.kind) else { return false };
+            matches!(part.kind, PatKind::Binding(hir::BindingMode::MUT | hir::BindingMode::NONE, id, _, None) if id == cursor)
+                && local.els.is_none()
+                && loan_path_local(check, arg) == Some(key)
+        });
+        if !from_decoder {
+            return None;
+        }
+    }
+    struct Scan<'a, 'tcx> {
+        check: &'a TypeckResults<'tcx>,
+        cursors: [hir::HirId; 2],
+        valid: bool,
+    }
+    impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            match expr.kind {
+                E::Ret(_) => self.valid = false,
+                E::AddrOf(_, hir::Mutability::Mut, target)
+                    if loan_path_local(self.check, target)
+                        .is_some_and(|id| self.cursors.contains(&id)) =>
+                {
+                    self.valid = false
+                }
+                E::Assign(target, rhs, _)
+                    if let Some(id) = loan_path_local(self.check, target)
+                        && self.cursors.contains(&id) =>
+                {
+                    self.valid &= source(self.check, rhs) == Some(id);
+                }
+                _ => {}
+            }
+            hir::intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan {
+        check,
+        cursors: [key, cursor],
+        valid: true,
+    };
+    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+    scan.valid.then_some(cursor)
 }
 
 struct TraitUseScan<'a, 'tcx> {
@@ -1947,7 +2028,23 @@ impl<'tcx> Function<'tcx> {
         // output data.
         self.snapshot_text =
             types.snapshot_output(output) || forwards_input_slice(tcx, types, body, output);
-        let snapshot_borrow_type = if self.error.is_none()
+        if let ty::Tuple(fields) = sig.output().kind()
+            && let [value, tail] = &fields[..]
+            && crate::types::shared_slice(*tail)
+            && (!types.static_borrowed_output(sig.output()) || sig.inputs() == [*tail])
+        {
+            if sig.inputs() != [*tail]
+                || !types.snapshot_ref(*tail)
+                || types.borrowed(*value)
+                || !types.cloneable_data(*value)
+            {
+                return Err("escaping borrow".into());
+            }
+            self.slice_remainder =
+                Some(slice_remainder(types, body).ok_or("unproven slice remainder")?);
+        }
+        let snapshot_borrow_type = if self.slice_remainder.is_none()
+            && self.error.is_none()
             && types.snapshot_borrowed_data(output)
             && (types.static_borrowed_output(output)
                 || crate::lower::returns_static_slice(tcx, body, output)
@@ -1962,6 +2059,7 @@ impl<'tcx> Function<'tcx> {
             self.snapshot_text = true;
         }
         if !self.snapshot_text
+            && self.slice_remainder.is_none()
             && !self.error_value
             && types.borrowed(output)
             && !types.mutable_view_output(output)

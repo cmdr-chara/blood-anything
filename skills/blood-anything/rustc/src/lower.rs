@@ -5941,6 +5941,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         self.bind_parts(local.pat, &base, &mut lines)?;
                         continue;
                     }
+                    // Reborrow a tuple's slice before advancing the cursor.
+                    // Blood rejects subslices kept directly from a tuple binding.
+                    if let Some(cursor) = self.program.functions[&self.key].slice_remainder
+                        && let PatKind::Tuple([first, rest], _) = local.pat.kind
+                        && let PatKind::Binding(_, id, _, None) = rest.kind
+                        && id == cursor
+                        && let Some(E::Call(callee, _)) = local.init.map(|expr| expr.kind)
+                    {
+                        let ty::FnDef(target, _) = *self.check.expr_ty(callee).kind() else {
+                            return Err("slice remainder callee".into());
+                        };
+                        let decoder = self.program.functions.get(&Key::original(target));
+                        if decoder.and_then(|f| f.slice_remainder).is_none() {
+                            return Err("unproven slice remainder".into());
+                        }
+                        let item = self.tuple_binding(first)?;
+                        let source = self.unique_local(format!("baRest{}", id.local_id.as_u32()));
+                        let name = self.local_name(cursor);
+                        let slice = self.ty(self.check.pat_ty(rest))?;
+                        lines.push(format!("let ({item}, {source}): {} = {value}", self.ty(ty)?));
+                        lines.push(format!("let {name}: {slice} = {source}[..]"));
+                        continue;
+                    }
                     let pat = match local.pat.kind {
                         PatKind::Tuple(..) if local.els.is_none() => {
                             self.tuple_binding(local.pat)?
@@ -6386,6 +6409,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     fn return_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if self.program.functions[&self.key].slice_remainder.is_some()
+            && !self.plain_copy_data(self.check.expr_ty_adjusted(expr))
+        {
+            return Err("non-plain slice remainder".into());
+        }
         if let Some(loan) = &self.program.functions[&self.key].loan_projection
             && let crate::program::LoanProjectionKind::Indexed(root) = loan.kind
         {
@@ -7539,7 +7567,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     self.expr(x)?
                 };
-                let value = self.value(y)?;
+                let value = if let Some(cursor) = self.program.functions[&self.key].slice_remainder
+                    && matches!(x.kind, E::Path(ref path)
+                        if self.check.qpath_res(path, x.hir_id) == Res::Local(cursor))
+                {
+                    self.expr(y)?
+                } else {
+                    self.value(y)?
+                };
                 let writebacks = self.assignment_writebacks(x);
                 let mut lines = if let Some((view, view_ty, base, index)) = computed {
                     let first =
