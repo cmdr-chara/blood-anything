@@ -2301,19 +2301,14 @@ impl<'tcx> Types<'tcx> {
                 if tcx.is_lang_item(def.did(), crate::LangItem::MaybeUninit) =>
             {
                 let inner = args.type_at(0);
-                if inner == tcx.types.u8 {
-                    return Ok("Option<u8>".into());
-                }
-                // Outside the legacy byte-buffer model, scalar MaybeUninit is
-                // represented by the pointee. Writes are modeled through the
-                // proven out-parameter discipline; reading before initialization
-                // is Rust UB, so the unused initial value is unobservable in
-                // every defined execution.
+                // MaybeUninit is explicit initialization state everywhere.
+                // Proven raw out-parameter calls fill the Some payload; a
+                // premature assume_init traps rather than inventing a zero.
                 if matches!(
                     inner.kind(),
                     ty::Bool | ty::Char | ty::Int(..) | ty::Uint(..) | ty::Float(..)
                 ) {
-                    return self.blood(inner);
+                    return Ok(format!("Option<{}>", self.blood(inner)?));
                 }
                 Err(format!("unsupported type {ty}"))
             }

@@ -50,10 +50,12 @@ fn candidate(tcx: TyCtxt<'_>, id: DefId) -> Option<BTreeSet<usize>> {
         if let ty::RawPtr(pointee, hir::Mutability::Mut) = *input.kind() {
             // Scalar pointees have no drop glue or references whose ownership
             // could escape through the raw memory representation.
-            if !matches!(
-                pointee.kind(),
-                ty::Bool | ty::Char | ty::Int(..) | ty::Uint(..) | ty::Float(..)
-            ) {
+            if pointee == tcx.types.u8
+                || !matches!(
+                    pointee.kind(),
+                    ty::Bool | ty::Char | ty::Int(..) | ty::Uint(..) | ty::Float(..)
+                )
+            {
                 return None;
             }
             params.insert(index);
@@ -276,8 +278,8 @@ fn body_writes(tcx: TyCtxt<'_>, id: DefId, indexes: &BTreeSet<usize>) -> bool {
     valid && indexes.iter().all(|index| written.contains(index))
 }
 
-fn maybe_uninit_as_mut_ptr(tcx: TyCtxt<'_>, method: DefId) -> bool {
-    if tcx.item_name(method).as_str() != "as_mut_ptr" {
+fn inherent_maybe_uninit(tcx: TyCtxt<'_>, method: DefId, name: &str) -> bool {
+    if tcx.item_name(method).as_str() != name {
         return false;
     }
     let Some(implementation) = tcx.impl_of_assoc(method) else {
@@ -290,6 +292,14 @@ fn maybe_uninit_as_mut_ptr(tcx: TyCtxt<'_>, method: DefId) -> bool {
     owner.ty_adt_def().is_some_and(|def| {
         tcx.is_lang_item(def.did(), LangItem::MaybeUninit)
     })
+}
+
+fn maybe_uninit_as_mut_ptr(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    inherent_maybe_uninit(tcx, method, "as_mut_ptr")
+}
+
+fn maybe_uninit_assume_init(tcx: TyCtxt<'_>, method: DefId) -> bool {
+    inherent_maybe_uninit(tcx, method, "assume_init")
 }
 
 
@@ -332,6 +342,8 @@ fn calls_prove_distinct_uninit(
         target: DefId,
         indexes: &'a BTreeSet<usize>,
         valid: bool,
+        destinations: HashSet<hir::HirId>,
+        allowed_out_args: HashSet<hir::HirId>,
     }
     impl<'a, 'tcx> Scan<'a, 'tcx> {
         fn validate_call(&mut self, args: &[Expr<'tcx>]) {
@@ -349,6 +361,8 @@ fn calls_prove_distinct_uninit(
                     self.valid = false;
                     return;
                 }
+                self.destinations.insert(local);
+                self.allowed_out_args.insert(arg.hir_id);
             }
         }
     }
@@ -388,9 +402,75 @@ fn calls_prove_distinct_uninit(
             target,
             indexes,
             valid: true,
+            destinations: HashSet::new(),
+            allowed_out_args: HashSet::new(),
         };
         scan.visit_expr(body.value);
         if !scan.valid {
+            return false;
+        }
+
+        struct LocalUseScan<'a, 'tcx> {
+            tcx: TyCtxt<'tcx>,
+            check: &'a TypeckResults<'tcx>,
+            destinations: &'a HashSet<hir::HirId>,
+            allowed_out_args: &'a HashSet<hir::HirId>,
+            valid: bool,
+        }
+        impl<'a, 'tcx> Visitor<'tcx> for LocalUseScan<'a, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if matches!(expr.kind, E::Closure(_)) && !self.destinations.is_empty() {
+                    // Closure bodies have separate typeck results. Do not rely on
+                    // capture resolution to notice a hidden read/write of the
+                    // destination during argument evaluation.
+                    self.valid = false;
+                    return;
+                }
+                if self.allowed_out_args.contains(&expr.hir_id) {
+                    return;
+                }
+                if let E::MethodCall(_, receiver, method_args, _) = expr.kind {
+                    if method_args.is_empty()
+                        && let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+                    {
+                        if maybe_uninit_as_mut_ptr(self.tcx, method)
+                            && let Some(local) = path_local(self.check, receiver)
+                            && self.destinations.contains(&local)
+                        {
+                            // Any other mutable raw pointer to the same object can
+                            // be stored and obscure aliasing or argument-order uses.
+                            self.valid = false;
+                            return;
+                        }
+                        if maybe_uninit_assume_init(self.tcx, method)
+                            && let Some(local) = path_local(self.check, receiver)
+                            && self.destinations.contains(&local)
+                        {
+                            // Option writeback makes this read trap before the
+                            // proven initialization instead of inventing a value.
+                            return;
+                        }
+                    }
+                }
+                if let E::Path(path) = expr.kind
+                    && let Res::Local(local) = self.check.qpath_res(&path, expr.hir_id)
+                    && self.destinations.contains(&local)
+                {
+                    self.valid = false;
+                    return;
+                }
+                intravisit::walk_expr(self, expr);
+            }
+        }
+        let mut uses = LocalUseScan {
+            tcx,
+            check,
+            destinations: &scan.destinations,
+            allowed_out_args: &scan.allowed_out_args,
+            valid: true,
+        };
+        uses.visit_expr(body.value);
+        if !uses.valid {
             return false;
         }
     }

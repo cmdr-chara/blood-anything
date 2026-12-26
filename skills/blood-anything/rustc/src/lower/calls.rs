@@ -2214,6 +2214,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         let mut setup = Vec::new();
         let mut values = Vec::new();
+        let mut uninit_writebacks = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
             if key.args.is_none()
@@ -2234,9 +2235,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .get(&local)
                     .cloned()
                     .unwrap_or_else(|| self.local_name(local));
-                // Taking the address of a local MaybeUninit has no effect;
-                // the exclusive local itself is the writeback place.
-                values.push(format!("mut {place}"));
+                let ty::RawPtr(pointee, hir::Mutability::Mut) = *declared[index].kind() else {
+                    return Err("proved raw out-parameter pointee".into());
+                };
+                let blood = self.ty(pointee)?;
+                let default = scalar_default(pointee).ok_or("proved raw out-parameter scalar")?;
+                let temporary = self.unique_local(format!(
+                    "baOut{}x{}",
+                    arg.hir_id.local_id.as_u32(),
+                    index
+                ));
+                // The MaybeUninit itself stays an explicit Option. This scalar
+                // temporary is only the write slot for a callee proved to
+                // overwrite it unconditionally before a normal return; after
+                // that writeback the local becomes initialized.
+                setup.push(format!("let {temporary}: {blood} = {default}"));
+                uninit_writebacks.push((place, blood, temporary.clone()));
+                values.push(format!("mut {temporary}"));
                 continue;
             }
             // The same Rust input may lower to a snapshot or an identity.
@@ -2660,6 +2675,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             "?"
         };
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
+        if !uninit_writebacks.is_empty() {
+            let result = self.unique_local(format!("baOutResult{}", values.len()));
+            let mut lines = setup;
+            lines.push(format!("let {result} = {invocation}"));
+            for (place, blood, temporary) in uninit_writebacks {
+                lines.push(format!("{place} = Option<{blood}>.Some({temporary})"));
+            }
+            lines.push(result);
+            return Ok(block(&lines));
+        }
         Ok(with_setup(setup, invocation))
     }
 
@@ -4232,19 +4257,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "core::mem::MaybeUninit::<T>::uninit" | "std::mem::MaybeUninit::<T>::uninit"
             )
         {
-            let result = self.check.expr_ty(e);
-            if let ty::Adt(_, args) = *result.kind() {
-                let inner = args.type_at(0);
-                if inner != tcx.types.u8
-                    && let Some(default) = scalar_default(inner)
-                {
-                    // The pointee representation starts with an arbitrary
-                    // value. Defined Rust executions cannot observe it before
-                    // initialization; proven out-parameter calls overwrite it.
-                    return Ok(default.into());
-                }
-            }
-            return Ok(format!("{}.None", self.ty(result)?));
+            return Ok(format!("{}.None", self.ty(self.check.expr_ty(e))?));
         }
         // The pinned vec! expansion writes the entire array into a fresh
         // uninitialized box, then immediately converts that box to a vector.
@@ -8518,12 +8531,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if matches!(
                         args.type_at(0).kind(),
                         ty::Bool | ty::Char | ty::Int(..) | ty::Uint(..) | ty::Float(..)
-                    ) && args.type_at(0) != tcx.types.u8
+                    )
             )
         {
-            // The representation already is the pointee. Consumption is
-            // irrelevant for the scalar Copy pointees admitted here.
-            return self.expr(receiver);
+            // The payload exists exactly when a proven initialization wrote it.
+            // A premature read is already Rust UB; trap rather than inventing
+            // a default scalar value.
+            let value = self.expr(receiver)?;
+            return Ok(format!(
+                "(match {value} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
+            ));
         }
         if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
             return Ok(code);

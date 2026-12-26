@@ -145,6 +145,153 @@ pub fn valid_caller() {
         ]:
             self.assertEqual(todos[name], "unsafe or variadic function", name)
 
+
+    def test_maybeuninit_stays_option_and_premature_read_traps(self):
+        port, report = self.translate("""
+use std::mem::MaybeUninit;
+pub struct Holder { cell: MaybeUninit<u64> }
+pub fn roundtrip(input: MaybeUninit<u64>) -> MaybeUninit<u64> { input }
+pub fn premature() -> u64 {
+    let mut x = MaybeUninit::<u64>::uninit();
+    unsafe { x.assume_init() }
+}
+""")
+        items = {item["name"]: item for item in report["functions"]}
+        self.assertIsNone(items["roundtrip"]["todo"])
+        self.assertIsNone(items["premature"]["todo"])
+        text = (port / "port.blood").read_text()
+        self.assertIn("pub struct Holder { cell: Option<u64> }", text)
+        self.assertIn("pub fn roundtrip(input: Option<u64>) -> Option<u64>", text)
+        self.assertIn("let x: Option<u64> = Option<u64>.None", text)
+        self.assertIn(".None => { assert false }", text)
+        self.assertNotIn("let x: u64 = 0", text)
+
+    def test_destination_reads_and_stored_pointers_stay_blocked(self):
+        source = """
+use std::mem::MaybeUninit;
+unsafe fn write_read(x: *mut u64, value: u64) {
+    unsafe { core::ptr::write(x, value) };
+}
+pub fn read_destination() {
+    let mut x = MaybeUninit::<u64>::uninit();
+    unsafe { write_read(x.as_mut_ptr(), x.assume_init()) };
+}
+pub fn initialized_read() -> u64 {
+    let mut x = MaybeUninit::<u64>::uninit();
+    unsafe { write_read(x.as_mut_ptr(), 1) };
+    unsafe { write_read(x.as_mut_ptr(), x.assume_init() + 1) };
+    unsafe { x.assume_init() }
+}
+unsafe fn write_stored(x: *mut u64, value: u64) {
+    unsafe { core::ptr::write(x, value) };
+}
+fn read_raw(x: *mut u64) -> u64 { unsafe { *x } }
+pub fn stored_pointer() -> u64 {
+    let mut x = MaybeUninit::<u64>::uninit();
+    unsafe { write_stored(x.as_mut_ptr(), 1) };
+    let px = x.as_mut_ptr();
+    unsafe { write_stored(x.as_mut_ptr(), read_raw(px)) };
+    unsafe { x.assume_init() }
+}
+unsafe fn write_closure(x: *mut u64, value: u64) {
+    unsafe { core::ptr::write(x, value) };
+}
+pub fn closure_capture() {
+    let mut x = MaybeUninit::<u64>::uninit();
+    unsafe { write_closure(x.as_mut_ptr(), (|| unsafe { x.assume_init() })()) };
+}
+unsafe fn write_byte(x: *mut u8) {
+    unsafe { core::ptr::write(x, 1) };
+}
+pub fn byte_caller() {
+    let mut x = MaybeUninit::<u8>::uninit();
+    unsafe { write_byte(x.as_mut_ptr()) };
+}
+"""
+        oracle = self.root / "initialized_read_oracle.rs"
+        oracle.write_text(source + """
+fn main() {
+    println!("{}", initialized_read());
+}
+""")
+        binary = self.root / "initialized_read_oracle"
+        compile_result = subprocess.run(
+            ["rustc", f"+{TOOLCHAIN}", "--edition", "2021", oracle, "-o", binary],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(compile_result.returncode, 0, compile_result.stderr)
+        expected = subprocess.check_output([binary], text=True).strip()
+        port, report = self.translate(source)
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertIsNone(todos["write_read"])
+        self.assertIsNone(todos["initialized_read"])
+        for name in ["write_stored", "write_closure", "write_byte"]:
+            self.assertEqual(todos[name], "unsafe or variadic function", name)
+        (port / "initialized_read_test.blood").write_text(f"""
+namespace baport
+test "initialized destination reads happen before the next write" {{
+    assert initialized_read() == {expected}
+}}
+""")
+        output = self.native(port, "initialized-read-native.db")
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
+    def test_effectful_arguments_keep_rust_evaluation_order(self):
+        source = """
+use std::mem::MaybeUninit;
+fn bump(state: &mut u64, amount: u64) -> u64 {
+    *state += amount;
+    *state
+}
+unsafe fn write_order(x: *mut u64, before: u64, after: u64, state: &mut u64) -> u64 {
+    unsafe { core::ptr::write(x, before) };
+    bump(state, after)
+}
+pub fn caller() -> (u64, u64, u64) {
+    let mut x = MaybeUninit::<u64>::uninit();
+    let mut state = 10;
+    let center = unsafe {
+        write_order(
+            x.as_mut_ptr(),
+            bump(&mut state, 1),
+            bump(&mut state, 2),
+            &mut state,
+        )
+    };
+    unsafe { (x.assume_init(), center, state) }
+}
+"""
+        oracle = self.root / "order_oracle.rs"
+        oracle.write_text(source + """
+fn main() {
+    let (x, center, state) = caller();
+    println!("{x} {center} {state}");
+}
+""")
+        binary = self.root / "order_oracle"
+        compile_result = subprocess.run(
+            ["rustc", f"+{TOOLCHAIN}", "--edition", "2021", oracle, "-o", binary],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(compile_result.returncode, 0, compile_result.stderr)
+        values = subprocess.check_output([binary], text=True).split()
+        self.assertEqual(values, ["11", "26", "26"])
+        port, report = self.translate(source)
+        items = {item["name"]: item for item in report["functions"]}
+        self.assertIsNone(items["write_order"]["todo"])
+        self.assertIsNone(items["caller"]["todo"])
+        x, center, state = values
+        (port / "order_test.blood").write_text(f"""
+namespace baport
+test "outparams preserve argument evaluation order" {{
+    assert caller() == ({x}, {center}, {state})
+}}
+""")
+        output = self.native(port, "order-native.db")
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
     @unittest.skipUnless(
         Path(os.environ.get("BLOOD_ANYTHING_RYU", "/tmp/baclones/ryu/Cargo.toml")).exists(),
         "requires the pinned ryu checkout",
