@@ -5897,6 +5897,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 }
                 Ok(())
             }
+            PatKind::Struct(_, fields, _)
+                if self.program.types.integer_range(ty) =>
+            {
+                // A core integer range is represented as a tuple. Copy fields
+                // can be read out of that representation exactly; moving a
+                // non-Copy field would duplicate ownership in Blood.
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                for field in fields {
+                    let field_ty = self.check.pat_ty(field.pat);
+                    if !self.tcx.type_is_copy_modulo_regions(env, field_ty) {
+                        return Err("destructuring binding".into());
+                    }
+                    let index = self.check.field_index(field.hir_id).as_usize();
+                    self.bind_parts(field.pat, &format!("{base}.{index}"), lines)?;
+                }
+                Ok(())
+            }
             _ => Err("destructuring binding".into()),
         }
     }

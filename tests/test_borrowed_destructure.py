@@ -51,6 +51,26 @@ impl<T: Copy> Duo<T> {
 pub fn direct_generic() -> u8 {
     Duo { x: 3u8, y: 4u8 }.first_generic()
 }
+pub fn range_start(r: std::ops::Range<u32>) -> u32 {
+    let std::ops::Range { start, .. } = r;
+    start
+}
+pub fn range_end(r: std::ops::Range<u32>) -> u32 {
+    let std::ops::Range { end, .. } = r;
+    end
+}
+pub fn range_reuse(r: std::ops::Range<u32>) -> u32 {
+    let std::ops::Range { start, .. } = r;
+    start + r.end
+}
+pub fn range_string(r: std::ops::Range<String>) -> usize {
+    let std::ops::Range { start, .. } = r;
+    start.len()
+}
+pub fn range_cell(r: std::ops::Range<std::cell::Cell<u8>>) -> u8 {
+    let std::ops::Range { start, .. } = r;
+    start.get()
+}
 pub struct Owned { pub s: String, pub n: u8 }
 impl Owned {
     pub fn negative_noncopy(&self) -> u8 {
@@ -89,6 +109,9 @@ fn main() {
     println!("i0={:?}", inverse2(&[2.0, 1.0, 1.0, 3.0]));
     println!("i1={:?}", inverse2(&[1.0, 2.0, 2.0, 4.0]));
     println!("g0={}", direct_generic());
+    println!("r0={}", range_start(2..5));
+    println!("r1={}", range_end(2..5));
+    println!("r2={}", range_reuse(2..5));
 }
 '''
             )
@@ -104,7 +127,7 @@ fn main() {
             for line in run.stdout.splitlines():
                 key, value = line.split("=", 1)
                 oracle[key] = value.strip()
-            self.assertEqual(len(oracle), 5)
+            self.assertEqual(len(oracle), 8)
             inv = eval(oracle["i0"], {"Some": lambda x: x, "None": None})
             self.assertIsNotNone(inv)
             inv_literals = ", ".join(blood_f64(x) for x in inv)
@@ -114,9 +137,9 @@ fn main() {
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["Line_distance", "inverse2", "Duo_T__first_generic", "direct_generic"]:
+            for name in ["Line_distance", "inverse2", "Duo_T__first_generic", "direct_generic", "range_start", "range_end", "range_reuse"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
-            for name in ["Owned_negative_noncopy", "Interior_negative_cell"]:
+            for name in ["Owned_negative_noncopy", "Interior_negative_cell", "range_string", "range_cell"]:
                 self.assertEqual(items[name]["todo"], "destructuring binding")
 
             test = f'''namespace baport
@@ -132,6 +155,9 @@ test "shared struct and array destructuring" {{
     assert Duo_T__first_generic<u8>(duo) == 3
     assert Duo_T__first_generic__u8(duo) == 3
     assert direct_generic() == 3
+    assert range_start((2u32, 5u32)) == {oracle["r0"]}u32
+    assert range_end((2u32, 5u32)) == {oracle["r1"]}u32
+    assert range_reuse((2u32, 5u32)) == {oracle["r2"]}u32
 }}
 '''
             (port / "destructure_test.blood").write_text(test)
