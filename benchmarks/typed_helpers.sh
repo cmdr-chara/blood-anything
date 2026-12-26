@@ -222,6 +222,14 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo 'pub mod hash_table_original {'
   sed '/^#\[cfg(test)\]/,$d; s/^    elements:/    pub elements:/; s/^    count:/    pub count:/; s/^    fn resize(/    pub fn resize(/' "$src/Rust/src/data_structures/hash_table.rs"
   echo '}'
+  echo 'pub mod linked_list_original {'
+  sed '/^#\[cfg(test)\]/,$d' "$src/Rust/src/data_structures/linked_list.rs"
+  echo 'pub fn node_value(value: u32) -> u32 {
+      let node = Node::new(value);
+      assert!(node.prev.is_none() && node.next.is_none());
+      node.val
+  }'
+  echo '}'
   echo 'pub mod dinic_original {'
   sed '/^#\[cfg(test)\]/,$d; s/^    fn bfs/    pub fn bfs/; s/^    level:/    pub level:/' "$src/Rust/src/graph/dinic_maxflow.rs"
   echo '}'

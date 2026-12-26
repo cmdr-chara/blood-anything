@@ -2629,7 +2629,9 @@ impl<'tcx> Function<'tcx> {
                 }
                 PatKind::Binding(_, _, name, None) => ident(name),
                 PatKind::Wild => format!("unused{index}"),
-                PatKind::Tuple(..) => {
+                kind if matches!(kind, PatKind::Tuple(..))
+                    || matches!(kind, PatKind::Ref(inner, ..) if matches!(inner.kind, PatKind::Tuple(..))) =>
+                {
                     let mut name = format!("baTuple{index}");
                     while body.params.iter().any(|param| {
                         matches!(param.pat.kind, PatKind::Binding(_, _, other, None) if ident(other) == name)
@@ -5225,6 +5227,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         io_error_used: false.into(),
         cow_str_used: false.into(),
         fmt_radix_used: false.into(),
+        fmt_arguments_used: false.into(),
+        panic_location_used: false.into(),
         cow_bytes_used: false.into(),
         projections: Default::default(),
         projection_types: Default::default(),
@@ -5823,6 +5827,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
              }\n\
              }"
             .replace("\\n", "\n"),
+        );
+    }
+    if program.types.fmt_arguments_used.get() {
+        // `text` is the exact output of the supported Display subset.
+        // `literal` additionally records whether rustc's Arguments::as_str
+        // must return it: dynamic holes render the same text but yield None.
+        definitions.push(
+            "pub struct BaFmtArguments { text: str, literal: Option<str> }".to_owned(),
+        );
+    }
+    if program.types.panic_location_used.get() {
+        // rustc guarantees that a Location filename is valid immutable text;
+        // line and column are the complete public position state.
+        definitions.push(
+            "pub struct BaLocation { file: str, line: u32, column: u32 }".to_owned(),
         );
     }
     if program.types.cow_str_used.get() {

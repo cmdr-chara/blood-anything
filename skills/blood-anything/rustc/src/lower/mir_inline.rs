@@ -56,6 +56,7 @@ enum MirShape<'tcx> {
     FormatArgument(Box<MirValue<'tcx>>),
     FormatTemplate(Vec<u8>),
     FormattedText,
+    FormatArgumentsText,
     LocalTail(Key<'tcx>),
     // A concrete value behind a trait object coercion. The erased text and
     // type describe the concrete implementor, while `object` retains the
@@ -1104,7 +1105,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     MirShape::LocalTail(_)
                     | MirShape::FormatArgument(_)
                     | MirShape::FormatTemplate(_)
-                    | MirShape::FormattedText => Err("mir format projection".into()),
+                    | MirShape::FormattedText
+                    | MirShape::FormatArgumentsText => Err("mir format projection".into()),
                     MirShape::DynConcrete { .. } => Err("mir trait object projection".into()),
                     MirShape::ScalarConst(_)
                     | MirShape::ScalarRange { .. }
@@ -2917,7 +2919,10 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 }
                 let mut checked_call = false;
                 let mut result = if inputs.len() == 1
-                    && matches!(inputs[0].shape, MirShape::FormattedText)
+                    && matches!(
+                        inputs[0].shape,
+                        MirShape::FormattedText | MirShape::FormatArgumentsText
+                    )
                     && self.tcx().item_name(id).as_str() == "to_string"
                     && self.tcx().trait_of_assoc(id).is_some_and(|owner| {
                         matches!(
@@ -2929,8 +2934,13 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     // FormattedText is already the exact output of the receiver's
                     // Display implementation, so the standard ToString conversion
                     // is an identity on the materialized UTF-8 text.
+                    let text = if matches!(inputs[0].shape, MirShape::FormatArgumentsText) {
+                        format!("(({}).text).clone()", inputs[0].text)
+                    } else {
+                        inputs[0].text.clone()
+                    };
                     MirValue {
-                        text: inputs[0].text.clone(),
+                        text,
                         ty: self.local_ty(destination.local),
                         shape: MirShape::FormattedText,
                     }

@@ -811,6 +811,13 @@ fn print_vector_updates() {
 }
 
 pub fn rust() {
+    for value in [0u32, 3, u32::MAX] {
+        let expected = linked_list_original::node_value(value);
+        println!("test \"generic linked list node {value}\" {{");
+        println!("    let node = data_structures__linked_list__Node_T__new<u32>(move {value}u32)");
+        println!("    assert node.val == {expected}u32");
+        println!("}}");
+    }
     print_vector_updates();
     print_roulette_wheel_tests();
     println!("test \"lossy UTF-8 at byte chunk boundaries\" {{");
@@ -2922,6 +2929,8 @@ pub fn log() {
         fn log(&self, record: &log::Record) {
             assert_eq!(record.target(), "café");
             assert_eq!(record.module_path(), Some("水"));
+            assert_eq!(record.args().as_str(), Some("literal 🦀"));
+            assert_eq!(record.args().to_string(), "literal 🦀");
         }
         fn flush(&self) {}
     }
@@ -2932,6 +2941,8 @@ pub fn log() {
         fn log(&self, record: &log::Record) {
             assert_eq!(record.level(), Level::Error);
             assert_eq!(record.line(), Some(433));
+            assert_eq!(record.args().as_str(), Some(""));
+            assert_eq!(record.args().to_string(), "");
         }
         fn flush(&self) {}
     }
@@ -2939,9 +2950,11 @@ pub fn log() {
     println!("pub struct TargetLogger {{  }}");
     println!("impl BaTrait_Log for TargetLogger {{");
     println!("    fn enabled(arg0: Self, arg1: Metadata) -> bool {{ arg1.target == \"core\" }}");
-    println!("    fn log(arg0: Self, record: RecordView) -> () {{");
+    println!("    fn log(arg0: Self, record: Record) -> () {{");
     println!("        assert Record__a__target(record) == \"café\"");
     println!("        assert Record__a__module_path(record) == Option<str>.Some(\"水\")");
+    println!("        assert (Record__a__args(record).literal) == Option<str>.Some(\"literal 🦀\")");
+    println!("        assert (Record__a__args(record).text) == \"literal 🦀\"");
     println!("    }}");
     println!("    fn flush(arg0: Self) -> () {{ () }}");
     println!("}}");
@@ -2949,9 +2962,11 @@ pub fn log() {
     println!("pub struct ErrorLogger {{  }}");
     println!("impl BaTrait_Log for ErrorLogger {{");
     println!("    fn enabled(arg0: Self, arg1: Metadata) -> bool {{ match arg1.level {{ .Error => true, _ => false }} }}");
-    println!("    fn log(arg0: Self, record: RecordView) -> () {{");
+    println!("    fn log(arg0: Self, record: Record) -> () {{");
     println!("        assert match Record__a__level(record) {{ .Error => true, _ => false }}");
     println!("        assert Record__a__line(record) == Option<u32>.Some(433u32)");
+    println!("        assert (Record__a__args(record).literal) == Option<str>.Some(\"\")");
+    println!("        assert (Record__a__args(record).text) == \"\"");
     println!("    }}");
     println!("    fn flush(arg0: Self) -> () {{ () }}");
     println!("}}");
@@ -2981,8 +2996,18 @@ pub fn log() {
     println!("}}");
 
     let mut builder = log::Record::builder();
-    let first = builder.level(Level::Info).target("café").module_path(Some("水")).build();
-    let second = builder.level(Level::Error).target("core").line(Some(433)).build();
+    let first = builder
+        .level(Level::Info)
+        .target("café")
+        .module_path(Some("水"))
+        .args(format_args!("literal 🦀"))
+        .build();
+    let second = builder
+        .level(Level::Error)
+        .target("core")
+        .line(Some(433))
+        .args(format_args!(""))
+        .build();
     <&TargetLogger as Log>::log(&&TargetLogger, &first);
     <&ErrorLogger as Log>::log(&&ErrorLogger, &second);
     println!("test \"reference log dispatch preserves earlier record snapshots\" {{");
@@ -2990,15 +3015,96 @@ pub fn log() {
     println!("    let info = RecordBuilder__a__level(mut b, Level.Info)");
     println!("    let name = RecordBuilder__a__target(mut b, \"café\")");
     println!("    let path = RecordBuilder__a__module_path(mut b, Option<str>.Some(\"水\"))");
+    println!("    let args = RecordBuilder__a__args(mut b, BaFmtArguments {{ text: \"literal 🦀\", literal: Option<str>.Some(\"literal 🦀\") }})");
     println!("    let first = RecordBuilder__a__build(b)");
     println!("    let error = RecordBuilder__a__level(mut b, Level.Error)");
     println!("    let core_target = RecordBuilder__a__target(mut b, \"core\")");
     println!("    let line = RecordBuilder__a__line(mut b, Option<u32>.Some(433u32))");
+    println!("    let empty_args = RecordBuilder__a__args(mut b, BaFmtArguments {{ text: \"\", literal: Option<str>.Some(\"\") }})");
     println!("    let second = RecordBuilder__a__build(b)");
     println!("    _T_log<TargetLogger>(TargetLogger {{}}, first)");
     println!("    _T_log<ErrorLogger>(ErrorLogger {{}}, second)");
     println!("    assert Record__a__target(first) == {:?}", first.target());
     println!("    assert Record__a__target(second) == {:?}", second.target());
+    println!("    assert (Record__a__args(first).literal) == Option<str>.Some({:?})", first.args().as_str().unwrap());
+    println!("    assert (Record__a__args(first).text) == {:?}", first.args().to_string());
+    println!("    assert (Record__a__args(second).literal) == Option<str>.Some({:?})", second.args().as_str().unwrap());
+    println!("    assert (Record__a__args(second).text) == {:?}", second.args().to_string());
+    println!("}}");
+
+    thread_local! {
+        static EXPECTED_TUPLE_FILE: std::cell::Cell<Option<&'static str>> = std::cell::Cell::new(None);
+        static EXPECTED_TUPLE_LINE: std::cell::Cell<Option<u32>> = std::cell::Cell::new(None);
+    }
+    struct TupleLogger;
+    impl Log for TupleLogger {
+        fn enabled(&self, _metadata: &Metadata) -> bool { true }
+        fn log(&self, record: &log::Record) {
+            assert_eq!(record.level(), Level::Info);
+            assert_eq!(record.target(), "café");
+            assert_eq!(record.module_path(), Some("水"));
+            assert_eq!(record.args().as_str(), Some("literal 🦀"));
+            assert_eq!(record.args().to_string(), "literal 🦀");
+            assert_eq!(record.file(), EXPECTED_TUPLE_FILE.with(|value| value.get()));
+            assert_eq!(record.line(), EXPECTED_TUPLE_LINE.with(|value| value.get()));
+        }
+        fn flush(&self) {}
+    }
+    let location = log::__private_api::loc();
+    EXPECTED_TUPLE_FILE.with(|value| value.set(Some(location.file())));
+    EXPECTED_TUPLE_LINE.with(|value| value.set(Some(location.line())));
+    let mut tuple = ("wrong", "wrong", location);
+    tuple.0 = "café";
+    tuple.1 = "水";
+    let mut log_effects = 0u32;
+    log::__private_api::log(
+        { log_effects = log_effects * 10 + 1; TupleLogger },
+        { log_effects = log_effects * 10 + 2; format_args!("literal 🦀") },
+        Level::Info,
+        &{ log_effects = log_effects * 10 + 3; tuple },
+        { log_effects = log_effects * 10 + 4; () },
+    );
+    assert_eq!(log_effects, 1234);
+
+    println!("@derive(Copy)");
+    println!("pub struct TupleLogger {{  }}");
+    println!("impl BaTrait_Log for TupleLogger {{");
+    println!("    fn enabled(arg0: Self, arg1: Metadata) -> bool {{ true }}");
+    println!("    fn log(arg0: Self, record: Record) -> () {{");
+    println!("        assert match Record__a__level(record) {{ .Info => true, _ => false }}");
+    println!("        assert Record__a__target(record) == \"café\"");
+    println!("        assert Record__a__module_path(record) == Option<str>.Some(\"水\")");
+    println!("        assert Record__a__file(record) == Option<str>.Some({:?})", location.file());
+    println!("        assert Record__a__line(record) == Option<u32>.Some({}u32)", location.line());
+    println!("        assert (Record__a__args(record).literal) == Option<str>.Some(\"literal 🦀\")");
+    println!("        assert (Record__a__args(record).text) == \"literal 🦀\"");
+    println!("    }}");
+    println!("    fn flush(arg0: Self) -> () {{ () }}");
+    println!("}}");
+    println!("test \"private log tuple mutation literal args and ordered effects\" {{");
+    println!(
+        "    let tuple = (\"wrong\", \"wrong\", BaLocation {{ file: {:?}, line: {}u32, column: {}u32 }})",
+        location.file(),
+        location.line(),
+        location.column(),
+    );
+    for line in [
+        "    tuple.0 = \"café\"",
+        "    tuple.1 = \"水\"",
+        "    let effects = 0u32",
+        "    log<(), TupleLogger>(",
+        "        { effects = effects * 10u32 + 1u32; TupleLogger {} },",
+        "        { effects = effects * 10u32 + 2u32; BaFmtArguments { text: \"literal 🦀\", literal: Option<str>.Some(\"literal 🦀\") } },",
+        "        Level.Info,",
+        "        { effects = effects * 10u32 + 3u32; tuple },",
+        "        { effects = effects * 10u32 + 4u32; () }",
+        "    )",
+        "    assert effects == 1234u32",
+        "    let msg = BaFmtArguments { text: \"literal 🦀\", literal: Option<str>.Some(\"literal 🦀\") }",
+        "    log_impl<TupleLogger>(TupleLogger {}, msg, Level.Info, tuple, Option<[(str, str)]>.None)",
+    ] {
+        println!("{line}");
+    }
     println!("}}");
 }
 

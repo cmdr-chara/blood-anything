@@ -8420,7 +8420,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && !output.is_ref()
                 && self.program.types.snapshot_cloneable_data(output)
                 && output.is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id));
-            if (self.program.types.borrowed(output) || region_escape) && !reborrow && !snapshot {
+            // A setter chain used as a statement drops its final reference
+            // immediately. A returned guard may have observable Drop effects.
+            let discarded_reference = output.is_ref()
+                && matches!(self.tcx.parent_hir_node(e.hir_id),
+                    hir::Node::Stmt(stmt) if matches!(stmt.kind, StmtKind::Semi(_)));
+            if (self.program.types.borrowed(output) || region_escape)
+                && !reborrow
+                && !snapshot
+                && !discarded_reference
+            {
                 return Err("mutable loan escape".into());
             }
             let loan_place = direct_place.unwrap_or_else(|| format!("{loan_name}[0]"));
@@ -8904,6 +8913,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!(
                 "(match {value} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
             ));
+        }
+        if args.is_empty()
+            && Self::inherent_lang_method(
+                tcx,
+                id,
+                crate::LangItem::FormatArguments,
+                &["as_str"],
+            )
+        {
+            // `literal` is exactly rustc's as_str result: Some for a
+            // statically literal template and None once a dynamic hole exists.
+            let receiver = self.expr(receiver)?;
+            return Ok(format!("(({receiver}).literal).clone()"));
+        }
+        if args.is_empty()
+            && Self::inherent_lang_method(
+                tcx,
+                id,
+                crate::LangItem::PanicLocation,
+                &["file", "line", "column"],
+            )
+        {
+            let receiver = self.expr(receiver)?;
+            let field = match name {
+                "file" => "file",
+                "line" => "line",
+                "column" => "column",
+                _ => unreachable!(),
+            };
+            return Ok(format!("(({receiver}).{field}).clone()"));
         }
         if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
             return Ok(code);
@@ -12873,7 +12912,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let mut exact = |ty| self.partial_view_clone_exact(ty, clone_method, depth + 1, seen);
         match *value.kind() {
-            ty::Ref(_, _, hir::Mutability::Not) => true,
+            ty::Ref(_, _, hir::Mutability::Not) | ty::RawPtr(..) => true,
             ty::Tuple(fields) => fields.iter().all(exact),
             ty::Array(inner, _) => exact(inner),
             ty::Adt(def, _) if tcx.is_lang_item(def.did(), LangItem::FormatArguments) => true,

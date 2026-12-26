@@ -388,6 +388,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
         }
         let ty = value.ty.peel_refs();
+        if self.lower.program.types.format_arguments(ty) {
+            lines.push(format!("{buf}.push((({}).text).clone())", value.text));
+            return Ok(());
+        }
         if ty.is_str()
             || matches!(ty.kind(), ty::Adt(def, _)
                 if self.tcx().is_lang_item(def.did(), LangItem::String))
@@ -448,6 +452,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Err("mir fmt constructor array".into());
         };
         let tokens = Lower::fmt_template(bytes).ok_or("mir fmt template encoding")?;
+        let literal = tokens.iter().all(|token| matches!(token, FmtToken::Lit(_))).then(|| {
+            tokens
+                .iter()
+                .map(|token| match token {
+                    FmtToken::Lit(piece) => piece.as_str(),
+                    FmtToken::Hole { .. } => unreachable!(),
+                })
+                .collect::<String>()
+        });
         let buf = self.lower.unique_local(format!("baMirFmt{suffix}"));
         let mut lines = vec![format!("let {buf} = \"\".clone()")];
         for token in tokens {
@@ -471,11 +484,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
             }
         }
+        self.lower.program.types.fmt_arguments_used.set(true);
         lines.push(buf);
+        let rendered = block(&lines);
+        let literal = literal
+            .map(|text| format!("Option<str>.Some(\"{}\")", Lower::fmt_escape(&text)))
+            .unwrap_or_else(|| "Option<str>.None".into());
         Ok(MirValue {
-            text: block(&lines),
-            ty: self.tcx().types.str_,
-            shape: MirShape::FormattedText,
+            text: format!("BaFmtArguments {{ text: {rendered}, literal: {literal} }}"),
+            ty: self.local_ty(mir::Local::from_usize(suffix)),
+            shape: MirShape::FormatArgumentsText,
         })
     }
 }

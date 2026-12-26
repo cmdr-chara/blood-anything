@@ -246,12 +246,12 @@ test "shared config and mutable field" {
 
     def test_opaque_copy_field_stays_in_rust(self):
         todos = self.translate("""
-pub struct Entry<'a> { args: std::fmt::Arguments<'a>, level: u32 }
+pub struct Entry { ptr: *const u32, level: u32 }
 pub fn read(e: &Entry) -> u32 { e.level }
 pub fn bump(e: &mut Entry) { e.level += 1; }
-pub fn hidden(e: &Entry) -> bool { e.args.as_str().is_some() }
-pub fn replace(e: &mut Entry) { e.args = format_args!("changed"); }
-pub fn swap<'a>(a: &mut Entry<'a>, b: &mut Entry<'a>) { std::mem::swap(a, b); }
+pub fn hidden(e: &Entry) -> bool { e.ptr.is_null() }
+pub fn replace(e: &mut Entry) { e.ptr = std::ptr::null(); }
+pub fn swap(a: &mut Entry, b: &mut Entry) { std::mem::swap(a, b); }
 pub fn consume(e: Entry) -> u32 { e.level }
 """)
         for name in ("read", "bump"):
@@ -260,10 +260,38 @@ pub fn consume(e: Entry) -> u32 { e.level }
             self.assertTrue(todos[name], name)
         (self.port / "entry_test.blood").write_text("""
 namespace baport
-test "independent field beside opaque arguments" {
+test "independent field beside opaque pointer" {
     let entry = EntryView { level: 7 }
     bump(mut entry)
     assert read(entry) == 8
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "entry.db"],
+                       cwd=self.port, check=True)
+
+    def test_literal_arguments_move_with_record(self):
+        todos = self.translate("""
+pub struct Entry<'a> { args: std::fmt::Arguments<'a>, level: u32 }
+pub fn read(e: &Entry) -> u32 { e.level }
+pub fn bump(e: &mut Entry) { e.level += 1; }
+pub fn hidden(e: &Entry) -> bool { e.args.as_str().is_some() }
+pub fn replace(e: &mut Entry) { e.args = format_args!("changed"); }
+pub fn swap<'a>(a: &mut Entry<'a>, b: &mut Entry<'a>) { std::mem::swap(a, b); }
+pub fn consume(e: Entry) -> u32 { e.level }
+""")
+        self.assertEqual(todos, dict.fromkeys(("read", "bump", "hidden", "replace", "swap", "consume")))
+        (self.port / "entry_test.blood").write_text("""
+namespace baport
+test "literal arguments follow replacement and record swap" {
+    let entry = Entry { level: 7, args: BaFmtArguments { text: "old", literal: .Some("old") } }
+    let other = Entry { level: 9, args: BaFmtArguments { text: "other", literal: .Some("other") } }
+    bump(mut entry)
+    replace(mut entry)
+    swap(mut entry, mut other)
+    assert read(entry) == 9 && entry.args.text == "other"
+    assert hidden(other) && other.args.text == "changed"
+    assert other.args.literal == Option<str>.Some("changed")
+    assert consume(move other) == 8
 }
 """)
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "entry.db"],

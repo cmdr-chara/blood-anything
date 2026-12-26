@@ -31,17 +31,18 @@ pub struct Rec<'a> {
     pub level: u32,
     args: fmt::Arguments<'a>,
     pub line: Option<u32>,
+    hidden: Option<*const u32>,
 }
 
 impl<'a> Rec<'a> {
     pub fn new() -> Rec<'a> {
-        Rec { level: 1, args: format_args!(""), line: Some(4) }
+        Rec { level: 1, args: format_args!(""), line: Some(4), hidden: None }
     }
     pub fn with_level(level: u32) -> Rec<'static> {
-        Rec { level, args: format_args!(""), line: Some(4) }
+        Rec { level, args: format_args!(""), line: Some(4), hidden: None }
     }
     pub fn with_parts(level: u32, line: Option<u32>) -> Rec<'static> {
-        Rec { level, args: format_args!(""), line }
+        Rec { level, args: format_args!(""), line, hidden: None }
     }
 }
 
@@ -95,26 +96,28 @@ pub fn ordered_error_tape(order: &mut u32) -> u32 {
 
 pub struct Bad;
 impl Sink for Bad {
-    fn put(&self, r: &Rec<'_>) -> u32 { let _ = &r.args; 0 }
+    fn put(&self, r: &Rec<'_>) -> u32 { let _ = &r.hidden; 0 }
 }
 
 #[derive(Clone)]
 pub struct Child<'a> {
     pub n: u32,
     args: fmt::Arguments<'a>,
+    hidden: Option<*const u32>,
 }
 impl<'a> Child<'a> {
-    pub fn new() -> Child<'a> { Child { n: 2, args: format_args!("") } }
+    pub fn new() -> Child<'a> { Child { n: 2, args: format_args!(""), hidden: None } }
 }
 
 #[derive(Clone)]
 pub struct NestedRec<'a> {
     pub child: Option<Child<'a>>,
     args: fmt::Arguments<'a>,
+    hidden: Option<*const u32>,
 }
 impl<'a> NestedRec<'a> {
     pub fn new() -> NestedRec<'a> {
-        NestedRec { child: Some(Child::new()), args: format_args!("") }
+        NestedRec { child: Some(Child::new()), args: format_args!(""), hidden: None }
     }
 }
 
@@ -136,6 +139,7 @@ pub struct Inner { pub n: u32 }
 pub struct CellRec<'a> {
     state: std::cell::RefCell<Vec<Inner>>,
     args: fmt::Arguments<'a>,
+    hidden: Option<*const u32>,
 }
 impl<'a> CellRec<'a> {
     pub fn state_len(&self) -> usize { self.state.borrow().len() }
@@ -263,15 +267,15 @@ class TypedTraitPartialInput(unittest.TestCase):
                 "Rec__a__with_parts",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
-            self.assertIn("unavailable field Rec.args", items["Bad_put"]["todo"])
+            self.assertIn("unavailable field Rec.hidden", items["Bad_put"]["todo"])
             self.assertIsNotNone(items["_T_put_cell"]["todo"])
             self.assertIsNotNone(items["forward_mut"]["todo"])
             self.assertIsNotNone(items["NestedRec__a__new"]["todo"])
             text = (port / "port.blood").read_text()
-            self.assertIn("pub struct NestedRecView { child: Option<ChildView> }", text)
-            self.assertIn("pub struct CellRecView { state: Option<u64> }", text)
+            self.assertIn("pub struct NestedRecView { child: Option<ChildView>, args: BaFmtArguments }", text)
+            self.assertIn("pub struct CellRecView { args: BaFmtArguments, state: Option<u64> }", text)
             self.assertTrue(
-                items["_T_put_cell"]["todo"].startswith("unsupported item CellRec"),
+                items["_T_put_cell"]["todo"].startswith("unstable snapshot input CellRec"),
                 items["_T_put_cell"]["todo"],
             )
             self.assertNotIn("impl BaTrait_EffectSink for CellTape", text)
@@ -316,7 +320,7 @@ test "partial trait inputs dispatch distinct implementors and preserve effects" 
     assert inline == {v["inline"]}
     assert effects == 12u32
 
-    let nested = NestedRecView {{ child: Option<ChildView>.Some(ChildView {{ n: 2 }}) }}
+    let nested = NestedRecView {{ child: Option<ChildView>.Some(ChildView {{ n: 2, args: BaFmtArguments {{ text: "", literal: Option<str>.Some("") }} }}), args: BaFmtArguments {{ text: "", literal: Option<str>.Some("") }} }}
     assert _T_put_nested<Nest>(Nest {{  }}, nested) == {v["nested"]}
     assert forward_nested<Nest>(Nest {{  }}, nested) == {v["nested"]}
 }}

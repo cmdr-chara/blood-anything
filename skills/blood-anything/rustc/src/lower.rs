@@ -719,6 +719,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     .all(|token| matches!(token, FmtToken::Lit(text) if text.is_empty()));
         }
         match value.kind {
+            E::Path(ref path) => matches!(
+                self.check.qpath_res(path, value.hir_id),
+                Res::Def(DefKind::Ctor(..), ctor)
+                    if self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone)
+            ),
             E::Tup(items) => items.iter().all(|item| self.representation_empty_expr(item)),
             E::Call(fun, args) if let E::Path(ref path) = fun.kind
                 && let Res::Def(DefKind::Ctor(..), ctor) = self.check.qpath_res(path, fun.hir_id)
@@ -3514,6 +3519,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             return Ok(());
         }
+        if self.program.types.format_arguments(ty)
+            && matches!(ctor, FmtCtor::Display | FmtCtor::Debug)
+        {
+            // Display for fmt::Arguments writes its already formatted pieces;
+            // formatter width/alignment on the Arguments object itself is not
+            // a padding operation over the whole message. Debug uses the same
+            // message text for this type.
+            lines.push(format!("{buf}.push((({value}).text).clone())"));
+            return Ok(());
+        }
         let debug = ctor == FmtCtor::Debug;
         if let Some(spec) = spec {
             return self.fmt_push_spec(buf, ty, value, arg, spec, debug, ctors, bound, lines);
@@ -5605,10 +5620,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         }
     }
 
-    fn tuple_binding(&mut self, pat: &'tcx Pat<'tcx>) -> Code {
+    fn tuple_binding(&mut self, pat: &'tcx Pat<'tcx>, input_snapshot: bool) -> Code {
         let ty = self.check.pat_ty(pat);
         if !self.plain_copy_data(ty)
             && !self.program.types.owned_text(ty)
+            && !(input_snapshot && self.program.types.snapshot_borrowed_data(ty))
             && self.program.types.borrowed(ty)
         {
             return Err("non-scalar tuple binding".into());
@@ -5617,16 +5633,16 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             PatKind::Tuple([], rest) if rest.as_opt_usize().is_none() => Ok("()".into()),
             PatKind::Tuple([field], rest) if rest.as_opt_usize().is_none() => Ok(format!(
                 "BaTuple1 {{ field0: {} }}",
-                self.tuple_binding(field)?
+                self.tuple_binding(field, input_snapshot)?
             )),
             PatKind::Tuple(fields, rest) if fields.len() >= 2 && rest.as_opt_usize().is_none() => {
                 let fields = fields
                     .iter()
-                    .map(|field| self.tuple_binding(field))
+                    .map(|field| self.tuple_binding(field, input_snapshot))
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("({})", fields.join(", ")))
             }
-            PatKind::Ref(inner, ..) => self.tuple_binding(inner),
+            PatKind::Ref(inner, ..) => self.tuple_binding(inner, input_snapshot),
             PatKind::Binding(hir::BindingMode::MUT, key, _, None)
                 if !self.check.pat_ty(pat).is_ref() =>
             {
@@ -6856,8 +6872,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             && b.hir_id == root.hir_id
         {
             for (index, param) in body.params.iter().enumerate() {
-                if matches!(param.pat.kind, PatKind::Tuple(..)) {
-                    let pat = self.tuple_binding(param.pat)?;
+                if matches!(param.pat.kind, PatKind::Tuple(..))
+                    || matches!(param.pat.kind, PatKind::Ref(inner, ..) if matches!(inner.kind, PatKind::Tuple(..)))
+                {
+                    let pat = self.tuple_binding(param.pat, true)?;
                     let (name, ty) = &self.program.functions[&self.key].params[index];
                     lines.push(format!("let {pat}: {ty} = {name}"));
                 }
@@ -7605,7 +7623,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     }
                     let pat = match local.pat.kind {
                         PatKind::Tuple(..) if local.els.is_none() => {
-                            self.tuple_binding(local.pat)?
+                            self.tuple_binding(local.pat, false)?
                         }
                         PatKind::Binding(hir::BindingMode::MUT, key, _, None) => {
                             self.local_name(key)
@@ -8853,6 +8871,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if self.program.types.format_arguments(self.check.expr_ty(e))
+            && let Some((tokens, ctors, _)) = self.fmt_parse_write(e)
+            && ctors.is_empty()
+            && tokens.iter().all(|token| matches!(token, FmtToken::Lit(_)))
+        {
+            let text = tokens
+                .iter()
+                .map(|token| match token {
+                    FmtToken::Lit(text) => text.as_str(),
+                    FmtToken::Hole { .. } => unreachable!(),
+                })
+                .collect::<String>();
+            let text = format!("\"{}\"", Self::fmt_escape(&text));
+            return Ok(block(&[format!(
+                "BaFmtArguments {{ text: {text}, literal: Option<str>.Some({text}) }}"
+            )]));
+        }
         if let Some(code) = self.expr_substitutions.get(&e.hir_id) {
             return Ok(code.clone());
         }
