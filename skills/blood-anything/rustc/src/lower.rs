@@ -2032,7 +2032,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(place) = self.exclusive_place(receiver, &mut setup)? else {
             return Err("Option::as_mut receiver place".into());
         };
-        if !setup.is_empty() {
+        if !aggregate && !setup.is_empty() {
             return Err("computed Option::as_mut receiver".into());
         }
         let Some(root) = self.place_root(receiver) else {
@@ -2047,9 +2047,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             if !self.builtin_projection(owner) {
                 return Err("Option::as_mut receiver place".into());
             }
-            return self
-                .conditional_payload(key, &place, None, yes, no)
-                .map(Some);
+            // Capture the indices before matching so every store targets
+            // the original slot, even after the index variable changes.
+            let branch = self.conditional_payload(key, &place, None, yes, no)?;
+            return Ok(Some(with_setup(setup, branch)));
         }
 
         let mut scan = OptionAsMutScan {
@@ -9151,8 +9152,9 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
         let Some((_, hir::Node::Expr(place))) = parents.next() else {
             return false;
         };
-        // Only inherent Vec operations with no escaping alias. The mutators
-        // return unit and cannot fail after changing cloneable elements.
+        // Inherent Vec operations and scalar slice fill return no loan.
+        // The fill lowering rejects non-scalars and evaluates the value
+        // before changing any elements.
         if let E::MethodCall(_, receiver, ..) = place.kind
             && receiver.hir_id == path.hir_id
             && self
@@ -9162,15 +9164,17 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
             && let Some(method) = self.check.type_dependent_def_id(place.hir_id)
-            && self.tcx.crate_name(method.krate).as_str() == "alloc"
             && self.tcx.trait_of_assoc(method).is_none()
         {
-            return match self.tcx.item_name(method).as_str() {
-                "clear" | "push" => {
+            return match (
+                self.tcx.crate_name(method.krate).as_str(),
+                self.tcx.item_name(method).as_str(),
+            ) {
+                ("alloc", "clear" | "push") | ("core", "fill") => {
                     self.writes.push(place.hir_id);
                     true
                 }
-                "len" | "is_empty" => true,
+                ("alloc", "len" | "is_empty") => true,
                 _ => false,
             };
         }
