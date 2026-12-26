@@ -225,6 +225,18 @@ class MirExternalPixel(unittest.TestCase):
             self.assertIsNone(functions["triplefirst"]["todo"])
             blood = (port / "port.blood").read_text()
             self.assertIn("BaTrait_dep_Pix", blood)
+
+            ub_port = root / "ubport"
+            ub_env = os.environ.copy()
+            ub_env["RUSTFLAGS"] = "-Zub-checks=yes"
+            subprocess.run(
+                ["python3", "skills/blood-anything/scripts/ba.py", "translate",
+                 str(root / "app/Cargo.toml"), str(ub_port), "--rustc"],
+                cwd=ROOT, check=True, capture_output=True, timeout=600, env=ub_env,
+            )
+            ub_report = json.loads((ub_port / "translation.json").read_text())
+            ub_functions = {item["name"]: item for item in ub_report["functions"]}
+            self.assertIsNone(ub_functions["readgeneric"]["todo"])
             oracle = subprocess.run(
                 ["cargo", "run", "--quiet"],
                 cwd=root / "app", check=True, capture_output=True, text=True, timeout=300,

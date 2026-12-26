@@ -249,7 +249,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 Ok(value)
             }
             mir::Operand::Constant(constant) => self.eval_constant(constant),
-            mir::Operand::RuntimeChecks(_) => Err("mir runtime checks".into()),
+            mir::Operand::RuntimeChecks(checks) => Ok(self.value(
+                if checks.value(self.tcx().sess) { "true".into() } else { "false".into() },
+                self.tcx().types.bool,
+            )),
         }
     }
 
