@@ -4672,7 +4672,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         let PatKind::Binding(hir::BindingMode::MUT, iter_key, _, None) = outer.pat.kind else {
             return Err("machine for iterator binding".into());
         };
-        let iterator_ty = self.check.expr_ty(head);
+        let mut iterator_ty = self.check.expr_ty(head);
+        // A local opaque `impl Iterator` has a single hidden state type in
+        // this crate. Reveal that type for protocol resolution; an alias that
+        // remains opaque cannot be state-machine inspected soundly.
+        if let ty::Alias(_, alias) = iterator_ty.kind()
+            && let ty::AliasTyKind::Opaque { def_id } = alias.kind
+        {
+            iterator_ty = self
+                .tcx
+                .type_of(def_id)
+                .instantiate(self.tcx, alias.args)
+                .skip_normalization();
+        }
         if matches!(iterator_ty.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..)) {
             return Err("machine for iterator type".into());
         }
@@ -4685,7 +4697,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         let constructed = self.expr(source)?;
         let old = self.bindings.insert(iter_key, iter_name.clone());
         let lowered: Code = (|| {
-            let next_value = self.expr(scrutinee)?;
+            // rustc's for-loop desugaring calls the Iterator trait method.
+            // Once the hidden opaque state type is known, resolve that method
+            // against the concrete Self type and inline the mutable receiver
+            // body. This is ordinary trait resolution, not a shape match.
+            let mut inlined_next = None;
+            if let E::Call(fun, [receiver]) = scrutinee.kind
+                && let E::Path(ref path) = fun.kind
+                && let Res::Def(_, next_id) = self.check.qpath_res(path, fun.hir_id)
+                && self.tcx.is_lang_item(next_id, crate::LangItem::IteratorNext)
+            {
+                let next_args = self.tcx.mk_args(&[iterator_ty.into()]);
+                let (target, types) = self.resolved(next_id, next_args);
+                if target != next_id {
+                    if let Ok(Some(code)) =
+                        self.external_mir_mut_call(target, types, scrutinee, &[receiver])
+                    {
+                        inlined_next = Some(code);
+                    }
+                }
+            }
+            let next_value = match inlined_next {
+                Some(code) => code,
+                None => self.expr(scrutinee)?,
+            };
             let next_line = format!("let {next_name}: {next_type} = {next_value}");
             let mut some_lines = Vec::new();
             self.bind_pattern(item_pat, &raw, &mut some_lines)?;
