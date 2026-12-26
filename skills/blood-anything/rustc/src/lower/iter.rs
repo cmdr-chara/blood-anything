@@ -2098,7 +2098,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Err(format!("iterator source {ty}"))
     }
 
-    fn iterator_method(&self, expr: &Expr<'tcx>, name: &str) -> bool {
+    pub(super) fn iterator_method(&self, expr: &Expr<'tcx>, name: &str) -> bool {
         self.check
             .type_dependent_def_id(expr.hir_id)
             .is_some_and(|id| {

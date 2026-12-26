@@ -1756,16 +1756,37 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(None);
         };
         let method_name = self.tcx.item_name(method);
-        if self.tcx.crate_name(method.krate).as_str() != "core"
-            || !matches!(method_name.as_str(), "get_mut" | "first_mut" | "last_mut")
-        {
-            return Ok(None);
+        enum Lookup<'tcx> {
+            First,
+            Last,
+            Index(&'tcx Expr<'tcx>),
+            Find(&'tcx Expr<'tcx>),
         }
-        let index = match (method_name.as_str(), call_args) {
-            ("get_mut", [index]) => Some(index),
-            ("first_mut" | "last_mut", []) => None,
-            _ => return Ok(None),
-        };
+        let (receiver, access_kind) =
+            if self.inherent_slice_method(method, &["get_mut", "first_mut", "last_mut"]) {
+                match (method_name.as_str(), call_args) {
+                    ("get_mut", [index]) => (receiver, Lookup::Index(index)),
+                    ("first_mut", []) => (receiver, Lookup::First),
+                    ("last_mut", []) => (receiver, Lookup::Last),
+                    _ => return Ok(None),
+                }
+            } else if lookup.hir_id == local.init.hir_id
+                && self.iterator_method(lookup, "find")
+                && let [predicate] = call_args
+                && let E::MethodCall(_, owner, [], _) = receiver.kind
+                && self
+                    .check
+                    .type_dependent_def_id(receiver.hir_id)
+                    .is_some_and(|id| self.inherent_slice_method(id, &["iter_mut"]))
+                && self.builtin_projection(owner)
+            {
+                if !matches!(predicate.kind, E::Closure(_)) {
+                    return Err("mutable find predicate".into());
+                }
+                (owner, Lookup::Find(predicate))
+            } else {
+                return Ok(None);
+            };
         let PatKind::TupleStruct(ref path, [inner], dots) = local.pat.kind else {
             return Ok(None);
         };
@@ -1792,11 +1813,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ) {
             return Err("get_mut binding".into());
         }
-        if chained.is_some() {
+        let find = matches!(access_kind, Lookup::Find(_));
+        if chained.is_some() || find {
             let mut scan = PayloadUses::new(self, key);
             intravisit::Visitor::visit_expr(&mut scan, yes);
             if scan.violation {
-                return Err("unsafe chained get_mut alias use".into());
+                return Err(if find {
+                    "unsafe mutable find alias use".into()
+                } else {
+                    "unsafe chained get_mut alias use".into()
+                });
             }
         }
         let receiver_ty = self.check.expr_ty(receiver).peel_refs();
@@ -1820,19 +1846,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let n = local.init.hir_id.local_id.as_u32();
         let at = self.unique_local(format!("baGetMutAt{n}"));
         let mut lines = Vec::new();
-        let access = match (method_name.as_str(), index) {
-            ("first_mut", None) => format!("{owner}[0]"),
-            ("last_mut", None) => format!("{owner}[{owner}.len() - 1]"),
-            (_, Some(index)) => {
+        let access = match access_kind {
+            Lookup::First => format!("{owner}[0]"),
+            Lookup::Last => format!("{owner}[{owner}.len() - 1]"),
+            Lookup::Index(index) => {
                 if chained.is_none() {
                     lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
                 }
                 format!("{owner}[{at}]")
             }
-            _ => unreachable!(),
+            Lookup::Find(predicate) => {
+                // End the search before entering the user block so its
+                // break and continue still target the original loop.
+                let item = format!("{owner}[{at}]");
+                let test = self.closure(predicate, &[&item], &mut lines)?;
+                lines.push(format!("let {at}: u64 = 0"));
+                let step = block(&[format!("if ({test}) {{ break }}"), format!("{at} += 1")]);
+                lines.push(format!("while {at} < {owner}.len() {step}"));
+                item
+            }
         };
         if slot.is_some() {
-            if index.is_none()
+            if !matches!(access_kind, Lookup::Index(_))
                 || !self.builtin_projection(receiver)
                 || !matches!(element.kind(), ty::Adt(def, args)
                     if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
@@ -1874,7 +1909,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ));
             return Ok(Some(block(&lines)));
         }
-        let guard = if index.is_some() {
+        let guard = if matches!(access_kind, Lookup::Index(_) | Lookup::Find(_)) {
             format!("{at} < {owner}.len()")
         } else {
             format!("{owner}.len() > 0")
