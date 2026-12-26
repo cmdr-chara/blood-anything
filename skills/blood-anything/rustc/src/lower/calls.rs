@@ -3904,6 +3904,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    fn owned_vector_element(&self, element: Ty<'tcx>) -> bool {
+        !self.program.types.borrowed(element)
+            && (self.plain_copy_data(element) || self.program.types.cloneable_data(element))
+    }
+
     // A field reached through user DerefMut can select a different vector
     // or run arbitrary code. Only project directly from local storage.
     fn vector_edit_place(&mut self, receiver: &'tcx Expr<'tcx>, lines: &mut Vec<String>) -> Code {
@@ -7420,10 +7425,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id).is_none()
             && let ty::Adt(_, params) = ty.kind()
         {
-            let element = params.type_at(0);
-            if self.program.types.borrowed(element)
-                || !(self.plain_copy_data(element) || self.program.types.cloneable_data(element))
-            {
+            if !self.owned_vector_element(params.type_at(0)) {
                 return Err("vector edit requires owned data".into());
             }
             let mut lines = Vec::new();
@@ -8297,33 +8299,38 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.trait_of_assoc(id).is_none()
             && let ty::Adt(_, params) = ty.kind()
         {
-            let element = params.type_at(0);
-            if !self.plain_copy_data(element) || !matches!(receiver.kind, E::Path(_)) {
-                return Err("append requires a direct receiver and copyable data".into());
+            if !self.owned_vector_element(params.type_at(0)) {
+                return Err("append requires owned data".into());
             }
-            let recv = self.expr(receiver)?;
-            let source_value = self.expr(source)?;
-            let mut place = source;
-            while let E::AddrOf(_, _, inner) = place.kind {
-                place = inner;
+            let mut lines = Vec::new();
+            let recv = self.vector_edit_place(receiver, &mut lines)?;
+            let source = source.peel_borrows();
+            let source_ty = self.check.expr_ty(source);
+            if source_ty.peel_refs() != ty {
+                return Err("append through a custom dereference".into());
             }
-            let clear_source = matches!(place.kind, E::Path(_));
             let n = e.hir_id.local_id.as_u32();
-            let values = self.unique_local(format!("baAppendValues{n}"));
-            let item = self.unique_local(format!("baAppendItem{n}"));
-            let vector_ty = self.ty(ty)?;
-            let initial = if clear_source {
-                format!("({source_value}).clone()")
-            } else {
-                source_value.clone()
+            let values = match source.kind {
+                E::Path(_) | E::Field(..) | E::Index(..) | E::Unary(UnOp::Deref, _) => {
+                    self.vector_edit_place(source, &mut lines)?
+                }
+                _ if source_ty.is_ref() => return Err("append through a computed borrow".into()),
+                _ => {
+                    let tmp = self.unique_local(format!("baAppendValues{n}"));
+                    let vector_ty = self.ty(ty)?;
+                    lines.push(format!("let {tmp}: {vector_ty} = {}", self.expr(source)?));
+                    tmp
+                }
             };
-            let mut lines = vec![
-                format!("let {values}: {vector_ty} = {initial}"),
-                format!("for {item} in {values} {{\n    {recv}.push({item}.clone())\n}}"),
-            ];
-            if clear_source {
-                lines.push(format!("{source_value}.clear()"));
-            }
+            // Reverse then pop to move values in original order. The source
+            // keeps its allocation and ends empty even when it is a field.
+            let item = self.unique_local(format!("baAppendItem{n}"));
+            lines.push(format!("{values}.reverse()"));
+            let step = block(&[
+                format!("let {item} = match (try {values}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"),
+                format!("{recv}.push({item})"),
+            ]);
+            lines.push(format!("while !{values}.is_empty() {step}"));
             lines.push("()".into());
             return Ok(block(&lines));
         }

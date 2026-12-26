@@ -124,7 +124,7 @@ pub fn append_cell(n: i32) -> usize {
         items = {item["name"]: item for item in report["functions"]}
         self.assertEqual(
             items["append_cell"]["todo"],
-            "append requires a direct receiver and copyable data",
+            "append requires owned data",
         )
 
 

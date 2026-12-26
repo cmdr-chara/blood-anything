@@ -113,16 +113,67 @@ test "removed text moves back into a different position" {
 """)
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_append_fields(self):
+        self.translate("""
+pub struct Packet { pub text: String, pub data: Vec<u32> }
+pub struct Batch { pub pending: Vec<Packet>, pub ready: Vec<Packet> }
+pub fn transfer(b: &mut Batch) {
+    b.ready.append(&mut b.pending);
+}
+pub fn grouped(n: u32) -> u32 {
+    let mut b = Batch {
+        pending: vec![Packet { text: "xyz".to_string(), data: vec![n] },
+            Packet { text: "a".to_string(), data: vec![3] }],
+        ready: vec![Packet { text: "tu".to_string(), data: vec![7] }],
+    };
+    transfer(&mut b);
+    transfer(&mut b);
+    b.pending.push(Packet { text: "new".to_string(), data: vec![9] });
+    let mut hash = b.pending.len() as u32;
+    for p in &b.ready {
+        hash = hash.wrapping_mul(31).wrapping_add(p.data[0]);
+        hash = hash.wrapping_add(p.text.len() as u32);
+    }
+    hash
+}
+pub fn append_rows(n: u32) -> u32 {
+    let mut from = vec![vec![1u32], vec![2,3]];
+    let mut to = vec![vec![4u32], vec![5]];
+    let mut order = 0u32;
+    let i = (n % 2) as usize;
+    to[{ order += 2; i }].append(&mut from[{ order *= 3; 1 - i }]);
+    let mut out = Vec::new();
+    out.append(&mut to[i]);
+    order * 10000 + from[1-i].len() as u32 * 1000 + to[i].len() as u32 * 100
+        + out[0] * 10 + out[1]
+}
+pub struct Queue { pub items: Vec<u32> }
+pub fn collect_items(q: &mut Queue) -> Vec<u32> {
+    let mut out = vec![5];
+    out.append(&mut q.items);
+    out
+}
+pub fn collected(n: u32) -> u32 {
+    let mut q = Queue { items: vec![n, 8] };
+    let out = collect_items(&mut q);
+    (q.items.len() as u32).wrapping_mul(10).wrapping_add(out[1])
+}
+""", "grouped", "append_rows", "collected")
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
 pub fn make() -> Row { Row { data: vec![3] } }
 pub fn temporary() -> u32 { make().data.remove(0) }
 pub fn cell(v: &mut Vec<std::cell::Cell<u32>>) { v.remove(0); }
+pub fn append_views<'a>(dst: &mut Vec<&'a u32>, src: &mut Vec<&'a u32>) {
+    dst.append(src);
+}
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
         self.assertIn("vector edit receiver", todos["temporary"])
+        self.assertIn("append requires owned data", todos["append_views"])
         self.assertIn("vector edit", todos["borrowed"])
         self.assertIn("vector edit", todos["cell"])
         self.assertIn("VecDeque", todos["deque"])
