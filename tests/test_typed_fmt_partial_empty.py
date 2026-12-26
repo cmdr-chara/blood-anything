@@ -85,6 +85,76 @@ impl Clone for Rec<'_> {
     }
 }
 '''
+ADVERSARIAL = r'''
+use std::fmt;
+
+pub struct Effect(());
+impl Clone for Effect {
+    fn clone(&self) -> Self {
+        if std::hint::black_box(false) {
+            std::process::abort();
+        }
+        Effect(())
+    }
+}
+
+#[derive(Clone)]
+pub struct HiddenRec<'a> {
+    pub level: u32,
+    hidden: (fmt::Arguments<'a>, Effect),
+}
+pub struct HiddenBld<'a> { rec: HiddenRec<'a> }
+impl<'a> HiddenRec<'a> {
+    pub fn new() -> HiddenRec<'a> {
+        HiddenRec { level: 1, hidden: (format_args!(""), Effect(())) }
+    }
+}
+impl<'a> HiddenBld<'a> {
+    pub fn new() -> HiddenBld<'a> { HiddenBld { rec: HiddenRec::new() } }
+    pub fn build(&self) -> HiddenRec<'a> { self.rec.clone() }
+}
+
+pub fn ctor_effect<'a>() -> u32 {
+    let mut n = 0u32;
+    let _r = HiddenRec { level: 1, hidden: (format_args!(""), ({ n += 1; Effect })(())) };
+    n
+}
+pub fn arg_effect<'a>() -> u32 {
+    let mut n = 0u32;
+    let _r = HiddenRec { level: 1, hidden: (format_args!(""), Effect({ n += 1; () })) };
+    n
+}
+
+pub struct Fake<'a> {
+    pub level: u32,
+    args: fmt::Arguments<'a>,
+}
+pub struct FakeBld<'a> { rec: Fake<'a> }
+impl<'a> Fake<'a> {
+    pub fn new() -> Fake<'a> { Fake { level: 1, args: format_args!("") } }
+}
+#[automatically_derived]
+impl Clone for Fake<'_> {
+    fn clone(&self) -> Self {
+        Fake { level: self.level + 1, args: format_args!("") }
+    }
+}
+impl<'a> FakeBld<'a> {
+    pub fn new() -> FakeBld<'a> { FakeBld { rec: Fake::new() } }
+    pub fn build(&self) -> Fake<'a> { self.rec.clone() }
+}
+
+pub fn clone_elsewhere<'a>(x: &HiddenRec<'a>) -> HiddenRec<'a> { x.clone() }
+'''
+
+ADVERSARIAL_ORACLE = ADVERSARIAL + r'''
+fn main() {
+    assert_eq!(ctor_effect(), 1);
+    assert_eq!(arg_effect(), 1);
+    assert_eq!(Fake::new().clone().level, 2);
+}
+'''
+
 
 
 @unittest.skipUnless(installed(), "pinned rust toolchain or blood is unavailable")
@@ -168,6 +238,40 @@ test "empty format args state and derived clone" {
             self.assertNotIn("(this.rec).clone()", (port / "port.blood").read_text())
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "manual-check.db"],
+                cwd=port,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertTrue(json.loads(checked.stdout)["ok"])
+
+
+    def test_adversarial_clone_and_constructor_effects_stay_blocked(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            oracle = root / "adversarial-oracle.rs"
+            oracle.write_text(ADVERSARIAL_ORACLE)
+            binary = root / "adversarial-oracle-bin"
+            subprocess.run(
+                ["rustc", "+" + TOOLCHAIN, "--edition", "2024", oracle, "-o", binary],
+                check=True,
+            )
+            subprocess.run([binary], check=True)
+
+            port = self.translate(root, "adversarial", ADVERSARIAL)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["HiddenRec__a__new"]["todo"])
+            self.assertIsNone(items["HiddenBld__a__new"]["todo"])
+            self.assertIsNotNone(items["HiddenBld__a__build"]["todo"])
+            self.assertIsNotNone(items["clone_elsewhere"]["todo"])
+            self.assertIn("construction of omitted partial field", items["ctor_effect"]["todo"])
+            self.assertIn("construction of omitted partial field", items["arg_effect"]["todo"])
+            self.assertIsNone(items["Fake__a__new"]["todo"])
+            self.assertIsNone(items["FakeBld__a__new"]["todo"])
+            self.assertIsNotNone(items["FakeBld__a__build"]["todo"])
+            checked = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "adversarial-check.db"],
                 cwd=port,
                 check=True,
                 capture_output=True,

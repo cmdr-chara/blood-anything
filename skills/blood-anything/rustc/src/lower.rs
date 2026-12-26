@@ -716,13 +716,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         let variant_len = |ctor: DefId| {
             let parent = self.tcx.parent(ctor);
-            (self.tcx.def_kind(parent) == DefKind::Variant).then(|| {
-                self.tcx
-                    .adt_def(self.tcx.parent(parent))
-                    .variant_with_id(parent)
-                    .fields
-                    .len()
-            })
+            match self.tcx.def_kind(parent) {
+                DefKind::Variant => Some(
+                    self.tcx
+                        .adt_def(self.tcx.parent(parent))
+                        .variant_with_id(parent)
+                        .fields
+                        .len(),
+                ),
+                DefKind::Struct => Some(self.tcx.adt_def(parent).non_enum_variant().fields.len()),
+                _ => None,
+            }
         };
         match value.kind {
             E::Path(ref path) => {
@@ -734,12 +738,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 variant_len(ctor) == Some(0)
             }
             E::Call(fun, args) => {
-                let ty::FnDef(ctor, _) = *self.check.expr_ty(fun).kind() else {
+                // The callee itself must be a direct constructor path. A
+                // block or other expression in function position may have
+                // effects even when its type is the constructor's FnDef.
+                let E::Path(ref path) = fun.kind else {
                     return false;
                 };
-                if !matches!(self.tcx.def_kind(ctor), DefKind::Ctor(..))
-                    || variant_len(ctor) != Some(args.len())
-                {
+                let Res::Def(DefKind::Ctor(..), ctor) =
+                    self.check.qpath_res(path, fun.hir_id)
+                else {
+                    return false;
+                };
+                if variant_len(ctor) != Some(args.len()) {
                     return false;
                 }
                 args.iter().all(|arg| self.representation_empty_expr(arg))

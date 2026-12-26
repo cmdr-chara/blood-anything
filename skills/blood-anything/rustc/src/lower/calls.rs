@@ -9444,16 +9444,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Ok(format!("({}).clone()", self.expr(receiver)?));
             }
-            // A partial view contains exactly the represented fields of the
-            // referent. For an automatically derived Clone impl rustc's
-            // semantics are a fieldwise clone; omitted fields in this view
-            // are restricted to representationally empty values, so cloning
-            // the represented view preserves every observable value.
+            // A partial view omits part of the Rust value. Cloning only the
+            // represented view is exact only when the selected Clone instance
+            // is a fieldwise structural clone and every field clone, including
+            // the omitted ones, is itself effect-free structural/copying.
+            // The representationally empty constructor domain alone is not a
+            // proof: views may arrive from elsewhere and a handwritten impl
+            // can carry the automatically_derived attribute.
             if self.mir_partial_view_mirror(ty)
-                && let Some(instance) = instance
-                && tcx
-                    .impl_of_assoc(instance.def_id())
-                    .is_some_and(|imp| tcx.is_automatically_derived(imp))
+                && self.partial_view_clone_exact(ty, id, 0, &mut HashSet::new())
             {
                 return Ok(format!("({}).clone()", self.expr(receiver)?));
             }
@@ -12482,8 +12481,29 @@ impl<'tcx> Lower<'_, 'tcx> {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
-    // A handwritten Clone impl that only clones or copies each field into the
-    // same field of Self is observably equal to the structural clone.
+    fn trivial_clone_proven(&self, value: Ty<'tcx>) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let tcx = self.tcx;
+        let Some(tr) = tcx.lang_items().trivial_clone_trait() else {
+            return false;
+        };
+        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let obligation = Obligation::new(
+            tcx,
+            ObligationCause::dummy(),
+            tcx.param_env(self.id),
+            ty::TraitRef::new(tcx, tr, [value]),
+        );
+        infcx.predicate_must_hold_modulo_regions(&obligation)
+    }
+
+    // Prove that a Clone impl body copies or clones every field into the same
+    // field of Self. This is a body proof, not trust in the
+    // automatically_derived attribute: that attribute can be written manually.
     fn structural_clone_body(&self, impl_fn: DefId) -> bool {
         let tcx = self.tcx;
         if !impl_fn.is_local() {
@@ -12521,29 +12541,49 @@ impl<'tcx> Lower<'_, 'tcx> {
             while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
                 value = inner;
             }
+            let same_self_field = |mut place: &'tcx Expr<'tcx>| {
+                loop {
+                    match place.kind {
+                        E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) => {
+                            place = inner;
+                        }
+                        _ => break,
+                    }
+                }
+                if let E::Field(base, name) = place.kind
+                    && name.as_str() == field.ident.name.as_str()
+                    && let E::Path(hir::QPath::Resolved(None, path)) = base.kind
+                    && let hir::def::Res::Local(hir_id) = path.res
+                {
+                    hir_id == self_key
+                } else {
+                    false
+                }
+            };
             // f: self.f.clone() — a clone call on the same field of self.
-            let cloned = if let E::MethodCall(_, receiver, [], _) = value.kind
+            let method_cloned = if let E::MethodCall(_, receiver, [], _) = value.kind
                 && check
                     .type_dependent_def_id(value.hir_id)
                     .and_then(|id| tcx.trait_of_assoc(id))
                     .is_some_and(|id| tcx.is_lang_item(id, LangItem::Clone))
-                && let E::Field(base, name) = receiver.kind
-                && name.as_str() == field.ident.name.as_str()
-                && let E::Path(hir::QPath::Resolved(None, path)) = base.kind
-                && let hir::def::Res::Local(hir_id) = path.res
-                && hir_id == self_key
             {
-                true
+                same_self_field(receiver)
+            } else {
+                false
+            };
+            // f: Clone::clone(&self.f) — the shape emitted by rustc's derive.
+            let ufcs_cloned = if let E::Call(fun, [arg]) = value.kind
+                && let ty::FnDef(clone_id, _) = *check.expr_ty(fun).kind()
+                && tcx
+                    .trait_of_assoc(clone_id)
+                    .is_some_and(|id| tcx.is_lang_item(id, LangItem::Clone))
+            {
+                same_self_field(arg)
             } else {
                 false
             };
             // f: self.f — a plain copy, exact only for Copy fields.
-            let plain = if let E::Field(base, name) = value.kind
-                && name.as_str() == field.ident.name.as_str()
-                && let E::Path(hir::QPath::Resolved(None, path)) = base.kind
-                && let hir::def::Res::Local(hir_id) = path.res
-                && hir_id == self_key
-            {
+            let plain = if same_self_field(value) {
                 let field_ty = check.expr_ty(value);
                 tcx.type_is_copy_modulo_regions(
                     ty::TypingEnv::post_analysis(tcx, impl_fn.expect_local()),
@@ -12552,11 +12592,65 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 false
             };
-            if !cloned && !plain {
+            if !method_cloned && !ufcs_cloned && !plain {
                 return false;
             }
         }
         true
+    }
+
+    // Prove that cloning this type is an effect-free fieldwise copy. The
+    // rustc-internal TrivialClone marker is the authoritative leaf proof for
+    // primitives, references, raw pointers and library types whose Clone is
+    // documented by the compiler to be copying. Non-trivial local structs are
+    // accepted only when their selected impl body is fieldwise and every
+    // field recursively satisfies the same proof. All fields are inspected,
+    // including fields omitted from a partial view.
+    fn partial_view_clone_exact(
+        &self,
+        value: Ty<'tcx>,
+        clone_method: DefId,
+        depth: u32,
+        seen: &mut HashSet<Ty<'tcx>>,
+    ) -> bool {
+        if depth > 64 {
+            return false;
+        }
+        if self.trivial_clone_proven(value) {
+            return true;
+        }
+        if !seen.insert(value) {
+            return false;
+        }
+        match value.kind() {
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.partial_view_clone_exact(field, clone_method, depth + 1, seen)),
+            ty::Array(inner, _) => {
+                self.partial_view_clone_exact(*inner, clone_method, depth + 1, seen)
+            }
+            ty::Adt(def, args) => {
+                let tcx = self.tcx;
+                let env = ty::TypingEnv::post_analysis(tcx, self.id);
+                let targs = tcx.mk_args(&[value.into()]);
+                let Ok(Some(instance)) =
+                    ty::Instance::try_resolve(tcx, env, clone_method, targs)
+                else {
+                    return false;
+                };
+                if !self.structural_clone_body(instance.def_id()) {
+                    return false;
+                }
+                def.all_fields().all(|field| {
+                    let field_ty = tcx
+                        .type_of(field.did)
+                        .instantiate(tcx, args)
+                        .skip_normalization();
+                    self.partial_view_clone_exact(field_ty, clone_method, depth + 1, seen)
+                })
+            }
+            _ => false,
+        }
     }
 
     pub(super) fn handwritten_clone(&self, ty: Ty<'tcx>) -> bool {
