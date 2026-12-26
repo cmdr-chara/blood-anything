@@ -10976,6 +10976,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             E::InlineAsm(asm) => self
                 .pure_float_asm(asm)?
                 .ok_or_else(|| "unsupported inline assembly".into()),
+            E::Closure(closure)
+                if self.tcx.closure_captures(closure.def_id).is_empty()
+                    && matches!(self.check.expr_ty_adjusted(e).kind(), ty::FnPtr(..)) =>
+            {
+                // Rust coerces a non-capturing closure to a function pointer.
+                // Blood function values are first-class, so the literal can be
+                // stored and called without capturing or cloning any state.
+                self.closure_literal(e, None)
+            }
             E::Closure(_) => Err("escaping closure".into()),
             _ => Err(format!(
                 "unsupported expression at {}",

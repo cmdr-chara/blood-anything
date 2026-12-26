@@ -1376,7 +1376,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
-    fn closure_literal(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
+    pub(super) fn closure_literal(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
         let E::Closure(closure) = expr.kind else {
             return Err("function value is not a closure".into());
         };
@@ -3067,7 +3067,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if !self.check.expr_ty(place).is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id)) {
                     return Err("fn pointer to shared mutable state".into());
                 }
-                if !pure || place.hir_id == arg.hir_id {
+                let forwarding = matches!(place.kind, E::Path(_))
+                    && place.hir_id == arg.hir_id
+                    && matches!(arg_ty.kind(), ty::Ref(_, _, hir::Mutability::Not));
+                if (!pure || place.hir_id == arg.hir_id) && !forwarding {
                     return Err("fn pointer reference argument".into());
                 }
                 immediate.push(self.expr(place)?);
