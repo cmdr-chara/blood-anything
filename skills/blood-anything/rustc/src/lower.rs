@@ -639,6 +639,60 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         self.ty(ty)
     }
 
+    // Rust evaluates the overrides in source order, then the base (even if
+    // every field was supplied). A fresh, owned base can be updated in place
+    // when dropping its overwritten fields cannot invoke user code.
+    fn struct_update(
+        &mut self,
+        ty: Ty<'tcx>,
+        fields: &'tcx [hir::ExprField<'tcx>],
+        base: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let ty::Adt(def, _) = *ty.kind() else {
+            return Err("struct update type".into());
+        };
+        let types = &self.program.types;
+        if !def.is_struct()
+            || !def.did().is_local()
+            || def.non_enum_variant().ctor.is_some()
+            || self.check.expr_ty(base) != ty
+            || types.borrowed(ty)
+            || !types.cloneable_data(ty)
+            || ty
+                .walk()
+                .filter_map(|arg| arg.as_type())
+                .any(|t| matches!(t.kind(), ty::Param(_)) && !types.is_copy(t))
+        {
+            return Err(format!("unsupported struct update {ty}"));
+        }
+        if !matches!(base.kind, E::Call(..) | E::MethodCall(..)) {
+            return Err("struct update of existing place".into());
+        }
+        let name = self.constructor_ty(ty)?;
+        let result = self.unique_local(format!("updated{}", base.hir_id.local_id.as_u32()));
+        let mut lines = Vec::new();
+        let mut writes = Vec::new();
+        for field in fields {
+            let field_ty = self.check.expr_ty_adjusted(field.expr);
+            if field_ty.is_ref() || wide_int(field_ty) {
+                return Err(format!("unsupported struct update field {field_ty}"));
+            }
+            let key = ident(field.ident.name);
+            let temp = self.unique_local(format!(
+                "new_{}_{}",
+                field.ident.name,
+                field.hir_id.local_id.as_u32()
+            ));
+            let value = self.value(field.expr)?;
+            lines.push(format!("let {temp}: {} = {value}", self.ty(field_ty)?));
+            writes.push(format!("{result}.{key} = {temp}"));
+        }
+        lines.push(format!("let {result}: {name} = {}", self.value(base)?));
+        lines.extend(writes);
+        lines.push(format!("move {result}"));
+        Ok(block(&lines))
+    }
+
     fn place_root(&self, expr: &Expr<'_>) -> Option<hir::HirId> {
         match expr.kind {
             E::Path(ref path) => match self.check.qpath_res(path, expr.hir_id) {
@@ -1537,7 +1591,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     fn derived_default(&self, ty: Ty<'tcx>) -> Option<String> {
         match ty.kind() {
             ty::Array(inner, len) => {
-                let count = len.try_to_target_usize(self.tcx)?;
+                let count = crate::types::array_len(self.tcx, *len)?;
                 if count == 0 || count > 64 {
                     return None;
                 }
@@ -8109,6 +8163,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 } else {
                     Ok(format!("({values})"))
                 }
+            }
+            E::Struct(_, fields, hir::StructTailExpr::Base(base)) => {
+                self.struct_update(ty, fields, base)
             }
             E::Struct(_, [start, end], hir::StructTailExpr::None)
                 if self.program.types.integer_range(ty) =>

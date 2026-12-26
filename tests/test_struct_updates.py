@@ -1,0 +1,138 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_typed import CLI, TOOLCHAIN, installed
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class StructUpdates(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.port = self.root / "port"
+
+    def translate(self, code):
+        source = self.root / "updates.rs"
+        source.write_text(code)
+        subprocess.run([*CLI, source, self.port], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["blood", "check"], cwd=self.port, check=True)
+        report = json.loads((self.port / "translation.json").read_text())
+        return {f["name"]: f["todo"] for f in report["functions"]}
+
+    def compare(self, code, main):
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(code + main)
+        binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
+        tests = subprocess.check_output([binary], text=True)
+        (self.port / "update_test.blood").write_text("namespace baport\n" + tests)
+        subprocess.run(["blood", "test"], cwd=self.port, check=True)
+
+    def test_default_mesh(self):
+        code = """
+use std::rc::Rc;
+const CHANNELS: usize = 8;
+#[derive(Default)]
+struct Mesh {
+    name: String,
+    vertices: Vec<[f32; 3]>,
+    colors: [Option<Vec<[f32; 4]>>; CHANNELS],
+    components: [u32; CHANNELS],
+    faces: Vec<Vec<u32>>,
+}
+struct Object { name: String, hidden: Rc<u32> }
+pub fn mesh(obj: &Rc<Object>, fallback: &str) -> Mesh {
+    let mut name = obj.name.clone();
+    if let Some(s) = name.strip_prefix("Geometry::") {
+        name = s.to_string();
+    }
+    Mesh {
+        name: if name.is_empty() { fallback.to_string() } else { name },
+        ..Default::default()
+    }
+}
+"""
+        self.assertIsNone(self.translate(code)["mesh"])
+        self.compare(code, r'''
+fn main() {
+    for (i, s) in ["Geometry::", "Geometry::é", "Other"].into_iter().enumerate() {
+        let obj = Rc::new(Object { name: s.to_string(), hidden: Rc::new(4) });
+        let m = mesh(&obj, "node");
+        println!("test \"mesh {i}\" {{");
+        println!("    let obj = ObjectView {{ name: \"{s}\" }}");
+        println!("    let m = mesh(obj, \"node\")");
+        println!("    assert m.name == \"{}\"", m.name);
+        println!("    assert m.vertices.len() == {}", m.vertices.len());
+        println!("    assert m.faces.len() == {}", m.faces.len());
+        println!("    assert m.colors[7].is_none() == {}", m.colors[7].is_none());
+        println!("    assert m.components[7] == {}", m.components[7]);
+        println!("    assert obj.name == \"{s}\"\n}}");
+    }
+}
+''')
+
+    def test_evaluation_order_and_early_exit(self):
+        code = """
+struct Pair { x: u32, y: u32 }
+impl Default for Pair {
+    fn default() -> Self { Self { x: 7, y: 91 } }
+}
+fn step(t: &mut u32, d: u32) -> u32 { *t = *t * 10 + d; *t }
+fn make(t: &mut u32) -> Pair { Pair { x: 0, y: step(t, 3) } }
+pub fn both(t: &mut u32) -> Pair {
+    Pair { y: step(t, 1), x: step(t, 2), ..make(t) }
+}
+pub fn one(t: &mut u32) -> Pair {
+    Pair { x: step(t, 1), ..({ step(t, 2); make })(t) }
+}
+pub fn stop(t: &mut u32, quit: bool) -> Pair {
+    Pair {
+        x: { let n = step(t, 1); if quit { return Pair::default() } n },
+        ..({ step(t, 2); Pair::default })()
+    }
+}
+"""
+        todos = self.translate(code)
+        for name in ("both", "one", "stop"):
+            self.assertIsNone(todos[name], name)
+        self.compare(code, r'''
+fn main() {
+    for (i, call) in ["both(mut t)", "one(mut t)", "stop(mut t, true)", "stop(mut t, false)"]
+        .into_iter().enumerate()
+    {
+        let mut t = 0;
+        let p = match i {
+            0 => both(&mut t),
+            1 => one(&mut t),
+            _ => stop(&mut t, i == 2),
+        };
+        println!("test \"order {i}\" {{");
+        println!("    let t: u32 = 0\n    let p = {call}");
+        println!("    assert t == {t}");
+        println!("    assert p.x == {}\n    assert p.y == {}\n}}", p.x, p.y);
+    }
+}
+''')
+
+    def test_reject_unrepresented_effects(self):
+        todos = self.translate("""
+#[derive(Default)]
+struct Guard;
+impl Drop for Guard { fn drop(&mut self) { panic!() } }
+#[derive(Default)]
+struct Owned { n: u32, guard: Guard }
+fn dropped() -> Owned { Owned { n: 1, ..Default::default() } }
+struct Side { n: u32, other: u32 }
+impl Default for Side { fn default() -> Self { std::process::abort() } }
+fn custom() -> Side { Side { n: 5, other: 3, ..Default::default() } }
+struct Loan<'a> { n: u32, value: &'a mut u32 }
+fn loan(x: &mut u32) -> Loan<'_> { Loan { n: 0, value: x } }
+fn escapes(x: &mut u32) -> Loan<'_> { Loan { n: 1, ..loan(x) } }
+""")
+        for name in ("dropped", "custom", "escapes"):
+            self.assertTrue(todos[name], name)
