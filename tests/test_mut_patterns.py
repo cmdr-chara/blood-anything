@@ -735,3 +735,72 @@ pub fn valid() -> i32 { 1 }
         self.assertEqual(todos["alias"], "unsafe payload iteration alias")
         self.assertEqual(todos["saved"], "unsafe Option::as_mut alias use")
         self.assertEqual(todos["indirect"], "payload iterator")
+
+    def test_mutable_find(self):
+        report = self.translate("""
+struct Row { id: i32, value: i32 }
+pub fn search(n: i32) -> i32 {
+    let mut calls = 0;
+    let mut rows = vec![Row { id: 2, value: 1 }, Row { id: 1, value: 3 }, Row { id: 2, value: 4 }];
+    if let Some(r) = rows.iter_mut().find(|v| { calls += 1; v.id == n }) {
+        r.value += calls;
+    } else { calls += 10; }
+    calls * 1000 + rows[0].value * 100 + rows[1].value * 10 + rows[2].value
+}
+fn replace(items: &mut [i32], n: i32) -> Result<(), i32> {
+    for i in 0..3 {
+        if let Some(v) = items.iter_mut().find(|v| **v == i) {
+            *v += 1;
+            if n < 0 { return Err(4); }
+            if i == 0 { continue; }
+            if n == 0 { break; }
+            return { *v += 5; Ok(()) };
+        }
+    }
+    Ok(())
+}
+fn run(items: &mut [i32], n: i32) -> Result<(), i32> {
+    replace(items, n)?;
+    items[1] += 1;
+    Ok(())
+}
+pub fn change(n: i32) -> i32 {
+    let mut items = [0, 1];
+    let status = match run(&mut items, n) { Ok(()) => 0, Err(e) => e };
+    status * 100 + items[0] * 10 + items[1]
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["search", "change"])
+        self.assertEqual(report["verified_samples"], 256)
+        (self.port / "find_test.blood").write_text("""namespace baport
+test "first hit, predicate effects, and writes before caller exits" {
+    assert search(2) == 1234 && search(1) == 2154 && search(0) == 13134
+    assert change(-1) == 411 && change(0) == 22 && change(1) == 72
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_mutable_find_rejections(self):
+        report = self.translate("""
+fn borrow(items: &mut [i32]) {
+    if let Some(v) = items.iter_mut().find(|v| **v > 0) {
+        let other = &mut *v;
+        *other += 1;
+    }
+}
+fn effects(items: &mut [i32], calls: &mut i32) {
+    if let Some(v) = items.iter_mut().find({ *calls += 1; |_| true }) { *v = 1; }
+}
+fn capture(items: &mut [i32]) {
+    if let Some(v) = items.iter_mut().find(|_| true) {
+        let mut change = || { *v += 1; };
+        change();
+    }
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        for name in ["borrow", "capture"]:
+            self.assertEqual(todos[name], "unsafe mutable find alias use")
+        self.assertEqual(todos["effects"], "mutable find predicate")
