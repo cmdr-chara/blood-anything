@@ -204,7 +204,65 @@ impl Ord for LoopKey {
     }
 }
 pub fn append_loop(left: &mut BTreeMap<LoopKey, u64>, right: &mut BTreeMap<LoopKey, u64>) { left.append(right); }
+#[derive(Clone, Copy)]
+pub struct Flag(pub bool);
+impl std::ops::Not for Flag {
+    type Output = bool;
+    fn not(self) -> bool {
+        std::hint::black_box(());
+        !self.0
+    }
+}
+#[derive(Clone)]
+pub struct NotKey { sort: u64, flag: Flag }
+impl PartialEq for NotKey { fn eq(&self, other: &Self) -> bool { self.sort == other.sort } }
+impl Eq for NotKey {}
+impl PartialOrd for NotKey { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for NotKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if !self.flag { Ordering::Equal } else { self.sort.cmp(&other.sort) }
+    }
+}
+pub fn append_custom_not(left: &mut BTreeMap<NotKey, u64>, right: &mut BTreeMap<NotKey, u64>) { left.append(right); }
+#[derive(Clone)]
+pub struct Nested { sort: u64 }
+#[derive(Clone)]
+pub struct BoxedNested { nested: Nested }
+impl std::ops::Deref for BoxedNested {
+    type Target = Nested;
+    fn deref(&self) -> &Nested {
+        std::hint::black_box(());
+        &self.nested
+    }
+}
+#[derive(Clone)]
+pub struct DerefKey { boxed: BoxedNested }
+impl PartialEq for DerefKey { fn eq(&self, other: &Self) -> bool { self.boxed.sort == other.boxed.sort } }
+impl Eq for DerefKey {}
+impl PartialOrd for DerefKey { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for DerefKey {
+    fn cmp(&self, other: &Self) -> Ordering { self.boxed.sort.cmp(&other.boxed.sort) }
+}
+pub fn append_implicit_deref(left: &mut BTreeMap<DerefKey, u64>, right: &mut BTreeMap<DerefKey, u64>) { left.append(right); }
+pub struct LocalDrop;
+impl Drop for LocalDrop { fn drop(&mut self) { std::hint::black_box(()); } }
+#[derive(Clone)]
+pub struct DestructorKey { sort: u64 }
+impl PartialEq for DestructorKey { fn eq(&self, other: &Self) -> bool { self.sort == other.sort } }
+impl Eq for DestructorKey {}
+impl PartialOrd for DestructorKey { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for DestructorKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        { let _guard = LocalDrop; }
+        self.sort.cmp(&other.sort)
+    }
+}
+pub fn append_implicit_destructor(left: &mut BTreeMap<DestructorKey, u64>, right: &mut BTreeMap<DestructorKey, u64>) { left.append(right); }
 pub fn append_generic<K: Ord + Clone, V: Clone>(left: &mut BTreeMap<K, V>, right: &mut BTreeMap<K, V>) -> u64 {
+    left.append(right);
+    left.len() as u64
+}
+pub fn append_copy_generic<K: Ord + Copy, V: Copy>(left: &mut BTreeMap<K, V>, right: &mut BTreeMap<K, V>) -> u64 {
     left.append(right);
     left.len() as u64
 }
@@ -220,7 +278,11 @@ pub fn append_generic<K: Ord + Clone, V: Clone>(left: &mut BTreeMap<K, V>, right
             self.assertEqual(items["append_effect_block"]["todo"], "map append key Ord::cmp effects")
             self.assertEqual(items["append_arithmetic"]["todo"], "map append key Ord::cmp effects")
             self.assertEqual(items["append_loop"]["todo"], "map append key Ord::cmp effects")
+            self.assertEqual(items["append_custom_not"]["todo"], "map append key Ord::cmp effects")
+            self.assertIn(items["append_implicit_deref"]["todo"], ["map append key Ord::cmp effects", "map append key Ord::cmp"])
+            self.assertEqual(items["append_implicit_destructor"]["todo"], "map append key Ord::cmp effects")
             self.assertEqual(items["append_generic"]["todo"], "map append requires inert Clone and no Drop")
+            self.assertEqual(items["append_copy_generic"]["todo"], "map append key Ord::cmp")
 
 
 if __name__ == "__main__":

@@ -11981,10 +11981,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
         let args = self.tcx.mk_args(&[value.into()]);
-        let implemented = matches!(
-            ty::Instance::try_resolve(self.tcx, env, clone_fn, args),
-            Ok(Some(_))
-        );
+        // A Copy parameter is copied bitwise by the append representation;
+        // no user Clone implementation is invoked for those copies.
+        let copy_parameter = matches!(value.kind(), ty::Param(_))
+            && self.tcx.type_is_copy_modulo_regions(env, value);
+        let implemented = copy_parameter
+            || matches!(
+                ty::Instance::try_resolve(self.tcx, env, clone_fn, args),
+                Ok(Some(_))
+            );
         implemented
             && self.program.types.cloneable_data(value)
             && !self.handwritten_clone_in_tree(value, clone_fn, 0, &mut HashSet::new())
@@ -12000,49 +12005,118 @@ impl<'tcx> Lower<'_, 'tcx> {
             check: &'a rustc_middle::ty::TypeckResults<'tcx>,
             pure: bool,
         }
+        impl<'tcx> Scan<'_, 'tcx> {
+            fn harmless_scalar(&self, value: Ty<'tcx>) -> bool {
+                value.is_numeric()
+                    || value.is_bool()
+                    || value.is_char()
+                    || value.is_str()
+                    || value
+                        .ty_adt_def()
+                        .is_some_and(|def| Some(def.did()) == self.tcx.lang_items().ordering_enum())
+            }
+        }
         impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
             fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if self.check.expr_adjustments(expr).iter().any(|adjustment| {
+                    !matches!(
+                        adjustment.kind,
+                        Adjust::NeverToAny
+                            | Adjust::Deref(DerefAdjustKind::Builtin)
+                            | Adjust::Borrow(_)
+                    )
+                }) {
+                    self.pure = false;
+                }
                 match expr.kind {
-                    E::Call(..) => self.pure = false,
-                    E::MethodCall(_, receiver, ..) => {
-                        let trait_impl = self
-                            .check
-                            .type_dependent_def_id(expr.hir_id)
-                            .and_then(|id| {
-                                self.tcx.trait_of_assoc(id).or_else(|| {
-                                    self.tcx.trait_impl_of_assoc(id).map(|imp| {
-                                        self.tcx
-                                            .impl_trait_ref(imp)
-                                            .instantiate_identity()
-                                            .skip_normalization()
-                                            .def_id
-                                    })
-                                })
-                            });
-                        let scalar_cmp = trait_impl
-                            .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::Ord, tr))
-                            && matches!(
-                                self.check.expr_ty(receiver).peel_refs().kind(),
-                                ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Str
-                            );
-                        if !scalar_cmp {
+                    E::Lit(_) | E::DropTemps(_) | E::Use(..) => {}
+                    E::Path(ref path) => {
+                        let res = self.check.qpath_res(path, expr.hir_id);
+                        let harmless_ctor = matches!(
+                            res,
+                            Res::Local(_)
+                                | Res::Def(DefKind::Ctor(..), _)
+                                | Res::Def(DefKind::Variant, _)
+                        );
+                        let harmless_const = matches!(res, Res::Def(DefKind::Const | DefKind::AssocConst, _))
+                            && self.harmless_scalar(self.check.expr_ty(expr));
+                        if !harmless_ctor && !harmless_const {
                             self.pure = false;
                         }
                     }
-                    E::Binary(op, ..) => {
-                        // Even comparison operators can be overloaded user
-                        // code. Only builtin comparisons are known pure and total.
-                        if !op.node.is_comparison()
+                    E::Field(..) => {}
+                    E::AddrOf(_, hir::Mutability::Not, _) => {}
+                    E::Unary(hir::UnOp::Not, value) => {
+                        if !self.check.expr_ty(value).is_bool()
                             || self.check.type_dependent_def_id(expr.hir_id).is_some()
                         {
                             self.pure = false;
                         }
                     }
-                    E::Unary(hir::UnOp::Neg, _) => self.pure = false,
-                    E::Index(..) | E::Assign(..) | E::AssignOp(..) | E::Loop(..) => {
-                        self.pure = false;
+                    E::MethodCall(_, receiver, ..) => {
+                        let Some(id) = self.check.type_dependent_def_id(expr.hir_id) else {
+                            self.pure = false;
+                            return hir::intravisit::walk_expr(self, expr);
+                        };
+                        let trait_impl = self.tcx.trait_of_assoc(id).or_else(|| {
+                            self.tcx.trait_impl_of_assoc(id).map(|imp| {
+                                self.tcx
+                                    .impl_trait_ref(imp)
+                                    .instantiate_identity()
+                                    .skip_normalization()
+                                    .def_id
+                            })
+                        });
+                        let ord = self.tcx.get_diagnostic_item(sym::Ord);
+                        let cmp_method = ord.and_then(|ord| {
+                            self.tcx
+                                .associated_items(ord)
+                                .in_definition_order()
+                                .find(|item| item.name().as_str() == "cmp")
+                                .map(|item| item.def_id)
+                        });
+                        let exact_cmp = cmp_method.is_some_and(|cmp| {
+                            id == cmp
+                                || self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                                    self.tcx.impl_item_implementor_ids(imp).get(&cmp) == Some(&id)
+                                })
+                        });
+                        let scalar_cmp = exact_cmp
+                            && trait_impl == ord
+                            && self.harmless_scalar(self.check.expr_ty(receiver).peel_refs());
+                        if !scalar_cmp {
+                            self.pure = false;
+                        }
                     }
-                    _ => {}
+                    E::Binary(op, left, right) => {
+                        let builtin_comparison = op.node.is_comparison()
+                            && self.check.type_dependent_def_id(expr.hir_id).is_none()
+                            && self.harmless_scalar(self.check.expr_ty(left).peel_refs())
+                            && self.harmless_scalar(self.check.expr_ty(right).peel_refs());
+                        if !builtin_comparison {
+                            self.pure = false;
+                        }
+                    }
+                    E::If(..) => {}
+                    E::Match(scrutinee, ..) => {
+                        if !self.harmless_scalar(self.check.expr_ty(scrutinee).peel_refs()) {
+                            self.pure = false;
+                        }
+                    }
+                    E::Block(block, _) => {
+                        for stmt in block.stmts {
+                            match stmt.kind {
+                                StmtKind::Let(local) => {
+                                    if !self.harmless_scalar(self.check.pat_ty(local.pat).peel_refs()) {
+                                        self.pure = false;
+                                    }
+                                }
+                                StmtKind::Item(_) => self.pure = false,
+                                StmtKind::Expr(_) | StmtKind::Semi(_) => {}
+                            }
+                        }
+                    }
+                    _ => self.pure = false,
                 }
                 hir::intravisit::walk_expr(self, expr);
             }
@@ -12078,11 +12152,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ty_adt_def()
                 .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String));
         if scalar && !wide_int(key) {
-            return Ok((Vec::new(), format!("{left} > {right}"), format!("{left} == {right}")));
-        }
-        if matches!(key.kind(), ty::Param(p)
-            if self.program.functions[&self.key].ordered.contains(&p.index))
-        {
             return Ok((Vec::new(), format!("{left} > {right}"), format!("{left} == {right}")));
         }
         let tcx = self.tcx;
