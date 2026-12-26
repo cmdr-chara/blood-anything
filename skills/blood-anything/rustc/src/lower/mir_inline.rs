@@ -281,7 +281,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 Ok(value)
             }
             mir::Operand::Constant(constant) => self.eval_constant(constant),
-            mir::Operand::RuntimeChecks(_) => Err("mir runtime checks".into()),
+            mir::Operand::RuntimeChecks(checks) => {
+                // Optional UB checks are not part of the source semantics:
+                // violating the guarded precondition is already undefined or
+                // contractually invalid, while a passing check is effect-free.
+                let enabled = !matches!(checks, mir::RuntimeChecks::UbChecks)
+                    && checks.value(self.tcx().sess);
+                Ok(MirValue {
+                    text: enabled.to_string(),
+                    ty: self.tcx().types.bool,
+                    shape: MirShape::ScalarConst(u128::from(enabled)),
+                })
+            }
         }
     }
 
@@ -1268,8 +1279,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     mir::BinOp::BitAnd => "&",
                     mir::BinOp::BitOr => "|",
                     mir::BinOp::BitXor => "^",
-                    mir::BinOp::Shl => "<<",
-                    mir::BinOp::Shr => ">>",
+                    mir::BinOp::Shl | mir::BinOp::ShlUnchecked => "<<",
+                    mir::BinOp::Shr | mir::BinOp::ShrUnchecked => ">>",
                     mir::BinOp::Eq => "==",
                     mir::BinOp::Ne => "!=",
                     mir::BinOp::Lt => "<",
@@ -1321,7 +1332,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     } else {
                         false
                     };
-                    if !safe_divisor {
+                    if !safe_divisor && !self.machine {
                         return Err("mir effectful integer operator".into());
                     }
                 }
@@ -2752,8 +2763,42 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             );
         }
         let result_name = format!("baMa{}x{}", self.depth, mir::RETURN_PLACE.as_usize());
+        // Runtime-check operands are compilation constants. Prune the edge
+        // they cannot take so optional UB-check bodies are not compiled at
+        // all; other edges remain conservatively reachable.
+        let mut reachable = HashSet::from([mir::BasicBlock::ZERO]);
+        let mut worklist = vec![mir::BasicBlock::ZERO];
+        while let Some(bb) = worklist.pop() {
+            let terminator = self.body.basic_blocks[bb].terminator();
+            let edges: Vec<mir::BasicBlock> = match &terminator.kind {
+                mir::TerminatorKind::SwitchInt { discr, targets } => {
+                    let check_value = match discr {
+                        mir::Operand::RuntimeChecks(checks) => {
+                            let enabled = !matches!(checks, mir::RuntimeChecks::UbChecks)
+                                && checks.value(self.tcx().sess);
+                            Some(u128::from(enabled))
+                        }
+                        _ => None,
+                    };
+                    if let Some(value) = check_value {
+                        targets.successors_for_value(value).collect()
+                    } else {
+                        terminator.successors().collect()
+                    }
+                }
+                _ => terminator.successors().collect(),
+            };
+            for target in edges {
+                if reachable.insert(target) {
+                    worklist.push(target);
+                }
+            }
+        }
         let mut arms = Vec::new();
         for (bb, data) in self.body.basic_blocks.iter_enumerated() {
+            if !reachable.contains(&bb) {
+                continue;
+            }
             if cells.is_some() && data.is_cleanup {
                 // A failed borrow traps, so unwinding paths are unreachable.
                 continue;

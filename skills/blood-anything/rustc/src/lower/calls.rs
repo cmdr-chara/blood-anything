@@ -3901,7 +3901,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         {
                             value = format!("({value}).clone()");
                         }
-                        return Ok(format!(".Ok({value})"));
+                        let result = self.constructor_ty(self.check.expr_ty(e))?;
+                        return Ok(format!("{result}.Ok({value})"));
                     }
                     // A constructed Result whose error type is not the
                     // function's own channel error can only be a value: Rust
@@ -3918,7 +3919,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         {
                             value = format!("({value}).clone()");
                         }
-                        return Ok(format!(".Ok({value})"));
+                        let result = self.constructor_ty(self.check.expr_ty(e))?;
+                        return Ok(format!("{result}.Ok({value})"));
                     }
                     return self.text_copy_value(arg);
                 }
@@ -3933,7 +3935,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.value_result_ty(self.check.expr_ty(e))
                         || self.program.functions[&self.key].error_value
                     {
-                        return Ok(format!(".Err({value})"));
+                        let result = self.constructor_ty(self.check.expr_ty(e))?;
+                        return Ok(format!("{result}.Err({value})"));
                     }
                     let constructed = result_parts(tcx, self.check.expr_ty(e))
                         .map(|pair| tcx.erase_and_anonymize_regions(pair.1));
@@ -3941,7 +3944,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     // When the enclosing function has no error channel at
                     // all, every constructed Err is necessarily a value.
                     if constructed.is_some() && (own.is_none() || constructed != own) {
-                        return Ok(format!(".Err({value})"));
+                        let result = self.constructor_ty(self.check.expr_ty(e))?;
+                        return Ok(format!("{result}.Err({value})"));
                     }
                     let wrapper = self.program.functions[&self.key]
                         .error
