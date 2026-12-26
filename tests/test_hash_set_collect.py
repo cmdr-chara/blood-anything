@@ -64,6 +64,10 @@ pub fn missing_count(text: &str) -> usize {
     alphabet.difference(&used).cloned().collect::<HashSet<_>>().len()
 }
 
+pub fn captured_read(xs: &[char], needle: char) -> usize {
+    xs.iter().copied().filter(|c| *c == needle).collect::<HashSet<_>>().len()
+}
+
 pub fn deque_reverse(xs: &[u32]) -> u32 {
     let deque: VecDeque<u32> = xs.iter().copied().collect();
     let mut total = 1u32;
@@ -105,13 +109,18 @@ pub fn generic_probe(n: i32) -> i32 {
     let xs = [n as u64, 2, 2, 5];
     generic_deque(&xs).len() as i32
 }
+
+pub fn captured_probe(n: i32) -> i32 {
+    let xs = ['a', 'b', 'b', 'c'];
+    captured_read(&xs, if n % 2 == 0 { 'b' } else { 'z' }) as i32
+}
 """, Path(temporary), verify=True)
             self.assertEqual(report["blocked"], 0)
             self.assertCountEqual(
                 report["verified_symbols"],
                 [
                     "set_probe", "vertex_probe", "pangram_probe", "missing_probe",
-                    "reverse_probe", "empty_reverse_probe", "generic_probe",
+                    "reverse_probe", "empty_reverse_probe", "generic_probe", "captured_probe",
                 ],
             )
             self.assertGreaterEqual(report["verified_samples"], 200)
@@ -155,8 +164,55 @@ impl std::hash::Hash for ManualHash {
 pub fn manual(xs: &[u32]) -> usize {
     xs.iter().map(|&x| ManualHash(x)).collect::<HashSet<_>>().len()
 }
+
+use std::hash::{BuildHasherDefault, Hasher};
+#[derive(Default)]
+pub struct ConstHasher(u64);
+impl Hasher for ConstHasher {
+    fn finish(&self) -> u64 { self.0 }
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes { self.0 = self.0.wrapping_add(b as u64) }
+    }
+}
+pub fn custom_hasher(xs: &[u64]) -> usize {
+    xs.iter().copied().collect::<HashSet<_, BuildHasherDefault<ConstHasher>>>().len()
+}
+
+#[derive(Copy, PartialEq, Eq, Hash)]
+pub struct Sneaky(u32);
+impl Clone for Sneaky {
+    fn clone(&self) -> Self { Sneaky(99) }
+}
+pub fn manual_clone_copy(xs: &[Sneaky]) -> usize {
+    xs.iter().cloned().collect::<HashSet<_>>().len()
+}
+
+pub fn external_key(xs: &[std::num::NonZeroU32]) -> usize {
+    xs.iter().copied().collect::<HashSet<_>>().len()
+}
+
+pub fn nested_enumerate_leak(xs: &[char]) -> usize {
+    let set: HashSet<char> = xs.iter().copied().collect();
+    set.iter().enumerate().map(|(i, c)| (*c as u32) + i as u32).collect::<HashSet<_>>().len()
+}
+
+pub fn nested_impure_probe(xs: &[char]) -> usize {
+    let set: HashSet<char> = xs.iter().copied().collect();
+    set.iter().filter(|c| {
+        let first_two: Vec<char> = set.iter().copied().take(2).collect();
+        first_two.contains(c)
+    }).copied().collect::<HashSet<_>>().len()
+}
 """, Path(temporary))
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertEqual(functions["ordered_keys"]["todo"], "hash iteration order")
             self.assertEqual(functions["ordered_difference"]["todo"], "hash iteration order")
             self.assertEqual(functions["manual"]["todo"], "hash container key")
+            self.assertIsNotNone(functions["custom_hasher"]["todo"])
+            self.assertEqual(
+                functions["manual_clone_copy"]["todo"],
+                "clone of a type with a handwritten Clone impl",
+            )
+            self.assertEqual(functions["external_key"]["todo"], "hash container key")
+            self.assertEqual(functions["nested_enumerate_leak"]["todo"], "hash iteration order")
+            self.assertEqual(functions["nested_impure_probe"]["todo"], "hash iteration order")
