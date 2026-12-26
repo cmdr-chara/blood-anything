@@ -2157,7 +2157,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .skip_normalization();
             let generics = self.tcx.generics_of(key.id);
             for &(owner, index) in &function.traits {
-                if owner != imp_trait {
+                if owner != imp_trait || owner.is_local() {
                     continue;
                 }
                 let actual = generics
