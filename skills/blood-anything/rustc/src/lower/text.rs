@@ -504,6 +504,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&setup)))
     }
 
+    fn text_before_pattern(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        pattern: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let input = self.expr(receiver)?;
+        // Evaluating the pattern can rebind a Rust &str. Blood would then
+        // read the replacement through the first argument's view.
+        let simple = |e: &Expr<'_>| matches!(e.kind, E::Lit(_) | E::Path(_));
+        if simple(pattern) || matches!(pattern.kind, E::Array(items) if items.iter().all(simple)) {
+            return Ok(input);
+        }
+        Ok(format!("({input})[0..].clone()"))
+    }
+
     fn search_text(
         &mut self,
         method: &str,
@@ -537,14 +552,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => {}
             }
         }
-        let mut input = self.expr(receiver)?;
-        // Evaluating the pattern can rebind a Rust &str. Blood would then
-        // read the replacement through the first argument's view.
-        let simple = |e: &Expr<'_>| matches!(e.kind, E::Lit(_) | E::Path(_));
-        if !simple(pattern) && !matches!(pattern.kind, E::Array(items) if items.iter().all(simple))
-        {
-            input = format!("({input})[0..].clone()");
-        }
+        let input = self.text_before_pattern(receiver, pattern)?;
         if set {
             let set = self.char_set_expr(pattern);
             let helper = match method {
@@ -626,7 +634,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && let Some(by) = self.text_pattern(pat)?
                 {
                     self.helper("baSplitOnce");
-                    return Ok(Some(format!("baSplitOnce({}, {by})", self.expr(receiver)?)));
+                    let input = self.text_before_pattern(receiver, pat)?;
+                    return Ok(Some(format!("baSplitOnce({input}, {by})")));
                 }
                 let last = if method == "rsplit_once" {
                     "true"
