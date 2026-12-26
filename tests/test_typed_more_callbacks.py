@@ -161,6 +161,43 @@ pub fn refs(xs: &[&u32]) -> usize { xs.chunks(1).map(<[&u32]>::to_vec).count() }
         for name in ["custom", "refs"]:
             self.assertEqual(items[name]["todo"], "unsupported slice clone callback", name)
 
+    def test_find_map(self):
+        report = self.translate(r"""
+fn first_odd(x: &u32) -> Option<u32> {
+    if x % 2 == 1 { Some(*x) } else { None }
+}
+pub fn first(n: u32) -> u32 {
+    let mut seen = 0;
+    let xs = [0, n % 8, 3, 9];
+    let value = xs.iter().take((n % 5) as usize)
+        .map(|x| { seen += 1; x }).find_map(first_odd);
+    seen * 17 + value.unwrap_or(15)
+}
+pub fn anchor(n: u32) -> u32 {
+    let mut calls = 0;
+    let xs = [None, Some(4), Some(9)];
+    let value = (0..(n % 4) as usize).find_map(|i| { calls += 1; xs[i] });
+    calls * 17 + value.unwrap_or(15)
+}
+""", "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 80)
+
+    def test_reject_find_map(self):
+        report = self.translate(r"""
+fn alias(x: &u32) -> Option<&u32> { Some(x) }
+pub fn escape(xs: &[u32]) -> Option<&u32> { xs.iter().find_map(alias) }
+fn value(x: &u32) -> Option<u32> { Some(*x) }
+pub fn effect(xs: &[u32]) -> u32 {
+    let mut calls = 0;
+    let x = xs.iter().find_map({ calls += 1; value });
+    x.unwrap_or(0) + calls
+}
+""")
+        items = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(items["escape"]["todo"], "find_map item")
+        self.assertEqual(items["effect"]["todo"], "iterator callback is not a closure")
+
     def test_named_filter_map(self):
         report = self.translate(r"""
 struct Category { value: u32 }
@@ -405,6 +442,7 @@ pub fn dynamic(xs: &[Result<u32, u32>], f: fn(&Result<u32, u32>) -> bool) -> boo
             (root / "text/src/lib.rs").write_text(r"""
 pub fn trim(s: &str) -> &str { s.trim_matches(|c: char| c <= ' ') }
 pub fn is_space(c: char) -> bool { c == ' ' || c == '\t' }
+pub fn mark(c: char) -> Option<u32> { if c == ';' { Some(5) } else { None } }
 pub fn bad(s: &str) -> bool { std::env::var(s).is_ok() }
 pub fn bump(n: &mut u32) { *n += 1; }
 """)
@@ -415,6 +453,7 @@ pub fn run(n: u32) -> u32 {
     let s = if n == 0 { "a ; \t;猫" } else { "\u{1c}b; \u{a0};" };
     let xs: Vec<&str> = { calls += 1; s }.split(';').map(strip).collect();
     let mut out = calls + 2 * s.chars().take(n as usize).any(util::is_space) as u32;
+    out += s.chars().take(n as usize).find_map(util::mark).unwrap_or(0);
     for x in xs { out = out * 13 + x.len() as u32; }
     out
 }
@@ -441,6 +480,7 @@ fn main() {
             self.assertIsNone(items["ba_app.run"]["todo"])
             self.assertIn("ba_text.trim", items["ba_app.run"]["calls"])
             self.assertIn("ba_text.is_space", items["ba_app.run"]["calls"])
+            self.assertIn("ba_text.mark", items["ba_app.run"]["calls"])
             for name in ["ba_app.mutable", "ba_app.unavailable"]:
                 self.assertTrue(items[name]["todo"], name)
             (port / "linked_test.blood").write_text(oracle)

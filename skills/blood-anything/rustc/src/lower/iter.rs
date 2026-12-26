@@ -2962,6 +2962,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ),
                 )
             }
+            ("find_map", [f]) => {
+                let found = self.check.expr_ty(e);
+                if !self.plain_copy_data(found) || self.program.types.borrowed(found) {
+                    return Err("find_map item".into());
+                }
+                // Test the stored option: invoking the mapper a second time
+                // could repeat its effects or return a different value.
+                let mapped = self.iterator_callback(f, &[&item], &mut captures)?;
+                (
+                    ".None".into(),
+                    format!("{acc} = {mapped}\nif {acc}.is_some() {{ break }}"),
+                )
+            }
             ("find", [f]) => {
                 let found = self.check.expr_ty(e);
                 let snapshot = self.program.types.snapshot_output(found);
