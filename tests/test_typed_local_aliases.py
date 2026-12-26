@@ -121,6 +121,38 @@ pub fn unstable(i: usize) -> u32 {
         self.assertIsNone(todos["levels"])
         self.assertEqual(todos["unstable"], "borrowed place alias")
 
+    def test_shared_field_of_mutable_owner(self):
+        todos = self.verify("""
+use std::cell::Cell;
+pub struct Room { _occupied: Cell<bool>, level: u32 }
+pub struct Floor { room: Room, score: u32 }
+fn update(f: &mut Floor) {
+    let r = &f.room;
+    f.score += r.level;
+    f.score *= r.level;
+    f.room.level += 2;
+}
+pub fn probe(x: u32) -> u32 {
+    let mut floor = Floor {
+        room: Room { _occupied: Cell::new(false), level: x % 50 },
+        score: 3,
+    };
+    let first = &floor.room;
+    floor.score += first.level;
+    update(&mut floor);
+    floor.score + floor.room.level
+}
+pub fn temporary(x: u32) -> u32 {
+    let r = &Floor {
+        room: Room { _occupied: Cell::new(false), level: x },
+        score: 0,
+    }.room;
+    r.level
+}
+""")
+        self.assertIsNone(todos["update"])
+        self.assertEqual(todos["temporary"], "borrowed place alias")
+
     def test_overlapping_field_borrows_fail_before_emission(self):
         self.source.write_text("""
 struct Stats { sum: u32 }
