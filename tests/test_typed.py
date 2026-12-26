@@ -325,7 +325,7 @@ pub fn custom(q: &mut BinaryHeap<std::cmp::Reverse<u32>>) { q.pop(); }
         report, items = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertCountEqual(report["verified_symbols"], ["priorities"], items)
         self.assertEqual(report["verified_samples"], 32)
-        self.assertTrue(items["custom"]["todo"])
+        self.assertIsNone(items["custom"]["todo"])
 
     def test_local_compound_assignment_order(self):
         source = self.root / "compound.rs"

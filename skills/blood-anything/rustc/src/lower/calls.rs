@@ -4987,7 +4987,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if args.is_empty()
                 && tcx.crate_name(id.krate).as_str() == "alloc"
                 && tcx.trait_of_assoc(id).is_none()
-                && self.integer_heap(self.check.expr_ty(e))
+                && self.structural_heap(self.check.expr_ty(e))
             {
                 return Ok(format!("{} {{ data: [] }}", self.ty(self.check.expr_ty(e))?));
             }
@@ -5748,15 +5748,161 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     // The external type emitted for alloc's BinaryHeap retains its data
-    // vector. Integer ordering has no callbacks and equal keys are identical.
-    fn integer_heap(&self, ty: Ty<'tcx>) -> bool {
+    // vector. Admit only ordering built from rustc's structural primitive,
+    // tuple, and Reverse implementations: no user comparator or effect can
+    // be hidden inside the heap ordering.
+    fn structural_heap_order(&self, ty: Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char => !wide_int(ty),
+            ty::Tuple(fields) => fields.iter().all(|field| self.structural_heap_order(field)),
+            ty::Adt(def, args) => {
+                matches!(self.tcx.def_path_str(def.did()).as_str(), "core::cmp::Reverse" | "std::cmp::Reverse")
+                    && args.len() == 1
+                    && self.structural_heap_order(args.type_at(0))
+            }
+            _ => false,
+        }
+    }
+
+    fn structural_heap(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Adt(def, args)
             if !def.did().is_local()
                 && self.tcx.crate_name(def.did().krate).as_str() == "alloc"
                 && self.tcx.def_path_str(def.did()) == "std::collections::BinaryHeap"
                 && self.program.types.global_allocator(args)
-                && args.type_at(0).is_integral()
-                && !wide_int(args.type_at(0)))
+                && self.structural_heap_order(args.type_at(0)))
+    }
+
+    fn heap_reverse_element<'a>(&self, ty: Ty<'a>) -> Option<Ty<'a>> {
+        if let ty::Adt(def, args) = ty.kind()
+            && matches!(self.tcx.def_path_str(def.did()).as_str(), "core::cmp::Reverse" | "std::cmp::Reverse")
+            && args.len() == 1
+        {
+            Some(args.type_at(0))
+        } else {
+            None
+        }
+    }
+
+    fn heap_order_access(&self, base: &str, ty: Ty<'tcx>, inverted: bool) -> (String, Ty<'tcx>, bool) {
+        let mut base = base.to_owned();
+        let mut ty = ty;
+        let mut inverted = inverted;
+        while let Some(inner) = self.heap_reverse_element(ty) {
+            base = format!("({base}).field0");
+            ty = inner;
+            inverted = !inverted;
+        }
+        (base, ty, inverted)
+    }
+
+    fn heap_tuple_access(&self, base: &str, index: usize, len: usize) -> String {
+        if len == 1 {
+            format!("({base}).field0")
+        } else {
+            format!("({base}).{index}")
+        }
+    }
+
+    fn heap_eq(&self, left: &str, ty: Ty<'tcx>, right: &str, inverted: bool) -> Option<String> {
+        let original = ty;
+        let (left, ty, inverted) = self.heap_order_access(left, original, inverted);
+        let (right, _, _) = self.heap_order_access(right, original, inverted);
+        match ty.kind() {
+            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char if !wide_int(ty) => {
+                Some(format!("{left} == {right}"))
+            }
+            ty::Tuple(fields) => {
+                let mut tests = Vec::new();
+                for (index, field) in fields.iter().enumerate() {
+                    tests.push(self.heap_eq(
+                        &self.heap_tuple_access(&left, index, fields.len()),
+                        field,
+                        &self.heap_tuple_access(&right, index, fields.len()),
+                        inverted,
+                    )?);
+                }
+                Some(if tests.is_empty() { "true".into() } else { tests.join(" && ") })
+            }
+            _ => None,
+        }
+    }
+
+    fn heap_gt(&self, left: &str, ty: Ty<'tcx>, right: &str, inverted: bool) -> Option<String> {
+        let original = ty;
+        let (left, ty, inverted) = self.heap_order_access(left, original, inverted);
+        let (right, _, _) = self.heap_order_access(right, original, inverted);
+        match ty.kind() {
+            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char if !wide_int(ty) => {
+                Some(format!("{left} {} {right}", if inverted { "<" } else { ">" }))
+            }
+            ty::Tuple(fields) => {
+                let mut choices = Vec::new();
+                for (index, field) in fields.iter().enumerate() {
+                    let mut prefix = Vec::new();
+                    for prior in 0..index {
+                        prefix.push(self.heap_eq(
+                            &self.heap_tuple_access(&left, prior, fields.len()),
+                            fields[prior],
+                            &self.heap_tuple_access(&right, prior, fields.len()),
+                            inverted,
+                        )?);
+                    }
+                    prefix.push(self.heap_gt(
+                        &self.heap_tuple_access(&left, index, fields.len()),
+                        field,
+                        &self.heap_tuple_access(&right, index, fields.len()),
+                        inverted,
+                    )?);
+                    choices.push(format!("({})", prefix.join(" && ")));
+                }
+                Some(if choices.is_empty() { "false".into() } else { choices.join(" || ") })
+            }
+            _ => None,
+        }
+    }
+
+    fn heap_ge(&self, left: &str, ty: Ty<'tcx>, right: &str) -> Option<String> {
+        let greater = self.heap_gt(left, ty, right, false)?;
+        let equal = self.heap_eq(left, ty, right, false)?;
+        Some(format!("(({greater}) || ({equal}))"))
+    }
+
+    // The admitted heap ordering is built only from Rust Copy leaves. Rebuild
+    // a movable comparison shadow before moving the element into the backing
+    // vector; this is a leaf-wise copy, not a user Clone implementation.
+    fn heap_copy(&self, value: &str, ty: Ty<'tcx>) -> Option<String> {
+        match ty.kind() {
+            ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char if !wide_int(ty) => {
+                Some(value.to_owned())
+            }
+            ty::Tuple(fields) => {
+                if fields.len() == 1 {
+                    let copied = self.heap_copy(
+                        &self.heap_tuple_access(value, 0, 1),
+                        fields[0],
+                    )?;
+                    return Some(format!(
+                        "BaTuple1<{}> {{ field0: {copied} }}",
+                        self.ty(fields[0]).ok()?
+                    ));
+                }
+                let mut parts = Vec::new();
+                for (index, field) in fields.iter().enumerate() {
+                    parts.push(self.heap_copy(
+                        &self.heap_tuple_access(value, index, fields.len()),
+                        field,
+                    )?);
+                }
+                Some(format!("({})", parts.join(", ")))
+            }
+            ty::Adt(..) if self.heap_reverse_element(ty).is_some() => {
+                let inner = self.heap_reverse_element(ty)?;
+                let copied = self.heap_copy(&format!("({value}).field0"), inner)?;
+                Some(format!("{} {{ field0: {copied} }}", self.ty(ty).ok()?))
+            }
+            _ => None,
+        }
     }
 
     fn heap_method(
@@ -5771,6 +5917,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("heap requires a stable place".into());
         };
         let data = format!("{place}.data");
+        let heap_ty = self.check.expr_ty(receiver).peel_refs();
+        let ty::Adt(_, heap_args) = heap_ty.kind() else {
+            return Err("heap element".into());
+        };
+        let element = heap_args.type_at(0);
         let n = e.hir_id.local_id.as_u32();
         let at = self.unique_local(format!("baHeapAt{n}"));
         match (name, args) {
@@ -5786,11 +5937,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let parent = self.unique_local(format!("baHeapParent{n}"));
                 let ty = self.ty(self.check.expr_ty_adjusted(item))?;
                 lines.push(format!("let {value}: {ty} = {}", self.expr(item)?));
+                let shadow = self.unique_local(format!("baHeapShadow{n}"));
+                let copied = self
+                    .heap_copy(&value, element)
+                    .ok_or("heap ordering")?;
+                lines.push(format!("let {shadow}: {ty} = {copied}"));
                 lines.push(format!("let {at} = {data}.len()"));
                 lines.push(format!("{data}.push({value})"));
                 let sift = block(&[
                     format!("let {parent} = ({at} - 1u64) / 2u64"),
-                    format!("if {data}[{parent}] >= {value} {{ break }}"),
+                    format!("if {} {{ break }}", self.heap_ge(&format!("{data}[{parent}]"), element, &shadow).ok_or("heap ordering")?),
                     format!("{data}.swap({parent}, {at})"),
                     format!("{at} = {parent}"),
                 ]);
@@ -5803,8 +5959,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let len = self.unique_local(format!("baHeapRemaining{n}"));
                 let sift = block(&[
                     format!("let {child} = {at} * 2u64 + 1u64"),
-                    format!("if {child} + 1u64 < {len} && {data}[{child}] <= {data}[{child} + 1u64] {{ {child} += 1u64 }}"),
-                    format!("if {data}[{at}] >= {data}[{child}] {{ break }}"),
+                    format!(
+                        "if {child} + 1u64 < {len} && {} {{ {child} += 1u64 }}",
+                        self.heap_ge(
+                            &format!("{data}[{child} + 1u64]"),
+                            element,
+                            &format!("{data}[{child}]"),
+                        )
+                        .ok_or("heap ordering")?
+                    ),
+                    format!(
+                        "if {} {{ break }}",
+                        self.heap_ge(
+                            &format!("{data}[{at}]"),
+                            element,
+                            &format!("{data}[{child}]"),
+                        )
+                        .ok_or("heap ordering")?
+                    ),
                     format!("{data}.swap({at}, {child})"),
                     format!("{at} = {child}"),
                 ]);
@@ -10387,7 +10559,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
-            && self.integer_heap(ty)
+            && self.structural_heap(ty)
         {
             return self.heap_method(e, receiver, name, args);
         }

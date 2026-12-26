@@ -1591,7 +1591,7 @@ impl<'tcx> Types<'tcx> {
             .ok_or_else(|| format!("unsupported item {}", self.tcx.def_path_str(id)))
     }
 
-    fn external_name(&self, id: DefId) -> String {
+    pub(crate) fn external_name(&self, id: DefId) -> String {
         let path = self.tcx.def_path_str(id);
         let mut name = String::from("Ext_");
         for c in path.chars() {

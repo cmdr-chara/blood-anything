@@ -6285,6 +6285,21 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     .ok_or("pattern constructor")?;
                 let parent = self.tcx.parent(id);
                 let variant = self.tcx.item_name(parent);
+                if !parent.is_local() && self.tcx.def_kind(parent) != hir::def::DefKind::Variant {
+                    let fields_len = self.tcx.adt_def(parent).non_enum_variant().fields.len();
+                    if dots.as_opt_usize().is_some() || parts.len() != fields_len {
+                        return Err("tuple struct pattern arity".into());
+                    }
+                    let mut fields = Vec::new();
+                    for (index, part) in parts.iter().enumerate() {
+                        fields.push(format!("field{index}: {}", self.pattern(part)?));
+                    }
+                    return Ok(format!(
+                        "{} {{ {} }}",
+                        self.program.types.external_name(parent),
+                        fields.join(", ")
+                    ));
+                }
                 if !parent.is_local()
                     && let [inner] = parts
                 {
