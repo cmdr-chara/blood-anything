@@ -1301,6 +1301,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             mir::Rvalue::UnaryOp(mir::UnOp::PtrMetadata, operand) => {
                 // Slice/str metadata is exactly the length in Blood.
                 let operand = self.eval_operand(operand, env)?;
+                if Self::shape_has_box_address(&operand.shape) {
+                    return Err("mir observable box address metadata".into());
+                }
                 return Ok(MirValue {
                     text: format!("{}.len()", operand.text),
                     ty: self.tcx().types.usize,
