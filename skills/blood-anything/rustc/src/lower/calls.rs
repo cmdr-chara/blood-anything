@@ -4514,6 +4514,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     fn unwrap_snapshot_option(&self, value: Ty<'tcx>, receiver: &str) -> Code {
+        if crate::types::shared_str(value) {
+            return self.unwrap_option(value, receiver);
+        }
         let value = match value.kind() {
             ty::Ref(_, inner, hir::Mutability::Not)
                 if self.program.types.cloneable_data(*inner) =>
@@ -4531,6 +4534,13 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn unwrap_option(&self, value: Ty<'tcx>, receiver: &str) -> Code {
+        if crate::types::shared_str(value) {
+            // Rust copies Option<&str>. Keep the original readable and
+            // detach the text before the match binding goes out of scope.
+            return Ok(format!(
+                "(match {receiver} {{ .Some(baValue) => baValue.clone(), .None => {{ assert false }} }})"
+            ));
+        }
         // A shared borrow of a scalar cannot observe writes, so copy the value.
         let value = match value.kind() {
             ty::Ref(_, inner, hir::Mutability::Not) if scalar_default(*inner).is_some() => *inner,
