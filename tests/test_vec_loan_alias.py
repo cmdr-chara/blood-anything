@@ -380,6 +380,64 @@ test "last element remains mutable after append" {
             cwd=self.port, check=True,
         )
 
+    def test_slice_end_matches_and_rhs_before_field_lookup(self):
+        self.source.write_text("""
+pub struct Entry { span: std::ops::Range<usize>, children: Vec<u32> }
+
+pub fn update(x: u64) -> u64 {
+    let mut items = vec![Entry { span: 1..3, children: Vec::new() }];
+    items.last_mut().expect("item").span.end = {
+        items.push(Entry { span: 2..4, children: Vec::new() });
+        x as usize
+    };
+    items.first_mut().unwrap().span.start = 7;
+    (items[0].span.start ^ items[0].span.end ^ items[1].span.end) as u64
+}
+
+pub fn guarded(x: u32) -> u32 {
+    let mut out: Vec<Entry> = Vec::new();
+    let mut checks = 0;
+    for n in [x, 1, 2, 4] {
+        match out.last_mut() {
+            Some(entry) if { checks += 1; n % 2 == 0 } => entry.children.push(n),
+            _ => out.push(Entry { span: 1..2, children: vec![n] }),
+        }
+    }
+    out[0].children[0] ^ out[1].children[2] ^ out.len() as u32 ^ checks
+}
+
+pub fn attach(x: u32) -> u32 {
+    let mut root = 0;
+    let mut nodes: Vec<Entry> = Vec::new();
+    for n in [x, 17] {
+        match nodes.first_mut() {
+            Some(parent) => parent.children.push(n),
+            None => root = n,
+        }
+        nodes.push(Entry { span: 0..1, children: Vec::new() });
+    }
+    root ^ nodes[0].children[0]
+}
+
+pub fn effectful(items: &mut Vec<Entry>, counter: &mut u32) {
+    items.last_mut().expect({ *counter += 1; "item" }).span.end = 3;
+}
+
+pub fn escaping(items: &mut Vec<Entry>) -> Option<&mut Entry> {
+    match items.first_mut() {
+        Some(first) => Some(first),
+        None => None,
+    }
+}
+""")
+        subprocess.run([*CLI, self.source, self.port, "--verify", "--edges", "--count", "128"], check=True)
+        report = json.loads((self.port / "translation.json").read_text())
+        self.assertCountEqual(report["verified_symbols"], ["update", "guarded", "attach"])
+        self.assertEqual(report["verified_samples"], 384)
+        todos = {f["name"]: f["todo"] for f in report["functions"]}
+        for name in ("effectful", "escaping"):
+            self.assertIsNotNone(todos[name], name)
+
     def test_rust_rejects_overlapping_owner_access(self):
         for access, code in (
             ("let other = v.obj_mut(1); other.value += 2;", "E0499"),

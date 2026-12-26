@@ -4999,6 +4999,93 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         )))
     }
 
+    // These owners have stable, directly indexable storage. Check the
+    // unadjusted type too, so a user DerefMut cannot be skipped.
+    fn mutable_slice_end(
+        &mut self,
+        lookup: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(String, String)>, String> {
+        let E::MethodCall(_, owner, [], _) = lookup.kind else {
+            return Ok(None);
+        };
+        let Some(id) = self.check.type_dependent_def_id(lookup.hir_id) else {
+            return Ok(None);
+        };
+        if !self.inherent_slice_method(id, &["first_mut", "last_mut"])
+            || !self.local_field_place(owner)
+        {
+            return Ok(None);
+        }
+        let ty = self.check.expr_ty(owner).peel_refs();
+        if !matches!(ty.kind(), ty::Slice(_) | ty::Array(..))
+            && !ty.ty_adt_def().is_some_and(|def| {
+                self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+            })
+        {
+            return Err("mutable slice receiver".into());
+        }
+        let mut setup = Vec::new();
+        let Some(base) = self.exclusive_place(owner, &mut setup)? else {
+            return Ok(None);
+        };
+        if !setup.is_empty() {
+            return Err("computed mutable slice owner".into());
+        }
+        let target = if self.tcx.item_name(id).as_str() == "last_mut" {
+            format!("{base}[{base}.len() - 1]")
+        } else {
+            format!("{base}[0]")
+        };
+        Ok(Some((base, target)))
+    }
+
+    // A unit match can use the indexed element directly. The guard runs
+    // only for a present element and a failing guard selects the fallback.
+    fn slice_end_match(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        arms: &'tcx [hir::Arm<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let [some, fallback] = arms else {
+            return Ok(None);
+        };
+        let Some((base, target)) = self.mutable_slice_end(head)? else {
+            return Ok(None);
+        };
+        let Some(key) = self.some_binding(some.pat) else {
+            return Ok(None);
+        };
+        if fallback.guard.is_some() {
+            return Ok(None);
+        }
+        match fallback.pat.kind {
+            PatKind::Wild => {}
+            PatKind::Expr(p) if some.guard.is_none()
+                && let PatExprKind::Path(ref path) = p.kind
+                && let Res::Def(DefKind::Ctor(..), ctor) = self.check.qpath_res(path, p.hir_id)
+                && self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionNone) => {}
+            _ => return Ok(None),
+        }
+        let mut scan = PayloadUses::new(self, key);
+        if let Some(guard) = some.guard {
+            intravisit::Visitor::visit_expr(&mut scan, guard);
+        }
+        intravisit::Visitor::visit_expr(&mut scan, some.body);
+        if scan.violation {
+            return Err("mutable match binding escape".into());
+        }
+        self.bindings.insert(key, target);
+        let guard = some.guard.map(|g| self.expr(g)).transpose();
+        let yes = self.expr(some.body);
+        self.bindings.remove(&key);
+        let mut condition = format!("{base}.len() > 0");
+        if let Some(test) = guard? {
+            condition = format!("(if {condition} {{ {test} }} else {{ false }})");
+        }
+        let no = self.expr(fallback.body)?;
+        Ok(Some(format!("if {condition} {{ {} }} else {{ {no} }}", yes?)))
+    }
+
     fn mutable_loan_match(
         &mut self,
         head: &'tcx Expr<'tcx>,
@@ -7197,6 +7284,28 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             || (op != "=" && !ty.is_numeric())
         {
             return Ok(None);
+        }
+        // A literal expect message is effect-free. Capture the RHS before
+        // checking the length, since the RHS can resize the same vector.
+        if op == "="
+            && let E::MethodCall(_, lookup, args, _) = base.kind
+            && let Some(id) = self.check.type_dependent_def_id(base.hir_id)
+            && self.is_option_method(id)
+            && matches!((self.tcx.item_name(id).as_str(), args),
+                ("unwrap", []) | ("expect", [Expr { kind: E::Lit(_), .. }]))
+            && let Some((owner, target)) = self.mutable_slice_end(lookup)?
+        {
+            let rhs = self.unique_local(format!("baAssigned{}", place.hir_id.local_id.as_u32()));
+            let mut lines = vec![
+                format!("let {rhs}: {} = {}", self.ty(ty)?, self.value(value)?),
+                format!("assert {owner}.len() > 0"),
+            ];
+            self.loan_receivers.insert(base.hir_id, target);
+            let lhs = self.expr(place);
+            self.loan_receivers.remove(&base.hir_id);
+            lines.push(format!("{} = {rhs}", lhs?));
+            lines.extend(self.assignment_writebacks(place));
+            return Ok(Some(block(&lines)));
         }
         let Some((name, extraction, writeback, direct)) = self.mutable_loan_receiver(base, &[])?
         else {
@@ -11576,6 +11685,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 self.map_err_block(head, receiver, conversion)
             }
             E::Match(head, arms, MatchSource::Normal) => {
+                if self.check.expr_ty(e).is_unit()
+                    && let Some(code) = self.slice_end_match(head, arms)?
+                {
+                    return Ok(code);
+                }
                 if arms.is_empty() {
                     return Err("match without arms".into());
                 }
@@ -12338,6 +12452,24 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                 ("core", "get_mut" | "first_mut" | "last_mut") => self.element_writes(place),
                 _ => false,
             };
+        }
+        // Vec::push consumes the new value and leaves no outstanding loan.
+        // Record the call itself as the store, just as for a Vec payload.
+        if let E::Field(..) = place.kind
+            && self.check.expr_ty_adjusted(path).peel_refs() == self.check.expr_ty(path).peel_refs()
+            && self.check.expr_ty(place).ty_adt_def().is_some_and(|def| {
+                self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+            })
+            && let Some((_, hir::Node::Expr(call))) = parents.peek().copied()
+            && let E::MethodCall(_, recv, [_], _) = call.kind
+            && recv.hir_id == place.hir_id
+            && let Some(method) = self.check.type_dependent_def_id(call.hir_id)
+            && self.tcx.trait_of_assoc(method).is_none()
+            && self.tcx.crate_name(method.krate).as_str() == "alloc"
+            && self.tcx.item_name(method).as_str() == "push"
+        {
+            self.writes.push(call.hir_id);
+            return true;
         }
         if let E::Field(..) = place.kind
             && self.check.expr_ty_adjusted(path).peel_refs() == self.check.expr_ty(path).peel_refs()
