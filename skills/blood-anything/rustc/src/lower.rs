@@ -8046,7 +8046,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     .cloned()
                     .unwrap_or_else(|| self.local_name(id));
                 if self.own_text_views && self.text_view_local(id) {
-                    Ok(format!("({name}).to_owned()"))
+                    Ok(format!("({name}).clone()"))
                 } else {
                     Ok(name)
                 }
@@ -9571,10 +9571,33 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 if let E::Let(local) = cond.kind
                     && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() =>
             {
+                let parsed_ok = match local.pat.kind {
+                    PatKind::TupleStruct(ref path, ..) => self
+                        .check
+                        .qpath_res(path, local.pat.hir_id)
+                        .opt_def_id()
+                        .is_some_and(|ctor| {
+                            self.tcx
+                                .is_lang_item(self.tcx.parent(ctor), crate::LangItem::ResultOk)
+                        }),
+                    _ => false,
+                };
                 let subject = if let Some(subject) =
                     self.integer_try_from_unobserved(local.init, local.pat)?
                 {
                     subject
+                } else if parsed_ok && let Some(parsed) = self.parse_number(local.init)? {
+                    let ok_ty = result_parts(self.tcx, self.check.expr_ty(local.init))
+                        .map(|pair| pair.0)
+                        .ok_or("parse Result shape")?;
+                    let ok = self.ty(ok_ty)?;
+                    let payload = self.unique_local(format!(
+                        "baParseOk{}",
+                        local.init.hir_id.local_id.as_u32()
+                    ));
+                    format!(
+                        "match {parsed} {{ .Some({payload}) => std.Result<{ok}, ()>.Ok({payload}), .None => std.Result<{ok}, ()>.Err(()) }}"
+                    )
                 } else {
                     self.capture_result(local.init)?
                 };
