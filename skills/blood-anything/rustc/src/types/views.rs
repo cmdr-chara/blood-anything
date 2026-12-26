@@ -2,6 +2,8 @@
 //! Types::names, so owned types, constructors, returns and snapshots still
 //! require the complete Rust representation.
 
+mod rc_cell;
+
 use super::{Code, Types, ident, type_param_name};
 use crate::LangItem;
 use hir::def_id::DefId;
@@ -393,7 +395,10 @@ impl<'tcx> Types<'tcx> {
     pub fn cell_read(
         &self,
         body: &'tcx hir::Body<'tcx>,
-    ) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>, Symbol)> {
+    ) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>, Option<Symbol>)> {
+        if let Some(read) = self.rc_cell_read(body) {
+            return Some((read.field, read.receiver, None));
+        }
         let (binding, tail) = getter_tail(body)?;
         let check = self.tcx.typeck_body(body.id());
         let mut read = match tail.kind {
@@ -469,7 +474,7 @@ impl<'tcx> Types<'tcx> {
         {
             return None;
         }
-        Some((read.hir_id, receiver, cell.name))
+        Some((read.hir_id, receiver, Some(cell.name)))
     }
 
     fn rc_target(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
@@ -564,6 +569,15 @@ impl<'tcx> Types<'tcx> {
         let ty::Ref(_, inner, _) = *ty.kind() else {
             return self.signature_type(ty);
         };
+        if let Some(read) = self.rc_cell_read(body) {
+            let original = self.tcx.typeck_body(body.id()).expr_ty(read.receiver);
+            if self.tcx.erase_and_anonymize_regions(original)
+                != self.tcx.erase_and_anonymize_regions(ty)
+            {
+                return Err("specialized Rc cell snapshot".into());
+            }
+            return Ok(read.input);
+        }
         // Erase only a shared Rc input. The handle stays in Rust, and every
         // use must project the pointee without observing the allocation.
         let rc = self.rc_target(inner);
