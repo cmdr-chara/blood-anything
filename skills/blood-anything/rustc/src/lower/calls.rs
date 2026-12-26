@@ -2068,13 +2068,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         )))
     }
 
-    fn array_view_key(&self, key: Key<'tcx>, args: &[&'tcx Expr<'tcx>]) -> Key<'tcx> {
-        // A private variant can only be generated alongside a local body.
-        if !key.id.is_local() {
-            return key;
-        }
-        let mut array_views = key.array_views;
-        for (index, &arg) in args.iter().take(64).enumerate() {
+    fn array_view_key(
+        &self,
+        mut key: Key<'tcx>,
+        args: &[&'tcx Expr<'tcx>],
+        instantiation: Option<ty::GenericArgsRef<'tcx>>,
+    ) -> Result<Key<'tcx>, String> {
+        for (index, &arg) in args.iter().enumerate() {
             if !matches!(
                 self.check.expr_ty_adjusted(arg).kind(),
                 ty::Ref(_, array, hir::Mutability::Mut)
@@ -2082,19 +2082,42 @@ impl<'tcx> Lower<'_, 'tcx> {
             ) {
                 continue;
             }
-            let converted = matches!(self.mutable_array_conversion(arg), Ok(Some(_)));
-            let forwarded = self.key.array_views != 0
-                && self.origin(arg).is_some_and(|origin| self.key.array_view(origin));
-            if (converted || forwarded)
-                && let Ok(signature) = normalized_signature(self.tcx, key)
-                && let Some(input) = signature.inputs().get(index)
-                && matches!(input.kind(), ty::Ref(_, array, hir::Mutability::Mut)
-                    if matches!(array.kind(), ty::Array(..)))
+            if self.array_view_root(arg)?.is_none()
+                && !matches!(self.mutable_array_conversion(arg), Ok(Some(_)))
             {
-                array_views |= 1u64 << index;
+                continue;
             }
+            if !key.id.is_local() || index >= 64 {
+                return Err("unsupported mutable array view argument".into());
+            }
+            // A generic &mut T needs the concrete body when T is the
+            // entire fixed array. Keep the specialization set finite.
+            let mut signature = normalized_signature(self.tcx, key)?;
+            let input = signature.inputs().get(index).ok_or("array view parameter")?;
+            if key.args.is_none() && matches!(input.peel_refs().kind(), ty::Param(_)) {
+                let types = instantiation.ok_or("missing array view substitution")?;
+                if types.len() != self.tcx.generics_of(key.id).count()
+                    || !types.iter().all(|arg| {
+                        arg.as_region().is_some() || arg.as_type().is_some_and(|ty| {
+                            matches!(ty.kind(), ty::Array(element, len)
+                                if element.is_primitive() && !element.is_str()
+                                && crate::types::array_len(self.tcx, *len).is_some_and(|n| n <= 64))
+                        })
+                    })
+                {
+                    return Err("unsupported array view substitution".into());
+                }
+                key.args = Some(self.tcx.erase_and_anonymize_regions(types));
+                signature = normalized_signature(self.tcx, key)?;
+            }
+            if !matches!(signature.inputs().get(index).map(|ty| ty.kind()),
+                Some(ty::Ref(_, array, hir::Mutability::Mut)) if matches!(array.kind(), ty::Array(..)))
+            {
+                return Err("unsupported mutable array view parameter".into());
+            }
+            key.array_views |= 1u64 << index;
         }
-        Key { array_views, ..key }
+        Ok(key)
     }
 
     pub(super) fn invoke(
@@ -2114,7 +2137,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         instantiation: Option<ty::GenericArgsRef<'tcx>>,
         bound_args: Option<&[&str]>,
     ) -> Code {
-        let key = self.array_view_key(key, args);
+        let key = self.array_view_key(key, args, instantiation)?;
         let Some(function) = self.program.functions.get(&key) else {
             if !key.is_original()
                 && self.program.functions.contains_key(&Key::original(key.id))
@@ -2581,6 +2604,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && let Some(place) = self.mutable_array_try_into_view(arg)?
             {
                 place
+            } else if matches!(self.check.expr_ty_adjusted(arg).kind(), ty::Ref(_, _, hir::Mutability::Not))
+                && let Some(count) = self.array_view_copy_len(arg)?
+            {
+                let place = self.direct_value(arg)?;
+                self.array_view_snapshot(&place, count, arg)
             } else {
                 self.direct_value(arg)?
             };
@@ -4302,6 +4330,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             self.require_storable(self.check.expr_ty(dest))?;
             self.require_storable(self.check.expr_ty(value))?;
+            if let Some(count) = self.array_view_copy_len(dest)? {
+                let suffix = e.hir_id.local_id.as_u32();
+                let new = self.unique_local(format!("baReplacement{suffix}"));
+                let old = self.unique_local(format!("baReplaced{suffix}"));
+                let ty = self.ty(self.check.expr_ty(value))?;
+                let value = self.value(value)?;
+                lines.push(format!("let {new}: {ty} = {value}"));
+                let snapshot = self.array_view_snapshot(&place, count, dest);
+                lines.push(format!("let {old}: {ty} = {snapshot}"));
+                for i in 0..count {
+                    lines.push(format!("{place}[{i}] = {new}[{i}]"));
+                }
+                lines.push(old);
+                return Ok(block(&lines));
+            }
             lines.push(format!(
                 "std.mem.replace(mut {place}, move {})",
                 self.expr(value)?
@@ -4324,6 +4367,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             if lplace == rplace {
                 return Err("swap of the same place".into());
+            }
+            if let Some(count) = self.array_view_copy_len(left)?.or(self.array_view_copy_len(right)?)
+            {
+                lines.push(format!("assert {lplace}.len() == {count}"));
+                lines.push(format!("assert {rplace}.len() == {count}"));
+                for i in 0..count {
+                    let tmp = self.unique_local(format!("baSwap{}_{i}", e.hir_id.local_id.as_u32()));
+                    lines.push(format!("let {tmp} = {lplace}[{i}]"));
+                    lines.push(format!("{lplace}[{i}] = {rplace}[{i}]"));
+                    lines.push(format!("{rplace}[{i}] = {tmp}"));
+                }
+                lines.push("()".into());
+                return Ok(block(&lines));
             }
             let swapped = self.check.expr_ty_adjusted(left).peel_refs();
             if !self.program.types.is_copy(swapped) {

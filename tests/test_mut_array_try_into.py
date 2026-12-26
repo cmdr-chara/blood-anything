@@ -178,6 +178,55 @@ pub fn positive_probe() -> u64 { signed_probe(42, b'.') }
 pub fn zero_probe() -> u64 { signed_probe(0, b'z') }
 '''
 
+FORWARD = r'''
+pub fn set_generic<T>(x: &mut T, value: T) { *x = value; }
+pub fn view_get<T: Copy>(x: &T) -> T { *x }
+
+pub fn set_array(x: &mut [u8; 2]) { set_generic(x, [7, 8]); }
+pub fn convert_set(buf: &mut [u8]) { set_array(buf.try_into().unwrap()) }
+pub fn read_array(x: &mut [u8; 2]) -> [u8; 2] { view_get(x) }
+pub fn convert_read(buf: &mut [u8]) -> [u8; 2] { read_array(buf.try_into().unwrap()) }
+pub fn reborrow_array(x: &mut [u8; 2]) -> [u8; 2] {
+    let prior = *(&mut *x);
+    *{ &mut *x } = [4, 5];
+    prior
+}
+pub fn convert_reborrow(buf: &mut [u8]) -> [u8; 2] {
+    reborrow_array(buf.try_into().unwrap())
+}
+
+pub fn replace_array(x: &mut [u8; 2], n: &mut u8) -> [u8; 2] {
+    std::mem::replace(&mut *x, { *n += 1; [*n, 9] })
+}
+pub fn convert_replace(buf: &mut [u8], n: &mut u8) -> [u8; 2] {
+    replace_array((&mut buf[1..3]).try_into().unwrap(), n)
+}
+pub fn swap_arrays(x: &mut [u8; 2], y: &mut [u8; 2]) { std::mem::swap(x, y); }
+pub fn swap_first(x: &mut [u8], y: &mut [u8; 2]) {
+    swap_arrays(x.try_into().unwrap(), y);
+}
+pub fn swap_second(x: &mut [u8; 2], y: &mut [u8]) {
+    swap_arrays(x, y.try_into().unwrap());
+}
+pub fn swap_both(x: &mut [u8], y: &mut [u8]) {
+    swap_arrays(x.try_into().unwrap(), y.try_into().unwrap());
+}
+pub fn exchange_probe(a: u8, b: u8, c: u8, d: u8) -> u64 {
+    let mut x = [a, b, c, d];
+    let mut y = [a, d];
+    let mut n = 1;
+    let old = convert_replace(&mut x, &mut n);
+    swap_both(&mut x[1..3], &mut y);
+    let read = convert_read(&mut y);
+    convert_set(&mut y);
+    let mut result = 0u64;
+    for v in [old[0], old[1], x[1], x[2], read[0], read[1], y[0], y[1]] {
+        result = (result << 8) | v as u64;
+    }
+    result
+}
+'''
+
 NESTED = r'''
 pub fn set(x: &mut [[u32; 2]; 3], n: &mut usize) {
     *(&mut x[{ *n += 1; *n - 1 }]) = [7, 8];
@@ -240,6 +289,20 @@ fn owned(x: &mut [String; 2]) { *x = [String::new(), String::new()]; }
 pub fn owned_slice(buf: &mut [String]) { owned(buf.try_into().unwrap()) }
 fn borrowed(x: &mut [&u8; 2]) { x[1] = x[0]; }
 pub fn borrowed_slice(buf: &mut [&u8]) { borrowed(buf.try_into().unwrap()) }
+fn swap_owned(x: &mut [String; 2], y: &mut [String; 2]) { std::mem::swap(x, y); }
+pub fn swap_owned_slice(x: &mut [String], y: &mut [String; 2]) {
+    swap_owned(x.try_into().unwrap(), y);
+}
+fn replace_large(x: &mut [u8; 65]) -> [u8; 65] { std::mem::replace(x, [5; 65]) }
+pub fn replace_large_slice(x: &mut [u8]) -> [u8; 65] {
+    replace_large(x.try_into().unwrap())
+}
+fn effectful(x: &mut [u8; 2], n: &mut usize) {
+    *{ *n += 1; x } = [4, 5];
+}
+pub fn effectful_slice(x: &mut [u8], n: &mut usize) {
+    effectful(x.try_into().unwrap(), n);
+}
 '''
 
 
@@ -256,14 +319,14 @@ class MutableArrayTryInto(unittest.TestCase):
     def test_private_variant_writes_through_and_preserves_fixed_signatures(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
-            source = PROBE + SIGNED
+            source = PROBE + SIGNED + FORWARD
             _, verified_report = self.translate(
                 root,
                 source,
                 verify=True,
                 directory="verified",
             )
-            self.assertEqual(verified_report["verified_samples"], 200)
+            self.assertEqual(verified_report["verified_samples"], 220)
             self.assertEqual(verified_report["blocked"], 0)
             port, report = self.translate(root, source + NESTED, directory="port")
             for instance in report["instances"]:
@@ -305,7 +368,16 @@ class MutableArrayTryInto(unittest.TestCase):
             self.assertIn("fill_u8(mut x)", fixed_body)
             self.assertNotIn("fill_u8__baArrayMut0", fixed_body)
             # Private variants are visible only in the file defining them.
+            setter = next(i["name"] for i in report["instances"] if i["rust"] == "set_generic"
+                          and i.get("array_views") == 1 and not i["todo"])
             with (port / "port.blood").open("a") as generated:
+                generated.write(f'''
+test "generic assignment specialized for a whole array" {{
+    let buf: Vec<u8> = [1, 2]
+    {setter}(mut buf, [5u8, 6u8])
+    assert buf[0] == 5 && buf[1] == 6
+}}
+''')
                 generated.write('''
 test "private generic and concrete array views" {
     let buf: Vec<u32> = [1, 2]
@@ -317,6 +389,38 @@ test "private generic and concrete array views" {
 ''')
             (port / "direct.blood").write_text(
                 '''namespace baport
+test "generic read and write through fixed arrays and forwarded views" {
+    let fixed: [u8; 2] = [1, 2]
+    set_generic<[u8; 2]>(mut fixed, move [3u8, 4u8])
+    let read = view_get<[u8; 2]>(fixed)
+    assert read[0] == 3 && read[1] == 4
+    let buf: Vec<u8> = [1, 2]
+    let before = convert_read(mut buf)
+    convert_set(mut buf)
+    assert before[0] == 1 && before[1] == 2
+    assert buf[0] == 7 && buf[1] == 8
+    let prior = convert_reborrow(mut buf)
+    assert prior[0] == 7 && prior[1] == 8
+    assert buf[0] == 4 && buf[1] == 5
+}
+test "replace returns the old array and evaluates its replacement once" {
+    let buf: Vec<u8> = [11, 12, 13, 14]
+    let n = 3u8
+    let old = convert_replace(mut buf, mut n)
+    assert old[0] == 12 && old[1] == 13 && n == 4
+    assert buf[0] == 11 && buf[1] == 4 && buf[2] == 9 && buf[3] == 14
+}
+test "swap writes both arrays with a view in either or both positions" {
+    let a: Vec<u8> = [1, 2]
+    let b: [u8; 2] = [3, 4]
+    swap_first(mut a, mut b)
+    assert a[0] == 3 && a[1] == 4 && b[0] == 1 && b[1] == 2
+    swap_second(mut b, mut a)
+    assert a[0] == 1 && a[1] == 2 && b[0] == 3 && b[1] == 4
+    let c: Vec<u8> = [5, 6]
+    swap_both(mut a, mut c)
+    assert a[0] == 5 && a[1] == 6 && c[0] == 1 && c[1] == 2
+}
 test "nested array assignment evaluates its index once" {
     let x: [[u32; 2]; 3] = [[1,2],[3,4],[5,6]]
     let n = 0u64
@@ -439,7 +543,7 @@ test "zero uses the final offset" {
                 capture_output=True,
                 text=True,
             )
-            self.assertIn("executed=17 passed=17 failed=0 skipped=0 refused=0", positive.stdout + positive.stderr)
+            self.assertIn("executed=21 passed=21 failed=0 skipped=0 refused=0", positive.stdout + positive.stderr)
             (port / "panic_cases.blood").write_text(
                 '''namespace baport
 test "conversion requires the exact remaining length" {
@@ -466,7 +570,7 @@ test "range start cannot exceed its end" {
             output = wrong.stdout + wrong.stderr
             self.assertNotEqual(wrong.returncode, 0)
             self.assertEqual(output.count("blood trap: assertion_failed"), 3, output)
-            self.assertIn("executed=20 passed=17 failed=3 skipped=0 refused=0", output)
+            self.assertIn("executed=24 passed=21 failed=3 skipped=0 refused=0", output)
 
     def test_indirect_and_unproven_conversions_stay_blocked(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -481,6 +585,9 @@ test "range start cannot exceed its end" {
             self.assertIsNotNone(statuses["large_slice"])
             self.assertIsNotNone(statuses["owned_slice"])
             self.assertIsNotNone(statuses["borrowed_slice"])
+            self.assertIsNotNone(statuses["swap_owned_slice"])
+            self.assertIsNotNone(statuses["replace_large_slice"])
+            self.assertIsNotNone(statuses["effectful_slice"])
 
 
 if __name__ == "__main__":

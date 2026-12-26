@@ -8274,21 +8274,58 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         let ty::Ref(_, array, hir::Mutability::Mut) = self.check.expr_ty(reference).kind() else {
             return Ok(None);
         };
+        if !matches!(array.kind(), ty::Array(..)) || self.check.expr_ty(value) != *array {
+            return Ok(None);
+        }
+        let Some(reference) = self.array_view_root(reference)? else {
+            return Ok(None);
+        };
+        let Some(count) = self.array_view_copy_len(reference)? else {
+            return Ok(None);
+        };
+        Ok(Some((reference, *array, count)))
+    }
+
+    // A reborrow still denotes the whole slice. An indexed array or field
+    // has its own fixed type even when its root parameter is a slice.
+    fn array_view_root(
+        &self,
+        mut arg: &'tcx Expr<'tcx>,
+    ) -> Result<Option<&'tcx Expr<'tcx>>, String> {
+        if self.key.array_views == 0 {
+            return Ok(None);
+        }
+        loop {
+            match arg.kind {
+                E::Use(inner, _)
+                | E::DropTemps(inner)
+                | E::AddrOf(hir::BorrowKind::Ref, _, inner)
+                | E::Unary(UnOp::Deref, inner) => arg = inner,
+                E::Block(block, None) if block.stmts.is_empty() => {
+                    arg = block.expr.ok_or("missing array reference")?;
+                }
+                E::Block(..) | E::If(..) | E::Match(..) => {
+                    return Err("computed array view place".into());
+                }
+                E::Path(_) if self.origin(arg).is_some_and(|index| self.key.array_view(index)) => {
+                    return Ok(Some(arg));
+                }
+                _ => return Ok(None),
+            }
+        }
+    }
+
+    fn array_view_copy_len(&self, arg: &'tcx Expr<'tcx>) -> Result<Option<u64>, String> {
+        let ty::Ref(_, array, _) = self.check.expr_ty_adjusted(arg).kind() else {
+            return Ok(None);
+        };
         let ty::Array(element, len) = array.kind() else {
             return Ok(None);
         };
-        if !matches!(reference.kind, E::Path(_)) || self.check.expr_ty(value) != *array {
+        if self.array_view_root(arg)?.is_none() {
             return Ok(None);
         }
-        let Some(origin) = self.origin(reference) else {
-            return Ok(None);
-        };
-        if !self.key.array_view(origin) {
-            return Ok(None);
-        }
-        let Some(count) = crate::types::array_len(self.tcx, *len) else {
-            return Ok(None);
-        };
+        let count = crate::types::array_len(self.tcx, *len).ok_or("unknown array view length")?;
         if count > 64
             || element
                 .walk()
@@ -8300,7 +8337,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         if !self.tcx.type_is_copy_modulo_regions(env, *array) {
             return Err("mutable array view copy".into());
         }
-        Ok(Some((reference, *array, count)))
+        Ok(Some(count))
     }
 
     fn mutable_array_read_copy(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
@@ -8308,13 +8345,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             return Ok(None);
         };
         let place = self.expr(reference)?;
+        Ok(Some(self.array_view_snapshot(&place, count, e)))
+    }
+
+    fn array_view_snapshot(&self, place: &str, count: u64, e: &Expr<'tcx>) -> String {
         let held = self.unique_local(format!("baArrayPlace{}", e.hir_id.local_id.as_u32()));
         let elements: Vec<String> = (0..count).map(|index| format!("{held}[{index}]")).collect();
-        Ok(Some(block(&[
+        block(&[
             format!("let {held} = {place}"),
             format!("assert {held}.len() == {count}"),
             format!("[{}]", elements.join(", ")),
-        ])))
+        ])
     }
 
     // In a dedicated array-view variant, replacing `*x` must overwrite the
