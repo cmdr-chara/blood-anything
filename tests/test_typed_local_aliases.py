@@ -87,6 +87,40 @@ pub fn retarget<'a>(a: &'a mut Stats, b: &'a mut Stats) {
         self.assertIsNone(todos["bump"])
         self.assertIsNotNone(todos["retarget"])
 
+    def test_computed_shared_index(self):
+        todos = self.verify("""
+use std::cell::Cell;
+pub struct Room { _occupied: Cell<bool>, level: u32 }
+pub struct Floor { rooms: [Room; 2] }
+fn room(level: u32) -> Room { Room { _occupied: Cell::new(false), level } }
+fn choose(i: &mut usize) -> usize {
+    let old = *i;
+    *i = 1 - old;
+    old
+}
+fn levels(rooms: &[Room], i: usize) -> u32 {
+    let mut at = i;
+    let r = &rooms[choose(&mut at)];
+    let other = &rooms[at];
+    at = i;
+    10 * r.level + r.level + 100 * other.level + at as u32
+}
+pub fn probe(x: u32) -> u32 {
+    let mut floor = Floor { rooms: [room(4), room(7)] };
+    let i = x as usize % 2;
+    let r = &floor.rooms[(x as u8 % 2) as usize];
+    let sum = r.level + levels(&floor.rooms, i);
+    floor.rooms[i].level += 2;
+    sum + floor.rooms[i].level
+}
+pub fn unstable(i: usize) -> u32 {
+    let r = &([room(1), room(2)])[i % 2];
+    r.level
+}
+""")
+        self.assertIsNone(todos["levels"])
+        self.assertEqual(todos["unstable"], "borrowed place alias")
+
     def test_overlapping_field_borrows_fail_before_emission(self):
         self.source.write_text("""
 struct Stats { sum: u32 }

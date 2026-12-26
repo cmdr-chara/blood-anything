@@ -5809,6 +5809,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         }
                         continue;
                     }
+                    // A shared borrow of a non-snapshot element needs the
+                    // original storage. Capture the index once, including the
+                    // bounds check, before lowering any uses of the binding.
+                    if let Some(init) = local.init
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) =
+                            init.kind
+                        && let E::Index(base, index, _) = place.kind
+                        && self.check.expr_ty(init) == ty
+                        && !self.check.expr_ty(place).is_ref()
+                        && self.builtin_index(base, index)
+                        && self.local_field_place(base)
+                        && self.mutable_range_alias(base).is_none()
+                        && self.array_chunks_local(base).is_none()
+                        && !self.program.types.snapshot_ref(ty)
+                        && let Some(root) = self.place_root(base)
+                        && let Some(access) = self.exclusive_place(place, &mut lines)?
+                    {
+                        self.aliases.insert(key, root);
+                        self.bindings.insert(key, access);
+                        continue;
+                    }
                     let value = if let Some(init) = local.init {
                         self.text_copy_value(init)?
                     } else {
