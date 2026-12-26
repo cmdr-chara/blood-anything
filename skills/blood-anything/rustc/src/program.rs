@@ -7471,8 +7471,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         // typed.py lists these symbols in the package manifest.
         definitions.insert(0, libm_service());
     }
+    // A clock consumer can inspect only is_ok(), leaving both payload
+    // types implicit in the body but required by the service signature.
+    let clock_used = used_external.contains("BaClock.since_unix_epoch(");
     for (name, declaration) in program.types.witness_declarations.borrow().iter() {
-        if used_external.contains(name) {
+        if used_external.contains(name)
+            || (clock_used && matches!(name.as_str(), "BaDuration" | "BaDurationError"))
+        {
             definitions.push(declaration.clone());
         }
     }

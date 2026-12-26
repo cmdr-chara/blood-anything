@@ -7298,9 +7298,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let ty = self.check.expr_ty(receiver).peel_refs();
         let output = self.check.expr_ty(e);
-        if result_parts(self.tcx, ty).is_none() {
+        let Some((ok, err)) = result_parts(self.tcx, ty) else {
             return Err("Result combinator receiver".into());
-        }
+        };
         let types = &self.program.types;
         if [ty, output].into_iter().any(|t| types.borrowed(t) && !types.owned_text(t)) {
             return Err("borrowed Result combinator".into());
@@ -7354,6 +7354,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                     body
                 }?;
                 (format!(".Ok({payload})"), body)
+            }
+            "map_or" => {
+                let [default, callback] = args else {
+                    return Err("Result map_or arity".into());
+                };
+                // Rust evaluates the fallback even on success. Restrict the
+                // discarded values and callback environment to inert data.
+                if !output.is_primitive()
+                    || !types.is_copy(ok)
+                    || !(types.is_copy(err) || err.ty_adt_def().is_some_and(|d|
+                        crate::types::is_time_error(self.tcx, d.did())))
+                    || !matches!(callback.kind, E::Closure(c) if self.tcx.closure_captures(c.def_id).is_empty())
+                {
+                    return Err("Result map_or payload or capture".into());
+                }
+                let fallback = self.unique_local(format!("baDefault{n}"));
+                lines.push(format!("let {fallback}: {output_ty} = {}", self.expr(default)?));
+                let body = self.closure(callback, &[&payload], &mut lines)?;
+                (body, fallback)
             }
             "unwrap_or" => {
                 let [arg] = args else {
@@ -9076,6 +9095,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if let Some(code) = self.clock_method(e, id, receiver, args)? {
+            return Ok(code);
+        }
         if args.is_empty()
             && Self::inherent_lang_method(tcx, id, LangItem::MaybeUninit, &["assume_init"])
             && let ty::Adt(def, args) = self.check.expr_ty(receiver).peel_refs().kind()
@@ -10618,7 +10640,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if result_adt
             && matches!(
                 name,
-                "and_then" | "map" | "or_else" | "unwrap_or" | "unwrap_or_else"
+                "and_then" | "map" | "map_or" | "or_else" | "unwrap_or" | "unwrap_or_else"
             )
             && !args.is_empty()
             && tcx.trait_of_assoc(id).is_none()

@@ -2427,6 +2427,17 @@ impl<'tcx> Types<'tcx> {
                     self.panic_location_used.set(true);
                     return Ok("BaLocation".into());
                 }
+                if is_duration(tcx, id) || is_time_error(tcx, id) {
+                    let mut declarations = self.witness_declarations.borrow_mut();
+                    declarations.entry("BaDuration".into()).or_insert_with(||
+                        "@derive(Copy, Eq)\npub struct BaDuration { secs: u64, nanos: u32 }".into());
+                    if is_time_error(tcx, id) {
+                        declarations.entry("BaDurationError".into()).or_insert_with(||
+                            "pub struct BaDurationError { magnitude: BaDuration }".into());
+                        return Ok("BaDurationError".into());
+                    }
+                    return Ok("BaDuration".into());
+                }
                 if tcx.is_diagnostic_item(sym::Cell, id) && args.type_at(0).is_primitive() {
                     return self.blood(args.type_at(0));
                 }
@@ -3584,6 +3595,20 @@ pub fn loan_wrapper_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'t
         return None;
     }
     Some(*inner)
+}
+
+pub fn is_duration(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && tcx.crate_name(id.krate).as_str() == "core"
+        && tcx.item_name(id).as_str() == "Duration"
+        && matches!(tcx.def_path_str(id).as_str(), "core::time::Duration" | "std::time::Duration")
+}
+
+pub fn is_time_error(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && tcx.crate_name(id.krate).as_str() == "std"
+        && tcx.item_name(id).as_str() == "SystemTimeError"
+        && tcx.def_path_str(id) == "std::time::SystemTimeError"
 }
 
 pub fn is_std_path(tcx: TyCtxt<'_>, id: DefId) -> bool {
