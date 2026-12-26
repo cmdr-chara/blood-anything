@@ -1190,6 +1190,52 @@ impl<'tcx> Lower<'_, 'tcx> {
         false
     }
 
+
+    // A Vec whose element type still mentions caller projections implements
+    // the standard Deref witness unconditionally. Once rustc proves the exact
+    // instantiated trait reference in the caller environment, the blanket
+    // Blood witness for Vec<T> forwards it without adding a caller bound.
+    fn forwarded_std_vec_deref(
+        &self,
+        _target: DefId,
+        tr: DefId,
+        index: u32,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        if self.tcx.lang_items().deref_trait() != Some(tr) {
+            return false;
+        }
+        let Some(actual) = args.get(index as usize).and_then(|arg| arg.as_type()) else {
+            return false;
+        };
+        let ty::Adt(def, adt_args) = actual.peel_refs().kind() else {
+            return false;
+        };
+        if !self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) {
+            return false;
+        }
+        let element = adt_args.type_at(0);
+        let target_slice = Ty::new_slice(self.tcx, element);
+        let trait_ref = ty::TraitRef::new(self.tcx, tr, [actual, target_slice]);
+        let infcx = self.tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let obligation = Obligation::new(
+            self.tcx,
+            ObligationCause::dummy(),
+            self.tcx.param_env(self.id),
+            trait_ref,
+        );
+        if !infcx.predicate_must_hold_modulo_regions(&obligation) {
+            return false;
+        }
+        self.program.std_vec_deref_blanket.set(true);
+        true
+    }
+
     // String and &str both become Blood str. Only direct borrowed arguments
     // can be cloned here: moving a container may invalidate other shared data.
     fn string_substitution(
@@ -1335,6 +1381,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                             bound.self_ty() == arg
                                 && crate::types::trait_includes(self.tcx, bound.def_id(), tr)
                         }))
+                    || self.forwarded_std_vec_deref(target, tr, index, args)
             });
             if !forwarded {
                 return Err("unresolved trait argument".into());

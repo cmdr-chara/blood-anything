@@ -3445,6 +3445,10 @@ pub struct Program<'tcx> {
     pub functions: HashMap<Key<'tcx>, Function<'tcx>>,
     pub global_names: HashSet<String>,
     pub into_string: std::cell::Cell<bool>,
+    // Vec<T> dereferences to its element slice for every T. A generic caller
+    // can therefore forward the standard witness even when the element type is
+    // an associated projection; emit the blanket witness once when needed.
+    pub std_vec_deref_blanket: std::cell::Cell<bool>,
     // Concrete standard implementors (Vec/array/slice) that need a synthesized
     // Deref impl because a generic body is instantiated on them:
     // (trait, implementor, target, body).
@@ -5172,6 +5176,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         types,
         functions,
         into_string: std::cell::Cell::new(false),
+        std_vec_deref_blanket: std::cell::Cell::new(false),
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
@@ -6176,8 +6181,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         // Vec, array or slice. The bodies are the exact standard semantics:
         // Vec<T> and [T; N] deref to a view of their elements, [T] to itself.
         if tcx.lang_items().deref_trait() == Some(id) {
+            if program.std_vec_deref_blanket.get() {
+                let method = if operations.contains_key("deref") {
+                    "fn deref(arg0: Vec<T>) -> [T] { arg0[..] }"
+                } else {
+                    ""
+                };
+                definitions.push(format!(
+                    "impl<T> {name}<[T]> for Vec<T> {{\n    {method}\n}}"
+                ));
+            }
             let mut seen = std::collections::HashSet::new();
             for (owner, implementor, target, body) in program.std_deref_impls.borrow().iter() {
+                if program.std_vec_deref_blanket.get() && implementor.starts_with("Vec<") {
+                    continue;
+                }
                 if *owner != id || !seen.insert((implementor.clone(), target.clone())) {
                     continue;
                 }
