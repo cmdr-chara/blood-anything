@@ -6855,6 +6855,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             E::AddrOf(_, _, x) => x,
                             _ => init,
                         };
+                        if self
+                            .program
+                            .types
+                            .optional_projection(self.check.raw, init)
+                            .is_some()
+                        {
+                            lines.push(format!("let {} = {value}", self.local_name(key)));
+                            continue;
+                        }
                         let place = self
                             .program
                             .types

@@ -3,6 +3,7 @@
 //! require the complete Rust representation.
 
 use super::{Code, Types, ident, type_param_name};
+use crate::LangItem;
 use hir::def_id::DefId;
 use hir::{
     ExprKind as E, PatKind,
@@ -65,6 +66,9 @@ impl View {
                 let projected = match *ty.kind() {
                     ty::Ref(_, inner, hir::Mutability::Not) => inner,
                     ty::Adt(def, args) if def.is_box() => args.type_at(0),
+                    ty::Adt(def, args) if tcx.is_lang_item(def.did(), LangItem::Option) => {
+                        args.type_at(0)
+                    }
                     _ => ty,
                 };
                 let Some(def) = projected.ty_adt_def() else {
@@ -117,6 +121,28 @@ impl<'tcx> Types<'tcx> {
                 *id,
                 unique(format!("{}View", name.trim_start_matches("r#"))),
             );
+            // A complete type may contain an opaque RefCell. Its existing
+            // representation is still needed outside this optional field.
+            for field in def.all_fields() {
+                let ty = self
+                    .tcx
+                    .type_of(field.did)
+                    .instantiate_identity()
+                    .skip_normalization();
+                if let Some(payload) = self.option_payload(ty)
+                    && let ty::Adt(inner, args) = *payload.kind()
+                    && inner.did().is_local()
+                    && inner.is_struct()
+                    && args.is_empty()
+                    && !inner.has_dtor(self.tcx)
+                    && let Some(name) = self.names.get(&inner.did())
+                    && !self.cloneable_data(payload)
+                {
+                    pending.entry(inner.did()).or_insert_with(|| {
+                        unique(format!("{}View", name.trim_start_matches("r#")))
+                    });
+                }
+            }
         }
         for (id, _) in pruned {
             self.prepare_view(id, &mut pending);
@@ -141,6 +167,7 @@ impl<'tcx> Types<'tcx> {
             if ty.has_aliases() {
                 continue;
             }
+            let optional = self.option_payload(ty);
             let projected = match *ty.kind() {
                 // Only project a shared loan through a nested view, whose
                 // fields are checked at each use. A mutable loan would also
@@ -156,16 +183,28 @@ impl<'tcx> Types<'tcx> {
                 {
                     args.type_at(0)
                 }
-                _ => ty,
+                _ => optional.unwrap_or(ty),
             };
             let nested = projected.ty_adt_def().map(|d| d.did());
             if let Some(child) = nested {
                 self.prepare_view(child, pending);
             }
-            let nested = nested.filter(|child| self.views.contains_key(child));
+            let nested = nested.filter(|child| {
+                if optional.is_some() {
+                    self.views.get(child).is_some_and(|v| !v.fields.is_empty())
+                } else {
+                    self.views.contains_key(child) && !self.names.contains_key(child)
+                }
+            });
             let mapped = if let Some(child) = nested {
                 partial = true;
-                self.view_type(child, projected).ok()
+                self.view_type(child, projected).ok().map(|name| {
+                    if optional.is_some() {
+                        format!("Option<{name}>")
+                    } else {
+                        name
+                    }
+                })
             } else if self.view_field(ty, env) {
                 self.blood(ty).ok()
             } else {
@@ -188,14 +227,14 @@ impl<'tcx> Types<'tcx> {
                 } else {
                     record_params(ty);
                 }
-            } else if ty.needs_drop(tcx, env) || ty.is_ref() {
+            } else if ty.needs_drop(tcx, env) || ty.is_ref() || self.names.contains_key(&id) {
                 // A loan can stay in Rust just like a field with drop glue.
                 // The HIR check rejects access to either through this view.
                 partial = true;
             }
         }
         let mut cells = HashMap::new();
-        if fields.is_empty() {
+        if fields.is_empty() && !self.names.contains_key(&id) {
             // A host taking this snapshot passes None when try_borrow fails.
             // Keep existing nonempty views and their construction ABI intact.
             for field in tcx.adt_def(id).all_fields() {
@@ -208,6 +247,7 @@ impl<'tcx> Types<'tcx> {
                     && let ty::Adt(inner, params) = *args.type_at(0).kind()
                     && params.is_empty()
                     && inner.did().is_local()
+                    && !self.names.contains_key(&inner.did())
                 {
                     self.prepare_view(inner.did(), pending);
                     if let Some(state) = self.views.get(&inner.did())
@@ -246,6 +286,59 @@ impl<'tcx> Types<'tcx> {
                 cells,
             },
         );
+    }
+
+    fn option_payload(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return None;
+        };
+        self.tcx
+            .is_lang_item(def.did(), LangItem::Option)
+            .then(|| args.type_at(0))
+    }
+
+    pub fn is_option_method(&self, id: DefId) -> bool {
+        let tcx = self.tcx;
+        tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                self.option_payload(tcx.type_of(imp).instantiate_identity().skip_normalization())
+                    .is_some()
+            })
+    }
+
+    // Only the inherent Option::as_ref followed immediately by unwrap can
+    // bind a payload view. Keep the same proof in the HIR scan and lowering.
+    pub fn optional_projection(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        expr: &'tcx hir::Expr<'tcx>,
+    ) -> Option<&'tcx hir::Expr<'tcx>> {
+        let method = |call: &'tcx hir::Expr<'tcx>, name: &str| {
+            let E::MethodCall(_, receiver, [], _) = call.kind else {
+                return None;
+            };
+            let id = check.type_dependent_def_id(call.hir_id)?;
+            (self.tcx.item_name(id).as_str() == name && self.is_option_method(id))
+                .then_some(receiver)
+        };
+        let field = method(method(expr, "unwrap")?, "as_ref")?;
+        let E::Field(base, key) = field.kind else {
+            return None;
+        };
+        let owner = check.expr_ty_adjusted(base).peel_refs().ty_adt_def()?.did();
+        if self.names.contains_key(&owner) {
+            return None;
+        }
+        let child = self
+            .views
+            .get(&owner)?
+            .fields
+            .get(&key.name)
+            .copied()
+            .flatten()?;
+        let payload = self.option_payload(check.expr_ty(field))?;
+        (payload.ty_adt_def()?.did() == child).then_some(field)
     }
 
     fn view_field(&self, ty: Ty<'tcx>, env: ty::TypingEnv<'tcx>) -> bool {
@@ -457,7 +550,10 @@ impl<'tcx> Types<'tcx> {
         let Some(root) = self.borrowed_root(ty) else {
             return self.signature_type(ty);
         };
-        let view = self.views.get(&root);
+        let view = self
+            .views
+            .get(&root)
+            .filter(|_| !self.names.contains_key(&root));
         let env = ty::TypingEnv::post_analysis(self.tcx, body.value.hir_id.owner.def_id);
         if rc.is_some() {
             if !self.tcx.adt_def(root).is_struct()
@@ -482,13 +578,14 @@ impl<'tcx> Types<'tcx> {
                     places: HashMap::from([(binding, root)]),
                     complete: view.is_none().then_some(root),
                     shared_projection: rc.is_some(),
+                    optional_projection: false,
                     error: None,
                 };
                 scan.visit_expr(body.value);
                 if let Some(reason) = scan.error {
                     return Err(reason);
                 }
-                if scan.shared_projection {
+                if scan.shared_projection || scan.optional_projection {
                     // A reference into the projected value cannot inherit the
                     // lifetime of the original referent. Without a proof of
                     // provenance, reject loans escaping via either the return
@@ -503,10 +600,11 @@ impl<'tcx> Types<'tcx> {
                     if carries_loan(sig.output()) {
                         return Err("borrowed result from shared projection".into());
                     }
-                    let independent_rc = rc.is_some() && independent_loan(sig.inputs(), index);
+                    let independent = (rc.is_some() || !scan.shared_projection)
+                        && independent_loan(sig.inputs(), index);
                     for (i, input) in sig.inputs().iter().enumerate() {
                         if i != index
-                            && !independent_rc
+                            && !independent
                             && let ty::Ref(_, inner, hir::Mutability::Mut) = *input.kind()
                             && carries_loan(inner)
                         {
@@ -530,7 +628,7 @@ fn rc_leaf(ty: Ty<'_>) -> bool {
     ty.is_str() || (ty.is_primitive() && !super::wide_int(ty))
 }
 
-// A fresh late-bound &Rc<Concrete> loan can be as short as this call.
+// A fresh late-bound loan of a concrete value can be as short as this call.
 // It cannot be stored in an independently borrowed receiver, even if that
 // receiver has lifetimes. Inspect the original signature before erasure.
 fn independent_loan(inputs: &[Ty<'_>], index: usize) -> bool {
@@ -573,6 +671,7 @@ struct Uses<'a, 'tcx> {
     places: HashMap<hir::HirId, DefId>,
     complete: Option<DefId>,
     shared_projection: bool,
+    optional_projection: bool,
     error: Option<String>,
 }
 
@@ -629,7 +728,8 @@ impl<'tcx> Uses<'_, 'tcx> {
             return Ok(());
         }
         let mut child = expr.hir_id;
-        for (_, parent) in tcx.hir_parent_iter(child) {
+        let mut parents = tcx.hir_parent_iter(child);
+        while let Some((_, parent)) = parents.next() {
             if let hir::Node::LetStmt(local) = parent
                 && local.init.is_some_and(|init| init.hir_id == child)
                 && local.els.is_none()
@@ -678,6 +778,34 @@ impl<'tcx> Uses<'_, 'tcx> {
                             return Ok(());
                         }
                         Some(Some(nested)) => {
+                            if self.types.option_payload(check.expr_ty(parent)).is_some() {
+                                let Some((_, hir::Node::Expr(method))) = parents.next() else {
+                                    break;
+                                };
+                                if let E::MethodCall(_, _, [], _) = method.kind
+                                    && let Some(id) = check.type_dependent_def_id(method.hir_id)
+                                    && self.types.is_option_method(id)
+                                    && matches!(tcx.item_name(id).as_str(), "is_some" | "is_none")
+                                {
+                                    return Ok(());
+                                }
+                                let Some((_, hir::Node::Expr(read))) = parents.next() else {
+                                    break;
+                                };
+                                if self
+                                    .types
+                                    .optional_projection(check, read)
+                                    .map(|f| f.hir_id)
+                                    != Some(parent.hir_id)
+                                {
+                                    break;
+                                }
+                                self.check_adjustments(read)?;
+                                self.optional_projection = true;
+                                current = *nested;
+                                child = read.hir_id;
+                                continue;
+                            }
                             self.shared_projection |= check.expr_ty(parent).is_ref();
                             current = *nested;
                         }
@@ -690,7 +818,12 @@ impl<'tcx> Uses<'_, 'tcx> {
                     }
                 }
                 E::AddrOf(hir::BorrowKind::Ref, ..) | E::DropTemps(_) => {}
-                _ if self.borrowed_input(parent, child) == Some(current) => return Ok(()),
+                _ if (self.complete == Some(current)
+                    || !self.types.names.contains_key(&current))
+                    && self.borrowed_input(parent, child) == Some(current) =>
+                {
+                    return Ok(());
+                }
                 _ => break,
             }
             self.check_adjustments(parent)?;

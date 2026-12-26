@@ -5113,16 +5113,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     pub(super) fn is_option_method(&self, id: DefId) -> bool {
-        let tcx = self.tcx;
-        tcx.crate_name(id.krate).as_str() == "core"
-            && tcx.trait_of_assoc(id).is_none()
-            && tcx.impl_of_assoc(id).is_some_and(|imp| {
-                tcx.type_of(imp)
-                    .instantiate_identity()
-                    .skip_normalization()
-                    .ty_adt_def()
-                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::Option))
-            })
+        self.program.types.is_option_method(id)
     }
 
     fn option_projection(
@@ -5410,9 +5401,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.program.types.borrowed(value) || !self.program.types.cloneable_data(value) {
             return Err("non-Copy or borrowed Option payload".into());
         }
-        Ok(format!(
-            "(match {receiver} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
-        ))
+        Ok(Self::unwrap_read(receiver))
+    }
+
+    fn unwrap_read(receiver: &str) -> String {
+        format!("(match {receiver} {{ .Some(payload) => payload, .None => {{ assert false }} }})")
     }
 
     pub(super) fn unwrap_option(&self, value: Ty<'tcx>, receiver: &str) -> Code {
@@ -8551,6 +8544,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
         }
         if option && self.is_option_unwrap(id) {
+            if let Some(field) = self.program.types.optional_projection(self.check.raw, e) {
+                return Ok(Self::unwrap_read(&self.expr(field)?));
+            }
             if let Some(place) = self.mutable_slice_place(e)? {
                 return Ok(place);
             }
