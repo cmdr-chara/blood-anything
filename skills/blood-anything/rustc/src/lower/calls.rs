@@ -3845,6 +3845,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "{{ std.text.push_char(mut {buf}, std.text.Char({value})) }}"
                 ));
             }
+            // The structural io::Error representation stores exactly the
+            // text used by its Display implementation. Constructors either
+            // preserve the custom payload text or use the ErrorKind
+            // description, and no other operation can mutate that text.
+            let display_forward = tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Display, tr));
+            if display_forward
+                && matches!(recv_ty.kind(), ty::Adt(def, _) if crate::types::is_io_error(tcx, def.did()))
+            {
+                return Ok(format!("{{ {buf}.push(({value}).message) }}"));
+            }
             if is_text {
                 return Ok(format!("{{ {buf}.push({value}) }}"));
             }
@@ -8896,6 +8908,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!(
                     "{{ std.text.push_char(mut {buf}, std.text.Char({value})) }}"
                 ));
+            }
+            if matches!(recv_ty.kind(), ty::Adt(def, _) if crate::types::is_io_error(tcx, def.did())) {
+                return Ok(format!("{{ {buf}.push(({value}).message) }}"));
             }
             if recv_ty.is_str()
                 || matches!(recv_ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))

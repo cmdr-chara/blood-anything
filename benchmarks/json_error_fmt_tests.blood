@@ -1,0 +1,23 @@
+namespace baport
+
+test "serde io error display text" {
+    let custom = BaIoError { kind: BaIoErrorKind.InvalidData, message: "bad payload" }
+    assert error__Error_fmt(error__Error_io(move custom)) == "bad payload"
+    let kind_message = baIoErrorKindMessage(BaIoErrorKind.NotFound)
+    let kind = BaIoError { kind: BaIoErrorKind.NotFound, message: kind_message }
+    assert error__Error_fmt(error__Error_io(move kind)) == "entity not found"
+}
+
+test "serde error debug text" {
+    let custom = BaIoError { kind: BaIoErrorKind.InvalidData, message: "bad payload" }
+    assert error__Error_fmt_debug(error__Error_io(move custom)) == "Error(\"bad payload\", line: 0, column: 0)"
+}
+
+test "syntax error position text" {
+    let eof_list = ErrorImpl { code: ErrorCode.EofWhileParsingList, line: 1, column: 1 }
+    assert error__ErrorImpl_fmt(eof_list) == "EOF while parsing a list at line 1 column 1"
+    let invalid_escape = ErrorImpl { code: ErrorCode.InvalidEscape, line: 1, column: 3 }
+    assert error__ErrorImpl_fmt(invalid_escape) == "invalid escape at line 1 column 3"
+    let eof_object = ErrorImpl { code: ErrorCode.EofWhileParsingObject, line: 1, column: 1 }
+    assert error__ErrorImpl_fmt(eof_object) == "EOF while parsing an object at line 1 column 1"
+}
