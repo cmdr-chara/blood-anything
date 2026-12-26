@@ -173,7 +173,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     _ => value.ty,
                 };
                 if self.machine
-                    && !self.lower.program.types.is_copy(copy_ty)
+                    && !self.machine_erased_copy(copy_ty, 0)
                     && !copy_ty.is_unit()
                 {
                     if matches!(value.ty.kind(), ty::Param(_)) {
@@ -641,7 +641,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     return Ok(self.value(
                         format!(
                             "(match {} {{ .Some({binder}) => {binder}, .None => {{ assert false }} }})",
-                            value.text
+                            if self.machine {
+                                format!("({}).clone()", value.text)
+                            } else {
+                                value.text.clone()
+                            }
                         ),
                         field_ty,
                     ));
@@ -677,10 +681,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         let other = if expected == "Ok" { "Err" } else { "Ok" };
                         format!(".{other}(_)")
                     };
+                    let subject = if self.machine {
+                        format!("({}).clone()", value.text)
+                    } else {
+                        value.text.clone()
+                    };
                     return Ok(self.value(
                         format!(
                             "(match {} {{ {some} => {binder}, {none} => {{ assert false }} }})",
-                            value.text
+                            subject
                         ),
                         field_ty,
                     ));
@@ -831,18 +840,95 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
     }
 
+    // `ControlFlow<Option<!>, T>` is the internal compiler form produced by
+    // `Option` try propagation. Inside one inline machine it is represented
+    // exactly as `Option<T>`: Continue is Some and Break is None. This shape
+    // never crosses the machine boundary.
+    fn control_flow_option_output(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !def.is_enum() || def.variants().len() != 2 {
+            return None;
+        }
+        let zero = def.variant(rustc_abi::VariantIdx::ZERO);
+        let one = def.variant(rustc_abi::VariantIdx::from_u32(1));
+        let continue_break = self
+            .tcx()
+            .is_lang_item(zero.def_id, LangItem::ControlFlowContinue)
+            && self
+                .tcx()
+                .is_lang_item(one.def_id, LangItem::ControlFlowBreak);
+        let break_continue = self
+            .tcx()
+            .is_lang_item(zero.def_id, LangItem::ControlFlowBreak)
+            && self
+                .tcx()
+                .is_lang_item(one.def_id, LangItem::ControlFlowContinue);
+        if !continue_break && !break_continue {
+            return None;
+        }
+        let residual = args.type_at(0);
+        let ty::Adt(option_def, option_args) = residual.kind() else {
+            return None;
+        };
+        if !self.tcx().is_lang_item(option_def.did(), LangItem::Option)
+            || !option_args.type_at(0).is_never()
+        {
+            return None;
+        }
+        Some(args.type_at(1))
+    }
+
+    // Rust Copy does not survive reference erasure: `Option<&str>` is Copy
+    // in Rust, but its Blood value is `Option<str>` and therefore affine.
+    // Recurse through the erased shared-reference representation before
+    // deciding whether a machine value can be duplicated for free.
+    fn machine_erased_copy(&self, ty: Ty<'tcx>, depth: u32) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        match ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => {
+                self.machine_erased_copy(*inner, depth + 1)
+            }
+            ty::Ref(..) | ty::Str | ty::Slice(_) => false,
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.machine_erased_copy(field, depth + 1)),
+            ty::Array(inner, _) => self.machine_erased_copy(*inner, depth + 1),
+            ty::Adt(def, args) if self.tcx().is_lang_item(def.did(), LangItem::Option) => {
+                self.machine_erased_copy(args.type_at(0), depth + 1)
+            }
+            _ => !ty.walk().any(|part| {
+                part.as_type()
+                    .is_some_and(|part| matches!(part.kind(), ty::Ref(_, _, hir::Mutability::Not)))
+            }) && self.lower.program.types.is_copy(ty),
+        }
+    }
+
     // Machine blocks are a loop, so even a value that MIR moves once must be
     // duplicated when it is stored into an aggregate or seeded into a nested
     // machine. Only structural immutable data can be duplicated exactly; a
     // handwritten Clone or destructor would make the extra copy observable.
     fn machine_duplicated_text(&self, value: &MirValue<'tcx>) -> Result<String, String> {
-        if !self.machine || self.lower.program.types.is_copy(value.ty) || value.ty.is_unit() {
+        if !self.machine || value.ty.is_unit() {
             return Ok(value.text.clone());
         }
-        if matches!(value.ty.kind(), ty::Param(_))
-            || (!self.lower.program.types.cloneable_data(value.ty)
-                && !self.lower.mir_partial_view_mirror(value.ty))
-            || self.lower.handwritten_clone(value.ty)
+        if matches!(value.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+            return Ok(value.text.clone());
+        }
+        let copy_ty = match value.ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+            _ => value.ty,
+        };
+        if self.machine_erased_copy(copy_ty, 0) {
+            return Ok(value.text.clone());
+        }
+        if matches!(copy_ty.kind(), ty::Param(_))
+            || (!self.lower.program.types.cloneable_data(copy_ty)
+                && !self.lower.mir_partial_view_mirror(copy_ty))
+            || self.lower.handwritten_clone(copy_ty)
         {
             return Err(format!("machine affine value {}", value.ty));
         }
@@ -862,29 +948,26 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 // referent in machine mode, where a variable can be read
                 // again after the borrow ends.
                 let value = self.eval_place(*place, env)?;
-                if self.machine
-                    && !self.lower.program.types.is_copy(value.ty)
+                let text = if self.machine
+                    && !self.machine_erased_copy(value.ty, 0)
                     && !value.ty.is_unit()
                     && !matches!(value.ty.kind(), ty::Ref(..) | ty::Slice(_) | ty::Str)
                 {
                     if matches!(value.ty.kind(), ty::Param(_)) {
                         return Err("machine borrow of type parameter".into());
                     }
-                    return Ok(MirValue {
-                        text: format!("{}.clone()", value.text),
-                        ty: value.ty,
-                        shape: value.shape,
-                    });
-                }
+                    format!("{}.clone()", value.text)
+                } else {
+                    value.text
+                };
                 // Keep the Rust reference type so later dereferences remove
-                // exactly one layer, even across nested dependency calls.
-                if !self.machine {
-                    return Ok(MirValue {
-                        ty: dest_ty,
-                        ..value
-                    });
-                }
-                Ok(value)
+                // exactly one layer, even though the text is the erased
+                // referent in machine mode.
+                Ok(MirValue {
+                    text,
+                    ty: dest_ty,
+                    shape: value.shape,
+                })
             }
             mir::Rvalue::Discriminant(place) => {
                 let base = self.eval_place(*place, env)?;
@@ -1195,14 +1278,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
                 match &**kind {
                     mir::AggregateKind::Tuple => {
-                        let text = format!(
-                            "({})",
-                            values
-                                .iter()
-                                .map(|v| v.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
+                        let mut parts = Vec::new();
+                        for value in &values {
+                            parts.push(self.machine_duplicated_text(value)?);
+                        }
+                        let text = format!("({})", parts.join(", "));
                         Ok(MirValue {
                             text,
                             ty: dest_ty,
@@ -1210,14 +1290,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         })
                     }
                     mir::AggregateKind::Array(..) => {
-                        let text = format!(
-                            "[{}]",
-                            values
-                                .iter()
-                                .map(|v| v.text.as_str())
-                                .collect::<Vec<_>>()
-                                .join(", ")
-                        );
+                        let mut parts = Vec::new();
+                        for value in &values {
+                            parts.push(self.machine_duplicated_text(value)?);
+                        }
+                        let text = format!("[{}]", parts.join(", "));
                         Ok(MirValue {
                             text,
                             ty: dest_ty,
@@ -1235,6 +1312,31 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 shape: MirShape::Plain,
                             });
                         }
+                        if self.control_flow_option_output(dest_ty).is_some() {
+                            let variant_def = def.variant(*variant);
+                            let type_name = self.machine_local_type(dest_ty)?;
+                            let text = if self.tcx().is_lang_item(
+                                variant_def.def_id,
+                                LangItem::ControlFlowContinue,
+                            ) {
+                                if values.len() != 1 {
+                                    return Err("mir control-flow continue aggregate".into());
+                                }
+                                format!("{type_name}.Some({})", self.machine_duplicated_text(&values[0])?)
+                            } else if self.tcx().is_lang_item(
+                                variant_def.def_id,
+                                LangItem::ControlFlowBreak,
+                            ) {
+                                format!("{type_name}.None")
+                            } else {
+                                return Err("mir control-flow aggregate variant".into());
+                            };
+                            return Ok(MirValue {
+                                text,
+                                ty: dest_ty,
+                                shape: MirShape::ControlFlowOption,
+                            });
+                        }
                         self.lower.ty(dest_ty)?;
                         let variant_def = def.variant(*variant);
                         let type_name = Self::constructor_path(&self.lower.ty(dest_ty)?);
@@ -1242,14 +1344,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             if variant_def.name.as_str() == "None" {
                                 format!("{type_name}.None")
                             } else {
-                                format!("{type_name}.Some({})", values[0].text)
+                                format!("{type_name}.Some({})", self.machine_duplicated_text(&values[0])?)
                             }
                         } else if crate::types::result_parts(self.tcx(), dest_ty).is_some() {
                             let variant_name = ident(variant_def.name);
                             if values.len() != 1 {
                                 return Err("mir Result aggregate".into());
                             }
-                            format!("{type_name}.{variant_name}({})", values[0].text)
+                            format!("{type_name}.{variant_name}({})", self.machine_duplicated_text(&values[0])?)
                         } else if self.lower.program.types.integer_range(dest_ty) {
                             if values.len() != 2 {
                                 return Err("mir range aggregate fields".into());
@@ -1861,6 +1963,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .map_err(|error| format!("machine zero view {ty}: {error}"))?;
             return Ok(format!("{rendered} {{ {} }}", fields.join(", ")));
         }
+        if self.control_flow_option_output(ty).is_some() {
+            let rendered = self.machine_local_type(ty)?;
+            return Ok(format!("{rendered}.None"));
+        }
         // Shared slice/str views erase to the slice in Blood; the empty slice
         // is the only value that never aliases anything.
         if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
@@ -2038,6 +2144,33 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     }
 
     fn machine_local_type(&mut self, ty: Ty<'tcx>) -> Result<String, String> {
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
+            if inner.is_str() {
+                return Ok("str".into());
+            }
+            if let ty::Slice(element) = inner.kind() {
+                let element = self.machine_local_type(*element)?;
+                return Ok(format!("Vec<{element}>"));
+            }
+            return self.machine_local_type(*inner);
+        }
+        if let Some(output) = self.control_flow_option_output(ty) {
+            let output = self.machine_local_type(output)?;
+            return Ok(format!("Option<{output}>"));
+        }
+        let has_shared_ref = ty.walk().any(|part| {
+            part.as_type()
+                .is_some_and(|part| matches!(part.kind(), ty::Ref(_, _, hir::Mutability::Not)))
+        });
+        if has_shared_ref
+            && !ty.walk().any(|part| {
+                part.as_type()
+                    .is_some_and(|part| matches!(part.kind(), ty::Ref(_, _, hir::Mutability::Mut)))
+            })
+            && self.lower.program.types.cloneable_data(ty)
+        {
+            return self.lower.program.types.snapshot_type(ty);
+        }
         if ty.is_never() {
             return Ok("()".into());
         }
@@ -2208,7 +2341,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 MirValue {
                     text: name,
                     ty,
-                    shape: MirShape::Plain,
+                    shape: if self.control_flow_option_output(ty).is_some() {
+                        MirShape::ControlFlowOption
+                    } else {
+                        MirShape::Plain
+                    },
                 },
             );
         }
@@ -2224,6 +2361,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 match &statement.kind {
                     mir::StatementKind::StorageLive(_) | mir::StatementKind::StorageDead(_) => (),
                     mir::StatementKind::Nop | mir::StatementKind::FakeRead(_) => (),
+                    mir::StatementKind::Intrinsic(intrinsic)
+                        if matches!(**intrinsic, mir::NonDivergingIntrinsic::Assume(_)) =>
+                    {
+                        ()
+                    }
                     mir::StatementKind::Assign(assign) => {
                         let (dest, rvalue) = &**assign;
                         if let Some(cells) = cells
@@ -3392,7 +3534,41 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             has_bounds_check: false,
         };
         nested.machine = true;
-        let text = nested.eval_machine(inputs)?;
+        // A mutable receiver is not a value in the erased representation.
+        // When the nested body takes exactly one such receiver, bind its
+        // first local to the caller place instead of copying the reference.
+        // Other inputs remain ordinary machine values.
+        let receiver_alias = inputs.first().is_some_and(|input| {
+            matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+        }) && inputs[1..].iter().all(|input| {
+            !matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+        });
+        let text = if receiver_alias {
+            nested
+                .aliases
+                .borrow_mut()
+                .insert(mir::Local::from_usize(1), inputs[0].text.clone());
+            let mut seeded_env = HashMap::new();
+            let mut declarations = Vec::new();
+            for (index, input) in inputs.into_iter().enumerate().skip(1) {
+                let local = mir::Local::from_usize(index + 1);
+                let name = format!("baMa{}x{}", nested.depth, local.as_usize());
+                let rendered = nested.machine_local_type(input.ty)?;
+                let input_text = nested.machine_duplicated_text(&input)?;
+                declarations.push(format!("let {name}: {rendered} = {input_text}"));
+                seeded_env.insert(
+                    local,
+                    MirValue {
+                        text: name,
+                        ty: input.ty,
+                        shape: MirShape::Plain,
+                    },
+                );
+            }
+            nested.eval_machine_seeded(seeded_env, declarations, None)?
+        } else {
+            nested.eval_machine(inputs)?
+        };
         Ok(MirValue {
             text,
             ty: dest_ty,
