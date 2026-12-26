@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -62,6 +63,78 @@ pub fn empty(i: i32) -> u32 {
     let v: Vec<Mode> = Vec::new();
     let found = { seen += 1; v }.contains(&{ seen *= 3; Mode::Local });
     seen + found as u32
+}
+"""
+
+GENERIC_MANUAL = r"""
+#[derive(Copy, Clone)]
+pub struct ReverseEq(pub u64);
+impl PartialEq for ReverseEq {
+    fn eq(&self, other: &Self) -> bool { self.0 != other.0 }
+}
+#[derive(Copy, Clone)]
+pub struct PositionalEq(pub u64);
+impl PartialEq for PositionalEq {
+    fn eq(&self, other: &Self) -> bool {
+        if self.0 == 1 && other.0 == 7 { true } else { self.0 == other.0 }
+    }
+}
+#[derive(Copy, Clone)]
+pub struct EarlyEq(pub u64);
+impl PartialEq for EarlyEq {
+    fn eq(&self, other: &Self) -> bool {
+        if self.0 == 9 && other.0 == 9 { panic!("late comparison") }
+        self.0 == other.0
+    }
+}
+#[derive(Copy, PartialEq)]
+pub struct SneakyClone(pub u64);
+impl Clone for SneakyClone {
+    fn clone(&self) -> Self { SneakyClone(99) }
+}
+pub fn generic_contains<T: Copy + PartialEq>(xs: &[T], needle: T) -> bool {
+    xs.contains(&needle)
+}
+pub fn push_unique<T: Copy + PartialEq>(xs: &mut Vec<T>, value: T) -> bool {
+    if xs.contains(&value) { false } else { xs.push(value); true }
+}
+pub fn reverse_probe(n: i32) -> i32 {
+    let xs = [ReverseEq((n as u64) % 3), ReverseEq(2)];
+    generic_contains(&xs, ReverseEq(2)) as i32
+}
+pub fn positional_probe(n: i32) -> i32 {
+    let _ = n;
+    let xs = [PositionalEq(1), PositionalEq(2)];
+    generic_contains(&xs, PositionalEq(7)) as i32
+}
+pub fn early_probe(n: i32) -> i32 {
+    let _ = n;
+    let xs = [EarlyEq(1), EarlyEq(9)];
+    generic_contains(&xs, EarlyEq(1)) as i32
+}
+pub fn clone_probe(n: i32) -> i32 {
+    let _ = n;
+    let mut xs: Vec<SneakyClone> = Vec::new();
+    let added = push_unique(&mut xs, SneakyClone(2));
+    (xs[0].0 + added as u64) as i32
+}
+"""
+
+TRAP_SOURCE = r"""
+#[derive(Copy, Clone)]
+pub struct TrapEq(pub u64);
+impl PartialEq for TrapEq {
+    fn eq(&self, other: &Self) -> bool {
+        if self.0 == 1 && other.0 == 7 { panic!("lhs item, rhs needle") }
+        self.0 == other.0
+    }
+}
+pub fn generic_contains<T: Copy + PartialEq>(xs: &[T], needle: T) -> bool {
+    xs.contains(&needle)
+}
+pub fn trap_probe() -> i32 {
+    let xs = [TrapEq(1)];
+    generic_contains(&xs, TrapEq(7)) as i32
 }
 """
 
@@ -130,6 +203,113 @@ class SliceContains(unittest.TestCase):
     def test_custom_or_unknown_equality_stays_blocked(self):
         report = self.translate(NEGATIVE)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
-        for name in ("manual", "nested", "wrapped", "generic"):
+        self.assertIsNone(todos["manual"])
+        for name in ("nested", "wrapped", "generic"):
             with self.subTest(name=name):
                 self.assertIn("contains of a non-scalar element", todos[name])
+
+    def test_generic_copy_partial_eq_dispatches_real_witness(self):
+        report = self.translate(GENERIC_MANUAL, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(
+            report["verified_symbols"],
+            ["reverse_probe", "positional_probe", "early_probe", "clone_probe"],
+        )
+        self.assertEqual(report["verified_samples"], 128)
+        generated = self.port.parent / "full"
+        result = subprocess.run(
+            [*CLI, self.source, generated], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        text = (generated / "port.blood").read_text()
+        self.assertIn(
+            "pub fn generic_contains<T: Copy + BaTrait_std_cmp_PartialEq>", text
+        )
+        test = generated / "direct_test.blood"
+        test.write_text("""test "direct generic manual partial eq dispatch" {
+    assert baport.generic_contains<baport.ReverseEq>([baport.ReverseEq { field0: 1u64 }], move baport.ReverseEq { field0: 3u64 })
+    assert !baport.generic_contains<baport.ReverseEq>([baport.ReverseEq { field0: 1u64 }], move baport.ReverseEq { field0: 1u64 })
+    assert baport.generic_contains<baport.PositionalEq>([baport.PositionalEq { field0: 1u64 }], move baport.PositionalEq { field0: 7u64 })
+    assert baport.generic_contains<baport.EarlyEq>([baport.EarlyEq { field0: 1u64 }, baport.EarlyEq { field0: 9u64 }], move baport.EarlyEq { field0: 1u64 })
+    let xs: Vec<u64> = [1u64, 2u64]
+    assert !baport.push_unique<u64>(mut xs, 2u64)
+    assert xs.len() == 2u64
+    assert baport.push_unique<u64>(mut xs, 3u64)
+    assert xs.len() == 3u64
+}
+""")
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", generated / "direct-db", test],
+            cwd=generated,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "BLOOD_CC": "/usr/bin/clang-19",
+                "BLOOD_NO_VERDICT_CACHE": "1",
+            },
+        )
+        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+        self.assertIn("executed=1 passed=1", native.stdout)
+
+    def test_manual_partial_eq_order_trap_matches_rust(self):
+        report = self.translate(TRAP_SOURCE)
+        functions = {item["rust"]: item for item in report["functions"]}
+        self.assertIsNone(functions["trap_probe"]["todo"])
+        test = self.port / "trap_test.blood"
+        test.write_text("""test "manual partial eq order trap" {
+    assert baport.trap_probe() == 0
+}
+""")
+        blood = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.port.parent / "trap-db", test],
+            cwd=self.port,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "BLOOD_CC": "/usr/bin/clang-19",
+                "BLOOD_NO_VERDICT_CACHE": "1",
+            },
+        )
+        self.assertNotEqual(blood.returncode, 0, blood.stdout + blood.stderr)
+        self.assertIn("blood trap", blood.stdout + blood.stderr)
+        self.assertIn("TrapEq_eq", blood.stdout + blood.stderr)
+
+        oracle = self.port.parent / "oracle.rs"
+        oracle.write_text(
+            f'include!("{self.source}");\nfn main() {{ println!("{{}}", trap_probe()); }}\n'
+        )
+        binary = self.port.parent / "oracle"
+        compile_oracle = subprocess.run(
+            ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2021", oracle, "-o", binary],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(compile_oracle.returncode, 0, compile_oracle.stderr)
+        rust = subprocess.run([binary], capture_output=True, text=True)
+        self.assertNotEqual(rust.returncode, 0)
+        self.assertIn("lhs item, rhs needle", rust.stderr)
+    def test_unsupported_manual_eq_witness_stays_blocked(self):
+        report = self.translate(r"""
+#[derive(Copy, Clone)]
+pub struct BadEq(pub u64);
+impl PartialEq for BadEq {
+    fn eq(&self, other: &Self) -> bool {
+        unsafe { *(1 as *const u64) == other.0 }
+    }
+}
+pub fn generic_contains<T: Copy + PartialEq>(xs: &[T], needle: T) -> bool {
+    xs.contains(&needle)
+}
+pub fn bad_probe() -> bool {
+    let xs = [BadEq(1)];
+    generic_contains(&xs, BadEq(1))
+}
+""")
+        functions = {item["rust"]: item for item in report["functions"]}
+        self.assertEqual(functions["bad_probe"]["todo"], "blocked by generic_contains__BadEq")
+        instance = next(
+            item for item in report["instances"] if item["name"] == "generic_contains__BadEq"
+        )
+        self.assertEqual(instance["todo"], "concrete trait witness")
