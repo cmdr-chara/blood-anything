@@ -199,7 +199,7 @@ pub fn generic_set_probe(n: i32) -> i32 {
 
     def test_order_dependent_and_manual_hash_negative(self):
         with tempfile.TemporaryDirectory() as temporary:
-            report, _ = self.translate(r"""
+            report, port = self.translate(r"""
 use std::collections::{HashMap, HashSet};
 
 pub fn ordered_keys(m: &HashMap<u64, u64>) -> Vec<u64> {
@@ -287,10 +287,23 @@ pub fn cell_fn_input(xs: &[Cell<u64>], f: fn(&Cell<u64>) -> u64) -> usize {
             self.assertEqual(functions["ordered_difference"]["todo"], "hash iteration order")
             self.assertEqual(functions["manual"]["todo"], "hash container key")
             self.assertIsNotNone(functions["custom_hasher"]["todo"])
-            self.assertEqual(
-                functions["manual_clone_copy"]["todo"],
-                "clone of a type with a handwritten Clone impl",
-            )
+            self.assertIsNone(functions["manual_clone_copy"]["todo"])
+            root = Path(temporary)
+            oracle = root / "oracle.rs"
+            oracle.write_text((root / "input.rs").read_text() + """
+fn main() { println!("{}", manual_clone_copy(&[Sneaky(1), Sneaky(2)])); }
+""")
+            subprocess.run(["rustc", "--edition=2024", oracle, "-o", root / "oracle"], check=True)
+            result = int(subprocess.check_output([root / "oracle"]))
+            self.assertEqual(result, 1)
+            (port / "dedup_test.blood").write_text(f"""namespace baport
+test "Clone coalesces distinct inputs" {{
+    let xs: [Sneaky] = [Sneaky {{ field0: 1 }}, Sneaky {{ field0: 2 }}]
+    assert manual_clone_copy(xs) == {result}
+}}
+""")
+            subprocess.run(["blood", "test", "--engine", "native", "--db", root / "native"],
+                           env=ENV, cwd=port, check=True)
             self.assertEqual(functions["external_key"]["todo"], "hash container key")
             self.assertEqual(functions["nested_enumerate_leak"]["todo"], "hash iteration order")
             self.assertEqual(functions["nested_impure_probe"]["todo"], "hash iteration order")

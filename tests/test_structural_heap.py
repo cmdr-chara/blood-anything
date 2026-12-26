@@ -1,27 +1,14 @@
 import json
 import os
 from pathlib import Path
-import re
-import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "skills/blood-anything"
-CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
-TOOLCHAIN = re.search(
-    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
-)[1]
+from test_typed import CLI, TOOLCHAIN, installed
 
 
-def installed():
-    if not shutil.which("rustup") or not shutil.which("blood"):
-        return False
-    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
-
-
+CHECKOUT = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", Path(__file__).resolve().parents[2] / "clones" / "Rust"))
 ORDERING_SOURCE = r'''
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
@@ -96,7 +83,7 @@ pub fn custom_order_probe(n: i32) -> i64 {
 '''
 
 REAL_SOURCE = r'''
-#[path="/home/ubuntu/repos/clones/Rust/src/greedy/smallest_range.rs"]
+#[path=''' + json.dumps(str(CHECKOUT / "src/greedy/smallest_range.rs")) + r''']
 mod smallest_range;
 pub use smallest_range::smallest_range;
 '''
@@ -109,7 +96,6 @@ class StructuralHeap(unittest.TestCase):
             [*CLI, source, target, *extra],
             capture_output=True,
             text=True,
-            env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -123,7 +109,6 @@ class StructuralHeap(unittest.TestCase):
             text=True,
             env={
                 **os.environ,
-                "BLOOD_CC": "/usr/bin/clang-19",
                 "BLOOD_NO_VERDICT_CACHE": "1",
             },
         )
@@ -150,6 +135,7 @@ class StructuralHeap(unittest.TestCase):
             self.assertIsNone(functions["unary_tuple_probe"]["todo"])
             self.assertIn("BinaryHeap", functions["custom_order_probe"]["todo"])
 
+    @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the Rust checkout")
     def test_real_smallest_range_oracle_and_native(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -165,7 +151,6 @@ class StructuralHeap(unittest.TestCase):
                 cwd=port,
                 capture_output=True,
                 text=True,
-                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
             )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])

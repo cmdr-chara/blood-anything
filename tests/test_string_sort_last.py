@@ -1,27 +1,14 @@
 import json
 import os
 from pathlib import Path
-import re
-import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "skills/blood-anything"
-CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
-TOOLCHAIN = re.search(
-    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
-)[1]
+from test_typed import CLI, TOOLCHAIN, installed
 
 
-def installed():
-    if not shutil.which("rustup") or not shutil.which("blood"):
-        return False
-    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
-
-
+CHECKOUT = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", Path(__file__).resolve().parents[2] / "clones" / "Rust"))
 SORT_LAST_SOURCE = r'''
 pub fn string_sort_probe(n: i32) -> u64 {
     let mut values = vec![
@@ -74,10 +61,17 @@ pub fn custom_string_sort_probe(mut values: Vec<Key>) -> u64 {
     values.len() as u64
 }
 pub fn range_last_probe(n: u64) -> Option<u64> { (0..n).last() }
+pub struct Override(u64);
+impl Iterator for Override {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> { None }
+    fn last(self) -> Option<u64> { Some(self.0) }
+}
+pub fn override_last(n: u64) -> u64 { Override(n).last().unwrap_or(42) }
 '''
 
 REAL_BWT_SOURCE = r'''
-#[path="/home/ubuntu/repos/clones/Rust/src/compression/burrows_wheeler_transform.rs"]
+#[path=''' + json.dumps(str(CHECKOUT / "src/compression/burrows_wheeler_transform.rs")) + r''']
 mod bwt;
 pub use bwt::{bwt_transform, reverse_bwt};
 '''
@@ -90,7 +84,6 @@ class StringSortLast(unittest.TestCase):
             [*CLI, source, target, *extra],
             capture_output=True,
             text=True,
-            env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
@@ -104,7 +97,6 @@ class StringSortLast(unittest.TestCase):
             text=True,
             env={
                 **os.environ,
-                "BLOOD_CC": "/usr/bin/clang-19",
                 "BLOOD_NO_VERDICT_CACHE": "1",
             },
         )
@@ -126,14 +118,16 @@ class StringSortLast(unittest.TestCase):
                     "string_sort_unstable_probe",
                     "chars_last_probe",
                     "take_last_probe",
+                    "override_last",
                 ],
             )
-            self.assertEqual(report["verified_samples"], 128)
+            self.assertEqual(report["verified_samples"], 160)
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertEqual(functions["custom_string_sort_probe"]["todo"], "sort of a non-scalar element")
             self.assertIsNotNone(functions["last_drop_probe"]["todo"])
             self.assertEqual(functions["range_last_probe"]["todo"], "iterator terminal last")
 
+    @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the Rust checkout")
     def test_real_bwt_oracle_check_and_native(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -151,7 +145,6 @@ class StringSortLast(unittest.TestCase):
                 cwd=port,
                 capture_output=True,
                 text=True,
-                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
             )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])

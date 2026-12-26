@@ -100,7 +100,7 @@ pub fn nested_or(left: Option<(P, P)>, right: Option<(P, P)>) -> u8 {
         functions = {item["name"]: item for item in report["functions"]}
         self.assertEqual(functions["nested_or"]["todo"], "pattern")
 
-    def test_copy_type_with_handwritten_clone_stays_todo(self):
+    def test_copy_type_with_handwritten_clone_dispatches_in_cloned(self):
         source = self.root / "handwritten_copy.rs"
         source.write_text("""
 #[derive(Copy)]
@@ -114,7 +114,17 @@ pub fn option(a: Option<&H>) -> Option<H> { a.cloned() }
         subprocess.run([*CLI, source, output], check=True)
         report = json.loads((output / "translation.json").read_text())
         functions = {item["name"]: item for item in report["functions"]}
-        for name in ("to_vec", "cloned", "option"):
+        self.assertIsNone(functions["cloned"]["todo"])
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + 'fn main() { println!("{}", cloned(11)); }')
+        subprocess.run(["rustc", oracle, "-o", self.root / "oracle"], check=True)
+        result = int(subprocess.check_output([self.root / "oracle"]))
+        (output / "clone_test.blood").write_text(
+            f'namespace baport\ntest "manual Clone" {{ assert cloned(11) == {result} }}\n'
+        )
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "clone.db"],
+                       check=True, cwd=output)
+        for name in ("to_vec", "option"):
             self.assertEqual(
                 functions[name]["todo"], "clone of a type with a handwritten Clone impl"
             )

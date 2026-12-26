@@ -1,0 +1,108 @@
+"""Compare print macro output byte-for-byte on separate services."""
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+
+from test_typed import CLI, TOOLCHAIN, installed
+
+
+SOURCE = r'''
+fn tick(n: &mut i32) -> i32 { *n += 1; *n }
+pub fn emit<T: Copy>(_marker: T, text: &str) -> i32 {
+    let mut n = 0;
+    print!("{1}/{0}/{1} ", tick(&mut n), tick(&mut n));
+    println!("{}={}", text, -7);
+    eprint!("error: ");
+    eprintln!("{text} {}", n);
+    n
+}
+pub fn run() -> i32 { emit(3u8, "café 水") }
+pub fn output() { println!("done"); }
+pub fn error() { eprintln!("oops"); }
+pub fn main() { output(); }
+pub fn entry() { main(); }
+struct Loud;
+impl std::fmt::Display for Loud {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        print!("inner");
+        f.write_str("outer")
+    }
+}
+pub fn nested() { println!("prefix {Loud}"); }
+pub fn indirect(args: std::fmt::Arguments<'_>) { print!("{args}"); }
+'''
+
+ORACLE = '''
+use translated::{entry, error, run};
+fn main() {
+    entry();
+    error();
+    for _ in 0..3 { assert_eq!(run(), 2); }
+}
+'''
+
+
+def capture(stream, expected):
+    text = json.dumps(expected.decode("utf-8"), ensure_ascii=False)
+    return f'''
+service Inspect{stream} {{ fn verify(); }}
+layer Record{stream}: Ba{stream}, Inspect{stream} {{
+    let state: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn write(text: str) {{ state.with(|mut parts| parts.push(text.clone())) }}
+    fn verify() {{
+        state.with(|mut parts| {{
+            let buf = "".clone()
+            for i in 0u64..parts.len() {{ buf.push(parts[i]) }}
+            assert buf == {text}
+        }})
+    }}
+}}
+'''
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class PrintServices(unittest.TestCase):
+    def test_output_streams_and_argument_order(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "input.rs"
+            port = root / "port"
+            source.write_text(SOURCE)
+            subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
+            report = json.loads((port / "translation.json").read_text())
+            items = {f["name"]: f for f in report["functions"] + report["instances"]}
+            for name in ["emit", "emit__u8", "run"]:
+                self.assertCountEqual(items[name]["needs"], ["BaStderr", "BaStdout"])
+            self.assertEqual(items["output"]["needs"], ["BaStdout"])
+            self.assertEqual(items["error"]["needs"], ["BaStderr"])
+            for name in ["indirect", "nested"]:
+                self.assertTrue(items[name]["todo"])
+
+            oracle = root / "oracle.rs"
+            oracle.write_text("mod translated {\n" + SOURCE + "}\n" + ORACLE)
+            exe = root / "oracle"
+            subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                            "-o", exe], check=True)
+            expected = subprocess.run([exe], capture_output=True, check=True)
+            layers = capture("Stdout", expected.stdout) + capture("Stderr", expected.stderr)
+            (port / "streams_test.blood").write_text("namespace baport\n" + layers + '''
+test "output with repeated and reordered arguments" {
+    provide { RecordStdout, RecordStderr } {
+        entry()
+        error()
+        assert emit<u8>(3u8, "café 水") == 2
+        assert emit__u8(3u8, "café 水") == 2
+        assert run() == 2
+        InspectStdout.verify()
+        InspectStderr.verify()
+    }
+}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            subprocess.run(["blood", "check", "--db", root / "check"], cwd=port, env=env, check=True)
+            out = subprocess.check_output(["blood", "test", "--engine", "native", "--db",
+                                           root / "native"], cwd=port, env=env, text=True)
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", out)

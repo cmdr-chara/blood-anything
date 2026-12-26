@@ -1,27 +1,14 @@
 import json
 import os
 from pathlib import Path
-import re
-import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "skills/blood-anything"
-CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
-TOOLCHAIN = re.search(
-    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
-)[1]
+from test_typed import CLI, TOOLCHAIN, installed
 
 
-def installed():
-    if not shutil.which("rustup") or not shutil.which("blood"):
-        return False
-    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
-
-
+CHECKOUT = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", Path(__file__).resolve().parents[2] / "clones" / "Rust"))
 ZIP_SOURCE = r"""
 pub fn zip_assign<T: Copy>(target: &mut Vec<T>, values: &[T]) {
     for (target, value) in target.iter_mut().zip(values.iter()) {
@@ -76,7 +63,6 @@ class VecZipMut(unittest.TestCase):
             [*CLI, source, target, *extra],
             capture_output=True,
             text=True,
-            env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return source
@@ -91,7 +77,6 @@ class VecZipMut(unittest.TestCase):
             text=True,
             env={
                 **os.environ,
-                "BLOOD_CC": "/usr/bin/clang-19",
                 "BLOOD_NO_VERDICT_CACHE": "1",
             },
         )
@@ -154,15 +139,15 @@ class VecZipMut(unittest.TestCase):
             self.assertEqual(rust.returncode, 0, rust.stderr)
             self.assertEqual(len(rust.stdout.splitlines()), 6)
 
+    @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the Rust checkout")
     def test_real_perceptron_oracle_and_native(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             crate_port = root / "crate-port"
             result = subprocess.run(
-                [*CLI, "/home/ubuntu/repos/clones/Rust/Cargo.toml", crate_port],
+                [*CLI, CHECKOUT / "Cargo.toml", crate_port],
                 capture_output=True,
                 text=True,
-                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             report = json.loads((crate_port / "translation.json").read_text())
@@ -185,7 +170,7 @@ class VecZipMut(unittest.TestCase):
 
             oracle = root / "perceptron-oracle.rs"
             oracle.write_text(r'''
-#[path="/home/ubuntu/repos/clones/Rust/src/machine_learning/perceptron.rs"]
+#[path=''' + json.dumps(str(CHECKOUT / "src/machine_learning/perceptron.rs")) + r''']
 mod perceptron;
 use perceptron::{perceptron,classify};
 fn main() {

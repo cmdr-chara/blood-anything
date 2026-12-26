@@ -2636,7 +2636,55 @@ fn algorithm_constructors_and_slices() {
     println!("}}");
 }
 
+fn algorithm_services() {
+    let mut values = [3i32, 1, 2];
+    the_algorithms_rust::sorting::bogo_sort(&mut values);
+    let result = the_algorithms_rust::math::log(2u32, 8u32, 1e-8);
+    println!(r#"layer SortTime: BaClock {{
+    fn since_unix_epoch() -> std.Result<BaDuration, BaDurationError> {{
+        .Ok(BaDuration {{ secs: 17u64, nanos: 451000000u32 }})
+    }}
+}}
+test "generic sort with a supplied clock" {{
+    provide {{ SortTime }} {{
+        let values: [i32; 3] = [3, 1, 2]
+        bogo_sort<i32>(mut values)
+        assert values == {values:?}
+    }}
+}}
+service InspectLog {{ fn verify(); }}
+layer LogOutput: BaStdout, InspectLog {{
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn write(text: str) {{
+        assert text == "Log does not support negative argument or negative base.\n"
+        assert count.fetch_add(1u64, std.sync.Ordering.AcqRel) == 0
+    }}
+    fn verify() {{ assert count.load(std.sync.Ordering.Acquire) == 1 }}
+}}
+test "generic logarithm reports an invalid base" {{
+    provide {{ BaFfi, LogOutput }} {{
+        assert log<u32, u32>(2u32, 8u32, 0.00000001f64).to_bits() == {}u64
+        let invalid = log<u32, u32>(0u32, 8u32, 0.00000001f64)
+        assert invalid != invalid
+        InspectLog.verify()
+    }}
+}}"#, result.to_bits());
+}
+
 fn algorithms() {
+    algorithm_services();
+    println!("test \"greedy change with descending scalar comparisons\" {{");
+    for (coins, amount) in [
+        (&[][..], 12),
+        (&[1, 5, 2], 0),
+        (&[5, 1, 5, 2], 17),
+        (&[7, 4], 10),
+        (&[2, 10, 5, 1, 50, 20, 100, 500], 987),
+    ] {
+        let change = the_algorithms_rust::greedy::find_minimum_change(coins, amount);
+        println!("    assert find_minimum_change({coins:?}, {amount}) == {change:?}");
+    }
+    println!("}}");
     algorithm_constructors_and_slices();
     integer_formats_and_powers();
     generic_slice_clones();

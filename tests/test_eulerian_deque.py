@@ -1,27 +1,14 @@
 import json
 import os
 from pathlib import Path
-import re
-import shutil
 import subprocess
-import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[1]
-SKILL = ROOT / "skills/blood-anything"
-CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
-TOOLCHAIN = re.search(
-    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
-)[1]
+from test_typed import CLI, TOOLCHAIN, installed
 
 
-def installed():
-    if not shutil.which("rustup") or not shutil.which("blood"):
-        return False
-    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
-
-
+CHECKOUT = Path(os.environ.get("BA_ALGORITHMS_CHECKOUT", Path(__file__).resolve().parents[2] / "clones" / "Rust"))
 GENERIC_FIELD_SOURCE = r"""
 use std::collections::LinkedList;
 pub struct Solver<T: Copy> { pub path: LinkedList<T> }
@@ -76,7 +63,6 @@ class EulerianDeque(unittest.TestCase):
             [*CLI, source, target, *extra],
             capture_output=True,
             text=True,
-            env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return source
@@ -91,13 +77,13 @@ class EulerianDeque(unittest.TestCase):
             text=True,
             env={
                 **os.environ,
-                "BLOOD_CC": "/usr/bin/clang-19",
                 "BLOOD_NO_VERDICT_CACHE": "1",
             },
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("executed=1 passed=1", result.stdout)
 
+    @unittest.skipUnless((CHECKOUT / "Cargo.toml").is_file(), "requires the Rust checkout")
     def test_field_push_front_generic_and_real_eulerian_oracle(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -142,10 +128,9 @@ class EulerianDeque(unittest.TestCase):
 
             crate_port = root / "crate-port"
             result = subprocess.run(
-                [*CLI, "/home/ubuntu/repos/clones/Rust/Cargo.toml", crate_port],
+                [*CLI, CHECKOUT / "Cargo.toml", crate_port],
                 capture_output=True,
                 text=True,
-                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             crate_report = json.loads((crate_port / "translation.json").read_text())
@@ -170,7 +155,7 @@ class EulerianDeque(unittest.TestCase):
 
             euler_oracle = root / "euler-oracle.rs"
             euler_oracle.write_text(r'''
-#[path="/home/ubuntu/repos/clones/Rust/src/graph/eulerian_path.rs"]
+#[path=''' + json.dumps(str(CHECKOUT / "src/graph/eulerian_path.rs")) + r''']
 mod eulerian_path;
 fn main() {
     println!("{:?}", eulerian_path::find_eulerian_path(4, vec![(0,1),(1,2),(2,3),(3,0)]));

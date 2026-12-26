@@ -80,6 +80,35 @@ test "stable non-Copy elements" {
 """)
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_unstable_scalar_comparators(self):
+        _, report = self.translate("""
+pub fn sort_probe(seed: i32, count: u32) -> i32 {
+    let mut v = Vec::new();
+    for i in 0..count % 64 {
+        v.push(seed.wrapping_add(i as i32) % 7);
+    }
+    if seed < 0 {
+        v.sort_unstable_by(|a, b| b.cmp(a));
+    } else {
+        v.sort_unstable_by(|a, b| a.cmp(b));
+    }
+    let mut out = 0i32;
+    for x in v { out = out.wrapping_mul(31).wrapping_add(x); }
+    out
+}
+pub fn ties(v: &mut [(u32, u32)]) { v.sort_unstable_by(|a, b| a.0.cmp(&b.0)); }
+pub fn same(v: &mut [u32]) { v.sort_unstable_by(|a, _b| a.cmp(a)); }
+pub fn effects(v: &mut [u32], n: &mut u32) {
+    v.sort_unstable_by(|a, b| { *n += 1; a.cmp(b) });
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["verified_symbols"], ["sort_probe"])
+        self.assertEqual(report["verified_samples"], 128)
+        self.assertEqual(
+            {f["rust"]: f["todo"] for f in report["functions"] if f["todo"]},
+            dict.fromkeys(["ties", "same", "effects"], "unstable sort comparator"),
+        )
+
     def test_rejected_callbacks(self):
         _, report = self.translate("""
 pub fn stateful_key(v: &mut [u32], n: &mut u32) {

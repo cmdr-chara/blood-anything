@@ -11,119 +11,6 @@ enum TextCallback {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
-    // Prove from MIR that a concrete `Iterator::last` override is only a
-    // forward to `next_back` on the same receiver. The shape admitted here is
-    // the whole body: borrow the sole input mutably, call next_back once,
-    // return that result, and otherwise contain only storage markers.
-    fn mir_last_forwards_next_back(&self, id: DefId) -> bool {
-        use rustc_middle::mir;
-        if !self.tcx.is_mir_available(id) {
-            return false;
-        }
-        let body = self.tcx.optimized_mir(id);
-        if body.arg_count != 1 || body.basic_blocks.len() != 2 {
-            return false;
-        }
-        let input = mir::Local::from_usize(1);
-        // A forwarding override is observably the back element only when the
-        // iterator implementation itself is standard, concrete data-driven
-        // code. A type parameter could be a user iterator whose next and
-        // next_back streams do not agree, so the forward is not enough there.
-        let input_ty = body.local_decls[input].ty.peel_refs();
-        let standard_input = input_ty.ty_adt_def().is_some_and(|def| {
-            matches!(
-                self.tcx.crate_name(def.did().krate).as_str(),
-                "core" | "alloc" | "std"
-            )
-        });
-        if input_ty.has_non_region_param() || !standard_input {
-            return false;
-        }
-        let mut reference = None;
-        for statement in &body.basic_blocks[mir::BasicBlock::ZERO].statements {
-            match &statement.kind {
-                mir::StatementKind::StorageLive(_) | mir::StatementKind::StorageDead(_) => {}
-                mir::StatementKind::Assign(assign) => {
-                    let (destination, rvalue) = &**assign;
-                    let mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place) = rvalue else {
-                        return false;
-                    };
-                    if !destination.projection.is_empty()
-                        || !place.projection.is_empty()
-                        || place.local != input
-                        || reference.is_some()
-                    {
-                        return false;
-                    }
-                    reference = Some(destination.local);
-                }
-                _ => return false,
-            }
-        }
-        let Some(reference) = reference else {
-            return false;
-        };
-        let mir::TerminatorKind::Call {
-            func,
-            args: call_args,
-            destination,
-            target: Some(target_bb),
-            ..
-        } = &body.basic_blocks[mir::BasicBlock::ZERO].terminator().kind
-        else {
-            return false;
-        };
-        if *target_bb != mir::BasicBlock::from_usize(1)
-            || destination.local != mir::Local::ZERO
-            || !destination.projection.is_empty()
-            || call_args.len() != 1
-        {
-            return false;
-        }
-        let operand = call_args[0].node.clone();
-        let (mir::Operand::Move(place) | mir::Operand::Copy(place)) = operand else {
-            return false;
-        };
-        if place.local != reference || !place.projection.is_empty() {
-            return false;
-        }
-        let func_ty = func.ty(&body.local_decls, self.tcx);
-        let ty::FnDef(callee, _) = *func_ty.kind() else {
-            return false;
-        };
-        let next_back = self
-            .tcx
-            .opt_associated_item(callee)
-            .and_then(|item| item.trait_item_def_id())
-            .unwrap_or(callee);
-        if self.tcx.item_name(next_back).as_str() != "next_back" {
-            return false;
-        }
-        let Some(owner) = self
-            .tcx
-            .opt_associated_item(next_back)
-            .map(|item| item.container_id(self.tcx))
-        else {
-            return false;
-        };
-        if !(self.tcx.crate_name(owner.krate).as_str() == "core"
-            && self.tcx.item_name(owner).as_str() == "DoubleEndedIterator")
-        {
-            return false;
-        }
-        body.basic_blocks[mir::BasicBlock::from_usize(1)]
-            .statements
-            .iter()
-            .all(|statement| matches!(
-                statement.kind,
-                mir::StatementKind::StorageLive(_) | mir::StatementKind::StorageDead(_)
-            ))
-            && matches!(
-                body.basic_blocks[mir::BasicBlock::from_usize(1)].terminator().kind,
-                mir::TerminatorKind::Return
-            )
-    }
-
     fn repeatable_clone_element(&self, element_ty: Ty<'tcx>) -> bool {
         if element_ty.is_primitive() && !wide_int(element_ty) {
             return true;
@@ -2096,17 +1983,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let item_ty = recv_item(self.tcx, env, self.check.expr_ty(recv))
                             .ok_or("cloned item")?;
+                        // Iterator::cloned is valid only for Item = &T and
+                        // clones exactly T. Do not peel nested references:
+                        // cloning &&T copies the shared reference itself, so
+                        // it must never dispatch Clone on T.
+                        let ty::Ref(_, target_ty, hir::Mutability::Not) = *item_ty.kind() else {
+                            return Err("cloned item".into());
+                        };
+                        if matches!(target_ty.kind(), ty::Ref(_, _, hir::Mutability::Not)) {
+                            return Ok((source, indexable));
+                        }
                         // Even a Copy parameter cannot be moved out of a
                         // Blood view. Generic parameters and handwritten Clone
                         // implementations therefore use the real Clone witness;
                         // structural inert data can use Blood's deep clone.
-                        let peeled = item_ty.peel_refs();
-                        let dispatch_clone = matches!(peeled.kind(), ty::Param(_) | ty::Alias(..))
-                            || self.handwritten_clone(item_ty);
-                        if !dispatch_clone && !self.plain_copy_data(item_ty) {
+                        let dispatch_clone = matches!(target_ty.kind(), ty::Param(_) | ty::Alias(..))
+                            || self.handwritten_clone(target_ty);
+                        if !dispatch_clone && !self.plain_copy_data(target_ty) {
                             return Err("cloned item".into());
                         }
-                        if !dispatch_clone && peeled.is_primitive() {
+                        if !dispatch_clone && target_ty.is_primitive() {
                             return Ok((source, indexable));
                         }
                         let cloned =
@@ -2114,7 +2010,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         if dispatch_clone {
                             let clone_trait = self.tcx.lang_items().clone_trait().ok_or("Clone")?;
                             let clone_method = self.tcx.lang_items().clone_fn().ok_or("Clone::clone")?;
-                            let mut actual = peeled;
+                            let mut actual = target_ty;
                             if let ty::Param(param) = actual.kind()
                                 && let Some(args) = self.key.args
                             {
@@ -3093,60 +2989,95 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(None)
     }
 
-    // Conservative scan for predicates that are pure and total on every
-    // input: no calls of any kind, no mutation, no arithmetic that can
-    // overflow or trap, no panicking forms. Only literals, place reads,
-    // comparisons, boolean logic and struct/enum-less expressions pass, so
-    // the result cannot depend on how many times or in which order the
-    // predicate runs. This deliberately rejects benign arithmetic: it is a
-    // one-sided gate.
-    pub(super) fn pure_total_predicate(&mut self, arg: &'tcx Expr<'tcx>) -> bool {
-        fn scan(check: &ty::TypeckResults<'_>, e: &Expr<'_>, depth: u32) -> bool {
-            let scalar = |e: &Expr<'_>| {
-                let ty = check.expr_ty(e).peel_refs();
-                ty.is_bool() || ty.is_char() || ty.is_numeric() || ty.is_str()
-            };
-            if depth > 24 {
-                return false;
-            }
-            match e.kind {
-                E::Lit(_) | E::Path(_) => true,
-                E::Unary(op, inner) => {
-                    matches!(op, UnOp::Not | UnOp::Deref)
-                        && !check.is_method_call(e)
-                        && scan(check, inner, depth + 1)
-                }
-                E::Binary(op, left, right) => {
-                    matches!(
-                        op.node,
-                        hir::BinOpKind::Eq
-                            | hir::BinOpKind::Ne
-                            | hir::BinOpKind::Lt
-                            | hir::BinOpKind::Le
-                            | hir::BinOpKind::Gt
-                            | hir::BinOpKind::Ge
-                            | hir::BinOpKind::And
-                            | hir::BinOpKind::Or
-                    ) && scalar(left)
-                        && scalar(right)
-                        && scan(check, left, depth + 1)
-                        && scan(check, right, depth + 1)
-                }
-                E::Cast(inner, _) => scalar(inner) && scalar(e) && scan(check, inner, depth + 1),
-                E::Tup(parts) => parts.iter().all(|part| scan(check, part, depth + 1)),
-                E::If(cond, yes, no) => {
-                    scan(check, cond, depth + 1)
-                        && scan(check, yes, depth + 1)
-                        && no.is_some_and(|no| scan(check, no, depth + 1))
-                }
-                E::Block(block, _) => {
-                    block.stmts.is_empty()
-                        && block.expr.is_some_and(|inner| scan(check, inner, depth + 1))
-                }
-                E::DropTemps(inner) | E::Use(inner, _) => scan(check, inner, depth + 1),
-                _ => false,
-            }
+    // Conservative scan for an expression that is pure and total on every
+    // input: no mutation, no arithmetic that can overflow or trap, no
+    // panicking forms and no calls except rustc-resolved scalar classifier
+    // methods. The result cannot depend on how many times or in which order
+    // the expression runs. This deliberately rejects benign arithmetic: it
+    // is a one-sided gate.
+    fn pure_total_expr(
+        tcx: TyCtxt<'tcx>,
+        check: &ty::TypeckResults<'tcx>,
+        e: &Expr<'tcx>,
+        depth: u32,
+    ) -> bool {
+        let scalar = |e: &Expr<'tcx>| {
+            let ty = check.expr_ty(e).peel_refs();
+            ty.is_bool() || ty.is_char() || ty.is_numeric() || ty.is_str()
+        };
+        if depth > 24 {
+            return false;
         }
+        let scan = |inner: &Expr<'tcx>| Self::pure_total_expr(tcx, check, inner, depth + 1);
+        match e.kind {
+            E::Lit(_) | E::Path(_) => true,
+            E::MethodCall(segment, receiver, [], _) => {
+                let classifies_char = matches!(
+                    segment.ident.as_str(),
+                    "is_alphabetic"
+                        | "is_alphanumeric"
+                        | "is_ascii"
+                        | "is_ascii_alphabetic"
+                        | "is_ascii_alphanumeric"
+                        | "is_ascii_control"
+                        | "is_ascii_digit"
+                        | "is_ascii_graphic"
+                        | "is_ascii_hexdigit"
+                        | "is_ascii_lowercase"
+                        | "is_ascii_punctuation"
+                        | "is_ascii_uppercase"
+                        | "is_ascii_whitespace"
+                        | "is_control"
+                        | "is_lowercase"
+                        | "is_numeric"
+                        | "is_uppercase"
+                        | "is_whitespace"
+                );
+                classifies_char
+                    && check.expr_ty(receiver).peel_refs().is_char()
+                    && check
+                        .type_dependent_def_id(e.hir_id)
+                        .is_some_and(|id| {
+                            tcx.crate_name(id.krate).as_str() == "core"
+                                && tcx.trait_of_assoc(id).is_none()
+                        })
+                    && scan(receiver)
+            }
+            E::Unary(op, inner) => {
+                matches!(op, UnOp::Not | UnOp::Deref)
+                    && !check.is_method_call(e)
+                    && scan(inner)
+            }
+            E::Binary(op, left, right) => {
+                matches!(
+                    op.node,
+                    hir::BinOpKind::Eq
+                        | hir::BinOpKind::Ne
+                        | hir::BinOpKind::Lt
+                        | hir::BinOpKind::Le
+                        | hir::BinOpKind::Gt
+                        | hir::BinOpKind::Ge
+                        | hir::BinOpKind::And
+                        | hir::BinOpKind::Or
+                ) && scalar(left)
+                    && scalar(right)
+                    && scan(left)
+                    && scan(right)
+            }
+            E::Cast(inner, _) => scalar(inner) && scalar(e) && scan(inner),
+            E::Tup(parts) => parts.iter().all(|part| scan(part)),
+            E::If(cond, yes, no) => {
+                scan(cond) && scan(yes) && no.is_some_and(|no| scan(no))
+            }
+            E::Block(block, _) => {
+                block.stmts.is_empty() && block.expr.is_some_and(|inner| scan(inner))
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => scan(inner),
+            _ => false,
+        }
+    }
+
+    pub(super) fn pure_total_predicate(&mut self, arg: &'tcx Expr<'tcx>) -> bool {
         let callback_expr = match arg.kind {
             E::Path(ref path)
                 if let Res::Local(path_key) = self.check.qpath_res(path, arg.hir_id)
@@ -3160,7 +3091,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return false;
         };
         let body = self.tcx.hir_body(closure.body);
-        scan(&self.check, body.value, 0)
+        Self::pure_total_expr(self.tcx, &self.check, body.value, 0)
     }
 
     // Between a hash container and an order-free terminal only per-item pure
@@ -3764,8 +3695,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let before_args =
             matches!(name, "fold" | "rposition" | "nth") || self.captures_by_value(args);
         // Hash container iteration is only exact when the consuming terminal
-        // cannot depend on iteration order. The rule number is checked inside
-        // the hash iteration emission against the iterated types.
+        // cannot depend on iteration order (or when a manual loop was proved
+        // order-free before reaching this pipeline). The rule number is
+        // checked inside the hash iteration emission against the iterated types.
         let out = self.check.expr_ty(e);
         let hash_rule = match name {
             "collect" if self.program.types.hash_set(out) => 5,
@@ -3860,7 +3792,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("try_fold output".into());
             }
             let acc_ty = output_args.type_at(0);
-            if !self.plain_copy_data(acc_ty) || self.program.types.borrowed(acc_ty) {
+            let borrowed_acc = self.program.types.borrowed(acc_ty);
+            let borrowed_snapshot = match acc_ty.kind() {
+                ty::Ref(_, inner, hir::Mutability::Not) if borrowed_acc => {
+                    self.program.types.snapshot_cloneable_data(*inner)
+                }
+                _ => false,
+            };
+            if (!self.plain_copy_data(acc_ty) || borrowed_acc) && !borrowed_snapshot {
                 return Err("try_fold accumulator".into());
             }
             let mut uses_try = false;
@@ -3928,7 +3867,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             steps.push(format!(
                 "match {step} {{ .Some({value}) => {acc} = {value}, .None => {{\n    {failed} = true\n    break\n}} }}"
             ));
-            setup.push(format!("let {acc}: {acc_blood} = {}", self.expr(init)?));
+            let initial = self.expr(init)?;
+            if borrowed_snapshot {
+                // Shared accumulators are only navigation cursors in Rust. The
+                // erased representation cannot store that loan across the loop,
+                // so keep one deep snapshot of immutable, destructor-free data.
+                // Later reference results are snapshots through the same
+                // representation, and the final value is moved out once.
+                setup.push(format!("let {acc}: {acc_blood} = ({initial}).clone()"));
+            } else {
+                setup.push(format!("let {acc}: {acc_blood} = {initial}"));
+            }
             setup.push(format!("let {failed}: bool = false"));
             setup.extend(captures);
             setup.push(format!("for {binder} in {source} {}", block(&steps)));
@@ -3969,23 +3918,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 )
             }
             ("last", []) => {
-                // The default consumes the whole iterator and keeps only the
-                // final item. A concrete override is admitted only when its
-                // optimized MIR is exactly a next_back forward on standard
-                // concrete data; other overrides may fuse work, panic
-                // differently, or observe an inconsistent interior.
+                // The default consumes every item. For str::chars, walking
+                // the immutable UTF-8 text forward also yields the final
+                // scalar without any observable per-item effects.
                 let id = self
                     .check
                     .type_dependent_def_id(e.hir_id)
                     .ok_or("iterator terminal last")?;
                 let (target, _) = self.resolved(id, self.check.node_args(e.hir_id));
-                let forwarding = target != id && self.mir_last_forwards_next_back(target);
-                if (target != id && !forwarding)
-                    || matches!(
-                        self.check.expr_ty(recv).peel_refs().kind(),
-                        ty::Param(_) | ty::Alias(..)
-                    )
-                {
+                let receiver = self.check.expr_ty(recv).peel_refs();
+                let standard_default = target == id
+                    && !receiver.has_param()
+                    && receiver.ty_adt_def().is_some_and(|def| {
+                        !def.did().is_local()
+                            && matches!(self.tcx.crate_name(def.did().krate).as_str(), "core" | "alloc" | "std")
+                    });
+                if !standard_default && self.direct_chars_receiver(recv).is_none() {
                     return Err("iterator terminal last".into());
                 }
                 let ty::Adt(def, output_args) = self.check.expr_ty(e).kind() else {
@@ -4328,6 +4276,527 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         setup.extend(captures);
         setup.extend([format!("for {binder} in {source} {}", block(&steps)), acc]);
         Ok(block(&setup))
+    }
+
+    fn sole_expr<'a>(mut e: &'a Expr<'tcx>) -> Option<&'a Expr<'tcx>> {
+        loop {
+            match e.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => e = inner,
+                E::Block(block, _) => {
+                    if block.stmts.is_empty() {
+                        e = block.expr?;
+                    } else if block.expr.is_none() && block.stmts.len() == 1 {
+                        e = match block.stmts[0].kind {
+                            StmtKind::Expr(inner) | StmtKind::Semi(inner) => inner,
+                            _ => return None,
+                        };
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return Some(e),
+            }
+        }
+    }
+
+    fn single_pattern_binding(pat: &Pat<'tcx>) -> Option<hir::HirId> {
+        match pat.kind {
+            PatKind::Binding(_, key, _, None) => Some(key),
+            PatKind::Ref(inner, _, _) => Self::single_pattern_binding(inner),
+            _ => None,
+        }
+    }
+
+    // A validation loop over unique keys is order-independent when its only
+    // action is `if total_pure_condition { return constant_value }`. Every
+    // offending item yields the same value, no item is consumed or mutated,
+    // and the pure condition has no order-dependent effects. The admitted
+    // constant value is deliberately narrow: data construction only, with no
+    // arithmetic, indexing or calls other than enum/struct constructors.
+    fn order_free_validation_loop(
+        &mut self,
+        pat: &Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+    ) -> bool {
+        fn value_is_order_free(
+            check: &ty::TypeckResults<'_>,
+            item: hir::HirId,
+            e: &Expr<'_>,
+            depth: u32,
+        ) -> bool {
+            if depth > 24 {
+                return false;
+            }
+            let scan = |inner: &Expr<'_>| value_is_order_free(check, item, inner, depth + 1);
+            match e.kind {
+                E::Lit(_) => true,
+                E::Path(ref path) => !matches!(
+                    check.qpath_res(path, e.hir_id),
+                    Res::Local(id) if id == item
+                ),
+                E::Call(fun, args) => {
+                    let constructor = matches!(
+                        fun.kind,
+                        E::Path(ref path)
+                            if matches!(
+                                check.qpath_res(path, fun.hir_id),
+                                Res::Def(hir::def::DefKind::Ctor(..), _)
+                            )
+                    );
+                    constructor && args.iter().all(|arg| scan(arg))
+                }
+                E::Struct(_, fields, hir::StructTailExpr::None) => {
+                    fields.iter().all(|field| scan(field.expr))
+                }
+                E::Tup(parts) | E::Array(parts) => parts.iter().all(|part| scan(part)),
+                E::Block(block, _) => {
+                    block.stmts.is_empty() && block.expr.is_some_and(|inner| scan(inner))
+                }
+                E::DropTemps(inner) | E::Use(inner, _) => scan(inner),
+                _ => false,
+            }
+        }
+        let Some(item) = Self::single_pattern_binding(pat) else {
+            return false;
+        };
+        let Some(body) = Self::sole_expr(body) else {
+            return false;
+        };
+        let E::If(cond, then, None) = body.kind else {
+            return false;
+        };
+        if !Self::pure_total_expr(self.tcx, &self.check, cond, 0) {
+            return false;
+        }
+        let Some(then) = Self::sole_expr(then) else {
+            return false;
+        };
+        let E::Ret(Some(value)) = then.kind else {
+            return false;
+        };
+        value_is_order_free(&self.check, item, value, 0)
+    }
+
+    fn map_key_binding(pat: &Pat<'tcx>) -> Option<hir::HirId> {
+        // Require the complete key. A tuple projection can collapse two
+        // different keys and make the last write depend on iteration order.
+        let PatKind::Tuple([key, _], dots) = pat.kind else {
+            return None;
+        };
+        if dots.as_opt_usize().is_some() {
+            return None;
+        }
+        Self::single_pattern_binding(key)
+    }
+
+    pub(super) fn expr_local(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {
+        let E::Path(ref path) = e.kind else {
+            return None;
+        };
+        match self.check.qpath_res(path, e.hir_id) {
+            Res::Local(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    // Recognize iteration sources whose items carry a unique hash key. Values
+    // of a map are deliberately excluded: duplicates there would make an
+    // insertion race order-dependent.
+    fn unique_key_source(&mut self, source: &'tcx Expr<'tcx>, pat: &Pat<'tcx>) -> Option<hir::HirId> {
+        if let E::MethodCall(segment, receiver, [], _) = source.kind {
+            let method = self.check.type_dependent_def_id(source.hir_id)?;
+            if method.is_local() || self.tcx.crate_name(method.krate).as_str() != "std"
+                || self.tcx.trait_of_assoc(method).is_some()
+            {
+                return None;
+            }
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            if self.program.types.hash_map(receiver_ty) {
+                return match segment.ident.as_str() {
+                    "keys" => Self::single_pattern_binding(pat),
+                    "iter" => Self::map_key_binding(pat),
+                    _ => None,
+                };
+            }
+            if self.program.types.hash_set(receiver_ty) && segment.ident.as_str() == "iter" {
+                return Self::single_pattern_binding(pat);
+            }
+        }
+        let source_ty = self.check.expr_ty(source).peel_refs();
+        if self.program.types.hash_set(source_ty) {
+            return Self::single_pattern_binding(pat);
+        }
+        if self.program.types.hash_map(source_ty) {
+            return Self::map_key_binding(pat);
+        }
+        None
+    }
+
+    fn structural_clone_call(&mut self, e: &Expr<'tcx>) -> bool {
+        let Some(id) = self.check.type_dependent_def_id(e.hir_id) else {
+            return false;
+        };
+        let cloned = self.check.expr_ty(e).peel_refs();
+        self.tcx.lang_items().clone_fn() == Some(id)
+            && self.program.types.cloneable_data(cloned)
+            && !self.program.types.handwritten_clone_data(cloned)
+    }
+
+    fn standard_clone_of_key(
+        &mut self,
+        e: &Expr<'tcx>,
+        key: hir::HirId,
+        depth: u32,
+    ) -> bool {
+        if depth > 12 || self.check.expr_ty(e).peel_refs() != self.check.node_type(key).peel_refs() {
+            return false;
+        }
+        match e.kind {
+            E::Path(_) => self.expr_local(e) == Some(key),
+            E::MethodCall(segment, receiver, [], _) if segment.ident.as_str() == "clone" => {
+                self.structural_clone_call(e)
+                    && self.standard_clone_of_key(receiver, key, depth + 1)
+            }
+            E::Unary(UnOp::Deref, inner) if !self.check.is_method_call(e) => {
+                self.standard_clone_of_key(inner, key, depth + 1)
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => {
+                self.standard_clone_of_key(inner, key, depth + 1)
+            }
+            E::Block(block, _) => {
+                block.stmts.is_empty()
+                    && block
+                        .expr
+                        .is_some_and(|inner| self.standard_clone_of_key(inner, key, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    // Data usable inside an order-free rebuild iteration. This is intentionally
+    // narrower than ordinary translation: constructor and structural clone
+    // evaluation only, with no indexing, arithmetic, user calls or reads of an
+    // output container. Reads of immutable outer state are stable because the
+    // admitted loop cannot mutate that state.
+    fn rebuild_data_expr(
+        &mut self,
+        e: &Expr<'tcx>,
+        outputs: &HashSet<hir::HirId>,
+        depth: u32,
+    ) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        let scan = |this: &mut Self, inner: &Expr<'tcx>| {
+            this.rebuild_data_expr(inner, outputs, depth + 1)
+        };
+        match e.kind {
+            E::Lit(_) => true,
+            E::Path(_) => self.expr_local(e).is_none_or(|id| !outputs.contains(&id)),
+            E::MethodCall(segment, receiver, [], _) if segment.ident.as_str() == "clone" => {
+                self.structural_clone_call(e)
+                    && scan(self, receiver)
+            }
+            E::Call(fun, args) => {
+                let constructor = matches!(
+                    fun.kind,
+                    E::Path(ref path)
+                        if matches!(
+                            self.check.qpath_res(path, fun.hir_id),
+                            Res::Def(hir::def::DefKind::Ctor(..), _)
+                        )
+                );
+                constructor && args.iter().all(|arg| scan(self, arg))
+            }
+            E::Struct(_, fields, hir::StructTailExpr::None) => {
+                fields.iter().all(|field| scan(self, field.expr))
+            }
+            E::Tup(parts) | E::Array(parts) => parts.iter().all(|part| scan(self, part)),
+            E::Unary(UnOp::Deref, inner) if !self.check.is_method_call(e) => scan(self, inner),
+            E::Unary(UnOp::Not, inner)
+                if !self.check.is_method_call(e) && matches!(
+                    self.check.expr_ty(e).peel_refs().kind(),
+                    ty::Bool | ty::Int(_) | ty::Uint(_)
+                ) =>
+            {
+                scan(self, inner)
+            }
+            E::Block(block, _) => {
+                block.stmts.is_empty() && block.expr.is_some_and(|inner| scan(self, inner))
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => scan(self, inner),
+            _ => false,
+        }
+    }
+
+    fn standard_hash_new(&mut self, e: &Expr<'tcx>) -> bool {
+        let E::Call(fun, []) = e.kind else {
+            return false;
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return false;
+        };
+        let output = self.check.expr_ty(e).peel_refs();
+        (self.program.types.hash_map(output) || self.program.types.hash_set(output))
+            && self.tcx.item_name(id).as_str() == "new"
+            && self.tcx.trait_of_assoc(id).is_none()
+            && matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc")
+    }
+
+    fn fresh_hash_locals(&mut self, body: &'tcx Expr<'tcx>) -> HashSet<hir::HirId> {
+        let mut fresh = HashSet::new();
+        let E::Block(block, _) = body.kind else {
+            return fresh;
+        };
+        for stmt in block.stmts {
+            let StmtKind::Let(local) = stmt.kind else {
+                continue;
+            };
+            let Some(init) = local.init else {
+                continue;
+            };
+            if self.standard_hash_new(init)
+                && let PatKind::Binding(_, key, _, None) = local.pat.kind
+            {
+                fresh.insert(key);
+            }
+        }
+        fresh
+    }
+
+    fn ordered_iter_source(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        outputs: &HashSet<hir::HirId>,
+        depth: u32,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let E::MethodCall(segment, receiver, [], _) = source.kind else {
+            return false;
+        };
+        if segment.ident.as_str() == "enumerate" {
+            let standard_enumerate = self
+                .check
+                .type_dependent_def_id(source.hir_id)
+                .is_some_and(|id| {
+                    self.tcx.item_name(id).as_str() == "enumerate"
+                        && self.tcx.trait_of_assoc(id) == self.tcx.lang_items().iterator_trait()
+                });
+            return standard_enumerate && self.ordered_iter_source(receiver, outputs, depth + 1);
+        }
+        if segment.ident.as_str() != "iter" {
+            return false;
+        }
+        self.check
+            .type_dependent_def_id(source.hir_id)
+            .is_some_and(|id| self.inherent_slice_method(id, &["iter"]))
+            && self.rebuild_data_expr(receiver, outputs, 0)
+    }
+
+    // Analyze a nested for desugaring without lowering it. The admitted
+    // sources are ordered slice snapshots and structural enumerate adapters;
+    // the body is then checked with the same insertion-only rule. Effects on
+    // fresh containers are local to one outer iteration, while shared outputs
+    // still have to use the outer unique key.
+    fn rebuild_nested_for(
+        &mut self,
+        e: &Expr<'tcx>,
+        key: hir::HirId,
+        outputs: &HashSet<hir::HirId>,
+        fresh: &HashSet<hir::HirId>,
+        depth: u32,
+    ) -> (bool, u32) {
+        let E::Match(head, arms, MatchSource::ForLoopDesugar) = e.kind else {
+            return (false, 0);
+        };
+        let E::Call(_, [source]) = head.kind else {
+            return (false, 0);
+        };
+        let [outer] = arms else {
+            return (false, 0);
+        };
+        let E::Loop(block, None, LoopSource::ForLoop, _) = outer.body.kind else {
+            return (false, 0);
+        };
+        let [stmt] = block.stmts else {
+            return (false, 0);
+        };
+        let StmtKind::Expr(next) = stmt.kind else {
+            return (false, 0);
+        };
+        let E::Match(_, [_, some], MatchSource::ForLoopDesugar) = next.kind else {
+            return (false, 0);
+        };
+        if !self.ordered_iter_source(source, outputs, 0) {
+            return (false, 0);
+        }
+        self.rebuild_effect_expr_with_fresh(some.body, key, outputs, fresh, depth + 1)
+    }
+
+    fn rebuild_effect_expr_with_fresh(
+        &mut self,
+        e: &Expr<'tcx>,
+        key: hir::HirId,
+        outputs: &HashSet<hir::HirId>,
+        fresh: &HashSet<hir::HirId>,
+        depth: u32,
+    ) -> (bool, u32) {
+        if depth > 24 {
+            return (false, 0);
+        }
+        match e.kind {
+            E::MethodCall(segment, receiver, args, _) if segment.ident.as_str() == "insert" => {
+                let Some(output) = self.expr_local(receiver) else {
+                    return (false, 0);
+                };
+                let shared = outputs.contains(&output);
+                let fresh_output = fresh.contains(&output);
+                if !shared && !fresh_output {
+                    return (false, 0);
+                }
+                let output_ty = self.check.expr_ty(receiver).peel_refs();
+                let value_args = if self.program.types.hash_map(output_ty) && args.len() == 2 {
+                    &args[1..]
+                } else if self.program.types.hash_set(output_ty) && args.len() == 1 {
+                    &args[..0]
+                } else {
+                    return (false, 0);
+                };
+                let standard_insert = self
+                    .check
+                    .type_dependent_def_id(e.hir_id)
+                    .is_some_and(|id| {
+                        self.tcx.trait_of_assoc(id).is_none()
+                            && matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc")
+                    });
+                if !standard_insert || !self.program.types.cloneable_data(output_ty) {
+                    return (false, 0);
+                }
+                let key_is_exact = if shared {
+                    self.standard_clone_of_key(&args[0], key, 0)
+                } else {
+                    self.rebuild_data_expr(&args[0], outputs, 0)
+                };
+                if !key_is_exact {
+                    return (false, 0);
+                }
+                let values = value_args
+                    .iter()
+                    .all(|value| self.rebuild_data_expr(value, outputs, 0));
+                (values, 1)
+            }
+            E::If(cond, then, otherwise) => {
+                let condition = match cond.kind {
+                    E::Let(let_expr) => self.rebuild_data_expr(let_expr.init, outputs, 0),
+                    _ => Self::pure_total_expr(self.tcx, &self.check, cond, 0),
+                };
+                if !condition {
+                    return (false, 0);
+                }
+                let (yes, yes_inserts) = self.rebuild_effect_expr_with_fresh(then, key, outputs, fresh, depth + 1);
+                let (no, no_inserts) = otherwise
+                    .map(|no| self.rebuild_effect_expr_with_fresh(no, key, outputs, fresh, depth + 1))
+                    .unwrap_or((true, 0));
+                (yes && no, yes_inserts + no_inserts)
+            }
+            E::Block(block, _) => {
+                let mut inserts = 0;
+                for stmt in block.stmts {
+                    let (valid, count) = match stmt.kind {
+                        StmtKind::Let(local) => {
+                            if local.els.is_some() {
+                                (false, 0)
+                            } else {
+                                (
+                                    local.init.is_some_and(|init| {
+                                        self.rebuild_data_expr(init, outputs, 0)
+                                            || matches!(
+                                                local.pat.kind,
+                                                PatKind::Binding(_, local_key, _, None)
+                                                    if fresh.contains(&local_key)
+                                            ) && self.standard_hash_new(init)
+                                    }),
+                                    0,
+                                )
+                            }
+                        }
+                        StmtKind::Expr(inner) | StmtKind::Semi(inner) => {
+                            self.rebuild_effect_expr_with_fresh(inner, key, outputs, fresh, depth + 1)
+                        }
+                        StmtKind::Item(_) => (false, 0),
+                    };
+                    if !valid {
+                        return (false, 0);
+                    }
+                    inserts += count;
+                }
+                if let Some(tail) = block.expr {
+                    let (valid, count) = self.rebuild_effect_expr_with_fresh(tail, key, outputs, fresh, depth + 1);
+                    if !valid {
+                        return (false, 0);
+                    }
+                    inserts += count;
+                }
+                (true, inserts)
+            }
+            E::Match(.., MatchSource::ForLoopDesugar) => {
+                self.rebuild_nested_for(e, key, outputs, fresh, depth + 1)
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => {
+                self.rebuild_effect_expr_with_fresh(inner, key, outputs, fresh, depth + 1)
+            }
+            _ => (self.rebuild_data_expr(e, outputs, 0), 0),
+        }
+    }
+
+    // Rebuilding unordered containers from unique keys is independent of the
+    // source hash order when insertions are the only cross-iteration effect
+    // and every insertion key is exactly the current source key. Since source
+    // keys are unique, insertions commute; fresh or per-item values cannot
+    // affect another iteration. This is a proof about unique-key insertion,
+    // not a match on any particular source function.
+    fn order_free_rebuild_loop(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        pat: &Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+    ) -> bool {
+        struct InsertScan<'a, 'tcx> {
+            lower: &'a Lower<'a, 'tcx>,
+            outputs: HashSet<hir::HirId>,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for InsertScan<'_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if let E::MethodCall(segment, receiver, _, _) = e.kind
+                    && segment.ident.as_str() == "insert"
+                    && let Some(local) = self.lower.expr_local(receiver)
+                {
+                    self.outputs.insert(local);
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let Some(key) = self.unique_key_source(source, pat) else {
+            return false;
+        };
+        let mut outputs = {
+            let mut scan = InsertScan {
+                lower: self,
+                outputs: HashSet::new(),
+            };
+            scan.visit_expr(body);
+            scan.outputs
+        };
+        let fresh = self.fresh_hash_locals(body);
+        outputs.retain(|output| !fresh.contains(output));
+        if outputs.is_empty() {
+            return false;
+        }
+        let (valid, inserts) =
+            self.rebuild_effect_expr_with_fresh(body, key, &outputs, &fresh, 0);
+        valid && inserts > 0
     }
 
     pub(super) fn for_loop(
@@ -5372,7 +5841,15 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 return Ok(block(&setup));
             }
         }
+        // Only direct shared iteration visits the whole set without running
+        // an adapter that could select or mutate an order-dependent subset.
+        let validation = matches!(self.check.expr_ty(source).kind(),
+            ty::Ref(_, inner, hir::Mutability::Not) if self.program.types.hash_set(*inner))
+            && self.order_free_validation_loop(field.pat, some.body);
+        let order_free = validation || self.order_free_rebuild_loop(source, field.pat, some.body);
+        self.hash_reduce = if order_free { 6 } else { 0 };
         let pipelined = self.pipeline(source, false, &mut setup, &mut steps, &mut item);
+        self.hash_reduce = 0;
         let (source, _) = match pipelined {
             Ok(pipelined) => pipelined,
             Err(error) => {

@@ -633,6 +633,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{helper}({parts}, {separator})"))
     }
 
+    // Slice membership calls PartialEq::eq(item, needle) in order and
+    // stops on the first match. An impl for a different RHS cannot supply it.
+    fn contains_witness(&mut self, elem: Ty<'tcx>) -> Option<String> {
+        let owner = self.tcx.lang_items().get(crate::LangItem::PartialEq)?;
+        let concrete = !matches!(elem.kind(), ty::Param(_));
+        if concrete {
+            self.program.concrete_local_witness(owner, elem)?;
+            self.concrete_witnesses.push((owner, elem));
+        } else {
+            let copy = self.tcx.lang_items().copy_trait()?;
+            let bounds = self.tcx.param_env(self.id).caller_bounds();
+            let mut traits = bounds.filter_map(|clause| clause.as_trait_clause())
+                .map(|bound| bound.skip_binder())
+                .filter(|bound| bound.self_ty() == elem);
+            if !traits.clone().any(|bound| bound.def_id() == copy)
+                || !traits.any(|bound| bound.def_id() == owner && bound.trait_ref.args.type_at(1) == elem)
+            {
+                return None;
+            }
+        }
+        let method = self.tcx.associated_items(owner).in_definition_order()
+            .find(|item| item.name().as_str() == "eq")?.def_id;
+        self.operations.push(Operation {
+            owner,
+            method,
+            name: "eq".into(),
+            declaration: "fn eq(arg0: Self, arg1: Self) -> bool".into(),
+            result: "bool".into(),
+            arg_count: 2,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            method_types: Vec::new(),
+            concrete_witness: concrete,
+            byte_buffer_args: Vec::new(),
+        });
+        Some(crate::types::trait_name(self.tcx, owner))
+    }
+
     fn slice_contains(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -658,19 +698,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         // Local types do not automatically implement Blood Eq. Compare
         // derived, Copy values by their fields or variant, never by identity.
         let unsupported = "contains of a non-scalar element";
-        let ty::Adt(def, _) = elem.kind() else {
-            return Err(unsupported.into());
-        };
-        if !def.did().is_local()
-            || !elem.is_structural_eq_shallow(self.tcx)
-            || !self.program.types.is_copy(elem)
-        {
+        if !self.program.types.is_copy(elem) {
             return Err(unsupported.into());
         }
         let n = e.hir_id.local_id.as_u32();
         let [haystack, needle, item, found] = ["Values", "Needle", "Item", "Found"]
             .map(|name| self.unique_local(format!("baContains{name}{n}")));
-        let equal = if def.is_enum() && def.all_fields().next().is_none() {
+        let equal = if let Some(witness) = self.contains_witness(elem) {
+            format!("{witness}.eq({item}, {needle})")
+        } else if !matches!(elem.kind(), ty::Adt(def, _) if def.did().is_local())
+            || !elem.is_structural_eq_shallow(self.tcx)
+        {
+            return Err(unsupported.into());
+        } else if let ty::Adt(def, _) = elem.kind()
+            && def.is_enum() && def.all_fields().next().is_none()
+        {
             let mut arms = Vec::new();
             for variant in def.variants().iter() {
                 let name = ident(variant.name);
@@ -4367,19 +4409,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.expr(inner);
         }
-        // format! builds the same template in a fresh buffer and returns it.
-        if matches!(
+        // Rust's print macros pass the same Arguments template as format!.
+        // Only buffer inert formatters: a user Display can interleave writes
+        // or fail after a prefix has already reached the stream.
+        let stream = if !id.is_local() && tcx.crate_name(id.krate).as_str() == "std" {
+            match tcx.def_path_str(id).as_str() {
+                "std::io::_print" => Some("BaStdout"),
+                "std::io::_eprint" => Some("BaStderr"),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if (stream.is_some() || matches!(
             tcx.def_path_str(id).as_str(),
             "core::fmt::format" | "std::fmt::format"
-        ) && let [template] = args
+        )) && let [template] = args
         {
             let Some((tokens, ctors, values)) = self.fmt_parse_write(template) else {
                 return Err("fmt format shape".into());
             };
+            if stream.is_some() && values.values.iter().any(|arg| {
+                let ty = self.check.expr_ty_adjusted(arg).peel_refs();
+                !(ty.is_integral() || ty.is_bool() || ty.is_char() || ty.is_str()
+                    || ty.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String)))
+            }) {
+                return Err("non-scalar print formatter".into());
+            }
             let buf = self.unique_local(format!("baFmtText{}", e.hir_id.local_id.as_u32()));
             let mut lines = vec!["let ".to_string() + &buf + " = \"\".clone()"];
             self.fmt_emit(&buf, &tokens, ctors, values, &mut lines)?;
-            lines.push(buf);
+            if let Some(service) = stream {
+                self.program.types.witness_declarations.borrow_mut().insert(
+                    service.into(),
+                    format!("pub service {service} {{\n    fn write(text: str);\n}}"),
+                );
+                self.effects.needs.insert(service.into());
+                lines.push(format!("{service}.write({buf})"));
+            } else {
+                lines.push(buf);
+            }
             return Ok(block(&lines));
         }
         // A panic macro reaches a core::panicking call. It diverges in Rust,
@@ -6188,11 +6257,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         match ty.kind() {
             ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char => !wide_int(ty),
             ty::Tuple(fields) => fields.iter().all(|field| self.structural_heap_order(field)),
-            ty::Adt(def, args) => {
-                matches!(self.tcx.def_path_str(def.did()).as_str(), "core::cmp::Reverse" | "std::cmp::Reverse")
-                    && args.len() == 1
-                    && self.structural_heap_order(args.type_at(0))
-            }
+            ty::Adt(..) => self.heap_reverse_element(ty)
+                .is_some_and(|inner| self.structural_heap_order(inner)),
             _ => false,
         }
     }
@@ -6208,6 +6274,8 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     fn heap_reverse_element<'a>(&self, ty: Ty<'a>) -> Option<Ty<'a>> {
         if let ty::Adt(def, args) = ty.kind()
+            && !def.did().is_local()
+            && self.tcx.crate_name(def.did().krate).as_str() == "core"
             && matches!(self.tcx.def_path_str(def.did()).as_str(), "core::cmp::Reverse" | "std::cmp::Reverse")
             && args.len() == 1
         {
@@ -6899,17 +6967,46 @@ impl<'tcx> Lower<'_, 'tcx> {
     // produces exactly Rust's result, because stability and the comparator
     // fully determine the output for any consistent total order. The merge
     // reads the original elements by index until the permutation is complete.
+    // A stable permutation also implements an unstable sort if equal keys
+    // imply identical values and the comparison is pure and total.
+    fn scalar_permutation_cmp(&self, callback: &Expr<'tcx>, element: Ty<'tcx>) -> bool {
+        if !(element.is_integral() && !wide_int(element) || element.is_bool() || element.is_char()) {
+            return false;
+        }
+        let E::Closure(closure) = callback.kind else { return false };
+        let body = self.tcx.hir_body(closure.body);
+        let [a, b] = body.params else { return false };
+        let E::MethodCall(_, left, [right], _) = body.value.kind else { return false };
+        let Some(method) = self.check.type_dependent_def_id(body.value.hir_id) else {
+            return false;
+        };
+        if self.tcx.item_name(method).as_str() != "cmp"
+            || !self.tcx.trait_of_assoc(method)
+                .is_some_and(|id| self.tcx.is_diagnostic_item(sym::Ord, id))
+        {
+            return false;
+        }
+        let PatKind::Binding(_, first, _, None) = a.pat.kind else { return false };
+        let PatKind::Binding(_, second, _, None) = b.pat.kind else { return false };
+        let pair = (self.expr_local(left), self.expr_local(right));
+        pair == (Some(first), Some(second)) || pair == (Some(second), Some(first))
+    }
+
     fn sort_by(
         &mut self,
         e: &'tcx Expr<'tcx>,
         receiver: &'tcx Expr<'tcx>,
         callback: &'tcx Expr<'tcx>,
+        unstable: bool,
     ) -> Code {
         let element = match self.check.expr_ty(receiver).peel_refs().kind() {
             ty::Slice(element) | ty::Array(element, _) => *element,
-            ty::Adt(_, args) => args.type_at(0),
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => args.type_at(0),
             _ => return Err("sort receiver".into()),
         };
+        if unstable && !self.scalar_permutation_cmp(callback, element) {
+            return Err("unstable sort comparator".into());
+        }
         if !self.program.types.cloneable_data(element) {
             return Err("sort comparator element".into());
         }
@@ -12175,12 +12272,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return self.sort_by_key(e, receiver, callback);
         }
+        if let [callback] = args
+            && self.inherent_slice_method(id, &["sort_unstable_by"])
+        {
+            return self.sort_by(e, receiver, callback, true);
+        }
         if name == "sort_by"
             && let [callback] = args
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
         {
-            return self.sort_by(e, receiver, callback);
+            return self.sort_by(e, receiver, callback, false);
         }
         if to_owned
             && text

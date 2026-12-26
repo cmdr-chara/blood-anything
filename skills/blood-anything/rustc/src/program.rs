@@ -1251,6 +1251,19 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.uses.insert((clone, param.index));
                     }
+                    let slice_contains_method = !method.is_local()
+                        && self.tcx.item_name(method).as_str() == "contains"
+                        && self.tcx.trait_of_assoc(method).is_none()
+                        && self.tcx.impl_of_assoc(method).is_some_and(|imp| {
+                            self.tcx.type_of(imp).skip_binder().is_slice()
+                        });
+                    if slice_contains_method
+                        && let Some(element) = sequence_element
+                        && let ty::Param(param) = element.kind()
+                        && let Some(partial_eq) = self.tcx.lang_items().get(crate::LangItem::PartialEq)
+                    {
+                        self.uses.insert((partial_eq, param.index));
+                    }
                     self.forward_edges(method, self.check.node_args(expr.hir_id), false);
                 }
             }
@@ -5782,7 +5795,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             base
         };
         // Reserve the prefixes used by generated declarations.
-        let base = if ["BaError", "BaOpaque", "BaTrait_", "BaConst_", "BaMarker_", "BaVariant_"]
+        let base = if matches!(base.as_str(), "BaClock" | "BaDuration" | "BaDurationError" | "BaStdout" | "BaStderr")
+            || ["BaError", "BaOpaque", "BaTrait_", "BaConst_", "BaMarker_", "BaVariant_"]
             .iter()
             .any(|prefix| base.starts_with(prefix))
         {
@@ -6293,6 +6307,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
 
     program.propagate(&ids);
+    // Blood treats a declaration named main as a program root. A translated
+    // library function that takes an injected service must instead be callable
+    // under a provider. Rename before regenerating the calls below.
+    for &key in &ids {
+        let f = program.functions.get_mut(&key).unwrap();
+        if f.name == "main" && f.todo.is_none()
+            && f.effects.needs.iter().any(|service| matches!(
+                service.as_str(), "BaStdout" | "BaStderr" | "BaClock"
+            ))
+        {
+            f.name = unique_name("rust_main".into(), &mut program.global_names);
+            program.types.names.insert(key.id, f.name.clone());
+        }
+    }
     // Inferred mutability can invalidate a previously legal coercion. Recheck
     // call sites with final effects before committing any generated body.
     let mut bodies = HashMap::new();
@@ -6683,8 +6711,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         continue;
                     }
                     if operation.name == "clone_from" {
+                        let source = if implementor == "str" { "arg1.clone()" } else { "arg1" };
                         methods.push(format!(
-                            "fn clone_from(mut arg0: {implementor}, arg1: {implementor}) -> () {{ arg0 = arg1 }}"
+                            "fn clone_from(mut arg0: {implementor}, arg1: {implementor}) -> () {{ arg0 = {source} }}"
                         ));
                         continue;
                     }
