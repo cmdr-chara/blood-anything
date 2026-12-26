@@ -238,3 +238,72 @@ pub fn valid() -> i32 { 1 }
 """)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertEqual(todos["update"], "mutable pattern alias")
+
+    def test_option_aggregate_mutations(self):
+        report = self.translate("""
+struct Item { name: String, level: i32 }
+struct Bag { list: Option<Vec<Item>>, saved: i32 }
+impl Bag {
+    fn size(&self) -> i32 {
+        match &self.list { Some(v) => v.len() as i32, None => -1 }
+    }
+    fn update(&mut self, n: i32) -> i32 {
+        if let Some(items) = &mut self.list {
+            if n < 0 { return items.len() as i32; }
+            items.clear();
+            if n == 0 { return self.size(); }
+            items.push(Item { name: "new".to_string(), level: { self.saved += 1; n } });
+            if n == 1 { return self.size(); }
+            self.saved += self.size();
+            self.list = None;
+        } else {
+            self.saved += 7;
+        }
+        10
+    }
+}
+pub fn options(n: i32) -> i32 {
+    let list = if n == 0 { None } else { Some(vec![Item { name: "a".to_string(), level: 1 }]) };
+    let mut bag = Bag { list, saved: 0 };
+    let r = bag.update(n % 3);
+    r * 100 + bag.saved * 10 + bag.size()
+}
+pub fn fields(n: i32) -> i32 {
+    let mut opt = Some(Item { name: "abc".to_string(), level: 0 });
+    if let Some(p) = opt.as_mut() {
+        p.level = n;
+        if n & 1 == 0 { p.level = 7; }
+    }
+    match opt { Some(p) => p.level, None => 0 }
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["options", "fields"])
+        self.assertEqual(report["verified_samples"], 256)
+        (self.port / "option_test.blood").write_text("""namespace baport
+test "the option owner observes clear and push before return" {
+    assert options(0) == 1069 && options(-1) == 101
+    assert options(3) == 0 && options(1) == 111 && options(2) == 1019
+    assert fields(0) == 7 && fields(1) == 1
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_option_aggregate_escape_stays_blocked(self):
+        report = self.translate("""
+fn escape(v: &mut Option<Vec<i32>>) {
+    if let Some(list) = v {
+        let alias = &mut *list;
+        alias.push(3);
+    }
+}
+fn nested(v: &mut Option<Vec<i32>>) {
+    if let Some(list) = v.as_mut() {
+        list[0] += 1;
+    }
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        for name in ["escape", "nested"]:
+            self.assertEqual(todos[name], "unsafe Option::as_mut alias use", name)
