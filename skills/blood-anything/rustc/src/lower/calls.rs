@@ -3119,6 +3119,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // ub_checks is a compilation-time intrinsic. Its value must be the
+        // value of this rustc session because user code can observe it.
+        if tcx.is_intrinsic(id, sym::ub_checks) && args.is_empty() {
+            return Ok(rustc_middle::mir::RuntimeChecks::UbChecks.value(tcx.sess).to_string());
+        }
         // A direct import is identified by its linker symbol, C calling
         // convention and entire signature. A local Rust function with the
         // same spelling, or an alias of another symbol, is unrelated.
