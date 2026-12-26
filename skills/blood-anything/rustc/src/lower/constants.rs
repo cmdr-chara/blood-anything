@@ -127,7 +127,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.render_constant(ty, value)
     }
 
-    fn render_constant(&self, ty: Ty<'tcx>, value: ConstValue) -> Code {
+    pub(super) fn render_constant(&self, ty: Ty<'tcx>, value: ConstValue) -> Code {
         let env = ty::TypingEnv::fully_monomorphized();
         let ty = self
             .tcx
