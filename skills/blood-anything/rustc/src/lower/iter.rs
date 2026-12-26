@@ -1962,29 +1962,68 @@ impl<'tcx> Lower<'_, 'tcx> {
                 match (op.as_str(), args) {
                     ("copied", []) => return Ok((source, indexable)),
                     ("cloned", []) => {
-                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                        if recv_item(self.tcx, env, self.check.expr_ty(x))
-                            .is_some_and(|ty| self.handwritten_clone(ty))
-                        {
-                            return Err("clone of a type with a handwritten Clone impl".into());
-                        }
                         self.seal_positions(&source, steps);
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let item_ty = recv_item(self.tcx, env, self.check.expr_ty(recv))
                             .ok_or("cloned item")?;
-                        // A Copy bound alone cannot prove that a generic
-                        // Clone is inert or detach an element from a view.
-                        if matches!(item_ty.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
-                            || !self.plain_copy_data(item_ty)
-                        {
+                        // Even a Copy parameter cannot be moved out of a
+                        // Blood view. Generic parameters and handwritten Clone
+                        // implementations therefore use the real Clone witness;
+                        // structural inert data can use Blood's deep clone.
+                        let peeled = item_ty.peel_refs();
+                        let dispatch_clone = matches!(peeled.kind(), ty::Param(_) | ty::Alias(..))
+                            || self.handwritten_clone(item_ty);
+                        if !dispatch_clone && !self.plain_copy_data(item_ty) {
                             return Err("cloned item".into());
                         }
-                        if item_ty.peel_refs().is_primitive() {
+                        if !dispatch_clone && peeled.is_primitive() {
                             return Ok((source, indexable));
                         }
                         let cloned =
                             self.unique_local(format!("baCloned{}", x.hir_id.local_id.as_u32()));
-                        steps.push(format!("let {cloned} = ({item}).clone()"));
+                        if dispatch_clone {
+                            let clone_trait = self.tcx.lang_items().clone_trait().ok_or("Clone")?;
+                            let clone_method = self.tcx.lang_items().clone_fn().ok_or("Clone::clone")?;
+                            let mut actual = peeled;
+                            if let ty::Param(param) = actual.kind()
+                                && let Some(args) = self.key.args
+                            {
+                                actual = args
+                                    .get(param.index as usize)
+                                    .and_then(|arg| arg.as_type())
+                                    .unwrap_or(actual)
+                                    .peel_refs();
+                            }
+                            if !actual.has_non_region_param() && self.handwritten_clone(actual) {
+                                let supported = self
+                                    .program
+                                    .concrete_local_witness(clone_trait, actual)
+                                    .and_then(|(imp, _)| {
+                                        self.tcx
+                                            .impl_item_implementor_ids(imp)
+                                            .get(&clone_method)
+                                            .copied()
+                                    })
+                                    .and_then(|target| {
+                                        self.program
+                                            .functions
+                                            .get(&crate::program::Key::original(target))
+                                    })
+                                    .is_some_and(|function| {
+                                        function.todo.is_none()
+                                            && function.error.is_none()
+                                            && function.effects.fails.is_empty()
+                                            && function.effects.needs.is_empty()
+                                    });
+                                if !supported {
+                                    return Err("Clone witness implementation".into());
+                                }
+                            }
+                            let witness = self.clone_witness().ok_or("Clone witness")?;
+                            steps.push(format!("let {cloned} = {witness}.clone_op({item})"));
+                        } else {
+                            steps.push(format!("let {cloned} = ({item}).clone()"));
+                        }
                         *item = cloned;
                     }
                     ("map", [f]) => {
