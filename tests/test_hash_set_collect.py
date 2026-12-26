@@ -1,0 +1,162 @@
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+ENV = {**os.environ, "BLOOD_CC": "/usr/bin/clang-19"}
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class HashSetCollect(unittest.TestCase):
+    def translate(self, text, root, verify=False):
+        source = root / "input.rs"
+        source.write_text(text)
+        port = root / "port"
+        command = [*CLI, source, port]
+        if verify:
+            command += ["--verify", "--edges"]
+        result = subprocess.run(command, capture_output=True, text=True, env=ENV)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads((port / "translation.json").read_text()), port
+
+    def test_set_collect_difference_and_deque_reverse_differentially(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report, port = self.translate(r"""
+use std::collections::{HashSet, VecDeque};
+
+pub fn chars_set(xs: &[char]) -> usize {
+    xs.iter().copied().collect::<HashSet<_>>().len()
+}
+
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub struct Vertex(u32);
+pub fn vertices_set(xs: &[u32]) -> u32 {
+    let set: HashSet<Vertex> = xs.iter().map(|&x| Vertex(x)).collect();
+    set.len() as u32 * 10 + set.contains(&Vertex(2)) as u32
+}
+
+pub fn pangramish(text: &str) -> bool {
+    let alphabet: HashSet<char> = ('a'..='z').collect();
+    let used: HashSet<char> = text.to_lowercase().chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    used == alphabet
+}
+
+pub fn missing_count(text: &str) -> usize {
+    let alphabet: HashSet<char> = ('a'..='z').collect();
+    let used: HashSet<char> = text.chars().filter(|c| c.is_ascii_alphabetic()).collect();
+    alphabet.difference(&used).cloned().collect::<HashSet<_>>().len()
+}
+
+pub fn deque_reverse(xs: &[u32]) -> u32 {
+    let deque: VecDeque<u32> = xs.iter().copied().collect();
+    let mut total = 1u32;
+    for x in deque.into_iter().rev() {
+        total = total * 10 + x;
+    }
+    total
+}
+
+pub fn generic_deque<T: Copy>(xs: &[T]) -> VecDeque<T> {
+    xs.iter().copied().collect()
+}
+
+pub fn set_probe(n: i32) -> i32 {
+    let xs = ['a' as char, 'b', 'b', if n % 2 == 0 { 'c' } else { 'a' }];
+    chars_set(&xs) as i32
+}
+pub fn vertex_probe(n: i32) -> i32 {
+    let xs = [n as u32 % 3, 2, 2, 5];
+    vertices_set(&xs) as i32
+}
+pub fn pangram_probe(n: i32) -> i32 {
+    let text = if n % 2 == 0 { "The quick brown fox jumps over the lazy dog" } else { "not enough" };
+    pangramish(text) as i32
+}
+pub fn missing_probe(n: i32) -> i32 {
+    let text = if n % 2 == 0 { "abc" } else { "abcdefghijklmnopqrstuvwxyz" };
+    missing_count(text) as i32
+}
+pub fn reverse_probe(n: i32) -> i32 {
+    let xs = [n as u32 % 7, 2, 5];
+    deque_reverse(&xs) as i32
+}
+pub fn empty_reverse_probe(n: i32) -> i32 {
+    let xs: [u32; 0] = [];
+    (deque_reverse(&xs) + (n as u32 % 2)) as i32
+}
+pub fn generic_probe(n: i32) -> i32 {
+    let xs = [n as u64, 2, 2, 5];
+    generic_deque(&xs).len() as i32
+}
+""", Path(temporary), verify=True)
+            self.assertEqual(report["blocked"], 0)
+            self.assertCountEqual(
+                report["verified_symbols"],
+                [
+                    "set_probe", "vertex_probe", "pangram_probe", "missing_probe",
+                    "reverse_probe", "empty_reverse_probe", "generic_probe",
+                ],
+            )
+            self.assertGreaterEqual(report["verified_samples"], 200)
+            test = port / "direct_test.blood"
+            test.write_text(
+                'test "direct generic deque collect" {\n'
+                '    let out: Vec<u64> = baport.generic_deque<u64>([1u64, 2u64, 2u64])\n'
+                '    assert out.len() == 3u64\n'
+                '    assert out[0u64] == 1u64\n'
+                '    assert out[2u64] == 2u64\n'
+                '}\n'
+            )
+            native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", Path(temporary) / "direct-db", test],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env={**ENV, "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=1 passed=1", native.stdout)
+
+    def test_order_dependent_and_manual_hash_negative(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            report, _ = self.translate(r"""
+use std::collections::{HashMap, HashSet};
+
+pub fn ordered_keys(m: &HashMap<u64, u64>) -> Vec<u64> {
+    m.keys().copied().collect()
+}
+
+pub fn ordered_difference(a: &HashSet<char>, b: &HashSet<char>) -> Vec<char> {
+    a.difference(b).copied().collect()
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+pub struct ManualHash(u32);
+impl std::hash::Hash for ManualHash {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) { state.write_u32(self.0) }
+}
+pub fn manual(xs: &[u32]) -> usize {
+    xs.iter().map(|&x| ManualHash(x)).collect::<HashSet<_>>().len()
+}
+""", Path(temporary))
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertEqual(functions["ordered_keys"]["todo"], "hash iteration order")
+            self.assertEqual(functions["ordered_difference"]["todo"], "hash iteration order")
+            self.assertEqual(functions["manual"]["todo"], "hash container key")

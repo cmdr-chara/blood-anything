@@ -1666,6 +1666,50 @@ impl<'tcx> Lower<'_, 'tcx> {
                 );
                 return Ok((indexed, false));
             }
+            if op.as_str() == "difference"
+                && let [other] = args
+                && !id.is_local()
+                && self.tcx.trait_of_assoc(id).is_none()
+                && self
+                    .tcx
+                    .impl_of_assoc(id)
+                    .and_then(|imp| self.tcx.type_of(imp).skip_binder().ty_adt_def())
+                    .is_some_and(|def| {
+                        self.tcx
+                            .is_diagnostic_item(rustc_span::Symbol::intern("HashSet"), def.did())
+                    })
+                && self.program.types.hash_set(ty)
+            {
+                if self.hash_reduce != 5 {
+                    return Err("hash iteration order".into());
+                }
+                let ty::Adt(_, set_args) = ty.kind() else {
+                    return Err("hash iterator shape".into());
+                };
+                let key_ty = set_args.type_at(0);
+                if !self.program.types.hash_key(key_ty) || !self.program.types.is_copy(key_ty) {
+                    return Err("hash iterator key".into());
+                }
+                let other_ty = self.check.expr_ty(other).peel_refs();
+                if !self.program.types.hash_set(other_ty)
+                    || matches!(other_ty.kind(), ty::Adt(_, other_args) if other_args.type_at(0) != key_ty)
+                {
+                    return Err("hash difference operand".into());
+                }
+                // The terminal is an unordered set collect, so the arbitrary
+                // order inherited from the first set is unobservable. Both
+                // operands are evaluated once in Rust receiver-then-argument
+                // order, then membership in the second set is exact.
+                let base = self.collection(recv, before_args, setup)?;
+                let excluded = self.unique_local(format!("baDifference{}", x.hir_id.local_id.as_u32()));
+                setup.push(format!(
+                    "let {excluded}: {} = {}",
+                    self.ty(other_ty)?,
+                    self.expr(other)?
+                ));
+                steps.push(format!("if {excluded}.contains({item}) {{ continue }}"));
+                return Ok((format!("{base}.items_view()"), false));
+            }
             if !id.is_local()
                 && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")
                 && self.standard_collection_iter_method(id, op.as_str())
@@ -2806,6 +2850,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             match (segment.ident.as_str(), args) {
                 ("keys" | "values" | "iter" | "into_iter", []) => return true,
                 ("copied" | "cloned", []) => {}
+                ("difference", [_]) => {}
                 ("map" | "filter", [callback]) if self.pure_total_predicate(callback) => {}
                 _ => return false,
             }
@@ -3360,6 +3405,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // the hash iteration emission against the iterated types.
         let out = self.check.expr_ty(e);
         let hash_rule = match name {
+            "collect" if self.program.types.hash_set(out) => 5,
             "count" => 1,
             "sum" | "product" if matches!(out.kind(), ty::Uint(_)) => 2,
             "min" | "max"
@@ -3816,7 +3862,33 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     } else {
                         return Err("non-char string iterator".into());
                     }
+                } else if self
+                    .tcx
+                    .is_diagnostic_item(rustc_span::Symbol::intern("HashSet"), def.did())
+                {
+                    // A set collect is order-independent. Restrict it to Copy
+                    // keys with the exact derived/primitive hash witnesses
+                    // already required for every other Blood hash container:
+                    // insertion cannot then run Clone, Drop, or user hash/eq.
+                    let element = args.type_at(0);
+                    let refers = element
+                        .walk()
+                        .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()));
+                    if refers
+                        || !self.program.types.hash_key(element)
+                        || !self.program.types.is_copy(element)
+                    {
+                        return Err("collect hash element".into());
+                    }
+                    let ignored = self.unique_local(format!("baSetInsert{n}"));
+                    (
+                        "Set.new()".into(),
+                        format!("let {ignored} = {acc}.insert({item})"),
+                    )
                 } else if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    || self
+                        .tcx
+                        .is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
                     || (def.is_box() && matches!(args.type_at(0).kind(), ty::Slice(_)))
                 {
                     // Blood push copies scalars. Other elements must be plain
@@ -3844,6 +3916,12 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     let fresh = named || mapper.is_some_and(|f| {
                         matches!(f.kind, E::Closure(_)) || self.integer_text_item(f).is_some()
                     });
+                    // copied/cloned yield a fresh owned element before the
+                    // collect. copied is effect-free by its Copy bound; the
+                    // pipeline has already rejected a handwritten Clone.
+                    let copied_owned = matches!(recv.kind, E::MethodCall(..))
+                        && (self.iterator_method(recv, "copied")
+                            || self.iterator_method(recv, "cloned"));
                     // Both baTrim and the copy conversions yield owned Blood
                     // strings, including when Rust returns a shared str.
                     let mapped_text = (named && crate::types::shared_str(element))
@@ -3855,7 +3933,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if refers {
                         return Err("collect element".into());
-                    } else if fresh || self.filter_map_output(recv) {
+                    } else if fresh || copied_owned || self.filter_map_output(recv) {
                         ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if element.has_non_region_param() {
                         return Err("collect element".into());
