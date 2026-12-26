@@ -45,8 +45,16 @@ class ImageCicpZip(unittest.TestCase):
             cicp = patched / "src/metadata/cicp.rs"
             text = cicp.read_text()
             text = text.replace("pub(crate) trait ColorComponentForCicp", "pub trait ColorComponentForCicp", 1)
-            for name in ["clamp_rgb", "clamp_rgba", "clamp_rgb_luma"]:
+            for name in ["clamp_rgb", "clamp_rgba", "clamp_rgb_luma", "expand_luma_rgba", "clamp_rgba_luma"]:
                 text = text.replace(f"pub(crate) fn {name}<", f"pub fn {name}<", 1)
+            cicp.write_text(text)
+            lib = patched / "src/lib.rs"
+            lib.write_text(lib.read_text().replace("mod traits;", "pub mod traits;", 1))
+            traits = patched / "src/traits.rs"
+            traits.write_text(traits.read_text().replace("pub(crate) mod private", "pub mod private", 1))
+            text = cicp.read_text()
+            text = text.replace("pub(crate) struct CicpRgb", "pub struct CicpRgb", 1)
+            text = text.replace("    fn cast_pixels_by_fallback<", "    pub fn cast_pixels_by_fallback<", 1)
             cicp.write_text(text)
 
             oracle = root / "oracle"
@@ -63,7 +71,8 @@ image = { path = "%s", default-features = false }
                 % patched.as_posix()
             )
             (oracle / "src/main.rs").write_text(
-                """use image::metadata::cicp::CicpTransform;
+                """use image::metadata::cicp::{CicpRgb, CicpTransform};
+use image::traits::private::LayoutWithColor;
 
 fn main() {
     let input = [-1.0f32, 0.0, 0.5, 1.0, 2.0, 1000000.0];
@@ -80,6 +89,33 @@ fn main() {
     let mut short = [7u8; 1];
     CicpTransform::clamp_rgb_luma::<u8>(&luma_input, &mut short, [0.5, 0.25, 0.25]);
     println!("short={:?}", short);
+    let pairs = [10u8, 200, 20, 128, 30, 255];
+    let mut expanded = [0.0f32; 12];
+    CicpTransform::expand_luma_rgba::<u8>(&pairs, &mut expanded);
+    println!("expanded={:?}", expanded);
+    let mut expanded_short = [0.0f32; 8];
+    CicpTransform::expand_luma_rgba::<u8>(&pairs, &mut expanded_short);
+    println!("expanded_short={:?}", expanded_short);
+    let rgba_luma_input = [1.0f32, 0.0, 0.0, 0.5, 2.0, -1.0, 1000000.0, 0.75];
+    let mut rgba_luma = [9u8; 4];
+    CicpTransform::clamp_rgba_luma::<u8>(&rgba_luma_input, &mut rgba_luma, [0.5, 0.25, 0.25]);
+    println!("rgba_luma={:?}", rgba_luma);
+    let mut rgba_short = [7u8; 2];
+    CicpTransform::clamp_rgba_luma::<u8>(&rgba_luma_input, &mut rgba_short, [0.5, 0.25, 0.25]);
+    println!("rgba_short={:?}", rgba_short);
+    let coef = [0.5, 0.25, 0.25];
+    let mut rgb_to_rgba = [0u8; 8];
+    CicpRgb::cast_pixels_by_fallback::<u8, u8>(&[255, 0, 0, 0, 255, 0], &mut rgb_to_rgba, LayoutWithColor::Rgb, LayoutWithColor::Rgba, coef);
+    println!("fallback_rgb_to_rgba={:?}", rgb_to_rgba);
+    let mut rgba_to_rgb = [0u8; 6];
+    CicpRgb::cast_pixels_by_fallback::<u8, u8>(&[255, 0, 0, 128, 0, 255, 0, 64], &mut rgba_to_rgb, LayoutWithColor::Rgba, LayoutWithColor::Rgb, coef);
+    println!("fallback_rgba_to_rgb={:?}", rgba_to_rgb);
+    let mut rgb_to_luma = [0u8; 2];
+    CicpRgb::cast_pixels_by_fallback::<u8, u8>(&[255, 0, 0, 0, 255, 0], &mut rgb_to_luma, LayoutWithColor::Rgb, LayoutWithColor::Luma, coef);
+    println!("fallback_rgb_to_luma={:?}", rgb_to_luma);
+    let mut rgba_to_luma_alpha = [0u8; 4];
+    CicpRgb::cast_pixels_by_fallback::<u8, u8>(&[255, 0, 0, 128, 0, 255, 0, 64], &mut rgba_to_luma_alpha, LayoutWithColor::Rgba, LayoutWithColor::LumaAlpha, coef);
+    println!("fallback_rgba_to_luma_alpha={:?}", rgba_to_luma_alpha);
 }
 """
             )
@@ -91,7 +127,13 @@ fn main() {
             for line in run.stdout.splitlines():
                 name, data = line.split("=", 1)
                 values[name] = data.strip()
-            self.assertEqual(set(values), {"rgb", "rgba", "luma", "short"})
+            self.assertEqual(
+                set(values),
+                {
+                    "rgb", "rgba", "luma", "short", "expanded", "expanded_short", "rgba_luma", "rgba_short",
+                    "fallback_rgb_to_rgba", "fallback_rgba_to_rgb", "fallback_rgb_to_luma", "fallback_rgba_to_luma_alpha",
+                },
+            )
 
             port = root / "port"
             result = subprocess.run(
@@ -104,16 +146,21 @@ fn main() {
                 "metadata__cicp__CicpTransform_clamp_rgb",
                 "metadata__cicp__CicpTransform_clamp_rgba",
                 "metadata__cicp__CicpTransform_clamp_rgb_luma",
+                "metadata__cicp__CicpTransform_expand_luma_rgba",
+                "metadata__cicp__CicpTransform_clamp_rgba_luma",
+                "metadata__cicp__CicpRgb_cast_pixels_by_fallback",
                 "metadata__cicp__CicpTransform_expand_rgb",
                 "metadata__cicp__CicpTransform_expand_rgba",
                 "ycbcr_to_rgb8",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
 
-            blood_values = {
-                name: "[" + ", ".join(f"{part.strip()}u8" for part in data.strip("[]").split(",")) + "]"
-                for name, data in values.items()
-            }
+            blood_values = {}
+            for name, data in values.items():
+                suffix = "f32" if name.startswith("expanded") else "u8"
+                blood_values[name] = "[" + ", ".join(
+                    f"{part.strip()}{suffix}" for part in data.strip("[]").split(",")
+                ) + "]"
             (port / "cicp_zip_oracle.blood").write_text(
                 """
 namespace baport
@@ -131,6 +178,30 @@ test "cicp clamp zip right mutable direct generics" {
     let short = [7u8]
     metadata__cicp__CicpTransform_clamp_rgb_luma<u8>([1.0f32, 0.0f32, 0.0f32, 2.0f32, -1.0f32, 1000000.0f32, 0.75f32], mut short, [0.5f32, 0.25f32, 0.25f32])
     assert short == %(short)s
+    let expanded = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    metadata__cicp__CicpTransform_expand_luma_rgba<u8>([10u8, 200u8, 20u8, 128u8, 30u8, 255u8], mut expanded)
+    assert expanded == %(expanded)s
+    let expanded_short = [0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32, 0.0f32]
+    metadata__cicp__CicpTransform_expand_luma_rgba<u8>([10u8, 200u8, 20u8, 128u8, 30u8, 255u8], mut expanded_short)
+    assert expanded_short == %(expanded_short)s
+    let rgba_luma = [9u8, 9u8, 9u8, 9u8]
+    metadata__cicp__CicpTransform_clamp_rgba_luma<u8>([1.0f32, 0.0f32, 0.0f32, 0.5f32, 2.0f32, -1.0f32, 1000000.0f32, 0.75f32], mut rgba_luma, [0.5f32, 0.25f32, 0.25f32])
+    assert rgba_luma == %(rgba_luma)s
+    let rgba_short = [7u8, 7u8]
+    metadata__cicp__CicpTransform_clamp_rgba_luma<u8>([1.0f32, 0.0f32, 0.0f32, 0.5f32, 2.0f32, -1.0f32, 1000000.0f32, 0.75f32], mut rgba_short, [0.5f32, 0.25f32, 0.25f32])
+    assert rgba_short == %(rgba_short)s
+    let fb_rgb_to_rgba = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    metadata__cicp__CicpRgb_cast_pixels_by_fallback<u8, u8>([255u8, 0u8, 0u8, 0u8, 255u8, 0u8], mut fb_rgb_to_rgba, .Rgb, .Rgba, [0.5f32, 0.25f32, 0.25f32])
+    assert fb_rgb_to_rgba == %(fallback_rgb_to_rgba)s
+    let fb_rgba_to_rgb = [0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    metadata__cicp__CicpRgb_cast_pixels_by_fallback<u8, u8>([255u8, 0u8, 0u8, 128u8, 0u8, 255u8, 0u8, 64u8], mut fb_rgba_to_rgb, .Rgba, .Rgb, [0.5f32, 0.25f32, 0.25f32])
+    assert fb_rgba_to_rgb == %(fallback_rgba_to_rgb)s
+    let fb_rgb_to_luma = [0u8, 0u8]
+    metadata__cicp__CicpRgb_cast_pixels_by_fallback<u8, u8>([255u8, 0u8, 0u8, 0u8, 255u8, 0u8], mut fb_rgb_to_luma, .Rgb, .Luma, [0.5f32, 0.25f32, 0.25f32])
+    assert fb_rgb_to_luma == %(fallback_rgb_to_luma)s
+    let fb_rgba_to_luma_alpha = [0u8, 0u8, 0u8, 0u8]
+    metadata__cicp__CicpRgb_cast_pixels_by_fallback<u8, u8>([255u8, 0u8, 0u8, 128u8, 0u8, 255u8, 0u8, 64u8], mut fb_rgba_to_luma_alpha, .Rgba, .LumaAlpha, [0.5f32, 0.25f32, 0.25f32])
+    assert fb_rgba_to_luma_alpha == %(fallback_rgba_to_luma_alpha)s
 }
 """
                 % blood_values
@@ -154,6 +225,43 @@ test "cicp clamp zip right mutable direct generics" {
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
             self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
+
+    def test_generic_array_chunks_reject_noncopy_and_wide_elements(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "probe.rs"
+            source.write_text(
+                r'''
+pub struct Owned(pub String);
+pub fn read_owned(input: &[Owned]) -> usize {
+    let mut total = 0;
+    for pix in input.as_chunks::<2>().0.iter() {
+        total += pix[0].0.len() + pix[1].0.len();
+    }
+    total
+}
+pub fn write_owned(input: &[f32], output: &mut [Owned]) {
+    for (x, pix) in input.as_chunks::<2>().0.iter().zip(output.as_chunks_mut::<1>().0.iter_mut()) {
+        pix[0] = Owned(x[0].to_string());
+    }
+}
+pub fn read_wide(input: &[u128]) -> u128 {
+    let mut total = 0;
+    for pix in input.as_chunks::<2>().0.iter() {
+        total += pix[0] + pix[1];
+    }
+    total
+}
+'''
+            )
+            port = root / "port"
+            result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertEqual(items["read_owned"]["todo"], "method core::slice::<impl [T]>::as_chunks")
+            self.assertIsNotNone(items["write_owned"]["todo"])
+            self.assertEqual(items["read_wide"]["todo"], "method core::slice::<impl [T]>::as_chunks")
 
     def test_zip_right_mutable_rejects_non_indexable_other_side(self):
         with tempfile.TemporaryDirectory() as temporary:

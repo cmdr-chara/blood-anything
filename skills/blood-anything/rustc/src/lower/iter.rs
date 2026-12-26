@@ -4631,7 +4631,14 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && self.tcx.crate_name(id.krate).as_str() == "core"
             && let ty::Slice(item) = self.check.expr_ty(source).peel_refs().kind()
             && let ty::Array(elem, len) = item.kind()
-            && (elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char())
+            && !wide_int(*elem)
+            && (elem.is_numeric()
+                || elem.is_bool()
+                || elem.is_char()
+                || self.tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    *elem,
+                ))
             && let Some(count) = crate::types::array_len(self.tcx, *len)
             && count <= 64
         {
@@ -4692,7 +4699,14 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
             && self.tcx.crate_name(id.krate).as_str() == "core"
             && let ty::Slice(item) = self.check.expr_ty(field_expr).peel_refs().kind()
             && let ty::Array(elem, len) = item.kind()
-            && (elem.is_numeric() && !wide_int(*elem) || elem.is_bool() || elem.is_char())
+            && !wide_int(*elem)
+            && (elem.is_numeric()
+                || elem.is_bool()
+                || elem.is_char()
+                || self.tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    *elem,
+                ))
             && let Some(count) = crate::types::array_len(self.tcx, *len)
             && count <= 64
         {

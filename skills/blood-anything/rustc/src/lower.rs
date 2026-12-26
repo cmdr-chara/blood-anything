@@ -1628,7 +1628,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return None;
         };
         let size = size.try_to_target_usize(self.tcx)?;
-        if size == 0 || size > 64 || scalar_default(*element).is_none() || wide_int(*element) {
+        let copy_element = self.tcx.type_is_copy_modulo_regions(
+            ty::TypingEnv::post_analysis(self.tcx, self.id),
+            *element,
+        );
+        if size == 0
+            || size > 64
+            || scalar_default(*element).is_none() && !copy_element
+            || wide_int(*element)
+        {
             return None;
         }
         Some((base, size, *element, *chunk))
@@ -1841,11 +1849,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return None;
         };
         let width = width.try_to_target_usize(self.tcx)?;
+        let copy_element = self.tcx.type_is_copy_modulo_regions(
+            ty::TypingEnv::post_analysis(self.tcx, self.id),
+            *element,
+        );
         if width == 0
             || width > 64
-            || !(element.is_numeric() && !wide_int(*element)
-                || element.is_bool()
-                || element.is_char())
+            || wide_int(*element)
+            || !(element.is_numeric() || element.is_bool() || element.is_char() || copy_element)
         {
             return None;
         }
