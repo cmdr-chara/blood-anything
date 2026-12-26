@@ -5769,6 +5769,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ]));
             }
         }
+        // Keep the recursive box in its owner. The named callback sees the
+        // pointee only inside Some, so no Option<&T> snapshot is needed.
+        if name == "map"
+            && let E::MethodCall(_, source, [], _) = receiver.kind
+            && let Some(method) = self.check.type_dependent_def_id(receiver.hir_id)
+            && self.is_option_method(method)
+            && self.tcx.item_name(method).as_str() == "as_deref"
+            && let ty::Adt(option, args) = self.check.expr_ty(source).peel_refs().kind()
+            && self.tcx.is_lang_item(option.did(), LangItem::Option)
+            && self.program.types.boxed_value(args.type_at(0)).is_some()
+            && let E::Path(_) = arg.kind
+            && let ty::FnDef(id, params) = *self.check.expr_ty(arg).kind()
+            && (id.is_local() || self.program.types.imported_functions.contains(&id))
+            && !self.program.types.borrowed(output)
+            && self.program.types.cloneable_data(output)
+        {
+            let source = self.expr(source)?;
+            let boxed = self.unique_local(format!("baBox{}", e.hir_id.local_id.as_u32()));
+            let body =
+                self.callback(id, params.skip_binder(), &[&format!("{boxed}.get()")], true)?;
+            let output = self.ty(output)?;
+            return Ok(format!(
+                "match {source} {{ .Some({boxed}) => {output}.Some({body}), .None => {output}.None }}"
+            ));
+        }
         // Index the element in place, so its type never needs a copy.
         if matches!(name, "map" | "and_then" | "is_some_and" | "is_none_or")
             && let Some((target, index)) = self.slice_get(receiver)

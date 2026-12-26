@@ -97,3 +97,51 @@ pub fn effects(n: u32) -> usize {
         for name in ("aliases", "escaping", "destructor"):
             self.assertEqual(items[name], "filter_map item")
         self.assertEqual(items["effects"], "filter_map callback")
+
+    def test_named_callback_reads_recursive_box_in_place(self):
+        report, _ = self.translate(r"""
+struct Row { id: u32, next: Option<Box<Row>> }
+struct Top { id: u32 }
+struct Saved { id: u32, next: Option<Top> }
+fn top(x: &Row) -> Top { Top { id: x.id } }
+fn save(x: &Row) -> Option<Saved> {
+    if x.id % 7 == 0 { return None; }
+    Some(Saved { id: x.id, next: x.next.as_deref().map(top) })
+}
+pub fn sample(n: u32) -> u32 {
+    let nested = Row { id: n, next: None };
+    let xs = [Row { id: 1, next: Some(Box::new(nested)) }, Row { id: n, next: None }];
+    let saved: Vec<Saved> = xs.iter().filter_map(save).collect();
+    let again: Vec<Saved> = xs.iter().filter_map(save).collect();
+    let mut result = 0u32;
+    for item in &saved {
+        result = result.wrapping_add(item.id);
+        if let Some(x) = &item.next { result ^= x.id; }
+    }
+    result ^ again.len() as u32
+}
+""", "--verify", "--edges", "--count", "60")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 60)
+
+    def test_reject_box_loan_escape_callback_setup_and_custom_deref(self):
+        report, _ = self.translate(r"""
+struct Row { id: u32, next: Option<Box<Row>> }
+fn link(x: &Row) -> &u32 { &x.id }
+pub fn escaped(x: &Row) -> Option<&u32> { x.next.as_deref().map(link) }
+fn read(x: &Row) -> u32 { x.id }
+pub fn setup(x: &Row) -> u32 {
+    let mut count = 0;
+    let val = x.next.as_deref().map({ count += 1; read });
+    count + val.unwrap_or(0)
+}
+struct Proxy(Box<Row>);
+impl std::ops::Deref for Proxy {
+    type Target = Row;
+    fn deref(&self) -> &Row { &self.0 }
+}
+pub fn proxy(x: &Option<Proxy>) -> Option<u32> { x.as_deref().map(read) }
+""")
+        items = {f["name"]: f["todo"] for f in report["functions"]}
+        for name in ("escaped", "setup", "proxy"):
+            self.assertTrue(items[name], name)
