@@ -1615,6 +1615,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.output_constructor.is_some() {
             return Err("output-only enum variant".into());
         }
+        if function.erased_borrows {
+            return Err("unrepresented borrowed call argument".into());
+        }
         if function.copied_callback.is_some() {
             return Err("unresolved callback default witness".into());
         }
@@ -1756,6 +1759,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.tcx.lang_items().deref_trait() == Some(owner)
                         && self.register_std_deref_impl(owner, actual)
                     {
+                        continue;
+                    }
+                    if self.register_std_to_string_impl(owner, actual) {
                         continue;
                     }
                     // A trait and implementor that both come from dependency
@@ -4693,7 +4699,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     // str::parse as an Option when the error payload is discarded.
-    fn parse_number(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+    pub(super) fn parse_number(
+        &mut self,
+        call: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
         let text = match call.kind {
             E::MethodCall(_, text, [], _)
                 if self
@@ -4707,7 +4716,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if matches!(fun.kind, E::Path(_))
                     && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
                     && self.tcx.def_kind(id) == hir::def::DefKind::AssocFn
-                    && self.str_method(id, "parse") =>
+                    && (self.str_method(id, "parse")
+                        || self.tcx.item_name(id).as_str() == "from_str") =>
             {
                 text
             }
@@ -4716,6 +4726,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some((number, _)) = result_parts(self.tcx, self.check.expr_ty(call)) else {
             return Ok(None);
         };
+        if let E::Call(fun, [_]) = call.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self.tcx.item_name(id).as_str() == "from_str"
+        {
+            let exact_trait = |tr| {
+                matches!(
+                    self.tcx.def_path_str(tr).as_str(),
+                    "core::str::FromStr" | "core::str::traits::FromStr" | "std::str::FromStr"
+                )
+            };
+            let exact_from_str = self.tcx.trait_of_assoc(id).is_some_and(&exact_trait)
+                || self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                    matches!(self.tcx.def_kind(imp), DefKind::Impl { of_trait: true }) && {
+                        let tr = self
+                            .tcx
+                            .impl_trait_ref(imp)
+                            .instantiate_identity()
+                            .skip_normalization();
+                        exact_trait(tr.def_id)
+                            && tr.self_ty() == number
+                            && self.tcx.crate_name(imp.krate).as_str() == "core"
+                    }
+                });
+            if !exact_from_str {
+                return Ok(None);
+            }
+        }
         // Parsing f32 through f64 would introduce double rounding.
         if let ty::Float(width) = number.kind() {
             let helper = match width {
@@ -4736,10 +4773,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             "baParseUnsigned"
         };
         self.helper(helper);
+        let bits = number.int_size_and_signed(self.tcx).0.bits() as u32;
+        let max = u64::MAX >> (64 - bits + signed as u32);
         let number = self.ty(number)?;
         let wide = if signed { "i64" } else { "u64" };
-        let bits: u32 = number[1..].parse().map_err(|_| "integer width")?;
-        let max = u64::MAX >> (64 - bits + signed as u32);
         let call = format!("{helper}({}, {max})", self.expr(text)?);
         Ok(Some(if number == wide {
             call
@@ -5960,6 +5997,44 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // A tuple constructor used as a callback has no side effects and wraps its
+    // single input exactly once. Unlike a general closure it can therefore be
+    // inlined directly around the payload variable.
+    fn constructor_callback(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        item: &str,
+    ) -> Result<Option<String>, String> {
+        if !matches!(expr.kind, E::Path(_)) {
+            return Ok(None);
+        }
+        let ty::FnDef(id, generic_args) = *self.check.expr_ty(expr).kind() else {
+            return Ok(None);
+        };
+        if !matches!(self.tcx.def_kind(id), DefKind::Ctor(..)) {
+            return Ok(None);
+        }
+        let sig = self
+            .tcx
+            .fn_sig(id)
+            .instantiate(self.tcx, generic_args.skip_binder())
+            .skip_binder();
+        if sig.inputs().len() != 1 {
+            return Err("constructor callback arity".into());
+        }
+        let output = sig.output();
+        let parent = self.tcx.parent(id);
+        if self.tcx.is_lang_item(parent, LangItem::OptionSome)
+            || self.tcx.is_lang_item(parent, LangItem::ResultOk)
+            || self.tcx.is_lang_item(parent, LangItem::ResultErr)
+        {
+            let name = self.constructor_ty(output)?;
+            let variant = ident(self.tcx.item_name(parent));
+            return Ok(Some(format!("{name}.{variant}({item})")));
+        }
+        self.tuple_constructor(id, output, item).map(Some)
+    }
+
     // Combinators over a Result kept as a value. The error payload moves
     // through unchanged for and_then/map (same E); every arm reconstructs
     // the output variant so no borrowing of the subject survives.
@@ -5972,24 +6047,17 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let ty = self.check.expr_ty(receiver).peel_refs();
         let output = self.check.expr_ty(e);
-        let Some((ok_ty, err_ty)) = result_parts(self.tcx, ty) else {
+        if result_parts(self.tcx, ty).is_none() {
             return Err("Result combinator receiver".into());
-        };
-        // Mirror the representability gate of the existing unwrap_or_else:
-        // scalars and shared str pass by copy, anything else must be data
-        // blood can clone without borrowed views.
-        let representable =
-            |t: Ty<'tcx>| self.program.types.cloneable_data(t) || t.is_primitive() || t.is_str();
-        let out_parts = result_parts(self.tcx, output);
-        let output_parts_ok = match name {
-            "and_then" | "map" | "or_else" => {
-                out_parts.is_some_and(|(o, er)| representable(o) && representable(er))
-            }
-            _ => representable(output),
-        };
-        if !representable(ok_ty) || !representable(err_ty) || !output_parts_ok {
-            return Err("non-cloneable or borrowed Result combinator".into());
         }
+        let types = &self.program.types;
+        if [ty, output].into_iter().any(|t| types.borrowed(t) && !types.owned_text(t)) {
+            return Err("borrowed Result combinator".into());
+        }
+        // The subject is consumed exactly once and every payload is moved into
+        // the output arm. No cloneability restriction is needed for affine or
+        // opaque associated types; representability is still enforced by the
+        // type translations below.
         let n = e.hir_id.local_id.as_u32();
         let subject = self.unique_local(format!("baResultSubj{n}"));
         let payload = self.unique_local(format!("baPayload{n}"));
@@ -6005,11 +6073,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let [arg] = args else {
                     return Err("Result combinator arity".into());
                 };
-                let previous_cr = self.closure_result_value;
-                self.closure_result_value = true;
-                let body = self.closure(arg, &[&payload], &mut lines);
-                self.closure_result_value = previous_cr;
-                let body = body?;
+                let body = if let Some(body) = self.constructor_callback(arg, &payload)? {
+                    Ok(body)
+                } else {
+                    let previous_cr = self.closure_result_value;
+                    self.closure_result_value = true;
+                    let body = self.closure(arg, &[&payload], &mut lines);
+                    self.closure_result_value = previous_cr;
+                    body
+                }?;
                 let some = if name == "map" {
                     format!(".Ok({body})")
                 } else {
@@ -6021,11 +6093,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let [arg] = args else {
                     return Err("Result combinator arity".into());
                 };
-                let previous_cr = self.closure_result_value;
-                self.closure_result_value = true;
-                let body = self.closure(arg, &[&error], &mut lines);
-                self.closure_result_value = previous_cr;
-                let body = body?;
+                let body = if let Some(body) = self.constructor_callback(arg, &error)? {
+                    Ok(body)
+                } else {
+                    let previous_cr = self.closure_result_value;
+                    self.closure_result_value = true;
+                    let body = self.closure(arg, &[&error], &mut lines);
+                    self.closure_result_value = previous_cr;
+                    body
+                }?;
                 (format!(".Ok({payload})"), body)
             }
             "unwrap_or" => {
@@ -7212,6 +7288,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // The standard ToString witness for text is exact: String, str and their
+    // shared references all erase to Blood text, whose clone is the same
+    // sequence of scalars produced by Display.
+    fn register_std_to_string_impl(
+        &mut self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+    ) -> bool {
+        if !matches!(
+            self.tcx.def_path_str(owner).as_str(),
+            "alloc::string::ToString" | "std::string::ToString"
+        ) {
+            return false;
+        }
+        let peeled = actual.peel_refs();
+        let text = peeled.is_str()
+            || peeled
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String));
+        if !text {
+            return false;
+        }
+        let mut impls = self.program.std_to_string_impls.borrow_mut();
+        let entry = (owner, "str".to_string());
+        if !impls.contains(&entry) {
+            impls.push(entry);
+        }
+        true
+    }
+
     // Register a synthesized Deref impl for a concrete standard container.
     // Returns false when the type is not one of Vec<T>, [T; N] or [T], or its
     // element type is not representable.
@@ -7749,7 +7855,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if args.is_empty()
             && matches!(name, "len" | "is_empty")
-            && matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Adt(def, box_args) if def.is_box() && matches!(box_args.type_at(0).kind(), ty::Slice(_)))
+            && matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Adt(def, box_args) if def.is_box() && (matches!(box_args.type_at(0).kind(), ty::Slice(_)) || box_args.type_at(0).is_str()))
         {
             let len = format!("({}).len()", self.expr(receiver)?);
             return Ok(if name == "len" {
@@ -8078,6 +8184,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(value);
         }
+        if args.is_empty()
+            && name == "into_boxed_str"
+            && !id.is_local()
+            && matches!(tcx.crate_name(id.krate).as_str(), "alloc" | "std")
+            && ty
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+            && matches!(self.check.expr_ty(e).kind(), ty::Adt(def, box_args)
+                if def.is_box()
+                    && self.program.types.global_allocator(box_args)
+                    && box_args.type_at(0).is_str())
+        {
+            // Box<str> is already the Blood text representation. Its spare
+            // capacity cannot be observed through the box interface.
+            let value = self.direct_value(receiver)?;
+            let value = if matches!(receiver.kind, E::Path(_) | E::Field(..)) {
+                format!("move {value}")
+            } else {
+                value
+            };
+            return Ok(value);
+        }
         if args.is_empty() && self.text_conversion(id, receiver, self.check.expr_ty(e)) {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
@@ -8164,7 +8292,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if tcx.trait_of_assoc(id).is_some_and(|tr| {
             tcx.is_lang_item(tr, LangItem::Iterator)
-                || (name == "rfind"
+                || (matches!(name, "rfind" | "next_back" | "nth_back")
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
         }) {
@@ -9184,6 +9312,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "(if {recv}.len() == 0 {{ {output}.None }} else {{ {output}.Some({recv}[{index}].clone()) }})"
                 ));
             }
+        }
+        if string
+            && name == "truncate"
+            && let [at] = args
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+        {
+            let mut lines = Vec::new();
+            let recv = self.vector_edit_place(receiver, &mut lines)?;
+            let len = self.unique_local(format!("baLen{}", at.hir_id.local_id.as_u32()));
+            lines.push(format!("let {len}: u64 = {}", self.expr(at)?));
+            lines.push(format!(
+                "if {len} < {recv}.len() {{ assert {recv}.is_char_boundary({len})\n    {recv} = ({recv}[0..{len}]).clone() }}"
+            ));
+            return Ok(block(&lines));
         }
         if string
             && matches!(

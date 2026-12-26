@@ -5478,11 +5478,22 @@ fn regex_set_matches() {
                 println!("    assert {prefix}_matched(set, {i}u64) == {}", matches.matched(i));
             }
             let capacity = matches.len();
-            let indices: Vec<_> = matches.into_iter().collect();
-            assert_eq!(indices, (0..capacity).filter(|&i| which[i]).collect::<Vec<_>>());
+            let mut iter = matches.into_iter();
             println!("    let iter = {prefix}_into_iter(move set)");
             println!("    assert iter.it == (0u64, {capacity}u64)");
             println!("    assert iter.patset.len == {count}u64 && iter.patset.which == {which:?}");
+            for step in 0..count + 2 {
+                let (lo, hi) = iter.size_hint();
+                let hi = hi.map_or("Option<u64>.None".to_string(), |n| format!("Option<u64>.Some({n}u64)"));
+                println!("    assert {prefix}IntoIter_size_hint(iter) == ({lo}u64, {hi})");
+                let (method, value) = if step % 2 == 0 {
+                    ("next", iter.next())
+                } else {
+                    ("next_back", iter.next_back())
+                };
+                let expected = value.map_or("Option<u64>.None".to_string(), |n| format!("Option<u64>.Some({n}u64)"));
+                println!("    assert {prefix}IntoIter_{method}(mut iter) == {expected}");
+            }
             println!("}}");
         }};
     }

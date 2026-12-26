@@ -74,6 +74,7 @@ pub struct Function<'tcx> {
     // A direct constructor can return one fully represented variant even
     // when other variants have opaque owners. This is an output-only ABI.
     pub output_constructor: Option<hir::HirId>,
+    pub erased_borrows: bool,
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub copied_callback: Option<DefId>,
@@ -1308,6 +1309,41 @@ fn ensure_generic_bound(generics: &mut Vec<String>, name: &str, bound: &str) {
     generics.push(format!("{name}: {bound}"));
 }
 
+// An unused borrow has no observable data and never runs the referent's
+// destructor. Reject closures here, as a nested body can capture a binding.
+fn unused_borrow<'tcx>(
+    body: &'tcx hir::Body<'tcx>,
+    pat: &hir::Pat<'tcx>,
+    ty: Ty<'tcx>,
+) -> bool {
+    use hir::intravisit::{self, Visitor};
+    if !matches!(ty.kind(), ty::Ref(_, inner, _) if inner.is_adt()) {
+        return false;
+    }
+    let binding = match pat.kind {
+        PatKind::Wild => return true,
+        PatKind::Binding(hir::BindingMode::NONE, id, _, None) => id,
+        _ => return false,
+    };
+    struct Scan {
+        binding: hir::HirId,
+        used: bool,
+    }
+    impl<'tcx> Visitor<'tcx> for Scan {
+        fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+            match expr.kind {
+                hir::ExprKind::Closure(..) => self.used = true,
+                hir::ExprKind::Path(hir::QPath::Resolved(_, path))
+                    if path.res == Res::Local(self.binding) => self.used = true,
+                _ => intravisit::walk_expr(self, expr),
+            }
+        }
+    }
+    let mut scan = Scan { binding, used: false };
+    scan.visit_expr(body.value);
+    !scan.used
+}
+
 fn direct_tail<'a, 'tcx>(expr: &'a hir::Expr<'tcx>) -> Option<&'a hir::Expr<'tcx>> {
     let hir::ExprKind::Block(block, _) = expr.kind else {
         return None;
@@ -2142,7 +2178,15 @@ impl<'tcx> Function<'tcx> {
                         .push((name, format!("[{}]", types.blood(item)?)));
                     continue;
                 }
-                _ => types.input_type(body, index, ty, view_tail)?,
+                _ => match types.input_type(body, index, ty, view_tail) {
+                    Ok(mapped) => mapped,
+                    Err(_) if !self.copy_relaxed && unused_borrow(body, param.pat, ty) => {
+                        self.erased_borrows = true;
+                        self.params.push((name, "()".into()));
+                        continue;
+                    }
+                    Err(reason) => return Err(reason),
+                },
             };
             let callable_mut_ref = matches!(
                 ty.kind(),
@@ -2939,6 +2983,10 @@ pub struct Program<'tcx> {
     // (trait, implementor, target, body).
     pub std_deref_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String, String, String)>>,
+    // Concrete text implementors needing the standard ToString witness:
+    // (trait, implementor).
+    pub std_to_string_impls:
+        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String)>>,
     // Dependency-crate impls required by concrete instantiations:
     // (trait, impl block, self type).
     pub cross_impls:
@@ -4055,6 +4103,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         functions,
         into_string: std::cell::Cell::new(false),
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
+        std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
@@ -5035,6 +5084,25 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 };
                 definitions.push(format!(
                     "impl {name}{arguments} for {implementor} {{\n    {method}\n}}"
+                ));
+            }
+        }
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "alloc::string::ToString" | "std::string::ToString"
+        ) {
+            let mut seen = std::collections::HashSet::new();
+            for (owner, implementor) in program.std_to_string_impls.borrow().iter() {
+                if *owner != id || !seen.insert(implementor.clone()) {
+                    continue;
+                }
+                let method = if operations.contains_key("to_string") {
+                    format!("fn to_string(arg0: {implementor}) -> str {{ (arg0).clone() }}")
+                } else {
+                    String::new()
+                };
+                definitions.push(format!(
+                    "impl {name} for {implementor} {{\n    {method}\n}}"
                 ));
             }
         }

@@ -144,13 +144,30 @@ fn probe_some(n: u64, refused: bool) -> std.Result<u64, Error> {
     std.Result<u64, Error>.Ok(2000 + n)
 }
 fn probe_refused(v: Value) -> bool { match v { .String { field0: s } => s == "refuse", _ => false } }
+fn witness_length(text: str) -> std.Result<u64, Error> {
+    if text == "refuse" { return std.Result<u64, Error>.Err(probe_refusal()) }
+    std.Result<u64, Error>.Ok(text.len())
+}
+fn witness_value_length(v: Value) -> std.Result<u64, Error> {
+    match v { .String { field0: s } => witness_length(s), _ => std.Result<u64, Error>.Err(probe_refusal()) }
+}
 @derive(Copy)
 pub struct WitnessLength { }
 impl BaTrait_serde_de_DeserializeSeed<u64> for WitnessLength {
     fn deserialize_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<u64, Error> {
-        let text = baCowStrRead(arg1.value)
-        if text == "refuse" { return std.Result<u64, Error>.Err(probe_refusal()) }
-        std.Result<u64, Error>.Ok(text.len())
+        witness_length(baCowStrRead(arg1.value))
+    }
+    fn deserialize_value__de__MapKeyDeserializer____(move arg0: Self, move arg1: MapKeyDeserializer) -> std.Result<u64, Error> {
+        witness_length(baCowStrRead(arg1.key))
+    }
+    fn deserialize_serde__de__value__StrDeserializer_____error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StrDeserializer<Error>) -> std.Result<u64, Error> {
+        witness_length(arg1.value)
+    }
+    fn deserialize__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> {
+        witness_value_length(arg1)
+    }
+    fn deserialize_value__Value(move arg0: Self, move arg1: Value) -> std.Result<u64, Error> {
+        witness_value_length(arg1)
     }
 }
 @derive(Copy)
@@ -277,9 +294,79 @@ fn borrowed_serialization() {
     }
 }
 
+fn seeded_maps() {
+    struct Pairs;
+    impl<'de> Visitor<'de> for Pairs {
+        type Value = Vec<(u64, u64)>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a map of strings")
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+            let mut result = Vec::new();
+            while let Some(key) = map.next_key_seed(Length)? {
+                result.push((key, map.next_value_seed(Length)?));
+            }
+            Ok(result)
+        }
+    }
+    let map = "map__Map_alloc__string__String__value__Value__";
+    let source = json!({"z": "hé", "ab": ""});
+    let pairs = (&source).deserialize_map(Pairs).unwrap();
+    assert_eq!(pairs, source.deserialize_map(Pairs).unwrap());
+    for (prefix, arg) in [
+        ("value__de__MapDeserializer", "move m"),
+        ("value__de__MapRefDeserializer__de_", "m"),
+    ] {
+        println!("test \"seeded {prefix}\" {{");
+        println!("    let m = {map}new()");
+        for (key, value) in [("z", "hé"), ("ab", "")] {
+            println!("    let _ = {map}insert(mut m, {key:?}, Value.String {{ field0: {value:?} }})");
+        }
+        println!("    let d = {prefix}_new({arg})");
+        let key = format!("(try {prefix}_next_key_seed<u64, WitnessLength>(mut d, WitnessLength {{ }}))");
+        let value = format!("(try {prefix}_next_value_seed<u64, WitnessLength>(mut d, WitnessLength {{ }}))");
+        for (k, v) in &pairs {
+            println!("    assert {key}.ok() == Option<Option<u64>>.Some(Option<u64>.Some({k}u64))");
+            println!("    assert {value}.ok() == Option<u64>.Some({v}u64)");
+        }
+        println!("    assert {key}.ok() == Option<Option<u64>>.Some(Option<u64>.None)");
+        println!("    assert {value}.ok().is_none()\n}}");
+    }
+    println!("test \"seeded enum name\" {{");
+    for name in ["", "α", "refuse"] {
+        let source = json!({name: null});
+        let call = format!("(try value__de__EnumRefDeserializer__de__variant_seed<u64, WitnessLength>(EnumRefDeserializer {{ variant: {name:?}, value: .Some(Value.Null) }}, WitnessLength {{ }}))");
+        match Enum::deserialize(&source) {
+            Ok(Enum(n)) => println!("    assert match {call} {{ .Ok(pair) => pair.0 == {} && pair.1.value.is_some(), .Err(_) => false }}", n - 4000),
+            Err(_) => println!("    assert {call}.ok().is_none()"),
+        }
+    }
+    println!("}}");
+}
+
+fn custom_errors() {
+    println!("test \"custom errors preserve message and location\" {{");
+    for (case, text) in ["é at line 12 column 3", "no location", "x at line 1 column 2 at line 3 column 4",
+        "bad at line 9999999999999999999999 column 1", "bad at line 2 column 3x"].iter().enumerate() {
+        let error = <serde_json::Error as de::Error>::custom(text);
+        let line = error.line();
+        let col = error.column();
+        let message = if line == 0 { *text } else { text.rsplit_once(" at line ").unwrap().0 };
+        for (i, method) in ["error__Error_custom", "error__Error_custom_2"].iter().enumerate() {
+            let e = format!("error{case}_{i}");
+            println!("    let {e} = {method}<str>(move {text:?})");
+            println!("    assert {e}.err.line == {line} && {e}.err.column == {col}");
+            println!("    assert match {e}.err.code {{ .Message {{ field0: s }} => s == {message:?}, _ => false }}");
+        }
+    }
+    println!("}}");
+}
+
 pub fn json() {
     borrowed_serialization();
     println!("{JSON}");
+    seeded_maps();
+    custom_errors();
     println!("test \"JSON witness value options and newtypes\" {{");
     for (v, b) in [
         (json!(null), "Value.Null"),

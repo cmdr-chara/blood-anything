@@ -841,6 +841,33 @@ fn scanlines(namespace: &str, constructor: &str, prefix: &str, operation: &str) 
     tests
 }
 
+fn unused_borrows() -> String {
+    use pz_core::core::ColorInfo;
+    use pz_kahlua::LuaObject;
+    use pz_lua_api::bind_core::LuaColorInfo;
+    use pz_lua_api::hud::host::{HudBodyDamage, NoHud};
+
+    let mut tests = String::from(r#"namespace ba_pz_lua_api
+impl BaTrait_hud_host_HudBodyDamage for u8 {}
+test "unobserved receiver and HUD arguments" {
+"#);
+    let color = LuaColorInfo::new(ColorInfo::default());
+    let table = TableRef::new();
+    let values = [Value::Nil, Value::Table(table.clone()), Value::Object(color.clone())];
+    let _writer = table.try_borrow_body_mut().unwrap();
+    for (index, value) in values.iter().enumerate() {
+        color.c.set(ColorInfo::new(index as f32, -0.0, 0.25, 1.0));
+        writeln!(tests, "    assert bind_core__LuaColorInfo_class_name(()) == {:?}", color.class_name()).unwrap();
+        writeln!(tests, "    assert is_female<u8>(0u8, ()) == {}", NoHud.is_female(value)).unwrap();
+        writeln!(tests, "    assert health<u8>(0u8, ()).to_bits() == {}", NoHud.health(value).to_bits()).unwrap();
+        let part = NoHud.body_part(value, index);
+        writeln!(tests, "    let part{index} = body_part<u8>(0u8, (), {index})").unwrap();
+        writeln!(tests, "    assert part{index}.bandaged == {} && part{index}.burn_time.to_bits() == {}", part.bandaged, part.burn_time.to_bits()).unwrap();
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn runtime_errors() -> (String, String) {
     use pz_kahlua::LuaError;
     use pz_lua_api::{bind_credits::JavaError, chat::ChatError};
@@ -1003,6 +1030,7 @@ fn main() -> std::io::Result<()> {
     let (vm, api) = runtime_errors();
     std::fs::write(output.join("vm_errors_test.blood"), vm)?;
     std::fs::write(output.join("api_errors_test.blood"), api)?;
+    std::fs::write(output.join("unused_borrows_test.blood"), unused_borrows())?;
     std::fs::write(output.join("vehicle_test.blood"), vehicle_bounds())?;
     std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;

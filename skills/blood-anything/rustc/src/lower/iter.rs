@@ -2672,6 +2672,135 @@ impl<'tcx> Lower<'_, 'tcx> {
         true
     }
 
+    // State machine operations of the primitive unsigned integer range
+    // iterator. The range itself is already represented as its `(start, end)`
+    // payload, so advancing it is exact when the receiver is an exclusive
+    // place, or when the receiver is an unobservable owned temporary. `nth`
+    // distances use usize in Rust; widening the unsigned bounds
+    // avoids both overflow in the bound type and narrowing of the count.
+    fn integer_range_terminal(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        if !matches!(
+            name,
+            "next" | "next_back" | "size_hint" | "nth" | "nth_back"
+        ) {
+            return Ok(None);
+        }
+        let range_ty = self.check.expr_ty(recv).peel_refs();
+        if !self.program.types.integer_range(range_ty) {
+            return Ok(None);
+        }
+        let ty::Adt(_, range_args) = range_ty.kind() else {
+            return Ok(None);
+        };
+        let bound_ty = range_args.type_at(0);
+        if !matches!(bound_ty.kind(), ty::Uint(_)) {
+            return Ok(None);
+        }
+        let bound = self.ty(bound_ty)?;
+        let widen = |text: String| {
+            if bound == "u64" {
+                text
+            } else {
+                format!("({text}).to_u64()")
+            }
+        };
+        let narrow = |text: String| {
+            if bound == "u64" {
+                text
+            } else {
+                format!("({text}).to_{bound}()")
+            }
+        };
+
+        if name == "size_hint" {
+            if !args.is_empty() {
+                return Ok(None);
+            }
+            let mut setup = Vec::new();
+            let n = recv.hir_id.local_id.as_u32();
+            let range = self.unique_local(format!("baRangeState{n}"));
+            let start = self.unique_local(format!("baRangeStart{n}"));
+            let end = self.unique_local(format!("baRangeEnd{n}"));
+            let remaining = self.unique_local(format!("baRangeRemaining{n}"));
+            let value = self.expr(recv)?;
+            setup.push(format!("let {range}: ({bound}, {bound}) = {value}"));
+            setup.push(format!(
+                "let {start}: u64 = {}",
+                widen(format!("{range}.0"))
+            ));
+            setup.push(format!(
+                "let {end}: u64 = {}",
+                widen(format!("{range}.1"))
+            ));
+            setup.push(format!(
+                "let {remaining}: u64 = if {start} >= {end} {{ 0u64 }} else {{ {end} - {start} }}"
+            ));
+            setup.push(format!("({remaining}, Option<u64>.Some({remaining}))"));
+            return Ok(Some(block(&setup)));
+        }
+
+        let adjusted = self.check.expr_ty_adjusted(recv);
+        if !matches!(adjusted.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+            return Ok(None);
+        }
+        let mut lines = Vec::new();
+        let n = recv.hir_id.local_id.as_u32();
+        let place = if let Some(place) = self.exclusive_place(recv, &mut lines)? {
+            place
+        } else {
+            // A field, index or dereference may still designate an observable
+            // place even when exclusive_place cannot lower its writeback.
+            if self.check.expr_ty(recv).is_ref()
+                || matches!(recv.kind, E::Path(_) | E::Index(..) | E::Field(..) | E::Unary(..))
+            {
+                return Ok(None);
+            }
+            let temporary = self.unique_local(format!("baRangeTemporary{n}"));
+            let value = self.expr(recv)?;
+            lines.push(format!("let {temporary}: ({bound}, {bound}) = {value}"));
+            temporary
+        };
+        let value = self.unique_local(format!("baRangeValue{n}"));
+        let result = match (name, args) {
+            ("next", []) => format!(
+                "if {place}.0 >= {place}.1 {{ Option<{bound}>.None }} else {{ let {value}: {bound} = {place}.0\n    {place}.0 += 1\n    Option<{bound}>.Some({value}) }}"
+            ),
+            ("next_back", []) => format!(
+                "if {place}.0 >= {place}.1 {{ Option<{bound}>.None }} else {{ {place}.1 -= 1\n    Option<{bound}>.Some({place}.1) }}"
+            ),
+            ("nth" | "nth_back", [count]) => {
+                let count_local = self.unique_local(format!("baRangeCount{n}"));
+                let start = self.unique_local(format!("baRangeStart{n}"));
+                let end = self.unique_local(format!("baRangeEnd{n}"));
+                let remaining = self.unique_local(format!("baRangeRemaining{n}"));
+                let wide_value = self.unique_local(format!("baRangeWideValue{n}"));
+                lines.push(format!("let {count_local}: u64 = {}", self.expr(count)?));
+                lines.push(format!("let {start}: u64 = {}", widen(format!("{place}.0"))));
+                lines.push(format!("let {end}: u64 = {}", widen(format!("{place}.1"))));
+                lines.push(format!(
+                    "let {remaining}: u64 = if {start} >= {end} {{ 0u64 }} else {{ {end} - {start} }}"
+                ));
+                let (cursor, limit, selected, next) = if name == "nth" {
+                    (0, 1, format!("{start} + {count_local}"), narrow(format!("{wide_value} + 1")))
+                } else {
+                    (1, 0, format!("{end} - {count_local} - 1"), value.clone())
+                };
+                format!(
+                    "if {count_local} >= {remaining} {{ {place}.{cursor} = {place}.{limit}\n    Option<{bound}>.None }} else {{ let {wide_value}: u64 = {selected}\n    let {value}: {bound} = {}\n    {place}.{cursor} = {next}\n    Option<{bound}>.Some({value}) }}",
+                    narrow(wide_value.clone())
+                )
+            }
+            _ => return Ok(None),
+        };
+        lines.push(result);
+        Ok(Some(block(&lines)))
+    }
+
     pub(super) fn reduce(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -2681,6 +2810,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         if let ("rfind", [predicate]) = (name, args) {
             return self.reverse_find(e, recv, predicate);
+        }
+        if let Some(value) = self.integer_range_terminal(recv, name, args)? {
+            return Ok(value);
         }
         let n = e.hir_id.local_id.as_u32();
         let binder = self.unique_local(format!("baItem{n}"));

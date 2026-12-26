@@ -1053,7 +1053,7 @@ pub fn same(a: &Arc<str>, b: &Arc<str>) -> bool { Arc::ptr_eq(a, b) }
 """)
         port = self.root / "port"
         _, functions = self.translate(source, port)
-        rejected = {"nested", "advance", "unique", "same"}
+        rejected = {"nested", "unique", "same"}
         for name, function in functions.items():
             self.assertEqual(bool(function["todo"]), name in rejected, name)
         # Expected values come from running the same Rust source.
@@ -1068,6 +1068,7 @@ test "text and ranges" {
     trim(mut r, 2)
     assert r == (0, 7)
     assert sum((1, 5)) == 110 && sum((5, 1)) == 0
+    assert advance((2, 8)) == 4 && advance((5, 2)) == 2
     assert trimmed("\\u{a0}\\u{b}x y\\u{3000}") == "x y" && trimmed("\\u{200b}x") == "\\u{200b}x"
     assert pair("-12:+7") == .Some(-1193) && pair("1:2:3").is_none()
     assert pair("1:256").is_none() && pair("1").is_none() && pair(":1").is_none()
@@ -1575,6 +1576,42 @@ test "function parameter" {
 }
 """)
         subprocess.run(["blood", "test"], cwd=out, check=True)
+
+    def test_unused_opaque_borrows_keep_argument_evaluation_at_host_boundary(self):
+        source = self.root / "unused.rs"
+        source.write_text("""
+use std::rc::Rc;
+pub struct Resource(Rc<i32>);
+impl Drop for Resource { fn drop(&mut self) { println!("released"); } }
+pub fn constant(_: &Resource) -> i32 { 7 }
+pub fn shadowed(resource: &mut Resource, n: i32) -> i32 {
+    let resource = n + 3;
+    resource
+}
+pub fn consumed(_: Resource) -> i32 { 9 }
+pub fn read(resource: &Resource) -> i32 { *resource.0 }
+pub fn capture(resource: &Resource) -> i32 { (|| *resource.0)() }
+pub fn forward(_: &Resource) -> i32 {
+    constant(&Resource(Rc::new(1)))
+}
+""")
+        out = self.root / "port"
+        _, functions = self.translate(source, out)
+        for name in ("constant", "shadowed"):
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ("consumed", "read", "capture", "forward"):
+            self.assertTrue(functions[name]["todo"], name)
+        (out / "unused_test.blood").write_text("""
+namespace baport
+test "opaque unused borrows" {
+    assert constant(()) == 7
+    assert shadowed((), 9) == 12
+}
+""")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db",
+                        self.root / "check.db"], cwd=out, check=True)
+        subprocess.run(["blood", "test", "--engine", "native", "--db",
+                        self.root / "native.db"], cwd=out, check=True)
 
     def test_direct_variant_output_with_other_opaque_variants(self):
         source = self.root / "variants.rs"
