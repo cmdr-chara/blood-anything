@@ -965,6 +965,52 @@ impl<'tcx> Types<'tcx> {
     // Outside a function body there is no real typing environment. Ask rustc
     // whether the aggregate is Copy under the legacy parameter assumptions;
     // inside a body the affine environment below takes precedence.
+    // rustc's type solver can miss a conditional Copy impl for an external
+    // generic ADT even though its metadata records the impl. Accept only the
+    // identity-shaped impl whose predicates are Copy/Sized: those are exactly
+    // the conditions Blood's structural derive can represent.
+    fn conditional_copy_impl(&self, def: ty::AdtDef<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let Some(copy) = tcx.lang_items().copy_trait() else {
+            return false;
+        };
+        let sized = tcx.lang_items().sized_trait();
+        tcx.all_impls(copy).any(|imp| {
+            let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            let ty::Adt(imp_def, args) = self_ty.kind() else {
+                return false;
+            };
+            if *imp_def != def || *args != ty::GenericArgs::identity_for_item(tcx, imp) {
+                return false;
+            }
+            let mut copy_params = std::collections::HashSet::new();
+            for (clause, _) in tcx.explicit_clauses_of(imp).clauses {
+                match clause.kind().skip_binder() {
+                    ty::ClauseKind::Trait(pred) => {
+                        let tr = pred.trait_ref.def_id;
+                        if Some(tr) == sized {
+                            continue;
+                        }
+                        if tr != copy
+                            || !matches!(pred.trait_ref.self_ty().kind(), ty::Param(param) if {
+                                copy_params.insert(param.index);
+                                true
+                            })
+                        {
+                            return false;
+                        }
+                    }
+                    ty::ClauseKind::ConstArgHasType(..) => (),
+                    _ => return false,
+                }
+            }
+            tcx.generics_of(imp).own_params.iter().all(|param| {
+                !matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    || copy_params.contains(&param.index)
+            })
+        })
+    }
+
     pub fn is_copy(&self, value: Ty<'tcx>) -> bool {
         let tcx = self.tcx;
         // Associated types become unconstrained parameters. Unlike a type
@@ -1037,7 +1083,6 @@ impl<'tcx> Types<'tcx> {
         };
         copy && value.walk().filter_map(|arg| arg.as_type()).all(|ty| {
             if let ty::Adt(def, args) = ty.kind()
-                && def.did().is_local()
                 && (args.types().next().is_some() || args.consts().next().is_some())
             {
                 let declared = tcx
@@ -3107,7 +3152,9 @@ impl<'tcx> Types<'tcx> {
             )
         });
         let declared = tcx.type_of(id).instantiate_identity().skip_normalization();
-        let copy = self.is_copy(declared) && !text_snapshot && !self.contains_static_text(declared);
+        let copy = (self.is_copy(declared) || self.conditional_copy_impl(def))
+            && !text_snapshot
+            && !self.contains_static_text(declared);
         let derive = if copy { "@derive(Copy)\n" } else { "" };
         let mut variants = Vec::new();
         for variant in def.variants() {

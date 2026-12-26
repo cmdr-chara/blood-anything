@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -312,3 +313,100 @@ test "noncopy external values move" {
                     )
                 tests.write('}\n')
             subprocess.run(["blood", "test"], cwd=port, check=True)
+    def test_external_conditional_copy_impls(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dep = root / "dep"
+            (dep / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text(
+                '[package]\nname = "depcopy"\nversion = "0.1.0"\nedition = "2021"\n'
+            )
+            (dep / "src/lib.rs").write_text(r"""
+pub struct Conditional<T>(pub T);
+impl<T: Copy> Copy for Conditional<T> {}
+impl<T: Clone> Clone for Conditional<T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+
+pub struct Specialized<T>(pub T);
+impl Copy for Specialized<i32> {}
+impl Clone for Specialized<i32> {
+    fn clone(&self) -> Self { *self }
+}
+
+pub trait Extra {}
+pub struct ExtraBound<T>(pub T);
+impl<T: Copy + Extra> Copy for ExtraBound<T> {}
+impl<T: Clone + Extra> Clone for ExtraBound<T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+#[derive(Clone, Copy)]
+pub struct HasExtra;
+impl Extra for HasExtra {}
+""")
+            app = root / "app"
+            (app / "src").mkdir(parents=True)
+            (app / "Cargo.toml").write_text(
+                '[package]\nname = "appcopy"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[dependencies]\ndepcopy = { path = "../dep" }\n'
+            )
+            (app / "src/lib.rs").write_text(r"""
+use depcopy::{Conditional, ExtraBound, HasExtra, Specialized};
+pub fn useit(x: Conditional<u8>) -> Conditional<u8> { x }
+pub fn uses(x: Specialized<i32>) -> Specialized<i32> { x }
+pub fn usee(x: ExtraBound<HasExtra>) -> ExtraBound<HasExtra> { x }
+""")
+            (app / "src/main.rs").write_text(r"""
+use depcopy::Conditional;
+fn main() {
+    let x = Conditional(7u8);
+    let y = appcopy::useit(x);
+    println!("{} {}", x.0, y.0);
+}
+""")
+            oracle = subprocess.run(
+                ["cargo", "run", "--quiet", "--manifest-path", str(app / "Cargo.toml")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(oracle.returncode, 0, oracle.stdout + oracle.stderr)
+            self.assertEqual(oracle.stdout.split(), ["7", "7"])
+
+            port = root / "port"
+            result = subprocess.run(
+                [*CLI, app / "Cargo.toml", port], capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            blood = (port / "port.blood").read_text()
+            self.assertIn("@derive(Copy)\npub struct Ext_depcopy__Conditional<T>", blood)
+            self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__Specialized<T>", blood)
+            self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__ExtraBound<T>", blood)
+            (port / "copy_test.blood").write_text("""namespace baport
+
+test "conditional external copy value remains readable" {
+    let x = Ext_depcopy__Conditional<u8> { field0: 7 }
+    let y = useit(x)
+    assert x.field0 == 7
+    assert y.field0 == 7
+}
+""")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(
+                ["blood", "--db", str(root / "check-db"), "check", "--json", "--all-errors"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "--db", str(root / "test-db"), "test", "--engine", "native", "copy_test.blood"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
+
