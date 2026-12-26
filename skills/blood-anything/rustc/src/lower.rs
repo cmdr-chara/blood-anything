@@ -253,6 +253,7 @@ pub struct Lower<'a, 'tcx> {
     pattern_guards: RefCell<Vec<String>>,
     or_pattern_depth: std::cell::Cell<u32>,
     bindings: HashMap<hir::HirId, String>,
+    expr_substitutions: HashMap<hir::HirId, String>,
     local_names: RefCell<LocalNames>,
     origins: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
@@ -571,6 +572,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             },
             effects: program.functions[&key].effects.clone(),
             bindings,
+            expr_substitutions: HashMap::new(),
             local_names: RefCell::new(local_names),
             origins,
             aliases: HashMap::new(),
@@ -8494,6 +8496,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if let Some(code) = self.expr_substitutions.get(&e.hir_id) {
+            return Ok(code.clone());
+        }
         if self.indexed_loan_arms.remove(&e.hir_id) {
             return self.return_value(e);
         }
@@ -9165,6 +9170,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 Err("borrowed place alias".into())
             }
             E::Assign(x, y, _) if wide_int(self.check.expr_ty(x)) => {
+                if !matches!(x.kind, E::Path(_) | E::Field(..)) {
+                    return self.wide_assign_indexed(x, y);
+                }
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
@@ -9396,6 +9404,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     return Err("overloaded compound assignment".into());
                 }
                 if wide_int(place) {
+                    if !matches!(x.kind, E::Path(_) | E::Field(..)) {
+                        return self.wide_compound_indexed(x, y, op);
+                    }
                     let lhs = self.wide_place(x)?;
                     let value = if shift {
                         let current = self.wide_value(x)?;

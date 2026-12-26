@@ -46,6 +46,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Store the low word first and the high word second, both unsigned.
     // Only operations with an explicit pair implementation can consume it.
     pub(super) fn wide_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(code) = self.expr_substitutions.get(&expr.hir_id) {
+            return Ok(code.clone());
+        }
         let dest = self.check.expr_ty(expr);
         match expr.kind {
             E::Block(..) | E::If(..) | E::Match(..) => self.expr(expr),
@@ -504,6 +507,150 @@ impl<'tcx> Lower<'_, 'tcx> {
             E::Field(base, _) => self.simple_wide_place(base),
             _ => false,
         }
+    }
+
+    fn stable_wide_index_base(&self, base: &'tcx Expr<'tcx>) -> bool {
+        match self.check.expr_ty(base).peel_refs().kind() {
+            ty::Slice(_) | ty::Array(_, _) => true,
+            ty::Adt(def, _) => self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()),
+            _ => false,
+        }
+    }
+
+    // Replace every index expression in a wide compound-assignment place by
+    // a temporary evaluated after the RHS. Index expressions themselves may
+    // have effects, but the root must be an owned local/field chain: a
+    // reference or call receiver would have ownership and aliasing semantics
+    // that a repeated Blood place cannot represent exactly.
+    fn stable_wide_place(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Code {
+        match place.kind {
+            E::DropTemps(inner) | E::Use(inner, _) => self.stable_wide_place(inner, lines),
+            E::Path(ref path)
+                if matches!(self.check.qpath_res(path, place.hir_id), Res::Local(_))
+                    && !self.check.expr_ty(place).is_ref() =>
+            {
+                self.path(place, path)
+            }
+            E::Field(base, field)
+                if matches!(base.kind, E::Path(_) | E::Field(..))
+                    && !self.check.expr_ty(place).is_ref() =>
+            {
+                let base_ty = self.check.expr_ty_adjusted(base);
+                let base = self.stable_wide_place(base, lines)?;
+                let name = match base_ty.peel_refs().kind() {
+                    ty::Adt(..) => ident(field),
+                    ty::Tuple(fields) if fields.len() == 1 => ident(field),
+                    _ => field.to_string(),
+                };
+                Ok(format!("{base}.{name}"))
+            }
+            E::Index(base, index, _) if self.stable_wide_index_base(base) => {
+                let base = self.stable_wide_place(base, lines)?;
+                let at = self.unique_local(format!("baWideAt{}", index.hir_id.local_id.as_u32()));
+                let bound = self.slice_bound(index)?;
+                lines.push(format!("let {at}: u64 = {bound}"));
+                // Rust bounds-checks each indexed place before evaluating the
+                // next index expression. The final write checks again; this
+                // first assert preserves trap order without adding a user
+                // effect. Owned vectors, slices and arrays all expose len().
+                lines.push(format!("assert {at} < {base}.len()"));
+                Ok(format!("{base}[{at}]"))
+            }
+            _ => Err("128-bit compound place".into()),
+        }
+    }
+
+    pub(super) fn wide_assign_indexed(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let suffix = place.hir_id.local_id.as_u32();
+        let first = self.unique_local(format!("baWideAssigned{suffix}"));
+        let mut lines = vec![format!(
+            "let {first}: (u64, u64) = {}",
+            self.wide_value(value)?
+        )];
+        let stable = self.stable_wide_place(place, &mut lines)?;
+        lines.push(format!("{stable} = {first}"));
+        Ok(block(&lines))
+    }
+
+    pub(super) fn wide_compound_indexed(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        operand: &'tcx Expr<'tcx>,
+        op: &str,
+    ) -> Code {
+        if !matches!(op, "+=" | "-=" | "*=" | "/=" | "%=" | "&=" | "|=" | "^=" | "<<=" | ">>=") {
+            return Err("compound 128-bit assignment".into());
+        }
+        let shift = matches!(op, "<<=" | ">>=");
+        let operand_ty = self.check.expr_ty(operand);
+        if shift && operand_ty.is_ref() {
+            return Err("128-bit compound shift operand".into());
+        }
+        let suffix = place.hir_id.local_id.as_u32();
+        let rhs = self.unique_local(format!("baWideOperand{suffix}"));
+        let rhs_ty = if shift {
+            self.ty(operand_ty)?
+        } else {
+            "(u64, u64)".into()
+        };
+        let rhs_value = if shift {
+            self.direct_value(operand)?
+        } else {
+            self.wide_value(operand)?
+        };
+        let mut lines = vec![format!("let {rhs}: {rhs_ty} = {rhs_value}")];
+        let stable = self.stable_wide_place(place, &mut lines)?;
+        let old_place = self.expr_substitutions.insert(place.hir_id, stable.clone());
+        let old_operand = self
+            .expr_substitutions
+            .insert(operand.hir_id, rhs.clone());
+        let value = if shift {
+            let current = self.wide_value(place);
+            let count = self.shift_count(self.check.expr_ty(place), operand);
+            match (current, count) {
+                (Ok(current), Ok(count)) => self.wide_shift_ordered(place, current, count, &op[..2], false),
+                (Err(err), _) | (_, Err(err)) => Err(err),
+            }
+        } else if matches!(op, "&=" | "|=" | "^=") {
+            self.wide_bitwise_assign(place, operand, &op[..1])
+        } else if matches!(op, "+=" | "-=" | "*=") {
+            let overflow = if self.tcx.sess.overflow_checks() {
+                Overflow::Trap
+            } else {
+                Overflow::Wrap
+            };
+            self.wide_arithmetic(place, operand, &op[..1], overflow, true)
+        } else if self.check.expr_ty(place).is_signed() {
+            self.wide_signed_divrem(place, operand, &op[..1], true)
+        } else {
+            self.wide_unsigned_divrem(place, operand, &op[..1], true)
+        };
+        match old_place {
+            Some(old) => {
+                self.expr_substitutions.insert(place.hir_id, old);
+            }
+            None => {
+                self.expr_substitutions.remove(&place.hir_id);
+            }
+        }
+        match old_operand {
+            Some(old) => {
+                self.expr_substitutions.insert(operand.hir_id, old);
+            }
+            None => {
+                self.expr_substitutions.remove(&operand.hir_id);
+            }
+        }
+        lines.push(format!("{stable} = {}", value?));
+        Ok(block(&lines))
     }
 
     pub(super) fn wide_place(&mut self, place: &'tcx Expr<'tcx>) -> Code {
