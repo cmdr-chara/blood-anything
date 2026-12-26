@@ -1634,10 +1634,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }
                     ("filter_map", [f]) => {
                         self.seal_positions(&source, steps);
-                        let ty::Closure(_, parts) = self.check.expr_ty(f).kind() else {
-                            return Err("filter_map callback".into());
+                        let found = match *self.check.expr_ty(f).kind() {
+                            ty::Closure(_, parts) => {
+                                parts.as_closure().sig().output().skip_binder()
+                            }
+                            ty::FnDef(id, args)
+                                if matches!(f.kind, E::Path(_))
+                                    && (id.is_local()
+                                        || self.program.types.imported_functions.contains(&id))
+                                    && args
+                                        .skip_binder()
+                                        .iter()
+                                        .all(|arg| arg.as_region().is_some()) =>
+                            {
+                                normalized_signature(self.tcx, Key::original(id))?.output()
+                            }
+                            _ => return Err("filter_map callback".into()),
                         };
-                        let found = parts.as_closure().sig().output().skip_binder();
                         if !self.plain_copy_data(found) || self.program.types.borrowed(found) {
                             return Err("filter_map item".into());
                         }
