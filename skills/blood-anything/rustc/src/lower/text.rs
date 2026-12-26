@@ -71,7 +71,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|imp| tcx.type_of(imp).skip_binder().is_str())
     }
 
-    pub(super) fn is_text_strip(&self, expr: &Expr<'tcx>) -> bool {
+    pub(super) fn is_text_call(&self, expr: &Expr<'tcx>, methods: &[&str]) -> bool {
         let id = match expr.kind {
             E::MethodCall(..) => self.check.type_dependent_def_id(expr.hir_id),
             E::Call(fun, _) if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() => Some(id),
@@ -79,7 +79,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         id.is_some_and(|id| {
             self.tcx.def_kind(id) == hir::def::DefKind::AssocFn
-                && (self.str_method(id, "strip_suffix") || self.str_method(id, "strip_prefix"))
+                && methods.iter().any(|name| self.str_method(id, name))
         })
     }
 
