@@ -5798,7 +5798,7 @@ fn regex_capture_accessors() {
     }
     fn group_info(len: usize) -> String {
         format!(
-            "Ext_regex_automata__util__captures__GroupInfo {{ field0: Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: ([(Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }}, Ext_regex_automata__util__primitives__SmallIndex {{ field0: {}u32 }})]).to_vec(), name_to_index: [], index_to_name: [], memory_extra: 0u64 }} }}",
+            "Ext_regex_automata__util__captures__GroupInfo {{ field0: Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: ([(Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }}, Ext_regex_automata__util__primitives__SmallIndex {{ field0: {}u32 }})]).to_vec(), name_to_index: ([baRegexCaptureNameMap()]).to_vec(), index_to_name: ([([Option<str>.None, Option<str>.Some(\"year\"), Option<str>.Some(\"month\"), Option<str>.None]).to_vec()]).to_vec(), memory_extra: 0u64 }} }}",
             len * 2
         )
     }
@@ -5822,8 +5822,14 @@ fn regex_capture_accessors() {
             format!("Option<(u64, u64)>.Some(({start}u64, {end}u64))")
         })
     }
+    println!("pub fn baRegexCaptureNameMap() -> Map<str, Ext_regex_automata__util__primitives__SmallIndex> {{");
+    println!("    let m: Map<str, Ext_regex_automata__util__primitives__SmallIndex> = Map.new()");
+    println!("    m.insert(\"year\", Ext_regex_automata__util__primitives__SmallIndex {{ field0: 1u32 }})");
+    println!("    m.insert(\"month\", Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }})");
+    println!("    m");
+    println!("}}");
     macro_rules! emit_accessors {
-        ($caps:expr, $haystack:expr, $kind:literal, $captures:literal, $locations:literal, $case:expr, $bytes:literal) => {{
+        ($caps:expr, $haystack:expr, $kind:literal, $captures:literal, $locations:literal, $case:expr, $bytes:literal, $validate_index:expr) => {{
             let caps = $caps;
             let len = caps.len();
             assert_eq!(len, 4);
@@ -5833,6 +5839,11 @@ fn regex_capture_accessors() {
             assert_eq!(caps.get(0).map(|m| (m.start(), m.end())), spans[0]);
             assert_eq!(caps.get(len), None);
             assert_eq!(caps.get(usize::MAX), None);
+            assert_eq!(caps.name("year").map(|m| (m.start(), m.end())), spans[1]);
+            assert_eq!(caps.name("month").map(|m| (m.start(), m.end())), spans[2]);
+            assert_eq!(caps.name("missing"), None);
+            let validate_index: fn(&_, &str) = $validate_index;
+            validate_index(&caps, &$haystack[spans[1].unwrap().0..spans[1].unwrap().1]);
             let state = capture_state(len, &spans);
             let prefix = concat!("regex__", $kind, "__Captures__h__");
             println!("test \"regex capture accessors {} {}\" {{", $kind, $case);
@@ -5873,6 +5884,32 @@ fn regex_capture_accessors() {
                 concat!("regex__", $kind, "__"),
                 spans[0].expect("whole match").1,
             );
+            for (name, index) in [("year", 1usize), ("month", 2usize)] {
+                println!(
+                    "    {}",
+                    render_match_assert(
+                        &format!("{}name(state, {name:?})", prefix),
+                        spans[index],
+                        &format!("{}Match__h__start", concat!("regex__", $kind, "__")),
+                        &format!("{}Match__h__end", concat!("regex__", $kind, "__")),
+                    )
+                );
+            }
+            println!(
+                "    assert match {}name(state, \"missing\") {{ .Some(_) => false, .None => true }}",
+                prefix
+            );
+            let year = spans[1].expect("year capture");
+            let year_text = &$haystack[year.0..year.1];
+            if $bytes {
+                println!("    let indexed_year = {{ let x: [u8] = {year_text:?}; x }}");
+            } else {
+                println!("    let indexed_year = {year_text:?}");
+            }
+            println!(
+                "    assert {}index_2(state, \"year\") == indexed_year",
+                prefix
+            );
             println!("    let locs = {} {{ field0: raw }}", $locations);
             println!("    assert regex__{}__CaptureLocations_len(locs) == {}u64", $kind, len);
             for (index, expected) in spans.iter().copied().enumerate() {
@@ -5908,7 +5945,8 @@ fn regex_capture_accessors() {
         "Captures_2",
         "CaptureLocations_2",
         0,
-        false
+        false,
+        |caps: &regex::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected)
     );
     let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
     emit_accessors!(
@@ -5918,7 +5956,8 @@ fn regex_capture_accessors() {
         "Captures",
         "CaptureLocations",
         1,
-        true
+        true,
+        |caps: &regex::bytes::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected.as_bytes())
     );
 
     let absent = "2024-03";
@@ -5931,7 +5970,8 @@ fn regex_capture_accessors() {
         "Captures_2",
         "CaptureLocations_2",
         2,
-        false
+        false,
+        |caps: &regex::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected)
     );
     let bytes_absent = bytes_re.captures(absent.as_bytes()).unwrap();
     assert_eq!(bytes_absent.get(3), None);
@@ -5942,7 +5982,8 @@ fn regex_capture_accessors() {
         "Captures",
         "CaptureLocations",
         3,
-        true
+        true,
+        |caps: &regex::bytes::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected.as_bytes())
     );
 }
 
