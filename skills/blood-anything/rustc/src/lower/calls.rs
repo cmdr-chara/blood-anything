@@ -3768,21 +3768,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             .insert(name.to_owned());
     }
 
-    // str::parse on integers, as an Option without the error.
-    fn parse_integer(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
-        let E::MethodCall(_, text, [], _) = call.kind else {
-            return Ok(None);
+    // str::parse as an Option when the error payload is discarded.
+    fn parse_number(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let text = match call.kind {
+            E::MethodCall(_, text, [], _)
+                if self
+                    .check
+                    .type_dependent_def_id(call.hir_id)
+                    .is_some_and(|id| self.str_method(id, "parse")) =>
+            {
+                text
+            }
+            E::Call(fun, [text])
+                if matches!(fun.kind, E::Path(_))
+                    && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+                    && self.tcx.def_kind(id) == hir::def::DefKind::AssocFn
+                    && self.str_method(id, "parse") =>
+            {
+                text
+            }
+            _ => return Ok(None),
         };
         let Some((number, _)) = result_parts(self.tcx, self.check.expr_ty(call)) else {
             return Ok(None);
         };
-        if !self
-            .check
-            .type_dependent_def_id(call.hir_id)
-            .is_some_and(|id| self.tcx.def_path_str(id) == "core::str::<impl str>::parse")
-            || !number.is_integral()
-            || wide_int(number)
-        {
+        // Parsing f32 through f64 would introduce double rounding.
+        if matches!(number.kind(), ty::Float(ty::FloatTy::F64)) {
+            self.helper("baParseF64");
+            return Ok(Some(format!("baParseF64({})", self.expr(text)?)));
+        }
+        if !number.is_integral() || wide_int(number) {
             return Ok(None);
         }
         let signed = number.is_signed();
@@ -5195,11 +5210,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         // parse().map_err(f): the parse machinery produces an Option, not a
         // fail channel. The conversion still runs only on the failure path,
         // so the shapes coincide exactly when the conversion never reads the
-        // unobservable ParseIntError payload.
-        if let Some(parsed) = self
-            .parse_integer(receiver)?
-            .or(self.parse_radix(receiver)?)
-        {
+        // unobservable parse error payload.
+        if let Some(parsed) = self.parse_number(receiver)?.or(self.parse_radix(receiver)?) {
             if let ty::FnDef(..) = *self.check.expr_ty(conversion).kind() {
                 return Err("map_err parse fn-path payload".into());
             }
@@ -6883,7 +6895,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return self.integer_try_from_ok(value, dest, output);
                 }
             }
-            if let Some(code) = self.parse_integer(receiver)? {
+            if let Some(code) = self.parse_number(receiver)? {
                 return Ok(code);
             }
             if let Some(code) = self.parse_radix(receiver)? {
@@ -6896,9 +6908,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "unwrap_or"
             && let [default] = args
             && result_parts(tcx, ty).is_some()
-            && let Some(parsed) = self
-                .parse_integer(receiver)?
-                .or(self.parse_radix(receiver)?)
+            && let Some(parsed) = self.parse_number(receiver)?.or(self.parse_radix(receiver)?)
         {
             return Ok(format!("({parsed}).unwrap_or({})", self.expr(default)?));
         }

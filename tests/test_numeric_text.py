@@ -98,3 +98,32 @@ test "remove at most one leading scalar" {
     assert strip("", [0]) == ""
 }
 """, ["callback"])
+
+    def test_parse_f64(self):
+        self.translate(r"""
+pub fn decimal(s: &str) -> Option<f64> { s.parse::<f64>().ok() }
+pub fn fallback(s: &str) -> f64 { str::parse::<f64>(s).unwrap_or(-11.0) }
+pub fn convert(s: &str) -> Result<f64, u8> { s.parse::<f64>().map_err(|_| 9) }
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 16 {
+        0 => "", 1 => "-0", 2 => "+1.e-4", 3 => "NaN", 4 => "-nAn",
+        5 => "-InFiNiTy", 6 => "5e-324", 7 => "-1e999", 8 => "1e-",
+        9 => "9007199254740993", 10 => "1.7976931348623157e308",
+        11 => "1.00000000000000011102230246251565404236316680908203125",
+        12 => "1.2\0", 13 => " 1", 14 => "١", _ => "+.25"
+    };
+    decimal(s).unwrap_or(-11.0).to_bits()
+}
+pub fn narrow(s: &str) -> Option<f32> { s.parse::<f32>().ok() }
+pub fn error(s: &str) -> Result<f64, String> {
+    s.parse::<f64>().map_err(|e| e.to_string())
+}
+""", """
+test "parse errors and signed zero" {
+    assert decimal("-0").unwrap_or(1.0).to_bits() == 9223372036854775808
+    assert decimal("-nAn").unwrap_or(1.0).to_bits() == 18444492273895866368
+    assert decimal("1_2").is_none() && decimal("0x10").is_none()
+    assert fallback("-.5") == -0.5 && fallback(".") == -11.0
+    assert (try convert("x")).is_err() && (try convert("1.25")).ok().unwrap_or(0.0) == 1.25
+}
+""", ["narrow", "error"])
