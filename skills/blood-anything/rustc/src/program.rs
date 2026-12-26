@@ -2633,16 +2633,132 @@ impl<'tcx> Program<'tcx> {
         rows
     }
 
-    // Only direct local defaults without associated types need a new
-    // specialization. Projected operations have their own dispatch type.
+    // A private trait with only concrete float implementations fixes a finite
+    // set of Rust instantiations. If an operation crosses two projection
+    // owners, neither witness can name both types. Dispatch the free function
+    // on this private bound and lower each instance with rustc instead.
+    fn float_dispatch(&self, key: Key<'tcx>) -> Option<(Operation, String)> {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let tcx = self.types.tcx;
+        let f = &self.functions[&key];
+        if key.args.is_some()
+            || tcx.def_kind(key.id) != DefKind::Fn
+            || tcx.generics_of(key.id).count() != 1
+            || f.error.is_some()
+            || f.error_value
+            || !f.owned.contains(&0)
+            || f.owned.len() != 1
+            || !f.effects.mutable.is_empty()
+        {
+            return None;
+        }
+        let sig = normalized_signature(tcx, key).ok()?;
+        let (&first, rest) = sig.inputs().split_first()?;
+        let ty::Param(param) = first.kind() else {
+            return None;
+        };
+        if !rest.iter().all(|ty| {
+            !ty.has_non_region_param()
+                && (ty.is_primitive()
+                    || matches!(ty.kind(), ty::Adt(def, args)
+                    if def.is_enum() && args.is_empty()))
+                && self.types.is_copy(*ty)
+        }) || !matches!(sig.output().kind(), ty::Adt(def, args)
+                if def.did().is_local() && args.len() == 1 && args[0].as_type() == Some(first))
+        {
+            return None;
+        }
+        let owner = f.traits.iter().find_map(|&(owner, index)| {
+            let local = owner.as_local()?;
+            let associated = associated_types(tcx, owner);
+            if index != param.index
+                || tcx.effective_visibilities(()).is_exported(local)
+                || tcx.generics_of(owner).count() != 1
+                || associated.is_empty()
+                || tcx
+                    .associated_items(owner)
+                    .in_definition_order()
+                    .any(|item| item.is_fn())
+            {
+                return None;
+            }
+            let rows = self.witness_impls(owner);
+            if rows.is_empty() || rows.len() != tcx.all_impls(owner).count() {
+                return None;
+            }
+            let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+            for (_, ty, _) in rows {
+                if !matches!(ty.kind(), ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)) {
+                    return None;
+                }
+                for &item in &associated {
+                    self.types.blood(implemented_type(tcx, ty, item)?).ok()?;
+                }
+                let args = tcx.mk_args(&[ty.into()]);
+                // A function may impose stricter bounds than the private
+                // trait. Prove them for every row before requesting any body.
+                for clause in tcx.param_env(key.id).caller_bounds() {
+                    let predicate = ty::EarlyBinder::bind(tcx, clause)
+                        .instantiate(tcx, args)
+                        .skip_normalization();
+                    let obligation = Obligation::new(
+                        tcx,
+                        ObligationCause::dummy(),
+                        ty::ParamEnv::empty(),
+                        predicate,
+                    );
+                    if !infcx.predicate_must_hold_modulo_regions(&obligation) {
+                        return None;
+                    }
+                }
+            }
+            Some(owner)
+        })?;
+        let name = format!("baDispatch_{}", f.name);
+        let mut inputs = vec!["move arg0: Self".to_owned()];
+        let mut values = vec![format!("move {}", f.params[0].0)];
+        for (index, (arg, ty)) in f.params.iter().enumerate().skip(1) {
+            inputs.push(format!("arg{index}: {ty}"));
+            values.push(arg.clone());
+        }
+        let result = replace_type_tokens(&f.output, &[(f.params[0].1.clone(), "Self".into())]);
+        let call = format!(
+            "{{\n    {}.{name}({})\n}}",
+            trait_name(tcx, owner),
+            values.join(", ")
+        );
+        let operation = Operation {
+            owner,
+            method: key.id,
+            declaration: format!("fn {name}({}) -> {result}", inputs.join(", ")),
+            name,
+            result,
+            arg_count: inputs.len(),
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            concrete_witness: false,
+        };
+        Some((operation, call))
+    }
+
+    // Private float dispatch and direct local defaults need concrete
+    // specializations. Projected operations have their own dispatch type.
     pub fn default_targets(&self, op: &Operation) -> Vec<Key<'tcx>> {
         let tcx = self.types.tcx;
+        let free_function = tcx.def_kind(op.method) == DefKind::Fn;
         if op.constant
             || op.projection.is_some()
             || !op.owner.is_local()
-            || tcx.trait_of_assoc(op.method) != Some(op.owner)
-            || !tcx.defaultness(op.method).has_value()
-            || !associated_types(tcx, op.owner).is_empty()
+            || (!free_function
+                && (tcx.trait_of_assoc(op.method) != Some(op.owner)
+                    || !tcx.defaultness(op.method).has_value()
+                    || !associated_types(tcx, op.owner).is_empty()))
         {
             return Vec::new();
         }
@@ -2663,7 +2779,9 @@ impl<'tcx> Program<'tcx> {
         if let Some(&id) = tcx.impl_item_implementor_ids(imp).get(&op.method) {
             return Key::original(id);
         }
-        if op.projection.is_none() && associated_types(tcx, op.owner).is_empty() {
+        if tcx.def_kind(op.method) == DefKind::Fn
+            || (op.projection.is_none() && associated_types(tcx, op.owner).is_empty())
+        {
             return Key {
                 id: op.method,
                 args: Some(tcx.mk_args(&[ty.into()])),
@@ -2757,6 +2875,26 @@ impl<'tcx> Program<'tcx> {
             code = Err(blocked.clone());
         }
         self.types.typing_env.replace(previous_env);
+        if matches!(&code, Err(reason) if reason == "generic trait operation")
+            && lower.request.is_none()
+            && !lower.fatal
+            && let Some((operation, call)) = self.float_dispatch(key)
+        {
+            lower = Lower::new(self, key);
+            for target in self.default_targets(&operation) {
+                if !self.functions.contains_key(&target) {
+                    lower.request = Some(target);
+                    return (code, lower);
+                }
+                lower.calls.push(Call {
+                    target,
+                    handles_error: false,
+                    origins: (0..operation.arg_count).map(Some).collect(),
+                });
+            }
+            lower.operations.push(operation);
+            code = Ok(call);
+        }
         (code, lower)
     }
 
