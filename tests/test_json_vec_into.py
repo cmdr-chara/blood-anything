@@ -7,7 +7,8 @@ import tempfile
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-SERDE_JSON = Path("/tmp/baclones/json/Cargo.toml")
+SERDE_JSON_ROOT = Path(os.environ.get("BLOOD_ANYTHING_SERDE_JSON", "/tmp/baclones/json"))
+SERDE_JSON = SERDE_JSON_ROOT / "Cargo.toml"
 BENCHMARK = ROOT / "benchmarks/json_vec_into_tests.blood"
 ORACLE = ROOT / "benchmarks/json_vec_into_oracle.rs"
 
@@ -47,7 +48,7 @@ class JsonVecInto(unittest.TestCase):
             (oracle_root / "src").mkdir(parents=True)
             (oracle_root / "Cargo.toml").write_text(
                 '[package]\nname = "jsonvec-oracle"\nversion = "0.1.0"\nedition = "2021"\n'
-                '[dependencies]\nserde_json = { path = "/tmp/baclones/json" }\n'
+                '[dependencies]\nserde_json = { path = "' + str(SERDE_JSON_ROOT) + '" }\n'
             )
             shutil.copy(ORACLE, oracle_root / "src/main.rs")
             oracle = subprocess.run(

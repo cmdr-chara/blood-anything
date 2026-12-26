@@ -167,7 +167,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(tr) = self.tcx.trait_of_assoc(id) else {
             return false;
         };
-        let source = args.skip_binder().type_at(0);
+        let site = args.skip_binder();
+        let source = site.type_at(0);
+        if self
+            .tcx
+            .erase_and_anonymize_regions(source)
+            == self.tcx.erase_and_anonymize_regions(site.type_at(1))
+        {
+            return true;
+        }
         let ty::Param(param) = source.kind() else {
             return false;
         };
@@ -241,6 +249,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.integer_text(ty, item.to_string(), expr.hir_id.local_id.as_u32());
         }
         let tcx = self.tcx;
+        if let [item] = names
+            && tcx.item_name(id).as_str() == "into"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Into, tr))
+        {
+            let site = args.skip_binder();
+            let source = site.type_at(0);
+            let target = site.type_at(1);
+            // The reflexive standard conversion is always the identity:
+            // coherence rules out a competing user conversion from a type
+            // to itself, and moving the already owned iterator item once
+            // preserves effects and ownership exactly.
+            if tcx.erase_and_anonymize_regions(source) == tcx.erase_and_anonymize_regions(target) {
+                return Ok(format!("move {item}"));
+            }
+        }
         // A path to `Into::into` is effect-free and invokes the same trait
         // method once per item as an explicit closure. When the caller's
         // parametric bound is the implementor, keep the call virtual instead
