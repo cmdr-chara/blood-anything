@@ -384,6 +384,53 @@ test "end past length" {
 """)
         self.check_bounds(port)
 
+    def test_for_drain(self):
+        port, _ = self.translate("""
+pub struct Packet { pub tag: String, pub data: Vec<u32> }
+pub struct Queue { pub pending: Vec<Packet>, pub done: Vec<Packet> }
+pub fn process(q: &mut Queue, stop: u32) -> u32 {
+    let mut order = 0u32;
+    for mut p in q.pending.drain(..) {
+        order = order * 10 + p.data[0];
+        if p.data[0] == stop { break; }
+        if p.data[0] == 2 { continue; }
+        p.data.push(order);
+        q.done.push(p);
+    }
+    order
+}
+pub fn moved(seed: u32) -> u32 {
+    let mut q = Queue { pending: vec![
+        Packet { tag: "a".to_string(), data: vec![1] },
+        Packet { tag: "bc".to_string(), data: vec![2] },
+        Packet { tag: "def".to_string(), data: vec![3] }], done: Vec::new() };
+    let mut score = process(&mut q, seed % 4) * 10 + q.pending.len() as u32;
+    for p in &q.done { score = score * 1000 + p.data[1] + p.tag.len() as u32; }
+    score
+}
+pub fn take_first<T: Copy>(v: &mut Vec<T>) -> Option<T> {
+    for x in v.drain(..) { return Some(x); }
+    None
+}
+pub fn early(seed: u32) -> u32 {
+    let mut lists = vec![vec![seed, 1, 2], vec![9, 3]];
+    let mut count = 0u32;
+    let mut score = 0u32;
+    for x in lists[{ count += 1; 0 }].drain(..) { score = score.wrapping_mul(17).wrapping_add(x); }
+    let v = take_first(&mut lists[1]).unwrap_or(0);
+    score.wrapping_add(count + v + lists[0].len() as u32 + lists[1].len() as u32)
+}
+""", "moved", "early")
+        (port / "drain_for.blood").write_text("""namespace baport
+test "returning the first item also drops the remaining items" {
+    let v: Vec<u32> = [8, 9, 10]
+    assert take_first<u32>(mut v).unwrap_or(0) == 8
+    assert v.is_empty()
+    assert take_first<u32>(mut v).is_none()
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
@@ -394,6 +441,12 @@ pub fn drop_truncate(v: &mut Vec<Guard>) { Vec::truncate(v, 0); }
 pub fn cell(v: &mut Vec<std::cell::Cell<u32>>) { v.remove(0); }
 pub fn append_views<'a>(dst: &mut Vec<&'a u32>, src: &mut Vec<&'a u32>) {
     dst.append(src);
+}
+pub fn alias_drain(v: &mut Vec<u32>) {
+    for ref mut item in v.drain(..) { *item = 0; }
+}
+pub fn borrowed_items(v: &mut Vec<&u32>) {
+    for _ in v.drain(..) {}
 }
 pub fn held(v: &mut Vec<u32>) { let _drain = v.drain(..); }
 pub fn inclusive(v: &mut Vec<u32>) { v.drain(..=1); }
@@ -414,6 +467,8 @@ pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
+        self.assertIn("by-value binding", todos["alias_drain"])
+        self.assertIn("Vec::drain requires owned data", todos["borrowed_items"])
         self.assertIn("Vec::drain iterator escapes", todos["held"])
         self.assertIn("unsupported Vec::drain bounds", todos["inclusive"])
         self.assertIn("Vec::drain requires owned data", todos["borrowed_drain"])

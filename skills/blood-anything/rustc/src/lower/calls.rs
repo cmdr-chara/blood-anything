@@ -4217,10 +4217,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         lines.push(format!("let {len}: u64 = {place}.len()"));
         lines.push(format!("assert {at} < {len}"));
         lines.push(format!("{place}.swap({at}, {len} - 1)"));
-        lines.push(format!(
-            "match (try {place}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
-        ));
+        lines.push(Self::pop_nonempty(&place));
         Ok(Some(block(&lines)))
+    }
+
+    pub(super) fn pop_nonempty(place: &str) -> String {
+        format!("match (try {place}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}")
     }
 
     fn truncate_vec(&mut self, n: u32, place: &str, keep: &str) -> String {
@@ -4266,13 +4268,45 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // Move the entire drain out before entering the loop. Rust's exclusive
+    // borrow prevents the body from observing the source and even a break
+    // or return drops the rest of the drain. Popping the temporary restores
+    // forward iteration order.
+    pub(super) fn full_vec_drain(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<String>, String> {
+        let E::MethodCall(_, receiver, [range], _) = source.kind else {
+            return Ok(None);
+        };
+        let ty = self.check.expr_ty(receiver).peel_refs();
+        if let ty::Adt(def, params) = ty.kind()
+            && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+            && self.range_full(range)
+            && let Some(id) = self.check.type_dependent_def_id(source.hir_id)
+            && self.tcx.item_name(id).as_str() == "drain"
+            && self.tcx.crate_name(id.krate).as_str() == "alloc"
+            && self.tcx.trait_of_assoc(id).is_none()
+        {
+            if !self.owned_vector_element(params.type_at(0)) {
+                return Err("Vec::drain requires owned data".into());
+            }
+            let place = self.vector_edit_place(receiver, lines)?;
+            let n = source.hir_id.local_id.as_u32();
+            let pending = self.unique_local(format!("baDrain{n}"));
+            lines.push(format!("let {pending}: {} = []", self.ty(ty)?));
+            lines.push(self.move_vec_tail(n, &place, &pending, "0"));
+            return Ok(Some(pending));
+        }
+        Ok(None)
+    }
+
     // Pop into the destination in reverse order without cloning the elements.
     fn move_vec_tail(&mut self, n: u32, source: &str, dest: &str, keep: &str) -> String {
         let item = self.unique_local(format!("baMoved{n}"));
         let step = block(&[
-            format!(
-                "let {item} = match (try {source}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
-            ),
+            format!("let {item} = {}", Self::pop_nonempty(source)),
             format!("{dest}.push({item})"),
         ]);
         format!("while {source}.len() > {keep} {step}")
