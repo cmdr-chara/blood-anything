@@ -114,3 +114,28 @@ pub fn nested(parts: &[Vec<String>]) -> Vec<String> { parts.concat() }
 """, ["radio", "mods", "move_after", "array"])
         self.assertIn("join element", todos["byte_slices"])
         self.assertIn("join element", todos["nested"])
+
+    def test_qualified_calls_and_explicit_borrows(self):
+        todos = self.verify(r"""
+pub fn qualified(n: u32) -> u32 {
+    let mut i = n % 5;
+    let parts = vec![n.to_string(), "🌍".to_owned(), "".to_owned()];
+    let x = <[String]>::join(&parts[{ i += 1; (i % 4) as usize }..], &{
+        i *= 3;
+        i.to_string()
+    });
+    let y = <[String]>::concat(&parts[..(i % 4) as usize]);
+    hash(&x) ^ hash(&y) ^ hash(&parts[0]) ^ i
+}
+pub fn shared(n: u32) -> u32 {
+    let parts = [n.to_string(), "ü".to_string(), "✨".to_string()];
+    let x = (&parts[1..]).concat();
+    let y = (&parts[..2]).join("月");
+    let words = [x.as_str(), y.as_str()];
+    hash(&<[&str]>::concat(&words)) ^ hash(&<[_]>::join(&words, "∞"))
+}
+pub fn bytes(parts: &[Vec<u8>]) -> Vec<u8> { <[Vec<u8>]>::concat(parts) }
+pub fn path(p: &std::path::Path) -> std::path::PathBuf { std::path::Path::join(p, "x") }
+""", ["qualified", "shared"])
+        self.assertIn("join element", todos["bytes"])
+        self.assertIn("join receiver", todos["path"])
