@@ -156,6 +156,43 @@ impl<'tcx> Lower<'_, 'tcx> {
         names: &[&str],
         setup: &mut Vec<String>,
     ) -> Code {
+        if let ty::FnPtr(sig_tys, header) = self.check.expr_ty(expr).kind() {
+            // A function pointer carries no environment, so the same callee
+            // object can be evaluated once before the loop and invoked once
+            // per item. Restrict inputs to Copy data: by-value affine inputs
+            // would need move ownership tracking through arbitrary adaptors.
+            let sig = sig_tys.skip_binder();
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            let input_exact = |input: &ty::Ty<'tcx>| {
+                if !self.program.types.is_copy(*input) {
+                    return false;
+                }
+                match input.kind() {
+                    ty::Ref(_, inner, hir::Mutability::Not) => {
+                        inner.is_freeze(self.tcx, env)
+                    }
+                    ty::Ref(..) => false,
+                    _ => true,
+                }
+            };
+            if header.safety().is_unsafe()
+                || header.c_variadic()
+                || sig.inputs().len() != names.len()
+                || !sig.inputs().iter().all(input_exact)
+                || self.program.types.borrowed(sig.output())
+                || !matches!(expr.kind, E::Path(_))
+            {
+                return Err("iterator fn pointer callback".into());
+            }
+            let n = expr.hir_id.local_id.as_u32();
+            let callee = self.unique_local(format!("baIteratorCallee{n}"));
+            setup.push(format!(
+                "let {callee}: {} = {}",
+                self.ty(self.check.expr_ty(expr))?,
+                self.expr(expr)?
+            ));
+            return Ok(format!("{callee}({})", names.join(", ")));
+        }
         let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind() else {
             return self.closure(expr, names, setup);
         };
@@ -3885,24 +3922,36 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     .tcx
                     .is_diagnostic_item(rustc_span::Symbol::intern("HashSet"), def.did())
                 {
-                    // A set collect is order-independent. Restrict it to Copy
-                    // keys with the exact derived/primitive hash witnesses
-                    // already required for every other Blood hash container:
-                    // insertion cannot then run Clone, Drop, or user hash/eq.
+                    // A set collect is order-independent. Keys use the exact
+                    // derived/primitive hash witnesses required by every other
+                    // Blood hash container. Copy keys can be read directly;
+                    // affine keys are admitted only when the pipeline yields a
+                    // fresh owned value, since insertion consumes that value.
                     let element = args.type_at(0);
                     let refers = element
                         .walk()
                         .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()));
+                    let mapper = match recv.kind {
+                        E::MethodCall(_, _, [f], _) if self.iterator_method(recv, "map") => Some(f),
+                        _ => None,
+                    };
+                    // Every non-reference output of a successful map is an
+                    // owned value in Rust, however the callback constructed it.
+                    let fresh = mapper.is_some();
+                    let copied_owned = matches!(recv.kind, E::MethodCall(..))
+                        && (self.iterator_method(recv, "copied")
+                            || self.iterator_method(recv, "cloned"));
+                    let owned = fresh || copied_owned || self.filter_map_output(recv);
                     if refers
                         || !self.program.types.hash_key(element)
-                        || !self.program.types.is_copy(element)
+                        || !(self.program.types.is_copy(element) || owned)
                     {
                         return Err("collect hash element".into());
                     }
                     let ignored = self.unique_local(format!("baSetInsert{n}"));
                     (
                         "Set.new()".into(),
-                        format!("let {ignored} = {acc}.insert({item})"),
+                        format!("let {ignored} = {acc}.insert(move {item})"),
                     )
                 } else if self.tcx.is_diagnostic_item(sym::Vec, def.did())
                     || self
