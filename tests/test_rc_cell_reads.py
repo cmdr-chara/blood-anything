@@ -121,6 +121,9 @@ fn duplicate(s: &Shared<u32>) -> u32 { s.borrow().value + s.borrow().value }
 fn alias(s: &Shared<u32>) -> u32 { let other = s.clone(); other.borrow().value }
 fn effect(s: &Shared<u32>) -> u32 { s.borrow_mut().value = 2; s.borrow().value }
 fn indirect(s: &Shared<u32>) -> u32 { read(s) }
+struct TwoCells { left: Shared<u32>, right: Shared<u32> }
+fn left(s: &TwoCells) -> u32 { s.left.borrow().value }
+fn right(s: &TwoCells) -> u32 { s.right.borrow().value }
 struct Proxy { inner: Handle }
 impl std::ops::Deref for Proxy {
     type Target = Handle;
@@ -138,7 +141,8 @@ mod shadow {
 }
 """)
         for name in ("take", "exclusive", "write", "escape", "clone_value", "reference",
-                     "duplicate", "alias", "effect", "indirect", "custom_deref", "custom"):
+                     "duplicate", "alias", "effect", "indirect", "left", "right",
+                     "custom_deref", "custom"):
             self.assertTrue(todos[name], name)
         self.assertIsNone(todos["other"])
         self.assertIn("Fake_borrow(s).x", (self.port / "port.blood").read_text())

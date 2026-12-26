@@ -69,6 +69,28 @@ fn retired(n: u32) -> bool {
     w.upgrade().is_none() && !std::rc::Weak::ptr_eq(&w, &other)
 }
 
+fn access(first: bool, next: i32) -> i32 {
+    let owner = Rc::new(RefCell::new(1));
+    let alias = owner.clone();
+    let weak = Rc::downgrade(&alias);
+    {
+        let reader = alias.borrow();
+        if first { drop(reader); }
+        if let Ok(mut writer) = owner.try_borrow_mut() {
+            *writer = next;
+        }
+    }
+    drop(alias);
+    if !first { drop(owner); }
+    match weak.upgrade() {
+        Some(a) => match a.try_borrow() {
+            Ok(read) => *read,
+            Err(_) => -2,
+        },
+        None => -1,
+    }
+}
+
 fn repeated(start: i32, times: u32) -> i32 {
     let shared = Rc::new(RefCell::new(start));
     let mut n = 0;
@@ -139,6 +161,7 @@ fn main() {
     for keep in [true, false] {
         println!("assert counts({keep}) == {}u64", counts(keep));
         for i in 0..64u32 {
+            println!("assert access({keep}, {i}) == {}i32", access(keep, i as i32));
             let next = u32::MAX - i;
             println!("assert write_alias({i}, {next}, {keep}) == {}u32",
                 write_alias(i, next, keep));
@@ -166,7 +189,7 @@ class LocalCells(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"]}
-            for name in ("write_alias", "counts", "repeated", "wrapped", "conflict", "retired"):
+            for name in ("write_alias", "counts", "repeated", "wrapped", "conflict", "retired", "access"):
                 self.assertIsNone(todos[name], name)
             for name in ("unsupported", "escaped", "ordinary_ref", "custom_clone"):
                 self.assertIsNotNone(todos[name], name)

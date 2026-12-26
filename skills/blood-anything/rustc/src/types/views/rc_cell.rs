@@ -25,13 +25,14 @@ impl<'tcx> Types<'tcx> {
         let check = tcx.typeck_body(body.id());
         let (receiver, rc) = match handle.kind {
             E::Field(base, _) => {
-                // A wrapper can provide the same snapshot only when it has
-                // no other Blood representation that a caller could pass.
+                // The snapshot carries no field selector. Only accept a
+                // single-field wrapper with no competing representation.
                 let ty::Ref(_, owner, hir::Mutability::Not) = *check.expr_ty(base).kind() else {
                     return None;
                 };
                 let def = owner.ty_adt_def()?;
                 if !def.is_struct()
+                    || def.non_enum_variant().fields.len() != 1
                     || def.has_dtor(tcx)
                     || self.names.contains_key(&def.did())
                     || self.views.contains_key(&def.did())

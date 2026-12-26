@@ -237,9 +237,21 @@ impl<'tcx> Cells<'tcx> {
     }
 
     pub(super) fn slot(&self, place: mir::Place<'tcx>) -> Code {
-        // The only admitted aggregate holding a handle is a one-field wrapper.
+        // Wrappers and the successful variants of try_borrow and upgrade
+        // carry their sole handle in the same slot as the aggregate.
         match place.projection.as_slice() {
             [] => Ok(slot_name(place.local)),
+            [
+                mir::PlaceElem::Downcast(..),
+                mir::PlaceElem::Field(field, ty),
+            ] if field.as_usize() == 0
+                && matches!(
+                    self.kind(*ty),
+                    Some(Kind::Reader | Kind::Writer | Kind::Owner)
+                ) =>
+            {
+                Ok(slot_name(place.local))
+            }
             [mir::PlaceElem::Field(field, ty)]
                 if field.as_usize() == 0 && self.kind(*ty) == Some(Kind::Owner) =>
             {
@@ -274,6 +286,39 @@ impl<'tcx> Cells<'tcx> {
         lines: &mut Vec<String>,
     ) -> Result<bool, String> {
         let ty = machine.place_ty(dest);
+        if let mir::Rvalue::Discriminant(place) = value {
+            let base = machine.place_ty(*place);
+            if !matches!(
+                self.kind(base),
+                Some(Kind::TryRead | Kind::TryWrite | Kind::Upgrade)
+            ) {
+                return Err("unsupported cell discriminant".into());
+            }
+            let def = base.ty_adt_def().ok_or("cell enum")?;
+            let suffix = machine.lower.ty(ty)?;
+            let width = machine
+                .lower
+                .scalar_width(ty)
+                .ok_or("cell discriminant type")?;
+            let mut success = None;
+            let mut failure = None;
+            for (index, discr) in def.discriminants(self.tcx) {
+                let value = machine.lower.render_scalar(ty, discr.val, width, &suffix)?;
+                match def.variant(index).name.as_str() {
+                    "Some" | "Ok" => success = Some(value),
+                    "None" | "Err" => failure = Some(value),
+                    _ => return Err("unexpected cell variant".into()),
+                }
+            }
+            lines.push(format!(
+                "{} = (if {} != 0u64 {{ {} }} else {{ {} }})",
+                self.slot(dest)?,
+                self.slot(*place)?,
+                success.ok_or("missing success")?,
+                failure.ok_or("missing failure")?
+            ));
+            return Ok(true);
+        }
         if ty.is_ref() || self.kind(ty).is_some() {
             let source = match value {
                 mir::Rvalue::Aggregate(_, fields)
