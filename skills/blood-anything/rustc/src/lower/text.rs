@@ -71,7 +71,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|imp| tcx.type_of(imp).skip_binder().is_str())
     }
 
-    pub(super) fn is_strip_suffix(&self, expr: &Expr<'tcx>) -> bool {
+    pub(super) fn is_text_strip(&self, expr: &Expr<'tcx>) -> bool {
         let id = match expr.kind {
             E::MethodCall(..) => self.check.type_dependent_def_id(expr.hir_id),
             E::Call(fun, _) if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() => Some(id),
@@ -79,7 +79,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         id.is_some_and(|id| {
             self.tcx.def_kind(id) == hir::def::DefKind::AssocFn
-                && self.str_method(id, "strip_suffix")
+                && (self.str_method(id, "strip_suffix") || self.str_method(id, "strip_prefix"))
         })
     }
 
@@ -438,6 +438,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "matches" => "baCountMatchesChars",
                 "rfind" => "baRfindChars",
                 "strip_suffix" => "baStripSuffixChars",
+                "strip_prefix" => "baStripPrefixChars",
                 _ => return Err(format!("{method} pattern")),
             };
             let set = self.char_set_expr(pattern);
@@ -471,6 +472,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.helper("baStripSuffix");
                 Ok(format!("baStripSuffix({input}, {by})"))
             }
+            "strip_prefix" => {
+                self.helper("baStripPrefix");
+                Ok(format!("baStripPrefix({input}, {by})"))
+            }
             _ => Err(format!("{method} pattern")),
         }
     }
@@ -482,7 +487,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let options = match method {
-            "strip_suffix" | "rfind" | "find" | "contains" if let [pattern] = args => {
+            "strip_suffix" | "strip_prefix" | "rfind" | "find" | "contains"
+                if let [pattern] = args =>
+            {
                 return self.search_text(method, receiver, pattern).map(Some);
             }
             "trim" | "trim_start" | "trim_end" => {
