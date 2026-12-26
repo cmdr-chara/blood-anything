@@ -175,7 +175,7 @@ class TypedPartialStructUpdate(unittest.TestCase):
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             self.assertIsNotNone(items["hide"]["todo"])
             self.assertIsNotNone(items["hidden"]["todo"])
-            self.assertIsNotNone(items["new_builder"]["todo"])
+            self.assertIsNone(items["new_builder"]["todo"])
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check"],
@@ -189,7 +189,8 @@ class TypedPartialStructUpdate(unittest.TestCase):
             (port / "behavior.blood").write_text(f'''namespace baport
 
 test "struct update preserves unrelated represented state" {{
-    let builder: BuilderView = {INITIAL_BUILDER}
+    let builder: BuilderView = new_builder()
+    assert read(builder) == (1u64, 2u8, 0u64)
     set_both(mut builder, 7u64, 9u8)
     assert read(builder) == (7u64, 9u8, 1u64)
     set_both(mut builder, 8u64, 4u8)
