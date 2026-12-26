@@ -31,11 +31,26 @@ pub struct Effects {
 pub struct Key<'tcx> {
     pub id: DefId,
     pub args: Option<ty::GenericArgsRef<'tcx>>,
+    // Bitset of mutable fixed-array inputs represented as slices in a
+    // dedicated private variant. The original key always has zero bits.
+    pub array_views: u64,
 }
 
 impl Key<'_> {
     pub fn original(id: DefId) -> Self {
-        Self { id, args: None }
+        Self {
+            id,
+            args: None,
+            array_views: 0,
+        }
+    }
+
+    pub fn is_original(&self) -> bool {
+        self.args.is_none() && self.array_views == 0
+    }
+
+    pub fn array_view(&self, index: usize) -> bool {
+        index < 64 && self.array_views & (1u64 << index) != 0
     }
 }
 
@@ -2676,6 +2691,24 @@ impl<'tcx> Function<'tcx> {
                 self.params.push((name, types.blood(pointee)?));
                 continue;
             }
+            if key.array_view(index) {
+                let ty::Ref(_, array, hir::Mutability::Mut) = ty.kind() else {
+                    return Err("array view variant invariant".into());
+                };
+                let ty::Array(element, _) = array.kind() else {
+                    return Err("array view variant invariant".into());
+                };
+                if element
+                    .walk()
+                    .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
+                {
+                    return Err("array view of borrowed elements".into());
+                }
+                self.effects.mutable.insert(index);
+                self.params
+                    .push((name, types.blood(Ty::new_slice(tcx, *element))?));
+                continue;
+            }
             let mapped = match ty.peel_refs().kind() {
                 // A symbolic array can be viewed as a slice on entry. An
                 // immutable Copy input can share that view too: Rust cannot
@@ -3840,6 +3873,7 @@ impl<'tcx> Program<'tcx> {
             return Key {
                 id: op.method,
                 args: Some(tcx.mk_args(&[ty.into()])),
+                array_views: 0,
             };
         }
         Key::original(op.method)
@@ -4830,6 +4864,7 @@ fn projected_static_key<'tcx>(
     Some(Key {
         id: instance.def_id(),
         args: (!instance.args.is_empty()).then_some(instance.args),
+        array_views: 0,
     })
 }
 
@@ -5456,15 +5491,24 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         let (body, lower) = lowered;
         if let Some(key) = lower.request {
-            let args = key.args.expect("original functions are registered first");
-            let suffix = args
-                .iter()
-                .filter(|arg| arg.as_region().is_none())
-                .map(|arg| arg.to_string())
-                .collect::<Vec<_>>()
-                .join("_");
-            let suffix = suffix.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
-            let stem = format!("{}__{suffix}", program.types.names[&key.id]);
+            let mut stem = program.types.names[&key.id].clone();
+            if let Some(args) = key.args {
+                let suffix = args
+                    .iter()
+                    .filter(|arg| arg.as_region().is_none())
+                    .map(|arg| arg.to_string())
+                    .collect::<Vec<_>>()
+                    .join("_");
+                let suffix = suffix.replace(|c: char| !c.is_ascii_alphanumeric(), "_");
+                stem = format!("{stem}__{suffix}");
+            }
+            if key.array_views != 0 {
+                let indexes: Vec<_> = (0..64)
+                    .filter(|index| key.array_view(*index))
+                    .map(|index| index.to_string())
+                    .collect();
+                stem = format!("{stem}__baArrayMut{}", indexes.join("_"));
+            }
             let mut f = Function {
                 name: unique_name(stem, &mut program.global_names),
                 ..Function::default()
@@ -5912,7 +5956,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             Some(reason) => format!("// TODO {path} at {loc}: {reason}").replace(['\n', '\r'], " "),
             None => f.code(
                 &bodies[&id],
-                tcx.visibility(id.id).is_public(),
+                tcx.visibility(id.id).is_public() && id.array_views == 0,
                 program
                     .functions
                     .values()
@@ -5936,9 +5980,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if workspace.is_some() {
             item["module"] = json!(crate::workspace::module_path(tcx, id.id));
         }
-        if let Some(args) = id.args {
+        if !id.is_original() {
+            let args = id.args.unwrap_or_else(|| ty::GenericArgs::empty());
             item["types"] = json!(args.types().map(|t| t.to_string()).collect::<Vec<_>>());
             item["consts"] = json!(args.consts().map(|c| c.to_string()).collect::<Vec<_>>());
+            if id.array_views != 0 {
+                item["array_views"] = json!(id.array_views);
+            }
             if workspace.is_some() {
                 item["code"] = json!(code);
             } else {
@@ -5990,7 +6038,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     // downstream manual implementations meaningful without constraining any
     // generated signature.
     for (&key, f) in &program.functions {
-        if !key.id.is_local() || key.args.is_some() || f.todo.is_some() {
+        if !key.id.is_local() || !key.is_original() || f.todo.is_some() {
             continue;
         }
         for clause in tcx.param_env(key.id).caller_bounds() {
@@ -6974,6 +7022,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if used_external.contains(name) {
             definitions.push(declaration.clone());
         }
+    }
+    if used_external.contains("baTryArrayMut(") {
+        definitions.extend(crate::helpers::sources("baTryArrayMut"));
     }
     // Defer the scalar helper until we know a translated body uses it.
     // An unsupported iterator operation can discard the entire body.

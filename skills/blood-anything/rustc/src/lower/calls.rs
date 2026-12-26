@@ -29,6 +29,13 @@ use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
 use rustc_span::sym;
 
+struct MutableArrayConversion<'tcx> {
+    base: &'tcx Expr<'tcx>,
+    start: Option<&'tcx Expr<'tcx>>,
+    end: Option<&'tcx Expr<'tcx>>,
+    count: u64,
+}
+
 fn structural_trait_implementation<'tcx>(tcx: TyCtxt<'tcx>, tr: DefId, ty: Ty<'tcx>) -> bool {
     let default = tcx.crate_name(tr.krate).as_str() == "core"
         && matches!(
@@ -1018,6 +1025,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(Key {
                 id: target,
                 args: Some(view),
+                array_views: 0,
             });
         }
         self.check_ordering(target, args)?;
@@ -1042,6 +1050,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(Key {
                     id: target,
                     args: Some(args),
+                    array_views: 0,
                 });
             }
             return Err("unresolved LowerHex formatter witness".into());
@@ -1142,6 +1151,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             Ok(Key {
                 id: target,
                 args: Some(args),
+                array_views: 0,
             })
         } else {
             // Rust never specializes a generic body. When a finite concrete
@@ -1923,6 +1933,170 @@ impl<'tcx> Lower<'_, 'tcx> {
         None
     }
 
+    // `<&mut [T; N] as TryFrom<&mut [T]>>::try_into(...).unwrap()` is an
+    // exact-length mutable reborrow, not an elementwise copy. Analysis and
+    // rendering are separate so a call can first choose the private callee
+    // variant whose corresponding input is a mutable slice view.
+    fn mutable_array_conversion(
+        &self,
+        e: &'tcx Expr<'tcx>,
+    ) -> Result<Option<MutableArrayConversion<'tcx>>, String> {
+        let tcx = self.tcx;
+        let E::MethodCall(_, conversion, [], _) = e.kind else {
+            return Ok(None);
+        };
+        let Some(unwrap) = self.check.type_dependent_def_id(e.hir_id) else {
+            return Ok(None);
+        };
+        if tcx.item_name(unwrap).as_str() != "unwrap"
+            || unwrap.is_local()
+            || tcx.trait_of_assoc(unwrap).is_some()
+            || !tcx
+                .impl_of_assoc(unwrap)
+                .is_some_and(|owner| result_parts(tcx, tcx.type_of(owner).skip_binder()).is_some())
+        {
+            return Ok(None);
+        }
+        let Some((payload, _)) = result_parts(tcx, self.check.expr_ty(conversion)) else {
+            return Ok(None);
+        };
+        let ty::Ref(_, array, hir::Mutability::Mut) = payload.kind() else {
+            return Ok(None);
+        };
+        let ty::Array(elem, len) = array.kind() else {
+            return Ok(None);
+        };
+        let Some(count) = crate::types::array_len(tcx, *len) else {
+            return Ok(None);
+        };
+        let E::MethodCall(_, source, [], _) = conversion.kind else {
+            return Ok(None);
+        };
+        let Some(try_into) = self.check.type_dependent_def_id(conversion.hir_id) else {
+            return Ok(None);
+        };
+        if try_into.is_local()
+            || !tcx
+                .trait_of_assoc(try_into)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::TryInto, tr))
+        {
+            return Ok(None);
+        }
+        let source_ty = self.check.expr_ty_adjusted(source);
+        let ty::Ref(_, source_inner, hir::Mutability::Mut) = source_ty.kind() else {
+            return Ok(None);
+        };
+        if !matches!(source_inner.kind(), ty::Slice(inner) if inner == elem) {
+            return Ok(None);
+        }
+        let mut target = source;
+        while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) = target.kind {
+            target = inner;
+        }
+        let (base, start, end) = if let E::Index(base, index, _) = target.kind {
+            if self.range_full(index) {
+                (base, None, None)
+            } else {
+                let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
+                    return Err("mutable array conversion range".into());
+                };
+                use crate::LangItem::{Range, RangeFrom, RangeTo};
+                let Some(range_def) = self.check.expr_ty(index).ty_adt_def() else {
+                    return Err("mutable array conversion range".into());
+                };
+                let ordered: Vec<_> = fields
+                    .iter()
+                    .map(|field| field.ident.name.as_str())
+                    .collect();
+                let start;
+                let end;
+                if self.tcx.is_lang_item(range_def.did(), RangeFrom) && ordered == ["start"] {
+                    start = Some(fields[0].expr);
+                    end = None;
+                } else if self.tcx.is_lang_item(range_def.did(), RangeTo) && ordered == ["end"] {
+                    start = None;
+                    end = Some(fields[0].expr);
+                } else if self.tcx.is_lang_item(range_def.did(), Range)
+                    && ordered == ["start", "end"]
+                {
+                    start = Some(fields[0].expr);
+                    end = Some(fields[1].expr);
+                } else {
+                    return Err("mutable array conversion range".into());
+                }
+                (base, start, end)
+            }
+        } else {
+            (target, None, None)
+        };
+        // The base is evaluated before the bounds in Rust. Restricting it to
+        // a total, effect-free local path or field projection makes the
+        // helper's start/end/source evaluation order observably identical.
+        if !self.local_field_place(base) {
+            return Err("mutable array conversion source".into());
+        }
+        let base_ty = self.check.expr_ty(base).peel_refs();
+        if !matches!(base_ty.kind(), ty::Slice(_) | ty::Array(..))
+            && !base_ty
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+        {
+            return Err("mutable array conversion source".into());
+        }
+        Ok(Some(MutableArrayConversion { base, start, end, count }))
+    }
+
+    fn mutable_array_try_into_view(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some(view) = self.mutable_array_conversion(e)? else {
+            return Ok(None);
+        };
+        let base = self.expr(view.base)?;
+        let count = view.count;
+        let start = match view.start {
+            Some(start) => self.expr(start)?,
+            None => "0u64".into(),
+        };
+        let end = match view.end {
+            Some(end) => self.expr(end)?,
+            None => format!("{base}.len()"),
+        };
+        Ok(Some(format!(
+            "baTryArrayMut({start}, {end}, {count}, mut {base})"
+        )))
+    }
+
+    fn array_view_key(&self, key: Key<'tcx>, args: &[&'tcx Expr<'tcx>]) -> Key<'tcx> {
+        // A private variant can only be generated alongside a local body.
+        if !key.id.is_local() {
+            return key;
+        }
+        let mut array_views = key.array_views;
+        for (index, &arg) in args.iter().take(64).enumerate() {
+            if !matches!(
+                self.check.expr_ty_adjusted(arg).kind(),
+                ty::Ref(_, array, hir::Mutability::Mut)
+                    if matches!(array.kind(), ty::Array(..))
+            ) {
+                continue;
+            }
+            let converted = matches!(self.mutable_array_conversion(arg), Ok(Some(_)));
+            let forwarded = self.key.array_views != 0
+                && self.origin(arg).is_some_and(|origin| self.key.array_view(origin));
+            if (converted || forwarded)
+                && let Ok(signature) = normalized_signature(self.tcx, key)
+                && let Some(input) = signature.inputs().get(index)
+                && matches!(input.kind(), ty::Ref(_, array, hir::Mutability::Mut)
+                    if matches!(array.kind(), ty::Array(..)))
+            {
+                array_views |= 1u64 << index;
+            }
+        }
+        Key { array_views, ..key }
+    }
+
     pub(super) fn invoke(
         &mut self,
         key: Key<'tcx>,
@@ -1940,10 +2114,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         instantiation: Option<ty::GenericArgsRef<'tcx>>,
         bound_args: Option<&[&str]>,
     ) -> Code {
+        let key = self.array_view_key(key, args);
         let Some(function) = self.program.functions.get(&key) else {
-            if key.args.is_some() && self.program.functions.contains_key(&Key::original(key.id)) {
-                // A concrete Result may need a different error wrapper. Resume
-                // this body once the callee's actual signature is available.
+            if !key.is_original()
+                && self.program.functions.contains_key(&Key::original(key.id))
+            {
+                // A concrete Result may need a different error wrapper, and a
+                // conversion call needs the callee's dedicated array-view
+                // variant. Resume this body once that signature is available.
                 self.request = Some(key);
             }
             return Err(format!("call to {}", self.tcx.def_path_str(key.id)));
@@ -2398,6 +2576,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .map(|callable| callable.moves.clone())
                 });
                 self.function_value(arg, moves.as_deref())?
+            } else if key.array_view(index)
+                && function.effects.mutable.contains(&index)
+                && let Some(place) = self.mutable_array_try_into_view(arg)?
+            {
+                place
             } else {
                 self.direct_value(arg)?
             };
@@ -3057,6 +3240,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Key {
                     id: method,
                     args: Some(instance.args),
+                    array_views: 0,
                 }
             };
             targets.push((imp, target));
@@ -5111,8 +5295,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let start = self.calls.len();
         let code = self.invoke_instantiated(key, args, None, Some(types), None)?;
+        // A local array-view specialization may exist without a matching
+        // fixed-array specialization. Only foreign calls need error bridging.
+        if target.is_local() {
+            return Ok(code);
+        }
         let callee = &self.program.functions[&key];
-        if target.is_local() || callee.error.is_none() || callee.error_value {
+        if callee.error.is_none() || callee.error_value {
             return Ok(code);
         }
         // The dependency's nominal failure wrapper is distinct from the

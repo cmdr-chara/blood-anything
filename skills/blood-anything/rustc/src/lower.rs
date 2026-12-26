@@ -7840,6 +7840,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             Key {
                 id,
                 args: Some(args),
+                array_views: 0,
             },
         )
         .ok()?
@@ -8244,6 +8245,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     }
 
     fn text_copy_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(copy) = self.mutable_array_read_copy(expr)? {
+            return Ok(copy);
+        }
         let code = self.expr(expr)?;
         if self.needs_text_copy(expr) {
             return Ok(format!("({code}).clone()"));
@@ -8251,9 +8255,102 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(code)
     }
 
+    // Only the parameter itself changes representation. A nested array such
+    // as x[side_effect()] still has its fixed type and uses normal assignment.
+    fn whole_array_view(
+        &self,
+        e: &'tcx Expr<'tcx>,
+    ) -> Result<Option<(&'tcx Expr<'tcx>, Ty<'tcx>, u64)>, String> {
+        if self.key.array_views == 0 {
+            return Ok(None);
+        }
+        let mut value = e;
+        while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
+            value = inner;
+        }
+        let E::Unary(UnOp::Deref, reference) = value.kind else {
+            return Ok(None);
+        };
+        let ty::Ref(_, array, hir::Mutability::Mut) = self.check.expr_ty(reference).kind() else {
+            return Ok(None);
+        };
+        let ty::Array(element, len) = array.kind() else {
+            return Ok(None);
+        };
+        if !matches!(reference.kind, E::Path(_)) || self.check.expr_ty(value) != *array {
+            return Ok(None);
+        }
+        let Some(origin) = self.origin(reference) else {
+            return Ok(None);
+        };
+        if !self.key.array_view(origin) {
+            return Ok(None);
+        }
+        let Some(count) = crate::types::array_len(self.tcx, *len) else {
+            return Ok(None);
+        };
+        if count > 64
+            || element
+                .walk()
+                .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
+        {
+            return Err("mutable array view copy".into());
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        if !self.tcx.type_is_copy_modulo_regions(env, *array) {
+            return Err("mutable array view copy".into());
+        }
+        Ok(Some((reference, *array, count)))
+    }
+
+    fn mutable_array_read_copy(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let Some((reference, _, count)) = self.whole_array_view(e)? else {
+            return Ok(None);
+        };
+        let place = self.expr(reference)?;
+        let held = self.unique_local(format!("baArrayPlace{}", e.hir_id.local_id.as_u32()));
+        let elements: Vec<String> = (0..count).map(|index| format!("{held}[{index}]")).collect();
+        Ok(Some(block(&[
+            format!("let {held} = {place}"),
+            format!("assert {held}.len() == {count}"),
+            format!("[{}]", elements.join(", ")),
+        ])))
+    }
+
+    // In a dedicated array-view variant, replacing `*x` must overwrite the
+    // borrowed elements. Binding the array first preserves Rust's RHS-first
+    // assignment order and also handles a RHS read from the same elements.
+    fn mutable_array_whole_assignment(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        value: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some((reference, array, count)) = self.whole_array_view(place)? else {
+            return Ok(None);
+        };
+        let array_ty = self.ty(array)?;
+        let first = self.unique_local(format!(
+            "baArrayAssigned{}",
+            place.hir_id.local_id.as_u32()
+        ));
+        let value = self.value(value)?;
+        let reference = self.expr(reference)?;
+        let mut lines = vec![
+            format!("let {first}: {array_ty} = {value}"),
+            format!("assert {reference}.len() == {count}"),
+        ];
+        for index in 0..count {
+            lines.push(format!("{reference}[{index}] = {first}[{index}]"));
+        }
+        Ok(Some(block(&lines)))
+    }
+
     // A read parameter in Blood is a view. Explicitly copy generic
     // aggregates before storing them or taking ownership of a match payload.
     fn value(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if let Some(copy) = self.mutable_array_read_copy(e)? {
+            return Ok(copy);
+        }
         if self.contains_text_view(e) {
             return self.owned_text_expr(e);
         }
@@ -9407,6 +9504,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let Some(code) = self.mutable_array_whole_assignment(x, y)? {
+                    return Ok(code);
+                }
                 if let Some(code) = self.loan_field_assignment(x, "=", y)? {
                     return Ok(code);
                 }

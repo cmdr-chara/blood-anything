@@ -1116,6 +1116,12 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baChunkMut" => &["fn baChunkMut<T>(mut source: [T], start: u64, end: u64) -> [T] from { source } {
     source[start..end]
 }"],
+        "baTryArrayMut" => &["fn baTryArrayMut<T>(start: u64, end: u64, count: u64, mut source: [T]) -> [T] from { source } {
+    assert start <= end
+    assert end <= source.len()
+    assert end - start == count
+    source[start..end]
+}"],
         "baSplit" => &[SPLIT],
         "baSplitOwned" => &[SPLIT, SPLIT_OWNED],
         "baAsciiCase" => &[ASCII_CASE],

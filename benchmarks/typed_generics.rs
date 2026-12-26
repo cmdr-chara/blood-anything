@@ -7592,6 +7592,38 @@ fn integer_digits() {
     unsigned!(u128);
     unsigned!(usize);
 
+    macro_rules! signed {
+        ($ty:ident) => {{
+            let len = buffer.format($ty::MIN).len();
+            let mut inputs = vec![$ty::MIN, $ty::MIN + 1, 0, $ty::MAX - 1, $ty::MAX];
+            for value in [1i128, 9, 10, 99, 100, 1000, 10000, 10i128.pow(16), 10i128.pow(32)] {
+                if value <= $ty::MAX as i128 {
+                    inputs.extend([value as $ty, -value as $ty]);
+                }
+            }
+            for x in inputs {
+                let ty = stringify!($ty);
+                let text = buffer.format(x);
+                let arg = if $ty::BITS == 128 {
+                    format!("({}u64, {}u64)", x as u64, (x as u128) >> 64)
+                } else {
+                    format!("{x}i{}", $ty::BITS)
+                };
+                println!("test \"{ty} write {x}\" {{");
+                println!("    let buf = [Option<u8>.Some(255); {len}]");
+                println!("    assert {ty}_write({arg}, mut buf) == \"{text}\"");
+                check_bytes(len, len - text.len(), text);
+                println!("}}");
+            }
+        }};
+    }
+    signed!(i8);
+    signed!(i16);
+    signed!(i32);
+    signed!(i64);
+    signed!(i128);
+    signed!(isize);
+
     println!("struct Seven {{}}");
     println!("impl BaConst_usize for Seven {{ fn value() -> u64 {{ 7 }} }}");
     for (function, start) in [("enc_16lsd<Seven>", 7), ("enc_16lsd__7", 7), ("enc_16lsd__23", 23)] {
