@@ -3514,6 +3514,11 @@ pub struct Program<'tcx> {
     // generic signatures. Blood cannot overload the inherent scalar equality
     // through a trait without this target-specific witness.
     pub demanded_primitive_eq: std::cell::RefCell<HashSet<(String, String, String)>>,
+    // Cross-crate concrete derived PartialEq witnesses demanded by an
+    // imported generic. The equality expression is structural rustc derive
+    // semantics over the already-erased Blood representation.
+    pub demanded_structural_eq:
+        std::cell::RefCell<HashSet<(String, String, String, String)>>,
 }
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
@@ -3537,6 +3542,27 @@ pub(crate) fn derived_witness_equality<'tcx>(
     right: &str,
     depth: usize,
 ) -> Option<Vec<String>> {
+    derived_witness_equality_at(tcx, left, ty, right, depth, false)
+}
+
+fn derived_witness_equality_external<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    left: &str,
+    ty: Ty<'tcx>,
+    right: &str,
+    depth: usize,
+) -> Option<Vec<String>> {
+    derived_witness_equality_at(tcx, left, ty, right, depth, true)
+}
+
+fn derived_witness_equality_at<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    left: &str,
+    ty: Ty<'tcx>,
+    right: &str,
+    depth: usize,
+    allow_external: bool,
+) -> Option<Vec<String>> {
     if depth > 24 {
         return None;
     }
@@ -3553,7 +3579,7 @@ pub(crate) fn derived_witness_equality<'tcx>(
         // PartialEq for a Rust reference delegates to the pointee. Blood has
         // already erased the reference constructor, so the same operands are
         // the correct structural representation.
-        return derived_witness_equality(tcx, left, *inner, right, depth + 1);
+        return derived_witness_equality_at(tcx, left, *inner, right, depth + 1, allow_external);
     }
     if let ty::Tuple(fields) = ty.kind() {
         let mut tests = Vec::new();
@@ -3563,12 +3589,13 @@ pub(crate) fn derived_witness_equality<'tcx>(
             } else {
                 index.to_string()
             };
-            tests.extend(derived_witness_equality(
+            tests.extend(derived_witness_equality_at(
                 tcx,
                 &format!("({left}).{name}"),
                 field,
                 &format!("({right}).{name}"),
                 depth + 1,
+                allow_external,
             )?);
         }
         return Some(tests);
@@ -3576,7 +3603,10 @@ pub(crate) fn derived_witness_equality<'tcx>(
     let ty::Adt(def, args) = ty.kind() else {
         return None;
     };
-    if !def.did().is_local() || def.has_dtor(tcx) || !ty.is_structural_eq_shallow(tcx) {
+    if (!allow_external && !def.did().is_local())
+        || def.has_dtor(tcx)
+        || !ty.is_structural_eq_shallow(tcx)
+    {
         return None;
     }
     if def.is_struct() {
@@ -3584,12 +3614,13 @@ pub(crate) fn derived_witness_equality<'tcx>(
         for field in def.all_fields() {
             let field_ty = field.ty(tcx, args).skip_normalization();
             let name = ident(field.name);
-            tests.extend(derived_witness_equality(
+            tests.extend(derived_witness_equality_at(
                 tcx,
                 &format!("({left}).{name}"),
                 field_ty,
                 &format!("({right}).{name}"),
                 depth + 1,
+                allow_external,
             )?);
         }
         return Some(tests);
@@ -3606,12 +3637,13 @@ pub(crate) fn derived_witness_equality<'tcx>(
             let field_ty = field.ty(tcx, args).skip_normalization();
             let a = format!("baEqL{depth}_{index}");
             let b = format!("baEqR{depth}_{index}");
-            tests.extend(derived_witness_equality(
+            tests.extend(derived_witness_equality_at(
                 tcx,
                 &a,
                 field_ty,
                 &b,
                 depth + 1,
+                allow_external,
             )?);
             let name = ident(field.name);
             lhs.push(format!("{name}: {a}"));
@@ -3639,6 +3671,58 @@ pub(crate) fn derived_witness_equality<'tcx>(
         "(match ({left}, {right}) {{ {} }})",
         arms.join(", ")
     )])
+}
+
+// Resolve a concrete derived PartialEq witness with rustc trait selection
+// and render its structural equality expression. This is used when equality
+// demand first appears in a workspace consumer rather than in the crate that
+// owns the type.
+pub(crate) fn structural_derived_partial_eq<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    actual: Ty<'tcx>,
+) -> Option<String> {
+    let owner = tcx.lang_items().get(crate::LangItem::PartialEq)?;
+    let method = tcx
+        .associated_items(owner)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "eq")?
+        .def_id;
+    let args = tcx.mk_args(&[actual.into(), actual.into()]);
+    let env = ty::TypingEnv::fully_monomorphized();
+    let instance = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
+    let imp = tcx.impl_of_assoc(instance.def_id())?;
+    let implementation = tcx
+        .impl_trait_ref(imp)
+        .instantiate_identity()
+        .skip_normalization();
+    let implementor = implementation.self_ty();
+    if tcx.erase_and_anonymize_regions(implementor) != tcx.erase_and_anonymize_regions(actual)
+        || implementation.args.type_at(1) != implementor
+        || !matches!(implementor.kind(), ty::Adt(_, args)
+            if args.iter().all(|arg| arg.as_region().is_some()))
+        || !implementor.is_structural_eq_shallow(tcx)
+    {
+        return None;
+    }
+    let expansion = tcx.def_span(imp).ctxt().outer_expn_data();
+    let builtin_derive = tcx.is_automatically_derived(imp)
+        && matches!(
+            expansion.kind,
+            rustc_span::hygiene::ExpnKind::Macro(
+                rustc_span::hygiene::MacroKind::Derive,
+                name
+            ) if name == rustc_span::sym::PartialEq
+        )
+        && expansion.macro_def_id.is_some_and(|mac| mac.krate == owner.krate);
+    if !builtin_derive {
+        return None;
+    }
+    let tests = derived_witness_equality_external(tcx, "arg0", actual, "arg1", 0)?;
+    Some(if tests.is_empty() {
+        "true".into()
+    } else {
+        tests.join(" && ")
+    })
 }
 
 fn private_float_candidate(tcx: TyCtxt<'_>, owner: DefId) -> bool {
@@ -3688,6 +3772,8 @@ impl<'tcx> Program<'tcx> {
                 }
             }
         }
+        let mut seen_implementations = HashSet::new();
+        implementations.retain(|imp| seen_implementations.insert(*imp));
         for imp in implementations {
             let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
             if ty.has_non_region_param() || wide_int(ty) || crate::types::uninhabited_ty(tcx, ty, 0)
@@ -5452,6 +5538,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         demanded_primitive_eq: std::cell::RefCell::new(HashSet::new()),
+        demanded_structural_eq: std::cell::RefCell::new(HashSet::new()),
         global_names: used,
     };
     for &key in &ids {
@@ -7130,7 +7217,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         .iter()
         .cloned()
         .collect();
-    let mut output = json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics, "demanded_primitive_eq":demanded_primitive_eq});
+    let demanded_structural_eq: BTreeSet<_> = program
+        .demanded_structural_eq
+        .borrow()
+        .iter()
+        .cloned()
+        .collect();
+    let mut output = json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics, "demanded_primitive_eq":demanded_primitive_eq, "demanded_structural_eq":demanded_structural_eq});
     if let Some(workspace) = workspace {
         workspace.export(&program, &clone_needing, &mut output);
     }

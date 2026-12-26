@@ -2525,15 +2525,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if tr.args.type_at(1) != tr.self_ty() {
                     continue;
                 }
-                let Ok(implementor) = self.program.types.blood(tr.self_ty()) else {
-                    continue;
-                };
-                if !matches!(
-                    implementor.as_str(),
-                    "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
-                ) {
-                    continue;
-                }
                 let namespace = if key.id.is_local() {
                     String::new()
                 } else {
@@ -2567,6 +2558,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                 };
                 let blood_trait = declared_trait
                     .unwrap_or_else(|| crate::types::trait_name(self.tcx, bound.def_id()));
+                if !namespace.is_empty()
+                    && matches!(tr.self_ty().kind(), ty::Adt(..))
+                    && !tr.self_ty().has_non_region_param()
+                {
+                    if let Some(equality) =
+                        crate::program::structural_derived_partial_eq(self.tcx, tr.self_ty())
+                        && let Ok(implementor) = self.program.types.blood(tr.self_ty())
+                    {
+                        self.program.demanded_structural_eq.borrow_mut().insert((
+                            namespace.clone(),
+                            blood_trait.clone(),
+                            implementor,
+                            equality,
+                        ));
+                    }
+                }
+                let Ok(implementor) = self.program.types.blood(tr.self_ty()) else {
+                    continue;
+                };
+                if !matches!(
+                    implementor.as_str(),
+                    "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+                ) {
+                    continue;
+                }
                 self.program
                     .demanded_primitive_eq
                     .borrow_mut()

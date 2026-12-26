@@ -88,6 +88,7 @@ def assemble_workspace(crates, skipped, pkg):
     groups = {}
     crate_modules = {}
     primitive_demands = []
+    structural_demands = []
     for namespace, crate in sorted(crates.items()):
         # A file per Rust module with a shared namespace so private items and
         # generated helpers remain visible to other modules in the same crate.
@@ -95,6 +96,8 @@ def assemble_workspace(crates, skipped, pkg):
         modules = {(): [dict(code=code) for code in crate["definitions"]]}
         for demand in crate.pop("demanded_primitive_eq", []):
             primitive_demands.append((namespace, *demand))
+        for demand in crate.pop("demanded_structural_eq", []):
+            structural_demands.append((namespace, *demand))
         result["diagnostics"].extend(f"{namespace}: {d}" for d in crate["diagnostics"])
         for kind in ("functions", "derived", "instances"):
             for item in crate[kind]:
@@ -108,11 +111,30 @@ def assemble_workspace(crates, skipped, pkg):
                 result[kind].append(item)
         crate_modules[namespace] = (directory, modules)
 
+    primitives = {"u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64", "bool", "str"}
+
+    def normalize_impl(namespace, trait_name, implementor):
+        trait_key = trait_name if "." in trait_name else f"{namespace}.{trait_name}"
+        if "." in implementor or implementor in primitives:
+            implementor_key = implementor
+        else:
+            implementor_key = f"{namespace}.{implementor}"
+        return trait_key, implementor_key
+
+    existing_impls = set()
+    impl_pattern = re.compile(r"impl\s+([A-Za-z0-9_.]+)\s+for\s+([A-Za-z0-9_.]+)")
+    for namespace, (_, modules) in crate_modules.items():
+        for blocks in modules.values():
+            for block in blocks:
+                for trait_name, implementor in impl_pattern.findall(block["code"]):
+                    existing_impls.add(normalize_impl(namespace, trait_name, implementor))
+
     injected = set()
     for requester, trait_namespace, trait, implementor in primitive_demands:
-        if not trait_namespace or (trait_namespace, trait, implementor) in injected:
+        key = normalize_impl(requester, f"{trait_namespace}.{trait}", implementor)
+        if not trait_namespace or key in injected or key in existing_impls:
             continue
-        injected.add((trait_namespace, trait, implementor))
+        injected.add(key)
         trait_text = "\n".join(
             block["code"]
             for _, blocks in crate_modules.get(trait_namespace, ("", {}))[1].items()
@@ -128,6 +150,35 @@ def assemble_workspace(crates, skipped, pkg):
         if "fn ne(" in declaration:
             methods.append(
                 f"fn ne(arg0: {implementor}, arg1: {implementor}) -> bool {{ arg0 != arg1 }}"
+            )
+        code = (
+            f"impl {trait_namespace}.{trait} for {implementor} {{\n    "
+            + "\n    ".join(methods)
+            + "\n}"
+        )
+        crate_modules[requester][1].setdefault((), []).append(dict(code=code))
+
+    injected_structural = set()
+    for requester, trait_namespace, trait, implementor, equality in structural_demands:
+        key = normalize_impl(requester, f"{trait_namespace}.{trait}", implementor)
+        if not trait_namespace or key in injected_structural or key in existing_impls:
+            continue
+        injected_structural.add(key)
+        trait_text = "\n".join(
+            block["code"]
+            for _, blocks in crate_modules.get(trait_namespace, ("", {}))[1].items()
+            for block in blocks
+        )
+        marker = f"pub trait {trait}"
+        start = trait_text.find(marker)
+        end = trait_text.find("\n}", start) if start >= 0 else -1
+        declaration = trait_text[start:end] if start >= 0 and end >= 0 else ""
+        methods = [
+            f"fn eq(arg0: {implementor}, arg1: {implementor}) -> bool {{ {equality} }}"
+        ]
+        if "fn ne(" in declaration:
+            methods.append(
+                f"fn ne(arg0: {implementor}, arg1: {implementor}) -> bool {{ !({equality}) }}"
             )
         code = (
             f"impl {trait_namespace}.{trait} for {implementor} {{\n    "

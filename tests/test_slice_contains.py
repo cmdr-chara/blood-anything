@@ -453,7 +453,7 @@ pub fn probe(n: i32) -> i32 {
         self.assertIn("executed=1 passed=1", native.stdout)
 
 
-    def test_cross_crate_primitive_witness_is_injected_once(self):
+    def test_cross_crate_primitive_and_derived_witnesses_injected_once(self):
         root = self.port.parent / "workspace"
         (root / "dep/src").mkdir(parents=True)
         (root / "app/src").mkdir(parents=True)
@@ -461,17 +461,50 @@ pub fn probe(n: i32) -> i32 {
         (root / "dep/Cargo.toml").write_text('[package]\nname="depeq"\nversion="0.1.0"\nedition="2021"\n')
         (root / "app/Cargo.toml").write_text('[package]\nname="appeq"\nversion="0.1.0"\nedition="2021"\n[dependencies]\ndepeq={path="../dep"}\n')
         (root / "dep/src/lib.rs").write_text(r"""
+#[derive(PartialEq)]
+pub struct BuildingId(pub u32);
+#[derive(PartialEq)]
+pub struct SharedId(pub u32);
+#[derive(PartialEq)]
+pub struct Level(pub u32, pub (u32, u32));
+#[derive(PartialEq)]
+pub struct LevelId { pub id: u32, pub level: Level }
 pub fn push_unique<T: PartialEq>(v: &mut Vec<T>, t: T) {
     if !v.contains(&t) { v.push(t); }
 }
+pub fn depuse() -> usize {
+    let mut xs = Vec::new();
+    push_unique(&mut xs, SharedId(1));
+    push_unique(&mut xs, SharedId(1));
+    xs.len()
+}
 """)
         (root / "app/src/lib.rs").write_text(r"""
-use depeq::push_unique;
+use depeq::{push_unique, BuildingId, SharedId, Level, LevelId};
 pub fn probe(n: i32) -> i32 {
     let mut ys = Vec::new();
     push_unique(&mut ys, (n as u32) % 3);
     push_unique(&mut ys, 1u32);
     ys.len() as i32
+}
+pub fn idprobe(n: i32) -> i32 {
+    let mut xs = Vec::new();
+    push_unique(&mut xs, BuildingId((n as u32) % 3));
+    push_unique(&mut xs, BuildingId(1));
+    xs.len() as i32
+}
+pub fn sharedprobe(n: i32) -> i32 {
+    let mut xs = Vec::new();
+    push_unique(&mut xs, SharedId((n as u32) % 3));
+    push_unique(&mut xs, SharedId(1));
+    xs.len() as i32
+}
+pub fn nestedprobe(n: i32) -> i32 {
+    let mut xs = Vec::new();
+    let level = Level(7, (1, 2));
+    push_unique(&mut xs, LevelId { id: (n as u32) % 3, level });
+    push_unique(&mut xs, LevelId { id: 1, level: Level(7, (1, 2)) });
+    xs.len() as i32
 }
 """)
         port = root / "port"
@@ -485,20 +518,58 @@ pub fn probe(n: i32) -> i32 {
         functions = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertIsNone(functions["ba_depeq.push_unique"])
         self.assertIsNone(functions["ba_appeq.probe"])
+        self.assertIsNone(functions["ba_appeq.idprobe"])
+        self.assertIsNone(functions["ba_appeq.sharedprobe"])
+        self.assertIsNone(functions["ba_depeq.depuse"])
+        self.assertIsNone(functions["ba_appeq.nestedprobe"])
         app = (port / "appeq/mod.blood").read_text()
         dep = (port / "depeq/mod.blood").read_text()
         self.assertEqual(app.count("impl ba_depeq.BaTrait_std_cmp_PartialEq for u32"), 1)
+        self.assertEqual(
+            app.count("impl ba_depeq.BaTrait_std_cmp_PartialEq for ba_depeq.BuildingId"), 1
+        )
+        self.assertIn(
+            "fn eq(arg0: ba_depeq.BuildingId, arg1: ba_depeq.BuildingId) -> bool { (arg0).field0 == (arg1).field0 }",
+            app,
+        )
+        self.assertEqual(
+            app.count("impl ba_depeq.BaTrait_std_cmp_PartialEq for ba_depeq.LevelId"), 1
+        )
+        self.assertIn("((arg0).level).field0 == ((arg1).level).field0", app)
+        self.assertNotIn("impl ba_depeq.BaTrait_std_cmp_PartialEq for ba_depeq.SharedId", app)
         self.assertNotIn("impl ba_depeq.BaTrait_std_cmp_PartialEq for u64", app)
         self.assertNotIn("impl BaTrait_std_cmp_PartialEq for u32", dep)
+        self.assertNotIn("impl BaTrait_std_cmp_PartialEq for BuildingId", dep)
+        self.assertEqual(dep.count("impl BaTrait_std_cmp_PartialEq for SharedId"), 1)
         test = port / "cross_test.blood"
-        test.write_text("""test "cross crate primitive witness" {
+        test.write_text("""test "cross crate primitive and derived witnesses" {
     assert ba_appeq.probe(0) == 2
     assert ba_appeq.probe(1) == 1
     assert ba_appeq.probe(2) == 2
+    assert ba_appeq.idprobe(0) == 2
+    assert ba_appeq.idprobe(1) == 1
+    assert ba_appeq.idprobe(2) == 2
+    assert ba_appeq.sharedprobe(0) == 2
+    assert ba_appeq.sharedprobe(1) == 1
+    assert ba_appeq.nestedprobe(0) == 2
+    assert ba_appeq.nestedprobe(1) == 1
+    assert ba_appeq.nestedprobe(2) == 2
     let xs: Vec<u32> = []
     ba_depeq.push_unique<u32>(mut xs, move 1u32)
     ba_depeq.push_unique<u32>(mut xs, move 1u32)
     assert xs.len() == 1u64
+    let ids: Vec<ba_depeq.BuildingId> = []
+    ba_depeq.push_unique<ba_depeq.BuildingId>(mut ids, move ba_depeq.BuildingId { field0: 1u32 })
+    ba_depeq.push_unique<ba_depeq.BuildingId>(mut ids, move ba_depeq.BuildingId { field0: 1u32 })
+    assert ids.len() == 1u64
+    let shared: Vec<ba_depeq.SharedId> = []
+    ba_depeq.push_unique<ba_depeq.SharedId>(mut shared, move ba_depeq.SharedId { field0: 1u32 })
+    ba_depeq.push_unique<ba_depeq.SharedId>(mut shared, move ba_depeq.SharedId { field0: 1u32 })
+    assert shared.len() == 1u64
+    let nested: Vec<ba_depeq.LevelId> = []
+    ba_depeq.push_unique<ba_depeq.LevelId>(mut nested, move ba_depeq.LevelId { id: 1u32, level: ba_depeq.Level { field0: 7u32, field1: (1u32, 2u32) } })
+    ba_depeq.push_unique<ba_depeq.LevelId>(mut nested, move ba_depeq.LevelId { id: 1u32, level: ba_depeq.Level { field0: 7u32, field1: (1u32, 2u32) } })
+    assert nested.len() == 1u64
 }
 """)
         native = subprocess.run(
@@ -514,6 +585,60 @@ pub fn probe(n: i32) -> i32 {
         )
         self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
         self.assertIn("executed=1 passed=1", native.stdout)
+
+
+    def test_cross_crate_fake_derive_witness_stays_blocked(self):
+        root = self.port.parent / "fake-workspace"
+        (root / "dep/src").mkdir(parents=True)
+        (root / "app/src").mkdir(parents=True)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers=["dep","app"]\nresolver="2"\n')
+        (root / "dep/Cargo.toml").write_text('[package]\nname="depeq"\nversion="0.1.0"\nedition="2021"\n')
+        (root / "app/Cargo.toml").write_text('[package]\nname="appeq"\nversion="0.1.0"\nedition="2021"\n[dependencies]\ndepeq={path="../dep"}\n')
+        (root / "dep/src/lib.rs").write_text(r"""
+pub struct BuildingId(pub u32);
+#[automatically_derived]
+impl PartialEq for BuildingId {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+pub struct ManualPart(pub u32);
+impl PartialEq for ManualPart {
+    fn eq(&self, other: &Self) -> bool { self.0 % 10 == other.0 % 10 }
+}
+#[derive(PartialEq)]
+pub struct NestedManual { pub part: ManualPart }
+pub fn push_unique<T: PartialEq>(v: &mut Vec<T>, t: T) {
+    if !v.contains(&t) { v.push(t); }
+}
+""")
+        (root / "app/src/lib.rs").write_text(r"""
+use depeq::{push_unique, BuildingId, ManualPart, NestedManual};
+pub fn idprobe(n: i32) -> i32 {
+    let mut xs = Vec::new();
+    push_unique(&mut xs, BuildingId((n as u32) % 3));
+    xs.len() as i32
+}
+pub fn nested_manual_probe(n: i32) -> i32 {
+    let mut xs = Vec::new();
+    push_unique(&mut xs, NestedManual { part: ManualPart((n as u32) % 3) });
+    xs.len() as i32
+}
+""")
+        port = root / "port"
+        result = subprocess.run(
+            [*CLI, root / "Cargo.toml", port, "--workspace"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads((port / "translation.json").read_text())
+        functions = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertEqual(functions["ba_appeq.idprobe"], "blood check [check] rejected trait_impl")
+        self.assertEqual(
+            functions["ba_appeq.nested_manual_probe"], "blood check [check] rejected trait_impl"
+        )
+        app = (port / "appeq/mod.blood").read_text()
+        self.assertNotIn("impl ba_depeq.BaTrait_std_cmp_PartialEq for ba_depeq.BuildingId", app)
+        self.assertNotIn("impl ba_depeq.BaTrait_std_cmp_PartialEq for ba_depeq.NestedManual", app)
 
 
     def test_lifetime_structural_witness_and_fake_derive_negative(self):
