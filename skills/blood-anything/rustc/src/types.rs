@@ -1735,10 +1735,98 @@ impl<'tcx> Types<'tcx> {
         }
     }
 
+    // Deep immutable input data can also sit behind a structural type whose
+    // fields are not themselves type arguments (for example a reader struct
+    // parameterized only by a lifetime). Return whether a shared borrow was
+    // found; invalid data produces None rather than a negative answer so the
+    // caller can distinguish "owned" from "not snapshot-safe".
+    fn structural_snapshot_data(&self, ty: Ty<'tcx>, depth: u32, visiting: &mut Vec<Ty<'tcx>>) -> Option<bool> {
+        if depth > 64 {
+            return None;
+        }
+        if visiting.contains(&ty) {
+            return Some(false);
+        }
+        match ty.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => Some(false),
+            ty::RawPtr(..) => None,
+            ty::Ref(_, inner, hir::Mutability::Not) => {
+                self.snapshot_cloneable_data(*inner).then_some(true)
+            }
+            ty::Ref(..) => None,
+            ty::Slice(inner) => self.structural_snapshot_data(*inner, depth + 1, visiting),
+            ty::Array(inner, _) => self.structural_snapshot_data(*inner, depth + 1, visiting),
+            ty::Tuple(fields) => {
+                let mut borrowed = false;
+                for field in fields.iter() {
+                    borrowed |= self.structural_snapshot_data(field, depth + 1, visiting)?;
+                }
+                Some(borrowed)
+            }
+            ty::Adt(def, args) => {
+                let tcx = self.tcx;
+                let id = def.did();
+                if def.is_phantom_data() {
+                    return Some(false);
+                }
+                if tcx.is_lang_item(id, crate::LangItem::String) {
+                    return Some(false);
+                }
+                if tcx.is_diagnostic_item(sym::Vec, id) || tcx.is_lang_item(id, crate::LangItem::Option) {
+                    return self.structural_snapshot_data(args.type_at(0), depth + 1, visiting);
+                }
+                if def.is_box() && self.global_allocator(args) {
+                    return self.structural_snapshot_data(args.type_at(0), depth + 1, visiting);
+                }
+                let interior = tcx.is_diagnostic_item(sym::Cell, id)
+                    || matches!(
+                        tcx.def_path_str(id).as_str(),
+                        "core::cell::UnsafeCell"
+                            | "std::cell::UnsafeCell"
+                            | "core::cell::RefCell"
+                            | "std::cell::RefCell"
+                            | "core::cell::SyncUnsafeCell"
+                            | "std::cell::SyncUnsafeCell"
+                    )
+                    || tcx.def_path_str(id).starts_with("core::sync::atomic::Atomic")
+                    || tcx.def_path_str(id).starts_with("std::sync::atomic::Atomic");
+                let structural = id.is_local() || self.external_type(id).is_ok();
+                if !structural || interior || def.is_union() || def.has_dtor(tcx) {
+                    return None;
+                }
+                visiting.push(ty);
+                let mut borrowed = false;
+                for arg in args.types() {
+                    borrowed |= self.structural_snapshot_data(arg, depth + 1, visiting)?;
+                }
+                for field in def.all_fields() {
+                    let field_ty = tcx
+                        .type_of(field.did)
+                        .instantiate(tcx, args)
+                        .skip_normalization();
+                    borrowed |= self.structural_snapshot_data(field_ty, depth + 1, visiting)?;
+                }
+                visiting.pop();
+                Some(borrowed)
+            }
+            _ if ty.is_primitive() => Some(false),
+            _ => None,
+        }
+    }
+
     // Immutable borrowed data can be copied at an input boundary regardless
     // of whether it is static: unlike an output snapshot, the copy does not
-    // need a caller lifetime to outlive.
+    // need a caller lifetime to outlive. The structural form is exact for
+    // immutable data because sharing it cannot be mutated or dropped through
+    // the borrow; interior mutability, mutable references and destructors are
+    // rejected above.
     pub fn snapshot_borrowed_data(&self, ty: Ty<'tcx>) -> bool {
+        if self.handwritten_clone_in_tree(ty, 0, &mut Vec::new()) {
+            return false;
+        }
+        if self.structural_snapshot_data(ty, 0, &mut Vec::new()) == Some(true) {
+            return true;
+        }
         let mut borrowed = false;
         for part in ty.walk().filter_map(|arg| arg.as_type()) {
             let ty::Ref(_, inner, hir::Mutability::Not) = part.kind() else {
@@ -2131,8 +2219,7 @@ impl<'tcx> Types<'tcx> {
                                 params.push(self.blood(arg)?);
                                 continue;
                             }
-                            if matches!(arg.kind(), ty::Ref(..))
-                                && self.snapshot_borrowed_data(arg)
+                            if self.snapshot_borrowed_data(arg)
                                 && (self.owns_params(id) || self.tree_wrapper(id))
                             {
                                 params.push(self.snapshot_type(arg)?);
@@ -2149,6 +2236,13 @@ impl<'tcx> Types<'tcx> {
                                 .is_some_and(|region| region != tcx.lifetimes.re_static)
                         });
                         let unsized_borrow = matches!(arg.kind(), ty::Slice(_) | ty::Str);
+                        if regionful
+                            && self.snapshot_borrowed_data(arg)
+                            && (self.owns_params(id) || self.tree_wrapper(id))
+                        {
+                            params.push(self.snapshot_type(arg)?);
+                            continue;
+                        }
                         if (regionful || unsized_borrow)
                             && !(self.cloneable_data(arg)
                                 && self.immutable_iterator_item(arg).is_some())
@@ -2322,6 +2416,86 @@ impl<'tcx> Types<'tcx> {
     // different value. Standard library containers are exempted because their
     // clone implementations are structural for the representable shapes; other
     // manual impls are rejected conservatively.
+
+    // A handwritten Clone impl that only clones or copies each field into the
+    // same field of Self is observably equal to a structural clone. This is
+    // the HIR counterpart of the use-site proof: it deliberately looks at
+    // semantic field ownership rather than a crate or type name.
+    fn structural_clone_body(&self, impl_fn: DefId) -> bool {
+        let tcx = self.tcx;
+        if !impl_fn.is_local() {
+            return false;
+        }
+        let body = tcx.hir_body_owned_by(impl_fn.expect_local());
+        let [param] = body.params else {
+            return false;
+        };
+        let hir::PatKind::Binding(_, self_key, _, None) = param.pat.kind else {
+            return false;
+        };
+        let mut tail = body.value;
+        loop {
+            match tail.kind {
+                hir::ExprKind::Block(block, None)
+                    if block.stmts.is_empty() && block.expr.is_some() =>
+                {
+                    tail = block.expr.unwrap();
+                }
+                hir::ExprKind::DropTemps(inner) | hir::ExprKind::Use(inner, _) => tail = inner,
+                _ => break,
+            }
+        }
+        let hir::ExprKind::Struct(_, fields, hir::StructTailExpr::None) = tail.kind else {
+            return false;
+        };
+        let check = tcx.typeck(impl_fn.expect_local());
+        let Some(adt) = check.node_type(tail.hir_id).ty_adt_def() else {
+            return false;
+        };
+        if fields.len() != adt.all_fields().count() {
+            return false;
+        }
+        for field in fields {
+            let mut value = field.expr;
+            while let hir::ExprKind::Use(inner, _) | hir::ExprKind::DropTemps(inner) = value.kind {
+                value = inner;
+            }
+            let cloned = if let hir::ExprKind::MethodCall(_, receiver, [], _) = value.kind
+                && check
+                    .type_dependent_def_id(value.hir_id)
+                    .and_then(|id| tcx.trait_of_assoc(id))
+                    .is_some_and(|id| tcx.is_lang_item(id, crate::LangItem::Clone))
+                && let hir::ExprKind::Field(base, name) = receiver.kind
+                && name.as_str() == field.ident.name.as_str()
+                && let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) = base.kind
+                && let hir::def::Res::Local(hir_id) = path.res
+                && hir_id == self_key
+            {
+                true
+            } else {
+                false
+            };
+            let plain = if let hir::ExprKind::Field(base, name) = value.kind
+                && name.as_str() == field.ident.name.as_str()
+                && let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) = base.kind
+                && let hir::def::Res::Local(hir_id) = path.res
+                && hir_id == self_key
+            {
+                let field_ty = check.expr_ty(value);
+                tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(tcx, impl_fn.expect_local()),
+                    field_ty,
+                )
+            } else {
+                false
+            };
+            if !cloned && !plain {
+                return false;
+            }
+        }
+        true
+    }
+
     fn handwritten_clone_in_tree(
         &self,
         value: Ty<'tcx>,
@@ -2368,7 +2542,9 @@ impl<'tcx> Types<'tcx> {
                         && !self.tcx.is_automatically_derived(imp)
                     {
                         let krate = self.tcx.crate_name(instance.def_id().krate);
-                        if !matches!(krate.as_str(), "core" | "alloc" | "std") {
+                        if !matches!(krate.as_str(), "core" | "alloc" | "std")
+                            && !self.structural_clone_body(instance.def_id())
+                        {
                             visiting.pop();
                             return true;
                         }
