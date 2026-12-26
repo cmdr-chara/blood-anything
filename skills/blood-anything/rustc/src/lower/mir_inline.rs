@@ -44,6 +44,9 @@ enum MirShape<'tcx> {
     // The text is a stable assignable place behind a mutable reference, not
     // a copy of the referenced value.
     MutablePlace,
+    // A by-value MIR move. The move must happen at the use site: machine
+    // locals may otherwise duplicate the owner merely to seed or rebind it.
+    Consumed,
     Closure(
         rustc_span::def_id::DefId,
         ty::GenericArgsRef<'tcx>,
@@ -1238,7 +1241,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     MirShape::ScalarConst(_)
                     | MirShape::ScalarRange { .. }
                     | MirShape::Plain
-                    | MirShape::MutablePlace => {
+                    | MirShape::MutablePlace
+                    | MirShape::Consumed => {
                         let access = if self.lower.program.types.integer_range(value.ty) {
                             format!("({}).{}", value.text, field.as_usize())
                         } else {
@@ -1429,7 +1433,96 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         {
             return Err(format!("machine affine value {}", value.ty));
         }
-        Ok(format!("{}.clone()", value.text))
+        let text = if matches!(value.shape, MirShape::Consumed) {
+            value
+                .text
+                .strip_prefix("move ")
+                .ok_or_else(|| "machine consumed operand text".to_owned())?
+        } else {
+            value.text.as_str()
+        };
+        Ok(format!("{text}.clone()"))
+    }
+
+    fn machine_move_operand(
+        &mut self,
+        operand: &mir::Operand<'tcx>,
+        env: &HashMap<mir::Local, MirValue<'tcx>>,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        let mir::Operand::Move(place) = operand else {
+            return Ok(None);
+        };
+        if !self.machine {
+            return Ok(None);
+        }
+        let value = self.eval_place(*place, env)?;
+        if matches!(value.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            || matches!(value.shape, MirShape::MutablePlace)
+        {
+            return Ok(None);
+        }
+        let copy_ty = match value.ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+            _ => value.ty,
+        };
+        if self.machine_erased_copy(copy_ty, 0)
+            || copy_ty.is_unit()
+            || self.lower.program.types.is_copy(value.ty)
+        {
+            return Ok(None);
+        }
+        Ok(Some(MirValue {
+            text: format!("move {}", value.text),
+            ty: value.ty,
+            shape: MirShape::Consumed,
+        }))
+    }
+
+    fn machine_consumed_reinits(
+        &mut self,
+        value: &MirValue<'tcx>,
+    ) -> Result<Vec<String>, String> {
+        fn walk<'x>(value: &MirValue<'x>, sources: &mut Vec<(String, Ty<'x>)>) {
+            if matches!(value.shape, MirShape::Consumed) {
+                if let Some(source) = value.text.strip_prefix("move ") {
+                    sources.push((source.to_owned(), value.ty));
+                }
+                return;
+            }
+            let fields: &[MirValue<'x>] = match &value.shape {
+                MirShape::Tuple(fields) | MirShape::Adt { fields, .. } => fields,
+                _ => &[],
+            };
+            for field in fields {
+                walk(field, sources);
+            }
+        }
+        let mut sources = Vec::new();
+        walk(value, &mut sources);
+        let mut lines = Vec::new();
+        for (source, ty) in sources {
+            // A machine basic block may be reached again through the emulation
+            // loop even though rustc's move semantics prove the owner is either
+            // dead or explicitly reinitialized first. Restore unreachable zero
+            // bits immediately after the ownership transfer; no valid Rust path
+            // can observe them before the real reinitialization.
+            let zero = self.machine_zero(ty)?;
+            lines.push(format!("{source} = {zero}"));
+        }
+        Ok(lines)
+    }
+
+    fn machine_input_text(&self, value: &MirValue<'tcx>) -> Result<String, String> {
+        if matches!(value.shape, MirShape::Consumed) {
+            return Ok(value.text.clone());
+        }
+        if !matches!(value.ty.kind(), ty::Ref(..))
+            && !self.lower.program.types.is_copy(value.ty)
+            && !value.ty.is_unit()
+        {
+            return Ok(format!("move {}", value.text));
+        }
+        self.machine_duplicated_text(value)
     }
 
     // Overflow arithmetic conceptually inspects both the wrapped value and
@@ -3894,7 +3987,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
             let name = format!("baMa{}x{}", self.depth, local.as_usize());
             let rendered = self.machine_local_type(input.ty)?;
-            let input_text = self.machine_duplicated_text(&input)?;
+            let input_text = self.machine_input_text(&input)?;
             declarations.push(format!("let {name}: {rendered} = {input_text}"));
             env.insert(
                 local,
@@ -4019,6 +4112,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 continue;
             }
             let mut lines = Vec::new();
+            if self.must_diverge(bb, &mut HashSet::new()) {
+                lines.push("assert false".into());
+                let arm = format!(
+                    "if baMbb == {}u32 {{
+{}
+}}",
+                    bb.as_u32(),
+                    lines.join("\n")
+                );
+                arms.push(arm);
+                continue;
+            }
             let proven_diverging_trap = match &data.terminator().kind {
                 mir::TerminatorKind::Call { func, target: None, .. } => {
                     let func_ty = self.instantiate(func.ty(&self.body.local_decls, self.tcx()));
@@ -4185,7 +4290,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             }
                         }
                         let ty = self.place_ty(*dest);
-                        let value = self.eval_rvalue(rvalue, ty, &env)?;
+                        let exact_move = match rvalue {
+                            mir::Rvalue::Use(operand, _) => self.machine_move_operand(operand, &env)?,
+                            _ => None,
+                        };
+                        let value = match exact_move {
+                            Some(value) => value,
+                            None => self.eval_rvalue(rvalue, ty, &env)?,
+                        };
+                        let consumed_reinit = self.machine_consumed_reinits(&value)?;
                         if dest.projection.is_empty() {
                             if env.get(&dest.local).is_none() {
                                 if self.assignments(dest.local) != 1 {
@@ -4220,6 +4333,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             let target = self.machine_place_target(*dest, &env)?;
                             lines.push(format!("{target} = {}", value.text));
                         }
+                        lines.extend(consumed_reinit);
                     }
                     _ => {
                         return Err("machine statement".into());
@@ -4593,10 +4707,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     }
                     let mut call_inputs = Vec::new();
                     for operand in args.iter() {
-                        call_inputs.push(self.eval_operand(&operand.node, &env)?);
+                        if let Some(value) = self.machine_move_operand(&operand.node, &env)? {
+                            call_inputs.push(value);
+                        } else {
+                            call_inputs.push(self.eval_operand(&operand.node, &env)?);
+                        }
                     }
                     let dest_ty = self.local_ty(destination.local);
+                    let mut input_reinits = Vec::new();
+                    for input in &call_inputs {
+                        input_reinits.extend(self.machine_consumed_reinits(input)?);
+                    }
                     let value = self.machine_call(id, nested_args, call_inputs, dest_ty)?;
+                    let consumed_reinit = self.machine_consumed_reinits(&value)?;
                     if !destination.projection.is_empty() {
                         let target_text = self.machine_place_target(*destination, &env)?;
                         lines.push(format!("{target_text} = {}", value.text));
@@ -4619,6 +4742,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         }
                         env.insert(destination.local, value);
                     }
+                    lines.extend(consumed_reinit);
+                    lines.extend(input_reinits);
                     lines.push(format!("baMbb = {}u32", next.as_u32()));
                 }
                 mir::TerminatorKind::FalseEdge { real_target, .. }
@@ -4660,9 +4785,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         let escape = if self.lower.program.types.is_copy(return_data) || return_data.is_unit() {
             result_name.clone()
         } else {
-            // A clone, not a move: the machine loop reassigns the slot, so
-            // Blood cannot prove single ownership of the variable.
-            format!("{result_name}.clone()")
+            format!("move {result_name}")
         };
         let machine = format!(
             "let baMbb: u32 = 0u32
@@ -5250,7 +5373,11 @@ if {old} < ({place}).1 {{
                 {
                     return Err("machine slice iterator position output type".into());
                 }
-                let base = inputs[0].text.clone();
+                let base = if method_name == "count" {
+                    self.machine_duplicated_text(&inputs[0])?
+                } else {
+                    inputs[0].text.clone()
+                };
                 let start = format!("({base}).1.0");
                 let end = format!("({base}).1.1");
                 let item_name = format!("baMaPositionItem{}", self.depth);
@@ -5341,8 +5468,9 @@ loop {{
                     ty: self.tcx().types.u64,
                     shape: MirShape::Plain,
                 };
+                let iter_text = self.machine_duplicated_text(&inputs[0])?;
                 return Ok(MirValue {
-                    text: format!("{output} {{ iter: {}, count: 0u64 }}", inputs[0].text),
+                    text: format!("{output} {{ iter: {iter_text}, count: 0u64 }}"),
                     ty: dest_ty,
                     shape: MirShape::Adt {
                         variant: rustc_abi::VariantIdx::ZERO,
@@ -5355,7 +5483,11 @@ loop {{
                 && matches!(method_name, "next" | "next_back" | "size_hint" | "count")
                 && self.standard_iterator_terminal(id, method_name)
             {
-                let base = inputs[0].text.clone();
+                let base = if method_name == "count" {
+                    self.machine_duplicated_text(&inputs[0])?
+                } else {
+                    inputs[0].text.clone()
+                };
                 let start = format!("({base}).1.0");
                 let end = format!("({base}).1.1");
                 let read = |index: String| {
@@ -5726,6 +5858,21 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         shape: MirShape::Plain,
                     });
                 }
+                ("saturating_sub", 2)
+                    if matches!(inputs[0].ty.kind(), ty::Uint(kind) if !matches!(kind, ty::UintTy::U128))
+                        && inputs[0].ty == inputs[1].ty
+                        && inputs[0].ty == dest_ty =>
+                {
+                    let zero = self.scalar_const_value(dest_ty, 0)?;
+                    return Ok(MirValue {
+                        text: format!(
+                            "if {} > {} {{ {} - {} }} else {{ {} }}",
+                            inputs[0].text, inputs[1].text, inputs[0].text, inputs[1].text, zero.text
+                        ),
+                        ty: dest_ty,
+                        shape: MirShape::Plain,
+                    });
+                }
                 (
                     "wrapping_add" | "wrapping_sub" | "wrapping_mul" | "saturating_add"
                     | "saturating_mul" | "wrapping_neg",
@@ -5869,7 +6016,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                 }
                 let name = format!("baMa{}x{}", nested.depth, local.as_usize());
                 let rendered = nested.machine_local_type(input.ty)?;
-                let input_text = nested.machine_duplicated_text(&input)?;
+                let input_text = nested.machine_input_text(&input)?;
                 declarations.push(format!("let {name}: {rendered} = {input_text}"));
                 seeded_env.insert(
                     local,
