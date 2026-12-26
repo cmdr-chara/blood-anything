@@ -171,9 +171,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Param(param) = source.kind() else {
             return false;
         };
-        self.program.functions[&self.key]
+        if !self.program.functions[&self.key]
             .traits
             .contains(&(tr, param.index))
+        {
+            return false;
+        }
+        // Blood admits one witness of a parameterized trait for a type
+        // parameter. rustc may carry `T: Into<A> + Into<B>`; accepting both
+        // would erase A/B to the same witness operation, so only a single
+        // distinct target is representable.
+        let mut target = None;
+        let mut current = Some(self.id);
+        while let Some(item) = current {
+            let explicit = self.tcx.explicit_clauses_of(item);
+            for (clause, _) in explicit.clauses {
+                let Some(bound) = clause.as_trait_clause().map(|bound| bound.skip_binder()) else {
+                    continue;
+                };
+                if bound.def_id() != tr
+                    || !matches!(bound.self_ty().kind(), ty::Param(bound_param) if bound_param.index == param.index)
+                {
+                    continue;
+                }
+                let candidate = bound.trait_ref.args.type_at(1);
+                if target.is_some_and(|old| old != candidate) {
+                    return false;
+                }
+                target = Some(candidate);
+            }
+            current = explicit.parent;
+        }
+        target.is_some()
     }
 
     pub(super) fn iterator_callback(
@@ -2414,12 +2443,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()));
             if owned_vec {
                 // An owned Vec consumed by IntoIterator yields each element
-                // by value. Blood iteration over a Vec is a shared view, so
-                // remove the front element once per step instead. Unyielded
-                // elements stay in the same owned tail and are dropped with
-                // it on an early break or unwind, matching the remaining
-                // IntoIter values; shifting storage has no Rust-observable
-                // effect.
+                // by value. Reverse it once, then pop the back element at
+                // each step: both operations are linear in total, unlike
+                // repeated front removal. Reversal cannot panic because all
+                // indices are in bounds, and pop cannot fail inside the
+                // fixed length loop. Blood has no user-defined destructor
+                // whose side effects could expose the reverse order of the
+                // unyielded tail; types with a Rust Drop implementation are
+                // rejected before they can be represented here.
                 let element = match ty.kind() {
                     ty::Adt(_, params) => params.type_at(0),
                     _ => return Err("owned Vec iteration element".into()),
@@ -2427,11 +2458,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let n = x.hir_id.local_id.as_u32();
                 let len = self.unique_local(format!("baOwnedLen{n}"));
                 let owned = self.unique_local(format!("baOwned{n}"));
+                let reverse = self.unique_local(format!("baOwnedReverse{n}"));
+                let reverse_end = self.unique_local(format!("baOwnedReverseEnd{n}"));
                 setup.push(format!("let {len}: u64 = {source}.len()"));
+                setup.push(format!("let {reverse}: u64 = 0"));
+                setup.push(format!(
+                    "while {reverse} < {source}.len() / 2 {}",
+                    block(&[
+                        format!("let {reverse_end}: u64 = {source}.len() - 1 - {reverse}"),
+                        format!("{source}.swap({reverse}, {reverse_end})"),
+                        format!("{reverse} += 1"),
+                    ])
+                ));
                 steps.insert(
                     0,
                     format!(
-                        "let {owned}: {} = match (try {source}.remove(0)) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}",
+                        "let {owned}: {} = match (try {source}.pop()).ok() {{ .Some(v) => v, .None => {{ assert false }} }}",
                         self.ty(element)?
                     ),
                 );
