@@ -4502,6 +4502,25 @@ fn result_type_parts(ty: &str) -> Option<(&str, &str)> {
     Some((ok.trim(), err[1..].trim()))
 }
 
+fn control_flow_type_parts(ty: &str) -> Option<(&str, &str)> {
+    let inner = ty
+        .strip_prefix("Ext_std__ops__ControlFlow<")?
+        .strip_suffix('>')?;
+    let mut depth = 0usize;
+    let mut split = None;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 && split.is_none() => split = Some(index),
+            _ => {}
+        }
+    }
+    let index = split?;
+    let (break_ty, continue_ty) = inner.split_at(index);
+    Some((break_ty.trim(), continue_ty[1..].trim()))
+}
+
 // The pinned rustc Iterator::try_fold default is exactly a loop over next:
 // the callback error stops iteration before another next, while the final
 // output wraps the residual accumulator in the Try type.  Emit that loop for
@@ -4574,15 +4593,19 @@ fn synthesized_iterator_try_fold<'tcx>(
         trait_substitutions,
         implementor,
     );
-    let (success, option_result) = if let Some((success, _)) = result_type_parts(&result) {
-        (success, false)
+    let (success, try_shape) = if let Some((success, _)) = result_type_parts(&result) {
+        (success, 0)
     } else if let Some(output) = result
         .strip_prefix("Option<")
         .and_then(|inner| inner.strip_suffix('>'))
     {
         // rustc's pinned Try implementation for Option<T> branches None to
         // early None and reconstructs the final value as Some(output).
-        (output, true)
+        (output, 1)
+    } else if let Some((_, continue_ty)) = control_flow_type_parts(&result) {
+        // ControlFlow::branch keeps the break payload in the outer Break and
+        // from_output reconstructs Continue(output) in the pinned impl.
+        (continue_ty, 2)
     } else {
         return None;
     };
@@ -4606,18 +4629,22 @@ fn synthesized_iterator_try_fold<'tcx>(
     let acc_mode = callback_inputs[0].0;
     let item_mode = callback_inputs[1].0;
     let step_call = format!("move {}(mut arg0)", step.name);
-    let (continue_variant, break_match, final_wrap) = if option_result {
-        (
+    let (continue_variant, break_match, final_wrap) = match try_shape {
+        1 => (
             "Some",
             format!(".None => return {result}.None"),
             format!("{result}.Some(baAcc)"),
-        )
-    } else {
-        (
+        ),
+        2 => (
+            "Continue",
+            format!(".Break(baError) => return {result}.Break {{ field0: baError }}"),
+            format!("{result}.Continue {{ field0: baAcc }}"),
+        ),
+        _ => (
             "Ok",
             format!(".Err(baError) => return {result}.Err(baError)"),
             format!("{result}.Ok(baAcc)"),
-        )
+        ),
     };
     Some(format!(
         "fn {}({}) -> {} {{

@@ -24,7 +24,7 @@ def installed():
 
 SOURCE = r'''
 #![feature(try_trait_v2)]
-use std::ops::Try;
+use std::ops::{ControlFlow, Try};
 
 pub struct E(pub u32);
 pub struct Acc(pub u32);
@@ -99,6 +99,20 @@ pub fn option_error() -> (u32, Option<u32>, u32) { try_option(Stream::new(1, 10)
 pub fn option_ok() -> (u32, Option<u32>, u32) { try_option(Stream::new(4, 5)) }
 pub fn option_acc_error() -> (u32, Option<u32>) { try_option_acc(Stream::new(1, 10)) }
 pub fn option_acc_ok() -> (u32, Option<u32>) { try_option_acc(Stream::new(4, 5)) }
+pub fn try_cf<I: Iterator<Item = u32>>(mut it: I) -> (u32, Option<u32>, u32) {
+    let mut calls = 0u32;
+    let r = it.try_fold(0u32, |acc, x| {
+        calls += 1;
+        if x == 3 { ControlFlow::Break(acc) } else { ControlFlow::Continue(acc.wrapping_add(x)) }
+    });
+    let first = match r {
+        ControlFlow::Continue(v) => v,
+        ControlFlow::Break(v) => v,
+    };
+    (first, it.next(), calls)
+}
+pub fn cf_break() -> (u32, Option<u32>, u32) { try_cf(Stream::new(1, 10)) }
+pub fn cf_ok() -> (u32, Option<u32>, u32) { try_cf(Stream::new(4, 5)) }
 pub fn acc_error() -> (u32, Option<u32>) { try_acc(Stream::new(1, 10)) }
 pub fn acc_ok() -> (u32, Option<u32>) { try_acc(Stream::new(1, 3)) }
 pub fn stream_error() -> (u32, Option<u32>, u32) { try_sum(Stream::new(1, 10)) }
@@ -129,6 +143,10 @@ fn main() {
     println!("{:?}", option_acc_ok());
     println!("{:?}", try_option_acc(Stream::new(1, 10)));
     println!("{:?}", try_option_acc(Stream::new(4, 5)));
+    println!("{:?}", cf_break());
+    println!("{:?}", cf_ok());
+    println!("{:?}", try_cf(Stream::new(1, 10)));
+    println!("{:?}", try_cf(Stream::new(4, 5)));
 }
 '''
 
@@ -152,6 +170,10 @@ EXPECTED_ORACLE = [
     "(9, None)",
     "(99, Some(4))",
     "(9, None)",
+    "(3, Some(4), 3)",
+    "(9, None, 2)",
+    "(3, Some(4), 3)",
+    "(9, None, 2)",
 ]
 
 
@@ -199,6 +221,9 @@ class TypedIteratorTryFold(unittest.TestCase):
                 "option_ok",
                 "option_acc_error",
                 "option_acc_ok",
+                "try_cf",
+                "cf_break",
+                "cf_ok",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
             self.assertEqual(
@@ -232,6 +257,10 @@ test "try_fold receiver reuse after error" {
     assert option_acc_ok() == (9, .None)
     assert try_option_acc<Stream>(move Stream_new(1, 10)) == (99, .Some(4))
     assert try_option_acc<Stream>(move Stream_new(4, 5)) == (9, .None)
+    assert cf_break() == (3, .Some(4), 3)
+    assert cf_ok() == (9, .None, 2)
+    assert try_cf<Stream>(move Stream_new(1, 10)) == (3, .Some(4), 3)
+    assert try_cf<Stream>(move Stream_new(4, 5)) == (9, .None, 2)
 }
 ''')
 
