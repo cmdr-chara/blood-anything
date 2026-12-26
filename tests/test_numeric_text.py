@@ -23,6 +23,36 @@ class NumericText(unittest.TestCase):
             for command in ("check", "test"):
                 subprocess.run(["blood", command], cwd=port, check=True)
 
+    def test_shortest_exponent(self):
+        self.translate(r"""
+pub fn sci(x: f64) -> String { format!("{x:e}") }
+pub fn upper(x: f64) -> String { format!("[{x:E}]") }
+pub fn probe(bits: u64) -> u64 {
+    let x = f64::from_bits(bits);
+    let mut result = 0u64;
+    for b in sci(x).bytes() {
+        result = result.wrapping_mul(257).wrapping_add(b as u64);
+    }
+    result
+}
+pub fn precision(x: f64) -> String { format!("{x:.3e}") }
+pub fn other(x: f32) -> String { format!("{x:e}") }
+pub fn integer(x: u32) -> String { format!("{x:e}") }
+""", """
+test "nearest shortest rust exponent with halfway cases" {
+    assert sci(1000000000000000.25) == "1.0000000000000003e15"
+    assert sci(-1000000000000000.75) == "-1.0000000000000008e15"
+    assert sci(f64.from_bits(4499096027743125504)) == "5.960464477539063e-8"
+    assert sci(f64.from_bits(1)) == "5e-324"
+    assert sci(f64.from_bits(9218868437227405311)) == "1.7976931348623157e308"
+    assert sci(f64.from_bits(9223372036854775808)) == "-0e0" && sci(0.0) == "0e0"
+    assert sci(f64.from_bits(9218868437227405312)) == "inf"
+    assert sci(f64.from_bits(18442240474082181120)) == "-inf"
+    assert sci(f64.from_bits(18444492273895866368)) == "NaN"
+    assert upper(0.0125) == "[1.25E-2]"
+}
+""", ["precision", "other", "integer"])
+
     def test_find_and_contains_sets(self):
         self.translate(r"""
 pub fn first(s: &str, set: &[char]) -> usize { str::find(s, set).unwrap_or(99) }

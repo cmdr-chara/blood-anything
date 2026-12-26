@@ -34,6 +34,8 @@ pub enum FmtCtor {
     Octal,
     LowerHex,
     UpperHex,
+    LowerExp,
+    UpperExp,
 }
 
 pub enum FmtToken {
@@ -2401,7 +2403,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 }
                                 return;
                             }
-                            if path.contains("fmt::rt::Argument") {
+                            if self.tcx.crate_name(id.krate).as_str() == "core"
+                                && path.contains("fmt::rt::Argument")
+                            {
                                 let name = self.tcx.item_name(id);
                                 let ctor = match name.as_str() {
                                     "new_display" => FmtCtor::Display,
@@ -2411,6 +2415,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                     "new_octal" => FmtCtor::Octal,
                                     "new_lower_hex" => FmtCtor::LowerHex,
                                     "new_upper_hex" => FmtCtor::UpperHex,
+                                    "new_lower_exp" => FmtCtor::LowerExp,
+                                    "new_upper_exp" => FmtCtor::UpperExp,
                                     _ => {
                                         self.bad = true;
                                         return;
@@ -2615,6 +2621,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         bound: &[(ty::Ty<'tcx>, String, &'tcx Expr<'tcx>)],
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
+        if matches!(ctor, FmtCtor::LowerExp | FmtCtor::UpperExp) {
+            if spec.is_some() || !matches!(ty.kind(), ty::Float(ty::FloatTy::F64)) {
+                return Err("fmt exponential type or spec".into());
+            }
+            self.helper("baFmtExp");
+            let upper = ctor == FmtCtor::UpperExp;
+            lines.push(format!("baFmtExp(mut {buf}, {value}, {upper})"));
+            return Ok(());
+        }
         let radix = match ctor {
             FmtCtor::Binary => Some((2, false)),
             FmtCtor::Octal => Some((8, false)),

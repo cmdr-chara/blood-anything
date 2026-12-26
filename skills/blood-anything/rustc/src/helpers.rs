@@ -139,6 +139,61 @@ const SPLIT_ONCE: &str = "fn baSplitOnce(s: str, by: str) -> Option<(str, str)> 
 }";
 
 // Accumulate below zero so the minimum value needs no special case.
+// Blood's Ryu chooses the even shortest decimal at a tie. Rust chooses
+// the one farther from zero. For x = odd * 2^e, x / 10^scale is exactly
+// a half-integer iff e = scale - 1 and any denominator 5^scale divides
+// odd. Powers of five are 1 mod 4, so odd mod 4 tells which side is even.
+const FMT_EXP: &str = r#"fn baFmtExp(mut out: str, x: f64, upper: bool) {
+    if x.is_nan() { out.push("NaN"); return }
+    let bits = x.to_bits()
+    if (bits >> 63) != 0 { out.push("-") }
+    if x.is_infinite() { out.push("inf"); return }
+    let marker: str = if upper { "E" } else { "e" }
+    if x == 0.0 { out.push("0"); out.push(marker); out.push("0"); return }
+
+    let shortest: str = ""
+    std.text.push_f64_shortest_compact(mut shortest, x.abs())
+    let digits: u64 = 0
+    let scale: i64 = 0
+    let fraction = false
+    let at: u64 = 0
+    while at < shortest.len() {
+        let c = std.text.scalar_at(shortest, at)
+        at += 1
+        if c == 101 {
+            let exponent: Option<i64> = try std.num.parse_i64(shortest[at..])
+            scale += match exponent { .Some(n) => n, .None => { assert false } }
+            break
+        }
+        if c == 46 {
+            fraction = true
+        } else {
+            digits = digits * 10 + (c - 48).to_u64()
+            if fraction { scale -= 1 }
+        }
+    }
+    while digits % 10 == 0 { digits /= 10; scale += 1 }
+    let exp = ((bits >> 52) & 2047).to_i64()
+    let significand = bits & 0x000fffffffffffffu64
+    if exp != 0 { significand |= 1u64 << 52 }
+    let zeros = significand.trailing_zeros()
+    let odd = significand >> zeros
+    let binary = (if exp == 0 { 1i64 } else { exp }) - 1075 + zeros.to_i64()
+    // At a power of two the narrower lower interval can force Ryu to
+    // choose the odd upper candidate already.
+    if binary == scale - 1 && odd % 4 == 1 && digits % 2 == 0 {
+        let fives = scale
+        while fives > 0 && odd % 5 == 0 { odd /= 5; fives -= 1 }
+        if fives <= 0 { digits += 1 }
+    }
+    let mantissa: str = ""
+    std.text.push_u64(mut mantissa, digits)
+    out.push(mantissa[0..1])
+    if mantissa.len() > 1 { out.push("."); out.push(mantissa[1..]) }
+    out.push(marker)
+    std.text.push_i64(mut out, scale + mantissa.len().to_i64() - 1)
+}"#;
+
 // Blood 0.0.19 canonicalizes -NaN to positive NaN. Rust preserves the sign.
 const PARSE_F32: &str = "fn baParseF32(s: str) -> Option<f32> {
     let x = (try std.num.parse_f32(s)).ok()?
@@ -719,6 +774,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baSplitBy" => &[CHAR_WIDTH, SPLIT_BY],
         "baParseSigned" => &[PARSE_SIGNED],
         "baParseF64" => &[PARSE_F64],
+        "baFmtExp" => &[FMT_EXP],
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
         "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
