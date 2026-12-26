@@ -176,6 +176,30 @@ impl BaTrait_serde_de_DeserializeSeed<u64> for WitnessLength {
 @derive(Copy)
 pub struct WitnessProbe { }
 impl BaTrait_serde_de_Visitor<u64> for WitnessProbe {
+    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<u64, Error> {
+        match (try value__de__MapDeserializer_next_key_seed<u64, WitnessLength>(mut d, WitnessLength { })) {
+            .Ok(key) => match key {
+                .Some(k) => match (try value__de__MapDeserializer_next_value_seed<u64, WitnessLength>(mut d, WitnessLength { })) {
+                    .Ok(v) => std.Result<u64, Error>.Ok(k + v),
+                    .Err(e) => std.Result<u64, Error>.Err(e.value)
+                },
+                .None => std.Result<u64, Error>.Ok(0)
+            },
+            .Err(e) => std.Result<u64, Error>.Err(e.value)
+        }
+    }
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut d: MapRefDeserializer) -> std.Result<u64, Error> {
+        match (try value__de__MapRefDeserializer__de__next_key_seed<u64, WitnessLength>(mut d, WitnessLength { })) {
+            .Ok(key) => match key {
+                .Some(k) => match (try value__de__MapRefDeserializer__de__next_value_seed<u64, WitnessLength>(mut d, WitnessLength { })) {
+                    .Ok(v) => std.Result<u64, Error>.Ok(k + v),
+                    .Err(e) => std.Result<u64, Error>.Err(e.value)
+                },
+                .None => std.Result<u64, Error>.Ok(0)
+            },
+            .Err(e) => std.Result<u64, Error>.Err(e.value)
+        }
+    }
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
     fn visit_i64_error__Error(move arg0: Self, move arg1: i64) -> std.Result<u64, Error> { std.Result<u64, Error>.Ok(0) }
@@ -297,7 +321,72 @@ fn borrowed_serialization() {
     }
 }
 
+fn map_visitors() {
+    struct First;
+    impl<'de> Visitor<'de> for First {
+        type Value = u64;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a string map")
+        }
+        fn visit_map<A: de::MapAccess<'de>>(self, mut map: A) -> Result<u64, A::Error> {
+            match map.next_key_seed(Length)? {
+                Some(key) => Ok(key + map.next_value_seed(Length)?),
+                None => Ok(0),
+            }
+        }
+    }
+
+    let prefix = "map__Map_alloc__string__String__value__Value__";
+    for (case, entries) in [vec![], vec![("α", "é")], vec![("a", "x"), ("b", "y")], vec![("k", "refuse")]].into_iter().enumerate() {
+        let mut map = serde_json::Map::new();
+        let mut setup = format!("    let m = {prefix}new()\n");
+        for (key, value) in entries {
+            map.insert(key.to_owned(), json!(value));
+            setup.push_str(&format!("    let _ = {prefix}insert(mut m, {key:?}, Value.String {{ field0: {value:?} }})\n"));
+        }
+        for (access, arg) in [("", "move m"), ("__de_", "m")] {
+            macro_rules! check {
+                ($method:ident, $blood:expr $(, $arg:expr)*) => {{
+                    let result = if access.is_empty() {
+                        map.clone().$method($($arg,)* First)
+                    } else {
+                        (&map).$method($($arg,)* First)
+                    };
+                    let name = stringify!($method);
+                    let call = format!("(try {access}{prefix}{name}<u64, WitnessProbe>({arg}, {}WitnessProbe {{ }}))", $blood);
+                    println!("    {{\n{setup}");
+                    match result {
+                        Ok(n) => println!("    assert {call}.ok() == Option<u64>.Some({n})"),
+                        Err(e) => println!("    assert match {call} {{ .Ok(_) => false, .Err(e) => witness_message(e) == {:?} }}", e.to_string()),
+                    }
+                    println!("    }}");
+                }};
+            }
+            println!("test \"map visitor {access}{case}\" {{");
+            check!(deserialize_any, "");
+            if map.len() == 1 && map.contains_key("α") {
+                macro_rules! forwards {
+                    ($($method:ident),*) => { $(check!($method, "");)* };
+                }
+                forwards!(deserialize_bool, deserialize_i8, deserialize_i16, deserialize_i32,
+                    deserialize_i64, deserialize_i128, deserialize_u8, deserialize_u16,
+                    deserialize_u32, deserialize_u64, deserialize_u128, deserialize_f32,
+                    deserialize_f64, deserialize_char, deserialize_str, deserialize_string,
+                    deserialize_bytes, deserialize_byte_buf, deserialize_option, deserialize_unit,
+                    deserialize_seq, deserialize_map, deserialize_identifier);
+                check!(deserialize_unit_struct, "\"X\", ", "X");
+                check!(deserialize_newtype_struct, "\"X\", ", "X");
+                check!(deserialize_tuple, "1, ", 1);
+                check!(deserialize_tuple_struct, "\"X\", 1, ", "X", 1);
+                check!(deserialize_struct, "\"X\", [\"α\"], ", "X", &["α"]);
+            }
+            println!("}}");
+        }
+    }
+}
+
 fn seeded_maps() {
+    map_visitors();
     struct Pairs;
     impl<'de> Visitor<'de> for Pairs {
         type Value = Vec<(u64, u64)>;

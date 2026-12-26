@@ -1285,7 +1285,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{name} {{ field0: {item} }}"))
     }
 
-    fn function_value(&mut self, arg: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
+    pub(super) fn function_value(&mut self, arg: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
         let mut value = arg;
         while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
             value = inner;
@@ -1774,7 +1774,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         operation.owner == owner
                             && matches!(
                                 self.tcx.item_name(operation.method).as_str(),
-                                "all" | "any"
+                                "all" | "any" | "find"
                             )
                     })
                 {

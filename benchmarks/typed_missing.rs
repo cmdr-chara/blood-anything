@@ -1427,6 +1427,27 @@ fn print_itertools_trait_operation_tests() {
 
 pub fn itertools() {
     print_itertools_trait_operation_tests();
+    use itertools::Itertools as _;
+    let values = [(1i32, 20i32), (3, 40)];
+    for (start, wanted) in [(0, 1), (0, 3), (0, 5), (1, 1), (2, 3)] {
+        let mut calls = 0;
+        let result = values.into_iter().skip(start).find_or_first(|item| {
+            calls += 1;
+            item.0 == wanted
+        });
+        let expected = match result {
+            Some(pair) => format!("Option<(i32, i32)>.Some({pair:?})"),
+            None => "Option<(i32, i32)>.None".into(),
+        };
+        println!(r#"test "find_or_first from {start} looking for {wanted}" {{
+    let calls = 0u64
+    let result = find_or_first<(i32, i32), TuplePairIter>(
+        TuplePairIter {{ values: {values:?}, at: {start} }},
+        {{ (item: (i32, i32)) -> bool => calls += 1; item.0 == {wanted} }})
+    assert result == {expected}
+    assert calls == {calls}
+}}"#);
+    }
     use crate::typed_external::merge_original::{MergeLte, OrderingOrBool};
     println!("test \"missing merge lte ordering\" {{");
     for (case, (left, right)) in [(-3i32, -3i32), (-4, 7), (9, -2), (i32::MIN, i32::MAX)].into_iter().enumerate() {

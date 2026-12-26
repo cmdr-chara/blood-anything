@@ -1,4 +1,5 @@
 mod cells;
+mod formatting;
 
 use super::*;
 use crate::LangItem;
@@ -29,6 +30,17 @@ enum MirShape<'tcx> {
         variant: rustc_abi::VariantIdx,
         fields: Vec<MirValue<'tcx>>,
     },
+    FormatArgument(Box<MirValue<'tcx>>),
+    FormatTemplate(Vec<u8>),
+    FormattedText,
+    LocalTail(Key<'tcx>),
+    // A concrete value behind a trait object coercion. The erased text and
+    // type describe the concrete implementor, while `object` retains the
+    // dispatch contract selected by the final unsize adjustment.
+    DynConcrete {
+        object: Ty<'tcx>,
+        implementor: Ty<'tcx>,
+    },
 }
 
 struct MirInline<'a, 'b, 'tcx> {
@@ -54,6 +66,9 @@ struct MirInline<'a, 'b, 'tcx> {
     >,
     machine: bool,
     has_bounds_check: bool,
+    // Specialized proof mode for fmt-like trait methods: admit only straight-line
+    // evaluation that ends in one infallible Formatter::write_str tail call.
+    fmt_tail: bool,
 }
 
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
@@ -225,6 +240,45 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .map_err(|_| format!("mir unreadable string {ty}"))?;
             let text = std::str::from_utf8(bytes).map_err(|_| "mir invalid UTF-8")?;
             return Ok(self.value(super::string_literal(text)?, ty));
+        }
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && let ty::Array(element, count) = inner.kind()
+            && *element == self.tcx().types.u8
+            && let Some(len) = count.try_to_target_usize(self.tcx())
+        {
+            let (alloc_id, offset) = match value {
+                mir::ConstValue::Scalar(scalar) => {
+                    let (provenance, offset) = scalar
+                        .to_pointer(&self.tcx())
+                        .into_pointer_or_addr()
+                        .map_err(|_| format!("mir byte array scalar {ty}"))?
+                        .prov_and_relative_offset();
+                    (provenance.alloc_id(), offset)
+                }
+                other => return Err(format!("mir indirect byte array {ty}: {other:?}")),
+            };
+            let GlobalAlloc::Memory(memory) = self.tcx().global_alloc(alloc_id) else {
+                return Err(format!("mir shared byte array {ty}"));
+            };
+            let bytes = memory
+                .inner()
+                .get_bytes_strip_provenance(
+                    &self.tcx(),
+                    alloc_range(offset, Size::from_bytes(len)),
+                )
+                .map_err(|_| format!("mir unreadable byte array {ty}"))?;
+            let text = format!(
+                "[{}]",
+                bytes.iter()
+                    .map(|byte| format!("{byte}u8"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return Ok(MirValue {
+                text,
+                ty,
+                shape: MirShape::FormatTemplate(bytes.to_vec()),
+            });
         }
         if let Some(width) = self.lower.scalar_width(ty) {
             let bits = value
@@ -612,6 +666,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         })
                     }
                     MirShape::EnumVariant(_) => Err("mir enum payload projection".into()),
+                    MirShape::LocalTail(_)
+                    | MirShape::FormatArgument(_)
+                    | MirShape::FormatTemplate(_)
+                    | MirShape::FormattedText => Err("mir format projection".into()),
+                    MirShape::DynConcrete { .. } => Err("mir trait object projection".into()),
                     MirShape::Plain => {
 
                         let access = match value.ty.kind() {
@@ -721,13 +780,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         shape: value.shape,
                     });
                 }
-                // Keep the Rust reference type so later dereferences remove
-                // exactly one layer, even across nested dependency calls.
+                // Keep exactly one Rust reference layer for later dereferences,
+                // but retain the concrete referent recovered at the call-site
+                // coercion. The formal object type would otherwise erase the
+                // implementation whose MIR value is actually being inlined.
                 if !self.machine {
-                    return Ok(MirValue {
-                        ty: dest_ty,
-                        ..value
-                    });
+                    let ty = if matches!(value.shape, MirShape::DynConcrete { .. }) {
+                        Ty::new_imm_ref(self.tcx(), self.tcx().lifetimes.re_erased, value.ty)
+                    } else {
+                        dest_ty
+                    };
+                    return Ok(MirValue { ty, ..value });
                 }
                 Ok(value)
             }
@@ -1247,6 +1310,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             closures: Default::default(),
             machine: false,
             has_bounds_check: false,
+            fmt_tail: false,
         };
         let env = HashMap::from([(mir::Local::from_usize(2), scalar)]);
         let test = nested.eval_block(mir::BasicBlock::ZERO, env, &mut 64, &mut HashSet::new())?;
@@ -1279,6 +1343,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     let ty = self.local_ty(dest.local);
                     let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
                     if ty.needs_drop(self.tcx(), typing_env)
+                        && !(dest.local == mir::RETURN_PLACE
+                            && env.values().any(|v| matches!(v.shape, MirShape::FormattedText))
+                            && self.lower.program.types.cloneable_data(ty))
                         && !(self.boxed_slice(ty).is_some()
                             && matches!(rvalue, mir::Rvalue::Use(mir::Operand::Copy(_), _)))
                     {
@@ -1290,6 +1357,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 mir::StatementKind::Nop | mir::StatementKind::FakeRead(_) => (),
                 _ => return Err("mir statement".into()),
             }
+        }
+        if self.fmt_tail
+            && !matches!(
+                data.terminator().kind,
+                mir::TerminatorKind::Goto { .. }
+                    | mir::TerminatorKind::Call { .. }
+                    | mir::TerminatorKind::Return
+            )
+        {
+            path.remove(&start);
+            return Err("fmt effectful control flow".into());
         }
         match &data.terminator().kind {
             mir::TerminatorKind::Goto { target } => {
@@ -1354,6 +1432,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     return Err("mir indirect call".into());
                 };
                 let nested_args = nested_args.skip_binder();
+                if self.fmt_tail {
+                    let mut inputs = Vec::new();
+                    for operand in args.iter() {
+                        inputs.push(self.eval_operand(&operand.node, &env)?);
+                    }
+                    if self.is_formatter_write_str(id)
+                        && inputs.len() == 2
+                        && destination.local == mir::Local::ZERO
+                        && destination.projection.is_empty()
+                        && target.is_some_and(|next| self.tail_returns(self.body, next))
+                    {
+                        let mut write = inputs[1].clone();
+                        write.shape = MirShape::FormattedText;
+                        path.remove(&start);
+                        return Ok(write);
+                    }
+                    path.remove(&start);
+                    return Err("fmt write or effect".into());
+                }
                 if let [source, pattern] = args.as_ref()
                     && self.place_ty_of(&source.node).peel_refs().is_str()
                     && self.tcx().crate_name(id.krate).as_str() == "core"
@@ -1389,9 +1486,78 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 for operand in args.iter() {
                     inputs.push(self.eval_operand(&operand.node, &env)?);
                 }
+                // Once formatting has produced an owned String, use the
+                // actual translated local consumer. Only a direct tail call
+                // can carry an effectful expression through the inliner.
+                let tail = destination.local == mir::RETURN_PLACE
+                    && destination.projection.is_empty()
+                    && target.is_some_and(|next| self.tail_returns(self.body, next));
+                if let [input] = inputs.as_slice()
+                    && matches!(input.shape, MirShape::FormattedText)
+                    && input.ty.ty_adt_def().is_some_and(|def| {
+                        self.tcx().is_lang_item(def.did(), LangItem::String)
+                    })
+                    && id.is_local()
+                    && tail
+                    && let key = Key::original(id)
+                    && let Some(function) = self.lower.program.functions.get(&key)
+                    && function.generics.is_empty()
+                    && function.output_constructor.is_none()
+                    && self.tcx().fn_sig(id).skip_binder().safety().is_safe()
+                    && function.params.len() == 1
+                    && function.owned.contains(&0)
+                    && function.error.is_none()
+                    && function.todo.is_none()
+                {
+                    path.remove(&start);
+                    return Ok(MirValue {
+                        text: format!("{}(move {})", function.name, input.text),
+                        ty: self.local_ty(destination.local),
+                        shape: MirShape::LocalTail(key),
+                    });
+                }
                 let mut checked_call = false;
-                let mut result = if target.is_none() {
+                let mut result = if inputs.len() == 1
+                    && matches!(inputs[0].shape, MirShape::FormattedText)
+                    && self.tcx().item_name(id).as_str() == "to_string"
+                    && self.tcx().trait_of_assoc(id).is_some_and(|owner| {
+                        matches!(
+                            self.tcx().def_path_str(owner).as_str(),
+                            "alloc::string::ToString" | "std::string::ToString"
+                        )
+                    })
+                {
+                    // FormattedText is already the exact output of the receiver's
+                    // Display implementation, so the standard ToString conversion
+                    // is an identity on the materialized UTF-8 text.
+                    MirValue {
+                        text: inputs[0].text.clone(),
+                        ty: self.local_ty(destination.local),
+                        shape: MirShape::FormattedText,
+                    }
+                } else if target.is_none() {
                     return Err("mir diverging dependency call".into());
+                } else if self.tcx().crate_name(id.krate).as_str() == "core"
+                    && self.tcx().def_path_str(id).contains("fmt::rt::Argument")
+                    && self.tcx().item_name(id).as_str() == "new_display"
+                    && inputs.len() == 1
+                {
+                    let input = inputs[0].clone();
+                    MirValue {
+                        text: input.text.clone(),
+                        ty: self.local_ty(destination.local),
+                        shape: MirShape::FormatArgument(Box::new(input)),
+                    }
+                } else if self.tcx().crate_name(id.krate).as_str() == "core"
+                    && self.tcx().def_path_str(id).contains("fmt::Arguments")
+                    && self.tcx().item_name(id).as_str() == "new"
+                    && inputs.len() == 2
+                {
+                    self.mir_format_arguments(
+                        &inputs[0],
+                        &inputs[1],
+                        destination.local.as_usize(),
+                    )?
                 } else if self.tcx().intrinsic(id).is_some() {
                     if self
                         .tcx()
@@ -1463,7 +1629,10 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     )?
                 } else {
                     let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
-                    if resolved.is_local()
+                    // A resolved Fn* method can be a closure. Its signature
+                    // lives in the closure args and is invalid for fn_sig.
+                    if !matches!(self.tcx().def_kind(resolved),
+                        hir::def::DefKind::Fn | hir::def::DefKind::AssocFn | hir::def::DefKind::Ctor(..))
                         || !self.tcx().is_mir_available(resolved)
                         || self.tcx().intrinsic(resolved).is_some()
                         || self
@@ -1486,6 +1655,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         closures: std::cell::RefCell::new(HashMap::new()),
                         machine: false,
                         has_bounds_check: false,
+                        fmt_tail: false,
                     };
                     let mut nested_env = HashMap::new();
                     for (index, input) in inputs.into_iter().enumerate() {
@@ -1499,6 +1669,13 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         &mut nested_gas,
                         &mut nested_path,
                     )?;
+                    if matches!(value.shape, MirShape::LocalTail(_)) {
+                        if !tail {
+                            return Err("mir non-tail local consumer".into());
+                        }
+                        path.remove(&start);
+                        return Ok(value);
+                    }
                     checked_call = nested.has_bounds_check;
                     value
                 };
@@ -2367,6 +2544,7 @@ else "
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: true,
             has_bounds_check: false,
+            fmt_tail: false,
         };
         nested.eval_machine_seeded(env, declarations, None)
     }
@@ -2763,6 +2941,8 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
         }
         let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
         if resolved.is_local()
+            || !matches!(self.tcx().def_kind(resolved),
+                hir::def::DefKind::Fn | hir::def::DefKind::AssocFn | hir::def::DefKind::Ctor(..))
             || !self.tcx().is_mir_available(resolved)
             || self
                 .tcx()
@@ -2787,6 +2967,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
+            fmt_tail: false,
         };
         let mut nested_env = HashMap::new();
         for (index, input) in inputs.iter().enumerate() {
@@ -2812,6 +2993,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
+            fmt_tail: false,
         };
         nested.machine = true;
         let text = nested.eval_machine(inputs)?;
@@ -2857,6 +3039,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 closures: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
                 has_bounds_check: false,
+                fmt_tail: false,
             };
             (1..=body.arg_count)
                 .map(|index| probe.instantiate_ty(body.local_decls[mir::Local::from_usize(index)].ty))
@@ -2884,6 +3067,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 closures: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
                 has_bounds_check: false,
+                fmt_tail: false,
             };
             probe.instantiate_ty(body.return_ty())
         };
@@ -2915,6 +3099,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: true,
             has_bounds_check: false,
+            fmt_tail: false,
         };
         machine
             .aliases
@@ -2967,10 +3152,78 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.len() != self.tcx.generics_of(id).count() {
             return Ok(None);
         }
-        let input_types: Vec<_> = hir_args
+        let recovered_inputs: Vec<(Ty<'tcx>, Option<(Ty<'tcx>, Ty<'tcx>)>)> = hir_args
             .iter()
-            .map(|arg| self.check.expr_ty_adjusted(arg))
+            .map(|arg| {
+                let adjusted = self.check.expr_ty_adjusted(arg);
+                let unadjusted = self.check.expr_ty(arg);
+                // A concrete value coerced to a trait object still carries its
+                // concrete implementation. Accept only the simple coercion
+                // chain whose final step is an unsize: builtin dereferences
+                // and shared borrows do not run user code. The concrete type
+                // is kept for the erased value, while the object type is
+                // retained in the MIR shape so formatting cannot confuse it
+                // with a direct Display implementation of the implementor.
+                if let ty::Ref(_, object, hir::Mutability::Not) = adjusted.kind()
+                    && matches!(object.kind(), ty::Dynamic(..))
+                {
+                    let chain = self.check.expr_adjustments(arg);
+                    let implementor = chain
+                        .iter()
+                        .rposition(|adjustment| {
+                            matches!(
+                                adjustment.kind,
+                                Adjust::Pointer(
+                                    rustc_middle::ty::adjustment::PointerCoercion::Unsize
+                                )
+                            )
+                        })
+                        .filter(|&position| {
+                            position + 1 == chain.len()
+                                && chain[..position].iter().all(|adjustment| {
+                                    matches!(
+                                        adjustment.kind,
+                                        Adjust::Deref(DerefAdjustKind::Builtin)
+                                            | Adjust::Borrow(_)
+                                    )
+                                })
+                        })
+                        .and_then(|position| {
+                            let before = if position == 0 {
+                                unadjusted
+                            } else {
+                                self.check.instantiate(chain[position - 1].target)
+                            };
+                            match before.kind() {
+                                ty::Ref(_, implementor, hir::Mutability::Not) => Some(*implementor),
+                                _ => None,
+                            }
+                        })
+                        .filter(|implementor| {
+                            let peeled = implementor.peel_refs();
+                            peeled.is_str()
+                                || peeled.is_bool()
+                                || peeled.is_char()
+                                || matches!(
+                                    peeled.kind(),
+                                    ty::Uint(kind) if !matches!(kind, ty::UintTy::U128)
+                                )
+                                || matches!(
+                                    peeled.kind(),
+                                    ty::Int(kind) if !matches!(kind, ty::IntTy::I128)
+                                )
+                                || matches!(peeled.kind(), ty::Adt(def, _)
+                                    if self.tcx.is_lang_item(def.did(), LangItem::String))
+                        });
+                    if let Some(implementor) = implementor {
+                        return (implementor, Some((*object, implementor)));
+                    }
+                    return (adjusted, None);
+                }
+                (adjusted, None)
+            })
             .collect();
+        let input_types: Vec<_> = recovered_inputs.iter().map(|(input, _)| *input).collect();
         if input_types.iter().any(|input| match input.kind() {
             ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
             _ if input.has_escaping_bound_vars() => true,
@@ -2997,7 +3250,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 MirValue {
                     text: name,
                     ty: input_ty,
-                    shape: MirShape::Plain,
+                    shape: recovered_inputs[index]
+                        .1
+                        .map(|(object, implementor)| MirShape::DynConcrete {
+                            object,
+                            implementor,
+                        })
+                        .unwrap_or(MirShape::Plain),
                 },
             );
         }
@@ -3010,6 +3269,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
+            fmt_tail: false,
         };
         let mut gas = 220;
         let mut path = HashSet::new();
@@ -3031,6 +3291,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         closures: std::cell::RefCell::new(HashMap::new()),
                         machine: true,
                         has_bounds_check: false,
+                        fmt_tail: false,
                     };
                     match machine.eval_machine(inputs) {
                         Ok(text) => {
@@ -3065,6 +3326,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 lines.push(format!("let {name}: {} = {value}", self.ty(input_ty)?));
             }
+        }
+        if let MirShape::LocalTail(target) = result.shape {
+            self.calls.push(crate::program::Call {
+                target,
+                handles_error: false,
+                origins: vec![None],
+            });
         }
         lines.push(result.text);
         if crate::types::result_parts(self.tcx, self.check.expr_ty(e)).is_some() {

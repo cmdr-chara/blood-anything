@@ -377,6 +377,44 @@ test "update the same owner" {
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "loan.db"],
                        cwd=self.port, check=True)
 
+    def test_forwarded_loan_updates_before_early_exit(self):
+        todos = self.translate(r"""
+pub struct Buffer { values: Vec<i32> }
+impl Buffer {
+    pub fn add(&mut self, n: i32) -> &mut Self {
+        self.values.push(n);
+        self
+    }
+    pub fn forward(&mut self, n: i32) -> &mut Self { self.add(n + 1) }
+    pub fn twice(&mut self, n: i32) -> &mut Self { self.forward(n) }
+    pub fn flush(&mut self) -> Result<(), i32> {
+        self.values.push(17);
+        Err(-1)
+    }
+    pub fn run(&mut self, n: i32) -> Result<(), i32> {
+        self.twice(n).flush()?;
+        self.values.push(99);
+        Ok(())
+    }
+    pub fn other<'a>(&'a mut self, y: &'a mut Self) -> &'a mut Self { y }
+    pub fn wrong<'a>(&'a mut self, y: &'a mut Self) -> &'a mut Self { self.other(y) }
+}
+""")
+        for method in ("add", "forward", "twice", "flush", "run"):
+            self.assertIsNone(todos["Buffer_" + method], todos)
+        self.assertTrue(todos["Buffer_wrong"], todos)
+        (self.port / "forward_test.blood").write_text("""namespace baport
+test "forward the same receiver and retain writes before an error" {
+    let b = Buffer { values: [] }
+    let copy = Buffer_twice(mut b, 2)
+    assert copy[0].values[0] == 3 && b.values[0] == 3
+    assert (try Buffer_run(mut b, 4)).ok().is_none()
+    assert b.values.len() == 3u64 && b.values[1] == 5 && b.values[2] == 17
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "forward.db"],
+                       cwd=self.port, check=True)
+
     def test_nested_partial_field_borrows(self):
         source = r"""
 use std::rc::Rc;

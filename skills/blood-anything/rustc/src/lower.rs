@@ -7319,10 +7319,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
             cursor = inner;
         }
-        let E::Path(ref path) = cursor.kind else {
+        let source = if let E::MethodCall(..) = cursor.kind {
+            let (callee, receiver) = self.loan_source(cursor).ok_or("mutable loan callee")?;
+            if !matches!(callee.kind, crate::program::LoanProjectionKind::Whole(_))
+                || callee.payload != loan.payload
+            {
+                return Err("mutable loan forward source".into());
+            }
+            receiver
+        } else {
+            cursor
+        };
+        let E::Path(ref path) = source.kind else {
             return Err("mutable loan whole source".into());
         };
-        let Res::Local(local) = self.check.qpath_res(path, cursor.hir_id) else {
+        let Res::Local(local) = self.check.qpath_res(path, source.hir_id) else {
             return Err("mutable loan whole source".into());
         };
         let body = self.tcx.hir_body_owned_by(self.id.expect_local());
@@ -7334,6 +7345,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         if local != root {
             return Err("mutable loan whole source".into());
+        }
+        if source.hir_id != cursor.hir_id {
+            // The call updates the same place and already returns its copy.
+            self.loan_claimed = true;
+            let result = self.expr(cursor)?;
+            if std::mem::take(&mut self.loan_claimed) {
+                return Err("unclaimed forwarded loan".into());
+            }
+            return Ok(Some(result));
         }
         let owner = self
             .bindings

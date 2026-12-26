@@ -120,6 +120,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             // index without cloning the underlying Rust value.
             machine: false,
             has_bounds_check: false,
+            fmt_tail: false,
         };
         let rendered = machine.lower.ty(payload)?;
         let zero = machine.machine_zero(payload)?;

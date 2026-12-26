@@ -579,6 +579,64 @@ fn split_fields(namespace: &str, packet: bool) -> String {
     tests
 }
 
+fn writer_forwarding() -> String {
+    use pz_network::{buffer::NetWriter, raknet::Writer};
+    use pz_network::packets::{NetPacket, connection::AccessDeniedPacket};
+    let mut tests = String::from("namespace ba_pz_network\n");
+    for (case, (flag, text, bits)) in [
+        (false, "", 0u32),
+        (true, "α界", 0x80000000),
+        (false, "a🦀b", 0xffc12345),
+        (true, "rust", u32::MAX),
+    ].into_iter().enumerate() {
+        writeln!(tests, "test \"writer forwarding {case}\" {{").unwrap();
+        let mut writer = Writer::new();
+        let mut net = NetWriter::new();
+        writeln!(tests, "    let writer = raknet__codec__Writer_new()").unwrap();
+        writeln!(tests, "    let net = buffer__NetWriter_new()").unwrap();
+        // Compare both the snapshot returned to the caller and the mutated receiver.
+        macro_rules! check {
+            ($owner:ident, $ret:expr, $call:expr) => {{
+                let bytes = $ret.buf.clone();
+                let name = stringify!($owner);
+                let len = bytes.len();
+                writeln!(tests, "    {{
+        let returned = {}
+        let expected: [u8; {len}] = {bytes:?}
+        assert returned.len() == 1u64
+        assert returned[0].buf.len() == {len}u64
+        assert {name}.buf.len() == {len}u64
+        for i in 0u64..{len}u64 {{
+            assert returned[0].buf[i] == expected[i]
+            assert {name}.buf[i] == expected[i]
+        }}
+    }}", $call).unwrap();
+            }};
+        }
+        check!(net, net.put_bool(flag), format!("buffer__NetWriter_put_bool(mut net, {flag})"));
+        check!(net, net.put_utf(text), format!("buffer__NetWriter_put_utf(mut net, {text:?})"));
+        AccessDeniedPacket { reason: text.into() }.write(&mut net);
+        writeln!(tests, "    packets__connection__AccessDeniedPacket_write(AccessDeniedPacket {{ reason: {text:?} }}, mut net)
+    let packet: [u8; {len}] = {bytes:?}
+    assert net.buf.len() == {len}u64
+    for j in 0u64..{len}u64 {{ assert net.buf[j] == packet[j] }}",
+            len = net.buf.len(), bytes = net.buf).unwrap();
+        let short = bits as u16;
+        let triad = bits & 0xffffff;
+        let long = (u64::from(bits) << 32) | u64::from(!bits);
+        check!(writer, writer.bool(flag), format!("raknet__codec__Writer_bool(mut writer, {flag})"));
+        check!(writer, writer.u16_be(short), format!("raknet__codec__Writer_u16_be(mut writer, {short}u16)"));
+        check!(writer, writer.u16_le(short), format!("raknet__codec__Writer_u16_le(mut writer, {short}u16)"));
+        check!(writer, writer.u24_le(triad), format!("raknet__codec__Writer_u24_le(mut writer, {triad}u32)"));
+        check!(writer, writer.u32_be(bits), format!("raknet__codec__Writer_u32_be(mut writer, {bits}u32)"));
+        check!(writer, writer.u64_be(long), format!("raknet__codec__Writer_u64_be(mut writer, {long}u64)"));
+        check!(writer, writer.f32_be(f32::from_bits(bits)), format!("raknet__codec__Writer_f32_be(mut writer, f32.from_bits({bits}u32))"));
+        check!(writer, writer.magic(), "raknet__codec__Writer_magic(mut writer)");
+        writeln!(tests, "}}").unwrap();
+    }
+    tests
+}
+
 fn float_packets() -> String {
     use pz_network::buffer::{NetReader, NetWriter};
     let mut tests = String::from("namespace ba_pz_network\n");
@@ -1632,6 +1690,7 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("scans_test.blood"), script_scans())?;
     std::fs::write(output.join("sprite_test.blood"), sprite_model())?;
     std::fs::write(output.join("floats_test.blood"), float_packets())?;
+    std::fs::write(output.join("writers_test.blood"), writer_forwarding())?;
     for (namespace, packet) in [("ba_pz_network", true), ("ba_pz_core", false)] {
         std::fs::write(output.join(format!("{namespace}_split_test.blood")), split_fields(namespace, packet))?;
     }

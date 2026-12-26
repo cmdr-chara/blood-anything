@@ -90,6 +90,8 @@ test "coverage map visitor unit through deserialize" {
 @derive(Copy)
 pub struct CowProbeVisitor { }
 impl BaTrait_serde_de_Visitor<u64> for CowProbeVisitor {
+    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<u64, Error> {.Ok(value__de__MapDeserializer_size_hint(d).unwrap_or(0))}
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut d: MapRefDeserializer) -> std.Result<u64, Error> {.Ok(value__de__MapRefDeserializer__de__size_hint(d).unwrap_or(0))}
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> {
         std.Result<u64, Error>.Ok(1000 + arg1.len())
     }

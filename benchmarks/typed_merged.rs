@@ -405,6 +405,8 @@ fn merged_tag(move r: std.Result<i64, MergedError>) -> i64 { match r { .Ok(v) =>
     println!(
         "pub struct MergedVisitor {{ refuse: bool }}\nimpl BaTrait_serde_de_Visitor<i64> for MergedVisitor {{"
     );
+    println!("{}", r#"    fn visit_map_value__de__MapDeserializer(move arg0: Self, mut d: MapDeserializer) -> std.Result<i64, Error> {if arg0.refuse { .Err(make_error(move "visitor refused")) } else { .Ok(4) }}
+    fn visit_map_value__de__MapRefDeserializer____(move arg0: Self, mut d: MapRefDeserializer) -> std.Result<i64, Error> {if arg0.refuse { .Err(make_error(move "visitor refused")) } else { .Ok(4) }}"#);
     println!(
         "    fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<i64, Error> {{ .Ok(1) }}"
     );
