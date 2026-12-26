@@ -2983,60 +2983,95 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(None)
     }
 
-    // Conservative scan for predicates that are pure and total on every
-    // input: no calls of any kind, no mutation, no arithmetic that can
-    // overflow or trap, no panicking forms. Only literals, place reads,
-    // comparisons, boolean logic and struct/enum-less expressions pass, so
-    // the result cannot depend on how many times or in which order the
-    // predicate runs. This deliberately rejects benign arithmetic: it is a
-    // one-sided gate.
-    pub(super) fn pure_total_predicate(&mut self, arg: &'tcx Expr<'tcx>) -> bool {
-        fn scan(check: &ty::TypeckResults<'_>, e: &Expr<'_>, depth: u32) -> bool {
-            let scalar = |e: &Expr<'_>| {
-                let ty = check.expr_ty(e).peel_refs();
-                ty.is_bool() || ty.is_char() || ty.is_numeric() || ty.is_str()
-            };
-            if depth > 24 {
-                return false;
-            }
-            match e.kind {
-                E::Lit(_) | E::Path(_) => true,
-                E::Unary(op, inner) => {
-                    matches!(op, UnOp::Not | UnOp::Deref)
-                        && !check.is_method_call(e)
-                        && scan(check, inner, depth + 1)
-                }
-                E::Binary(op, left, right) => {
-                    matches!(
-                        op.node,
-                        hir::BinOpKind::Eq
-                            | hir::BinOpKind::Ne
-                            | hir::BinOpKind::Lt
-                            | hir::BinOpKind::Le
-                            | hir::BinOpKind::Gt
-                            | hir::BinOpKind::Ge
-                            | hir::BinOpKind::And
-                            | hir::BinOpKind::Or
-                    ) && scalar(left)
-                        && scalar(right)
-                        && scan(check, left, depth + 1)
-                        && scan(check, right, depth + 1)
-                }
-                E::Cast(inner, _) => scalar(inner) && scalar(e) && scan(check, inner, depth + 1),
-                E::Tup(parts) => parts.iter().all(|part| scan(check, part, depth + 1)),
-                E::If(cond, yes, no) => {
-                    scan(check, cond, depth + 1)
-                        && scan(check, yes, depth + 1)
-                        && no.is_some_and(|no| scan(check, no, depth + 1))
-                }
-                E::Block(block, _) => {
-                    block.stmts.is_empty()
-                        && block.expr.is_some_and(|inner| scan(check, inner, depth + 1))
-                }
-                E::DropTemps(inner) | E::Use(inner, _) => scan(check, inner, depth + 1),
-                _ => false,
-            }
+    // Conservative scan for an expression that is pure and total on every
+    // input: no mutation, no arithmetic that can overflow or trap, no
+    // panicking forms and no calls except rustc-resolved scalar classifier
+    // methods. The result cannot depend on how many times or in which order
+    // the expression runs. This deliberately rejects benign arithmetic: it
+    // is a one-sided gate.
+    fn pure_total_expr(
+        tcx: TyCtxt<'tcx>,
+        check: &ty::TypeckResults<'tcx>,
+        e: &Expr<'tcx>,
+        depth: u32,
+    ) -> bool {
+        let scalar = |e: &Expr<'tcx>| {
+            let ty = check.expr_ty(e).peel_refs();
+            ty.is_bool() || ty.is_char() || ty.is_numeric() || ty.is_str()
+        };
+        if depth > 24 {
+            return false;
         }
+        let scan = |inner: &Expr<'tcx>| Self::pure_total_expr(tcx, check, inner, depth + 1);
+        match e.kind {
+            E::Lit(_) | E::Path(_) => true,
+            E::MethodCall(segment, receiver, [], _) => {
+                let classifies_char = matches!(
+                    segment.ident.as_str(),
+                    "is_alphabetic"
+                        | "is_alphanumeric"
+                        | "is_ascii"
+                        | "is_ascii_alphabetic"
+                        | "is_ascii_alphanumeric"
+                        | "is_ascii_control"
+                        | "is_ascii_digit"
+                        | "is_ascii_graphic"
+                        | "is_ascii_hexdigit"
+                        | "is_ascii_lowercase"
+                        | "is_ascii_punctuation"
+                        | "is_ascii_uppercase"
+                        | "is_ascii_whitespace"
+                        | "is_control"
+                        | "is_lowercase"
+                        | "is_numeric"
+                        | "is_uppercase"
+                        | "is_whitespace"
+                );
+                classifies_char
+                    && check.expr_ty(receiver).peel_refs().is_char()
+                    && check
+                        .type_dependent_def_id(e.hir_id)
+                        .is_some_and(|id| {
+                            tcx.crate_name(id.krate).as_str() == "core"
+                                && tcx.trait_of_assoc(id).is_none()
+                        })
+                    && scan(receiver)
+            }
+            E::Unary(op, inner) => {
+                matches!(op, UnOp::Not | UnOp::Deref)
+                    && !check.is_method_call(e)
+                    && scan(inner)
+            }
+            E::Binary(op, left, right) => {
+                matches!(
+                    op.node,
+                    hir::BinOpKind::Eq
+                        | hir::BinOpKind::Ne
+                        | hir::BinOpKind::Lt
+                        | hir::BinOpKind::Le
+                        | hir::BinOpKind::Gt
+                        | hir::BinOpKind::Ge
+                        | hir::BinOpKind::And
+                        | hir::BinOpKind::Or
+                ) && scalar(left)
+                    && scalar(right)
+                    && scan(left)
+                    && scan(right)
+            }
+            E::Cast(inner, _) => scalar(inner) && scalar(e) && scan(inner),
+            E::Tup(parts) => parts.iter().all(|part| scan(part)),
+            E::If(cond, yes, no) => {
+                scan(cond) && scan(yes) && no.is_some_and(|no| scan(no))
+            }
+            E::Block(block, _) => {
+                block.stmts.is_empty() && block.expr.is_some_and(|inner| scan(inner))
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => scan(inner),
+            _ => false,
+        }
+    }
+
+    pub(super) fn pure_total_predicate(&mut self, arg: &'tcx Expr<'tcx>) -> bool {
         let callback_expr = match arg.kind {
             E::Path(ref path)
                 if let Res::Local(path_key) = self.check.qpath_res(path, arg.hir_id)
@@ -3050,7 +3085,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return false;
         };
         let body = self.tcx.hir_body(closure.body);
-        scan(&self.check, body.value, 0)
+        Self::pure_total_expr(self.tcx, &self.check, body.value, 0)
     }
 
     // Between a hash container and an order-free terminal only per-item pure
@@ -3613,8 +3648,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let before_args =
             matches!(name, "fold" | "rposition" | "nth") || self.captures_by_value(args);
         // Hash container iteration is only exact when the consuming terminal
-        // cannot depend on iteration order. The rule number is checked inside
-        // the hash iteration emission against the iterated types.
+        // cannot depend on iteration order (or when a manual loop was proved
+        // order-free before reaching this pipeline). The rule number is
+        // checked inside the hash iteration emission against the iterated types.
         let out = self.check.expr_ty(e);
         let hash_rule = match name {
             "collect" if self.program.types.hash_set(out) => 5,
@@ -4212,6 +4248,105 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         setup.extend(captures);
         setup.extend([format!("for {binder} in {source} {}", block(&steps)), acc]);
         Ok(block(&setup))
+    }
+
+    fn sole_expr<'a>(mut e: &'a Expr<'tcx>) -> Option<&'a Expr<'tcx>> {
+        loop {
+            match e.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => e = inner,
+                E::Block(block, _) => {
+                    if block.stmts.is_empty() {
+                        e = block.expr?;
+                    } else if block.expr.is_none() && block.stmts.len() == 1 {
+                        e = match block.stmts[0].kind {
+                            StmtKind::Expr(inner) | StmtKind::Semi(inner) => inner,
+                            _ => return None,
+                        };
+                    } else {
+                        return None;
+                    }
+                }
+                _ => return Some(e),
+            }
+        }
+    }
+
+    fn single_pattern_binding(pat: &Pat<'tcx>) -> Option<hir::HirId> {
+        match pat.kind {
+            PatKind::Binding(_, key, _, None) => Some(key),
+            PatKind::Ref(inner, _, _) => Self::single_pattern_binding(inner),
+            _ => None,
+        }
+    }
+
+    // A validation loop over unique keys is order-independent when its only
+    // action is `if total_pure_condition { return constant_value }`. Every
+    // offending item yields the same value, no item is consumed or mutated,
+    // and the pure condition has no order-dependent effects. The admitted
+    // constant value is deliberately narrow: data construction only, with no
+    // arithmetic, indexing or calls other than enum/struct constructors.
+    fn order_free_validation_loop(
+        &mut self,
+        pat: &Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+    ) -> bool {
+        fn value_is_order_free(
+            check: &ty::TypeckResults<'_>,
+            item: hir::HirId,
+            e: &Expr<'_>,
+            depth: u32,
+        ) -> bool {
+            if depth > 24 {
+                return false;
+            }
+            let scan = |inner: &Expr<'_>| value_is_order_free(check, item, inner, depth + 1);
+            match e.kind {
+                E::Lit(_) => true,
+                E::Path(ref path) => !matches!(
+                    check.qpath_res(path, e.hir_id),
+                    Res::Local(id) if id == item
+                ),
+                E::Call(fun, args) => {
+                    let constructor = matches!(
+                        fun.kind,
+                        E::Path(ref path)
+                            if matches!(
+                                check.qpath_res(path, fun.hir_id),
+                                Res::Def(hir::def::DefKind::Ctor(..), _)
+                            )
+                    );
+                    constructor && args.iter().all(|arg| scan(arg))
+                }
+                E::Struct(_, fields, hir::StructTailExpr::None) => {
+                    fields.iter().all(|field| scan(field.expr))
+                }
+                E::Tup(parts) | E::Array(parts) => parts.iter().all(|part| scan(part)),
+                E::Block(block, _) => {
+                    block.stmts.is_empty() && block.expr.is_some_and(|inner| scan(inner))
+                }
+                E::DropTemps(inner) | E::Use(inner, _) => scan(inner),
+                _ => false,
+            }
+        }
+        let Some(item) = Self::single_pattern_binding(pat) else {
+            return false;
+        };
+        let Some(body) = Self::sole_expr(body) else {
+            return false;
+        };
+        let E::If(cond, then, None) = body.kind else {
+            return false;
+        };
+        if !Self::pure_total_expr(self.tcx, &self.check, cond, 0) {
+            return false;
+        }
+        let Some(then) = Self::sole_expr(then) else {
+            return false;
+        };
+        let E::Ret(Some(value)) = then.kind else {
+            return false;
+        };
+        value_is_order_free(&self.check, item, value, 0)
     }
 
     pub(super) fn for_loop(
@@ -5175,7 +5310,10 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 return Ok(block(&setup));
             }
         }
+        let validation = self.order_free_validation_loop(field.pat, some.body);
+        self.hash_reduce = if validation { 6 } else { 0 };
         let pipelined = self.pipeline(source, false, &mut setup, &mut steps, &mut item);
+        self.hash_reduce = 0;
         let (source, _) = match pipelined {
             Ok(pipelined) => pipelined,
             Err(error) => {
