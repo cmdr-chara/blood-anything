@@ -71,6 +71,18 @@ pub fn tracked_generic<T>(_value: T) -> &'static Location<'static> {
 pub fn direct_generic() -> &'static Location<'static> {
     tracked_generic(7u8)
 }
+
+pub struct Probe;
+
+impl Probe {
+    #[track_caller]
+    pub fn associated() -> &'static Location<'static> { Location::caller() }
+
+    pub fn direct_assoc() -> &'static Location<'static> { Self::associated() }
+
+    #[track_caller]
+    pub fn outer_assoc() -> &'static Location<'static> { Self::associated() }
+}
 '''
 
 ORACLE_MAIN = r'''
@@ -86,6 +98,7 @@ fn main() {
     print_location("nested_macro", nested_macro());
     print_location("unicode", unicode_column());
     print_location("direct_generic", direct_generic());
+    print_location("assoc_direct", Probe::direct_assoc());
 }
 '''
 
@@ -150,6 +163,9 @@ class TypedLocation(unittest.TestCase):
                 "unicode_column",
                 "tracked_generic",
                 "direct_generic",
+                "Probe_associated",
+                "Probe_direct_assoc",
+                "Probe_outer_assoc",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             instances = {item["name"]: item for item in report["instances"]}
@@ -190,6 +206,7 @@ class TypedLocation(unittest.TestCase):
                 ("nested_macro", "nested_macro()"),
                 ("unicode", "unicode_column()"),
                 ("direct_generic", "direct_generic()"),
+                ("assoc_direct", "Probe_direct_assoc()"),
             ]:
                 file, line_no, column = values[label]
                 literal = blood_string(file)
@@ -212,6 +229,10 @@ class TypedLocation(unittest.TestCase):
                 '    assert file(generic) == "explicit.rs"',
                 '    assert line(generic) == 123u32',
                 '    assert column(generic) == 45u32',
+                '    let associated = Probe_outer_assoc(marker)',
+                '    assert file(associated) == "explicit.rs"',
+                '    assert line(associated) == 123u32',
+                '    assert column(associated) == 45u32',
             ])
             (port / "behavior.blood").write_text(
                 "namespace baport\n\n"
