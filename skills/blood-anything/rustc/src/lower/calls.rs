@@ -7372,8 +7372,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let ty::Adt(_, params) = ty.kind()
         {
             let element = params.type_at(0);
-            if !self.plain_copy_data(element) || self.program.types.borrowed(element) {
-                return Err("vector edit requires owned plain data".into());
+            if self.program.types.borrowed(element)
+                || !(self.plain_copy_data(element) || self.program.types.cloneable_data(element))
+            {
+                return Err("vector edit requires owned data".into());
             }
             let mut lines = Vec::new();
             let recv = self.vector_edit_place(receiver, &mut lines)?;
@@ -7381,7 +7383,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             for arg in args {
                 let var = self.unique_local(format!("baArg{}", arg.hir_id.local_id.as_u32()));
                 let ty = self.ty(self.check.expr_ty_adjusted(arg))?;
-                lines.push(format!("let {var}: {ty} = {}", self.expr(arg)?));
+                lines.push(format!("let {var}: {ty} = {}", self.value(arg)?));
                 values.push(var);
             }
             // Blood reports invalid indices through NotFound. Rust panics.
