@@ -9343,7 +9343,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.crate_name(id.krate).as_str() == "core"
         {
             let output = self.check.expr_ty(e);
-            let representable = |t: Ty<'tcx>| {
+            let movable = |t: Ty<'tcx>| {
+                self.program.types.cloneable_data(t)
+                    || (!self.program.types.borrowed(t) && self.ty(t).is_ok())
+            };
+            let droppable = |t: Ty<'tcx>| {
                 self.program.types.cloneable_data(t) || t.is_primitive() || t.is_str()
             };
             let inner = match ty.kind() {
@@ -9353,10 +9357,31 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some((ok_out, err_out)) = result_parts(tcx, output) else {
                 return Err("ok_or output".into());
             };
-            if !representable(inner)
-                || !representable(ok_out)
-                || (!representable(err_out)
-                    && !self.option_io_error(err_out, arg, name == "ok_or_else"))
+            // The Ok payload is moved into the result (or absent on None), so
+            // it does not need a cloneable snapshot. A lazy error is likewise
+            // constructed only when it is returned. An eager ok_or error is
+            // evaluated even in the Some arm, where dropping it must stay
+            // unobservable; keep that case restricted to inert data.
+            let lazy_independent = name == "ok_or_else"
+                && match self.check.expr_ty(arg).kind() {
+                    ty::FnDef(..) => true,
+                    ty::Closure(closure, _) if closure.is_local() => tcx
+                        .closure_captures(closure.expect_local())
+                        .iter()
+                        .all(|capture| {
+                            capture.is_by_ref()
+                                || self.program.types.cloneable_data(capture.place.ty())
+                        }),
+                    _ => false,
+                };
+            let error_ok = if lazy_independent {
+                movable(err_out)
+            } else {
+                droppable(err_out)
+            };
+            if !movable(inner)
+                || !movable(ok_out)
+                || (!error_ok && !self.option_io_error(err_out, arg, name == "ok_or_else"))
             {
                 return Err("non-cloneable or borrowed ok_or".into());
             }
