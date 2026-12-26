@@ -1,11 +1,14 @@
 //! Project lengths, presence flags or scalar fields of an otherwise hidden field.
 //! Each RefCell carries its own borrow outcome in the host view.
 use super::{DefId, E, Symbol, Types, getter_tail, ident, local_path};
+use hir::{PatKind, def::{DefKind, Res}};
+use rustc_ast::LitKind;
 use rustc_middle::ty;
 use rustc_span::sym;
 
 #[derive(Clone, Copy)]
 pub(super) enum Projection {
+    Tag,
     Length,
     BorrowedLength,
     Presence,
@@ -18,12 +21,20 @@ pub struct FieldSummary {
     name: Symbol,
     pub(super) projection: Projection,
     inverted: bool,
+    variants: Vec<usize>,
 }
 
 impl FieldSummary {
     pub fn render(&self, input: &str) -> String {
         let field = format!("{input}.{}", ident(self.name));
         let value = match self.projection {
+            Projection::Tag => {
+                let tests = self.variants.iter()
+                    .map(|index| format!("{field} == {index}u64"))
+                    .collect::<Vec<_>>()
+                    .join(" || ");
+                return format!("{{\n    {tests}\n}}");
+            }
             Projection::Length => field,
             projection => {
                 let result = match projection {
@@ -61,6 +72,58 @@ impl<'tcx> Types<'tcx> {
         let (binding, tail) = getter_tail(body)?;
         let tcx = self.tcx;
         let check = tcx.typeck_body(body.id());
+        if let E::Match(input, [yes, no], hir::MatchSource::Normal) = tail.kind {
+            // Only test the declaration-order index. A binding, guard or
+            // payload pattern could observe data omitted from the view.
+            if yes.guard.is_some() || no.guard.is_some()
+                || !matches!(no.pat.kind, PatKind::Wild)
+                || !matches!(yes.body.kind, E::Lit(lit) if matches!(lit.node, LitKind::Bool(true)))
+                || !matches!(no.body.kind, E::Lit(lit) if matches!(lit.node, LitKind::Bool(false)))
+                || !check.expr_adjustments(input).is_empty()
+            {
+                return None;
+            }
+            let E::Field(base, name) = input.kind else { return None };
+            let ty::Ref(_, owner, hir::Mutability::Not) = *check.expr_ty(base).kind() else {
+                return None;
+            };
+            let def = owner.ty_adt_def()?;
+            if !def.is_struct() || !local_path(base, binding) || check.expr_ty_adjusted(base) != owner {
+                return None;
+            }
+            let field = def.non_enum_variant().fields[check.field_index(input.hir_id)].did;
+            let ty = check.expr_ty(input);
+            let ty::Adt(kind, args) = *ty.kind() else { return None };
+            if !kind.is_enum() || !args.is_empty()
+                || tcx.type_of(field).instantiate_identity().skip_normalization() != ty
+            {
+                return None;
+            }
+            let patterns = match yes.pat.kind {
+                PatKind::Or(parts) => parts,
+                _ => std::slice::from_ref(yes.pat),
+            };
+            let mut variants = Vec::new();
+            for pat in patterns {
+                let resolution = match pat.kind {
+                    PatKind::TupleStruct(ref path, fields, _)
+                        if fields.iter().all(|p| matches!(p.kind, PatKind::Wild)) =>
+                            check.qpath_res(path, pat.hir_id),
+                    PatKind::Expr(expr) => {
+                        let hir::PatExprKind::Path(ref path) = expr.kind else { return None };
+                        check.qpath_res(path, expr.hir_id)
+                    }
+                    _ => return None,
+                };
+                let Res::Def(DefKind::Ctor(..), ctor) = resolution else { return None };
+                let variant = tcx.parent(ctor);
+                variants.push(kind.variants().iter().position(|v| v.def_id == variant)?);
+            }
+            return Some(FieldSummary {
+                owner: def.did(), field, name: name.name, projection: Projection::Tag,
+                inverted: false, variants,
+            });
+        }
         let (receiver, member, inverted) = match tail.kind {
             E::Field(guard, name)
                 if check.expr_ty(tail).is_primitive()
@@ -174,6 +237,7 @@ impl<'tcx> Types<'tcx> {
             name: name.name,
             projection,
             inverted,
+            variants: Vec::new(),
         })
     }
 }

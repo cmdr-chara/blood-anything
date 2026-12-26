@@ -1761,14 +1761,33 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let Some(actual) = instantiation
                     .get(index as usize)
                     .and_then(|arg| arg.as_type())
-                    .filter(|actual| !actual.has_non_region_param() && !actual.is_primitive())
                 else {
                     continue;
                 };
+                let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
                 let local = actual
                     .peel_refs()
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
+                if self.tcx.lang_items().iterator_trait() == Some(owner)
+                    && function.operations.iter().any(|operation| {
+                        operation.owner == owner
+                            && matches!(
+                                self.tcx.item_name(operation.method).as_str(),
+                                "all" | "any"
+                            )
+                    })
+                {
+                    let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                    if super::traits::iterator_try_fold_overridden(
+                        self.tcx, env, owner, actual,
+                    ) {
+                        return Err("iterator try_fold witness".into());
+                    }
+                }
+                if !concrete_external {
+                    continue;
+                }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
                     // Both String and &str map to Blood str. Only accept the
                     // exact standard target: a different Into destination may
@@ -3913,7 +3932,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Ok(format!("{option}.Some({value})"));
                 }
             }
-            let name = self.constructor_ty(self.check.expr_ty(e))?;
+            let name = self.constructor_name(e)?;
             let mut fields = Vec::new();
             let signature = tcx.fn_sig(id).instantiate_identity().skip_binder();
             for (i, arg) in args.iter().enumerate() {
@@ -8305,6 +8324,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.is_empty() && self.text_conversion(id, receiver, self.check.expr_ty(e)) {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
+        if args.is_empty()
+            && self
+                .program
+                .types
+                .standard_slice_iter_constructor(id, self.check.expr_ty(e))
+            && let Some(code) = self.slice_iter_snapshot(e, receiver)?
+        {
+            return Ok(code);
+        }
+        if args.is_empty()
+            && name == "enumerate"
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Iterator))
+            && self
+                .program
+                .types
+                .enumerate_slice_iter_element(self.check.expr_ty(e))
+                .is_some()
+        {
+            let output = self.ty(self.check.expr_ty(e))?;
+            let iter = self.expr(receiver)?;
+            return Ok(format!("{output} {{ iter: {iter}, count: 0u64 }}"));
+        }
         if let Some(tr) = dynamic(ty) {
             return self.dispatch(tr, id, &all, false);
         }
@@ -8392,12 +8435,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
         }) {
-            let local_impl = self
-                .resolved(id, self.check.node_args(e.hir_id))
-                .0
-                .is_local();
-            if !local_impl {
-                return self.reduce(e, receiver, name, args);
+            let (iterator_target, iterator_types) =
+                self.resolved(id, self.check.node_args(e.hir_id));
+            if !iterator_target.is_local() {
+                let reduced = self.reduce(e, receiver, name, args);
+                if reduced.is_ok() {
+                    return reduced;
+                }
+                if let Ok(Some(code)) =
+                    self.external_mir_call(iterator_target, iterator_types, e, &all)
+                {
+                    return Ok(code);
+                }
+                if let Ok(Some(code)) =
+                    self.external_mir_mut_call(iterator_target, iterator_types, e, &all)
+                {
+                    return Ok(code);
+                }
+                return reduced;
             }
         }
         if name == "into"
@@ -10438,10 +10493,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     );
                 }
             }
-            if !target.is_local()
-                && let Some(code) = self.external_mir_call(target, types, e, &all)?
-            {
-                return Ok(code);
+            if !target.is_local() {
+                if let Some(code) = self.external_mir_call(target, types, e, &all)? {
+                    return Ok(code);
+                }
+                if let Some(code) = self.external_mir_mut_call(target, types, e, &all)? {
+                    return Ok(code);
+                }
             }
             return Err(format!("method {}", tcx.def_path_str(id)));
         }

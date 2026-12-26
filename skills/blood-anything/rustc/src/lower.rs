@@ -652,6 +652,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         crate::types::shared_slice_through_refs(args.type_at(param.index as usize))
     }
 
+    fn constructor_name(&self, expr: &Expr<'tcx>) -> Code {
+        let function = &self.program.functions[&self.key];
+        if function.output_constructor == Some(expr.hir_id) {
+            return Ok(function.output.clone());
+        }
+        self.constructor_ty(self.check.expr_ty(expr))
+    }
+
     fn constructor_ty(&self, ty: Ty<'tcx>) -> Code {
         let function = &self.program.functions[&self.key];
         if function.snapshot_borrows && self.program.types.shared_borrowed_output(ty) {
@@ -3312,6 +3320,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             error_value: false,
             constant: false,
             projection: Some((assoc, alias.args)),
+            method_types: Vec::new(),
             concrete_witness: false,
         });
         let parameter = type_param_name(param.name, param.index);
@@ -5047,6 +5056,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 error_value: false,
                 constant: false,
                 projection: None,
+                method_types: Vec::new(),
                 concrete_witness: false,
             });
             let name = crate::types::trait_name(self.tcx, owner);
@@ -7772,7 +7782,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         ));
                     }
                 }
-                let name = self.constructor_ty(self.check.expr_ty(e))?;
+                let name = self.constructor_name(e)?;
                 if self.tcx.def_kind(parent) == hir::def::DefKind::Variant {
                     Ok(format!("{name}.{}", ident(self.tcx.item_name(parent))))
                 } else {
@@ -8472,6 +8482,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
             && !crate::types::cow_byte_slice(self.tcx, ty.peel_refs())
+            && !self.program.types.shared_arc_slice(ty.peel_refs())
             && !self.boxed_vec_join_receiver(e)
         {
             return Err("overloaded slice dereference".into());
@@ -9758,12 +9769,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.value(fields[0].expr)
             }
             E::Struct(path, fields, hir::StructTailExpr::None) => {
-                let function = &self.program.functions[&self.key];
-                let mut name = if function.output_constructor == Some(e.hir_id) {
-                    function.output.clone()
-                } else {
-                    self.constructor_ty(ty)?
-                };
+                let mut name = self.constructor_name(e)?;
                 if let Res::Def(hir::def::DefKind::Variant, id) =
                     self.check.qpath_res(path, e.hir_id)
                 {

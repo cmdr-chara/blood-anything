@@ -20,7 +20,7 @@ use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind};
 use rustc_middle::ty::{self, Ty, TypeVisitableExt};
 use rustc_span::Symbol;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, BTreeMap, HashMap, HashSet};
 
 pub const RC_IDENTITY: &str = "BaOpaqueRcIdentity";
 
@@ -49,6 +49,8 @@ pub struct ExportedView {
     name: String,
     params: Vec<usize>,
     fields: BTreeMap<String, bool>,
+    #[serde(default)]
+    summaries: BTreeSet<String>,
 }
 
 impl View {
@@ -58,6 +60,7 @@ impl View {
             .then(|| ExportedView {
                 name: format!("{namespace}.{}", self.name),
                 params: self.params.clone(),
+                summaries: self.summaries.iter().map(|field| field.to_string()).collect(),
                 fields: self
                     .fields
                     .iter()
@@ -106,7 +109,7 @@ impl View {
             declaration: String::new(),
             fields,
             cells: HashMap::new(),
-            summaries: HashSet::new(),
+            summaries: view.summaries.iter().map(|name| Symbol::intern(name)).collect(),
         }
     }
 }
@@ -325,7 +328,7 @@ impl<'tcx> Types<'tcx> {
                     continue;
                 }
                 let ty = match requested.get(&field.did) {
-                    Some(Projection::Length) => "u64".to_owned(),
+                    Some(Projection::Length | Projection::Tag) => "u64".to_owned(),
                     Some(Projection::BorrowedLength) => "Option<u64>".to_owned(),
                     Some(Projection::Presence) => "Option<bool>".to_owned(),
                     Some(Projection::Member(child, _)) if has_direct_field => {

@@ -377,9 +377,18 @@ fn callable<'tcx>(
         .map(|ty| !ty.is_ref() && !types.is_copy(ty.peel_refs()))
         .collect();
     let callable_type = |ty: ty::Ty<'tcx>| {
-        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
-            && let ty::Alias(_, alias) = inner.kind()
+        // An owned iterator item uses the same projected type as the
+        // witness. Its calling convention above still consumes the item.
+        let inner = match ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+            _ => ty,
+        };
+        if let ty::Alias(_, alias) = inner.kind()
             && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && (ty.is_ref()
+                || tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
+                || (tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
+                    && tcx.item_name(def_id).as_str() == "Item"))
             && let ty::Param(owner) = alias.args.type_at(0).kind()
         {
             return Ok(projection_name(
@@ -1984,7 +1993,7 @@ impl<'tcx> Function<'tcx> {
             match param.kind {
                 ty::GenericParamDefKind::Type { .. } if key.args.is_some() => (),
                 ty::GenericParamDefKind::Type { .. }
-                    if invokes_param(tcx, body, param.index)
+                    if (invokes_param(tcx, body, param.index) || whole(param.index))
                         && !sig.output().walk().filter_map(|arg| arg.as_type()).any(
                             |ty| matches!(ty.kind(), ty::Param(part) if part.index == param.index),
                         )
@@ -3388,6 +3397,7 @@ impl<'tcx> Program<'tcx> {
             error_value: false,
             constant: false,
             projection: None,
+            method_types: Vec::new(),
             concrete_witness: false,
         };
         Some((operation, call))
@@ -3612,7 +3622,12 @@ impl<'tcx> Program<'tcx> {
         }
         // Imported callees already have final effects from their own crate.
         let mut queue = ids.to_vec();
-        queue.extend(callers.keys().filter(|target| !target.id.is_local()).copied());
+        queue.extend(
+            callers
+                .keys()
+                .filter(|target| !target.id.is_local())
+                .copied(),
+        );
         while let Some(target) = queue.pop() {
             for &(id, index) in callers.get(&target).into_iter().flatten() {
                 let callee = &self.functions[&target];
@@ -3740,7 +3755,38 @@ fn concrete_operation_type(
     replace_type_tokens(text, &replacements)
 }
 
-fn operation_input_parts(declaration: &str) -> Option<Vec<(&'static str, String)>> {
+fn split_type_list(inside: &str) -> Option<Vec<String>> {
+    if inside.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut parens = 0usize;
+    let mut brackets = 0usize;
+    let mut angles = 0usize;
+    for (index, c) in inside.char_indices() {
+        match c {
+            '(' => parens += 1,
+            ')' => parens = parens.checked_sub(1)?,
+            '[' => brackets += 1,
+            ']' => brackets = brackets.checked_sub(1)?,
+            '<' => angles += 1,
+            '>' => angles = angles.saturating_sub(1),
+            ',' if parens == 0 && brackets == 0 && angles == 0 => {
+                parts.push(inside[start..index].trim().to_owned());
+                start = index + 1;
+            }
+            _ => (),
+        }
+    }
+    if parens != 0 || brackets != 0 {
+        return None;
+    }
+    parts.push(inside[start..].trim().to_owned());
+    Some(parts)
+}
+
+fn operation_input_parts_named(declaration: &str) -> Option<Vec<(&'static str, String, String)>> {
     let start = declaration.find('(')? + 1;
     let mut depth = 1usize;
     let mut end = 0usize;
@@ -3760,24 +3806,315 @@ fn operation_input_parts(declaration: &str) -> Option<Vec<(&'static str, String)
     if end == 0 {
         return None;
     }
-    let inside = &declaration[start..end];
-    if inside.trim().is_empty() {
-        return Some(Vec::new());
-    }
-    inside
-        .split(", ")
+    split_type_list(&declaration[start..end])?
+        .iter()
         .map(|part| {
             let (name, ty) = part.split_once(':')?;
-            let mode = if name.trim_start().starts_with("mut ") {
-                "mut "
-            } else if name.trim_start().starts_with("move ") {
-                "move "
+            let name = name.trim();
+            let (mode, name) = if let Some(name) = name.strip_prefix("mut ") {
+                ("mut ", name.trim())
+            } else if let Some(name) = name.strip_prefix("move ") {
+                ("move ", name.trim())
             } else {
-                ""
+                ("", name)
             };
-            Some((mode, ty.trim().to_owned()))
+            Some((mode, name.to_owned(), ty.trim().to_owned()))
         })
         .collect()
+}
+
+fn operation_input_parts(declaration: &str) -> Option<Vec<(&'static str, String)>> {
+    Some(
+        operation_input_parts_named(declaration)?
+            .into_iter()
+            .map(|(mode, _, ty)| (mode, ty))
+            .collect(),
+    )
+}
+
+fn function_type_parts(ty: &str) -> Option<(Vec<(&'static str, String)>, String)> {
+    let ty = ty.trim();
+    if !ty.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut end = 0usize;
+    for (index, c) in ty.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => {
+                depth = depth.checked_sub(1)?;
+                if depth == 0 {
+                    end = index;
+                    break;
+                }
+            }
+            _ => (),
+        }
+    }
+    if end == 0 {
+        return None;
+    }
+    let result = ty[end + 1..].trim().strip_prefix("->")?.trim().to_owned();
+    let inputs = split_type_list(&ty[1..end])?
+        .into_iter()
+        .map(|part| {
+            let part = part.trim();
+            let (mode, ty) = if let Some(rest) = part.strip_prefix("mut ") {
+                ("mut ", rest.trim())
+            } else if let Some(rest) = part.strip_prefix("move ") {
+                ("move ", rest.trim())
+            } else {
+                ("", part)
+            };
+            (mode, ty.to_owned())
+        })
+        .collect();
+    Some((inputs, result))
+}
+
+fn copy_text_type(ty: &str) -> bool {
+    matches!(
+        ty.trim(),
+        "u8" | "u16"
+            | "u32"
+            | "u64"
+            | "i8"
+            | "i16"
+            | "i32"
+            | "i64"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "char"
+            | "str"
+    )
+}
+
+fn adapt_function_value(value: &str, operation_ty: &str, callee_ty: &str) -> Option<String> {
+    if operation_ty == callee_ty {
+        return Some(value.to_owned());
+    }
+    let (operation_inputs, operation_result) = function_type_parts(operation_ty)?;
+    let (callee_inputs, callee_result) = function_type_parts(callee_ty)?;
+    if operation_result != callee_result
+        || operation_inputs.len() != callee_inputs.len()
+        || operation_inputs
+            .iter()
+            .zip(&callee_inputs)
+            .any(|((_, operation_ty), (_, callee_ty))| operation_ty != callee_ty)
+    {
+        return None;
+    }
+    let mut parameters = Vec::new();
+    let mut arguments = Vec::new();
+    for (index, ((operation_mode, ty), (callee_mode, _))) in
+        operation_inputs.iter().zip(&callee_inputs).enumerate()
+    {
+        let name = format!("baAdapt{index}");
+        parameters.push(format!("{callee_mode}{name}: {ty}"));
+        if operation_mode == &"move " && callee_mode != &"move " && !copy_text_type(ty) {
+            return None;
+        }
+        arguments.push(format!("{operation_mode}{name}"));
+    }
+    Some(format!(
+        "{{ ({}) -> {} => {}({}) }}",
+        parameters.join(", "),
+        operation_result,
+        value,
+        arguments.join(", ")
+    ))
+}
+
+fn synthesized_iterator_reduction<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    operation: &Operation<'tcx>,
+    imp: DefId,
+    implementor: &str,
+    associated: &[DefId],
+    arguments: &[String],
+    trait_substitutions: &[(String, String)],
+) -> Option<String> {
+    let double_ended = tcx.crate_name(operation.owner.krate).as_str() == "core"
+        && tcx.item_name(operation.owner).as_str() == "DoubleEndedIterator";
+    let iterator = tcx.is_lang_item(operation.owner, crate::LangItem::Iterator);
+    if !iterator && !double_ended {
+        return None;
+    }
+    let method_name = tcx.item_name(operation.method).as_str().to_owned();
+    let folding = matches!(method_name.as_str(), "fold" | "rfold");
+    if !folding && !matches!(method_name.as_str(), "all" | "any") {
+        return None;
+    }
+    if (method_name.as_str() == "rfold") != double_ended
+        || (folding && method_name.as_str() == "fold" && !iterator)
+    {
+        return None;
+    }
+    let implemented = tcx.impl_item_implementor_ids(imp);
+    if implemented.contains_key(&operation.method) {
+        return None;
+    }
+    let step_name = if double_ended { "next_back" } else { "next" };
+    let mut items = tcx.associated_items(operation.owner).in_definition_order();
+    let step_method = items.find(|item| item.name().as_str() == step_name)?.def_id;
+    if matches!(method_name.as_str(), "all" | "any") {
+        let mut items = tcx.associated_items(operation.owner).in_definition_order();
+        if let Some(try_fold) = items.find(|item| item.name().as_str() == "try_fold")
+            && implemented.contains_key(&try_fold.def_id)
+        {
+            return None;
+        }
+    }
+    let step_impl = implemented.get(&step_method)?;
+    let step = program.functions.get(&Key::original(*step_impl))?;
+    if step.todo.is_some()
+        || !step.effects.needs.is_empty()
+        || !step.effects.fails.is_empty()
+        || step.params.len() != 1
+        || !step.effects.mutable.contains(&0)
+    {
+        return None;
+    }
+    let item_index = associated
+        .iter()
+        .position(|item| tcx.item_name(*item).as_str() == "Item")?;
+    let item_ty = &arguments[item_index];
+    if step.output != format!("Option<{item_ty}>") {
+        return None;
+    }
+    let inputs = operation_input_parts_named(&operation.declaration)?;
+    if inputs.len() != operation.arg_count || inputs.len() != if folding { 3 } else { 2 } {
+        return None;
+    }
+    let concrete_inputs: Vec<(&'static str, String, String)> = inputs
+        .iter()
+        .map(|(mode, name, ty)| {
+            (
+                *mode,
+                name.clone(),
+                concrete_operation_type(
+                    ty,
+                    tcx,
+                    associated,
+                    arguments,
+                    trait_substitutions,
+                    implementor,
+                ),
+            )
+        })
+        .collect();
+    let result = concrete_operation_type(
+        &operation.result,
+        tcx,
+        associated,
+        arguments,
+        trait_substitutions,
+        implementor,
+    );
+    let params = concrete_inputs
+        .iter()
+        .map(|(mode, name, ty)| format!("{mode}{name}: {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let callback_index = if folding { 2 } else { 1 };
+    let (callback_inputs, callback_result) =
+        function_type_parts(&concrete_inputs[callback_index].2)?;
+    let input_name = if folding { "baInput" } else { "arg0" };
+    let step_call = format!("move {}(mut {input_name})", step.name);
+    let mut lines = Vec::new();
+    if folding {
+        lines.push("let baInput = arg0".to_owned());
+        if callback_inputs.len() != 2 || callback_result != result {
+            return None;
+        }
+        let accumulator_ty = &concrete_inputs[1].2;
+        if *accumulator_ty != result {
+            return None;
+        }
+        lines.push(format!("let baAcc: {result} = arg1"));
+        let acc_mode = callback_inputs[0].0;
+        let item_mode = callback_inputs[1].0;
+        lines.push(format!(
+            "loop {{\n    match {step_call} {{\n        .Some(baItem) => {{ baAcc = arg2({acc_mode}baAcc, {item_mode}baItem) }},\n        .None => break\n    }}\n}}"
+        ));
+        lines.push("baAcc".into());
+    } else {
+        if callback_inputs.len() != 1 || callback_result != "bool" || result != "bool" {
+            return None;
+        }
+        let item_mode = callback_inputs[0].0;
+        let initial = if method_name.as_str() == "all" {
+            "true"
+        } else {
+            "false"
+        };
+        lines.push(format!("let baAcc: bool = {initial}"));
+        let call = format!("arg1({item_mode}baItem)");
+        let update = if method_name.as_str() == "all" {
+            format!("if !{call} {{ baAcc = false; break }}")
+        } else {
+            format!("if {call} {{ baAcc = true; break }}")
+        };
+        lines.push(format!(
+            "loop {{\n    match {step_call} {{\n        .Some(baItem) => {{ {update} }},\n        .None => break\n    }}\n}}"
+        ));
+        lines.push("baAcc".into());
+    }
+    Some(format!(
+        "fn {}({}) -> {} {{\n    {}\n}}",
+        operation.name,
+        params,
+        result,
+        lines.join("\n    ")
+    ))
+}
+
+fn iterator_reduction_trait_default(
+    tcx: TyCtxt<'_>,
+    operation: &Operation<'_>,
+    operations: &BTreeMap<String, Operation<'_>>,
+) -> Option<String> {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        || !matches!(tcx.item_name(operation.method).as_str(), "all" | "any")
+        || !operations
+            .values()
+            .any(|operation| tcx.item_name(operation.method).as_str() == "next")
+    {
+        return None;
+    }
+    let inputs = operation_input_parts_named(&operation.declaration)?;
+    if inputs.len() != operation.arg_count || inputs.len() != 2 {
+        return None;
+    }
+    let (callback_inputs, callback_result) = function_type_parts(&inputs[1].2)?;
+    if callback_inputs.len() != 1 || callback_result != "bool" || operation.result != "bool" {
+        return None;
+    }
+    let item_mode = callback_inputs[0].0;
+    let all = tcx.item_name(operation.method).as_str() == "all";
+    let initial = if all { "true" } else { "false" };
+    let call = format!("arg1({item_mode}baItem)");
+    let update = if all {
+        format!("if !{call} {{ baAcc = false; break }}")
+    } else {
+        format!("if {call} {{ baAcc = true; break }}")
+    };
+    Some(format!(
+        "{} {{
+    let baAcc: bool = {initial}
+    loop {{
+    match Self.next(mut arg0) {{
+        .Some(baItem) => {{ {update} }},
+        .None => break
+    }}
+}}
+    baAcc
+}}",
+        operation.declaration
+    ))
 }
 
 fn primitive_trait_implementor_valid(trait_path: &str, implementor: &str) -> bool {
@@ -4033,37 +4370,118 @@ pub(crate) fn implemented_type<'tcx>(
 // of `I`. `cycle` is translated structurally at the call site instead: an
 // exact implementation would have to move the receiver into the result,
 // which Blood rejects inside a generic trait impl.
-fn fuse_iterator_implementation(
+
+pub(crate) fn fuse_reduction_loop(
+    witness: &str,
+    place: &str,
+    inner: &str,
+    current: &str,
+    item: &str,
+    outcome: &str,
+    test: &str,
+    all: bool,
+) -> String {
+    let initial = if all { "true" } else { "false" };
+    let condition = if all {
+        format!("if !{test} {{ {outcome} = false; break }}")
+    } else {
+        format!("if {test} {{ {outcome} = true; break }}")
+    };
+    format!(
+        "let {outcome} = {initial}
+    loop {{
+        match move {place}.iter {{
+            .Some({inner}) => {{
+                let {current} = {inner}
+                match {witness}.next(mut {current}) {{
+                    .Some({item}) => {{
+                        {place}.iter = .Some({current})
+                        {condition}
+                    }},
+                    .None => {{
+                        {place}.iter = .None
+                        break
+                    }},
+                }}
+            }},
+            .None => {{
+                {place}.iter = .None
+                break
+            }},
+        }}
+    }}
+    {outcome}"
+    )
+}
+
+fn fuse_iterator_implementation<'tcx>(
+    tcx: TyCtxt<'tcx>,
     name: &str,
-    operations: &BTreeMap<String, Operation>,
+    operations: &BTreeMap<String, Operation<'tcx>>,
 ) -> Option<String> {
     let mut methods = Vec::<String>::new();
     for operation in operations.values() {
-        let method = match operation.name.as_str() {
-            "count" => format!(
-                "fn count(move arg0: Self) -> u64 {{
+        let reduction = matches!(tcx.item_name(operation.method).as_str(), "all" | "any")
+            .then(|| {
+                let inputs = operation_input_parts(&operation.declaration)?;
+                let (_, callback_ty) = inputs.get(1)?;
+                let (callback_inputs, callback_result) = function_type_parts(callback_ty)?;
+                if callback_inputs.len() != 1 || callback_result != "bool" {
+                    return None;
+                }
+                let item_mode = callback_inputs[0].0;
+                let all = tcx.item_name(operation.method).as_str() == "all";
+                let body = fuse_reduction_loop(
+                    name,
+                    "arg0",
+                    "baFuseInner",
+                    "baFuseCurrent",
+                    "baFuseItem",
+                    "baFuseReductionOut",
+                    &format!("arg1({item_mode}baFuseItem)"),
+                    all,
+                );
+                let declaration = replace_type_tokens(
+                    &operation.declaration,
+                    &[("Self_Item".into(), "I_Item".into())],
+                );
+                Some(format!(
+                    "{} {{\n    {}\n}}",
+                    declaration,
+                    body.replace('\n', "\n    ")
+                ))
+            })
+            .flatten();
+        let method = if let Some(reduction) = reduction {
+            reduction
+        } else if matches!(tcx.item_name(operation.method).as_str(), "all" | "any") {
+            return None;
+        } else {
+            match operation.name.as_str() {
+                "count" => format!(
+                    "fn count(move arg0: Self) -> u64 {{
     match move arg0.iter {{
         .Some(inner) => {name}.count(move inner),
         .None => 0u64,
     }}
 }}"
-            ),
-            "item_clone" => "fn item_clone(arg0: I_Item) -> I_Item {
+                ),
+                "item_clone" => "fn item_clone(arg0: I_Item) -> I_Item {
     BaTrait_std_clone_Clone.clone_op(arg0)
 }"
-            .into(),
-            "item_cmp" => format!(
-                "fn item_cmp(arg0: I_Item, arg1: I_Item) -> Ext_std__cmp__Ordering {{
+                .into(),
+                "item_cmp" => format!(
+                    "fn item_cmp(arg0: I_Item, arg1: I_Item) -> Ext_std__cmp__Ordering {{
     {name}.item_cmp<I>(arg0, arg1)
 }}"
-            ),
-            "item_lt" => format!(
-                "fn item_lt(arg0: I_Item, arg1: I_Item) -> bool {{
+                ),
+                "item_lt" => format!(
+                    "fn item_lt(arg0: I_Item, arg1: I_Item) -> bool {{
     {name}.item_lt<I>(arg0, arg1)
 }}"
-            ),
-            "item_collect_Vec_Self_Item_" => format!(
-                "fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<I_Item> {{
+                ),
+                "item_collect_Vec_Self_Item_" => format!(
+                    "fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<I_Item> {{
     let out: Vec<I_Item> = []
     while true {{
         match {name}.next(mut arg0) {{
@@ -4073,18 +4491,18 @@ fn fuse_iterator_implementation(
     }}
     out
 }}"
-            ),
-            "last" => format!(
-                "fn last(move arg0: Self) -> Option<I_Item> {{
+                ),
+                "last" => format!(
+                    "fn last(move arg0: Self) -> Option<I_Item> {{
     match move arg0.iter {{
         .Some(inner) => {name}.last(move inner),
         .None => .None,
     }}
 }}"
-            ),
+                ),
 
-            "next" => format!(
-                "fn next(mut arg0: Self) -> Option<I_Item> {{
+                "next" => format!(
+                    "fn next(mut arg0: Self) -> Option<I_Item> {{
     match move arg0.iter {{
         .Some(inner) => {{
             let cur = inner
@@ -4098,9 +4516,9 @@ fn fuse_iterator_implementation(
         }},
     }}
 }}"
-            ),
-            "nth" => format!(
-                "fn nth(mut arg0: Self, move arg1: u64) -> Option<I_Item> {{
+                ),
+                "nth" => format!(
+                    "fn nth(mut arg0: Self, move arg1: u64) -> Option<I_Item> {{
     match move arg0.iter {{
         .Some(inner) => {{
             let cur = inner
@@ -4114,32 +4532,33 @@ fn fuse_iterator_implementation(
         }},
     }}
 }}"
-            ),
-            "size_hint" => format!(
-                "fn size_hint(arg0: Self) -> (u64, Option<u64>) {{
+                ),
+                "size_hint" => format!(
+                    "fn size_hint(arg0: Self) -> (u64, Option<u64>) {{
     match arg0.iter {{
         .Some(inner) => {name}.size_hint(inner),
         .None => (0u64, .Some(0u64)),
     }}
 }}"
-            ),
-            "enumerate" => "fn enumerate(move arg0: Self) -> Ext_std__iter__Enumerate<Self> {
+                ),
+                "enumerate" => "fn enumerate(move arg0: Self) -> Ext_std__iter__Enumerate<Self> {
     Ext_std__iter__Enumerate<Self> { iter: arg0, count: 0 }
 }"
-            .into(),
-            "fuse" => "fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<Self> {
+                .into(),
+                "fuse" => "fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<Self> {
     Ext_std__iter__Fuse<Self> { iter: .Some(arg0) }
 }"
-            .into(),
-            "skip" => "fn skip(move arg0: Self, move arg1: u64) -> Ext_std__iter__Skip<Self> {
+                .into(),
+                "skip" => "fn skip(move arg0: Self, move arg1: u64) -> Ext_std__iter__Skip<Self> {
     Ext_std__iter__Skip<Self> { iter: arg0, n: arg1 }
 }"
-            .into(),
-            "take" => "fn take(move arg0: Self, move arg1: u64) -> Ext_std__iter__Take<Self> {
+                .into(),
+                "take" => "fn take(move arg0: Self, move arg1: u64) -> Ext_std__iter__Take<Self> {
     Ext_std__iter__Take<Self> { iter: arg0, n: arg1 }
 }"
-            .into(),
-            _ => return None,
+                .into(),
+                _ => return None,
+            }
         };
         methods.push(method);
     }
@@ -4265,7 +4684,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .or_default()
                         .push(id);
                 }
-                if tr.def_id.is_local()
+                let double_ended = tcx.crate_name(tr.def_id.krate).as_str() == "core"
+                    && tcx.item_name(tr.def_id).as_str() == "DoubleEndedIterator";
+                let std_iterator =
+                    tcx.is_lang_item(tr.def_id, crate::LangItem::Iterator) || double_ended;
+                let concrete_local_iterator = std_iterator
+                    && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
+                if (tr.def_id.is_local() || concrete_local_iterator)
                     && tr.args.types().count() == 1
                     && !tr.self_ty().has_non_region_param()
                 {
@@ -4274,7 +4699,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .entry(tr.def_id)
                         .or_default()
                         .push(id);
-                    if matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
+                    if tr.def_id.is_local()
+                        && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
                     {
                         types.implementations.entry(tr.def_id).or_default().push(id);
                     }
@@ -4706,10 +5132,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let Some((base, _)) = bound.split_once('<') else {
             continue;
         };
-        let clashes = |other: &str| other.split_once('<').is_some_and(|(b, _)| b == base) && other != bound;
+        let clashes =
+            |other: &str| other.split_once('<').is_some_and(|(b, _)| b == base) && other != bound;
         let declared = program.functions[key].generics.iter().any(|declaration| {
             declaration.split_once(':').is_some_and(|(head, bounds)| {
-                head.trim() == owner.as_str() && bounds.split(" + ").any(|other| clashes(other.trim()))
+                head.trim() == owner.as_str()
+                    && bounds.split(" + ").any(|other| clashes(other.trim()))
             })
         });
         if declared
@@ -5022,7 +5450,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         );
         let declarations: Vec<_> = operations
             .values()
-            .map(|operation| operation.declaration.clone())
+            .map(|operation| {
+                iterator_reduction_trait_default(tcx, operation, &operations)
+                    .unwrap_or_else(|| operation.declaration.clone())
+            })
             .collect();
         let params = if params.is_empty() {
             String::new()
@@ -5313,7 +5744,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if tcx.crate_name(id.krate).as_str() == "core"
             && tcx.is_lang_item(id, crate::LangItem::Iterator)
             && fuse_type_used
-            && let Some(implementation) = fuse_iterator_implementation(&name, &operations)
+            && let Some(implementation) = fuse_iterator_implementation(tcx, &name, &operations)
         {
             definitions.push(implementation);
         }
@@ -5588,6 +6019,45 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     ));
                     continue;
                 }
+                let try_fold_overridden = matches!(
+                    tcx.item_name(operation.method).as_str(),
+                    "all" | "any"
+                ) && tcx
+                    .associated_items(operation.owner)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "try_fold")
+                    .is_some_and(|try_fold| {
+                        tcx.impl_item_implementor_ids(imp)
+                            .contains_key(&try_fold.def_id)
+                    });
+                if try_fold_overridden && fuse_type_used {
+                    supported = false;
+                    break;
+                }
+                if iterator_reduction_trait_default(tcx, operation, &operations).is_some()
+                    && !tcx
+                        .impl_item_implementor_ids(imp)
+                        .contains_key(&operation.method)
+                {
+                    if try_fold_overridden {
+                        supported = false;
+                        break;
+                    }
+                    continue;
+                }
+                if let Some(method) = synthesized_iterator_reduction(
+                    tcx,
+                    &program,
+                    operation,
+                    imp,
+                    &implementor,
+                    &associated,
+                    &arguments,
+                    &trait_substitutions,
+                ) {
+                    methods.push(method);
+                    continue;
+                }
                 let key = resolved
                     .unwrap_or_else(|| program.witness_key(operation, dispatch_imp, dispatch_ty));
                 let Some(function) = program.functions.get(&key) else {
@@ -5609,6 +6079,37 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .position(|&item| projection_name(tcx, "Self", item) == name)
                     {
                         arguments[index].clone()
+                    } else if let Some((_, actual)) = operation
+                        .method_types
+                        .iter()
+                        .find(|(method_name, _)| method_name == name)
+                    {
+                        let normalized = tcx
+                            .try_normalize_erasing_regions(
+                                ty::TypingEnv::fully_monomorphized(),
+                                ty::Unnormalized::new_wip(*actual),
+                            )
+                            .unwrap_or(*actual);
+                        let projected = associated.iter().position(|&item| {
+                            matches!(normalized.kind(), ty::Alias(_, alias)
+                                if matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == item)
+                                    && alias.args.type_at(0).peel_refs() == implementor_ty)
+                        });
+                        let value = if normalized.peel_refs() == implementor_ty {
+                            Some(implementor.clone())
+                        } else if let Some(index) = projected {
+                            Some(arguments[index].clone())
+                        } else if !normalized.has_non_region_param() {
+                            program.types.blood(normalized).ok()
+                        } else {
+                            None
+                        };
+                        let Some(value) = value else {
+                            generic_defaults = false;
+                            break;
+                        };
+                        explicit.push(value);
+                        continue;
                     } else {
                         generic_defaults = false;
                         break;
@@ -5638,34 +6139,42 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 let mut forward = Vec::new();
                 let operation_inputs = operation_input_parts(&operation.declaration);
                 for (index, (param, ty)) in function.params.iter().enumerate() {
-                    let operation_move = operation_inputs
+                    let operation_input = operation_inputs
                         .as_ref()
-                        .and_then(|inputs| inputs.get(index))
-                        .is_some_and(|(mode, _)| *mode == "move ");
+                        .and_then(|inputs| inputs.get(index));
+                    let operation_move = operation_input.is_some_and(|(mode, _)| *mode == "move ");
                     let mode = if function.effects.mutable.contains(&index) {
                         "mut "
-                    } else if operation_move || function.owned.contains(&index) {
+                    } else if operation_move
+                        || (operation_input.is_none() && function.owned.contains(&index))
+                    {
                         "move "
                     } else {
                         ""
                     };
                     let ty = replace_type_tokens(ty, &substitutions);
-                    if let Some((_, declared)) = operation_inputs
-                        .as_ref()
-                        .and_then(|inputs| inputs.get(index))
-                        && concrete_operation_type(
+                    let declared = operation_input.map(|(_, declared)| {
+                        concrete_operation_type(
                             declared,
                             tcx,
                             &associated,
                             &arguments,
                             &trait_substitutions,
                             &implementor,
-                        ) != ty
+                        )
+                    });
+                    let parameter_ty = declared.clone().unwrap_or_else(|| ty.clone());
+                    let mut adapted = None;
+                    if let Some(declared) = declared
+                        && declared != ty
                     {
-                        supported = false;
-                        break;
+                        adapted = adapt_function_value(param, &declared, &ty);
+                        if adapted.is_none() {
+                            supported = false;
+                            break;
+                        }
                     }
-                    params.push(format!("{mode}{param}: {ty}"));
+                    params.push(format!("{mode}{param}: {parameter_ty}"));
                     let forward_mode = if function.effects.mutable.contains(&index) {
                         "mut "
                     } else if function.owned.contains(&index) {
@@ -5673,7 +6182,11 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     } else {
                         ""
                     };
-                    forward.push(format!("{forward_mode}{param}"));
+                    if let Some(adapter) = adapted {
+                        forward.push(adapter);
+                    } else {
+                        forward.push(format!("{forward_mode}{param}"));
+                    }
                 }
                 if !supported {
                     break;

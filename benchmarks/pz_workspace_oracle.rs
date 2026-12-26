@@ -76,6 +76,52 @@ fn value_tags() -> String {
     test + "}\n"
 }
 
+fn value_constructors() -> String {
+    let mut test = String::from("namespace ba_pz_kahlua\ntest \"Lua value constructors\" {\n");
+    for bits in [0, 1, (-0.0f64).to_bits(), f64::INFINITY.to_bits(), 0x7ff8000012345678] {
+        let Value::Num(n) = Value::from(f64::from_bits(bits)) else { panic!() };
+        writeln!(test, "    assert match value__Value_from(f64.from_bits({bits}u64)) {{ .Num {{ field0: n }} => n.to_bits() == {}u64 }}", n.to_bits()).unwrap();
+    }
+    for i in [i32::MIN, -1, 0, 42, i32::MAX] {
+        let Value::Num(n) = Value::from(i) else { panic!() };
+        writeln!(test, "    assert match value__Value_from_2({i}) {{ .Num {{ field0: n }} => n.to_bits() == {}u64 }}", n.to_bits()).unwrap();
+    }
+    for b in [true, false] {
+        let Value::Bool(expected) = Value::from(b) else { panic!() };
+        writeln!(test, "    assert match value__Value_from_3({b}) {{ .Bool {{ field0: b }} => b == {expected} }}").unwrap();
+    }
+    test + "}\n"
+}
+
+fn square_value() -> &'static str {
+    use pz_engine::world_hud::{NoPickHooks, PickHooks};
+    let square = pz_world::IsoGridSquare::new(2, 3, 0);
+    assert!(matches!(NoPickHooks.square_value(&square), Value::Nil));
+    r#"namespace ba_pz_engine
+test "default square hook returns Lua nil" {
+    let sq = ba_pz_world.IsoGridSquareView {
+        x: 2, y: 3, z: 0, chunk_hot_save: .None, room_id: -1,
+        roof_hide_building: .None, associated_building: .None,
+        special_objects: [], next_object_id: 0, erosion: .None,
+        moving_objects: [], mod_data: .None, overlay_done: false,
+        have_sheet_rope: false, seen: [false, false, false, false], trap_position: .None,
+        properties: ba_pz_world.PropertyContainer {
+            sprite_flags1: 0, sprite_flags2: 0, entries: []
+        },
+        has_types: 0, has_tree: false, have_roof: false, burnt_out: false,
+        surface: ba_pz_world.SurfaceInfo {
+            surface: 0, is_surface_offset: false, is_table: false, is_table_top: false,
+            stack_replace_tile_offset: 0, item_height: 0,
+            sloped_surface_height_min: 0, sloped_surface_height_max: 0
+        },
+        sloped_surface_direction: .None, collide_matrix: 134217727,
+        path_matrix: 134217727, vision_matrix: 0, has_flies: false
+    }
+    assert match square_value<NoPickHooks>(NoPickHooks {}, sq) { .Nil => true }
+}
+"#
+}
+
 fn identity() -> String {
     let a = TableRef::new();
     let b = TableRef::new();
@@ -637,14 +683,20 @@ fn view_record(types: &str, name: &str, inputs: &[(&str, String)]) -> String {
 }
 
 fn inventory(types: &str) -> String {
-    use pz_inventory::{InventoryItem, ItemClass, ItemTemplate, api::Offline};
+    use pz_inventory::{InventoryItem, ItemClass, ItemKind, ItemTemplate, api::Offline};
     let mut tests = String::from("namespace ba_pz_inventory\n");
     let classes = [
         ItemClass::Normal,
         ItemClass::Drainable,
         ItemClass::WeaponPart,
+        ItemClass::Normal,
+        ItemClass::Drainable,
+        ItemClass::WeaponPart,
+        ItemClass::Clothing,
+        ItemClass::AlarmClockClothing,
+        ItemClass::Weapon,
     ];
-    for (i, bits) in [0u32, 0x80000000, 1, 0x3f000000, 0x7f800000, 0x7fc01234]
+    for (i, bits) in [0u32, 0x80000000, 1, 0x3f000000, 0x7f800000, 0x7fc01234, 7, 9, 11]
         .into_iter()
         .enumerate()
     {
@@ -695,11 +747,19 @@ fn inventory(types: &str) -> String {
         );
         let shared = Rc::new(t);
         let mut item = InventoryItem::create(shared.clone(), 0);
+        let tag = match &item.kind {
+            ItemKind::Plain => 0,
+            ItemKind::Clothing(_) => 2,
+            ItemKind::AlarmClockClothing(..) => 3,
+            ItemKind::Weapon(_) => 4,
+            _ => panic!("unexpected inventory variant"),
+        };
         let view = view_record(
             types,
             "InventoryItemView",
             &[
                 ("template", template),
+                ("kind", format!("{tag}u64")),
                 ("type_", format!("{:?}", item.type_)),
             ],
         );
@@ -728,6 +788,14 @@ fn inventory(types: &str) -> String {
             .unwrap();
         }
         for (method, expected) in [
+            ("is_clothing", pz_characters::character::items::is_clothing(&item)),
+            ("is_hand_weapon", pz_characters::character::items::is_hand_weapon(&item)),
+        ] {
+            writeln!(tests, "    assert ba_pz_characters.{method}(item) == {expected}").unwrap();
+        }
+        for (method, expected) in [
+            ("item__InventoryItem_get_water_resistance", item.get_water_resistance()),
+            ("item__InventoryItem_get_use_delta", item.get_use_delta()),
             ("item__InventoryItem_get_insulation", item.get_insulation()),
             (
                 "item__InventoryItem_get_windresistance",
@@ -1495,6 +1563,26 @@ fn pool_reads() -> String {
     tests
 }
 
+fn floor_items() -> String {
+    use pz_inventory::{InventoryItem, ItemClass, ItemTemplate, SavedItem};
+    use pz_world::floor_item::FloorItem;
+    let template = Rc::new(ItemTemplate::new(ItemClass::Normal, "Base", "Spoon"));
+    let live = InventoryItem::create(template, 0);
+    let mut tests = String::from("namespace ba_pz_world\n");
+    for (tag, item) in [
+        FloorItem::from_saved(SavedItem::Item(Box::new(live))),
+        FloorItem::null(),
+        FloorItem::from_saved(SavedItem::Raw(vec![1, 2, 3])),
+    ].into_iter().enumerate() {
+        writeln!(tests, "test \"floor item {tag}\" {{").unwrap();
+        writeln!(tests, "    let item = FloorItemView {{ payload: {tag}u64 }}").unwrap();
+        writeln!(tests, "    assert floor_item__FloorItem_is_null(item) == {}", item.is_null()).unwrap();
+        writeln!(tests, "    assert floor_item__FloorItem_is_raw(item) == {}", item.is_raw()).unwrap();
+        tests.push_str("}\n");
+    }
+    tests
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
@@ -1522,6 +1610,8 @@ fn main() -> std::io::Result<()> {
     let misc = std::fs::read_to_string(output.join("pz_lua_api/bind_misc/mod.blood"))?;
     std::fs::write(output.join("transition_test.blood"), transition_clock(&misc))?;
     std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
+    std::fs::write(output.join("constructors_test.blood"), value_constructors())?;
+    std::fs::write(output.join("square_test.blood"), square_value())?;
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;
     let core = std::fs::read_to_string(output.join("pz_core/mod.blood"))?;
     std::fs::write(output.join("config_log_test.blood"), config_log(&core))?;
@@ -1534,6 +1624,7 @@ fn main() -> std::io::Result<()> {
         scanlines("ba_pz_clipper6", "clipper__engine__Clipper_new(0)", "clipper__engine__Clipper", "scanbeam"),
     )?;
     let inventory_types = std::fs::read_to_string(output.join("pz_inventory/mod.blood"))?;
+    std::fs::write(output.join("floor_test.blood"), floor_items())?;
     std::fs::write(
         output.join("inventory_test.blood"),
         inventory(&inventory_types),

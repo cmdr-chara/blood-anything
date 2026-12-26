@@ -307,6 +307,37 @@ test "opaque variants preserve their tag" {
 """)
         subprocess.run(["blood", "test", "--engine", "native"], cwd=self.port, check=True)
 
+    def test_opaque_enum_field_tag_only(self):
+        todos = self.translate(r"""
+use std::rc::Rc;
+#[repr(u8)]
+pub enum State { Idle = 7, Busy(Rc<i32>) = 2, Done(i32, Rc<i32>) = 9 }
+pub struct Task { state: State, count: u32 }
+pub fn active(t: &Task) -> bool { matches!(t.state, State::Busy(_) | State::Done(..)) }
+pub fn idle(t: &Task) -> bool { matches!(t.state, State::Idle) }
+pub fn guarded(t: &Task) -> bool { matches!(t.state, State::Done(v, _) if v > 0) }
+pub fn literal(t: &Task) -> bool { matches!(t.state, State::Done(2, _)) }
+pub fn reset(t: &mut Task) { t.state = State::Idle; }
+pub enum Choice<T> { Empty, Held(T) }
+pub struct Other { state: Choice<Rc<i32>>, data: Option<Rc<i32>>, count: i32 }
+pub fn generic(t: &Other) -> bool { matches!(t.state, Choice::Held(_)) }
+pub fn optional(t: &Other) -> bool { matches!(t.data, Some(_)) }
+""")
+        self.assertCountEqual([name for name, todo in todos.items() if not todo],
+                              ["active", "idle"], todos)
+        (self.port / "tag_test.blood").write_text("""namespace baport
+test "project declaration order independently of repr discriminants" {
+    let t = TaskView { state: 0u64, count: 0u32 }
+    assert idle(t) && !active(t)
+    t.state = 1
+    assert !idle(t) && active(t)
+    t.state = 2
+    assert !idle(t) && active(t)
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "tag.db"],
+                       cwd=self.port, check=True)
+
     def test_partial_view_can_return_the_unique_input_place(self):
         todos = self.translate(r"""
 use std::rc::Rc;

@@ -1079,6 +1079,49 @@ impl<'tcx> Types<'tcx> {
         })
     }
 
+    // Elements stored in a shared-slice iterator snapshot must be inert
+    // immutable data. rustc's Freeze query is the authoritative interior-
+    // mutability test: Cell/RefCell/atomics are not snapshot-safe even when
+    // their payload is primitive. Besides primitives, admit only immutable
+    // value-shaped data whose erased Blood representation is exact: text,
+    // transparent shared Arc<str> text, and immutable aggregates of those.
+    pub fn inert_snapshot_element(&self, ty: Ty<'tcx>) -> bool {
+        self.inert_snapshot_element_at(ty, 0, &mut Vec::new())
+    }
+
+    fn inert_snapshot_element_at(
+        &self,
+        ty: Ty<'tcx>,
+        depth: u32,
+        visiting: &mut Vec<Ty<'tcx>>,
+    ) -> bool {
+        if depth > 32 || visiting.contains(&ty) {
+            return false;
+        }
+        let env = self
+            .typing_env
+            .borrow()
+            .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+        if !ty.is_freeze(self.tcx, env) {
+            return false;
+        }
+        visiting.push(ty);
+        let result = match ty.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => true,
+            ty::Tuple(fields) => fields
+                .iter()
+                .all(|field| self.inert_snapshot_element_at(field, depth + 1, visiting)),
+            ty::Array(inner, _) => self.inert_snapshot_element_at(*inner, depth + 1, visiting),
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
+                self.inert_snapshot_element_at(args.type_at(0), depth + 1, visiting)
+            }
+            ty::Adt(..) => self.shared_text(ty),
+            _ => false,
+        };
+        visiting.pop();
+        result
+    }
+
     // Immutable data can leave its original scope as a deep value snapshot
     // when it has no interior mutability, mutable references or destructor
     // ownership that Blood would model differently. Non-Copy aggregates are
@@ -1183,9 +1226,16 @@ impl<'tcx> Types<'tcx> {
             ty::Adt(def, args) if def.is_box() && self.global_allocator(args) => {
                 self.cloneable_data_at(args.type_at(0), depth + 1, visiting, shared_cycle)
             }
+            ty::Adt(_, _) if self.shared_arc_slice(ty) => true,
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
+                if let Some(element) = self.slice_iter_element(ty) {
+                    return self.inert_snapshot_element(element);
+                }
+                if let Some(inner) = self.enumerate_inner(ty) {
+                    return self.cloneable_data_at(inner, depth + 1, visiting, shared_cycle);
+                }
                 if def.is_phantom_data() {
                     return true;
                 }
@@ -1969,6 +2019,13 @@ impl<'tcx> Types<'tcx> {
                 if tcx.is_diagnostic_item(sym::Cell, id) && args.type_at(0).is_primitive() {
                     return self.blood(args.type_at(0));
                 }
+                if let Some(element) = self.slice_iter_element(ty) {
+                    if wide_int(element) || !self.inert_snapshot_element(element) {
+                        return Err(format!("slice iterator element {element}"));
+                    }
+                    let element = self.blood(element)?;
+                    return Ok(format!("(Vec<{element}>, (u64, u64))"));
+                }
                 if self.vec_into_iter(ty) {
                     return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
                 }
@@ -1988,6 +2045,9 @@ impl<'tcx> Types<'tcx> {
                     || tcx.is_diagnostic_item(rustc_span::Symbol::intern("LinkedList"), id)
                 {
                     return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
+                }
+                if let Some(element) = self.shared_arc_slice_element(ty) {
+                    return Ok(format!("Vec<{}>", self.blood(element)?));
                 }
                 // Shared text is immutable, so a copy is indistinguishable
                 // unless the program compares addresses or counts.
@@ -2046,6 +2106,10 @@ impl<'tcx> Types<'tcx> {
                         }
                         let Some(arg) = arg.as_type() else { continue };
                         if arg.walk().any(|a| a.as_type().is_some_and(|t| t.is_ref())) {
+                            if self.slice_iter_element(arg).is_some() {
+                                params.push(self.blood(arg)?);
+                                continue;
+                            }
                             if matches!(arg.kind(), ty::Ref(..))
                                 && self.snapshot_borrowed_data(arg)
                                 && (self.owns_params(id) || self.tree_wrapper(id))
@@ -2054,6 +2118,10 @@ impl<'tcx> Types<'tcx> {
                                 continue;
                             }
                             return Err(format!("borrowed generic argument {arg}"));
+                        }
+                        if self.slice_iter_element(arg).is_some() {
+                            params.push(self.blood(arg)?);
+                            continue;
                         }
                         let regionful = arg.walk().any(|part| {
                             part.as_region()
@@ -2205,11 +2273,99 @@ impl<'tcx> Types<'tcx> {
             })
     }
 
+    fn shared_arc_slice_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !self.tcx.is_diagnostic_item(sym::Arc, def.did()) || !self.global_allocator(args) {
+            return None;
+        }
+        let ty::Slice(element) = *args.type_at(0).kind() else {
+            return None;
+        };
+        // Do not recurse into cloneable_data here. A node can itself contain
+        // an Arc slice of nodes, and a custom Clone could have side effects.
+        let string = element.ty_adt_def().is_some_and(|def| {
+            self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+        });
+        (string || self.inert_snapshot_element(element)).then_some(element)
+    }
+
+    // An Arc slice of immutable cloneable data has the same observable value
+    // as a Blood vector when only shared reads cross the representation. The
+    // strong count and allocation are not observable in the supported subset;
+    // Freeze still rejects Cell/RefCell/atomics inside the element.
+    pub fn shared_arc_slice(&self, ty: Ty<'tcx>) -> bool {
+        self.shared_arc_slice_element(ty).is_some()
+    }
+
     pub fn shared_text(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Adt(def, args)
             if self.tcx.is_diagnostic_item(sym::Arc, def.did())
                 && args.type_at(0).is_str()
                 && self.global_allocator(args))
+    }
+
+    // A shared slice iterator is represented as a snapshot of the immutable
+    // slice plus its half-open cursor. The exact std type is recognized by
+    // crate and canonical path; user types with the same path in another
+    // crate do not match. Interior mutability or non-cloneable elements are
+    // rejected by the representation gate at use sites.
+    pub fn slice_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        let path = self.tcx.def_path_str(def.did());
+        if self.tcx.crate_name(def.did().krate).as_str() == "core"
+            && matches!(path.as_str(), "std::slice::Iter" | "core::slice::Iter")
+        {
+            args.types().next()
+        } else {
+            None
+        }
+    }
+
+    // The standard Enumerate adapter exposes the inner iterator as its first
+    // type argument. Pairing it with the slice snapshot above is a concrete
+    // state representation, not a structurally guessed user type.
+    pub fn enumerate_inner(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if self.tcx.crate_name(def.did().krate).as_str() != "core"
+            || !matches!(self.tcx.def_path_str(def.did()).as_str(), "std::iter::Enumerate" | "core::iter::Enumerate")
+        {
+            return None;
+        }
+        args.types().next()
+    }
+
+    pub fn enumerate_slice_iter_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        self.enumerate_inner(ty)
+            .and_then(|inner| self.slice_iter_element(inner))
+    }
+
+    // `<[T]>::iter` is the only constructor of the standard shared slice
+    // iterator snapshot. A user or std method merely returning the same type
+    // is not enough: the receiver impl itself must be the inherent slice impl.
+    pub fn standard_slice_iter_constructor(
+        &self,
+        id: rustc_span::def_id::DefId,
+        dest_ty: Ty<'tcx>,
+    ) -> bool {
+        if !matches!(
+            self.tcx.crate_name(id.krate).as_str(),
+            "alloc" | "core" | "std"
+        ) || self.tcx.item_name(id).as_str() != "iter"
+            || self.tcx.trait_of_assoc(id).is_some()
+            || self.slice_iter_element(dest_ty).is_none()
+        {
+            return false;
+        }
+        self.tcx
+            .impl_of_assoc(id)
+            .map(|impl_id| self.tcx.type_of(impl_id).skip_binder())
+            .is_some_and(|self_ty| matches!(self_ty.kind(), ty::Slice(_)))
     }
 
     pub fn integer_range(&self, ty: Ty<'tcx>) -> bool {

@@ -163,6 +163,9 @@ impl BaTrait_serde_de_DeserializeSeed<u64> for WitnessLength {
     fn deserialize_serde__de__value__StrDeserializer_____error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StrDeserializer<Error>) -> std.Result<u64, Error> {
         witness_length(arg1.value)
     }
+    fn deserialize_serde__de__value__StringDeserializer_error__Error_(move arg0: Self, move arg1: Ext_serde__de__value__StringDeserializer<Error>) -> std.Result<u64, Error> {
+        witness_length(arg1.value)
+    }
     fn deserialize__value__Value(move arg0: Self, arg1: Value) -> std.Result<u64, Error> {
         witness_value_length(arg1)
     }
@@ -339,6 +342,11 @@ fn seeded_maps() {
         match Enum::deserialize(&source) {
             Ok(Enum(n)) => println!("    assert match {call} {{ .Ok(pair) => pair.0 == {} && pair.1.value.is_some(), .Err(_) => false }}", n - 4000),
             Err(_) => println!("    assert {call}.ok().is_none()"),
+        }
+        let owned = format!("(try value__de__EnumDeserializer_variant_seed<u64, WitnessLength>(EnumDeserializer {{ variant: {name:?}, value: .Some(Value.Null) }}, WitnessLength {{ }}))");
+        match Enum::deserialize(source) {
+            Ok(Enum(n)) => println!("    assert match {owned} {{ .Ok(pair) => pair.0 == {} && pair.1.value.is_some(), .Err(_) => false }}", n - 4000),
+            Err(_) => println!("    assert {owned}.ok().is_none()"),
         }
     }
     println!("}}");

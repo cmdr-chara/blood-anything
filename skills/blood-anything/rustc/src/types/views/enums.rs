@@ -98,18 +98,36 @@ impl<'tcx> Types<'tcx> {
         if !def.is_enum() || !args.is_empty() || def.has_dtor(tcx) {
             return None;
         }
-        let E::Struct(ref path, fields, hir::StructTailExpr::None) = tail.kind else {
-            return None;
-        };
         let check = tcx.typeck_body(body.id());
-        let Res::Def(DefKind::Variant, id) = check.qpath_res(path, tail.hir_id) else {
-            return None;
+        let (id, count) = match tail.kind {
+            E::Struct(ref path, fields, hir::StructTailExpr::None) => {
+                let Res::Def(DefKind::Variant, id) = check.qpath_res(path, tail.hir_id) else {
+                    return None;
+                };
+                (id, fields.len())
+            }
+            E::Call(fun, fields) => {
+                let E::Path(ref path) = fun.kind else { return None };
+                let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, fun.hir_id) else {
+                    return None;
+                };
+                (tcx.parent(ctor), fields.len())
+            }
+            E::Path(ref path) => {
+                let Res::Def(DefKind::Ctor(..), ctor) = check.qpath_res(path, tail.hir_id) else {
+                    return None;
+                };
+                (tcx.parent(ctor), 0)
+            }
+            _ => return None,
         };
-        if tcx.parent(id) != def.did() || check.expr_ty(tail) != output {
+        if tcx.def_kind(id) != DefKind::Variant || tcx.parent(id) != def.did()
+            || check.expr_ty(tail) != output
+        {
             return None;
         }
         let variant = def.variant_with_id(id);
-        if variant.fields.len() != fields.len() || fields.is_empty() {
+        if variant.fields.len() != count || (count == 0 && !matches!(tail.kind, E::Path(_))) {
             return None;
         }
         let mut members = Vec::new();
@@ -124,10 +142,12 @@ impl<'tcx> Types<'tcx> {
             members.push(format!("{}: {}", ident(field.name), self.blood(ty).ok()?));
         }
         let name = format!("BaVariant_{}", self.external_name(id));
-        let declaration = format!(
-            "pub enum {name} {{ {} {{ {} }} }}",
-            ident(variant.name), members.join(", ")
-        );
+        let tag = ident(variant.name);
+        let declaration = if members.is_empty() {
+            format!("pub enum {name} {{ {tag} }}")
+        } else {
+            format!("pub enum {name} {{ {tag} {{ {} }} }}", members.join(", "))
+        };
         let mut declarations = self.witness_declarations.borrow_mut();
         let existing = declarations.entry(name.clone()).or_insert_with(|| declaration.clone());
         (*existing == declaration).then_some(name)

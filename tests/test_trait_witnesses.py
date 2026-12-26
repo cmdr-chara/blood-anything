@@ -370,11 +370,13 @@ pub trait IntoIt: Iterator {
             self.assertIn(
                 "J_IntoIter: BaTrait_std_iter_Iterator<J_Item>", go_signature
             )
+            self.assertIn("impl BaTrait_std_iter_Iterator<u64> for Counter {", generated)
             (port / "iterator_witnesses.blood").write_text(
                 'namespace baport\n\n'
-                'impl BaTrait_std_iter_Iterator<u64> for Counter {\n'
-                '    fn next(mut arg0: Self) -> Option<u64> { Counter_next(mut arg0) }\n'
-                '    fn size_hint(arg0: Self) -> (u64, Option<u64>) { Counter_size_hint(arg0) }\n'
+                'struct Manual { inner: Counter }\n'
+                'impl BaTrait_std_iter_Iterator<u64> for Manual {\n'
+                '    fn next(mut arg0: Self) -> Option<u64> { Counter_next(mut arg0.inner) }\n'
+                '    fn size_hint(arg0: Self) -> (u64, Option<u64>) { Counter_size_hint(arg0.inner) }\n'
                 '}\n\n'
                 'test "generic iterator witnesses" {\n'
                 '    let m = M<Counter> { iter: Counter { left: 2, value: 10 } }\n'
@@ -384,6 +386,9 @@ pub trait IntoIt: Iterator {
                 '    let x1 = M_I__next<u64, Counter>(mut m)\n'
                 '    assert x1 == Option<u64>.Some(12u64)\n'
                 '    assert M_I__size_hint<u64, Counter>(m) == (0u64, Option<u64>.Some(0u64))\n'
+                '    let manual = M<Manual> { iter: Manual { inner: Counter { left: 1, value: 20 } } }\n'
+                '    assert M_I__next<u64, Manual>(mut manual) == Option<u64>.Some(21u64)\n'
+                '    assert M_I__size_hint<u64, Manual>(manual) == (0u64, Option<u64>.Some(0u64))\n'
                 '}\n'
             )
             blood = subprocess.run(
