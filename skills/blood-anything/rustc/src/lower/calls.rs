@@ -7873,6 +7873,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         tail.hir_id == e.hir_id
     }
 
+    // Follow only proven whole-receiver reborrows. Every step descends
+    // into the receiver expression, ending at the original place.
+    fn chain_root(&self, mut owner: &'tcx Expr<'tcx>) -> &'tcx Expr<'tcx> {
+        while let E::MethodCall(..) = owner.kind
+            && let Some((loan, parent)) = self.loan_source(owner)
+            && loan.input == 0
+            && matches!(loan.kind, crate::program::LoanProjectionKind::Whole(_))
+        {
+            owner = parent;
+        }
+        owner
+    }
+
     pub(super) fn mutable_loan_receiver(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
@@ -7912,6 +7925,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some((loan, owner)) = self.loan_source(extraction) else {
             return Ok(None);
         };
+        let owner = self.chain_root(owner);
         if let Some(root) = self.place_root(owner) {
             for arg in args {
                 let mut scan = KeyUseScan {
@@ -7925,7 +7939,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
-        self.loan_claimed = true;
+        // An inner reborrow consumes its own claim. Preserve the outer
+        // claim for the next call without granting one to later siblings.
+        let outer_claim = std::mem::replace(&mut self.loan_claimed, true);
         let extraction_code = if unwrapped {
             let option = self.expr(extraction)?;
             let binding =
@@ -7936,6 +7952,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             self.expr(receiver)?
         };
+        self.loan_claimed = outer_claim;
         let mut setup = Vec::new();
         let Some(owner_place) = self.exclusive_place(owner, &mut setup)? else {
             return Err("mutable loan owner place".into());
@@ -8023,6 +8040,47 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push("()".into());
             return Ok(block(&lines));
         }
+        if matches!(
+            self.check.expr_ty(receiver).kind(),
+            ty::Ref(_, _, hir::Mutability::Mut)
+        ) {
+            let owner = self.chain_root(receiver);
+            let owner_ty = self.check.expr_ty(owner);
+            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+            if owner.hir_id != receiver.hir_id
+                && !owner.is_syntactic_place_expr()
+                && !owner_ty.is_ref()
+                && !self.loan_receivers.contains_key(&owner.hir_id)
+                && !owner_ty.has_escaping_bound_vars()
+                && !owner_ty.needs_drop(self.tcx, env)
+                && owner_ty.is_freeze(self.tcx, env)
+            {
+                let temporary =
+                    self.unique_local(format!("baLoanTemp{}", owner.hir_id.local_id.as_u32()));
+                let rendered = self.ty(owner_ty)?;
+                let value = self.expr(owner)?;
+                self.loan_receivers.insert(owner.hir_id, temporary.clone());
+                self.temporary_loan_roots
+                    .insert(owner.hir_id, temporary.clone());
+                let result = self.loan_method(e, receiver, args, true);
+                self.temporary_loan_roots.remove(&owner.hir_id);
+                self.loan_receivers.remove(&owner.hir_id);
+                return Ok(block(&[
+                    format!("let {temporary}: {rendered} = {value}"),
+                    result?,
+                ]));
+            }
+        }
+        self.loan_method(e, receiver, args, false)
+    }
+
+    fn loan_method(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+        temporary: bool,
+    ) -> Code {
         if let Some((loan_name, extraction, writeback, direct_place)) =
             self.mutable_loan_receiver(receiver, args)?
         {
@@ -8031,7 +8089,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 arg.as_region()
                     .is_some_and(|region| region != self.tcx.lifetimes.re_static)
             });
-            if self.program.types.borrowed(output) || region_escape {
+            let reborrow = self.loan_claimed
+                && direct_place.is_some()
+                && matches!(output.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                && self.chain_root(e).hir_id != e.hir_id;
+            // A by-value metadata snapshot can contain shared input text.
+            // Do not let a reference to the temporary itself escape.
+            let snapshot = temporary
+                && !output.is_ref()
+                && self.program.types.snapshot_cloneable_data(output)
+                && output.is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id));
+            if (self.program.types.borrowed(output) || region_escape) && !reborrow && !snapshot {
                 return Err("mutable loan escape".into());
             }
             let loan_place = direct_place.unwrap_or_else(|| format!("{loan_name}[0]"));

@@ -2954,6 +2954,10 @@ pub fn log() {
         let error = ErrorLogger;
         let custom_expected = <&TargetLogger as Log>::enabled(&&custom, &metadata);
         let error_expected = <&ErrorLogger as Log>::enabled(&&error, &metadata);
+        let target_enabled = log::__private_api::enabled(custom, level, target);
+        let error_enabled = log::__private_api::enabled(error, level, target);
+        println!("    assert enabled<TargetLogger>(TargetLogger {{}}, Level.{level:?}, \"{target}\") == {target_enabled}");
+        println!("    assert enabled<ErrorLogger>(ErrorLogger {{}}, Level.{level:?}, \"{target}\") == {error_enabled}");
         println!("    let meta{case} = Metadata {{ level: Level.{level:?}, target: \"{target}\" }}");
         println!("    assert _T_enabled<TargetLogger>(TargetLogger {{  }}, meta{case}) == {custom_expected}");
         println!("    assert _T_enabled<ErrorLogger>(ErrorLogger {{  }}, meta{case}) == {error_expected}");
