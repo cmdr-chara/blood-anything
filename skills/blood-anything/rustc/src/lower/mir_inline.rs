@@ -23,6 +23,9 @@ enum MirShape<'tcx> {
         variant: rustc_abi::VariantIdx,
         fields: Vec<MirValue<'tcx>>,
     },
+    FormatArgument(Box<MirValue<'tcx>>),
+    FormatTemplate(Vec<u8>),
+    FormattedText,
 }
 
 struct MirInline<'a, 'b, 'tcx> {
@@ -219,6 +222,49 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .map_err(|_| format!("mir unreadable string {ty}"))?;
             let text = std::str::from_utf8(bytes).map_err(|_| "mir invalid UTF-8")?;
             return Ok(self.value(super::string_literal(text)?, ty));
+        }
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && let ty::Array(element, count) = inner.kind()
+            && *element == self.tcx().types.u8
+            && let Some(len) = count.try_to_target_usize(self.tcx())
+        {
+            let (alloc_id, offset) = match value {
+                mir::ConstValue::Indirect { alloc_id, offset } => (alloc_id, offset),
+                mir::ConstValue::Slice { alloc_id, meta } if meta == len => {
+                    (alloc_id, Size::ZERO)
+                }
+                mir::ConstValue::Scalar(scalar) => {
+                    let (provenance, offset) = scalar
+                        .to_pointer(&self.tcx())
+                        .into_pointer_or_addr()
+                        .map_err(|_| format!("mir byte array scalar {ty}"))?
+                        .prov_and_relative_offset();
+                    (provenance.alloc_id(), offset)
+                }
+                other => return Err(format!("mir indirect byte array {ty}: {other:?}")),
+            };
+            let GlobalAlloc::Memory(memory) = self.tcx().global_alloc(alloc_id) else {
+                return Err(format!("mir shared byte array {ty}"));
+            };
+            let bytes = memory
+                .inner()
+                .get_bytes_strip_provenance(
+                    &self.tcx(),
+                    alloc_range(offset, Size::from_bytes(len)),
+                )
+                .map_err(|_| format!("mir unreadable byte array {ty}"))?;
+            let text = format!(
+                "[{}]",
+                bytes.iter()
+                    .map(|byte| format!("{byte}u8"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            return Ok(MirValue {
+                text,
+                ty,
+                shape: MirShape::FormatTemplate(bytes.to_vec()),
+            });
         }
         if let Some(width) = self.lower.scalar_width(ty) {
             let bits = value
@@ -525,6 +571,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .get(field.as_usize())
                         .cloned()
                         .ok_or_else(|| "mir adt projection".into()),
+                    MirShape::FormatArgument(_) | MirShape::FormatTemplate(_) | MirShape::FormattedText => {
+                        return Err("mir format projection".into())
+                    }
                     MirShape::Plain => {
                         let access = match value.ty.kind() {
                             ty::Tuple(_) => format!("({}).{}", value.text, field.as_usize()),
@@ -900,7 +949,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     _ => Err(format!("mir aggregate {kind:?}")),
                 }
             }
-            _ => Err("mir rvalue".into()),
+            other => Err(format!("mir rvalue {other:?}")),
         }
     }
 
@@ -1050,6 +1099,191 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             );
         }
         return Ok(expr);
+    }
+
+    // Push the exact plain-Display representation of a scalar or text value.
+    // Custom Display implementations can observe formatter state or interior
+    // mutability, so only these demonstrably pure standard implementations
+    // are rendered eagerly.
+    fn mir_fmt_push(
+        &mut self,
+        buf: &str,
+        value: &MirValue<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let ty = value.ty.peel_refs();
+        if ty.is_str()
+            || matches!(ty.kind(), ty::Adt(def, _)
+                if self.tcx().is_lang_item(def.did(), LangItem::String))
+        {
+            lines.push(format!("{buf}.push({})", value.text));
+            return Ok(());
+        }
+        if ty.is_bool() {
+            lines.push(format!(
+                "if {} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }}",
+                value.text
+            ));
+            return Ok(());
+        }
+        match ty.kind() {
+            ty::Uint(kind) if !matches!(kind, ty::UintTy::U128) => {
+                let conv = if matches!(kind, ty::UintTy::U64 | ty::UintTy::Usize) {
+                    value.text.clone()
+                } else {
+                    format!("({}).to_u64()", value.text)
+                };
+                lines.push(format!("std.text.push_u64(mut {buf}, {conv})"));
+                Ok(())
+            }
+            ty::Int(kind) if !matches!(kind, ty::IntTy::I128) => {
+                let conv = if matches!(kind, ty::IntTy::I64 | ty::IntTy::Isize) {
+                    value.text.clone()
+                } else {
+                    format!("({}).to_i64()", value.text)
+                };
+                lines.push(format!("std.text.push_i64(mut {buf}, {conv})"));
+                Ok(())
+            }
+            ty::Char => {
+                lines.push(format!(
+                    "std.text.push_char(mut {buf}, std.text.Char({}))",
+                    value.text
+                ));
+                Ok(())
+            }
+            _ => Err(format!("mir fmt argument type {ty}")),
+        }
+    }
+
+    // Evaluate the compressed rt template used by format_args!. This is only
+    // exact for holes without a format spec whose concrete Display impls are
+    // the pure standard implementations accepted above.
+    fn mir_format_arguments(
+        &mut self,
+        template: &MirValue<'tcx>,
+        args: &MirValue<'tcx>,
+        suffix: usize,
+    ) -> Result<MirValue<'tcx>, String> {
+        let MirShape::FormatTemplate(bytes) = &template.shape else {
+            return Err("mir fmt template".into());
+        };
+        let MirShape::Tuple(constructors) = &args.shape else {
+            return Err("mir fmt constructor array".into());
+        };
+        let tokens = Lower::fmt_template(bytes).ok_or("mir fmt template encoding")?;
+        let buf = self
+            .lower
+            .unique_local(format!("baMirFmt{suffix}"));
+        let mut lines = vec![format!("let {buf} = \"\".clone()")];
+        for token in tokens {
+            match token {
+                FmtToken::Lit(piece) => {
+                    if !piece.is_empty() {
+                        lines.push(format!(
+                            "{buf}.push(\"{}\")",
+                            Lower::fmt_escape(&piece)
+                        ));
+                    }
+                }
+                FmtToken::Hole { position, spec } => {
+                    if spec.is_some() {
+                        return Err("mir fmt spec".into());
+                    }
+                    let Some(argument) = constructors.get(position as usize) else {
+                        return Err("mir fmt hole position".into());
+                    };
+                    let MirShape::FormatArgument(value) = &argument.shape else {
+                        return Err("mir fmt non-display argument".into());
+                    };
+                    self.mir_fmt_push(&buf, value, &mut lines)?;
+                }
+            }
+        }
+        lines.push(buf);
+        Ok(MirValue {
+            text: block(&lines),
+            ty: self.tcx().types.str_,
+            shape: MirShape::FormattedText,
+        })
+    }
+
+    // Invoke an already translated local function whose exact concrete
+    // signature matches the MIR values. Unlike the generic external-MIR path
+    // this does not reinterpret types: every parameter and the result must
+    // have the same erased Blood type as the translated function, and the
+    // callee must have no propagated effects, loans, snapshots, streams or
+    // error-channel adaptation. It is a raw textual call to the real body,
+    // not a semantic shortcut.
+    fn invoke_plain_local(
+        &mut self,
+        target: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        inputs: &[MirValue<'tcx>],
+        output_ty: Ty<'tcx>,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        if !target.is_local() || args.iter().any(|arg| arg.as_region().is_none()) {
+            return Ok(None);
+        }
+        let key = self.lower.call_key(target, args)?;
+        let Some(function) = self.lower.program.functions.get(&key) else {
+            return Ok(None);
+        };
+        let exact_effects = function.effects.mutable.is_empty()
+            && function.effects.needs.is_empty()
+            && function.effects.fails.is_empty();
+        let exact_shape = function.copied_callback.is_none()
+            && function.loan_projection.is_none()
+            && !function.snapshot_text
+            && !function.snapshot_borrows
+            && function.error.is_none()
+            && !function.error_value
+            && function.streams.is_empty()
+            && function.readers.is_empty()
+            && function.callables.is_empty()
+            && function.generics.is_empty()
+            && !function.fmt_lower_hex
+            && function.fmt_param.is_none();
+        if !exact_effects || !exact_shape || function.todo.is_some() {
+            return Err(format!("mir local call shape {}", function.name));
+        }
+        if function.params.len() != inputs.len() {
+            return Err(format!("mir local arity {}", function.name));
+        }
+        let mut values = Vec::new();
+        for (index, ((_, expected), input)) in
+            function.params.iter().zip(inputs.iter()).enumerate()
+        {
+            let actual = self.lower.ty(input.ty)?;
+            if *expected != actual {
+                return Err(format!(
+                    "mir local input type {}: {expected} vs {actual}",
+                    function.name
+                ));
+            }
+            let mut value = input.text.clone();
+            if function.owned.contains(&index) {
+                value = format!("move {value}");
+            }
+            values.push(value);
+        }
+        let actual_output = self.lower.ty(output_ty)?;
+        if function.output != actual_output {
+            return Err(format!(
+                "mir local output type {}: {} vs {actual_output}",
+                function.name, function.output
+            ));
+        }
+        self.lower.calls.push(Call {
+            target: key,
+            handles_error: false,
+            origins: vec![None; inputs.len()],
+        });
+        Ok(Some(MirValue {
+            text: format!("{}({})", function.name, values.join(", ")),
+            ty: output_ty,
+            shape: MirShape::Plain,
+        }))
     }
 
     // A dependency can wrap str::trim_matches in a tiny function. rustc
@@ -1235,8 +1469,47 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 for operand in args.iter() {
                     inputs.push(self.eval_operand(&operand.node, &env)?);
                 }
-                let result = if target.is_none() {
+                let result = if inputs.len() == 1
+                    && matches!(inputs[0].shape, MirShape::FormattedText)
+                    && self.tcx().item_name(id).as_str() == "to_string"
+                    && self.tcx().trait_of_assoc(id).is_some_and(|owner| {
+                        matches!(
+                            self.tcx().def_path_str(owner).as_str(),
+                            "alloc::string::ToString" | "std::string::ToString"
+                        )
+                    })
+                {
+                    // FormattedText is already the exact output of the receiver's
+                    // Display implementation, so the standard ToString conversion
+                    // is an identity on the materialized UTF-8 text.
+                    MirValue {
+                        text: inputs[0].text.clone(),
+                        ty: self.local_ty(destination.local),
+                        shape: MirShape::FormattedText,
+                    }
+                } else if target.is_none() {
                     return Err("mir diverging dependency call".into());
+                } else if self.tcx().crate_name(id.krate).as_str() == "core"
+                    && self.tcx().def_path_str(id).contains("fmt::rt::Argument")
+                    && self.tcx().item_name(id).as_str() == "new_display"
+                    && inputs.len() == 1
+                {
+                    let input = inputs[0].clone();
+                    MirValue {
+                        text: input.text.clone(),
+                        ty: self.local_ty(destination.local),
+                        shape: MirShape::FormatArgument(Box::new(input)),
+                    }
+                } else if self.tcx().crate_name(id.krate).as_str() == "core"
+                    && self.tcx().def_path_str(id).contains("fmt::Arguments")
+                    && self.tcx().item_name(id).as_str() == "new"
+                    && inputs.len() == 2
+                {
+                    self.mir_format_arguments(
+                        &inputs[0],
+                        &inputs[1],
+                        destination.local.as_usize(),
+                    )?
                 } else if self.tcx().intrinsic(id).is_some() {
                     if self
                         .tcx()
@@ -1297,8 +1570,26 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     self.value(text, self.instantiate(self.local_ty(destination.local)))
                 } else {
                     let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
-                    if resolved.is_local()
-                        || !self.tcx().is_mir_available(resolved)
+                    let output_ty = self.instantiate(self.local_ty(destination.local));
+                    if let Some(local_result) =
+                        self.invoke_plain_local(resolved, resolved_args, &inputs, output_ty)?
+                    {
+                        if !destination.projection.is_empty() {
+                            return Err("mir call destination".into());
+                        }
+                        env.insert(destination.local, local_result);
+                        let Some(next) = target else {
+                            path.remove(&start);
+                            return env
+                                .get(&destination.local)
+                                .cloned()
+                                .ok_or_else(|| "mir diverging call".into());
+                        };
+                        let out = self.eval_block(*next, env, gas, path);
+                        path.remove(&start);
+                        return out;
+                    }
+                    if !self.tcx().is_mir_available(resolved)
                         || self.tcx().intrinsic(resolved).is_some()
                         || self
                             .tcx()
@@ -2349,7 +2640,39 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let input_types: Vec<_> = hir_args
             .iter()
-            .map(|arg| self.check.expr_ty_adjusted(arg))
+            .map(|arg| {
+                let adjusted = self.check.expr_ty_adjusted(arg);
+                let unadjusted = self.check.expr_ty(arg);
+                // A concrete value coerced to a trait object still carries its
+                // concrete implementation. rustc records the unsize in the
+                // adjustment chain even when the coerced expression's node type
+                // is already the object type. Recover the referent of the last
+                // pre-unsize reference; that referent is the concrete impl type
+                // whose vtable Rust selects. True object dispatch is rejected
+                // later rather than guessed.
+                if let ty::Ref(_, object, hir::Mutability::Not) = adjusted.kind()
+                    && matches!(object.kind(), ty::Dynamic(..))
+                {
+                    let chain = self.check.expr_adjustments(arg);
+                    chain
+                        .iter()
+                        .rposition(|adjustment| matches!(adjustment.kind, Adjust::Pointer(_)))
+                        .and_then(|position| {
+                            let before = if position == 0 {
+                                unadjusted
+                            } else {
+                                self.check.instantiate(chain[position - 1].target)
+                            };
+                            match before.kind() {
+                                ty::Ref(_, implementor, hir::Mutability::Not) => Some(*implementor),
+                                _ => None,
+                            }
+                        })
+                        .unwrap_or(unadjusted)
+                } else {
+                    adjusted
+                }
+            })
             .collect();
         if input_types.iter().any(|input| match input.kind() {
             ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
