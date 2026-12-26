@@ -1,8 +1,40 @@
-# Build apps from scratch in Blood
+# Blood Anything
 
-**Blood Anything** is a skill for coding agents. Describe the app you want to build in [Blood](https://blood-lang.org/), and the skill guides your agent through writing the code, testing it and building a release.
+**Translate Rust into [Blood](https://blood-lang.org/) and check both versions on the same inputs.** The experimental translator generates editable Blood code from supported Rust functions, crates and Cargo workspaces. It marks unsupported functions with `TODO` and points to their Rust source.
 
-Already have an app? You can also move one piece at a time to Blood and check that it still behaves the same way.
+<a href="docs/assets/rust-to-blood.mp4?raw=true">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/translate-mobile.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/translate.png">
+    <source media="(max-width: 640px)" srcset="docs/assets/translate-mobile.gif">
+    <img src="docs/assets/translate.gif" width="100%" alt="Watch the 30-second demo of Rust and generated Blood returning the same results for square.">
+  </picture>
+</a>
+
+[Watch the 30-second demo](docs/assets/rust-to-blood.mp4?raw=true) · [Film credits](docs/assets/film-credits.md) · [Cargo workspaces](docs/status.md#cargo-workspace-translation) · [Build your first app](#build-your-first-app) · [Install](#install) · [Latest release](https://github.com/cmdr-chara/blood-anything/releases/latest)
+
+## See it run
+
+From the repository root, run this on Linux or macOS with Python 3.10+, Rust, [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and a native linker.
+
+~~~sh
+python3 examples/translate/demo.py
+~~~
+
+The demo translates [four Rust functions](examples/translate/math.rs) and prints the generated Blood. All **128 comparisons** pass. Then it changes `x * x` to `x + x` in a temporary copy. The check catches the bug at `square(1)` — Rust returns **1** and the edited Blood returns **2**. The demo reruns the original and all 128 comparisons pass again.
+
+## Rust translation coverage
+
+| Linux x86-64, default features | Function bodies passing `blood check` | TODOs | Native tests passed |
+| --- | ---: | ---: | ---: |
+| [Ten Rust libraries](docs/status.md#typed-library-inventory) | 4,211 / 6,692 (62.93%) | 2,481 | 2,188 / 2,188 |
+| [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 12,865 / 29,796 (43.18%) | 16,931 | 348 / 348 |
+
+The percentages count active Rust function bodies. Native tests exercise a subset of the generated code. [Try the typed translator](#rust-functions-and-modules) · [Migrate existing code](#migrate-existing-code)
+
+## Build your first app
+
+Blood Anything also includes a skill for coding agents. Describe the app you want to build in Blood, and the skill guides your agent through writing the code, testing it and building a release.
 
 <p align="center">
   <a href="#build-your-first-app">
@@ -14,10 +46,6 @@ Already have an app? You can also move one piece at a time to Blood and check th
     </picture>
   </a>
 </p>
-
-[Build your first app](#build-your-first-app) · [Install](#install) · [Migrate existing code](#migrate-existing-code) · [Latest release](https://github.com/cmdr-chara/blood-anything/releases/latest)
-
-## Build your first app
 
 Start with an empty project folder, the Blood compiler and a coding agent with the [skill installed](#install). You don’t need Rust or an existing codebase.
 
@@ -59,18 +87,9 @@ If you already have a working program, use it as the reference. Ask your agent t
 
 [Plan a whole app migration](skills/blood-anything/references/whole-app.md) · [Compare performance](#benchmarks)
 
-### See it run
+### Keep the generated code
 
-The bundled translator can run locally without an agent. This demo translates four [Rust functions](examples/translate/math.rs) and compares their results with the generated Blood code.
-
-<picture>
-  <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/translate-mobile.png">
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/translate.png">
-  <source media="(max-width: 640px)" srcset="docs/assets/translate-mobile.gif">
-  <img src="docs/assets/translate.gif" width="100%" alt="Rust and Blood implementations of square. Both produce the same result for 0, 1, -1, 2 and 7.">
-</picture>
-
-**You’ll need** Linux or macOS, Python 3.10+, Rust, [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and a native linker. Generated packages pin this compiler version. Run this from the root of the [cloned repository](#install).
+To save the [demo](#see-it-run) output for editing, run the translator directly from the repository root.
 
 ~~~sh
 python3 skills/blood-anything/scripts/ba.py translate \
@@ -83,7 +102,7 @@ Look for **`"verified_samples": 128`**. That means all four functions matched on
 
 ### Rust functions and modules
 
-**Rust → Blood translation is experimental.** On ten Rust libraries on Linux x86-64, `translate --rustc` generated 4,211 of 6,692 active function bodies (62.93%) and left 2,481 TODOs (37.07%). All ten packages passed `blood check` and 2,188 native tests. With default features, `libm` reached 1,029/1,029 active source bodies. [Coverage by library](docs/status.md#typed-library-inventory)
+Coverage varies by library. With default features, `libm` reached 1,029/1,029 active source bodies. [Coverage by library](docs/status.md#typed-library-inventory)
 
 For a Cargo workspace, add `--workspace` to link local libraries and binaries, including renamed dependencies. The generated package has a namespace per target and a separate file per Rust module. [Workspace example and coverage](docs/status.md#cargo-workspace-translation)
 
