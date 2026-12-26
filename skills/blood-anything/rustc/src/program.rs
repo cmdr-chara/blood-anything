@@ -106,6 +106,9 @@ pub struct Function<'tcx> {
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub copied_callback: Option<DefId>,
+    // Owned symbolic arrays represented as vectors retain their Rust length
+    // constraint through an entry assertion against the const witness.
+    pub array_len_guards: Vec<(usize, String)>,
     // Repeated trait instances require a verified dispatch body. Never
     // lower the generic expression with just the first instance.
     pub(crate) repeated_bound: bool,
@@ -2743,6 +2746,17 @@ impl<'tcx> Function<'tcx> {
                             .walk()
                             .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
                     {
+                        if matches!(ty.kind(), ty::Array(..)) && !ty.is_ref() {
+                            self.owned.insert(index);
+                            if let ty::ConstKind::Param(length) = size.kind() {
+                                self.array_len_guards.push((
+                                    index,
+                                    type_param_name(length.name, length.index),
+                                ));
+                            }
+                            self.params.push((name, format!("Vec<{}>", types.blood(*element)?)));
+                            continue;
+                        }
                         return Err("unevaluated array length".into());
                     }
                     if ty.is_mutable_ptr() {

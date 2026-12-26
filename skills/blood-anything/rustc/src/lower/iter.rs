@@ -976,7 +976,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             value = format!("move {value}");
         }
-        setup.push(format!("let {name}: {} = {value}", self.ty(ty)?));
+        let declared = if matches!(ty.kind(), ty::Array(_, size) if matches!(size.kind(), ty::ConstKind::Param(_)))
+            && let Some(index) = self.input_origin(recv)
+        {
+            self.program.functions[&self.key].params[index]
+                .1
+                .clone()
+        } else {
+            self.ty(ty)?
+        };
+        setup.push(format!("let {name}: {declared} = {value}"));
         Ok(name)
     }
 
@@ -1878,6 +1887,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                         return Ok((indexed, false));
                     }
                 }
+                let consuming_symbolic_array = op.as_str() == "into_iter"
+                    && matches!(ty.kind(), ty::Array(_, size) if matches!(size.kind(), ty::ConstKind::Param(_)))
+                    && self.input_origin(recv).is_some_and(|index| {
+                        self.program.functions[&self.key].params[index]
+                            .1
+                            .starts_with("Vec<")
+                    });
+                if consuming_symbolic_array {
+                    return Ok((format!("move {source}"), false));
+                }
                 return Ok((format!("{mode}{source}"), mode.is_empty()));
             }
             if self
@@ -2609,7 +2628,38 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             // Bind the owned input once, even when evaluating it has effects.
             // The move loop yields owned elements in order and releases the
-            // remaining tail on early exit.
+            // remaining tail on early exit. An owned symbolic array parameter
+            // uses the same consuming Vec representation; its length guard is
+            // emitted at the function boundary.
+            let symbolic_array_element = match self.check.expr_ty(x).kind() {
+                ty::Array(element, size)
+                    if matches!(size.kind(), ty::ConstKind::Param(_))
+                        && self.input_origin(x).is_some_and(|index| {
+                            self.program.functions[&self.key].params[index]
+                                .1
+                                .starts_with("Vec<")
+                        }) =>
+                {
+                    Some(*element)
+                }
+                _ => None,
+            };
+            if let Some(element) = symbolic_array_element
+                && !self.check.expr_ty_adjusted(x).is_ref()
+                && (!self.program.types.is_copy(element)
+                    || (!prefer_indexed && element.has_param()))
+            {
+                if !matches!(element.kind(), ty::Param(_)) && !self.owned_vector_element(element) {
+                    return Err("owned array iteration element".into());
+                }
+                let source = self.collection(x, true, setup)?;
+                if prefer_indexed && !element.has_param()
+                    && self.program.types.snapshot_cloneable_data(element)
+                {
+                    return Ok((source, true));
+                }
+                return Ok((format!("move {source}"), false));
+            }
             if let ty::Adt(def, args) = self.check.expr_ty(x).kind()
                 && !self.check.expr_ty_adjusted(x).is_ref()
                 && let element = args.type_at(0)
