@@ -10,6 +10,7 @@ mod thread_local;
 mod traits;
 mod transparent;
 mod wide;
+mod wide_division;
 
 use crate::program::{Call, Effects, Key, Program, normalized_signature};
 use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};

@@ -215,9 +215,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         // wider RHS. Compare its original magnitude before dropping the suffix.
         if let E::Lit(lit) = expr.kind
             && let LitKind::Int(n, _) = lit.node
-            && n.get() < u128::from(width)
         {
-            return Ok(format!("{}{target_ty}", n.get()));
+            if n.get() < u128::from(width) {
+                return Ok(format!("{}{target_ty}", n.get()));
+            }
+            return Err("unsupported width".into());
+        }
+        if wide_int(source) {
+            let raw = self.wide_value(expr)?;
+            let count = self.unique_local(format!("baShiftWide{}", expr.hir_id.local_id.as_u32()));
+            let mut lines = vec![format!("let {count}: (u64, u64) = {raw}")];
+            let checked = self.tcx.sess.overflow_checks();
+            if checked {
+                lines.push(format!("assert {count}.1 == 0 && {count}.0 < {width}"));
+            }
+            let narrowed = if target_ty != "u64" {
+                format!("{count}.0.to_{target_ty}()")
+            } else {
+                format!("{count}.0")
+            };
+            let result = if checked {
+                narrowed
+            } else {
+                format!("({narrowed} & {})", width - 1)
+            };
+            return Ok(with_setup(lines, result));
         }
         let source_ty = self.ty(source)?;
         let raw = self.expr(expr)?;
@@ -357,7 +379,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = self.tcx.item_name(id);
         let name = name.as_str();
         if wide_int(integer) {
-            return self.wide_method(receiver, name, args);
+            return self.wide_method(receiver, name, args, id);
         }
         if matches!(name, "to_be_bytes" | "to_le_bytes" | "to_ne_bytes") && args.is_empty() {
             return self.encode_bytes(e, integer, receiver, name);

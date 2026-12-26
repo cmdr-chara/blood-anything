@@ -60,6 +60,21 @@ pub fn order_div() -> i128 {
     x /= { x = 50; 5 };
     x
 }
+pub fn min_literal() -> i128 { -170141183460469231731687303715884105728i128 }
+pub fn clone_dot(x: i128) -> i128 { x.clone() }
+pub fn toowned_dot(x: i128) -> i128 { x.to_owned() }
+mod homonyms {
+    pub trait Homonym {
+        fn clone(&self) -> i128;
+        fn pow(&self, n: u32) -> i128;
+    }
+    impl Homonym for i128 {
+        fn clone(&self) -> i128 { 42 }
+        fn pow(&self, _n: u32) -> i128 { 43 }
+    }
+}
+pub fn clone_homonym(x: i128) -> i128 { homonyms::Homonym::clone(&x) }
+pub fn pow_homonym(x: i128) -> i128 { homonyms::Homonym::pow(&x, 2) }
 """)
             oracle = root / "oracle.rs"
             oracle.write_text("""
@@ -135,6 +150,13 @@ fn main() {
                 lines.append(f"    assert baport.neg({pair(value)}) == {pair(expected)}")
             lines.append(f"    assert baport.order_add() == {pair(25)}")
             lines.append(f"    assert baport.order_div() == {pair(10)}")
+            i128_min = -(1 << 127)
+            lines.append(f"    assert baport.min_literal() == {pair(i128_min)}")
+            probe = (1 << 100) + 123
+            lines.append(f"    assert baport.clone_dot({pair(probe)}) == {pair(probe)}")
+            lines.append(f"    assert baport.toowned_dot({pair(probe)}) == {pair(probe)}")
+            lines.append(f"    assert baport.clone_homonym({pair(probe)}) == {pair(42)}")
+            lines.append(f"    assert baport.pow_homonym({pair(probe)}) == {pair(43)}")
             lines.append("}")
             test = port / "signed_test.blood"
             test.write_text("\n".join(lines) + "\n")

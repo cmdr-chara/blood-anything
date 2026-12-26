@@ -1407,11 +1407,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         arg: &'tcx Expr<'tcx>,
         expected_moves: Option<&[bool]>,
     ) -> Code {
-        if matches!(self.check.expr_ty(arg).peel_refs().kind(), ty::Closure(..))
-            && matches!(arg.kind, E::Path(_) | E::Field(..))
-        {
-            return self.expr(arg);
-        }
         let mut value = arg;
         while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
             value = inner;
@@ -1429,6 +1424,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(&closure) = self.local_closures.get(&key)
         {
             return self.closure_literal(closure, expected_moves);
+        }
+        if matches!(self.check.expr_ty(arg).peel_refs().kind(), ty::Closure(..))
+            && matches!(arg.kind, E::Path(_) | E::Field(..))
+        {
+            return self.expr(arg);
         }
         if let ty::Param(param) = self.check.expr_ty(value).peel_refs().kind()
             && matches!(value.kind, E::Path(_))
