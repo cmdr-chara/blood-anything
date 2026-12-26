@@ -842,6 +842,41 @@ fn hdr_readers() {
 }
 
 
+
+fn farbfeld_read_image() {
+    use image::ImageDecoder;
+    use image::codecs::farbfeld::FarbfeldDecoder;
+    use std::io::Cursor;
+
+    let pixel = [1u8, 2, 3, 4, 5, 6, 7, 8];
+    let mut encoded = b"farbfeld".to_vec();
+    encoded.extend_from_slice(&1u32.to_be_bytes());
+    encoded.extend_from_slice(&1u32.to_be_bytes());
+    encoded.extend_from_slice(&pixel);
+    let mut decoder = FarbfeldDecoder::new(Cursor::new(&encoded)).unwrap();
+    let mut rust_buf = vec![0u8; 8];
+    decoder.read_image(&mut rust_buf).unwrap();
+    let expected = [2u8, 1, 4, 3, 6, 5, 8, 7];
+    assert_eq!(rust_buf, expected);
+
+    let list = |data: &[u8]| {
+        data.iter()
+            .map(|byte| format!("{byte}u8"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    println!("test \"farbfeld read image result equality\" {{");
+    println!(
+        "    let decoder = FarbfeldDecoder<WitnessTape> {{ width: 1, height: 1, reader: WitnessTape {{ data: [{}], at: 0, calls: 0, fail_at: 4294967295 }} }}",
+        list(&pixel)
+    );
+    println!("    let buf: Vec<u8> = [{}]", list(&[0u8; 8]));
+    println!("    assert match (try codecs__farbfeld__FarbfeldDecoder_R__read_image<WitnessTape>(mut decoder, mut buf)) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert buf == [{}]", list(&expected));
+    println!("    assert decoder.reader.at == 8 && decoder.reader.calls == 1");
+    println!("}}\n");
+}
+
 fn webp_metadata_setters() {
     use image::codecs::webp::{WebPDecoder, WebPEncoder};
     use image::{ExtendedColorType, ImageDecoder, ImageEncoder};
@@ -931,6 +966,7 @@ fn png_xmp_metadata() {
 
 pub fn image() {
     println!("{IMAGE}");
+    farbfeld_read_image();
     webp_metadata_setters();
     png_xmp_metadata();
     hdr_readers();
