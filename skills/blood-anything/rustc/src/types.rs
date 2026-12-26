@@ -158,6 +158,26 @@ pub fn reveal_local_opaque<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> Ty<'tcx
     ty
 }
 
+fn opaque_declares_iterator<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    let ty::Alias(_, alias) = ty.kind() else {
+        return false;
+    };
+    let ty::AliasTyKind::Opaque { def_id } = alias.kind else {
+        return false;
+    };
+    let Some(iterator) = tcx.lang_items().iterator_trait() else {
+        return false;
+    };
+    tcx.explicit_item_bounds(def_id)
+        .iter_instantiated_copied(tcx, alias.args)
+        .any(|clause| {
+            let (clause, _) = clause.skip_norm_wip();
+            clause.as_trait_clause().is_some_and(|bound| {
+                trait_includes(tcx, bound.skip_binder().def_id(), iterator)
+            })
+        })
+}
+
 pub fn shared_str(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
 }
@@ -2142,7 +2162,7 @@ impl<'tcx> Types<'tcx> {
             }
         }
         let revealed = reveal_local_opaque(tcx, ty);
-        if revealed != ty {
+        if revealed != ty && opaque_declares_iterator(tcx, ty) {
             return self.blood(revealed);
         }
         if let Some(normal) = self.normalized_alias(ty) {

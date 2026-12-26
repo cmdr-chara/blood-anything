@@ -5449,11 +5449,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let mut lines = Vec::new();
-        let receiver_ty = crate::types::reveal_local_opaque(
-            self.tcx,
-            self.check.expr_ty(hir_args[0]),
-        );
-        let temporary_receiver = !receiver_ty.is_ref()
+        let raw_receiver_ty = self.check.expr_ty(hir_args[0]);
+        let receiver_ty = crate::types::reveal_local_opaque(self.tcx, raw_receiver_ty);
+        let temporary_receiver = receiver_ty != raw_receiver_ty
+            && !receiver_ty.is_ref()
             && !hir_args[0].is_syntactic_place_expr()
             && !receiver_ty.needs_drop(
                 self.tcx,
@@ -5463,7 +5462,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             // An owned non-place temporary cannot be observed after the call.
             // It can therefore be materialized as a mutable machine slot; the
             // needs_drop check above excludes an end-of-scope Drop effect.
-            let temporary = format!("baMaTemp{}", site.hir_id.local_id.as_u32());
+            let temporary = self.unique_local(format!(
+                "baMaTemp{}",
+                site.hir_id.local_id.as_u32()
+            ));
             let rendered = self.ty(receiver_ty)?;
             let value = self.expr(hir_args[0])?;
             lines.push(format!("let {temporary}: {rendered} = {value}"));

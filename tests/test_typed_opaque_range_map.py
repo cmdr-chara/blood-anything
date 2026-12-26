@@ -180,6 +180,14 @@ pub fn panic_second() -> Option<i32> {
     let _ = it.next();
     it.next()
 }
+
+pub fn unwrap_none_numbers() -> impl Iterator<Item = i32> {
+    (0..1).map(|_| None::<i32>.unwrap())
+}
+pub fn unwrap_none_first() -> Option<i32> {
+    unwrap_none_numbers().next()
+}
+
 pub fn generic_first<T: Iterator<Item = i32>>(mut it: T) -> Option<i32> {
     it.next()
 }
@@ -199,6 +207,15 @@ pub fn reject_drop_output() -> impl Iterator<Item = String> {
 }
 pub fn use_reject_drop_output() -> Option<String> {
     reject_drop_output().next()
+}
+
+
+#[derive(Copy, Clone)]
+struct HiddenCopy(i32);
+pub fn custom_opaque() -> impl Copy { HiddenCopy(1) }
+pub fn custom_opaque_local() {
+    let x = custom_opaque();
+    let _y = x;
 }
 
 pub fn wide_numbers() -> impl Iterator<Item = u128> {
@@ -256,6 +273,7 @@ fn main() {
     assert_eq!(interleaved_closures(), 2334);
     assert_eq!(panic_first(), Some(11));
     assert!(std::panic::catch_unwind(|| panic_second()).is_err());
+    assert!(std::panic::catch_unwind(|| unwrap_none_first()).is_err());
 }
 '''
 
@@ -311,6 +329,8 @@ class TypedOpaqueRangeMap(unittest.TestCase):
                 "panic_numbers",
                 "panic_first",
                 "panic_second",
+                "unwrap_none_numbers",
+                "unwrap_none_first",
             }
             for name in positive:
                 self.assertIsNone(items[name]["todo"], name)
@@ -324,6 +344,7 @@ class TypedOpaqueRangeMap(unittest.TestCase):
                 "generic_first_plus_one",
                 "use_reject_ref_input",
                 "use_reject_drop_output",
+                "custom_opaque_local",
             }:
                 self.assertIsNotNone(items[name]["todo"], name)
             blood = (port / "port.blood").read_text()
@@ -390,28 +411,36 @@ test "terminal next keeps closure identity and panic effects" {
             (port / "panic.blood").write_text('''namespace baport
 
 test "panic inside closure traps" {
-    assert panic_second() == Option<i32>.None
+    let _ = panic_second()
+}
+
+test "unwrap none inside closure traps" {
+    let _ = unwrap_none_first()
 }
 ''')
             panic_db = root / "panic-native" / "panic.db"
             panic_db.parent.mkdir()
-            trapped = subprocess.run(
-                [
-                    "blood",
-                    "test",
-                    "panic inside closure traps",
-                    "--engine",
-                    "native",
-                    "--db",
-                    str(panic_db),
-                ],
-                cwd=port,
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(trapped.returncode, 0, trapped.stdout + trapped.stderr)
-            self.assertIn("blood trap:", trapped.stdout + trapped.stderr)
+            for panic_test in (
+                "panic inside closure traps",
+                "unwrap none inside closure traps",
+            ):
+                trapped = subprocess.run(
+                    [
+                        "blood",
+                        "test",
+                        panic_test,
+                        "--engine",
+                        "native",
+                        "--db",
+                        str(panic_db),
+                    ],
+                    cwd=port,
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(trapped.returncode, 0, trapped.stdout + trapped.stderr)
+                self.assertIn("blood trap:", trapped.stdout + trapped.stderr, panic_test)
 
 
     def test_closure_coercions_are_not_zero_sized_machine_values(self):
