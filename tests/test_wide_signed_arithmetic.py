@@ -42,6 +42,7 @@ pub fn div(a: i128, b: i128) -> i128 { a / b }
 pub fn rem(a: i128, b: i128) -> i128 { a % b }
 pub fn pow(a: i128, n: u32) -> i128 { a.pow(n) }
 pub fn neg(a: i128) -> i128 { -a }
+pub fn magnitude(a: i128) -> u128 { a.unsigned_abs() }
 pub fn compound(a: i128, b: i128) -> i128 {
     let mut out = a;
     out += b;
@@ -94,6 +95,7 @@ fn main() {
         1i128 << 100, -(1i128 << 100), (1i128 << 64) + 3,
     ];
     for &a in &values {
+        println!("magnitude {a} {}", a.unsigned_abs());
         for &b in &values {
             print_case("case", a, b);
         }
@@ -142,6 +144,9 @@ fn main() {
                     a, b, add, sub, mul, div, rem = map(int, parts[1:])
                     for name, expected in [("add", add), ("sub", sub), ("mul", mul), ("div", div), ("rem", rem)]:
                         lines.append(f"    assert baport.{name}({pair(a)}, {pair(b)}) == {pair(expected)}")
+                elif parts[0] == "magnitude":
+                    a, expected = map(int, parts[1:])
+                    lines.append(f"    assert baport.magnitude({pair(a)}) == {pair(expected)}")
                 elif parts[0] == "pow":
                     _, a, n, expected = parts
                     lines.append(f"    assert baport.pow({pair(int(a))}, {n}u32) == {pair(int(expected))}")

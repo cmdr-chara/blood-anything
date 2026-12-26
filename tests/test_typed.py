@@ -2073,6 +2073,43 @@ pub fn unsupported() -> std::mem::MaybeUninit<String> {
         self.assertEqual(report["verified_samples"], 128)
         self.assertEqual(report["blocked"], 1)
 
+    def test_discarded_byte_writes_and_padded_static_field(self):
+        source = self.root / "bytes.rs"
+        source.write_text("""
+use std::mem::MaybeUninit;
+#[repr(C)]
+struct Table { prefix: u8, digits: [u16; 3] }
+static TABLE: Table = Table { prefix: 17, digits: [31, 41, 59] };
+pub fn fill(buf: &mut [MaybeUninit<u8>], count: &mut usize) {
+    buf[{ *count += 1; *count }].write({
+        *count *= 2;
+        *TABLE.digits.get(*count).unwrap() as u8
+    });
+    unsafe { buf.get_unchecked_mut(3).write(7) };
+}
+pub fn returned(buf: &mut [MaybeUninit<u8>]) -> &mut u8 { buf[0].write(42) }
+""")
+        port = self.root / "port"
+        _, items = self.translate(source, port)
+        self.assertIsNone(items["fill"]["todo"])
+        self.assertTrue(items["returned"]["todo"])
+        (port / "bytes_test.blood").write_text("""namespace baport
+test "evaluate slot once before byte and preserve unwritten slots" {
+    let bytes = [Option<u8>.None; 4]
+    let count = 0u64
+    fill(mut bytes, mut count)
+    assert count == 2
+    assert bytes[0].is_none() && bytes[2].is_none()
+    assert bytes[1].unwrap_or(0) == 59 && bytes[3].unwrap_or(0) == 7
+}
+""")
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "test.db"],
+            cwd=port, capture_output=True, text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result.stdout)
+
     def test_phantom_fields_keep_the_enclosing_type(self):
         source = self.root / "markers.rs"
         source.write_text("""

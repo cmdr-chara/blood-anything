@@ -7532,6 +7532,60 @@ fn mutable_slice_snapshots() {
     }
 }
 
+fn integer_digits() {
+    fn check_bytes(len: usize, start: usize, text: &str) {
+        for i in 0..len {
+            let expected = text.as_bytes().get(i.wrapping_sub(start)).copied().unwrap_or(255);
+            println!("    assert buf[{i}].unwrap_or(0) == {expected}");
+        }
+    }
+
+    let mut buffer = itoa::Buffer::new();
+    macro_rules! unsigned {
+        ($ty:ident) => {{
+            let len = buffer.format($ty::MAX).len();
+            let mut inputs = vec![0, 1, 9, 10, 99, 100, $ty::MAX - 1, $ty::MAX];
+            for boundary in [1000u128, 10000, 10u128.pow(16), 10u128.pow(32)] {
+                if boundary < $ty::MAX as u128 {
+                    let x = boundary as $ty;
+                    inputs.extend([x - 1, x, x + 1]);
+                }
+            }
+            for x in inputs {
+                let ty = stringify!($ty);
+                let text = buffer.format(x);
+                let arg = if $ty::BITS == 128 {
+                    format!("({}u64, {}u64)", x as u64, (x as u128) >> 64)
+                } else {
+                    format!("{x}{ty}")
+                };
+                println!("test \"{ty} decimal {x}\" {{");
+                println!("    let buf = [Option<u8>.Some(255); {len}]");
+                println!("    assert {ty}_fmt({arg}, mut buf) == {}", len - text.len());
+                check_bytes(len, len - text.len(), text);
+                println!("}}");
+            }
+        }};
+    }
+    unsigned!(u8);
+    unsigned!(u16);
+    unsigned!(u32);
+    unsigned!(u64);
+    unsigned!(u128);
+
+    println!("struct Seven {{}}");
+    println!("impl BaConst_usize for Seven {{ fn value() -> u64 {{ 7 }} }}");
+    for (function, start) in [("enc_16lsd<Seven>", 7), ("enc_16lsd__7", 7), ("enc_16lsd__23", 23)] {
+        for n in [0u64, 1, 1234567890123456, 9999999999999999] {
+            println!("test \"{function} padded digits {n}\" {{");
+            println!("    let buf = [Option<u8>.Some(255); 40]");
+            println!("    {function}(mut buf, {n}u64)");
+            check_bytes(40, start, &format!("{n:016}"));
+            println!("}}");
+        }
+    }
+}
+
 fn buffer_sizes<T: Clone + Default>(prefix: &str, new: T) {
     // Both pinned buffers contain a single byte array. Compare its length
     // without inspecting any uninitialized Rust storage.
@@ -8582,7 +8636,10 @@ fn main() {
             typed_external::itertools();
             typed_missing::itertools();
         }
-        Some("itoa") => buffer_sizes("", itoa::Buffer::new()),
+        Some("itoa") => {
+            buffer_sizes("", itoa::Buffer::new());
+            integer_digits();
+        }
         Some("ryu") => buffer_sizes("buffer__", ryu::Buffer::new()),
         Some("imageproc-panics") => rect_tryfrom_panic_tests(),
         Some("imageproc") => {

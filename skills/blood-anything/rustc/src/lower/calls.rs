@@ -731,6 +731,64 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some((table, index))
     }
 
+    // MaybeUninit<u8> is represented as Option<u8>. Only a discarded
+    // write result can be lowered without carrying the returned &mut u8.
+    pub(super) fn discarded_byte_write(
+        &mut self,
+        mut call: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        // The semicolon can follow an unsafe block around the call.
+        while let E::Block(body, None) = call.kind
+            && body.stmts.is_empty()
+            && let Some(tail) = body.expr
+        {
+            call = tail;
+        }
+        let E::MethodCall(_, slot, [value], _) = call.kind else {
+            return Ok(None);
+        };
+        let tcx = self.tcx;
+        let Some(id) = self.check.type_dependent_def_id(call.hir_id) else {
+            return Ok(None);
+        };
+        if tcx.item_name(id).as_str() != "write"
+            || tcx.trait_of_assoc(id).is_some()
+            || self.check.expr_ty(value) != tcx.types.u8
+            || !tcx.impl_of_assoc(id).is_some_and(|owner| {
+                tcx.type_of(owner)
+                    .skip_binder()
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::MaybeUninit))
+            })
+        {
+            return Ok(None);
+        };
+        let (buffer, index) = match slot.kind {
+            E::Index(base, index, _) if self.builtin_index(base, index) => (base, index),
+            _ => match self.unchecked_slice_method(slot, true) {
+                Some(place) => place,
+                None => return Ok(None),
+            },
+        };
+        let element = match *self.check.expr_ty(buffer).peel_refs().kind() {
+            ty::Slice(item) | ty::Array(item, _) if self.update_place(buffer) => item,
+            _ => return Ok(None),
+        };
+        if !matches!(element.kind(), ty::Adt(def, args)
+            if tcx.is_lang_item(def.did(), LangItem::MaybeUninit) && args.type_at(0) == tcx.types.u8)
+        {
+            return Ok(None);
+        }
+        // Rust borrows the slot before evaluating the byte expression.
+        let dest = self.expr(buffer)?;
+        let at = self.unique_local(format!("baByteIndex{}", call.hir_id.local_id.as_u32()));
+        Ok(Some(block(&[
+            format!("let {at}: u64 = {}", self.expr(index)?),
+            format!("assert {at} < {dest}.len()"),
+            format!("{dest}[{at}] = Option<u8>.Some({})", self.expr(value)?),
+        ])))
+    }
+
     pub(super) fn checked_slice_read(
         &self,
         e: &'tcx Expr<'tcx>,
@@ -9759,23 +9817,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Unwrapping an integer `TryFrom` conversion is a range assert followed
         // by the conversion. The input is materialized before the assert, so
-        // panics in the input keep Rust's order. A checked conversion of a
-        // const parameter may also carry a literal expect message. Other
-        // messages must still be evaluated before the range check.
-        let const_expect = if name == "expect"
-            && let [message] = args
-            && matches!(message.kind, E::Lit(_))
-            && let E::MethodCall(_, value, [], _) | E::Call(_, [value]) = receiver.kind
-            && let E::Path(ref path) = value.kind
-        {
-            matches!(
-                self.check.qpath_res(path, value.hir_id),
-                Res::Def(hir::def::DefKind::ConstParam, _)
-            )
-        } else {
-            false
-        };
-        if (name == "unwrap" && args.is_empty() || const_expect)
+        // panics in the input keep Rust's order. Only a literal expect
+        // message can be omitted without losing its evaluation effects.
+        let integer_expect =
+            name == "expect" && matches!(args, [message] if matches!(message.kind, E::Lit(_)));
+        if (name == "unwrap" && args.is_empty() || integer_expect)
             && let Some((payload, _)) = result_parts(tcx, ty)
             && payload.is_integral()
             && tcx.trait_of_assoc(id).is_none()

@@ -7543,6 +7543,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     lines.push(line);
                 }
                 StmtKind::Expr(x) | StmtKind::Semi(x) => {
+                    if let Some(write) = self.discarded_byte_write(x)? {
+                        lines.push(write);
+                        continue;
+                    }
                     // A discarded loan needs no writeback: the callee has
                     // already changed the owner in place.
                     let callee = match x.kind {
@@ -8902,7 +8906,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             return self.slice_range_expr(table, index, source);
         }
         if let Some((table, index)) = self.checked_slice_read(e) {
-            let source = self.expr(table)?;
+            let source = match self.static_table_field(table) {
+                Some(data) => data,
+                None => self.expr(table)?,
+            };
             let index = self.slice_bound(index)?;
             let ty = self.check.expr_ty(table);
             if ty.is_array() && !matches!(table.kind, E::Path(_)) {

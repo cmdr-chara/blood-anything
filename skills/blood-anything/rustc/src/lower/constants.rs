@@ -595,6 +595,42 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{} {{ {} }}", self.ty(ty)?, values.join(", ")))
     }
 
+    // Reading a Copy element of a static array field does not copy the
+    // enclosing struct. Use rustc's field offset, including any padding.
+    pub(super) fn static_table_field(&self, table: &'tcx Expr<'tcx>) -> Option<String> {
+        let E::Field(base, _) = table.kind else {
+            return None;
+        };
+        let E::Path(ref path) = base.kind else {
+            return None;
+        };
+        let Res::Def(hir::def::DefKind::Static { .. }, id) =
+            self.check.qpath_res(path, base.hir_id)
+        else {
+            return None;
+        };
+        let tcx = self.tcx;
+        let owner = self.check.expr_ty(base);
+        let ty::Adt(def, _) = owner.kind() else {
+            return None;
+        };
+        if !def.is_struct()
+            || tcx.is_foreign_item(id)
+            || tcx.is_mutable_static(id)
+            || owner != self.check.expr_ty_adjusted(base)
+        {
+            return None;
+        }
+        let field = self.check.expr_ty(table);
+        self.array_shape(field)?;
+        let env = ty::TypingEnv::fully_monomorphized();
+        let layout = tcx.layout_of(env.as_query_input(owner)).ok()?;
+        let index = self.check.field_index(table.hir_id);
+        let offset = layout.fields.offset(index.as_usize()).bytes_usize();
+        let allocation = tcx.eval_static_initializer(id).ok()?;
+        self.render_allocation(field, allocation.inner(), offset)
+    }
+
     pub(super) fn constant(&self, id: DefId) -> Code {
         let tcx = self.tcx;
         let mut owner = Some(id);
