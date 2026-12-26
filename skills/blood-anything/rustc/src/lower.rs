@@ -948,6 +948,60 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // Local slice.get_mut(i)? borrows the element in place. Propagate
+    // None before subsequent writes, and capture the index even if i
+    // changes. Restrict this to direct storage and the function's own
+    // Option return boundary.
+    fn try_slice_alias(
+        &mut self,
+        init: &'tcx Expr<'tcx>,
+        key: hir::HirId,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let E::Match(head, _, MatchSource::TryDesugar(_)) = init.kind else {
+            return Ok(false);
+        };
+        let E::Call(_, [access]) = head.kind else {
+            return Ok(false);
+        };
+        let E::MethodCall(_, base, [index], _) = access.kind else {
+            return Ok(false);
+        };
+        if self.in_closure
+            || !self.builtin_index(base, index)
+            || !self.local_field_place(base)
+            || self.mutable_range_alias(base).is_some()
+            || self.mutable_slice_chunk(base).is_some()
+            || self.mutable_array_chunk_local(base).is_some()
+            || !self
+                .check
+                .type_dependent_def_id(access.hir_id)
+                .is_some_and(|id| self.inherent_slice_method(id, &["get_mut"]))
+        {
+            return Ok(false);
+        }
+        let output = normalized_signature(self.tcx, self.key)?.output();
+        if self.program.types.borrowed(output)
+            || !output
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::Option))
+        {
+            return Ok(false);
+        }
+        let Some(root) = self.place_root(base) else {
+            return Ok(false);
+        };
+        let Some(owner) = self.exclusive_place(base, lines)? else {
+            return Ok(false);
+        };
+        let at = self.unique_local(format!("baMutAt{}", access.hir_id.local_id.as_u32()));
+        lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+        lines.push(format!("if {at} >= {owner}.len() {{ return .None }}"));
+        self.aliases.insert(key, root);
+        self.bindings.insert(key, format!("{owner}[{at}]"));
+        Ok(true)
+    }
+
     // `v[a..b]` as a mutable destination: evaluates the bounds once in the
     // range's written order and asserts the same limits Rust panics on,
     // before any argument of the enclosing call is evaluated. Returns the
@@ -5709,6 +5763,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 || mode == hir::BindingMode::MUT && !self.local_reassigned(b, key))
                             && self.check.expr_ty(init) == ty
                         {
+                            if mode == hir::BindingMode::NONE
+                                && self.try_slice_alias(init, key, &mut lines)?
+                            {
+                                continue;
+                            }
                             // A direct borrow extends a fresh struct's lifetime to
                             // the enclosing block. Give it one storage location,
                             // even when constructing it has side effects.

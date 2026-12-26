@@ -153,6 +153,45 @@ pub fn temporary(x: u32) -> u32 {
         self.assertIsNone(todos["update"])
         self.assertEqual(todos["temporary"], "borrowed place alias")
 
+    def test_optional_slice_element_alias(self):
+        todos = self.verify("""
+pub struct Mode { enabled: bool, timer: u32 }
+pub struct Search { modes: [Mode; 2], changed: u32 }
+fn pick(i: &mut usize) -> usize {
+    let j = *i;
+    *i += 1;
+    j
+}
+fn enable(s: &mut Search, index: usize) -> Option<()> {
+    let mut i = index;
+    let mode = s.modes.get_mut(pick(&mut i))?;
+    mode.enabled = true;
+    mode.timer += i as u32;
+    s.changed += 1;
+    Some(())
+}
+pub fn probe(x: u32) -> u32 {
+    let mut s = Search {
+        modes: [Mode { enabled: false, timer: 1 }, Mode { enabled: false, timer: 2 }],
+        changed: 0,
+    };
+    let success = enable(&mut s, (x % 4) as usize).is_some();
+    s.modes[0].timer + 10 * s.modes[1].timer + 100 * s.changed
+        + 1000 * success as u32 + 10000 * s.modes[1].enabled as u32
+}
+pub struct Custom { _value: u32 }
+impl Custom {
+    fn get_mut(&mut self, _: usize) -> Option<&mut u32> { None }
+}
+pub fn custom(s: &mut Custom, i: usize) -> Option<()> {
+    let v = s.get_mut(i)?;
+    *v = 1;
+    Some(())
+}
+""")
+        self.assertIsNone(todos["enable"])
+        self.assertEqual(todos["custom"], "local mutable reference alias")
+
     def test_overlapping_field_borrows_fail_before_emission(self):
         self.source.write_text("""
 struct Stats { sum: u32 }
