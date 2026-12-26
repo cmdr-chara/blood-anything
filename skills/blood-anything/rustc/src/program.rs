@@ -5082,7 +5082,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     tcx.is_lang_item(tr.def_id, crate::LangItem::Iterator) || double_ended;
                 let concrete_local_iterator = std_iterator
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
-                if (tr.def_id.is_local() || concrete_local_iterator)
+                let concrete_local_deref = tcx.lang_items().deref_trait() == Some(tr.def_id)
+                    && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
+                if (tr.def_id.is_local() || concrete_local_iterator || concrete_local_deref)
                     && tr.args.types().count() == 1
                     && !tr.self_ty().has_non_region_param()
                 {

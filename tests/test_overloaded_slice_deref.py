@@ -55,6 +55,24 @@ pub fn checked_vec(data: Vec<u8>, i: usize) -> Option<u8> {
     checked_direct(&buf, i)
 }
 
+pub struct Window {
+    pub data: Vec<u8>,
+    pub offset: usize,
+}
+impl Deref for Window {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        let start = if self.offset < self.data.len() { self.offset } else { self.data.len() };
+        &self.data[start..]
+    }
+}
+
+pub fn checked_window(data: Vec<u8>, offset: usize, i: usize) -> Option<u8> {
+    let w = Window { data, offset };
+    let buf = Buffer::<Band, Window> { data: w, marker: PhantomData };
+    checked_direct(&buf, i)
+}
+
 pub struct Holder(pub Vec<u8>);
 impl Deref for Holder {
     type Target = [u8];
@@ -107,6 +125,12 @@ fn buffer_literal() -> &'static str {
     "Buffer<Band, Vec<u8>> { data: [5u8, 7u8, 11u8], marker: () }"
 }
 
+fn window_buffer_literal(offset: usize) -> String {
+    format!(
+        "Buffer<Band, Window> {{ data: Window {{ data: [5u8, 7u8, 11u8], offset: {offset} }}, marker: () }}"
+    )
+}
+
 fn main() {
     println!("test \"overloaded slice deref\" {{");
     let values = vec![5u8, 7, 11];
@@ -151,6 +175,32 @@ fn main() {
             blood_opt_u8(direct)
         );
     }
+    for (offset, index) in [(0usize, 0usize), (1, 0), (1, 2), (3, 0), (4, 0)] {
+        let buf = probe::Buffer::<probe::Band, probe::Window> {
+            data: probe::Window { data: values.clone(), offset },
+            marker: PhantomData,
+        };
+        let raw = buf.raw();
+        println!(
+            "    assert Buffer_P__C__raw<u8, Band, Window>({}) == [{}]",
+            window_buffer_literal(offset),
+            blood_u8s(raw)
+        );
+        let direct = probe::checked_direct(&buf, index);
+        println!(
+            "    assert checked_direct<u8, Band, Window>({}, {index}) == {}",
+            window_buffer_literal(offset),
+            blood_opt_u8(direct)
+        );
+        let indirect = probe::checked_window(values.clone(), offset, index);
+        assert_eq!(direct, indirect);
+        println!(
+            "    assert checked_window([{}], {offset}, {index}) == {}",
+            blood_u8s(&values),
+            blood_opt_u8(indirect)
+        );
+    }
+
     for (index, values) in [
         (1usize, vec![5u8, 7, 11]),
         (3usize, vec![5u8, 7, 11]),
@@ -191,6 +241,8 @@ class OverloadedSliceDeref(unittest.TestCase):
                 "Buffer_P__C__ranged",
                 "checked_direct",
                 "checked_vec",
+                "Window_deref",
+                "checked_window",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
             self.assertEqual(functions["concrete_checked"]["todo"], "overloaded slice dereference")
@@ -200,6 +252,7 @@ class OverloadedSliceDeref(unittest.TestCase):
             self.assertIn("fn deref(arg0: Self) -> Self_Target from { arg0 }", blood)
             self.assertIn("C: BaTrait_std_ops_Deref<[P_Subpixel]>", blood)
             self.assertIn("impl BaTrait_std_ops_Deref<[u8]> for Vec<u8>", blood)
+            self.assertIn("impl BaTrait_std_ops_Deref<[u8]> for Window", blood)
 
             oracle = subprocess.run(
                 ["cargo", "run", "--quiet"], cwd=root, check=True,
