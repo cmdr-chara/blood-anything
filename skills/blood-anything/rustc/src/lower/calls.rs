@@ -1241,6 +1241,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 .callables
                                 .contains_key(&param.index))
                 }
+                // Moving a Copy capture duplicates only the small value. A
+                // captured shared reference copies the reference rather than
+                // invoking Clone, but Blood erases that reference as a value
+                // snapshot. The referent therefore has to be immutable,
+                // destructor-inert snapshot data; otherwise an interior or
+                // mutable alias could observe a different value at the call.
+                ty::UpvarCapture::ByValue => {
+                    self.tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                        capture.place.base_ty,
+                    ) && self
+                        .program
+                        .types
+                        .snapshot_cloneable_data(capture.place.base_ty)
+                }
                 _ => false,
             };
             if !supported {
