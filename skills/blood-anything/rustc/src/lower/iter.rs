@@ -5668,7 +5668,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
             })
             && let ty = self.check.expr_ty(place).peel_refs()
-            && (ty.is_array() || ty.is_slice())
+            && (ty.is_array()
+                || ty.is_slice()
+                || ty
+                    .ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
             && let PatKind::Tuple([target, value], dots) = field.pat.kind
             && dots.as_opt_usize().is_none()
             && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = target.kind
