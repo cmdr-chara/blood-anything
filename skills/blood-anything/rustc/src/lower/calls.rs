@@ -4180,9 +4180,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let receiver = receiver.peel_borrows();
         let ty = self.check.expr_ty(receiver);
-        // Method dispatch already checked the vector type, including the
-        // existing VecDeque truncate emulation. Check explicit calls here.
-        if matches!(e.kind, E::Call(..))
+        // Only the existing truncate method emulation accepts deques.
+        if (name != "truncate" || matches!(e.kind, E::Call(..)))
             && !ty
                 .peel_refs()
                 .ty_adt_def()
@@ -4205,8 +4204,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             tmp
         } else {
-            self.exclusive_place(receiver, &mut lines)?
-                .ok_or("vector edit receiver")?
+            self.vector_edit_place(receiver, &mut lines)?
         };
         let at = self.unique_local(format!("baAt{n}"));
         lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
@@ -4262,9 +4260,6 @@ impl<'tcx> Lower<'_, 'tcx> {
     // A field reached through user DerefMut can select a different vector
     // or run arbitrary code. Only project directly from local storage.
     fn vector_edit_place(&mut self, receiver: &'tcx Expr<'tcx>, lines: &mut Vec<String>) -> Code {
-        if matches!(receiver.kind, E::Path(_)) {
-            return self.expr(receiver);
-        }
         let mut base = receiver;
         loop {
             match base.kind {
@@ -4279,8 +4274,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 E::Index(parent, ..)
                 | E::Unary(UnOp::Deref, parent)
                 | E::AddrOf(hir::BorrowKind::Ref, _, parent) => base = parent,
-                E::Path(_) => break,
-                _ => return Err("vector edit receiver".into()),
+                _ => break,
             }
         }
         self.exclusive_place(receiver, lines)?
@@ -8327,9 +8321,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ty_adt_def()
                 .is_some_and(|d| tcx.is_diagnostic_item(sym::Vec, d.did()))
             {
-                let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
-                    return Err("reverse of a non-place".into());
-                };
+                let place = self.vector_edit_place(receiver, &mut lines)?;
                 lines.push(format!("{place}.reverse()"));
                 lines.push("()".into());
                 return Ok(block(&lines));
