@@ -3,6 +3,7 @@
 //! The allocation, guard and any drop glue stay in Rust.
 
 use super::{E, Types, getter_tail, local_path};
+use rustc_ast::LitKind;
 use rustc_middle::ty;
 use rustc_span::sym;
 
@@ -12,10 +13,31 @@ pub struct SnapshotRead<'tcx> {
     pub input: String,
 }
 
+// With overflowing_literals allowed, Rust may truncate an integer or round
+// a float to infinity. Blood rejects the original magnitude in either case.
+fn snapshot_literal<'tcx>(tcx: ty::TyCtxt<'tcx>, ty: ty::Ty<'tcx>, kind: LitKind) -> bool {
+    match kind {
+        LitKind::Int(n, _) => ty
+            .numeric_min_and_max_as_bits(tcx)
+            .is_some_and(|(_, max)| n.get() <= max),
+        LitKind::Float(n, _) => {
+            let text = n.as_str().replace('_', "");
+            match ty.kind() {
+                ty::Float(ty::FloatTy::F32) => text.parse::<f32>().is_ok_and(f32::is_finite),
+                ty::Float(ty::FloatTy::F64) => text.parse::<f64>().is_ok_and(f64::is_finite),
+                _ => false,
+            }
+        }
+        LitKind::Bool(_) | LitKind::Char(_) | LitKind::Byte(_) => true,
+        _ => false,
+    }
+}
+
 // Follow one unconditional read through built-in scalar operations. A literal
 // on either side cannot observe the borrow. Leave the surrounding expression
 // to normal lowering so the snapshot check stays at the field access.
 fn snapshot_field<'tcx>(
+    tcx: ty::TyCtxt<'tcx>,
     check: &ty::TypeckResults<'tcx>,
     mut expr: &'tcx hir::Expr<'tcx>,
 ) -> Option<&'tcx hir::Expr<'tcx>> {
@@ -46,8 +68,8 @@ fn snapshot_field<'tcx>(
                     return None;
                 }
                 match (left.kind, right.kind) {
-                    (E::Lit(_), _) => right,
-                    (_, E::Lit(_)) => left,
+                    (E::Lit(lit), _) if snapshot_literal(tcx, ty, lit.node) => right,
+                    (_, E::Lit(lit)) if snapshot_literal(tcx, ty, lit.node) => left,
                     _ => return None,
                 }
             }
@@ -60,7 +82,7 @@ fn snapshot_field<'tcx>(
 impl<'tcx> Types<'tcx> {
     pub(super) fn rc_cell_read(&self, body: &'tcx hir::Body<'tcx>) -> Option<SnapshotRead<'tcx>> {
         let (binding, tail) = getter_tail(body)?;
-        let tail = snapshot_field(self.tcx.typeck_body(body.id()), tail)?;
+        let tail = snapshot_field(self.tcx, self.tcx.typeck_body(body.id()), tail)?;
         let E::Field(guard, field) = tail.kind else {
             return None;
         };

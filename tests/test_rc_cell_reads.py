@@ -35,6 +35,8 @@ impl Switch {
 }
 fn remaining<T: Copy>(s: &Sensor<T>) -> f32 { 50.0f32 - s.borrow().weight }
 fn negative<T: Copy>(s: &Sensor<T>) -> bool { s.borrow().weight < 0.0 }
+fn saturate<T: Copy>(s: &Sensor<T>) -> i32 { s.borrow().weight as i32 }
+fn at_limit(s: &Shared<u32>) -> bool { 4_294_967_295u32 == s.borrow().value }
 fn high_bit(s: &Shared<u32>) -> bool { (s.borrow().value as u8) >= 128 }
 fn flipped(s: &Shared<u32>) -> u32 { !s.borrow().value }
 fn zero(s: &Shared<u32>) -> bool { 0 == s.borrow().value }
@@ -59,6 +61,7 @@ fn main() {
         println!("    assert high_bit(s) == {}", high_bit(&state));
         println!("    assert flipped(s) == {}u32", flipped(&state));
         println!("    assert zero(s) == {}", zero(&state));
+        println!("    assert at_limit(s) == {}", at_limit(&state));
         println!("    let p: Option<Pair> = .Some(Pair {{ x: {}, y: 99 }})", n as i32);
         println!("    assert first(p) == {}\n}}", first(&pair));
         assert_eq!(guard.value, n);
@@ -66,7 +69,8 @@ fn main() {
     }
     let sensor = Rc::new(RefCell::new(Reading { tag: 7u32, enabled: false, weight: 0.0 }));
     let switch = Switch(sensor.clone());
-    for (i, weight) in [-0.0, 50.0, 50.25, -3.5, f32::INFINITY, f32::NAN].into_iter().enumerate() {
+    for (i, weight) in [-0.0, 50.0, 50.25, -3.5, 2147483648.0, -2147483648.0,
+                        f32::NEG_INFINITY, f32::INFINITY, f32::NAN].into_iter().enumerate() {
         let enabled = i % 2 == 0;
         *sensor.borrow_mut() = Reading { tag: 7, enabled, weight };
         let guard = sensor.try_borrow().unwrap();
@@ -74,6 +78,7 @@ fn main() {
         println!("    let s: Option<Reading<u32>> = .Some(Reading<u32> {{ tag: 7u32, enabled: {enabled}, weight: f32.from_bits({}u32) }})", guard.weight.to_bits());
         println!("    assert Switch_disabled(s) == {}", switch.disabled());
         println!("    assert negative<u32>(s) == {}", negative::<u32>(&sensor));
+        println!("    assert saturate<u32>(s) == {}i32", saturate::<u32>(&sensor));
         let value = remaining::<u32>(&sensor);
         if value.is_nan() {
             println!("    let result = remaining<u32>(s)");
@@ -122,7 +127,7 @@ class RcCellReads(unittest.TestCase):
     def test_shared_reads_and_borrow_conflict(self):
         todos = self.translate(SOURCE)
         for name in ("read", "first", "Handle_get", "Switch_disabled", "remaining",
-                     "negative", "high_bit", "flipped", "zero"):
+                     "negative", "saturate", "at_limit", "high_bit", "flipped", "zero"):
             self.assertIsNone(todos[name], name)
         oracle = self.root / "oracle.rs"
         oracle.write_text(SOURCE + ORACLE)
@@ -155,6 +160,20 @@ test "right operand conflict" {
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("passed=0 failed=4", output, output)
         self.assertIn("assertion_failed", output, output)
+
+    def test_reject_overflowing_snapshot_literals(self):
+        todos = self.translate(SOURCE + """
+#[allow(overflowing_literals, unused_comparisons)]
+mod overflow {
+    use super::*;
+    pub fn unsigned(s: &Shared<u64>) -> bool { s.borrow().value == 18446744073709551616u64 }
+    pub fn signed(s: &Shared<i8>) -> bool { 128i8 == s.borrow().value }
+    pub fn single(s: &Shared<f32>) -> bool { s.borrow().value == 3.4028236e38f32 }
+    pub fn double(s: &Shared<f64>) -> f64 { 1e309f64 - s.borrow().value }
+}
+""")
+        for name in ("unsigned", "signed", "single", "double"):
+            self.assertTrue(todos[name], name)
 
     def test_reject_unchecked_access(self):
         todos = self.translate(SOURCE + """
