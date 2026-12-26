@@ -677,6 +677,26 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
     }
 
+    // Machine blocks are a loop, so even a value that MIR moves once must be
+    // duplicated when it is stored into an aggregate or seeded into a nested
+    // machine. Only structural immutable data can be duplicated exactly; a
+    // handwritten Clone or destructor would make the extra copy observable.
+    fn machine_duplicated_text(&self, value: &MirValue<'tcx>) -> Result<String, String> {
+        if !self.machine
+            || self.lower.program.types.is_copy(value.ty)
+            || value.ty.is_unit()
+        {
+            return Ok(value.text.clone());
+        }
+        if matches!(value.ty.kind(), ty::Param(_))
+            || !self.lower.program.types.cloneable_data(value.ty)
+            || self.lower.handwritten_clone(value.ty)
+        {
+            return Err(format!("machine affine value {}", value.ty));
+        }
+        Ok(format!("{}.clone()", value.text))
+    }
+
     fn eval_rvalue(
         &mut self,
         value: &mir::Rvalue<'tcx>,
@@ -980,28 +1000,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             }
                             format!("{type_name}.{variant_name}({})", values[0].text)
                         } else if def.is_struct() {
-                            let fields = variant_def
-                                .fields
-                                .iter()
-                                .zip(&values)
-                                .map(|(field, value)| {
-                                    format!("{}: {}", ident(field.name), value.text)
-                                })
-                                .collect::<Vec<_>>();
+                            let mut fields = Vec::new();
+                            for (field, value) in variant_def.fields.iter().zip(&values) {
+                                let text = self.machine_duplicated_text(value)?;
+                                fields.push(format!("{}: {}", ident(field.name), text));
+                            }
                             format!("{type_name} {{ {} }}", fields.join(", "))
                         } else {
                             let variant_name = ident(variant_def.name);
                             if values.is_empty() {
                                 format!("{type_name}.{variant_name}")
                             } else {
-                                let fields = variant_def
-                                    .fields
-                                    .iter()
-                                    .zip(&values)
-                                    .map(|(field, value)| {
-                                        format!("{}: {}", ident(field.name), value.text)
-                                    })
-                                    .collect::<Vec<_>>();
+                                let mut fields = Vec::new();
+                                for (field, value) in variant_def.fields.iter().zip(&values) {
+                                    let text = self.machine_duplicated_text(value)?;
+                                    fields.push(format!("{}: {}", ident(field.name), text));
+                                }
                                 format!("{type_name}.{variant_name} {{ {} }}", fields.join(", "))
                             }
                         };
@@ -1603,6 +1617,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             if def.is_phantom_data() {
                 return Ok("()".into());
             }
+            if self.tcx().is_lang_item(def.did(), crate::LangItem::String) {
+                return Ok("\"\"".into());
+            }
             if self
                 .tcx()
                 .is_diagnostic_item(rustc_span::sym::Vec, def.did())
@@ -1784,7 +1801,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             let local = mir::Local::from_usize(index + 1);
             let name = format!("baMa{}x{}", self.depth, local.as_usize());
             let rendered = self.machine_local_type(input.ty)?;
-            declarations.push(format!("let {name}: {rendered} = {}", input.text));
+            let input_text = self.machine_duplicated_text(&input)?;
+            declarations.push(format!("let {name}: {rendered} = {input_text}"));
             env.insert(
                 local,
                 MirValue {
