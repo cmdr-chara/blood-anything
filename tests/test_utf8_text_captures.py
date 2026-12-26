@@ -115,6 +115,103 @@ pub fn utf8_probe(seed: u64) -> u64 {
     digest_text(text)
 }
 
+fn digest_utf8_error(error: &std::str::Utf8Error) -> u64 {
+    let len = match error.error_len() {
+        Some(n) => n as u64,
+        None => 255,
+    };
+    (error.valid_up_to() as u64) ^ (len << 16)
+}
+
+pub fn utf8_error_probe(seed: u64) -> u64 {
+    let input: &[u8] = match seed % 20 {
+        0 => b"plain",
+        1 => "héllo🙂".as_bytes(),
+        2 => "\u{10ffff}".as_bytes(),
+        3 => &[0x80],
+        4 => &[0xc1],
+        5 => &[0xc2],
+        6 => &[0xc2, 0x20],
+        7 => &[0xe0, 0x9f, 0x80],
+        8 => &[0xe0, 0xa0],
+        9 => &[0xe0, 0xa0, 0x20],
+        10 => &[0xed, 0xa0, 0x80],
+        11 => &[0xe1, 0x80, 0x20],
+        12 => &[0xf0, 0x90, 0x80],
+        13 => &[0xf0, 0x90, 0x80, 0x20],
+        14 => &[0xf0, 0x8f, 0x80, 0x80],
+        15 => &[0xf4, 0x90, 0x80, 0x80],
+        16 => &[0xf5],
+        17 => &[b'a', 0xe1, 0x80],
+        18 => &[b'a', 0xe1, 0x80, 0x20],
+        _ => &[b'a', 0xff],
+    };
+    match std::str::from_utf8(input) {
+        Ok(text) => digest_text(text),
+        Err(error) => digest_utf8_error(&error) ^ 0xffff0000,
+    }
+}
+
+pub fn owned_utf8_probe(seed: u64) -> u64 {
+    let input: &[u8] = match seed % 5 {
+        0 => b"hello",
+        1 => "héllo🙂".as_bytes(),
+        2 => &[0xff, b'x'],
+        3 => &[b'a', 0xe1, 0x80],
+        _ => &[b'a', 0xe1, 0x80, 0x20],
+    };
+    match String::from_utf8(input.to_vec()) {
+        Ok(text) => digest_text(&text),
+        Err(error) => {
+            let detail = digest_utf8_error(&error.utf8_error());
+            let bytes = error.into_bytes();
+            digest_bytes(&bytes) ^ detail ^ 0xffff0000
+        }
+    }
+}
+
+pub fn owned_utf8_effect_probe(seed: u64) -> u64 {
+    let mut calls = 0u32;
+    let bytes = if seed % 2 == 0 { vec![b'o', b'k'] } else { vec![0xf0, 0x90, 0x80] };
+    let result = String::from_utf8({ calls += 1; bytes });
+    calls *= 2;
+    let value = match result {
+        Ok(text) => digest_text(&text),
+        Err(error) => digest_bytes(&error.into_bytes()) ^ 0xffff0000,
+    };
+    value ^ (calls as u64) << 40
+}
+
+fn utf8_detail(input: &[u8]) -> u64 {
+    match std::str::from_utf8(input) {
+        Ok(_) => 0,
+        Err(error) => {
+            let len = match error.error_len() {
+                Some(n) => n as u64,
+                None => 255,
+            };
+            1 + error.valid_up_to() as u64 + len * 1024
+        }
+    }
+}
+
+pub fn utf8_error_matrix_probe() -> u64 {
+    let mut acc = 0u64;
+    for a in 0u32..256 {
+        for b in 0u32..256 {
+            acc = acc.wrapping_mul(31).wrapping_add(utf8_detail(&[a as u8, b as u8]));
+        }
+    }
+    for a in [0xe0u8, 0xe1, 0xed, 0xf0, 0xf1, 0xf4] {
+        for b in [0x80u8, 0x8f, 0x90, 0x9f, 0xa0, 0xbf, 0xc0] {
+            for c in [0x80u8, 0xbf, 0x20] {
+                acc = acc.wrapping_mul(31).wrapping_add(utf8_detail(&[a, b, c]));
+            }
+        }
+    }
+    acc
+}
+
 pub fn capacity_effect_probe(seed: u64) -> u64 {
     let mut calls = 0u32;
     let mut text = String::with_capacity({ calls += 1; (seed % 9) as usize });
@@ -155,7 +252,8 @@ class TestUtf8TextCaptures(unittest.TestCase):
             report, items = self.translate(root)
             for name in (
                 "base32_encode", "base32_decode", "base32_probe", "utf8_probe",
-                "capacity_effect_probe", "capacity_literal_probe",
+                "capacity_effect_probe", "capacity_literal_probe", "utf8_error_probe",
+                "owned_utf8_probe", "owned_utf8_effect_probe", "utf8_error_matrix_probe",
             ):
                 self.assertIsNone(items[name].get("todo"), f"{name}: {items[name].get('todo')}")
             self.assertIsNotNone(items["utf8_payload_read"].get("todo"))

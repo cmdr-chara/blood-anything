@@ -4129,6 +4129,97 @@ impl<'tcx> Lower<'_, 'tcx> {
                 found,
             ]));
         }
+        if let [bytes] = args
+            && !id.is_local()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "core::str::from_utf8" | "std::str::from_utf8"
+            )
+            && let Some((payload, error)) = result_parts(tcx, self.check.expr_ty(e))
+            && payload.peel_refs().is_str()
+        {
+            let input_ty = self.check.expr_ty(bytes).peel_refs();
+            if !matches!(input_ty.kind(), ty::Slice(element) if *element == tcx.types.u8) {
+                return Err("utf8 input".into());
+            }
+            let result_ty = self.ty(self.check.expr_ty(e))?;
+            let error_ty = self.ty(error)?;
+            self.helper("baUtf8ErrorInfo");
+            let suffix = e.hir_id.local_id.as_u32();
+            let input = self.unique_local(format!("baUtf8Input{suffix}"));
+            let info = self.unique_local(format!("baUtf8Info{suffix}"));
+            let error_len = self.unique_local(format!("baUtf8ErrorLen{suffix}"));
+            self.std_results.insert(e.hir_id);
+            return Ok(block(&[
+                format!("let {input}: [u8] = {}", self.expr(bytes)?),
+                format!(
+                    "match (try std.text.from_utf8_slice({input})) {{ .Ok(baUtf8Text) => {result_ty}.Ok(baUtf8Text), .Err(_) => {{ let {info} = baUtf8ErrorInfo({input}); if {info}[0] == 0 {{ assert false }}; let {error_len}: Option<u8> = if {info}[2] == 255 {{ Option<u8>.None }} else {{ Option<u8>.Some(({info}[2]).to_u8()) }}; {result_ty}.Err({error_ty} {{ valid_up_to: {info}[1], error_len: {error_len} }}) }} }}"
+                ),
+            ]));
+        }
+        if let [bytes] = args
+            && !id.is_local()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "alloc::string::String::from_utf8" | "std::string::String::from_utf8"
+            )
+            && let Some((payload, error)) = result_parts(tcx, self.check.expr_ty(e))
+            && payload
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+        {
+            let ty::Adt(vec_def, vec_args) = self.check.expr_ty(bytes).kind() else {
+                return Err("owned utf8 input".into());
+            };
+            if !tcx.is_diagnostic_item(rustc_span::sym::Vec, vec_def.did())
+                || vec_args.type_at(0) != tcx.types.u8
+                || !self.program.types.global_allocator(vec_args)
+            {
+                return Err("owned utf8 input".into());
+            }
+            let result_ty = self.ty(self.check.expr_ty(e))?;
+            let error_ty = self.ty(error)?;
+            let ty::Adt(error_def, error_args) = error.kind() else {
+                return Err("owned utf8 error".into());
+            };
+            let variant = error_def.non_enum_variant();
+            let Some(utf8_error_field) = variant
+                .fields
+                .iter()
+                .find(|field| tcx.item_name(field.did).as_str() == "error")
+            else {
+                return Err("owned utf8 error".into());
+            };
+            let Some(bytes_field) = variant
+                .fields
+                .iter()
+                .find(|field| tcx.item_name(field.did).as_str() == "bytes")
+            else {
+                return Err("owned utf8 error".into());
+            };
+            let bytes_field_ty = bytes_field.ty(tcx, error_args).skip_normalization();
+            if !matches!(bytes_field_ty.kind(), ty::Adt(def, args)
+                if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    && args.type_at(0) == tcx.types.u8
+                    && self.program.types.global_allocator(args))
+            {
+                return Err("owned utf8 error bytes".into());
+            }
+            let utf8_error_ty = self.ty(utf8_error_field.ty(tcx, error_args).skip_normalization())?;
+            self.helper("baUtf8ErrorInfo");
+            let suffix = e.hir_id.local_id.as_u32();
+            let input = self.unique_local(format!("baOwnedUtf8Input{suffix}"));
+            let info = self.unique_local(format!("baOwnedUtf8Info{suffix}"));
+            let error_len = self.unique_local(format!("baOwnedUtf8ErrorLen{suffix}"));
+            let utf8_error = self.unique_local(format!("baOwnedUtf8Error{suffix}"));
+            self.std_results.insert(e.hir_id);
+            return Ok(block(&[
+                format!("let {input}: Vec<u8> = {}", self.expr(bytes)?),
+                format!(
+                    "match (try std.text.from_utf8_slice({input}[..])) {{ .Ok(baUtf8Text) => {result_ty}.Ok(baUtf8Text), .Err(_) => {{ let {info} = baUtf8ErrorInfo({input}[..]); if {info}[0] == 0 {{ assert false }}; let {error_len}: Option<u8> = if {info}[2] == 255 {{ Option<u8>.None }} else {{ Option<u8>.Some(({info}[2]).to_u8()) }}; let {utf8_error} = {utf8_error_ty} {{ valid_up_to: {info}[1], error_len: {error_len} }}; {result_ty}.Err({error_ty} {{ bytes: {input}, error: {utf8_error} }}) }} }}"
+                ),
+            ]));
+        }
         if let [count] = args
             && !id.is_local()
             && tcx.crate_name(id.krate).as_str() == "alloc"

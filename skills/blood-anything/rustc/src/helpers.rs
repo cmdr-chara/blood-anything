@@ -600,6 +600,77 @@ const IS_ASCII: &str = "fn baIsAscii(bytes: [u8]) -> bool {
     true
 }";
 
+// UTF-8 error positions follow the byte-oriented validation in core::str:
+// an invalid leading byte or invalid first continuation has length 1, a bad
+// second continuation length 2 and a bad third length 3. Ending inside an
+// otherwise possible sequence is reported with the 255 sentinel for None.
+const UTF8_ERROR_INFO: &str = r#"fn baUtf8ErrorInfo(bytes: [u8]) -> [u64; 3] {
+    let at: u64 = 0
+    while at < bytes.len() {
+        let start: u64 = at
+        let first: u8 = bytes[at]
+        if first < 128 {
+            at += 1
+            continue
+        }
+        if first < 194 || first > 244 {
+            return [1, start, 1]
+        }
+        let width: u64 = if first < 224 { 2 } else if first < 240 { 3 } else { 4 }
+        if at + 1 >= bytes.len() {
+            return [1, start, 255]
+        }
+        let second: u8 = bytes[at + 1]
+        let continuation: bool = second >= 128 && second < 192
+        let second_valid: bool = if width == 2 {
+            continuation
+        } else if width == 3 {
+            if first == 224 {
+                second >= 160 && second < 192
+            } else if first == 237 {
+                second >= 128 && second < 160
+            } else {
+                continuation
+            }
+        } else {
+            if first == 240 {
+                second >= 144 && second < 192
+            } else if first == 244 {
+                second >= 128 && second < 144
+            } else {
+                continuation
+            }
+        }
+        if !second_valid {
+            return [1, start, 1]
+        }
+        if width == 2 {
+            at += 2
+            continue
+        }
+        if at + 2 >= bytes.len() {
+            return [1, start, 255]
+        }
+        let third: u8 = bytes[at + 2]
+        if third < 128 || third >= 192 {
+            return [1, start, 2]
+        }
+        if width == 3 {
+            at += 3
+            continue
+        }
+        if at + 3 >= bytes.len() {
+            return [1, start, 255]
+        }
+        let fourth: u8 = bytes[at + 3]
+        if fourth < 128 || fourth >= 192 {
+            return [1, start, 3]
+        }
+        at += 4
+    }
+    [0, 0, 255]
+}"#;
+
 // Byte slices may contain invalid UTF-8. Fold only uppercase ASCII letters.
 const EQ_ASCII_BYTES: &str = "fn baEqAsciiBytes(a: [u8], b: [u8]) -> bool {
     if a.len() != b.len() { return false }
@@ -877,6 +948,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baAsciiCase" => &[ASCII_CASE],
         "baIsAscii" => &[IS_ASCII],
         "baLossyText" => &[LOSSY_TEXT],
+        "baUtf8ErrorInfo" => &[UTF8_ERROR_INFO],
         "baEqAsciiBytes" => &[EQ_ASCII_BYTES],
         "baUtf16" => &[UTF16],
         "baReadUtf16" => &[UTF16_CURSOR],
