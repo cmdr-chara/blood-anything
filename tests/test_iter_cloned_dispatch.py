@@ -29,6 +29,26 @@ pub fn use_stamp(xs: &[Stamp]) -> Vec<Stamp> { copied_values(xs) }
 pub fn concrete_stamps(xs: &[Stamp]) -> Vec<Stamp> { xs.iter().cloned().collect() }
 """
 
+
+NESTED_REFS = r"""
+#[derive(Copy)]
+pub struct Stamp { pub n: u64 }
+impl Clone for Stamp {
+    fn clone(&self) -> Self { Stamp { n: self.n + 1 } }
+}
+pub fn cloned_values<T: Clone>(xs: &[T]) -> Vec<T> { xs.iter().cloned().collect() }
+pub fn nested_sum(xs: &[&Stamp]) -> u64 {
+    let mut out = 0;
+    for r in xs.iter().cloned() { out += r.n; }
+    out
+}
+pub fn nested_specialized(xs: &[&Stamp]) -> u64 {
+    let mut out = 0;
+    for r in cloned_values(xs) { out += r.n; }
+    out
+}
+"""
+
 NEGATIVE = r"""
 pub struct Bad { pub n: u64 }
 impl Clone for Bad {
@@ -141,6 +161,54 @@ fn main() {
             )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+
+    def test_nested_reference_clone_copies_the_reference_not_the_pointee(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            port, report = self.translate(root, NESTED_REFS)
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["nested_sum"]["todo"])
+            # The specialized T=&Stamp call cannot reuse the erased Clone
+            # witness for Stamp: that would increment the pointee. Rejecting
+            # it is the sound conservative result until references have a
+            # distinct monomorphic representation.
+            self.assertEqual(items["nested_specialized"]["todo"], "standard trait witness")
+            generated = (port / "port.blood").read_text()
+            nested = generated.split("pub fn nested_sum", 1)[1].split("// TODO", 1)[0]
+            self.assertNotIn("clone_op", nested)
+
+            (port / "nested_test.blood").write_text(r"""namespace baport
+
+test "iter cloned over nested references does not clone the pointee" {
+    let input: [Stamp] = [Stamp { n: 9u64 }, Stamp { n: 1u64 }, Stamp { n: 4u64 }]
+    assert nested_sum(input) == 14u64
+    assert input[0].n == 9u64
+}
+""")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            runtime = subprocess.run(
+                ["blood", "--db", str(root / "nested-native-db"), "test", "--engine", "native", "nested_test.blood"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
+            self.assertIn("passed=1", runtime.stdout + runtime.stderr)
+
+            oracle = root / "nested_oracle.rs"
+            oracle.write_text(NESTED_REFS + r"""
+fn main() {
+    let a = Stamp { n: 9 };
+    let b = Stamp { n: 1 };
+    let c = Stamp { n: 4 };
+    println!("{}", nested_sum(&[&a, &b, &c]));
+}
+""")
+            binary = root / "nested-oracle"
+            subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
+            self.assertEqual(subprocess.check_output([binary], text=True), "14\n")
 
     def test_untranslatable_clone_body_rejects_only_its_instantiations(self):
         with tempfile.TemporaryDirectory() as temporary:

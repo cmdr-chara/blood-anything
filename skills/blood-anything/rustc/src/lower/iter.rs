@@ -1972,17 +1972,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
                         let item_ty = recv_item(self.tcx, env, self.check.expr_ty(recv))
                             .ok_or("cloned item")?;
+                        // Iterator::cloned is valid only for Item = &T and
+                        // clones exactly T. Do not peel nested references:
+                        // cloning &&T copies the shared reference itself, so
+                        // it must never dispatch Clone on T.
+                        let ty::Ref(_, target_ty, hir::Mutability::Not) = *item_ty.kind() else {
+                            return Err("cloned item".into());
+                        };
+                        if matches!(target_ty.kind(), ty::Ref(_, _, hir::Mutability::Not)) {
+                            return Ok((source, indexable));
+                        }
                         // Even a Copy parameter cannot be moved out of a
                         // Blood view. Generic parameters and handwritten Clone
                         // implementations therefore use the real Clone witness;
                         // structural inert data can use Blood's deep clone.
-                        let peeled = item_ty.peel_refs();
-                        let dispatch_clone = matches!(peeled.kind(), ty::Param(_) | ty::Alias(..))
-                            || self.handwritten_clone(item_ty);
-                        if !dispatch_clone && !self.plain_copy_data(item_ty) {
+                        let dispatch_clone = matches!(target_ty.kind(), ty::Param(_) | ty::Alias(..))
+                            || self.handwritten_clone(target_ty);
+                        if !dispatch_clone && !self.plain_copy_data(target_ty) {
                             return Err("cloned item".into());
                         }
-                        if !dispatch_clone && peeled.is_primitive() {
+                        if !dispatch_clone && target_ty.is_primitive() {
                             return Ok((source, indexable));
                         }
                         let cloned =
@@ -1990,7 +1999,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         if dispatch_clone {
                             let clone_trait = self.tcx.lang_items().clone_trait().ok_or("Clone")?;
                             let clone_method = self.tcx.lang_items().clone_fn().ok_or("Clone::clone")?;
-                            let mut actual = peeled;
+                            let mut actual = target_ty;
                             if let ty::Param(param) = actual.kind()
                                 && let Some(args) = self.key.args
                             {
