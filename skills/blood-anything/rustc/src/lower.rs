@@ -6941,8 +6941,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if box_copy {
             return Ok(format!("({code}).get()"));
         }
-        // Auto-deref through a Cow reads its payload.
+        // A PathBuf deref-coercion borrows its unchanged platform bytes.
+        // Only a shared Path can use the driver's immutable snapshot model.
         let source = self.check.expr_ty(e).peel_refs();
+        if let ty::Ref(_, target, mutability) = self.check.expr_ty_adjusted(e).kind()
+            && source != *target
+            && !source.is_never()
+            && let Some(path) = target.ty_adt_def()
+            && crate::types::is_std_path(self.tcx, path.did())
+        {
+            if !source
+                .ty_adt_def()
+                .is_some_and(|buf| crate::types::is_std_path_buf(self.tcx, buf.did()))
+            {
+                return Err("custom Path coercion".into());
+            }
+            if *mutability == hir::Mutability::Mut {
+                return Err("mutable PathBuf dereference".into());
+            }
+            let name = self.ty(*target)?;
+            return Ok(format!("{name} {{ encoded: ({code}).encoded.clone() }}"));
+        }
+        // Auto-deref through a Cow reads its payload.
         let read = if crate::types::cow_str(self.tcx, source) {
             "baCowStrRead"
         } else if crate::types::cow_byte_slice(self.tcx, source) {

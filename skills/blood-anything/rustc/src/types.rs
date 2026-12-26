@@ -2354,15 +2354,6 @@ impl<'tcx> Types<'tcx> {
                 "std::error::Error" | "core::error::Error"
             ) {
             "BaOpaqueError"
-        } else if !def.did().is_local() {
-            if is_io_error(tcx, def.did()) {
-                self.io_error_used.set(true);
-                return Ok("BaIoError".into());
-            }
-            match tcx.def_path_str(def.did()).as_str() {
-                "std::path::PathBuf" => "BaOpaquePathBuf",
-                _ => return self.blood(ty),
-            }
         } else {
             return self.blood(ty);
         };
@@ -2409,6 +2400,12 @@ impl<'tcx> Types<'tcx> {
             return Ok(format!("pub enum {name} {{ {} }}", variants.join(", ")));
         }
         let def = tcx.adt_def(id);
+        // PathBuf owns its platform-encoded OsString bytes. A shared Path
+        // snapshot owns a copy of those same bytes, including non-UTF-8 data.
+        // Keep the two nominal types distinct for generic trait selection.
+        if is_std_path(tcx, id) || is_std_path_buf(tcx, id) {
+            return Ok(format!("pub struct {name} {{ encoded: Vec<u8> }}"));
+        }
         if def.is_union() {
             return Err(format!("union {name}"));
         }
@@ -2552,6 +2549,18 @@ pub fn loan_wrapper_inner<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'t
         return None;
     }
     Some(*inner)
+}
+
+pub fn is_std_path(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && tcx.item_name(id).as_str() == "Path"
+        && tcx.def_path_str(id) == "std::path::Path"
+}
+
+pub fn is_std_path_buf(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    !id.is_local()
+        && tcx.item_name(id).as_str() == "PathBuf"
+        && tcx.def_path_str(id) == "std::path::PathBuf"
 }
 
 fn in_std_io(tcx: TyCtxt<'_>, id: DefId, name: &str) -> bool {
