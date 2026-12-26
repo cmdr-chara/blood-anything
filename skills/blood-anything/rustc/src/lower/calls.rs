@@ -4031,15 +4031,16 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn collect_scalar_drain(
         &mut self,
         source: &'tcx Expr<'tcx>,
+        wrap_some: bool,
     ) -> Result<Option<String>, String> {
         let Some((receiver, range, element)) = self.vec_drain_parts(source) else {
             return Ok(None);
         };
-        if self.range_full(range) {
+        if !wrap_some && self.range_full(range) {
             return Ok(None);
         }
         if !(element.is_numeric() || element.is_bool() || element.is_char()) || wide_int(element) {
-            return Err("partial drain collection requires scalar elements".into());
+            return Err("partial or mapped drain collection requires scalar elements".into());
         }
         let mut lines = Vec::new();
         let place = self.vector_edit_place(receiver, &mut lines)?;
@@ -4049,9 +4050,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         let n = source.hir_id.local_id.as_u32();
         let out = self.unique_local(format!("baCollected{n}"));
         let at = self.unique_local(format!("baCollectAt{n}"));
-        lines.push(format!("let {out}: Vec<{}> = []", self.ty(element)?));
+        let ty = self.ty(element)?;
+        let item = format!("{place}[{at}]");
+        let (ty, item) = if wrap_some {
+            (
+                format!("Option<{ty}>"),
+                format!("Option<{ty}>.Some({item})"),
+            )
+        } else {
+            (ty, item)
+        };
+        lines.push(format!("let {out}: Vec<{ty}> = []"));
         lines.push(format!("let {at}: u64 = {start}"));
-        let step = block(&[format!("{out}.push({place}[{at}])"), format!("{at} += 1")]);
+        let step = block(&[format!("{out}.push({item})"), format!("{at} += 1")]);
         lines.push(format!("while {at} < {end} {step}"));
         self.compact_vec_range(n, &place, &start, &end, &mut lines);
         lines.push(out);

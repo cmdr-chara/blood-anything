@@ -522,6 +522,44 @@ test "end past length" {
 """)
         self.check_bounds(port)
 
+    def test_drain_map_some(self):
+        port, _ = self.translate("""
+pub struct Pool { pub slots: Vec<u32> }
+pub fn wrap(pool: &mut Pool) -> Vec<Option<u32>> {
+    pool.slots.drain(..).map(Some).collect()
+}
+pub fn mapped(seed: u32) -> u32 {
+    let mut pool = Pool { slots: vec![seed, 20, 30] };
+    let values = wrap(&mut pool);
+    let empty = wrap(&mut pool);
+    let mut score = (empty.len() + pool.slots.len()) as u32;
+    for value in &values {
+        score = score.wrapping_mul(29).wrapping_add(value.unwrap_or(99));
+    }
+    score
+}
+pub fn ranged_bool(seed: u32) -> u32 {
+    let mut v = vec![true, false, true, false];
+    let start = (seed % 4) as usize;
+    let mut order = 0u32;
+    let out: Vec<_> = v.drain({ order += 2; start }..{ order *= 3; 3 })
+        .map(Option::Some).collect();
+    let mut score = order * 10 + v.len() as u32;
+    for value in &out { score = score * 10 + value.unwrap_or(false) as u32; }
+    for value in &v { score = score * 10 + *value as u32; }
+    score
+}
+""", "mapped", "ranged_bool")
+        (port / "mapped.blood").write_text("""namespace baport
+test "Some wraps every scalar including zero" {
+    let pool = Pool { slots: [0, 3] }
+    let values = wrap(mut pool)
+    assert pool.slots.is_empty() && values.len() == 2
+    assert values[0].unwrap_or(9) == 0 && values[1].unwrap_or(9) == 3
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
@@ -532,6 +570,13 @@ pub fn drop_truncate(v: &mut Vec<Guard>) { Vec::truncate(v, 0); }
 pub fn cell(v: &mut Vec<std::cell::Cell<u32>>) { v.remove(0); }
 pub fn append_views<'a>(dst: &mut Vec<&'a u32>, src: &mut Vec<&'a u32>) {
     dst.append(src);
+}
+pub fn mapped_text(v: &mut Vec<String>) -> Vec<Option<String>> {
+    v.drain(..).map(Some).collect()
+}
+pub fn mapped_drop(v: &mut Vec<Guard>) { let _: Vec<_> = v.drain(..).map(Some).collect(); }
+pub fn mapped_effect(v: &mut Vec<u32>, n: &mut u32) -> Vec<Option<u32>> {
+    v.drain(..).map({ *n += 1; Some }).collect()
 }
 pub fn partial_owned(v: &mut Vec<String>) -> Vec<String> { v.drain(1..).collect() }
 pub fn partial_drop(v: &mut Vec<Guard>) { let _: Vec<_> = v.drain(1..).collect(); }
@@ -562,6 +607,9 @@ pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
+        self.assertIn("scalar elements", todos["mapped_text"])
+        self.assertIn("Guard", todos["mapped_drop"])
+        self.assertIn("iterator source", todos["mapped_effect"])
         self.assertIn("scalar elements", todos["partial_owned"])
         self.assertIn("Guard", todos["partial_drop"])
         self.assertIn("iterator source", todos["drain_text"])

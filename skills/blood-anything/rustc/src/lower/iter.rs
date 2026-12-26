@@ -2419,7 +2419,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
         {
-            if let Some(result) = self.collect_scalar_drain(recv)? {
+            // Only the actual Some constructor is effect-free. A general
+            // mapper can inspect captures, mutate state, or panic.
+            let (source, wrap_some) = if let E::MethodCall(_, input, [mapper], _) = recv.kind
+                && self.iterator_method(recv, "map")
+                && let E::Path(ref path) = mapper.kind
+                && let Res::Def(hir::def::DefKind::Ctor(..), ctor) =
+                    self.check.qpath_res(path, mapper.hir_id)
+                && self.tcx.is_lang_item(self.tcx.parent(ctor), crate::LangItem::OptionSome)
+            {
+                (input, true)
+            } else {
+                (recv, false)
+            };
+            if let Some(result) = self.collect_scalar_drain(source, wrap_some)? {
                 return Ok(result);
             }
             if let Some(pending) = self.full_vec_drain(recv, &mut setup)? {
