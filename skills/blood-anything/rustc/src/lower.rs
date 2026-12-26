@@ -3310,9 +3310,35 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
         let mut fields = Vec::with_capacity(operands.values.len());
+        let mut display_uses: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        let mut all_uses: std::collections::HashMap<usize, usize> =
+            std::collections::HashMap::new();
+        for (ctor, field) in ctors.iter().zip(&operands.field_by_ctor) {
+            *all_uses.entry(*field).or_insert(0) += 1;
+            if *ctor == FmtCtor::Display {
+                *display_uses.entry(*field).or_insert(0) += 1;
+            }
+        }
         for (index, value) in operands.values.into_iter().enumerate() {
-            let ty = self.check.expr_ty_adjusted(value).peel_refs();
-            let text = if Self::fmt_repeatable(value) {
+            let mut ty = self.check.expr_ty_adjusted(value).peel_refs();
+            let escaped = if all_uses.get(&index).is_some_and(|uses| {
+                *uses > 0 && display_uses.get(&index) == Some(uses)
+            }) {
+                self.fmt_char_escape_debug(value)?
+            } else {
+                None
+            };
+            let text = if let Some(escaped) = escaped {
+                ty = self.tcx.types.str_;
+                if Self::fmt_repeatable(value) {
+                    escaped
+                } else {
+                    let name = self.unique_local(format!("baFmtArg{index}"));
+                    lines.push(format!("let {name}: str = {escaped}"));
+                    name
+                }
+            } else if Self::fmt_repeatable(value) {
                 self.expr(value)?
             } else {
                 let name = self.unique_local(format!("baFmtArg{index}"));
@@ -3398,6 +3424,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Field(base, _) => matches!(base.kind, E::Path(_)),
             _ => false,
         }
+    }
+
+    // The Display impl of char::escape_debug is exactly the concatenation of
+    // the escaped scalar. Render that text directly; the iterator itself is a
+    // lazy standard type with no observable state beyond the input char.
+    fn fmt_char_escape_debug(&mut self, e: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let mut value = e;
+        while let E::DropTemps(inner) | E::Use(inner, _) = value.kind {
+            value = inner;
+        }
+        let E::MethodCall(_, receiver, [], _) = value.kind else {
+            return Ok(None);
+        };
+        let Some(id) = self.check.type_dependent_def_id(value.hir_id) else {
+            return Ok(None);
+        };
+        if self.tcx.item_name(id).as_str() != "escape_debug"
+            || !self.inherent_char_method(id)
+            || !self.check.expr_ty(receiver).peel_refs().is_char()
+        {
+            return Ok(None);
+        }
+        let input = self.expr(receiver)?;
+        self.helper("baCharEscapeDebug");
+        Ok(Some(format!("baCharEscapeDebug({input})")))
     }
 
     fn fmt_lower_hex_text(&mut self, ty: Ty<'tcx>, arg: &'tcx Expr<'tcx>, value: &str) -> Code {
@@ -11039,18 +11090,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         format!("if {present} {{ {some} }} else {{ {none} }}"),
                     ]));
                 }
+                fn unconditional_fallback(pat: &hir::Pat<'_>) -> bool {
+                    match pat.kind {
+                        PatKind::Wild | PatKind::Binding(_, _, _, None) => true,
+                        PatKind::Or(parts) => parts.iter().any(unconditional_fallback),
+                        _ => false,
+                    }
+                }
                 if arms.iter().any(|arm| match arm.pat.kind {
                     PatKind::Range(..) => true,
                     PatKind::Or(parts) => {
                         parts.iter().any(|p| matches!(p.kind, PatKind::Range(..)))
                     }
                     _ => false,
-                }) && !arms.iter().any(|arm| {
-                    matches!(
-                        arm.pat.kind,
-                        PatKind::Wild | PatKind::Binding(_, _, _, None)
-                    )
-                }) {
+                }) && !arms
+                    .iter()
+                    .any(|arm| arm.guard.is_none() && unconditional_fallback(arm.pat))
+                {
                     return Err("range match without fallback".into());
                 }
                 let result = result_parts(self.tcx, self.check.expr_ty(head)).is_some();
