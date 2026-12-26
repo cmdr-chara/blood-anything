@@ -33,6 +33,31 @@ impl Iterator for Stream {
         Some(out)
     }
 }
+
+pub struct Inner<I> { it: I }
+impl<I: Iterator> Iterator for Inner<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> { self.it.next() }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (lo, hi) = self.it.size_hint();
+        (lo + 1, hi.map(|x| x + 1))
+    }
+}
+pub struct Outer<I> { iter: I, inner: Inner<I> }
+impl<I: Iterator> Iterator for Outer<I> where I::Item: Ord {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> { self.iter.next() }
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let (a_lo, a_hi) = self.iter.size_hint();
+        let (b_lo, b_hi) = self.inner.size_hint();
+        (a_lo + b_lo, match (a_hi, b_hi) {
+            (Some(a), Some(b)) => Some(a + b),
+            _ => None,
+        })
+    }
+    fn max(mut self) -> Option<I::Item> where Self: Sized { self.iter.next() }
+}
+
 pub struct Hinted { next: u32, stop: u32 }
 impl Iterator for Hinted {
     type Item = u32;
@@ -55,14 +80,23 @@ impl Iterator for BadHinted {
     }
     fn size_hint(&self) -> (usize, Option<usize>) { println!("hint"); (0, None) }
 }
+pub fn hint_only<I: Iterator<Item = u32>>(mut it: I) -> ((usize, Option<usize>), Option<u32>) {
+    let hint = it.size_hint();
+    (hint, it.next())
+}
 pub fn use_it<I: Iterator<Item = u32>>(mut it: I) -> ((usize, Option<usize>), Option<u32>) {
     it.next();
     let hint = it.size_hint();
     (hint, it.max())
 }
 pub fn default_case() -> ((usize, Option<usize>), Option<u32>) { use_it(Stream::new(1, 3)) }
+pub fn hint_default_case() -> ((usize, Option<usize>), Option<u32>) { hint_only(Stream::new(1, 3)) }
+pub fn hint_override_case() -> ((usize, Option<usize>), Option<u32>) { hint_only(Hinted { next: 1, stop: 3 }) }
 pub fn override_case() -> ((usize, Option<usize>), Option<u32>) { use_it(Hinted { next: 1, stop: 3 }) }
 pub fn bad_case() -> ((usize, Option<usize>), Option<u32>) { use_it(BadHinted { next: 1, stop: 3 }) }
+pub fn nested_case() -> ((usize, Option<usize>), Option<u32>) {
+    use_it(Outer { iter: Stream::new(1, 3), inner: Inner { it: Stream::new(1, 3) } })
+}
 '''
 
 ORACLE_MAIN = r'''
@@ -72,6 +106,11 @@ fn main() {
     println!("{:?}", use_it(Stream::new(1, 3)));
     println!("{:?}", use_it(Hinted { next: 1, stop: 3 }));
     println!("{:?}", use_it(Stream::new(3, 1)));
+    println!("{:?}", hint_default_case());
+    println!("{:?}", hint_override_case());
+    println!("{:?}", hint_only(Stream::new(1, 3)));
+    println!("{:?}", hint_only(Hinted { next: 1, stop: 3 }));
+    println!("{:?}", nested_case());
 }
 '''
 
@@ -81,6 +120,11 @@ EXPECTED_ORACLE = [
     "((0, None), Some(3))",
     "((9, Some(9)), Some(3))",
     "((0, None), None)",
+    "((0, None), Some(1))",
+    "((9, Some(9)), Some(1))",
+    "((0, None), Some(1))",
+    "((9, Some(9)), Some(1))",
+    "((1, None), Some(2))",
 ]
 
 
@@ -114,12 +158,19 @@ class TypedIteratorSizeHint(unittest.TestCase):
                 "use_it",
                 "default_case",
                 "override_case",
+                "hint_only",
+                "hint_default_case",
+                "hint_override_case",
+                "nested_case",
+                "<Inner<I> as std::iter::Iterator>::size_hint",
+                "<Outer<I> as std::iter::Iterator>::size_hint",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
             self.assertEqual(functions["bad_case"]["todo"], "concrete trait witness")
 
             blood = (port / "port.blood").read_text()
-            self.assertIn("fn size_hint(arg0: Stream) -> (u64, Option<u64>) { (0u64, Option<u64>.None) }", blood)
+            self.assertIn("fn size_hint(arg0: Self) -> (u64, Option<u64>) { (0u64, Option<u64>.None) }", blood)
+            self.assertNotIn("fn size_hint(arg0: Stream)", blood)
             self.assertIn("fn size_hint(this: Hinted) -> (u64, Option<u64>) { Hinted_size_hint(this) }", blood)
             self.assertNotIn("impl BaTrait_std_iter_Iterator<u32> for BadHinted", blood)
             with (port / "port.blood").open("a") as output:
@@ -130,6 +181,15 @@ test "default and overridden size_hint witnesses" {
     assert use_it<Stream>(move Stream_new(1, 3)) == ((0, .None), .Some(3))
     assert use_it<Hinted>(move Hinted { next: 1, stop: 3 }) == ((9, .Some(9)), .Some(3))
     assert use_it<Stream>(move Stream_new(3, 1)) == ((0, .None), .None)
+    assert hint_default_case() == ((0, .None), .Some(1))
+    assert hint_override_case() == ((9, .Some(9)), .Some(1))
+    assert hint_only<Stream>(move Stream_new(1, 3)) == ((0, .None), .Some(1))
+    assert hint_only<Hinted>(move Hinted { next: 1, stop: 3 }) == ((9, .Some(9)), .Some(1))
+    assert nested_case() == ((1, .None), .Some(2))
+    assert use_it<Outer<Stream>>(move Outer<Stream> {
+        iter: Stream { next: 1, stop: 3 },
+        inner: Inner<Stream> { it: Stream { next: 1, stop: 3 } },
+    }) == ((1, .None), .Some(2))
 }
 ''')
 

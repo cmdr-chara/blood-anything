@@ -3635,6 +3635,29 @@ impl<'tcx> Program<'tcx> {
         actual: Ty<'tcx>,
     ) -> Option<(DefId, Ty<'tcx>)> {
         let tcx = self.types.tcx;
+        // Generic local Iterator impls do not appear in witness_impls, whose
+        // rows are identity-instantiated. Ask rustc to resolve the concrete
+        // next method instead: the selected impl is the same one Rust uses
+        // for every other Iterator operation on this implementor.
+        if tcx.is_lang_item(tr, crate::LangItem::Iterator)
+            && !actual.has_non_region_param()
+            && let Some(next) = tcx.lang_items().get(crate::LangItem::IteratorNext)
+        {
+            let identity = ty::GenericArgs::identity_for_item(tcx, next);
+            let args = tcx.mk_args_from_iter(identity.iter().enumerate().map(|(index, arg)| {
+                if index == 0 { actual.into() } else { arg }
+            }));
+            if let Ok(Some(instance)) = ty::Instance::try_resolve(
+                tcx,
+                ty::TypingEnv::fully_monomorphized(),
+                next,
+                args,
+            ) && let Some(imp) = tcx.impl_of_assoc(instance.def_id())
+                && imp.is_local()
+            {
+                return Some((imp, actual));
+            }
+        }
         let erased = tcx.erase_and_anonymize_regions(actual);
         self.witness_impls(tr)
             .into_iter()
@@ -3981,16 +4004,6 @@ impl<'tcx> Program<'tcx> {
                         trait_substitutions,
                     )
                     .is_some()
-                    || synthesized_iterator_size_hint(
-                        tcx,
-                        operation,
-                        imp,
-                        implementor,
-                        associated,
-                        arguments,
-                        trait_substitutions,
-                    )
-                    .is_some()
                 {
                     continue;
                 }
@@ -4001,9 +4014,11 @@ impl<'tcx> Program<'tcx> {
                     .find(|item| item.name().as_str() == "try_fold")
                     .is_some_and(|try_fold| implemented.contains_key(&try_fold.def_id));
                 if (iterator_reduction_trait_default(tcx, operation, &operations).is_some()
-                    || iterator_find_trait_default(tcx, operation, &operations).is_some())
+                    || iterator_find_trait_default(tcx, operation, &operations).is_some()
+                    || iterator_size_hint_trait_default(tcx, operation).is_some())
                     && !implemented.contains_key(&operation.method)
-                    && !try_fold_overridden
+                    && (!try_fold_overridden
+                        || iterator_size_hint_trait_default(tcx, operation).is_some())
                 {
                     continue;
                 }
@@ -4685,54 +4700,6 @@ fn synthesized_iterator_try_fold<'tcx>(
     ))
 }
 
-fn synthesized_iterator_size_hint<'tcx>(
-    tcx: TyCtxt<'tcx>,
-    operation: &Operation<'tcx>,
-    imp: DefId,
-    implementor: &str,
-    associated: &[DefId],
-    arguments: &[String],
-    trait_substitutions: &[(String, String)],
-) -> Option<String> {
-    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
-        || tcx.item_name(operation.method).as_str() != "size_hint"
-        || tcx
-            .impl_item_implementor_ids(imp)
-            .contains_key(&operation.method)
-    {
-        return None;
-    }
-    let inputs = operation_input_parts_named(&operation.declaration)?;
-    if inputs.len() != operation.arg_count || inputs.len() != 1 {
-        return None;
-    }
-    let input = concrete_operation_type(
-        &inputs[0].2,
-        tcx,
-        associated,
-        arguments,
-        trait_substitutions,
-        implementor,
-    );
-    let result = concrete_operation_type(
-        &operation.result,
-        tcx,
-        associated,
-        arguments,
-        trait_substitutions,
-        implementor,
-    );
-    if result != "(u64, Option<u64>)" {
-        return None;
-    }
-    // The pinned default is exactly (0, None): it neither inspects nor
-    // consumes the receiver, so no properties of the implementor are needed.
-    Some(format!(
-        "fn {}(arg0: {input}) -> (u64, Option<u64>) {{ (0u64, Option<u64>.None) }}",
-        operation.name
-    ))
-}
-
 fn synthesized_iterator_reduction<'tcx>(
     tcx: TyCtxt<'tcx>,
     program: &Program<'tcx>,
@@ -4926,6 +4893,27 @@ fn synthesized_iterator_reduction<'tcx>(
         params,
         result,
         lines.join("\n    ")
+    ))
+}
+
+fn iterator_size_hint_trait_default(
+    tcx: TyCtxt<'_>,
+    operation: &Operation<'_>,
+) -> Option<String> {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        || tcx.item_name(operation.method).as_str() != "size_hint"
+        || operation.result != "(u64, Option<u64>)"
+    {
+        return None;
+    }
+    let inputs = operation_input_parts_named(&operation.declaration)?;
+    if inputs.len() != operation.arg_count || inputs.len() != 1 {
+        return None;
+    }
+    // The pinned default neither inspects nor consumes the receiver.
+    Some(format!(
+        "{} {{ (0u64, Option<u64>.None) }}",
+        operation.declaration
     ))
 }
 
@@ -5242,6 +5230,69 @@ fn unique_name(base: String, used: &mut HashSet<String>) -> String {
         name = format!("{base}_{n}");
     }
     name
+}
+
+fn impl_type_substitutions<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    imp: DefId,
+    actual: Ty<'tcx>,
+) -> HashMap<u32, (String, Ty<'tcx>)> {
+    fn walk<'tcx>(
+        formal: Ty<'tcx>,
+        actual: Ty<'tcx>,
+        out: &mut HashMap<u32, (String, Ty<'tcx>)>,
+    ) -> bool {
+        if let ty::Param(param) = formal.kind() {
+            return match out.get(&param.index) {
+                Some((_, earlier)) if *earlier != actual => false,
+                Some(_) => true,
+                None => {
+                    out.insert(
+                        param.index,
+                        (type_param_name(param.name, param.index), actual),
+                    );
+                    true
+                }
+            };
+        }
+        if formal.peel_refs() == actual.peel_refs()
+            && !formal.has_non_region_param()
+        {
+            return true;
+        }
+        match (formal.kind(), actual.kind()) {
+            (ty::Ref(_, formal_inner, fm), ty::Ref(_, actual_inner, am)) if fm == am => {
+                walk(*formal_inner, *actual_inner, out)
+            }
+            (ty::Slice(formal_inner), ty::Slice(actual_inner)) => {
+                walk(*formal_inner, *actual_inner, out)
+            }
+            (ty::Array(formal_inner, formal_len), ty::Array(actual_inner, actual_len)) => {
+                formal_len == actual_len && walk(*formal_inner, *actual_inner, out)
+            }
+            (ty::Tuple(formals), ty::Tuple(actuals)) if formals.len() == actuals.len() => {
+                formals.iter().zip(actuals.iter()).all(|(f, a)| walk(f, a, out))
+            }
+            (ty::Adt(formal_def, formal_args), ty::Adt(actual_def, actual_args))
+                if formal_def == actual_def && formal_args.len() == actual_args.len() =>
+            {
+                formal_args.iter().zip(actual_args.iter()).all(|(f, a)| {
+                    match (f.as_type(), a.as_type()) {
+                        (Some(f), Some(a)) => walk(f, a, out),
+                        (None, None) => f == a,
+                        _ => false,
+                    }
+                })
+            }
+            _ => !formal.has_non_region_param() && formal == actual,
+        }
+    }
+    let formal = tcx.type_of(imp).instantiate_identity().skip_normalization();
+    let mut out = HashMap::new();
+    if formal.has_non_region_param() && !walk(formal, actual, &mut out) {
+        return HashMap::new();
+    }
+    out
 }
 
 // The type can come from the impl of a supertrait, as MinInt::Unsigned does
@@ -6415,6 +6466,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .map(|operation| {
                 iterator_reduction_trait_default(tcx, operation, &operations)
                     .or_else(|| iterator_find_trait_default(tcx, operation, &operations))
+                    .or_else(|| iterator_size_hint_trait_default(tcx, operation))
                     .unwrap_or_else(|| operation.declaration.clone())
             })
             .collect();
@@ -6428,11 +6480,31 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             declarations.join("\n    ")
         ));
         let partial_eq = tcx.is_lang_item(id, crate::LangItem::PartialEq);
-        let local_impls = if partial_eq && operations.is_empty() {
+        let mut local_impls = if partial_eq && operations.is_empty() {
             Vec::new()
         } else {
             program.witness_impls(id)
         };
+        if tcx.is_lang_item(id, crate::LangItem::Iterator) {
+            let mut extra = Vec::new();
+            for (_, actual) in program
+                .functions
+                .values()
+                .flat_map(|function| function.concrete_witnesses.iter().copied())
+                .filter(|(owner, _)| *owner == id)
+            {
+                if let Some((imp, implementor_ty)) = program.concrete_local_witness(id, actual)
+                    && imp.is_local()
+                    && let Ok(implementor) = program.types.blood(implementor_ty)
+                    && !local_impls.iter().chain(extra.iter()).any(|&(old_imp, old_ty, _)|
+                        old_imp == imp && old_ty == implementor_ty
+                    )
+                {
+                    extra.push((imp, implementor_ty, implementor));
+                }
+            }
+            local_impls.extend(extra);
+        }
         // Projected integers can carry a formatting bound even when the
         // actual conversion lives on the projection owner's witness.
         let radix_trait = matches!(
@@ -6855,6 +6927,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
         for (imp, implementor_ty, implementor) in local_impls {
+            let impl_substitutions = impl_type_substitutions(tcx, imp, implementor_ty);
             let imp_trait = tcx
                 .impl_trait_ref(imp)
                 .instantiate_identity()
@@ -7073,12 +7146,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     break;
                 }
                 if (iterator_reduction_trait_default(tcx, operation, &operations).is_some()
-                    || iterator_find_trait_default(tcx, operation, &operations).is_some())
+                    || iterator_find_trait_default(tcx, operation, &operations).is_some()
+                    || iterator_size_hint_trait_default(tcx, operation).is_some())
                     && !tcx
                         .impl_item_implementor_ids(imp)
                         .contains_key(&operation.method)
                 {
-                    if try_fold_overridden {
+                    if try_fold_overridden
+                        && iterator_size_hint_trait_default(tcx, operation).is_none()
+                    {
                         supported = false;
                         break;
                     }
@@ -7110,18 +7186,6 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     methods.push(method);
                     continue;
                 }
-                if let Some(method) = synthesized_iterator_size_hint(
-                    tcx,
-                    operation,
-                    imp,
-                    &implementor,
-                    &associated,
-                    &arguments,
-                    &trait_substitutions,
-                ) {
-                    methods.push(method);
-                    continue;
-                }
                 let key = resolved
                     .unwrap_or_else(|| program.witness_key(operation, dispatch_imp, dispatch_ty));
                 let Some(function) = program.functions.get(&key) else {
@@ -7138,6 +7202,29 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     let name = generic.split(':').next().unwrap_or("").trim();
                     let value = if name == "BaSelf" || name == implementor {
                         implementor.clone()
+                    } else if let Some((_, actual)) = impl_substitutions
+                        .values()
+                        .find(|(generic_name, _)| generic_name == name)
+                    {
+                        match program.types.blood(*actual) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                generic_defaults = false;
+                                break;
+                            }
+                        }
+                    } else if let Some(&(_, owner_index, item)) =
+                        function.projection_sources.get(name)
+                        && let Some((_, owner_ty)) = impl_substitutions.get(&owner_index)
+                        && let Some(implemented) = implemented_type(tcx, *owner_ty, item)
+                    {
+                        match program.types.blood(implemented) {
+                            Ok(value) => value,
+                            Err(_) => {
+                                generic_defaults = false;
+                                break;
+                            }
+                        }
                     } else if let Some(index) = associated
                         .iter()
                         .position(|&item| projection_name(tcx, "Self", item) == name)

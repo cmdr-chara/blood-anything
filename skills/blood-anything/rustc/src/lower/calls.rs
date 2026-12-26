@@ -2051,11 +2051,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
                 if self.tcx.lang_items().iterator_trait() == Some(owner)
+                    && !actual.has_non_region_param()
                     && function.operations.iter().any(|operation| {
                         operation.owner == owner
                             && matches!(
                                 self.tcx.item_name(operation.method).as_str(),
-                                "all" | "any" | "find" | "try_fold" | "min" | "max"
+                                "all" | "any" | "find" | "try_fold" | "min" | "max" | "size_hint"
                             )
                     })
                 {
