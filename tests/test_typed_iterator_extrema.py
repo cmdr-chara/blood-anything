@@ -116,11 +116,11 @@ impl Iterator for OnlyNext {
         if self.at == 0 { self.at = 1; Some(7) } else { None }
     }
 }
-pub fn tailcount<I: Iterator<Item=u32>>(mut xs: I) -> u32 {
+pub fn tailhint<I: Iterator<Item=u32>>(mut xs: I) -> u32 {
     let first = xs.next().unwrap_or(0);
-    first + xs.count() as u32
+    first + xs.size_hint().0 as u32
 }
-pub fn count_custom() -> u32 { tailcount(OnlyNext { at: 0 }) }
+pub fn hint_custom() -> u32 { tailhint(OnlyNext { at: 0 }) }
 '''
 
 
@@ -201,7 +201,7 @@ test "range and explicit override fold min max" {
             root = Path(tmp)
             cases = [
                 (RANGE_NEGATIVE, "tailcount_range", "range Iterator operation witness"),
-                (CUSTOM_NEGATIVE, "count_custom", "concrete trait witness"),
+                (CUSTOM_NEGATIVE, "hint_custom", "concrete trait witness"),
             ]
             for index, (text, caller, reason) in enumerate(cases):
                 source = root / f"negative{index}.rs"
@@ -210,7 +210,7 @@ test "range and explicit override fold min max" {
                 subprocess.run([*CLI, source, port], check=True)
                 report = json.loads((port / "translation.json").read_text())
                 items = {item["name"]: item for item in report["functions"]}
-                self.assertIsNone(items["tailcount"]["todo"])
+                self.assertIsNone(items["tailcount" if index == 0 else "tailhint"]["todo"])
                 self.assertEqual(items[caller]["todo"], reason)
                 checked = subprocess.run(
                     ["blood", "check", "--json", "--all-errors"],

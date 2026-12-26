@@ -3884,6 +3884,8 @@ impl<'tcx> Program<'tcx> {
         let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
             return false;
         };
+        let mut operations = BTreeMap::new();
+        let mut operation_rows = Vec::new();
         let mut seen = HashSet::new();
         for operation in self
             .functions
@@ -3893,6 +3895,15 @@ impl<'tcx> Program<'tcx> {
             .filter(|operation| operation.owner == owner)
         {
             if !seen.insert((operation.method, operation.name.clone(), operation.projection.map(|(item, _)| item))) {
+                continue;
+            }
+            operations
+                .entry(operation.name.clone())
+                .or_insert_with(|| operation.clone());
+            operation_rows.push(operation.clone());
+        }
+        for operation in &operation_rows {
+            if inherited_iterator_trait_default(tcx, operation, &operations, imp) {
                 continue;
             }
             let key = self.witness_key(operation, imp, implementor_ty);
@@ -4579,6 +4590,43 @@ fn iterator_reduction_trait_default(
     ))
 }
 
+fn iterator_count_trait_default<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    operation: &Operation<'tcx>,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+) -> Option<String> {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        || tcx.item_name(operation.method).as_str() != "count"
+        || !operations
+            .values()
+            .any(|operation| tcx.item_name(operation.method).as_str() == "next")
+    {
+        return None;
+    }
+    let inputs = operation_input_parts_named(&operation.declaration)?;
+    if inputs.len() != operation.arg_count || inputs.len() != 1 || operation.result != "u64" {
+        return None;
+    }
+    let increment = if tcx.sess.overflow_checks() {
+        "baCount += 1"
+    } else {
+        "baCount = baCount.wrapping_add(1)"
+    };
+    Some(format!(
+        "{} {{
+    let baCount: u64 = 0
+    loop {{
+    match Self.next(mut arg0) {{
+        .Some(baCountItem) => {{ {increment} }},
+        .None => break
+    }}
+}}
+    baCount
+}}",
+        operation.declaration
+    ))
+}
+
 fn iterator_find_trait_default<'tcx>(
     tcx: TyCtxt<'tcx>,
     operation: &Operation<'tcx>,
@@ -4618,6 +4666,50 @@ fn iterator_find_trait_default<'tcx>(
 }}",
         operation.declaration, operation.result
     ))
+}
+
+fn inherited_iterator_trait_default<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    operation: &Operation<'tcx>,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+    imp: DefId,
+) -> bool {
+    let default = iterator_reduction_trait_default(tcx, operation, operations).is_some()
+        || iterator_count_trait_default(tcx, operation, operations).is_some()
+        || iterator_find_trait_default(tcx, operation, operations).is_some();
+    if !default {
+        return false;
+    }
+    let implemented = tcx.impl_item_implementor_ids(imp);
+    if implemented.contains_key(&operation.method) {
+        return false;
+    }
+    let method_name = tcx.item_name(operation.method).as_str().to_owned();
+    if method_name == "count" {
+        let item_type_drops = tcx
+            .associated_items(operation.owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "Item")
+            .and_then(|item| implemented.get(&item.def_id))
+            .is_some_and(|item_impl| {
+                tcx.type_of(*item_impl)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .needs_drop(tcx, ty::TypingEnv::fully_monomorphized())
+            });
+        if item_type_drops {
+            return false;
+        }
+    }
+    let dependency = if method_name == "count" {
+        "fold"
+    } else {
+        "try_fold"
+    };
+    tcx.associated_items(operation.owner)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == dependency)
+        .is_none_or(|dependency| !implemented.contains_key(&dependency.def_id))
 }
 
 fn primitive_trait_implementor_valid(trait_path: &str, implementor: &str) -> bool {
@@ -6016,6 +6108,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             .values()
             .map(|operation| {
                 iterator_reduction_trait_default(tcx, operation, &operations)
+                    .or_else(|| iterator_count_trait_default(tcx, operation, &operations))
                     .or_else(|| iterator_find_trait_default(tcx, operation, &operations))
                     .unwrap_or_else(|| operation.declaration.clone())
             })
@@ -6736,16 +6829,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     supported = false;
                     break;
                 }
-                if (iterator_reduction_trait_default(tcx, operation, &operations).is_some()
-                    || iterator_find_trait_default(tcx, operation, &operations).is_some())
-                    && !tcx
-                        .impl_item_implementor_ids(imp)
-                        .contains_key(&operation.method)
-                {
-                    if try_fold_overridden {
-                        supported = false;
-                        break;
-                    }
+                if inherited_iterator_trait_default(tcx, operation, &operations, imp) {
                     continue;
                 }
                 if let Some(method) = synthesized_iterator_reduction(
