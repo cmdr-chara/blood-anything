@@ -1116,11 +1116,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         // cannot select a trait witness on that tuple. Keep the Rust Self
         // type in the instance key so rustc resolves the individual calls.
         let trait_method = self.tcx.trait_of_assoc(target).is_some();
-        // Blood erases &T to T, but their Rust trait implementations can
-        // differ. Keep the reference in the key so rustc selects its body.
-        let shared_scalar_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
-            matches!(arg.as_type().map(|t| t.kind()),
-                Some(ty::Ref(_, inner, hir::Mutability::Not)) if scalar(*inner))
+        // Local trait bounds on &T and 128-bit integers also need the
+        // original Rust type to distinguish implementations after erasure.
+        let erased_witness = |index: usize, arg: ty::GenericArg<'tcx>| {
+            (arg.as_type().is_some_and(wide_int)
+                || matches!(arg.as_type().map(|t| t.kind()),
+                    Some(ty::Ref(_, inner, hir::Mutability::Not)) if scalar(*inner)))
                 && self.program.functions.get(&Key::original(target)).is_some_and(|f| {
                     f.traits.iter().any(|(owner, param)| owner.is_local() && *param as usize == index)
                 })
@@ -1128,7 +1129,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.len() == self.tcx.generics_of(target).count()
             && args.iter().enumerate().all(|(index, a)| {
                 a.as_type().is_some_and(supported)
-                    || shared_scalar_witness(index, a)
+                    || erased_witness(index, a)
                     || (trait_method && index == 0 && a.as_type().is_some_and(wide_int))
                     || a.as_region().is_some()
                     || a.as_const()
@@ -2082,7 +2083,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             ) {
                 continue;
             }
-            if self.array_view_root(arg)?.is_none()
+            if self.byte_buffer_cast_key(arg).is_none()
+                && self.array_view_root(arg)?.is_none()
                 && !matches!(self.mutable_array_conversion(arg), Ok(Some(_)))
             {
                 continue;
@@ -2599,6 +2601,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         .map(|callable| callable.moves.clone())
                 });
                 self.function_value(arg, moves.as_deref())?
+            } else if key.array_view(index) && self.byte_buffer_cast_key(arg).is_some() {
+                self.byte_buffer_cast_arg(arg)?
             } else if key.array_view(index)
                 && function.effects.mutable.contains(&index)
                 && let Some(place) = self.mutable_array_try_into_view(arg)?

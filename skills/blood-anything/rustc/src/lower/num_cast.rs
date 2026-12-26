@@ -181,6 +181,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            byte_buffer_args: Vec::new(),
         });
         let owner = trait_name(tcx, owner);
         Some(

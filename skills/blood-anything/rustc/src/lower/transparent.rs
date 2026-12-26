@@ -1,7 +1,10 @@
 use super::{Lower, block};
+use crate::program::strip_trivial_hir;
 use crate::types::{array_len, ident};
-use hir::{Expr, ExprKind as E};
+use hir::{Expr, ExprKind as E, Mutability, UnOp};
+use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind, PointerCoercion};
 use rustc_middle::ty::{self, Ty, TyCtxt};
+use rustc_span::def_id::DefId;
 
 #[derive(Clone, Copy)]
 pub(super) struct TransparentArray<'tcx> {
@@ -136,5 +139,217 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 ident(layout.field)
             ),
         ])))
+    }
+
+    // A structural array place whose evaluation has no effect.
+    // Field projection through references to structs is built-in; custom
+    // overloaded dereferences, indexing and method calls are rejected because
+    // their effects would move from pointer construction to the later use.
+    fn byte_buffer_place(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        // Only compiler dereferences, the method receiver borrow and array
+        // unsizing are effect-free. An overloaded DerefMut can run arbitrary
+        // code and can also select a different referent when reevaluated.
+        if !self.check.expr_adjustments(expr).iter().all(|adjustment| {
+            matches!(
+                adjustment.kind,
+                Adjust::Deref(DerefAdjustKind::Builtin)
+                    | Adjust::Borrow(_)
+                    | Adjust::Pointer(PointerCoercion::Unsize)
+            )
+        }) {
+            return false;
+        }
+        match expr.kind {
+            E::Path(ref path) => {
+                let hir::def::Res::Local(key) = self.check.qpath_res(path, expr.hir_id) else {
+                    return false;
+                };
+                // Owned locals can be moved or dropped after the raw pointer
+                // is constructed while the pointee allocation remains valid
+                // (notably Vec). Reevaluating the Rust local would no longer
+                // prove the same base, so this limited proof accepts only an
+                // immutable reference parameter root such as `self`. Fields
+                // below that referent stay in the same allocation; reference
+                // fields themselves are rejected above because they can be
+                // reseated. Other roots remain conservative TODOs.
+                if !matches!(self.check.expr_ty(expr).kind(), ty::Ref(_, inner, Mutability::Mut) if !inner.is_ref()) {
+                    return false;
+                }
+                let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+                body.params.iter().any(|param| {
+                    param.pat.hir_id == key
+                        && matches!(
+                            param.pat.kind,
+                            hir::PatKind::Binding(hir::BindingMode::NONE, ..)
+                        )
+                })
+            }
+            E::Field(base, _) => {
+                // A reference stored in a field can likewise be reseated.
+                // Plain owned fields remain at the same storage even if their
+                // contents are overwritten.
+                if self.check.expr_ty(expr).is_ref() {
+                    return false;
+                }
+                let owner = self.check.expr_ty(base).peel_refs();
+                matches!(owner.kind(), ty::Adt(def, _) if def.is_struct())
+                    && self.byte_buffer_place(base)
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => self.byte_buffer_place(inner),
+            _ => false,
+        }
+    }
+
+    // Count paths before lowering. Some discarded expressions never reach
+    // expr(), and a raw pointer captured in a closure can outlive its use.
+    pub(super) fn single_pointer_use(&self, block: &'tcx hir::Block<'tcx>, key: hir::HirId) -> bool {
+        struct Uses<'a, 'tcx> {
+            tcx: TyCtxt<'tcx>,
+            check: &'a ty::TypeckResults<'tcx>,
+            key: hir::HirId,
+            count: usize,
+        }
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for Uses<'_, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if let E::Closure(closure) = expr.kind {
+                    self.visit_expr(self.tcx.hir_body(closure.body).value);
+                } else if let E::Path(ref path) = expr.kind {
+                    if self.check.qpath_res(path, expr.hir_id) == hir::def::Res::Local(self.key) {
+                        self.count += 1;
+                    }
+                } else {
+                    hir::intravisit::walk_expr(self, expr);
+                }
+            }
+        }
+        let mut uses = Uses { tcx: self.tcx, check: &self.check, key, count: 0 };
+        hir::intravisit::walk_block(&mut uses, block);
+        uses.count == 1
+    }
+
+    // Prove the raw-pointer chain `slice.as_mut_ptr().cast::<P>()`, where
+    // `P` is an associated type whose every closed-world implementation is a
+    // fixed array of genuine MaybeUninit<u8>. The cast itself is only a
+    // provenance fact: no Blood value represents the raw pointer.
+    pub(super) fn byte_buffer_cast_source(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Option<&'tcx Expr<'tcx>> {
+        let expr = strip_trivial_hir(expr);
+        let E::MethodCall(_, cast_input, [], _) = expr.kind else {
+            return None;
+        };
+        let cast = self.check.type_dependent_def_id(expr.hir_id)?;
+        if !self
+            .tcx
+            .is_diagnostic_item(rustc_span::sym::ptr_cast, cast)
+        {
+            return None;
+        }
+        let ty::RawPtr(pointee, Mutability::Mut) = self.check.raw.expr_ty(expr).kind() else {
+            return None;
+        };
+        let ty::Alias(_, alias) = pointee.kind() else {
+            return None;
+        };
+        let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+            return None;
+        };
+        let owner = self.tcx.parent(assoc);
+        let capacity = self.program.types.byte_assoc_capacity(owner, assoc)?;
+
+        let cast_input = strip_trivial_hir(cast_input);
+        let E::MethodCall(_, source, [], _) = cast_input.kind else {
+            return None;
+        };
+        let as_mut_ptr = self.check.type_dependent_def_id(cast_input.hir_id)?;
+        if !self.inherent_slice_method(as_mut_ptr, &["as_mut_ptr"]) {
+            return None;
+        }
+        let ty::RawPtr(element, Mutability::Mut) = self.check.expr_ty(cast_input).kind() else {
+            return None;
+        };
+        if !crate::types::maybe_uninit_u8(self.tcx, *element) {
+            return None;
+        }
+        let ty::Ref(_, adjusted_pointee, Mutability::Mut) =
+            self.check.expr_ty_adjusted(source).kind()
+        else {
+            return None;
+        };
+        let ty::Slice(adjusted_element) = adjusted_pointee.kind() else {
+            return None;
+        };
+        if *adjusted_element != *element || !self.byte_buffer_place(source) {
+            return None;
+        }
+        // The cast is valid only when the storage backing the pointer is at
+        // least as large as every closed-world associated buffer. Array
+        // unsizing erases that extent from the adjusted receiver type, so use
+        // the unadjusted place type. Dynamically sized slices are sound Rust
+        // uses only under a separate runtime/unsafe proof and remain TODO.
+        let ty::Array(_, storage_len) = self.check.expr_ty(source).kind() else {
+            return None;
+        };
+        let Some(storage_width) = array_len(self.tcx, *storage_len) else {
+            return None;
+        };
+        (capacity <= storage_width).then_some(source)
+    }
+
+    // The only supported use of that provenance is the unique direct mutable
+    // reborrow `&mut *ptr` feeding a trait operation whose formal input is
+    // the proven associated buffer type. Removing the entry makes a second
+    // use of the raw pointer fail conservatively instead of aliasing a view.
+    pub(super) fn byte_buffer_cast_key(&self, expr: &'tcx Expr<'tcx>) -> Option<hir::HirId> {
+        let expr = strip_trivial_hir(expr);
+        let E::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, deref) = expr.kind else {
+            return None;
+        };
+        let deref = strip_trivial_hir(deref);
+        let E::Unary(UnOp::Deref, pointer) = deref.kind else {
+            return None;
+        };
+        let pointer = strip_trivial_hir(pointer);
+        let E::Path(ref path) = pointer.kind else {
+            return None;
+        };
+        let hir::def::Res::Local(key) = self.check.qpath_res(path, pointer.hir_id) else {
+            return None;
+        };
+        // A single HIR use in a loop can consume the pointer repeatedly.
+        if self.tcx.hir_parent_iter(pointer.hir_id).any(|(_, node)| {
+            matches!(node, hir::Node::Expr(Expr { kind: E::Loop(..) | E::Closure(..), .. }))
+        }) {
+            return None;
+        }
+        self.byte_buffer_casts.contains_key(&key).then_some(key)
+    }
+
+    pub(super) fn byte_buffer_cast_arg(&mut self, expr: &'tcx Expr<'tcx>) -> Result<String, String> {
+        let key = self.byte_buffer_cast_key(expr).ok_or("associated buffer provenance")?;
+        let source = self.byte_buffer_casts.remove(&key).ok_or("consumed associated buffer")?;
+        let base = self.expr(source)?;
+        // Specialization normalizes the projection to a fixed array. Pass
+        // only that prefix to the concrete callee's mutable view variant.
+        if let ty::Array(_, len) = self.check.expr_ty(expr).peel_refs().kind() {
+            let count = array_len(self.tcx, *len).ok_or("associated buffer length")?;
+            return Ok(format!("baTryArrayMut(0u64, {count}, {count}, mut {base})"));
+        }
+        Ok(format!("({base})[..]"))
+    }
+
+    pub(super) fn byte_buffer_projection(&self, ty: Ty<'tcx>) -> Option<DefId> {
+        let ty::Ref(_, pointee, Mutability::Mut) = ty.kind() else {
+            return None;
+        };
+        let ty::Alias(_, alias) = pointee.kind() else {
+            return None;
+        };
+        let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+            return None;
+        };
+        self.program.types.byte_assoc_capacity(self.tcx.parent(assoc), assoc)?;
+        Some(assoc)
     }
 }

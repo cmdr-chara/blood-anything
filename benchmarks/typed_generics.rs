@@ -7553,6 +7553,44 @@ fn integer_digits() {
         }
     }
 
+    // Exercise the generic dispatch separately from the concrete writers.
+    // Reusing storage makes stale digits and writes past the window visible.
+    macro_rules! format_values {
+        ($ty:ident, $kind:literal, $extreme:expr) => {{
+            let mut original = itoa::Buffer::new();
+            let capacity = std::mem::size_of_val(&original);
+            let mut expected = vec![None; capacity];
+            let width = original.format($extreme).len();
+            let target = format!("{}{}", $kind, $ty::BITS);
+            println!("test \"generic format {}\" {{", stringify!($ty));
+            println!("    let storage = Buffer_new()");
+            for value in [$extreme, 7, 0, $ty::MAX, 10] {
+                let text = original.format(value);
+                println!("    assert Buffer_format<[Option<u8>; {width}], {target}>(mut storage, {value}{target}) == \"{text}\"");
+                for (slot, byte) in expected[width - text.len()..width].iter_mut().zip(text.bytes()) {
+                    *slot = Some(byte);
+                }
+                for (index, byte) in expected.iter().enumerate() {
+                    match byte {
+                        Some(byte) => println!("    assert storage.bytes[{index}] == Option<u8>.Some({byte}u8)"),
+                        None => println!("    assert storage.bytes[{index}].is_none()"),
+                    }
+                }
+            }
+            println!("}}");
+        }};
+    }
+    format_values!(u8, "u", u8::MAX);
+    format_values!(i8, "i", i8::MIN);
+    format_values!(u16, "u", u16::MAX);
+    format_values!(i16, "i", i16::MIN);
+    format_values!(u32, "u", u32::MAX);
+    format_values!(i32, "i", i32::MIN);
+    format_values!(u64, "u", u64::MAX);
+    format_values!(i64, "i", i64::MIN);
+    format_values!(usize, "u", usize::MAX);
+    format_values!(isize, "i", isize::MIN);
+
     let mut buffer = itoa::Buffer::new();
     macro_rules! unsigned {
         ($ty:ident) => {{

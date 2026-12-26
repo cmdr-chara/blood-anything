@@ -1,10 +1,10 @@
 use crate::lower::{Lower, Operation};
 use crate::types::{
-    Code, Types, associated_types, encodes_trait_type_parameters, ident, projection_copy,
+    Code, Types, array_len, associated_types, encodes_trait_type_parameters, ident, projection_copy,
     projection_name, projection_owner_name, result_parts, trait_name, type_param_name, wide_int,
 };
 use hir::{
-    PatKind,
+    Expr, ExprKind, PatKind,
     def::{DefKind, Res},
     def_id::DefId,
 };
@@ -3678,13 +3678,211 @@ fn private_float_candidate(tcx: TyCtxt<'_>, owner: DefId) -> bool {
     })
 }
 
+pub(crate) fn strip_trivial_hir<'e, 'tcx>(mut expr: &'e Expr<'tcx>) -> &'e Expr<'tcx> {
+    loop {
+        match expr.kind {
+            ExprKind::DropTemps(inner) | ExprKind::Use(inner, _) => expr = inner,
+            ExprKind::Block(block, _) if block.stmts.is_empty() && block.expr.is_some() => {
+                expr = block.expr.unwrap();
+            }
+            _ => return expr,
+        }
+    }
+}
+
+fn binding_of_pattern(pattern: &hir::Pat<'_>) -> Option<hir::HirId> {
+    match pattern.kind {
+        PatKind::Binding(_, id, _, None) => Some(id),
+        _ => None,
+    }
+}
+
+fn local_path_binding(check: &TypeckResults<'_>, expr: &Expr<'_>) -> Option<hir::HirId> {
+    let expr = strip_trivial_hir(expr);
+    let ExprKind::Path(ref path) = expr.kind else {
+        return None;
+    };
+    match check.qpath_res(path, expr.hir_id) {
+        Res::Local(id) => Some(id),
+        _ => None,
+    }
+}
+
+fn same_width_primitive_ints<'tcx>(tcx: TyCtxt<'tcx>, left: Ty<'tcx>, right: Ty<'tcx>) -> bool {
+    if !matches!(
+        (left.kind(), right.kind()),
+        (ty::Int(_), ty::Int(_)) | (ty::Uint(_), ty::Uint(_))
+    ) {
+        return false;
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    let left = tcx.layout_of(env.as_query_input(left));
+    let right = tcx.layout_of(env.as_query_input(right));
+    left.is_ok_and(|left| right.is_ok_and(|right| left.size == right.size))
+}
+
+// Prove that one concrete implementation method is exactly a forwarding call
+// to another implementation of the same trait. This is not a textual shape
+// match for a particular crate: rustc resolves the callee and parameter
+// bindings, and the integer cast must be width-preserving for the target.
+fn forwarding_impl_method<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    trait_method: DefId,
+    canonical_impl_method: DefId,
+    duplicate_impl_method: DefId,
+    source_ty: Ty<'tcx>,
+    target_ty: Ty<'tcx>,
+) -> bool {
+    let Some(local) = duplicate_impl_method.as_local() else {
+        return false;
+    };
+    if !tcx.is_mir_available(duplicate_impl_method) {
+        return false;
+    }
+    let body = tcx.hir_body_owned_by(local);
+    let check = tcx.typeck(local);
+    if body.params.is_empty() {
+        return false;
+    }
+    let Some(self_binding) = binding_of_pattern(body.params[0].pat) else {
+        return false;
+    };
+    let value = strip_trivial_hir(body.value);
+    let ExprKind::MethodCall(_, receiver, args, _) = value.kind else {
+        return false;
+    };
+    let called = check.type_dependent_def_id(value.hir_id);
+    if called == Some(trait_method) {
+        // The receiver may have been auto-borrowed to dispatch on &T.
+        if check.node_args(value.hir_id).type_at(0) != target_ty {
+            return false;
+        }
+    } else if called != Some(canonical_impl_method) {
+        return false;
+    }
+    let receiver = strip_trivial_hir(receiver);
+    let ExprKind::Cast(cast_input, _) = receiver.kind else {
+        return false;
+    };
+    if check.expr_ty(receiver) != target_ty
+        || check.expr_ty(cast_input) != source_ty
+        || local_path_binding(check, cast_input) != Some(self_binding)
+    {
+        return false;
+    }
+    if args.len() + 1 != body.params.len() {
+        return false;
+    }
+    args.iter().enumerate().all(|(index, arg)| {
+        check.expr_adjustments(arg).iter().all(|adjustment| matches!(
+            adjustment.kind,
+            ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin)
+                | ty::adjustment::Adjust::Borrow(_)
+        )) && binding_of_pattern(body.params[index + 1].pat)
+            .is_some_and(|binding| local_path_binding(check, arg) == Some(binding))
+    })
+}
+
+fn forwarding_equivalent_impls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    canonical_imp: DefId,
+    canonical_ty: Ty<'tcx>,
+    duplicate_imp: DefId,
+    duplicate_ty: Ty<'tcx>,
+) -> bool {
+    if tcx.generics_of(owner).count() != 1
+        || tcx.associated_items(owner).in_definition_order().next().is_none()
+        || !same_width_primitive_ints(tcx, canonical_ty, duplicate_ty)
+    {
+        return false;
+    }
+    for item in tcx.associated_items(owner).in_definition_order() {
+        match item.kind {
+            ty::AssocKind::Type { .. } => {
+                let Some(canonical) = implemented_type(tcx, canonical_ty, item.def_id) else {
+                    return false;
+                };
+                let Some(duplicate) = implemented_type(tcx, duplicate_ty, item.def_id) else {
+                    return false;
+                };
+                if canonical != duplicate {
+                    return false;
+                }
+            }
+            ty::AssocKind::Const { .. } => {
+                let Some(&canonical_const) = tcx
+                    .impl_item_implementor_ids(canonical_imp)
+                    .get(&item.def_id)
+                else {
+                    return false;
+                };
+                let Some(&duplicate_const) = tcx
+                    .impl_item_implementor_ids(duplicate_imp)
+                    .get(&item.def_id)
+                else {
+                    return false;
+                };
+                let canonical_args = ty::GenericArgs::identity_for_item(tcx, canonical_const);
+                let duplicate_args = ty::GenericArgs::identity_for_item(tcx, duplicate_const);
+                let Ok(canonical_value) = constant_value(tcx, canonical_const, canonical_args)
+                else {
+                    return false;
+                };
+                let Ok(duplicate_value) = constant_value(tcx, duplicate_const, duplicate_args)
+                else {
+                    return false;
+                };
+                if canonical_value != duplicate_value {
+                    return false;
+                }
+            }
+            ty::AssocKind::Fn { .. } => {
+                // Method-level type or const arguments could be inferred
+                // differently after changing the receiver type. Lifetimes erase.
+                if tcx.generics_of(item.def_id).own_params.iter().any(|param| {
+                    matches!(
+                        param.kind,
+                        ty::GenericParamDefKind::Type { .. }
+                            | ty::GenericParamDefKind::Const { .. }
+                    )
+                }) {
+                    return false;
+                }
+                let Some(&canonical_impl_method) = tcx
+                    .impl_item_implementor_ids(canonical_imp)
+                    .get(&item.def_id)
+                else {
+                    return false;
+                };
+                let Some(&duplicate_impl_method) = tcx
+                    .impl_item_implementor_ids(duplicate_imp)
+                    .get(&item.def_id)
+                else {
+                    return false;
+                };
+                if !forwarding_impl_method(
+                    tcx,
+                    item.def_id,
+                    canonical_impl_method,
+                    duplicate_impl_method,
+                    duplicate_ty,
+                    canonical_ty,
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 impl<'tcx> Program<'tcx> {
     // Specialization and emission must agree on the concrete witnesses.
     // In particular, usize/u64 and isize/i64 can collide after erasure.
     fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
         let tcx = self.types.tcx;
         let mut rows = Vec::new();
-        let mut counts = HashMap::<_, usize>::new();
         for &imp in self
             .types
             .trait_implementations
@@ -3698,12 +3896,33 @@ impl<'tcx> Program<'tcx> {
                 continue;
             }
             if let Ok(name) = self.types.blood(ty) {
-                *counts.entry(name.clone()).or_default() += 1;
                 rows.push((imp, ty, name));
             }
         }
-        rows.retain(|(_, _, name)| counts[name] == 1);
-        rows
+        // Equal Blood representations are normally ambiguous. Keep one member
+        // of a collision group only when associated types and constants are
+        // equal and every duplicate method is a rustc-resolved width-preserving
+        // forwarder to that canonical impl. Otherwise either implementation
+        // could change behavior depending on a Rust type distinction that
+        // Blood no longer carries.
+        let mut groups = HashMap::<_, Vec<_>>::new();
+        for &(imp, ty, ref name) in &rows {
+            groups.entry(name.as_str()).or_default().push((imp, ty));
+        }
+        let selected: Vec<_> = rows.iter().filter(|(imp, ty, name)| {
+            let group = &groups[name.as_str()];
+            match group.as_slice() {
+                [_] => true,
+                // Prefer the fixed-width type. The other implementation
+                // must forward to it, even if the Blood names coincide.
+                [a, b] if !matches!(ty.kind(), ty::Int(ty::IntTy::Isize) | ty::Uint(ty::UintTy::Usize)) => {
+                    let (other, other_ty) = if *imp == a.0 { *b } else { *a };
+                    forwarding_equivalent_impls(tcx, tr, *imp, *ty, other, other_ty)
+                }
+                _ => false,
+            }
+        }).cloned().collect();
+        selected
     }
 
     // Equal Blood representations alone cannot prove dispatch. In particular,
@@ -3834,6 +4053,7 @@ impl<'tcx> Program<'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            byte_buffer_args: Vec::new(),
         };
         Some((operation, call))
     }
@@ -4921,7 +5141,14 @@ pub(crate) fn implemented_type<'tcx>(
     implementor: Ty<'tcx>,
     item: DefId,
 ) -> Option<Ty<'tcx>> {
-    if tcx.generics_of(item).count() != 1 || implementor.has_non_region_param() {
+    // Projection args must be exactly the implementor alone. A GAT carries
+    // additional lifetime/type/const arguments; even when rustc accepts the
+    // count check, constructing the projection without those arguments can
+    // ICE. Ordinary associated types have no own parameters.
+    if !tcx.generics_of(item).own_params.is_empty()
+        || tcx.generics_of(item).count() != 1
+        || implementor.has_non_region_param()
+    {
         return None;
     }
     let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [implementor]);
@@ -6879,6 +7106,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     .collect();
                 let mut params = Vec::new();
                 let mut forward = Vec::new();
+                let mut byte_prologues = Vec::new();
+                let mut byte_writebacks = Vec::new();
                 let operation_inputs = operation_input_parts(&operation.declaration);
                 for (index, (param, ty)) in function.params.iter().enumerate() {
                     let operation_input = operation_inputs
@@ -6907,8 +7136,46 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         )
                     });
                     let parameter_ty = declared.clone().unwrap_or_else(|| ty.clone());
+                    let byte_buffer = operation
+                        .byte_buffer_args
+                        .iter()
+                        .find(|(input, _)| *input == index)
+                        .map(|(_, assoc)| *assoc);
+                    let mut byte_storage = None;
                     let mut adapted = None;
-                    if let Some(declared) = declared
+                    if let Some(assoc) = byte_buffer {
+                        let Some(implemented) = implemented_type(tcx, implementor_ty, assoc) else {
+                            supported = false;
+                            break;
+                        };
+                        let ty::Array(_, len) = implemented.kind() else {
+                            supported = false;
+                            break;
+                        };
+                        let Some(width) = array_len(tcx, *len) else {
+                            supported = false;
+                            break;
+                        };
+                        let storage = format!("baByteBuffer{index}");
+                        let input_at = format!("baByteIn{index}");
+                        let output_at = format!("baByteOut{index}");
+                        let bound = format!("baByteWidth{index}");
+                        byte_prologues.push(format!(
+                            "let {storage}: {ty} = [Option<u8>.None; {width}]"
+                        ));
+                        byte_prologues.push(format!("let {bound}: u64 = {width}"));
+                        byte_prologues.push(format!("assert {bound} <= {param}.len()"));
+                        byte_prologues.push(format!(
+                            "for {input_at} in 0u64..{bound} {{ {storage}[{input_at}] = {param}[{input_at}] }}"
+                        ));
+                        // The mutable ABI sees a byte slice while the concrete
+                        // method owns a fixed array. Copy in, pass the array
+                        // as the mutable place, and commit the same extent.
+                        byte_writebacks.push(format!(
+                            "for {output_at} in 0u64..{bound} {{ {param}[{output_at}] = {storage}[{output_at}] }}"
+                        ));
+                        byte_storage = Some(storage);
+                    } else if let Some(declared) = declared
                         && declared != ty
                     {
                         adapted = adapt_function_value(param, &declared, &ty);
@@ -6925,7 +7192,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     } else {
                         ""
                     };
-                    if let Some(adapter) = adapted {
+                    if let Some(storage) = byte_storage {
+                        forward.push(format!("mut {storage}"));
+                    } else if let Some(adapter) = adapted {
                         forward.push(adapter);
                     } else {
                         forward.push(format!("{forward_mode}{param}"));
@@ -6984,6 +7253,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         value.to_owned(),
                         format!("{}{}({})", function.name, instantiation, forward.join(", ")),
                     )
+                };
+                let body = if byte_prologues.is_empty() {
+                    body
+                } else {
+                    byte_prologues.push(format!("defer {{ {} }}", byte_writebacks.join(" ")));
+                    byte_prologues.push(body);
+                    byte_prologues.join("\n")
                 };
                 methods.push(format!(
                     "fn {}({}) -> {} {{ {} }}",

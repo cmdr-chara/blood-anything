@@ -258,6 +258,7 @@ pub struct Lower<'a, 'tcx> {
     origins: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
@@ -584,6 +585,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             origins,
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
+            byte_buffer_casts: HashMap::new(),
             lazy_iterators: HashMap::new(),
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
@@ -3443,6 +3445,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             projection: Some((assoc, alias.args)),
             method_types: Vec::new(),
             concrete_witness: false,
+            byte_buffer_args: Vec::new(),
         });
         let parameter = type_param_name(param.name, param.index);
         Ok(format!(
@@ -5397,6 +5400,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 projection: None,
                 method_types: Vec::new(),
                 concrete_witness: false,
+                byte_buffer_args: Vec::new(),
             });
             let name = crate::types::trait_name(self.tcx, owner);
             return Some(Ok(format!("{name}.eq({left}, {right})")));
@@ -7490,6 +7494,19 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     {
                         let local_ty = self.program.types.signature_type(ty)?;
                         lines.push(format!("let {}: {local_ty} = {}", self.local_name(key), view?));
+                        continue;
+                    }
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && let Some(source) = self.byte_buffer_cast_source(init)
+                        && self.single_pointer_use(b, key)
+                    {
+                        // Constructing the raw pointer has no effect in Rust.
+                        // Keep only its typed layout provenance for the unique
+                        // mutable reborrow that may consume it later.
+                        self.byte_buffer_casts.insert(key, source);
                         continue;
                     }
                     let value = if let Some(init) = local.init {

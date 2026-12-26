@@ -885,6 +885,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            byte_buffer_args: Vec::new(),
         });
         let owner_name = trait_name(tcx, owner);
         Ok(self.value(format!("{owner_name}.{constant}<{implementor}>()"), ty))
@@ -2206,6 +2207,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             projection: None,
             method_types: Vec::new(),
             concrete_witness: false,
+            byte_buffer_args: Vec::new(),
         });
         let owner_name = trait_name(self.tcx(), owner);
         let implementor = if let ty::Param(param) = implementor_ty.kind() {
@@ -2343,6 +2345,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             projection: projection.map(|assoc| (assoc, method_args)),
             method_types: Vec::new(),
             concrete_witness: false,
+            byte_buffer_args: Vec::new(),
         });
         let owner_name = trait_name(self.tcx(), owner);
         Ok(Some(self.value(
