@@ -1,0 +1,235 @@
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+ORDERING_SOURCE = r'''
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+
+pub fn reverse_probe(n: i32) -> i64 {
+    let mut heap: BinaryHeap<(Reverse<i64>, u64, u64)> = BinaryHeap::new();
+    let mut calls = 0i64;
+    let a = (n % 7) as i64;
+    heap.push((Reverse({ calls += 1; a }), 2, 0));
+    heap.push((Reverse({ calls += 1; -a }), 1, 1));
+    heap.push((Reverse({ calls += 1; a }), 0, 2));
+    heap.push((Reverse({ calls += 1; 3 }), 1, 0));
+    let mut out = calls;
+    while let Some((Reverse(v), x, y)) = heap.pop() {
+        out = out * 1000 + v * 100 + (x * 10 + y) as i64;
+    }
+    out
+}
+
+pub fn nested_reverse_probe(n: i32) -> i64 {
+    let mut heap: BinaryHeap<Reverse<Reverse<(i64, u8)>>> = BinaryHeap::new();
+    let a = (n % 5) as i64;
+    heap.push(Reverse(Reverse((a, 2))));
+    heap.push(Reverse(Reverse((-a, 1))));
+    heap.push(Reverse(Reverse((a, 1))));
+    let mut out = 0i64;
+    while let Some(Reverse(Reverse((v, tag)))) = heap.pop() {
+        out = out * 100 + v * 10 + tag as i64;
+    }
+    out
+}
+
+pub fn plain_tuple_probe(n: i32) -> i64 {
+    let mut heap: BinaryHeap<(u8, bool, char)> = BinaryHeap::new();
+    let a = (n % 4) as u8;
+    heap.push((a, false, 'b'));
+    heap.push((a, true, 'a'));
+    heap.push((a.wrapping_add(1), false, 'a'));
+    let mut out = 0i64;
+    while let Some((x, y, z)) = heap.pop() {
+        out = out * 1000 + x as i64 * 100 + y as i64 * 10 + z as i64 % 10;
+    }
+    out
+}
+
+
+pub fn unary_tuple_probe(n: i32) -> i64 {
+    let mut heap: BinaryHeap<(Reverse<u8>,)> = BinaryHeap::new();
+    heap.push((Reverse((n % 5) as u8),));
+    heap.push((Reverse(2),));
+    heap.push((Reverse(7),));
+    let mut out = 0i64;
+    while let Some((Reverse(v),)) = heap.pop() {
+        out = out * 10 + v as i64;
+    }
+    out
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Key(pub u64);
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> { Some(self.cmp(other)) }
+}
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.0.cmp(&other.0) }
+}
+pub fn custom_order_probe(n: i32) -> i64 {
+    let mut heap: BinaryHeap<Reverse<Key>> = BinaryHeap::new();
+    heap.push(Reverse(Key((n % 4) as u64)));
+    if let Some(Reverse(Key(v))) = heap.pop() { v as i64 } else { -1 }
+}
+'''
+
+REAL_SOURCE = r'''
+#[path="/home/ubuntu/repos/clones/Rust/src/greedy/smallest_range.rs"]
+mod smallest_range;
+pub use smallest_range::smallest_range;
+'''
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class StructuralHeap(unittest.TestCase):
+    def translate(self, source, target, *extra):
+        result = subprocess.run(
+            [*CLI, source, target, *extra],
+            capture_output=True,
+            text=True,
+            env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def native(self, port, name, text):
+        test = port / name
+        test.write_text(text)
+        result = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", port / (name + ".db"), test],
+            cwd=port,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "BLOOD_CC": "/usr/bin/clang-19",
+                "BLOOD_NO_VERDICT_CACHE": "1",
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("executed=1 passed=1", result.stdout)
+
+    def test_reverse_tuple_ordering_and_custom_negative(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "heap.rs"
+            fixture.write_text(ORDERING_SOURCE)
+            port = root / "heap-port"
+            self.translate(fixture, port, "--verify", "--edges")
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(
+                report["verified_symbols"],
+                ["reverse_probe", "nested_reverse_probe", "plain_tuple_probe", "unary_tuple_probe"],
+            )
+            self.assertEqual(report["verified_samples"], 128)
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(functions["reverse_probe"]["todo"])
+            self.assertIsNone(functions["nested_reverse_probe"]["todo"])
+            self.assertIsNone(functions["plain_tuple_probe"]["todo"])
+            self.assertIsNone(functions["unary_tuple_probe"]["todo"])
+            self.assertIn("BinaryHeap", functions["custom_order_probe"]["todo"])
+
+    def test_real_smallest_range_oracle_and_native(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            fixture = root / "input.rs"
+            fixture.write_text(REAL_SOURCE)
+            port = root / "range-port"
+            self.translate(fixture, port)
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["rust"]: item for item in report["functions"]}
+            self.assertIsNone(functions["smallest_range::smallest_range"]["todo"])
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "range-check.db"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(REAL_SOURCE + r'''
+fn main() {
+    let cases: Vec<Vec<Vec<i64>>> = vec![
+        vec![vec![4, 10, 15, 24, 26], vec![0, 9, 12, 20], vec![5, 18, 22, 30]],
+        vec![vec![1, 2, 3], vec![1, 2, 3], vec![1, 2, 3]],
+        vec![vec![-3, -2, -1], vec![0, 0, 0], vec![1, 2, 3]],
+        vec![vec![1, 2, 3], vec![4, 5, 6], vec![7, 8, 9]],
+        vec![vec![0, 0, 0], vec![0, 0, 0], vec![0, 0, 0]],
+        vec![vec![], vec![], vec![]],
+        vec![vec![5], vec![3], vec![9]],
+        vec![vec![1, 2, 3]],
+        vec![vec![1, 2], vec![], vec![3, 4]],
+    ];
+    for case in cases {
+        let refs: Vec<&[i64]> = case.iter().map(|x| x.as_slice()).collect();
+        println!("{:?}", smallest_range(&refs));
+    }
+}
+''')
+            binary = root / "oracle-bin"
+            build = subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", "--edition", "2021", oracle, "-o", binary],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+            rust = subprocess.run([binary], capture_output=True, text=True)
+            self.assertEqual(rust.returncode, 0, rust.stderr)
+            self.assertEqual(
+                rust.stdout.splitlines(),
+                [
+                    "Some([20, 24])",
+                    "Some([1, 1])",
+                    "Some([-1, 1])",
+                    "Some([3, 7])",
+                    "Some([0, 0])",
+                    "None",
+                    "Some([3, 9])",
+                    "Some([1, 1])",
+                    "None",
+                ],
+            )
+            self.native(
+                port,
+                "smallest_range_test.blood",
+                '''test "real smallest_range cases" {
+    assert baport.smallest_range([[4, 10, 15, 24, 26], [0, 9, 12, 20], [5, 18, 22, 30]]) == Option<[i64; 2]>.Some([20, 24])
+    assert baport.smallest_range([[1, 2, 3], [1, 2, 3], [1, 2, 3]]) == Option<[i64; 2]>.Some([1, 1])
+    assert baport.smallest_range([[-3, -2, -1], [0, 0, 0], [1, 2, 3]]) == Option<[i64; 2]>.Some([-1, 1])
+    assert baport.smallest_range([[1, 2, 3], [4, 5, 6], [7, 8, 9]]) == Option<[i64; 2]>.Some([3, 7])
+    assert baport.smallest_range([[0, 0, 0], [0, 0, 0], [0, 0, 0]]) == Option<[i64; 2]>.Some([0, 0])
+    assert baport.smallest_range([[], [], []]) == Option<[i64; 2]>.None
+    assert baport.smallest_range([[5], [3], [9]]) == Option<[i64; 2]>.Some([3, 9])
+    assert baport.smallest_range([[1, 2, 3]]) == Option<[i64; 2]>.Some([1, 1])
+    assert baport.smallest_range([[1, 2], [], [3, 4]]) == Option<[i64; 2]>.None
+}
+''',
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
