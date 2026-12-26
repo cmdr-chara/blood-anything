@@ -161,8 +161,8 @@ test "resize dimensions direct extremes" {
             source = root / "probe.rs"
             source.write_text(
                 r"""
-pub fn static_rem_euclid() -> f64 {
-    f64::rem_euclid(5.0, 2.0)
+pub fn static_log() -> f64 {
+    f64::log(100.0, 10.0)
 }
 """
             )
@@ -172,8 +172,8 @@ pub fn static_rem_euclid() -> f64 {
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             self.assertEqual(
-                items["static_rem_euclid"]["todo"],
-                "call to std::f64::<impl f64>::rem_euclid",
+                items["static_log"]["todo"],
+                "call to std::f64::<impl f64>::log",
             )
 
 
