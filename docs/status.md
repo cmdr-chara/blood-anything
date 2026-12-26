@@ -19,7 +19,7 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 9,469 checked bodies out of 29,796 (31.78%) across 49 libraries and one binary. The remaining 20,327 bodies have TODOs. The checked subset includes 900 of 1,560 bodies in `pz-core` (57.69%) and 319 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 9,850 checked bodies out of 29,796 (33.06%) across 49 libraries and one binary. The remaining 19,946 bodies have TODOs. The checked subset includes 910 of 1,560 bodies in `pz-core` (58.33%) and 368 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
 The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. For the current run, five native Blood tests compared 85 results against Rust. They exercised the boolean parser from `pz-animals` through `pz-world`, boolean reads and writes in `pz-core`, integer option reads, zoom and streamer mode updates, and 28 getters on two UI element states.
 
@@ -35,15 +35,30 @@ The differential test uses a small Cargo workspace with a renamed dependency, a 
 
 For a scalar getter such as `self.st().x` where `st` only calls `self.state.borrow()`, the host can supply an `Option<StateView>` snapshot. Use `Some` with the projected fields when `try_borrow()` succeeds and `None` when it fails. The generated getter traps on `None`. This support is limited to owners with no ordinary visible fields and a local, nongeneric partial state. Guard returns, mutating accessors and accessors with other effects stay blocked.
 
+### pz-joml
+
+All 58 active source functions passed Blood checking both in isolation and in the linked workspace. The two generated Debug implementations still have TODOs. A Rust oracle calls all 55 public functions directly. They exercise three private helpers. The 59 native tests check 539 assertions, including bitwise float results, identity and affine inversion, ray hits and misses, and quaternion interpolation. Rust itself rejects non-axis vectors in the axis-only rotation routine. The oracle uses a supported axis.
+
+Run from the repository root with the checkout above and a fresh destination.
+
+~~~sh
+python3 skills/blood-anything/scripts/ba.py translate --rustc ../pz-rs/crates/pz-joml/Cargo.toml joml-port
+(cd joml-port && blood check --json --all-errors)
+rustc +nightly-2026-10-01 --edition=2024 --crate-type=rlib --crate-name=pz_joml ../pz-rs/crates/pz-joml/src/lib.rs -o joml-port/libpz_joml.rlib
+rustc +nightly-2026-10-01 --edition=2024 benchmarks/joml_oracle.rs --extern pz_joml=joml-port/libpz_joml.rlib -o joml-port/oracle
+joml-port/oracle > joml-port/joml_test.blood
+(cd joml-port && blood test --engine native)
+~~~
+
 ## Typed library inventory
 
-**On Linux x86-64 the experimental driver generated 55.41% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 2,984 bodies (44.59%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 the experimental driver generated 55.54% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 2,975 bodies (44.46%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 1,967 native Blood tests with Clang 19. The separate iterator and image fixtures passed 56 and 41 tests respectively. Both expected iterator traps fired.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 1,969 native Blood tests with Clang 19. The separate iterator and image fixtures passed 56 and 41 tests respectively. Both expected iterator traps fired.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 830 | 507 | 62.08% | 424 |
+| Rust | 1,337 | 835 | 502 | 62.45% | 424 |
 | imageproc | 504 | 209 | 295 | 41.47% | 89 |
 | itertools | 914 | 442 | 472 | 48.36% | 46 |
 | itoa | 26 | 6 | 20 | 23.08% | 1 |
@@ -51,13 +66,13 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | regex | 311 | 41 | 270 | 13.18% | 20 |
 | log | 81 | 38 | 43 | 46.91% | 18 |
 | json | 1,009 | 494 | 515 | 48.96% | 522 |
-| image | 1,441 | 604 | 837 | 41.92% | 212 |
-| libm | 1,029 | 1,016 | 13 | 98.74% | 634 |
-| **Total** | **6,692** | **3,708** | **2,984** | **55.41%** | **1,967** |
+| image | 1,441 | 605 | 836 | 41.98% | 212 |
+| libm | 1,029 | 1,019 | 10 | 99.03% | 636 |
+| **Total** | **6,692** | **3,717** | **2,975** | **55.54%** | **1,969** |
 
-Compared with `6185539`, 13 previously generated functions have less restrictive `Copy` or `Clone` bounds. Seven are in `imageproc` and six in `image`. All 723 baseline `impl` lines remain. The driver added ten in TheAlgorithms/Rust and one in `image`. Handwritten `Pixel` implementations now need `apply`, `apply2` and `apply_with_alpha` for the three generic mapping defaults.
+Compared with `6185539`, 13 previously generated functions have less restrictive `Copy` or `Clone` bounds. Seven are in `imageproc` and six in `image`. All 723 baseline `impl` lines remain. The driver added ten in TheAlgorithms/Rust and one in `image`. The `Float` witnesses for `libm` now supply `IMPLICIT_BIT`. The tests invoke all three generic `Norm` functions for both float widths and compare the f64 specialization. Handwritten `Pixel` implementations now need `apply`, `apply2` and `apply_with_alpha` for the three generic mapping defaults.
 
-The reports list 863 local specializations under `instances`. The driver emitted 371 of them and recorded a TODO for 492. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The reports list 864 local specializations under `instances`. The driver emitted 371 of them and recorded a TODO for 493. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
