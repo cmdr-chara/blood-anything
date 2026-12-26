@@ -10986,7 +10986,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // slice::sort/sort_unstable on primitive elements: equal elements
         // are indistinguishable, so stability is unobservable and any correct
-        // sort is exact. `&str` elements compare by value in both languages.
+        // sort is exact. `&str` elements compare by value in both languages;
+        // String derives Ord over its byte buffer, the same lexicographic
+        // byte order as str.
         if matches!(name, "sort" | "sort_unstable")
             && args.is_empty()
             && !id.is_local()
@@ -11011,7 +11013,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             let scalar = elem.is_numeric() && !wide_int(elem)
                 || elem.is_bool()
                 || elem.is_char()
-                || elem.peel_refs().is_str();
+                || elem.peel_refs().is_str()
+                || elem
+                    .ty_adt_def()
+                    .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String));
             if !scalar {
                 return Err("sort of a non-scalar element".into());
             }

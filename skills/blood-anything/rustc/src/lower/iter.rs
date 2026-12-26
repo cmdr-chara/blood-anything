@@ -11,6 +11,119 @@ enum TextCallback {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Prove from MIR that a concrete `Iterator::last` override is only a
+    // forward to `next_back` on the same receiver. The shape admitted here is
+    // the whole body: borrow the sole input mutably, call next_back once,
+    // return that result, and otherwise contain only storage markers.
+    fn mir_last_forwards_next_back(&self, id: DefId) -> bool {
+        use rustc_middle::mir;
+        if !self.tcx.is_mir_available(id) {
+            return false;
+        }
+        let body = self.tcx.optimized_mir(id);
+        if body.arg_count != 1 || body.basic_blocks.len() != 2 {
+            return false;
+        }
+        let input = mir::Local::from_usize(1);
+        // A forwarding override is observably the back element only when the
+        // iterator implementation itself is standard, concrete data-driven
+        // code. A type parameter could be a user iterator whose next and
+        // next_back streams do not agree, so the forward is not enough there.
+        let input_ty = body.local_decls[input].ty.peel_refs();
+        let standard_input = input_ty.ty_adt_def().is_some_and(|def| {
+            matches!(
+                self.tcx.crate_name(def.did().krate).as_str(),
+                "core" | "alloc" | "std"
+            )
+        });
+        if input_ty.has_non_region_param() || !standard_input {
+            return false;
+        }
+        let mut reference = None;
+        for statement in &body.basic_blocks[mir::BasicBlock::ZERO].statements {
+            match &statement.kind {
+                mir::StatementKind::StorageLive(_) | mir::StatementKind::StorageDead(_) => {}
+                mir::StatementKind::Assign(assign) => {
+                    let (destination, rvalue) = &**assign;
+                    let mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place) = rvalue else {
+                        return false;
+                    };
+                    if !destination.projection.is_empty()
+                        || !place.projection.is_empty()
+                        || place.local != input
+                        || reference.is_some()
+                    {
+                        return false;
+                    }
+                    reference = Some(destination.local);
+                }
+                _ => return false,
+            }
+        }
+        let Some(reference) = reference else {
+            return false;
+        };
+        let mir::TerminatorKind::Call {
+            func,
+            args: call_args,
+            destination,
+            target: Some(target_bb),
+            ..
+        } = &body.basic_blocks[mir::BasicBlock::ZERO].terminator().kind
+        else {
+            return false;
+        };
+        if *target_bb != mir::BasicBlock::from_usize(1)
+            || destination.local != mir::Local::ZERO
+            || !destination.projection.is_empty()
+            || call_args.len() != 1
+        {
+            return false;
+        }
+        let operand = call_args[0].node.clone();
+        let (mir::Operand::Move(place) | mir::Operand::Copy(place)) = operand else {
+            return false;
+        };
+        if place.local != reference || !place.projection.is_empty() {
+            return false;
+        }
+        let func_ty = func.ty(&body.local_decls, self.tcx);
+        let ty::FnDef(callee, _) = *func_ty.kind() else {
+            return false;
+        };
+        let next_back = self
+            .tcx
+            .opt_associated_item(callee)
+            .and_then(|item| item.trait_item_def_id())
+            .unwrap_or(callee);
+        if self.tcx.item_name(next_back).as_str() != "next_back" {
+            return false;
+        }
+        let Some(owner) = self
+            .tcx
+            .opt_associated_item(next_back)
+            .map(|item| item.container_id(self.tcx))
+        else {
+            return false;
+        };
+        if !(self.tcx.crate_name(owner.krate).as_str() == "core"
+            && self.tcx.item_name(owner).as_str() == "DoubleEndedIterator")
+        {
+            return false;
+        }
+        body.basic_blocks[mir::BasicBlock::from_usize(1)]
+            .statements
+            .iter()
+            .all(|statement| matches!(
+                statement.kind,
+                mir::StatementKind::StorageLive(_) | mir::StatementKind::StorageDead(_)
+            ))
+            && matches!(
+                body.basic_blocks[mir::BasicBlock::from_usize(1)].terminator().kind,
+                mir::TerminatorKind::Return
+            )
+    }
+
     fn repeatable_clone_element(&self, element_ty: Ty<'tcx>) -> bool {
         if element_ty.is_primitive() && !wide_int(element_ty) {
             return true;
@@ -3702,6 +3815,41 @@ impl<'tcx> Lower<'_, 'tcx> {
                         "if ({test}) == {} {{\n    {acc} = {}\n    break\n}}",
                         !flag, !flag
                     ),
+                )
+            }
+            ("last", []) => {
+                // The default consumes the whole iterator and keeps only the
+                // final item. A concrete override is admitted only when its
+                // optimized MIR is exactly a next_back forward on standard
+                // concrete data; other overrides may fuse work, panic
+                // differently, or observe an inconsistent interior.
+                let id = self
+                    .check
+                    .type_dependent_def_id(e.hir_id)
+                    .ok_or("iterator terminal last")?;
+                let (target, _) = self.resolved(id, self.check.node_args(e.hir_id));
+                let forwarding = target != id && self.mir_last_forwards_next_back(target);
+                if (target != id && !forwarding)
+                    || matches!(
+                        self.check.expr_ty(recv).peel_refs().kind(),
+                        ty::Param(_) | ty::Alias(..)
+                    )
+                {
+                    return Err("iterator terminal last".into());
+                }
+                let ty::Adt(def, output_args) = self.check.expr_ty(e).kind() else {
+                    return Err("iterator last output".into());
+                };
+                if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+                    return Err("iterator last output".into());
+                }
+                let payload = output_args.type_at(0);
+                if !self.program.types.is_copy(payload) || self.program.types.borrowed(payload) {
+                    return Err("iterator last item".into());
+                }
+                (
+                    format!("{ty}.None"),
+                    format!("{acc} = {ty}.Some({item})"),
                 )
             }
             ("min_by" | "max_by" | "min_by_key" | "max_by_key", [compare]) => {
