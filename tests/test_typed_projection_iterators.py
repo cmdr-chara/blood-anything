@@ -304,14 +304,87 @@ fn main() {
                 capture_output=True,
                 text=True,
             )
-            self.assertNotEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             report = json.loads(check.stdout)
-            self.assertFalse(report["ok"])
-            diagnostics = "\n".join(report["diagnostics"])
-            self.assertIn("no impl of `baport.BaTrait_std_iter_Iterator`", diagnostics)
+            self.assertTrue(report["ok"])
             translation = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in translation["functions"]}
+            self.assertIsNone(functions["generic_all"]["todo"])
+            self.assertIsNone(functions["generic_any"]["todo"])
+            self.assertEqual(
+                functions["try_all_case"]["todo"], "iterator try_fold witness"
+            )
+            self.assertEqual(
+                functions["try_any_case"]["todo"], "iterator try_fold witness"
+            )
             self.assertEqual(functions["try_fused_all_case"]["todo"], "fused try_fold override")
+            self.assertIn(
+                "pub fn generic_all<I_Item, I: BaTrait_std_iter_Iterator<I_Item>>",
+                text,
+            )
+            self.assertIn(
+                "pub fn generic_any<I_Item, I: BaTrait_std_iter_Iterator<I_Item>>",
+                text,
+            )
+
+    def test_fused_generic_wrapper_try_fold_override_is_rejected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "wrapper.rs"
+            source.write_text(r"""
+#![feature(try_trait_v2)]
+use std::ops::Try;
+fn small(x: i32) -> bool { x < 2 }
+pub struct Wrapper<T> { value: T, seen: i32 }
+impl<T> Wrapper<T> { pub fn new(value: T) -> Self { Self { value, seen: 0 } } }
+impl<T> Iterator for Wrapper<T> {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.seen >= 3 { None } else { self.seen += 1; Some(self.seen) }
+    }
+    fn try_fold<B, F, R>(&mut self, init: B, mut f: F) -> R
+    where
+        F: FnMut(B, Self::Item) -> R,
+        R: Try<Output = B>,
+    {
+        f(init, 100)
+    }
+}
+pub fn fused_wrapper<T>(value: T) -> i32 {
+    let mut fused = Wrapper::new(value).fuse();
+    let out = fused.all(small);
+    if out { return 0 }
+    fused.next().unwrap_or(0)
+}
+""")
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + r"""
+fn main() {
+    assert_eq!(fused_wrapper(0u8), 1);
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition", "2024", oracle, "-o", binary],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run([binary], check=True, capture_output=True)
+            port = root / "port"
+            result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            translation = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in translation["functions"]}
+            self.assertEqual(functions["fused_wrapper"]["todo"], "fused try_fold override")
+            check = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "store"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertTrue(json.loads(check.stdout)["ok"])
+
 
     def test_projection_operations_hidden_fields_and_clone_witnesses_differentially(self):
         with tempfile.TemporaryDirectory() as temporary:

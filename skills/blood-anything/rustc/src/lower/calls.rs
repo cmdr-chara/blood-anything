@@ -1544,6 +1544,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .peel_refs()
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
+                if self.tcx.lang_items().iterator_trait() == Some(owner)
+                    && function.operations.iter().any(|operation| {
+                        operation.owner == owner
+                            && matches!(
+                                self.tcx.item_name(operation.method).as_str(),
+                                "all" | "any"
+                            )
+                    })
+                {
+                    let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                    if super::traits::iterator_try_fold_overridden(
+                        self.tcx, env, owner, actual,
+                    ) {
+                        return Err("iterator try_fold witness".into());
+                    }
+                }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
                     // Both String and &str map to Blood str. Only accept the
                     // exact standard target: a different Into destination may

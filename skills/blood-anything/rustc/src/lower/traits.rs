@@ -360,12 +360,15 @@ fn representable_method_ty<'tcx>(
 // reference layer is transparent only when the pointee itself uses the
 // default. Unknown or genuinely overridden implementations are conservative
 // rejections: all/any must not silently become a next loop.
-fn iterator_try_fold_overridden<'tcx>(
+pub(super) fn iterator_try_fold_overridden<'tcx>(
     tcx: TyCtxt<'tcx>,
     env: ty::TypingEnv<'tcx>,
     owner: DefId,
     self_ty: Ty<'tcx>,
 ) -> bool {
+    if matches!(self_ty.kind(), ty::Param(_)) {
+        return false;
+    }
     let Some(try_fold) = tcx
         .associated_items(owner)
         .in_definition_order()
@@ -826,11 +829,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if matches!(method_name.as_str(), "all" | "any")
             && let [predicate] = args
         {
-            if !inner_raw_ty.has_non_region_param() {
-                let env = ty::TypingEnv::post_analysis(tcx, self.id);
-                if iterator_try_fold_overridden(tcx, env, tr, inner_raw_ty) {
-                    return Some(Err("fused try_fold override".into()));
-                }
+            let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            if iterator_try_fold_overridden(tcx, env, tr, inner_raw_ty) {
+                return Some(Err("fused try_fold override".into()));
             }
             let place = self.direct_value(receiver).ok()?;
             let serial = e.hir_id.local_id.as_u32();
