@@ -30,6 +30,20 @@ pub fn debug_option(s: Option<&str>, c: Option<char>) -> String {
     format!("{:?}|{:?}", s, c)
 }
 
+pub fn debug_result(value: Result<&str, u32>, other: Result<char, u32>) -> String {
+    format!("{:?}|{:?}", value, other)
+}
+
+pub fn debug_result_nested(value: Result<(Option<&str>, ()), u32>) -> String {
+    format!("{:?}", value)
+}
+
+pub fn debug_result_effect(x: u32) -> (usize, String) {
+    let mut calls = 0usize;
+    let text = format!("{:?}", { calls += 1; if x == 0 { Ok((Some("x"), ())) } else { Err(x) } });
+    (calls, text)
+}
+
 pub fn debug_literals() -> String {
     format!("{:?}|{:?}|{:?}", "a\n'", 'é', 7)
 }
@@ -94,6 +108,12 @@ fn main() {
     println!("{}", sample::debug_option(Some(s), Some(c)));
     println!("{}", sample::debug_option(None, None));
     println!("{}", sample::debug_literals());
+    println!("{}", sample::debug_result(Ok(s), Err(9)));
+    println!("{}", sample::debug_result(Err(7), Ok('x')));
+    println!("{}", sample::debug_result_nested(Ok((Some(s), ()))));
+    println!("{}", sample::debug_result_nested(Err(11)));
+    let result_effect = sample::debug_result_effect(1);
+    println!("{}|{}", result_effect.0, result_effect.1);
     let effect = sample::debug_effect(s, c);
     println!("{}|{}", effect.0, effect.1);
     println!("{}", sample::debug_sequences(vec![s.to_string(), "é".to_string()], &[0, 10, 97], (vec![1, 255], [2, 3])));
@@ -145,7 +165,7 @@ class FormatDebugText(unittest.TestCase):
             self.assertEqual(blocked.get("debug_float"), "fmt debug text")
             self.assertIsNotNone(blocked.get("debug_bad_clone"))
             self.assertIsNotNone(blocked.get("debug_bad_interior"))
-            for name in ["debug_values", "debug_record", "debug_option", "debug_literals", "debug_effect", "debug_sequences", "debug_sequence_effect", "debug_sequence_reuse", "debug_seq_record"]:
+            for name in ["debug_values", "debug_record", "debug_option", "debug_result", "debug_result_nested", "debug_result_effect", "debug_literals", "debug_effect", "debug_sequences", "debug_sequence_effect", "debug_sequence_reuse", "debug_seq_record"]:
                 self.assertIn(name, report["symbols"])
 
             subprocess.run(
@@ -159,7 +179,7 @@ class FormatDebugText(unittest.TestCase):
                 check=True,
             )
             oracle = subprocess.check_output([root / "runner"], text=True).splitlines()
-            self.assertEqual(len(oracle), 10)
+            self.assertEqual(len(oracle), 15)
 
             s = "a'\"" + "\\" + "\n\t\r\x00\x07é\u0301\u200d\u200b🦀"
             bs = blood_string(s)
@@ -173,20 +193,27 @@ class FormatDebugText(unittest.TestCase):
                 f"    assert debug_option(.Some(s.clone()), .Some(0u32)) == {blood_string(oracle[2])}",
                 f"    assert debug_option(.None, .None) == {blood_string(oracle[3])}",
                 f"    assert debug_literals() == {blood_string(oracle[4])}",
+                f"    assert debug_result(.Ok(s.clone()), .Err(9u32)) == {blood_string(oracle[5])}",
+                f"    assert debug_result(.Err(7u32), .Ok(120u32)) == {blood_string(oracle[6])}",
+                f"    assert debug_result_nested(.Ok((.Some(s.clone()), ()))) == {blood_string(oracle[7])}",
+                f"    assert debug_result_nested(.Err(11u32)) == {blood_string(oracle[8])}",
                 "}",
                 "",
             ]
-            effect_count, effect_text = oracle[5].split("|", 1)
+            effect_count, effect_text = oracle[10].split("|", 1)
             self.assertEqual(effect_count, "2")
             lines.insert(-2, f"    assert debug_effect(s.clone(), 0u32) == (2u64, {blood_string(effect_text)})")
-            lines.insert(-2, f'    assert debug_sequences([s.clone(), "\u00e9"], [0u8, 10u8, 97u8], ([1u8, 255u8], [2u8, 3u8])) == {blood_string(oracle[6])}')
-            sequence_count, sequence_text = oracle[7].split("|", 1)
+            result_count, result_text = oracle[9].split("|", 1)
+            self.assertEqual(result_count, "1")
+            lines.insert(-2, f"    assert debug_result_effect(1u32) == (1u64, {blood_string(result_text)})")
+            lines.insert(-2, f'    assert debug_sequences([s.clone(), "\u00e9"], [0u8, 10u8, 97u8], ([1u8, 255u8], [2u8, 3u8])) == {blood_string(oracle[11])}')
+            sequence_count, sequence_text = oracle[12].split("|", 1)
             self.assertEqual(sequence_count, "1")
             lines.insert(-2, f'    assert debug_sequence_effect(["x", s.clone()]) == (1u64, {blood_string(sequence_text)})')
-            reuse_count, reuse_text = oracle[8].split("|", 1)
+            reuse_count, reuse_text = oracle[13].split("|", 1)
             self.assertEqual(reuse_count, "2")
             lines.insert(-2, f'    assert debug_sequence_reuse(["one", s.clone()]) == (2u64, {blood_string(reuse_text)})')
-            lines.insert(-2, f'    assert debug_seq_record(s.clone()) == {blood_string(oracle[9])}')
+            lines.insert(-2, f'    assert debug_seq_record(s.clone()) == {blood_string(oracle[14])}')
             (port / "behavior.blood").write_text("\n".join(lines))
             subprocess.run(["blood", "check"], cwd=port, check=True)
 

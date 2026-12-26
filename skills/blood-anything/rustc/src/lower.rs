@@ -3480,6 +3480,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 // Option prints through its structure: Some(x) or None.
                 self.fmt_debug_push_typed(buf, ty, value, lines)
             }
+            ty::Adt(..) if debug && result_parts(self.tcx, ty).is_some() => {
+                self.fmt_debug_push_typed(buf, ty, value, lines)
+            }
             ty::Tuple(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Slice(_) | ty::Array(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Adt(..) if debug => {
@@ -3794,6 +3797,21 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             ));
             return Ok(());
         }
+        if let Some((ok_ty, err_ty)) = result_parts(self.tcx, ty) {
+            let text = self.expr(arg)?;
+            let ok_bind = self.unique_local(format!("baFmtResOk{}", arg.hir_id.local_id.as_u32()));
+            let err_bind = self.unique_local(format!("baFmtResErr{}", arg.hir_id.local_id.as_u32()));
+            let mut ok_lines = Vec::new();
+            let mut err_lines = Vec::new();
+            self.fmt_debug_push_typed(buf, ok_ty, ok_bind.clone(), &mut ok_lines)?;
+            self.fmt_debug_push_typed(buf, err_ty, err_bind.clone(), &mut err_lines)?;
+            let ok_body = ok_lines.join("; ");
+            let err_body = err_lines.join("; ");
+            lines.push(format!(
+                "{{ match {text} {{ .Ok({ok_bind}) => {{ {buf}.push(\"Ok(\"); {ok_body}; {buf}.push(\")\") }}, .Err({err_bind}) => {{ {buf}.push(\"Err(\"); {err_body}; {buf}.push(\")\") }} }} }}"
+            ));
+            return Ok(());
+        }
         if let ty::Tuple(elements) = ty.kind() {
             if elements.is_empty() {
                 lines.push(format!("{buf}.push(\"()\")"));
@@ -3932,7 +3950,26 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 ));
                 return Ok(());
             }
-            ty::Tuple(elements) if !elements.is_empty() => {
+            ty::Adt(..) if result_parts(self.tcx, ty).is_some() => {
+                let (ok_ty, err_ty) = result_parts(self.tcx, ty).expect("result parts");
+                let ok_bind = self.unique_local(format!("baFmtResOkN{}", lines.len()));
+                let err_bind = self.unique_local(format!("baFmtResErrN{}", lines.len()));
+                let mut ok_lines = Vec::new();
+                let mut err_lines = Vec::new();
+                self.fmt_debug_push_typed(buf, ok_ty, ok_bind.clone(), &mut ok_lines)?;
+                self.fmt_debug_push_typed(buf, err_ty, err_bind.clone(), &mut err_lines)?;
+                let ok_body = ok_lines.join("; ");
+                let err_body = err_lines.join("; ");
+                lines.push(format!(
+                    "{{ match {value} {{ .Ok({ok_bind}) => {{ {buf}.push(\"Ok(\"); {ok_body}; {buf}.push(\")\") }}, .Err({err_bind}) => {{ {buf}.push(\"Err(\"); {err_body}; {buf}.push(\")\") }} }} }}"
+                ));
+                return Ok(());
+            }
+            ty::Tuple(elements) => {
+                if elements.is_empty() {
+                    lines.push(format!("{buf}.push(\"()\")"));
+                    return Ok(());
+                }
                 let names: Vec<String> = (0..elements.len())
                     .map(|index| self.unique_local(format!("baFmtTupN{index}_{}", lines.len())))
                     .collect();
