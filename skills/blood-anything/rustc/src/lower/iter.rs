@@ -2418,11 +2418,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .expr_ty(e)
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
-            && let Some(pending) = self.full_vec_drain(recv, &mut setup)?
         {
-            setup.push(format!("{pending}.reverse()"));
-            setup.push(pending);
-            return Ok(block(&setup));
+            if let Some(result) = self.collect_scalar_drain(recv)? {
+                return Ok(result);
+            }
+            if let Some(pending) = self.full_vec_drain(recv, &mut setup)? {
+                setup.push(format!("{pending}.reverse()"));
+                setup.push(pending);
+                return Ok(block(&setup));
+            }
         }
         if let ("for_each", [callback]) = (name, args)
             && matches!(recv.kind, E::Path(_))

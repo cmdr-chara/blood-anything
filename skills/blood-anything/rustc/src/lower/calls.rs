@@ -3977,6 +3977,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             .checked_edit_range(&place, range, &mut lines)?
             .ok_or("unsupported Vec::drain bounds")?;
         let n = e.hir_id.local_id.as_u32();
+        self.compact_vec_range(n, &place, &start, &end, &mut lines);
+        lines.push("()".into());
+        Ok(block(&lines))
+    }
+
+    fn compact_vec_range(
+        &mut self,
+        n: u32,
+        place: &str,
+        start: &str,
+        end: &str,
+        lines: &mut Vec<String>,
+    ) {
         let read = self.unique_local(format!("baRead{n}"));
         let write = self.unique_local(format!("baWrite{n}"));
         lines.push(format!("let {read}: u64 = {end}"));
@@ -3988,11 +4001,61 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]);
         let compact = block(&[
             format!("while {read} < {place}.len() {step}"),
-            self.truncate_vec(n, &place, &write),
+            self.truncate_vec(n, place, &write),
         ]);
         lines.push(format!("if {write} < {read} {compact}"));
-        lines.push("()".into());
-        Ok(block(&lines))
+    }
+
+    fn vec_drain_parts(
+        &self,
+        source: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>, Ty<'tcx>)> {
+        let E::MethodCall(_, receiver, [range], _) = source.kind else {
+            return None;
+        };
+        let ty = self.check.expr_ty(receiver).peel_refs();
+        if let ty::Adt(def, params) = ty.kind()
+            && self.tcx.is_diagnostic_item(sym::Vec, def.did())
+            && let Some(id) = self.check.type_dependent_def_id(source.hir_id)
+            && self.tcx.item_name(id).as_str() == "drain"
+            && self.tcx.crate_name(id.krate).as_str() == "alloc"
+            && self.tcx.trait_of_assoc(id).is_none()
+        {
+            return Some((receiver, range, params.type_at(0)));
+        }
+        None
+    }
+
+    // Scalar items can be copied out in order before compacting the source.
+    // Both operations use the same bounds, evaluated only once.
+    pub(super) fn collect_scalar_drain(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some((receiver, range, element)) = self.vec_drain_parts(source) else {
+            return Ok(None);
+        };
+        if self.range_full(range) {
+            return Ok(None);
+        }
+        if !(element.is_numeric() || element.is_bool() || element.is_char()) || wide_int(element) {
+            return Err("partial drain collection requires scalar elements".into());
+        }
+        let mut lines = Vec::new();
+        let place = self.vector_edit_place(receiver, &mut lines)?;
+        let (start, end) = self
+            .checked_edit_range(&place, range, &mut lines)?
+            .ok_or("unsupported Vec::drain bounds")?;
+        let n = source.hir_id.local_id.as_u32();
+        let out = self.unique_local(format!("baCollected{n}"));
+        let at = self.unique_local(format!("baCollectAt{n}"));
+        lines.push(format!("let {out}: Vec<{}> = []", self.ty(element)?));
+        lines.push(format!("let {at}: u64 = {start}"));
+        let step = block(&[format!("{out}.push({place}[{at}])"), format!("{at} += 1")]);
+        lines.push(format!("while {at} < {end} {step}"));
+        self.compact_vec_range(n, &place, &start, &end, &mut lines);
+        lines.push(out);
+        Ok(Some(block(&lines)))
     }
 
     // A full drain leaves its source empty even on early exit. The exclusive
@@ -4003,29 +4066,22 @@ impl<'tcx> Lower<'_, 'tcx> {
         source: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<Option<String>, String> {
-        let E::MethodCall(_, receiver, [range], _) = source.kind else {
+        let Some((receiver, range, element)) = self.vec_drain_parts(source) else {
             return Ok(None);
         };
-        let ty = self.check.expr_ty(receiver).peel_refs();
-        if let ty::Adt(def, params) = ty.kind()
-            && self.tcx.is_diagnostic_item(sym::Vec, def.did())
-            && self.range_full(range)
-            && let Some(id) = self.check.type_dependent_def_id(source.hir_id)
-            && self.tcx.item_name(id).as_str() == "drain"
-            && self.tcx.crate_name(id.krate).as_str() == "alloc"
-            && self.tcx.trait_of_assoc(id).is_none()
-        {
-            if !self.owned_vector_element(params.type_at(0)) {
-                return Err("Vec::drain requires owned data".into());
-            }
-            let place = self.vector_edit_place(receiver, lines)?;
-            let n = source.hir_id.local_id.as_u32();
-            let pending = self.unique_local(format!("baDrain{n}"));
-            lines.push(format!("let {pending}: {} = []", self.ty(ty)?));
-            lines.push(self.move_vec_tail(n, &place, &pending, "0"));
-            return Ok(Some(pending));
+        if !self.range_full(range) {
+            return Ok(None);
         }
-        Ok(None)
+        if !self.owned_vector_element(element) {
+            return Err("Vec::drain requires owned data".into());
+        }
+        let place = self.vector_edit_place(receiver, lines)?;
+        let n = source.hir_id.local_id.as_u32();
+        let pending = self.unique_local(format!("baDrain{n}"));
+        let ty = self.check.expr_ty(receiver).peel_refs();
+        lines.push(format!("let {pending}: {} = []", self.ty(ty)?));
+        lines.push(self.move_vec_tail(n, &place, &pending, "0"));
+        Ok(Some(pending))
     }
 
     // Pop into the destination in reverse order without cloning the elements.
