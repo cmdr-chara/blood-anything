@@ -1328,7 +1328,16 @@ impl<'tcx> Types<'tcx> {
         if matches!(inner.kind(), ty::Slice(_) | ty::Str | ty::Dynamic(..)) {
             return None;
         }
-        self.cloneable_data(*inner).then_some(*inner)
+        if self.cloneable_data(*inner) {
+            return Some(*inner);
+        }
+        if let ty::Adt(def, _) = inner.kind()
+            && !self.names.contains_key(&def.did())
+            && self.cloneable_view_data(def.did(), *inner)
+        {
+            return Some(*inner);
+        }
+        None
     }
 
     // A mutable reference to cloneable non-reference data can cross a function
@@ -1348,15 +1357,24 @@ impl<'tcx> Types<'tcx> {
     }
 
     pub fn mutable_loan_type(&self, ty: Ty<'tcx>) -> Code {
+        fn payload_type<'a>(types: &Types<'a>, inner: Ty<'a>) -> Code {
+            if let ty::Adt(def, _) = inner.kind()
+                && !types.names.contains_key(&def.did())
+                && types.views.contains_key(&def.did())
+            {
+                return types.view_type(def.did(), inner);
+            }
+            types.blood(inner)
+        }
         if let Some(inner) = self.mutable_loan_payload(ty) {
-            return Ok(format!("Vec<{}>", self.blood(inner)?));
+            return Ok(format!("Vec<{}>", payload_type(self, inner)?));
         }
         if let ty::Adt(def, args) = ty.kind()
             && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
             && args.len() == 1
             && let Some(inner) = self.mutable_loan_payload(args.type_at(0))
         {
-            return Ok(format!("Option<Vec<{}>>", self.blood(inner)?));
+            return Ok(format!("Option<Vec<{}>>", payload_type(self, inner)?));
         }
         Err(format!("not a mutable loan {ty}"))
     }

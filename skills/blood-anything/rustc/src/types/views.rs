@@ -362,6 +362,58 @@ impl<'tcx> Types<'tcx> {
         );
     }
 
+    fn projected_view_type(&self, ty: Ty<'tcx>) -> Ty<'tcx> {
+        let optional = self.option_payload(ty);
+        match *ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => inner,
+            ty::Adt(def, args)
+                if def.is_box()
+                    && self.global_allocator(args)
+                    && self.boxed_value(ty).is_none() =>
+            {
+                args.type_at(0)
+            }
+            _ => optional.unwrap_or(ty),
+        }
+    }
+
+    // The visible portion of a partial struct is ordinary immutable data when
+    // every exposed field is. Omitted fields cannot be observed through the
+    // view, so their ownership or Drop implementation does not affect a copy
+    // of this projection.
+    pub(super) fn cloneable_view_data(&self, id: DefId, ty: Ty<'tcx>) -> bool {
+        let Some(view) = self.views.get(&id) else {
+            return false;
+        };
+        if !view.cells.is_empty() || !view.summaries.is_empty() {
+            return false;
+        }
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        if def.did() != id {
+            return false;
+        }
+        view.fields.iter().all(|(name, nested)| {
+            let Some(field) = self.tcx.adt_def(id).all_fields().find(|field| field.name == *name)
+            else {
+                return false;
+            };
+            let field_ty = self
+                .tcx
+                .type_of(field.did)
+                .instantiate(self.tcx, args)
+                .skip_normalization();
+            if let Some(child) = nested {
+                let projected = self.projected_view_type(field_ty);
+                projected.ty_adt_def().is_some_and(|def| def.did() == *child)
+                    && self.cloneable_view_data(*child, projected)
+            } else {
+                self.cloneable_data(field_ty)
+            }
+        })
+    }
+
     fn option_payload(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let ty::Adt(def, args) = *ty.kind() else {
             return None;
@@ -423,7 +475,7 @@ impl<'tcx> Types<'tcx> {
             && (ty.has_non_region_param() || ty.is_freeze(self.tcx, env))
     }
 
-    fn view_type(&self, id: DefId, ty: Ty<'tcx>) -> Code {
+    pub(super) fn view_type(&self, id: DefId, ty: Ty<'tcx>) -> Code {
         let ty::Adt(_, args) = ty.kind() else {
             return Err(format!("expected struct view for {ty}"));
         };
@@ -863,6 +915,33 @@ impl<'tcx> Types<'tcx> {
             return self.signature_type(ty);
         }
         let pat = body.params[index].pat;
+        let sig = self
+            .tcx
+            .fn_sig(body.value.hir_id.owner.def_id)
+            .instantiate_identity()
+            .skip_binder();
+        let returns_receiver_view = matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            && matches!(sig.output().kind(), ty::Ref(_, output, hir::Mutability::Mut)
+                if output.ty_adt_def().map(|def| def.did()) == Some(root));
+        let tail = match body.value.kind {
+            E::Block(block, _) => block.expr,
+            _ => Some(body.value),
+        };
+        let mut tail = tail;
+        while let Some(expr) = tail
+            && let E::DropTemps(inner) = expr.kind
+        {
+            tail = Some(inner);
+        }
+        let return_path = if returns_receiver_view
+            && let Some(expr) = tail
+            && let E::Path(hir::QPath::Resolved(_, path)) = expr.kind
+            && let Res::Local(_) = path.res
+        {
+            Some(expr.hir_id)
+        } else {
+            None
+        };
         if self.field_summary(body).is_some() {
             return self.view_type(root, inner);
         }
@@ -879,6 +958,7 @@ impl<'tcx> Types<'tcx> {
                     complete: view.is_none().then_some(root),
                     shared_projection: rc.is_some(),
                     optional_projection: false,
+                    return_path,
                     error: None,
                 };
                 scan.visit_expr(body.value);
@@ -1001,6 +1081,7 @@ struct Uses<'a, 'tcx> {
     complete: Option<DefId>,
     shared_projection: bool,
     optional_projection: bool,
+    return_path: Option<hir::HirId>,
     error: Option<String>,
 }
 
@@ -1054,6 +1135,9 @@ impl<'tcx> Uses<'_, 'tcx> {
             .types
             .rc_leaf_adjustment(check.expr_ty(expr), check.expr_ty_adjusted(expr))
         {
+            return Ok(());
+        }
+        if self.return_path == Some(expr.hir_id) {
             return Ok(());
         }
         let mut child = expr.hir_id;
