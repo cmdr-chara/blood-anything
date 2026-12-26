@@ -3563,9 +3563,9 @@ pub struct Program<'tcx> {
     pub std_to_string_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String)>>,
     // Concrete integer Range implementors whose Iterator cursor is the exact
-    // half-open tuple representation: (trait, implementor, item).
+    // half-open tuple representation: (trait, implementor, item, default reductions safe).
     pub std_range_iterator_impls:
-        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String, String)>>,
+        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String, String, bool)>>,
     // Dependency-crate impls required by concrete instantiations:
     // (trait, impl block, self type).
     pub cross_impls:
@@ -6271,17 +6271,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }
         if tcx.crate_name(id.krate).as_str() == "core"
             && tcx.is_lang_item(id, crate::LangItem::Iterator)
-            && operations.len() == 1
-            && operations.values().next().is_some_and(|operation| operation.name == "next")
+            && operations
+                .values()
+                .any(|operation| operation.name == "next")
         {
             let mut seen = std::collections::HashSet::new();
-            for (owner, implementor, item) in program.std_range_iterator_impls.borrow().iter() {
+            for (owner, implementor, item, reductions_safe) in
+                program.std_range_iterator_impls.borrow().iter()
+            {
                 if *owner != id || !seen.insert((implementor.clone(), item.clone())) {
                     continue;
                 }
-                definitions.push(format!(
-                    "impl {name}<{item}> for {implementor} {{
-    fn next(mut arg0: Self) -> Option<{item}> {{
+                let next = format!(
+                    "fn next(mut arg0: Self) -> Option<{item}> {{
         let baRangeNext: {item} = arg0.0
         if baRangeNext < arg0.1 {{
             arg0.0 += 1
@@ -6289,9 +6291,43 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }} else {{
             Option<{item}>.None
         }}
-    }}
-}}"
-                ));
+    }}"
+                );
+                let mut methods = vec![next];
+                let mut supported = true;
+                for operation in operations.values() {
+                    if operation.name == "next" {
+                        continue;
+                    }
+                    if !*reductions_safe
+                        || tcx.item_name(operation.method).as_str() != "sum"
+                        || operation.result != *item
+                    {
+                        supported = false;
+                        break;
+                    }
+                    // Integer Sum::sum is iter.fold(0, |a, b| a + b). The
+                    // registration checked that this Range impl overrides neither
+                    // fold nor try_fold, so a loop over next is the same reduction.
+                    methods.push(format!(
+                        "{} {{
+        let baSumAcc: {item} = 0
+        while arg0.0 < arg0.1 {{
+            let baRangeNext: {item} = arg0.0
+            arg0.0 += 1
+            baSumAcc += baRangeNext
+        }}
+        baSumAcc
+    }}",
+                        operation.declaration
+                    ));
+                }
+                if supported {
+                    definitions.push(format!(
+                        "impl {name}<{item}> for {implementor} {{\n    {}\n}}",
+                        methods.join("\n    ")
+                    ));
+                }
             }
         }
         if tcx.is_diagnostic_item(rustc_span::sym::Into, id)

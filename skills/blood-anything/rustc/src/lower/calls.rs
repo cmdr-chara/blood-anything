@@ -2055,7 +2055,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.register_std_to_string_impl(owner, actual) {
                         continue;
                     }
-                    if self.register_std_range_iterator_impl(owner, actual) {
+                    if self.register_std_range_iterator_impl(owner, actual, &function.operations)? {
                         continue;
                     }
                     // A trait and implementor that both come from dependency
@@ -7904,27 +7904,58 @@ impl<'tcx> Lower<'_, 'tcx> {
         &mut self,
         owner: rustc_span::def_id::DefId,
         actual: rustc_middle::ty::Ty<'tcx>,
-    ) -> bool {
+        required_operations: &[crate::lower::Operation<'tcx>],
+    ) -> Result<bool, String> {
         if self.tcx.lang_items().iterator_trait() != Some(owner)
             || !self.program.types.integer_range(actual)
         {
-            return false;
+            return Ok(false);
         }
         let ty::Adt(_, args) = actual.kind() else {
-            return false;
+            return Ok(false);
         };
         let Ok(item) = self.program.types.blood(args.type_at(0)) else {
-            return false;
+            return Ok(false);
         };
         let Ok(implementor) = self.program.types.blood(actual) else {
-            return false;
+            return Ok(false);
         };
-        let entry = (owner, implementor, item);
+        let reductions_safe = self.resolve_cross_impl(owner, actual).is_some_and(|imp| {
+            let implemented = self.tcx.impl_item_implementor_ids(imp);
+            let mut items = self.tcx.associated_items(owner).in_definition_order();
+            let next = items
+                .find(|item| item.name().as_str() == "next")
+                .map(|item| item.def_id);
+            let overridden = ["try_fold", "fold", "sum"].iter().any(|name| {
+                self.tcx
+                    .associated_items(owner)
+                    .in_definition_order()
+                    .any(|item| {
+                        item.name().as_str() == *name && implemented.contains_key(&item.def_id)
+                    })
+            });
+            next.is_some_and(|next| implemented.contains_key(&next)) && !overridden
+        });
+        if required_operations
+            .iter()
+            .filter(|operation| operation.owner == owner)
+            .any(|operation| {
+                if operation.name == "next" {
+                    return false;
+                }
+                !(reductions_safe
+                    && self.tcx.item_name(operation.method).as_str() == "sum"
+                    && operation.result == item)
+            })
+        {
+            return Err("range Iterator operation witness".into());
+        }
+        let entry = (owner, implementor, item, reductions_safe);
         let mut impls = self.program.std_range_iterator_impls.borrow_mut();
         if !impls.contains(&entry) {
             impls.push(entry);
         }
-        true
+        Ok(true)
     }
 
     // The standard ToString witness for text is exact: String, str and their
