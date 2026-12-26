@@ -203,6 +203,10 @@ cp benchmarks/typed_values.rs "$probe/src/"
 cp benchmarks/typed_traits.rs "$probe/src/"
 cp benchmarks/typed_missing.rs "$probe/src/"
 cp benchmarks/typed_merged.rs benchmarks/typed_witness.rs "$probe/src/"
+{
+  echo 'use std::io;'
+  sed -n '/^pub(crate) struct Rgbe8Pixel {/,/^}/p; /^fn read_byte</,/^}/p; /^fn read_rgbe</,/^}/p' "$src/image/src/codecs/hdr/decoder.rs"
+} >> "$probe/src/typed_witness.rs"
 cp benchmarks/typed_floats.rs benchmarks/typed_kernels.rs "$probe/src/"
 {
   echo 'pub mod pnm_header_original {'

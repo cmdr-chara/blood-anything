@@ -207,7 +207,78 @@ fn expect(call: String, want: Result<u64, String>) {
     }
 }
 
+fn borrowed_serialization() {
+    for (text, bad) in [("héy", false), ("x", true)] {
+        let item = Item { text, bad };
+        let value = serde_json::to_value(&item);
+        println!("test \"JSON shared serialization bad={bad}\" {{");
+        println!("    let item = WitnessItem {{ text: {text:?}, bad: {bad} }}");
+        let map = "map__Map_alloc__string__String__value__Value__new()";
+        let get = "map__Map_alloc__string__String__value__Value__get";
+        let newtype = "value__ser__Serializer_serialize_newtype_variant<WitnessItem>(Serializer_2 {}, \"E\", 0, \"V\", item)";
+        match &value {
+            Ok(v) => println!(
+                "    assert match (try {newtype}) {{ .Ok(.Object {{ field0: m }}) => match {get}(m, \"V\") {{ .Some(.String {{ field0: s }}) => s == {:?}, _ => false }}, _ => false }}",
+                v.as_str().unwrap()
+            ),
+            Err(e) => println!(
+                "    assert match (try {newtype}) {{ .Err(e) => witness_message(e) == {:?}, _ => false }}",
+                e.to_string()
+            ),
+        }
+        let vec = "SerializeVec { vec: [] }";
+        let tuple = "SerializeTupleVariant { name: \"V\", vec: [] }";
+        let record = format!("SerializeStructVariant {{ name: \"V\", map: {map} }}");
+        for (i, (method, init, is_map)) in [
+            ("SerializeVec_serialize_element", vec, false),
+            ("SerializeVec_serialize_element_2", vec, false),
+            ("SerializeVec_serialize_field", vec, false),
+            ("SerializeTupleVariant_serialize_field", tuple, false),
+            (
+                "SerializeStructVariant_serialize_field",
+                record.as_str(),
+                true,
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (key, elements) = if is_map {
+                ("\"k\", ", "map.map")
+            } else {
+                ("", "vec")
+            };
+            println!("    let out{i} = {init}");
+            let call = format!("value__ser__{method}<WitnessItem>(mut out{i}, {key}item)");
+            match &value {
+                Ok(v) => {
+                    println!("    assert match (try {call}) {{ .Ok(_) => true, _ => false }}");
+                    println!("    assert out{i}.{elements}.len() == 1");
+                    let read = if !is_map {
+                        format!("out{i}.vec[0]")
+                    } else {
+                        format!("({get}(out{i}.map, \"k\") ?? Value.Null)")
+                    };
+                    println!(
+                        "    assert match {read} {{ .String {{ field0: s }} => s == {:?}, _ => false }}",
+                        v.as_str().unwrap()
+                    );
+                }
+                Err(e) => {
+                    println!(
+                        "    assert match (try {call}) {{ .Err(e) => witness_message(e) == {:?}, _ => false }}",
+                        e.to_string()
+                    );
+                    println!("    assert out{i}.{elements}.len() == 0");
+                }
+            }
+        }
+        println!("    assert item.text == {text:?}\n}}");
+    }
+}
+
 pub fn json() {
+    borrowed_serialization();
     println!("{JSON}");
     println!("test \"JSON witness value options and newtypes\" {{");
     for (v, b) in [
@@ -546,8 +617,49 @@ fn outcome<T>(call: String, got: image::ImageResult<T>, same: impl Fn(T) -> Stri
     println!("    assert {state}");
 }
 
+fn hdr_readers() {
+    println!("test \"HDR generic readers\" {{");
+    for (i, (data, fail)) in [
+        (&[1, 128, 255, 129][..], 0),
+        (&[], 0),
+        (&[42], 0),
+        (&[1, 2, 3, 4], 1),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for reader in ["read_byte", "read_rgbe"] {
+            let (mut input, blood) = tape(data, fail);
+            let expected = if reader == "read_byte" {
+                read_byte(&mut input).map(|b| format!("v == {b}"))
+            } else {
+                read_rgbe(&mut input).map(|p| format!("v.c == {:?} && v.e == {}", p.c, p.e))
+            };
+            let name = format!("t{i}_{reader}");
+            println!("    let {name} = {blood}");
+            let call = format!("{reader}<WitnessTape>(mut {name})");
+            match expected {
+                Ok(test) => {
+                    println!("    assert match (try {call}) {{ .Ok(v) => {test}, _ => false }}")
+                }
+                Err(e) => println!(
+                    "    assert match (try {call}) {{ .Err(e) => e.value.kind == .{:?} && e.value.message == {:?}, _ => false }}",
+                    e.kind(),
+                    e.to_string()
+                ),
+            }
+            println!(
+                "    assert {name}.at == {} && {name}.calls == {}",
+                input.at, input.calls
+            );
+        }
+    }
+    println!("}}");
+}
+
 pub fn image() {
     println!("{IMAGE}");
+    hdr_readers();
     println!("test \"image chunk swizzles and color conversion\" {{");
     // `reverse_encoding_in_output` is private: the goldens use its two calls.
     let swizzle = |pixels: &mut [u8], width: usize| {
