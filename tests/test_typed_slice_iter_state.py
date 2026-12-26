@@ -151,6 +151,45 @@ pub fn mutate_counting_capture(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8) ->
     apply_bytes(input, append, dst) + seen
 }
 
+pub fn mutate_noncopy_capture(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8) -> usize {
+    let mut seen = String::new();
+    let append = |x: &u8, out: &mut Vec<u8>| {
+        if *x == needle {
+            seen.push('x');
+            out.push(*x);
+        }
+    };
+    apply_bytes(input, append, dst) + seen.len()
+}
+
+pub fn mutate_reassign_closure(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8, pick: bool) -> usize {
+    let mut append = |x: &u8, out: &mut Vec<u8>| {
+        if *x == needle {
+            out.push(*x);
+        }
+    };
+    if pick {
+        append = append;
+    }
+    apply_bytes(input, append, dst)
+}
+
+pub fn mutate_reassign_closure_loop(dst: &mut Vec<u8>, input: Vec<u8>, needle: u8) -> usize {
+    let mut append = |x: &u8, out: &mut Vec<u8>| {
+        if *x == needle {
+            out.push(*x);
+        }
+    };
+    let mut i = 0usize;
+    while i < input.len() {
+        if i == 1 {
+            append = append;
+        }
+        i += 1;
+    }
+    apply_bytes(input, append, dst)
+}
+
 pub fn mutate_two(first: &mut Vec<u8>, input: Vec<u8>, second: &mut Vec<u8>) -> usize {
     first.push(input[0]);
     second.push(input[0]);
@@ -360,7 +399,7 @@ pub fn alias_reassign_loop_probe(first: &mut Vec<u8>, second: &mut Vec<u8>, inpu
     depiter::mutate_copy(target, input, 36)
 }
 
->>>>>>> 77d8c3c (Lower observable UB checks exactly)pub struct CountingValues {
+pub struct CountingValues {
     which: [bool; 2],
     calls: usize,
 }
@@ -532,7 +571,7 @@ class TypedSliceIterState(unittest.TestCase):
             self.assertIsNotNone(items["alias_reassign_loop_probe"]["todo"])
             self.assertIsNotNone(items["capture_alias_conditional_probe"]["todo"])
             self.assertIsNotNone(items["capture_alias_loop_probe"]["todo"])
->>>>>>> 77d8c3c (Lower observable UB checks exactly)            self.assertIsNotNone(items["two_mutable_probe"]["todo"])
+            self.assertIsNotNone(items["two_mutable_probe"]["todo"])
             self.assertEqual(items["drop_iter"]["todo"], "unsupported item DropCell")
             self.assertEqual(items["wide_iter"]["todo"], "slice iterator element u128")
             self.assertEqual(

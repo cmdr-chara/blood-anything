@@ -218,11 +218,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 
     // Path-independent unsigned range of a machine operand. A local is used
     // only when it is an immutable input or has exactly one whole write which
-    // dominates the use; mutable borrows/raw pointers invalidate the proof.
+    // precedes the use in a dominating block. Mutable borrows/raw pointers
+    // invalidate the proof.
     fn abstract_operand_range(
         &mut self,
         operand: &mir::Operand<'tcx>,
-        use_bb: mir::BasicBlock,
+        use_loc: (mir::BasicBlock, usize),
         initial_env: &HashMap<mir::Local, MirValue<'tcx>>,
         depth: usize,
     ) -> Option<(u128, u128)> {
@@ -233,7 +234,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         match operand {
             mir::Operand::Copy(place) | mir::Operand::Move(place) => {
                 if place.projection.is_empty() {
-                    self.abstract_local_range(place.local, use_bb, initial_env, depth)
+                    self.abstract_local_range(place.local, use_loc, initial_env, depth)
                 } else {
                     None
                 }
@@ -252,7 +253,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     fn abstract_local_range(
         &mut self,
         local: mir::Local,
-        use_bb: mir::BasicBlock,
+        use_loc: (mir::BasicBlock, usize),
         initial_env: &HashMap<mir::Local, MirValue<'tcx>>,
         depth: usize,
     ) -> Option<(u128, u128)> {
@@ -260,16 +261,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return None;
         }
         let is_parameter = local.as_usize() != 0 && local.as_usize() <= self.body.arg_count;
-        if is_parameter
-            && self.assignments(local) == 1
-            && let Some(value) = initial_env.get(&local)
-        {
-            return Self::scalar_range(&value.shape);
+        if is_parameter {
+            if self.assignments(local) != 1 {
+                return None;
+            }
+            if let Some(value) = initial_env.get(&local) {
+                return Self::scalar_range(&value.shape);
+            }
+            return None;
         }
         let mut write = None;
         let mut writes = 0usize;
         for (bb, data) in self.body.basic_blocks.iter_enumerated() {
-            for statement in &data.statements {
+            for (statement_index, statement) in data.statements.iter().enumerate() {
                 let mir::StatementKind::Assign(assign) = &statement.kind else {
                     continue;
                 };
@@ -279,7 +283,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         return None;
                     }
                     writes += 1;
-                    write = Some((bb, rvalue));
+                    write = Some((bb, statement_index, rvalue));
                 }
                 match rvalue {
                     mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
@@ -300,21 +304,28 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         if writes != 1 {
             return None;
         }
-        let (write_bb, rvalue) = write?;
+        let (write_bb, write_index, rvalue) = write?;
+        let (use_bb, use_index) = use_loc;
         let dominators = self.body.basic_blocks.dominators();
+        let ordered = if write_bb == use_bb {
+            write_index < use_index
+        } else {
+            dominators.dominates(write_bb, use_bb)
+        };
         if !dominators.is_reachable(write_bb)
             || !dominators.is_reachable(use_bb)
-            || !dominators.dominates(write_bb, use_bb)
+            || !ordered
         {
             return None;
         }
-        self.abstract_rvalue_range(rvalue, write_bb, initial_env, depth - 1)
+        let write_loc = (write_bb, write_index);
+        self.abstract_rvalue_range(rvalue, write_loc, initial_env, depth - 1)
     }
 
     fn abstract_rvalue_range(
         &mut self,
         rvalue: &mir::Rvalue<'tcx>,
-        use_bb: mir::BasicBlock,
+        use_loc: (mir::BasicBlock, usize),
         initial_env: &HashMap<mir::Local, MirValue<'tcx>>,
         depth: usize,
     ) -> Option<(u128, u128)> {
@@ -323,18 +334,18 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
         match rvalue {
             mir::Rvalue::Use(operand, _) => {
-                self.abstract_operand_range(operand, use_bb, initial_env, depth - 1)
+                self.abstract_operand_range(operand, use_loc, initial_env, depth - 1)
             }
             mir::Rvalue::BinaryOp(op, operands) => {
                 let left = self.abstract_operand_range(
                     &operands.0,
-                    use_bb,
+                    use_loc,
                     initial_env,
                     depth - 1,
                 )?;
                 let right = self.abstract_operand_range(
                     &operands.1,
-                    use_bb,
+                    use_loc,
                     initial_env,
                     depth - 1,
                 )?;
@@ -363,7 +374,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
             }
             mir::Rvalue::UnaryOp(mir::UnOp::Not, operand) => {
-                let value = self.abstract_operand_range(operand, use_bb, initial_env, depth - 1)?;
+                let value = self.abstract_operand_range(operand, use_loc, initial_env, depth - 1)?;
                 if value.0 == value.1 && value.0 <= 1 {
                     let bits = 1 - value.0;
                     Some((bits, bits))
@@ -2995,7 +3006,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             Some(u128::from(checks.value(self.tcx().sess)))
                         }
                         _ => self
-                            .abstract_operand_range(discr, bb, &env, 12)
+                            .abstract_operand_range(discr, (bb, body.basic_blocks[bb].statements.len()), &env, 12)
                             .and_then(|(min, max)| (min == max).then_some(min)),
                     };
                     if let Some(value) = check_value {
