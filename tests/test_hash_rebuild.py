@@ -64,6 +64,56 @@ pub fn finalize_probe(n: i32) -> i32 {
         + out.contains_key("b") as i32
 }
 
+pub fn index_preferences(preferences: &HashMap<String, Vec<String>>) -> HashMap<String, HashMap<String, usize>> {
+    let mut ranks = HashMap::new();
+    for (person, choices) in preferences {
+        let mut rank_map = HashMap::new();
+        for (rank, choice) in choices.iter().enumerate() {
+            rank_map.insert(choice.clone(), rank);
+        }
+        ranks.insert(person.clone(), rank_map);
+    }
+    ranks
+}
+
+pub fn nested_probe(n: i32) -> i32 {
+    let mut preferences = HashMap::new();
+    preferences.insert("a".to_string(), vec!["x".to_string(), "y".to_string()]);
+    preferences.insert("b".to_string(), vec!["y".to_string(), "x".to_string()]);
+    if n % 2 == 0 { preferences.insert("c".to_string(), vec!["z".to_string()]); }
+    let ranks = index_preferences(&preferences);
+    ranks.len() as i32 * 1000
+        + ranks.get("a").and_then(|m| m.get("y")).copied().unwrap_or(99) as i32 * 100
+        + ranks.get("b").and_then(|m| m.get("x")).copied().unwrap_or(99) as i32 * 10
+        + ranks.get("c").map(|m| m.len()).unwrap_or(0) as i32
+}
+
+pub fn nested_hash_source(preferences: &HashMap<String, Vec<String>>, extra: &std::collections::HashSet<String>) -> HashMap<String, HashMap<String, usize>> {
+    let mut ranks = HashMap::new();
+    for (person, _) in preferences {
+        let mut rank_map = HashMap::new();
+        for choice in extra {
+            rank_map.insert(choice.clone(), 0usize);
+        }
+        ranks.insert(person.clone(), rank_map);
+    }
+    ranks
+}
+
+pub fn nested_outer_effect(preferences: &HashMap<String, Vec<String>>) -> HashMap<String, HashMap<String, usize>> {
+    let mut ranks = HashMap::new();
+    let mut calls = 0usize;
+    for (person, choices) in preferences {
+        let mut rank_map = HashMap::new();
+        for (rank, choice) in choices.iter().enumerate() {
+            calls += 1;
+            rank_map.insert(choice.clone(), rank);
+        }
+        ranks.insert(person.clone(), rank_map);
+    }
+    ranks
+}
+
 pub fn values_rebuild(input: &HashMap<String, String>) -> HashMap<String, u64> {
     let mut out = HashMap::new();
     for value in input.values() {
@@ -86,6 +136,18 @@ pub fn read_output(input: &HashMap<String, u64>) -> HashMap<String, u64> {
         if !out.contains_key(key) {
             out.insert(key.clone(), 0);
         }
+    }
+    out
+}
+
+pub struct Dropper(String);
+impl Drop for Dropper {
+    fn drop(&mut self) {}
+}
+pub fn dropping_value(input: &HashMap<String, u64>) -> HashMap<String, Dropper> {
+    let mut out = HashMap::new();
+    for key in input.keys() {
+        out.insert(key.clone(), Dropper(key.clone()));
     }
     out
 }
@@ -113,8 +175,11 @@ mod stable {
     pub fn finish_matches(input: std::collections::HashMap<String, Option<String>>) -> std::collections::HashMap<String, String> {
         finalize_matches(input)
     }
+    pub fn rank_women(preferences: &std::collections::HashMap<String, Vec<String>>) -> std::collections::HashMap<String, std::collections::HashMap<String, usize>> {
+        precompute_woman_ranks(preferences)
+    }
 }
-pub use stable::{finish_matches, init_women};
+pub use stable::{finish_matches, init_women, rank_women};
 '''
 
 
@@ -135,13 +200,14 @@ class HashRebuild(unittest.TestCase):
             report, port = self.translate(
                 REBUILD_SOURCE, Path(temporary), "--verify", "--edges"
             )
-            self.assertCountEqual(report["verified_symbols"], ["initialize_probe", "finalize_probe"])
-            self.assertEqual(report["verified_samples"], 64)
+            self.assertCountEqual(report["verified_symbols"], ["initialize_probe", "finalize_probe", "nested_probe"])
+            self.assertEqual(report["verified_samples"], 96)
             functions = {item["rust"]: item for item in report["functions"]}
-            for name in ("initialize_partners", "finalize_owned"):
+            for name in ("initialize_partners", "finalize_owned", "index_preferences"):
                 self.assertIsNone(functions[name]["todo"], functions[name])
-            for name in ("values_rebuild", "transformed_key", "read_output", "manual_clone_key"):
+            for name in ("values_rebuild", "transformed_key", "read_output", "manual_clone_key", "nested_hash_source", "nested_outer_effect"):
                 self.assertEqual(functions[name]["todo"], "hash iteration order", functions[name])
+            self.assertIsNotNone(functions["dropping_value"]["todo"], functions["dropping_value"])
 
             direct = port / "direct_test.blood"
             direct.write_text('''test "hash rebuild direct" {
@@ -162,6 +228,12 @@ class HashRebuild(unittest.TestCase):
     assert finalized.lookup("a") == .Some("x")
     assert finalized.lookup("c") == .Some("z")
     assert finalized.lookup("b") == .None
+
+    let nested = baport.index_preferences(prefs)
+    let nested_a = nested.lookup("a").unwrap_or(Map.new())
+    assert nested_a.lookup("x") == .Some(0u64)
+    let nested_b = nested.lookup("b").unwrap_or(Map.new())
+    assert nested_b.lookup("z") == .Some(1u64)
 }
 ''')
             native = subprocess.run(
@@ -184,6 +256,7 @@ class HashRebuild(unittest.TestCase):
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertIsNone(functions["stable::initialize_women"]["todo"])
             self.assertIsNone(functions["stable::finalize_matches"]["todo"])
+            self.assertIsNone(functions["stable::precompute_woman_ranks"]["todo"])
             self.assertEqual(functions["stable::initialize_men"]["todo"], "hash iteration order")
             check = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
@@ -205,6 +278,8 @@ fn main() {
     prefs.insert("C".to_string(), vec!["X".to_string()]);
     let init = init_women(&prefs);
     println!("{}|{:?}|{:?}|{:?}", init.len(), init.get("A"), init.get("B"), init.get("C"));
+    let ranks = rank_women(&prefs);
+    println!("{}|{:?}|{:?}|{:?}", ranks.len(), ranks.get("A").and_then(|m| m.get("Y")), ranks.get("B").and_then(|m| m.get("X")), ranks.get("C").and_then(|m| m.get("X")));
     let mut input = HashMap::new();
     input.insert("A".to_string(), Some("X".to_string()));
     input.insert("B".to_string(), None);
@@ -226,6 +301,7 @@ fn main() {
                 rust.stdout.splitlines(),
                 [
                     "3|Some(None)|Some(None)|Some(None)",
+                    "3|Some(1)|Some(1)|Some(0)",
                     '2|Some("X")|None|Some("Z")',
                 ],
             )

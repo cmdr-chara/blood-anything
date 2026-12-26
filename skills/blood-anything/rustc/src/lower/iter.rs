@@ -4418,7 +4418,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     && !self.program.types.handwritten_clone_data(cloned)
                     && self.standard_clone_of_key(receiver, key, depth + 1)
             }
-            E::Unary(UnOp::Deref, inner) => self.standard_clone_of_key(inner, key, depth + 1),
+            E::Unary(UnOp::Deref, inner) if !self.check.is_method_call(e) => {
+                self.standard_clone_of_key(inner, key, depth + 1)
+            }
             E::DropTemps(inner) | E::Use(inner, _) => {
                 self.standard_clone_of_key(inner, key, depth + 1)
             }
@@ -4496,11 +4498,118 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         }
     }
 
-    fn rebuild_effect_expr(
+    fn standard_hash_new(&mut self, e: &Expr<'tcx>) -> bool {
+        let E::Call(fun, []) = e.kind else {
+            return false;
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return false;
+        };
+        let output = self.check.expr_ty(e).peel_refs();
+        (self.program.types.hash_map(output) || self.program.types.hash_set(output))
+            && self.tcx.item_name(id).as_str() == "new"
+            && self.tcx.trait_of_assoc(id).is_none()
+            && matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc")
+    }
+
+    fn fresh_hash_locals(&mut self, body: &'tcx Expr<'tcx>) -> HashSet<hir::HirId> {
+        let mut fresh = HashSet::new();
+        let E::Block(block, _) = body.kind else {
+            return fresh;
+        };
+        for stmt in block.stmts {
+            let StmtKind::Let(local) = stmt.kind else {
+                continue;
+            };
+            let Some(init) = local.init else {
+                continue;
+            };
+            if self.standard_hash_new(init)
+                && let PatKind::Binding(_, key, _, None) = local.pat.kind
+            {
+                fresh.insert(key);
+            }
+        }
+        fresh
+    }
+
+    fn ordered_iter_source(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        outputs: &HashSet<hir::HirId>,
+        depth: u32,
+    ) -> bool {
+        if depth > 8 {
+            return false;
+        }
+        let E::MethodCall(segment, receiver, [], _) = source.kind else {
+            return false;
+        };
+        if segment.ident.as_str() == "enumerate" {
+            let standard_enumerate = self
+                .check
+                .type_dependent_def_id(source.hir_id)
+                .is_some_and(|id| {
+                    self.tcx.item_name(id).as_str() == "enumerate"
+                        && self.tcx.trait_of_assoc(id) == self.tcx.lang_items().iterator_trait()
+                });
+            return standard_enumerate && self.ordered_iter_source(receiver, outputs, depth + 1);
+        }
+        if segment.ident.as_str() != "iter" {
+            return false;
+        }
+        self.check
+            .type_dependent_def_id(source.hir_id)
+            .is_some_and(|id| self.inherent_slice_method(id, &["iter"]))
+            && self.rebuild_data_expr(receiver, outputs, 0)
+    }
+
+    // Analyze a nested for desugaring without lowering it. The admitted
+    // sources are ordered slice snapshots and structural enumerate adapters;
+    // the body is then checked with the same insertion-only rule. Effects on
+    // fresh containers are local to one outer iteration, while shared outputs
+    // still have to use the outer unique key.
+    fn rebuild_nested_for(
         &mut self,
         e: &Expr<'tcx>,
         key: hir::HirId,
         outputs: &HashSet<hir::HirId>,
+        fresh: &HashSet<hir::HirId>,
+        depth: u32,
+    ) -> (bool, u32) {
+        let E::Match(head, arms, MatchSource::ForLoopDesugar) = e.kind else {
+            return (false, 0);
+        };
+        let E::Call(_, [source]) = head.kind else {
+            return (false, 0);
+        };
+        let [outer] = arms else {
+            return (false, 0);
+        };
+        let E::Loop(block, None, LoopSource::ForLoop, _) = outer.body.kind else {
+            return (false, 0);
+        };
+        let [stmt] = block.stmts else {
+            return (false, 0);
+        };
+        let StmtKind::Expr(next) = stmt.kind else {
+            return (false, 0);
+        };
+        let E::Match(_, [_, some], MatchSource::ForLoopDesugar) = next.kind else {
+            return (false, 0);
+        };
+        if !self.ordered_iter_source(source, outputs, 0) {
+            return (false, 0);
+        }
+        self.rebuild_effect_expr_with_fresh(some.body, key, outputs, fresh, depth + 1)
+    }
+
+    fn rebuild_effect_expr_with_fresh(
+        &mut self,
+        e: &Expr<'tcx>,
+        key: hir::HirId,
+        outputs: &HashSet<hir::HirId>,
+        fresh: &HashSet<hir::HirId>,
         depth: u32,
     ) -> (bool, u32) {
         if depth > 24 {
@@ -4511,14 +4620,16 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 let Some(output) = self.expr_local(receiver) else {
                     return (false, 0);
                 };
-                if !outputs.contains(&output) {
+                let shared = outputs.contains(&output);
+                let fresh_output = fresh.contains(&output);
+                if !shared && !fresh_output {
                     return (false, 0);
                 }
                 let output_ty = self.check.expr_ty(receiver).peel_refs();
                 let value_args = if self.program.types.hash_map(output_ty) && args.len() == 2 {
                     &args[1..]
                 } else if self.program.types.hash_set(output_ty) && args.len() == 1 {
-                    &args[1..]
+                    &args[..0]
                 } else {
                     return (false, 0);
                 };
@@ -4529,7 +4640,15 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                         self.tcx.trait_of_assoc(id).is_none()
                             && matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc")
                     });
-                if !standard_insert || !self.standard_clone_of_key(&args[0], key, 0) {
+                if !standard_insert || !self.program.types.cloneable_data(output_ty) {
+                    return (false, 0);
+                }
+                let key_is_exact = if shared {
+                    self.standard_clone_of_key(&args[0], key, 0)
+                } else {
+                    self.rebuild_data_expr(&args[0], outputs, 0)
+                };
+                if !key_is_exact {
                     return (false, 0);
                 }
                 let values = value_args
@@ -4545,9 +4664,9 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 if !condition {
                     return (false, 0);
                 }
-                let (yes, yes_inserts) = self.rebuild_effect_expr(then, key, outputs, depth + 1);
+                let (yes, yes_inserts) = self.rebuild_effect_expr_with_fresh(then, key, outputs, fresh, depth + 1);
                 let (no, no_inserts) = otherwise
-                    .map(|no| self.rebuild_effect_expr(no, key, outputs, depth + 1))
+                    .map(|no| self.rebuild_effect_expr_with_fresh(no, key, outputs, fresh, depth + 1))
                     .unwrap_or((true, 0));
                 (yes && no, yes_inserts + no_inserts)
             }
@@ -4560,15 +4679,20 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                                 (false, 0)
                             } else {
                                 (
-                                    local
-                                        .init
-                                        .is_some_and(|init| self.rebuild_data_expr(init, outputs, 0)),
+                                    local.init.is_some_and(|init| {
+                                        self.rebuild_data_expr(init, outputs, 0)
+                                            || matches!(
+                                                local.pat.kind,
+                                                PatKind::Binding(_, local_key, _, None)
+                                                    if fresh.contains(&local_key)
+                                            ) && self.standard_hash_new(init)
+                                    }),
                                     0,
                                 )
                             }
                         }
                         StmtKind::Expr(inner) | StmtKind::Semi(inner) => {
-                            self.rebuild_effect_expr(inner, key, outputs, depth + 1)
+                            self.rebuild_effect_expr_with_fresh(inner, key, outputs, fresh, depth + 1)
                         }
                         StmtKind::Item(_) => (false, 0),
                     };
@@ -4578,7 +4702,7 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     inserts += count;
                 }
                 if let Some(tail) = block.expr {
-                    let (valid, count) = self.rebuild_effect_expr(tail, key, outputs, depth + 1);
+                    let (valid, count) = self.rebuild_effect_expr_with_fresh(tail, key, outputs, fresh, depth + 1);
                     if !valid {
                         return (false, 0);
                     }
@@ -4586,8 +4710,11 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 }
                 (true, inserts)
             }
+            E::Match(.., MatchSource::ForLoopDesugar) => {
+                self.rebuild_nested_for(e, key, outputs, fresh, depth + 1)
+            }
             E::DropTemps(inner) | E::Use(inner, _) => {
-                self.rebuild_effect_expr(inner, key, outputs, depth + 1)
+                self.rebuild_effect_expr_with_fresh(inner, key, outputs, fresh, depth + 1)
             }
             _ => (self.rebuild_data_expr(e, outputs, 0), 0),
         }
@@ -4623,15 +4750,21 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         let Some(key) = self.unique_key_source(source, pat) else {
             return false;
         };
-        let mut scan = InsertScan {
-            lower: self,
-            outputs: HashSet::new(),
+        let mut outputs = {
+            let mut scan = InsertScan {
+                lower: self,
+                outputs: HashSet::new(),
+            };
+            scan.visit_expr(body);
+            scan.outputs
         };
-        scan.visit_expr(body);
-        if scan.outputs.is_empty() {
+        let fresh = self.fresh_hash_locals(body);
+        outputs.retain(|output| !fresh.contains(output));
+        if outputs.is_empty() {
             return false;
         }
-        let (valid, inserts) = self.rebuild_effect_expr(body, key, &scan.outputs, 0);
+        let (valid, inserts) =
+            self.rebuild_effect_expr_with_fresh(body, key, &outputs, &fresh, 0);
         valid && inserts > 0
     }
 
