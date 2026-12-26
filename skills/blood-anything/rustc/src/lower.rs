@@ -4030,7 +4030,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if arm.guard.is_some() {
             return None;
         }
-        let writeback = self.enum_payload(head, arm.pat)?;
+        let mut writeback = self.enum_payload(head, arm.pat)?;
+        let payload_ty = self
+            .check
+            .instantiate(self.check.node_type(writeback.key))
+            .peel_refs();
+        if payload_ty
+            .ty_adt_def()
+            .is_some_and(|def| def.is_struct() && def.did().is_local())
+            && self.direct_payload(head, writeback.key)
+        {
+            let mut scan = PayloadUses::new(self, writeback.key);
+            intravisit::Visitor::visit_expr(&mut scan, arm.body);
+            if !scan.violation {
+                writeback.assignments = Some(scan.writes);
+                return Some(writeback);
+            }
+        }
         let mut scan = WritebackScan {
             check: &self.check,
             key: writeback.key,
@@ -4122,12 +4138,37 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             place,
             key,
             variant,
+            assignments: None,
         })
+    }
+
+    fn direct_payload(&self, init: &'tcx Expr<'tcx>, key: hir::HirId) -> bool {
+        self.check
+            .expr_ty(init)
+            .peel_refs()
+            .ty_adt_def()
+            .is_some_and(|def| !def.has_dtor(self.tcx))
+            && self.check.pat_binding_modes().get(key) == Some(&hir::BindingMode::REF_MUT)
+            && matches!(self.check.instantiate(self.check.node_type(key)).kind(), ty::Ref(_, inner, _) if !inner.is_ref())
     }
 
     // The borrow may end before the block does. A deferred store would
     // overwrite subsequent changes to the owner, including changes made by a
     // callback after the last use. Attach stores to actual assignments only.
+    fn register_payload_stores(
+        &mut self,
+        assignments: Vec<hir::HirId>,
+        owner: &str,
+        enum_ty: &str,
+        variant: &str,
+        copy: &str,
+    ) {
+        let store = format!("{owner} = {enum_ty}.{variant} {{ field0: ({copy}).clone() }}");
+        for place in assignments {
+            self.payload_stores.insert(place, store.clone());
+        }
+    }
+
     fn let_mut_payload(
         &mut self,
         block: &'tcx hir::Block<'tcx>,
@@ -4138,13 +4179,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(payload) = self.enum_payload(init, pat) else {
             return Ok(None);
         };
-        let owner_ty = self.check.expr_ty(init).peel_refs();
-        if owner_ty
-            .ty_adt_def()
-            .is_some_and(|def| def.has_dtor(self.tcx))
-            || self.check.pat_binding_modes().get(payload.key) != Some(&hir::BindingMode::REF_MUT)
-            || matches!(self.check.instantiate(self.check.node_type(payload.key)).kind(), ty::Ref(_, inner, _) if inner.is_ref())
-        {
+        if !self.direct_payload(init, payload.key) {
             return Ok(None);
         }
         let mut scan = PayloadUses::new(self, payload.key);
@@ -4160,11 +4195,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let source = self.unique_local(format!("baSource{}", pat.hir_id.local_id.as_u32()));
         let copy = self.local_name(payload.key);
         let failure = self.statements(fallback)?;
-        let name = self.ty(owner_ty)?;
-        let store = format!("{owner} = {name}.{variant} {{ field0: ({copy}).clone() }}");
-        for place in writes {
-            self.payload_stores.insert(place, store.clone());
-        }
+        let name = self.ty(self.check.expr_ty(init).peel_refs())?;
+        self.register_payload_stores(writes, &owner, &name, &variant, &copy);
         self.bindings.insert(payload.key, copy.clone());
         Ok(Some(format!(
             "let {copy} = match {owner} {{ .{variant} {{ field0: {source} }} => ({source}).clone(), _ => {failure} }}"
@@ -9490,14 +9522,21 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         let saved = self.bindings.insert(writeback.key, copy.clone());
                         let lowered = (|| {
                             let enum_ty = self.ty(self.check.expr_ty(head).peel_refs())?;
-                            let store = format!(
-                                "{outer} = {enum_ty}.{} {{ field0: {copy} }}",
-                                writeback.variant
-                            );
-                            let mut lines = vec![
-                                format!("let {copy} = ({source}).clone()"),
-                                format!("defer {store}"),
-                            ];
+                            let mut lines = vec![format!("let {copy} = ({source}).clone()")];
+                            if let Some(assignments) = writeback.assignments {
+                                self.register_payload_stores(
+                                    assignments,
+                                    &outer,
+                                    &enum_ty,
+                                    &writeback.variant,
+                                    &copy,
+                                );
+                            } else {
+                                lines.push(format!(
+                                    "defer {outer} = {enum_ty}.{} {{ field0: {copy} }}",
+                                    writeback.variant
+                                ));
+                            }
                             if let E::Block(arm_block, None) = arm.body.kind {
                                 lines.extend(self.statement_lines(arm_block)?);
                                 match arm_block.expr {
@@ -9663,6 +9702,7 @@ struct Writeback<'tcx> {
     place: &'tcx Expr<'tcx>,
     key: hir::HirId,
     variant: String,
+    assignments: Option<Vec<hir::HirId>>,
 }
 
 struct ActiveWriteback {
@@ -9706,13 +9746,10 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
             return false;
         }
         let ty = self.check.expr_ty(place);
-        if !ty.is_primitive()
-            && !ty
+        let scalar_or_text = ty.is_primitive()
+            || ty
                 .ty_adt_def()
-                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
-        {
-            return false;
-        }
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String));
         match parents.next() {
             Some((_, hir::Node::Expr(parent))) => match parent.kind {
                 E::Assign(lhs, ..) | E::AssignOp(_, lhs, _) if lhs.hir_id == place.hir_id => {
@@ -9723,14 +9760,28 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                     true
                 }
                 E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) => true,
+                // Nested aggregate projections might hide a write. Only
+                // admit a whole-field call through a shared receiver.
+                E::MethodCall(_, recv, ..) if recv.hir_id == place.hir_id => {
+                    matches!(self.check.expr_ty_adjusted(place).kind(), ty::Ref(_, inner, hir::Mutability::Not) if *inner == ty || scalar_or_text)
+                        || ty.is_primitive()
+                }
                 E::AddrOf(..) | E::Match(..) | E::Let(..) | E::InlineAsm(..) => false,
-                _ => true,
+                _ => scalar_or_text,
             },
-            Some((_, hir::Node::LetStmt(local))) => matches!(
-                local.pat.kind,
-                PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, _, _, None)
-            ),
-            _ => true,
+            Some((_, hir::Node::LetStmt(local))) => {
+                scalar_or_text
+                    && matches!(
+                        local.pat.kind,
+                        PatKind::Binding(
+                            hir::BindingMode::NONE | hir::BindingMode::MUT,
+                            _,
+                            _,
+                            None
+                        )
+                    )
+            }
+            _ => scalar_or_text,
         }
     }
 }
