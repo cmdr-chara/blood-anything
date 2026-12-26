@@ -338,6 +338,7 @@ impl Wrapped {
     fn clear(&mut self) { self.0.push(1); }
 }
 thread_local! {
+    static SLOT: RefCell<Option<Box<i32>>> = RefCell::new(Some(Box::new(5)));
     static MAP: RefCell<HashMap<i32, i32>> = RefCell::new(HashMap::from([(4, 1), (5, 2)]));
     static LIST: RefCell<Vec<i32>> = RefCell::new(vec![8]);
     static CUSTOM: RefCell<Wrapped> = RefCell::new(Wrapped(vec![]));
@@ -348,28 +349,40 @@ pub fn reset_map() { MAP.with(|m| m.borrow_mut().clear()); }
 pub fn reset_list() { LIST.with(|v| v.borrow_mut().clear()); }
 pub fn custom() { CUSTOM.with(|v| v.borrow_mut().clear()); }
 pub fn exclusive() -> usize { MAP.with(|v| v.borrow_mut().len()) }
+pub fn occupied() -> bool { SLOT.with(|s| s.borrow().is_some()) }
+pub fn vacant() -> bool { SLOT.with(|s| s.borrow().is_none()) }
+pub fn reset_slot() { SLOT.with(|s| *s.borrow_mut() = None); }
+pub fn replace_slot() { SLOT.with(|s| *s.borrow_mut() = Some(Box::new(2))); }
+pub fn exclusive_slot() -> bool { SLOT.with(|s| s.borrow_mut().is_some()) }
+pub fn side_effect() { SLOT.with(|s| *s.borrow_mut() = { reset_map(); None }); }
 '''
         report = self.translate(source)
         blocked = {f["name"] for f in report["functions"] if f["todo"]}
         self.assertTrue({"custom", "exclusive"} <= blocked)
+        self.assertTrue({"replace_slot", "exclusive_slot", "side_effect"} <= blocked)
         code = (self.port / "port.blood").read_text()
         def key(name):
-            return re.search(rf"fn {name}\(.*?needs \{{ (BaThreadCollection\d+) \}}", code)[1]
+            return re.search(rf"fn {name}\(.*?needs \{{ (BaThread(?:Collection|Option)\d+) \}}", code)[1]
+        self.assertEqual(key("occupied"), key("vacant"))
+        self.assertEqual(key("occupied"), key("reset_slot"))
         self.assertEqual(key("entries"), key("reset_map"))
         self.assertEqual(key("empty"), key("reset_list"))
         self.assertNotEqual(key("entries"), key("empty"))
         oracle = self.root / "oracle.rs"
         oracle.write_text(source + r'''
 fn main() {
-    for op in ["", "reset_map()", "reset_map()", "reset_list()"] {
+    for op in ["", "reset_map()", "reset_slot()", "reset_map()", "reset_list()", "reset_slot()"] {
         match op {
             "reset_map()" => reset_map(),
             "reset_list()" => reset_list(),
+            "reset_slot()" => reset_slot(),
             _ => {}
         }
         println!("        {op}");
         println!("        assert entries() == {}u64", entries());
         println!("        assert empty() == {}", empty());
+        println!("        assert occupied() == {}", occupied());
+        println!("        assert vacant() == {}", vacant());
     }
 }
 ''')
@@ -386,9 +399,16 @@ layer {name}: {key(getter)} {{
     fn clear() {{ count.store(0, .Release) }}
 }}
 '''
+        layers += f'''
+layer Slot: {key("occupied")} {{
+    let filled: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    fn present() -> bool {{ filled.load(.Acquire) != 0 }}
+    fn reset() {{ filled.store(0, .Release) }}
+}}
+'''
         (self.port / "guard_test.blood").write_text(layers + '''
 test "clear the selected thread-local collection" {
-    provide { Table, List } {
+    provide { Table, List, Slot } {
 ''' + checks + "    }\n}\n")
         subprocess.run(["blood", "check", "--json", "--all-errors", "--db", self.root / "check"],
                        cwd=self.port, check=True)

@@ -25,6 +25,7 @@ def installed():
 APP = r'''
 use std::cell::Cell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 pub struct Patterns {
@@ -63,6 +64,35 @@ pub fn read_direct(w: &Wrapper) -> u32 {
 pub fn clone_inner(w: &Wrapper) -> Arc<Inner> {
     w.shared.clone()
 }
+pub fn make_local(calls: &mut u32) -> Rc<Inner> {
+    Rc::new(Inner { x: { *calls += 1; *calls } })
+}
+pub fn local_value(handle: &Rc<Inner>) -> u32 {
+    handle.x
+}
+pub fn local_slice(handles: &Rc<[String]>) -> &[String] {
+    handles
+}
+pub fn local_count(handle: &Rc<Inner>) -> usize {
+    Rc::strong_count(handle)
+}
+pub fn local_same(a: &Rc<Inner>, b: &Rc<Inner>) -> bool {
+    Rc::ptr_eq(a, b)
+}
+pub fn local_custom(input: OddClone) -> Rc<OddClone> { Rc::new(input) }
+pub fn local_drop(input: DropElement) -> Rc<DropElement> { Rc::new(input) }
+pub fn local_cell(input: Cell<u32>) -> Rc<Cell<u32>> { Rc::new(input) }
+pub struct Borrowed<'a> {
+    pub record: &'a Inner,
+    pub opaque: &'a dyn std::fmt::Debug,
+}
+impl Inner {
+    pub fn number(&self) -> u32 { self.x }
+}
+pub fn field(b: &Borrowed<'_>) -> u32 { b.record.x }
+pub fn forward(b: &Borrowed<'_>) -> u32 { b.record.number() }
+pub fn escape<'a>(b: &Borrowed<'a>) -> &'a Inner { b.record }
+pub fn replace<'a>(b: &mut Borrowed<'a>, other: &'a Inner) { b.record = other; }
 
 pub struct NameTable {
     table: HashMap<Arc<str>, u32>,
@@ -154,6 +184,17 @@ fn main() {
     let wrapper = Wrapper { shared: std::sync::Arc::new(Inner { x: 42 }) };
     assert_eq!(read_direct(&wrapper), 42);
     assert_eq!(clone_inner(&wrapper).x, 42);
+    let mut local_calls = 10;
+    let first = arcviews::make_local(&mut local_calls);
+    let second = arcviews::make_local(&mut local_calls);
+    assert_eq!(local_calls, 12);
+    assert_eq!(arcviews::local_value(&first), 11);
+    assert_eq!(arcviews::local_value(&second), 12);
+    let slice = std::rc::Rc::from([String::from("città")]);
+    assert_eq!(arcviews::local_slice(&slice), ["città"]);
+    let borrowed = arcviews::Borrowed { record: &first, opaque: &0u8 };
+    assert_eq!(arcviews::field(&borrowed), 11);
+    assert_eq!(arcviews::forward(&borrowed), 11);
     let mut table = HashMap::new();
     table.insert(std::sync::Arc::<str>::from("year"), 7);
     table.insert(std::sync::Arc::<str>::from("month"), 3);
@@ -188,6 +229,11 @@ class TypedArcSliceViews(unittest.TestCase):
             self.assertIsNone(items["shared_clone"]["todo"])
             self.assertIsNone(items["read_direct"]["todo"])
             self.assertIsNone(items["clone_inner"]["todo"])
+            for name in ["make_local", "local_value", "local_slice", "field", "forward"]:
+                self.assertIsNone(items[name]["todo"], name)
+            for name in ["local_count", "local_same", "local_custom", "local_drop", "local_cell",
+                         "escape", "replace"]:
+                self.assertIsNotNone(items[name]["todo"], name)
             self.assertIsNone(items["NameTable_new"]["todo"])
             self.assertIsNone(items["lookup"]["todo"])
             self.assertEqual(items["recursive_value"]["todo"], "unavailable field Rec.next")
@@ -237,6 +283,20 @@ test "arc slice receiver literals and effects" {
     assert copied[1] == "beta"
 }
 
+test "local shared data evaluates each initializer once" {
+    let calls = 10u32
+    let first = make_local(mut calls)
+    let second = make_local(mut calls)
+    assert calls == 12u32
+    assert local_value(first) == 11u32
+    assert local_value(second) == 12u32
+    let borrowed = BorrowedView { record: move first }
+    assert field(borrowed) == 11u32
+    assert forward(borrowed) == 11u32
+    let names: Vec<str> = ["città"]
+    assert local_slice(names)[0] == "città"
+}
+
 test "transparent immutable arc struct and hash key match rust oracle" {
     let wrapper = Wrapper { shared: Inner { x: 42u32 } }
     assert read_direct(wrapper) == 42u32
@@ -263,7 +323,7 @@ test "transparent immutable arc struct and hash key match rust oracle" {
                 capture_output=True,
                 text=True,
             )
-            self.assertIn("executed=3 passed=3", tested.stdout)
+            self.assertIn("executed=4 passed=4", tested.stdout)
 
 
 if __name__ == "__main__":

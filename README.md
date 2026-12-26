@@ -83,7 +83,7 @@ Look for **`"verified_samples": 128`**. That means all four functions matched on
 
 ### Rust functions and modules
 
-**Rust → Blood translation is experimental.** On ten Rust libraries on Linux x86-64, `translate --rustc` generated 4,018 of 6,692 active function bodies (60.04%) and left 2,674 TODOs (39.96%). All ten packages passed `blood check` and 2,052 native tests. With default features, `libm` reached 1,029/1,029 active source bodies. [Coverage by library](docs/status.md#typed-library-inventory)
+**Rust → Blood translation is experimental.** On ten Rust libraries on Linux x86-64, `translate --rustc` generated 4,036 of 6,692 active function bodies (60.31%) and left 2,656 TODOs (39.69%). All ten packages passed `blood check` and 2,058 native tests. With default features, `libm` reached 1,029/1,029 active source bodies. [Coverage by library](docs/status.md#typed-library-inventory)
 
 For a Cargo workspace, add `--workspace` to link local libraries and binaries, including renamed dependencies. The generated package has a namespace per target and a separate file per Rust module. [Workspace example and coverage](docs/status.md#cargo-workspace-translation)
 

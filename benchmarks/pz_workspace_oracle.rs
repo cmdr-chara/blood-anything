@@ -718,7 +718,7 @@ fn view_record(types: &str, name: &str, inputs: &[(&str, String)]) -> String {
                 "str" => "\"\"".into(),
                 "f32" => "0.0f32".into(),
                 "f64" => "0.0f64".into(),
-                "i8" | "i16" | "i32" | "i64" | "u64" => format!("0{ty}"),
+                "i8" | "i16" | "i32" | "i64" | "u32" | "u64" => format!("0{ty}"),
                 "Authorization" => ".Server".into(),
                 "Transmission" => ".N".into(),
                 "[f32; 8]" => format!("[{}]", ["0.0f32"; 8].join(", ")),
@@ -1524,6 +1524,40 @@ test "clear registered basement maps twice" {{
     tests
 }
 
+fn visited_map(module: &str) -> String {
+    use pz_lua_api::{bind_core, bind_world, worldmap::visited};
+    let service = cell_service(module, "pub fn has_instance(");
+    let reset = module.lines()
+        .filter_map(|line| line.strip_prefix("pub fn reset"))
+        .find_map(|line| line.split_once("() needs { ").filter(|(_, rest)| rest.starts_with(service)))
+        .expect("visited reset on the same key").0;
+    let core = bind_core::shared_core();
+    let no_save = core.borrow().is_no_save();
+    core.borrow_mut().set_no_save(true);
+    bind_world::set_meta_grid(Some(pz_world::IsoMetaGrid::with_bounds(0, 0, 1, 1)));
+    visited::with_instance(|_| ()).unwrap();
+    assert!(visited::has_instance());
+    let mut tests = format!(r#"namespace ba_pz_lua_api
+layer VisitedMap: {service} {{
+    let filled: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(1)
+    fn present() -> bool {{ filled.load(.Acquire) != 0 }}
+    fn reset() {{ filled.store(0, .Release) }}
+}}
+test "reset an initialized visited map twice" {{
+    provide {{ VisitedMap }} {{
+        assert has_instance() == {}
+"#, visited::has_instance());
+    for _ in 0..2 {
+        visited::reset();
+        writeln!(tests, "        reset{reset}()").unwrap();
+        writeln!(tests, "        assert has_instance() == {}", visited::has_instance()).unwrap();
+    }
+    bind_world::set_meta_grid(None);
+    core.borrow_mut().set_no_save(no_save);
+    tests.push_str("    }\n}\n");
+    tests
+}
+
 fn player_count(module: &str) -> String {
     use pz_lua_api::bind_players::{num_players, set_num_players};
     let service = cell_service(module, "pub fn num_players(");
@@ -1701,6 +1735,79 @@ fn floor_items() -> String {
     tests
 }
 
+fn shared_animation(types: &str) -> String {
+    use pz_anim::AnimationPlayer;
+    use pz_model::SkinningData;
+
+    let mut data = SkinningData::default();
+    data.skeleton_hierarchy.push(-1);
+    data.bone_indices.insert("Spína".into(), 0);
+    let mut offset = [[0.0f32; 4]; 4];
+    for (i, row) in offset.iter_mut().enumerate() {
+        row[i] = 1.0;
+    }
+    offset[3][0] = -2.5;
+    data.bone_offset.push(offset);
+    let data = Rc::new(data);
+    let player = AnimationPlayer::new(data.clone());
+    assert!(Rc::ptr_eq(player.skinning_data(), &data));
+    let mut alternate = player.skeleton().as_ref().clone();
+    alternate.bone_offset[0].m03 = 7.25;
+    assert_ne!(player.palette(), player.palette_for(&alternate));
+
+    let matrix = |translation: &str| {
+        view_record(types, "Matrix4f", &[
+            ("m00", "1.0f32".into()), ("m11", "1.0f32".into()),
+            ("m22", "1.0f32".into()), ("m33", "1.0f32".into()),
+            ("m03", translation.into()),
+        ])
+    };
+    let snapshot = view_record(types, "AnimationPlayerView", &[
+        ("skinning", "move skin".into()),
+        ("skeleton", "move skeleton".into()),
+        ("model_transforms", format!("[{}]", matrix("0.0f32"))),
+    ]);
+    let mut tests = format!(r#"namespace ba_pz_anim
+test "shared skinning data and skeleton lookup" {{
+    let indices: Map<str, i32> = Map.new()
+    indices.insert("Spína", 0)
+    let skin = ba_pz_model.SkinningData {{
+        bind_pose: [], inverse_bind_pose: [], bone_offset: [{offset:?}],
+        skeleton_hierarchy: [-1], bone_indices: indices.clone(), animation_clips: Map.new()
+    }}
+    let skeleton = Skeleton {{
+        bones: [SkinningBone {{ name: .Some("Spína"), index: 0u64, parent: .None, children: [] }}],
+        root_bones: [0u64], bone_indices: move indices, bind_pose: [], inverse_bind_pose: [],
+        bone_offset: [{}]
+    }}
+    let player = {snapshot}
+    let mesh = player__AnimationPlayer_skinning_data(player)
+    let bones = player__AnimationPlayer_skeleton(player)
+    let alternate = bones.clone()
+    alternate.bone_offset[0].m03 = 7.25f32
+    assert mesh.skeleton_hierarchy.len() == {}u64
+    assert bones.bones.len() == {}u64
+"#, matrix("-2.5f32"), data.num_bones(), player.skeleton().num_bones());
+    for name in ["Spína", "spína", "", "absent"] {
+        writeln!(tests, "    assert player__AnimationPlayer_skinning_bone_index(player, {name:?}, -23) == {}",
+            player.skinning_bone_index(name, -23)).unwrap();
+    }
+    for (name, expression, values) in [
+        ("palette", "player__AnimationPlayer_palette(player)", player.palette()),
+        ("other", "player__AnimationPlayer_palette_for(player, alternate)", player.palette_for(&alternate)),
+    ] {
+        writeln!(tests, "    let {name} = {expression}").unwrap();
+        writeln!(tests, "    assert {name}.len() == {}u64", values.len()).unwrap();
+        for (i, row) in values[0].iter().enumerate() {
+            for (j, v) in row.iter().enumerate() {
+                writeln!(tests, "    assert {name}[0][{i}][{j}].to_bits() == {}u32", v.to_bits()).unwrap();
+            }
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn shared_skeleton() -> String {
     use pz_bullet::bt::linear_math::Transform;
     use pz_bullet::pz::ragdoll_skeleton::{Skeleton, SkeletonPose};
@@ -1813,6 +1920,8 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("pool_test.blood"), pool_reads())?;
     std::fs::write(output.join("rigid_test.blood"), rigid_body())?;
     std::fs::write(output.join("math_test.blood"), native_math())?;
+    let animation = std::fs::read_to_string(output.join("pz_anim/mod.blood"))?;
+    std::fs::write(output.join("animation_test.blood"), shared_animation(&animation))?;
     std::fs::write(output.join("skeleton_test.blood"), shared_skeleton())?;
     let (vm, api) = runtime_errors();
     std::fs::write(output.join("vm_errors_test.blood"), vm)?;
@@ -1827,6 +1936,8 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("player_count_test.blood"), player_count(&players))?;
     let maps = std::fs::read_to_string(output.join("pz_lua_api/bind_basements/mod.blood"))?;
     std::fs::write(output.join("registry_test.blood"), basement_registry(&maps))?;
+    let visited = std::fs::read_to_string(output.join("pz_lua_api/worldmap/visited/mod.blood"))?;
+    std::fs::write(output.join("visited_test.blood"), visited_map(&visited))?;
     std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
     std::fs::write(output.join("constructors_test.blood"), value_constructors())?;
     std::fs::write(output.join("square_test.blood"), square_value())?;

@@ -25,6 +25,19 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo 'impl MemTable {'
   sed -n '31,33p;49,51p' "$src/Rust/src/math/bell_numbers.rs"
   echo '}'
+  echo 'use std::rc::Rc;'
+  echo '#[derive(Debug)]'
+  sed -n '/^struct CustomFiniteField {/,/^fn is_residue(/{ /^fn is_residue(/!p; }' "$src/Rust/src/math/quadratic_residue.rs"
+  echo 'pub mod original_merge {'
+  sed -n '/^fn merge</,/^}/p' "$src/Rust/src/sorting/merge_sort.rs" | sed 's/^fn /pub fn /'
+  echo '}'
+  echo 'pub mod original_tim {'
+  sed -n '/^fn merge</,/^}/p' "$src/Rust/src/sorting/tim_sort.rs" | sed 's/^fn /pub fn /'
+  echo '}'
+  echo 'pub mod original_naive {'
+  echo 'use std::fmt::Debug;'
+  sed -n '/^fn permute_recurse</,/^}/p' "$src/Rust/src/general/permutations/naive.rs" | sed 's/^fn /pub fn /'
+  echo '}'
 } > "$probe/src/external_rust.rs"
 {
   echo 'pub mod resize_original {'

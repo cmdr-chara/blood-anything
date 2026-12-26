@@ -2359,7 +2359,10 @@ fn mutable_owned_accumulator_results() {
 }
 
 fn generic_slice_clones() {
-    use the_algorithms_rust::{general::heap_permute, sorting::gnome_sort};
+    use the_algorithms_rust::{
+        general::{heap_permute, permute, steinhaus_johnson_trotter_permute},
+        sorting::gnome_sort,
+    };
 
     #[derive(Debug)]
     struct Stamp(i32);
@@ -2376,19 +2379,40 @@ fn generic_slice_clones() {
         let n = input.len();
         let sorted = gnome_sort(input);
         let stamps: Vec<_> = input.iter().copied().map(Stamp).collect();
-        let permutations = heap_permute(&stamps);
         let values = input.iter().map(|x| format!("CloneStamp {{ n: {x} }}")).collect::<Vec<_>>();
         println!("test \"generic slice clones {case}\" {{");
         println!("    let numbers: Vec<i32> = {input:?}");
         println!("    let sorted = gnome_sort<i32>(numbers)");
         println!("    assert sorted.len() == {n}u64");
         println!("    let source: Vec<CloneStamp> = [{}]", values.join(", "));
-        println!("    let rows = heap_permute<CloneStamp>(source)");
-        println!("    assert rows.len() == {}u64", permutations.len());
-        for (i, row) in permutations.iter().enumerate() {
-            println!("    assert rows[{i}].len() == {n}u64");
-            for (j, item) in row.iter().enumerate() {
-                println!("    assert rows[{i}][{j}].n == {}", item.0);
+        let mut direct = Vec::new();
+        if n != 0 {
+            let mut items: Vec<_> = input.iter().copied().map(Stamp).collect();
+            typed_external::original_naive::permute_recurse(&mut items, n, &mut direct);
+            println!("    let items = source.clone()");
+            println!("    let direct: Vec<Vec<CloneStamp>> = []");
+            println!("    permute_recurse<CloneStamp>(mut items, {n}, mut direct)");
+            for (i, item) in items.iter().enumerate() {
+                println!("    assert items[{i}].n == {}", item.0);
+            }
+        }
+        for (label, function, rows) in [
+            ("heap", "heap_permute", heap_permute(&stamps)),
+            ("naive", "permute_2", permute(&stamps)),
+            ("sjt", "steinhaus_johnson_trotter_permute", steinhaus_johnson_trotter_permute(&stamps)),
+            ("direct", "", direct),
+        ] {
+            if !function.is_empty() {
+                println!("    let {label} = {function}<CloneStamp>(source)");
+            } else if n == 0 {
+                continue;
+            }
+            println!("    assert {label}.len() == {}u64", rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                println!("    assert {label}[{i}].len() == {n}u64");
+                for (j, item) in row.iter().enumerate() {
+                    println!("    assert {label}[{i}][{j}].n == {}", item.0);
+                }
             }
         }
         for (i, item) in sorted.iter().enumerate() {
@@ -2397,6 +2421,43 @@ fn generic_slice_clones() {
         }
         println!("}}");
     }
+}
+
+fn generic_merge_sorts() {
+    use the_algorithms_rust::sorting::{bottom_up_merge_sort, tim_sort, top_down_merge_sort};
+    let long = (0..73).map(|i| (i * 17) % 29 - 8).collect();
+    for (case, input) in [vec![], vec![4], vec![2, 2, 5, -3, 1, 2], long].iter().enumerate() {
+        println!("test \"owned copies of mutable subranges {case}\" {{");
+        for (label, sort) in [
+            ("tim_sort", tim_sort::<i32> as fn(&mut [i32])),
+            ("top_down_merge_sort", top_down_merge_sort::<i32>),
+            ("bottom_up_merge_sort", bottom_up_merge_sort::<i32>),
+        ] {
+            let mut expected = input.clone();
+            sort(&mut expected);
+            println!("    let {label}_data: Vec<i32> = {input:?}");
+            println!("    {label}<i32>(mut {label}_data)");
+            for (i, value) in expected.iter().enumerate() {
+                println!("    assert {label}_data[{i}] == {value}");
+            }
+        }
+        println!("}}");
+    }
+    let values = [0, 2, 4, -2, 2, 7];
+    let mut merged = values;
+    let mut window = values;
+    typed_external::original_merge::merge(&mut merged, 3);
+    typed_external::original_tim::merge(&mut window, 1, 2, 4);
+    println!("test \"merge helpers preserve outside values\" {{");
+    println!("    let merged: Vec<i32> = {values:?}");
+    println!("    let window: Vec<i32> = {values:?}");
+    println!("    merge_2<i32>(mut merged, 3)");
+    println!("    merge_3<i32>(mut window, 1, 2, 4)");
+    for (i, value) in merged.iter().enumerate() {
+        println!("    assert merged[{i}] == {value}");
+        println!("    assert window[{i}] == {}", window[i]);
+    }
+    println!("}}");
 }
 
 fn integer_formats_and_powers() {
@@ -2436,6 +2497,7 @@ fn integer_formats_and_powers() {
 fn algorithms() {
     integer_formats_and_powers();
     generic_slice_clones();
+    generic_merge_sorts();
     println!("test \"local tuple step\" {{");
     for x in (-16..=16).filter(|&x| x != 0) {
         println!(
@@ -5798,7 +5860,7 @@ fn regex_capture_accessors() {
     }
     fn group_info(len: usize) -> String {
         format!(
-            "Ext_regex_automata__util__captures__GroupInfo {{ field0: Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: ([(Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }}, Ext_regex_automata__util__primitives__SmallIndex {{ field0: {}u32 }})]).to_vec(), name_to_index: [], index_to_name: [], memory_extra: 0u64 }} }}",
+            "Ext_regex_automata__util__captures__GroupInfo {{ field0: Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: ([(Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }}, Ext_regex_automata__util__primitives__SmallIndex {{ field0: {}u32 }})]).to_vec(), name_to_index: ([baRegexCaptureNameMap()]).to_vec(), index_to_name: ([([Option<str>.None, Option<str>.Some(\"year\"), Option<str>.Some(\"month\"), Option<str>.None]).to_vec()]).to_vec(), memory_extra: 0u64 }} }}",
             len * 2
         )
     }
@@ -5822,8 +5884,14 @@ fn regex_capture_accessors() {
             format!("Option<(u64, u64)>.Some(({start}u64, {end}u64))")
         })
     }
+    println!("pub fn baRegexCaptureNameMap() -> Map<str, Ext_regex_automata__util__primitives__SmallIndex> {{");
+    println!("    let m: Map<str, Ext_regex_automata__util__primitives__SmallIndex> = Map.new()");
+    println!("    m.insert(\"year\", Ext_regex_automata__util__primitives__SmallIndex {{ field0: 1u32 }})");
+    println!("    m.insert(\"month\", Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }})");
+    println!("    m");
+    println!("}}");
     macro_rules! emit_accessors {
-        ($caps:expr, $haystack:expr, $kind:literal, $captures:literal, $locations:literal, $case:expr, $bytes:literal) => {{
+        ($caps:expr, $haystack:expr, $kind:literal, $captures:literal, $locations:literal, $case:expr, $bytes:literal, $validate_index:expr) => {{
             let caps = $caps;
             let len = caps.len();
             assert_eq!(len, 4);
@@ -5833,6 +5901,11 @@ fn regex_capture_accessors() {
             assert_eq!(caps.get(0).map(|m| (m.start(), m.end())), spans[0]);
             assert_eq!(caps.get(len), None);
             assert_eq!(caps.get(usize::MAX), None);
+            assert_eq!(caps.name("year").map(|m| (m.start(), m.end())), spans[1]);
+            assert_eq!(caps.name("month").map(|m| (m.start(), m.end())), spans[2]);
+            assert_eq!(caps.name("missing"), None);
+            let validate_index: fn(&_, &str) = $validate_index;
+            validate_index(&caps, &$haystack[spans[1].unwrap().0..spans[1].unwrap().1]);
             let state = capture_state(len, &spans);
             let prefix = concat!("regex__", $kind, "__Captures__h__");
             println!("test \"regex capture accessors {} {}\" {{", $kind, $case);
@@ -5873,6 +5946,32 @@ fn regex_capture_accessors() {
                 concat!("regex__", $kind, "__"),
                 spans[0].expect("whole match").1,
             );
+            for (name, index) in [("year", 1usize), ("month", 2usize)] {
+                println!(
+                    "    {}",
+                    render_match_assert(
+                        &format!("{}name(state, {name:?})", prefix),
+                        spans[index],
+                        &format!("{}Match__h__start", concat!("regex__", $kind, "__")),
+                        &format!("{}Match__h__end", concat!("regex__", $kind, "__")),
+                    )
+                );
+            }
+            println!(
+                "    assert match {}name(state, \"missing\") {{ .Some(_) => false, .None => true }}",
+                prefix
+            );
+            let year = spans[1].expect("year capture");
+            let year_text = &$haystack[year.0..year.1];
+            if $bytes {
+                println!("    let indexed_year = {{ let x: [u8] = {year_text:?}; x }}");
+            } else {
+                println!("    let indexed_year = {year_text:?}");
+            }
+            println!(
+                "    assert {}index_2(state, \"year\") == indexed_year",
+                prefix
+            );
             println!("    let locs = {} {{ field0: raw }}", $locations);
             println!("    assert regex__{}__CaptureLocations_len(locs) == {}u64", $kind, len);
             for (index, expected) in spans.iter().copied().enumerate() {
@@ -5908,7 +6007,8 @@ fn regex_capture_accessors() {
         "Captures_2",
         "CaptureLocations_2",
         0,
-        false
+        false,
+        |caps: &regex::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected)
     );
     let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
     emit_accessors!(
@@ -5918,7 +6018,8 @@ fn regex_capture_accessors() {
         "Captures",
         "CaptureLocations",
         1,
-        true
+        true,
+        |caps: &regex::bytes::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected.as_bytes())
     );
 
     let absent = "2024-03";
@@ -5931,7 +6032,8 @@ fn regex_capture_accessors() {
         "Captures_2",
         "CaptureLocations_2",
         2,
-        false
+        false,
+        |caps: &regex::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected)
     );
     let bytes_absent = bytes_re.captures(absent.as_bytes()).unwrap();
     assert_eq!(bytes_absent.get(3), None);
@@ -5942,7 +6044,8 @@ fn regex_capture_accessors() {
         "Captures",
         "CaptureLocations",
         3,
-        true
+        true,
+        |caps: &regex::bytes::Captures<'_>, expected: &str| assert_eq!(&caps["year"], expected.as_bytes())
     );
 }
 
@@ -6010,6 +6113,13 @@ fn regex_subcapture_iterator_state() {
             let mut oracle = caps.iter();
             assert_eq!(oracle.size_hint(), (len, Some(len)));
             assert_eq!(oracle.count(), len);
+            let mut oracle_next = caps.iter();
+            let mut observed = Vec::new();
+            while let Some(group) = oracle_next.next() {
+                observed.push(group.map(|m| (m.start(), m.end())));
+            }
+            assert_eq!(observed.len(), len);
+            assert_eq!(oracle_next.next(), None);
             let raw = capture_state(len, &spans);
             let iter = iterator_state(len);
             let sub_prefix = concat!("regex__", $kind, "__SubCaptureMatches__c___h__");
@@ -6036,6 +6146,25 @@ fn regex_subcapture_iterator_state() {
                 sub_prefix, len, len
             );
             println!("    assert {}count(move made) == {}u64", sub_prefix, len);
+            println!("    let advancing = {} {{ haystack: {}, it: {} }}", $subcaptures, if $bytes { "input".to_owned() } else { format!("{:?}", $haystack) }, iter);
+            let match_type = if $bytes { "Match" } else { "Match_2" };
+            let method_prefix = concat!("regex__", $kind, "__Match__h__");
+            for item in observed.iter() {
+                let inner = match item {
+                    Some((start, end)) => format!(
+                        "match inner {{ .Some(m) => {method_prefix}start(m) == {start}u64 && {method_prefix}end(m) == {end}u64, .None => false }}"
+                    ),
+                    None => "match inner { .Some(_) => false, .None => true }".to_owned(),
+                };
+                println!(
+                    "    assert match {}next(mut advancing) {{ .Some(inner) => {inner}, .None => false }}",
+                    sub_prefix
+                );
+            }
+            println!(
+                "    assert match {}next(mut advancing) {{ .Some(_) => false, .None => true }}",
+                sub_prefix
+            );
             println!("}}");
         }};
     }

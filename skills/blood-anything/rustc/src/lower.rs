@@ -8502,7 +8502,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 .ty_adt_def()
                 .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
             && !crate::types::cow_byte_slice(self.tcx, ty.peel_refs())
-            && !self.program.types.shared_arc_slice(ty.peel_refs())
+            && !self.program.types.shared_handle_slice(ty.peel_refs())
             && !self.boxed_vec_join_receiver(e)
         {
             return Err("overloaded slice dereference".into());

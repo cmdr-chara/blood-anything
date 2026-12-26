@@ -982,15 +982,22 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id) {
                     let input = self.check.expr_ty(receiver).peel_refs();
                     let output = self.check.expr_ty(expr);
-                    if !method.is_local()
+                    let sequence_element = match input.kind() {
+                        ty::Slice(element) => Some(*element),
+                        ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
+                            Some(args.type_at(0))
+                        }
+                        _ => None,
+                    };
+                    let copy_method = !method.is_local()
                         && self.tcx.crate_name(method.krate).as_str() == "alloc"
-                        && matches!(self.tcx.item_name(method).as_str(), "to_vec" | "to_owned")
-                        && let ty::Slice(element) = input.kind()
+                        && matches!(self.tcx.item_name(method).as_str(), "to_vec" | "to_owned");
+                    let clone_method = self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                        self.tcx.is_lang_item(tr, crate::LangItem::Clone)
+                    }) && self.tcx.item_name(method).as_str() == "clone";
+                    if (copy_method || clone_method)
+                        && let Some(element) = sequence_element
                         && let ty::Param(param) = element.kind()
-                        && !self.tcx.type_is_copy_modulo_regions(
-                            ty::TypingEnv::post_analysis(self.tcx, self.owner),
-                            *element,
-                        )
                         && output.ty_adt_def().is_some_and(|d| {
                             self.tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did())
                         })

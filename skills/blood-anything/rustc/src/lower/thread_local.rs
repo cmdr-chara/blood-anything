@@ -47,6 +47,15 @@ fn scalar(ty: Ty<'_>) -> bool {
     ty.is_bool() || ty.is_char() || (ty.is_integral() && !wide_int(ty))
 }
 
+enum GuardOp {
+    Clear,
+    Len,
+    Empty,
+    Reset,
+    Some,
+    None,
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
     // Constant folding requires the eager expansion. For service calls the
     // provider accesses the real key, including any lazy initialization.
@@ -86,24 +95,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if tcx.item_name(method).as_str() == "with"
             && let [callback] = operands
-            && let Some(operation) = self.collection_operation(args.type_at(0), callback)
+            && let Some(operation) = self.guard_operation(args.type_at(0), callback)
         {
             // One provider per LocalKey. Keep the guard alive across the
-            // collection operation, including any reentrant element drops.
-            let service = format!("BaThreadCollection{}", key.index.as_u32());
+            // operation, including drops that can re-enter the key.
+            let (kind, methods) = match operation {
+                GuardOp::Clear | GuardOp::Len | GuardOp::Empty =>
+                    ("Collection", "fn len() -> u64;\n    fn clear();"),
+                GuardOp::Reset | GuardOp::Some | GuardOp::None =>
+                    ("Option", "fn present() -> bool;\n    fn reset();"),
+            };
+            let service = format!("BaThread{kind}{}", key.index.as_u32());
             if self.unique_local(service.clone()) != service {
                 return Err("thread-local service name collision".into());
             }
             self.program.types.witness_declarations.borrow_mut()
                 .entry(service.clone())
                 .or_insert_with(|| format!(
-                    "pub service {service} {{\n    fn len() -> u64;\n    fn clear();\n}}"
+                    "pub service {service} {{\n    {methods}\n}}"
                 ));
             self.effects.needs.insert(service.clone());
             return Ok(Some(match operation {
-                "clear" => format!("{service}.clear()"),
-                "len" => format!("{service}.len()"),
-                _ => format!("({service}.len() == 0u64)"),
+                GuardOp::Clear => format!("{service}.clear()"),
+                GuardOp::Len => format!("{service}.len()"),
+                GuardOp::Empty => format!("({service}.len() == 0u64)"),
+                GuardOp::Reset => format!("{service}.reset()"),
+                GuardOp::Some => format!("{service}.present()"),
+                GuardOp::None => format!("(!{service}.present())"),
             }));
         }
         if tcx.item_name(method).as_str() == "with"
@@ -263,19 +281,20 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Only accept the inherent standard operations on the exact RefCell
     // payload. A wrapper's Deref or a trait of the same name can run code.
-    fn collection_operation(
+    fn guard_operation(
         &self,
         cell: Ty<'tcx>,
         callback: &'tcx Expr<'tcx>,
-    ) -> Option<&'static str> {
+    ) -> Option<GuardOp> {
         let tcx = self.tcx;
         let ty::Adt(def, params) = *cell.kind() else { return None };
         if !tcx.is_diagnostic_item(sym::RefCell, def.did()) {
             return None;
         }
-        let collection = params.type_at(0).ty_adt_def()?;
-        if ![sym::Vec, sym::HashMap, sym::HashSet, sym::BTreeMap]
-            .iter().any(|&item| tcx.is_diagnostic_item(item, collection.did()))
+        let payload = params.type_at(0).ty_adt_def()?;
+        let optional = tcx.is_lang_item(payload.did(), crate::LangItem::Option);
+        if !optional && ![sym::Vec, sym::HashMap, sym::HashSet, sym::BTreeMap]
+            .iter().any(|&item| tcx.is_diagnostic_item(item, payload.did()))
         {
             return None;
         }
@@ -285,7 +304,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         let PatKind::Binding(hir::BindingMode::NONE, handle, _, None) = param.pat.kind else {
             return None;
         };
-        let E::MethodCall(_, guard, [], _) = body.value.kind else { return None };
+        let guard = match body.value.kind {
+            E::MethodCall(_, guard, [], _) => guard,
+            E::Assign(place, value, _) if optional
+                && let E::Unary(UnOp::Deref, guard) = place.kind
+                && let E::Path(ref path) = value.kind
+                && let Res::Def(DefKind::Ctor(..), id) = self.check.qpath_res(path, value.hir_id)
+                && tcx.is_lang_item(tcx.parent(id), crate::LangItem::OptionNone) => guard,
+            _ => return None,
+        };
         let E::MethodCall(_, receiver, [], _) = guard.kind else { return None };
         let E::Path(ref path) = receiver.kind else { return None };
         if self.check.qpath_res(path, receiver.hir_id) != Res::Local(handle) {
@@ -298,13 +325,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && tcx.type_of(owner).skip_binder().ty_adt_def()? == expected)
                 .then(|| tcx.item_name(method))
         };
-        match (
-            inherent(guard, def)?.as_str(),
-            inherent(body.value, collection)?.as_str(),
-        ) {
-            ("borrow_mut", "clear") => Some("clear"),
-            ("borrow", "len") => Some("len"),
-            ("borrow", "is_empty") => Some("is_empty"),
+        let access = inherent(guard, def)?;
+        if matches!(body.value.kind, E::Assign(..)) {
+            return (access.as_str() == "borrow_mut").then_some(GuardOp::Reset);
+        }
+        let method = inherent(body.value, payload)?;
+        match (access.as_str(), method.as_str(), optional) {
+            ("borrow_mut", "clear", false) => Some(GuardOp::Clear),
+            ("borrow", "len", false) => Some(GuardOp::Len),
+            ("borrow", "is_empty", false) => Some(GuardOp::Empty),
+            ("borrow", "is_some", true) => Some(GuardOp::Some),
+            ("borrow", "is_none", true) => Some(GuardOp::None),
             _ => None,
         }
     }

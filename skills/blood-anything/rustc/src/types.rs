@@ -1222,8 +1222,8 @@ impl<'tcx> Types<'tcx> {
             ty::Adt(def, args) if def.is_box() && self.global_allocator(args) => {
                 self.cloneable_data_at(args.type_at(0), depth + 1, visiting, shared_cycle)
             }
-            ty::Adt(_, _) if self.shared_arc_slice(ty) => true,
-            ty::Adt(_, _) if self.shared_arc_data_at(ty, depth, visiting, shared_cycle) => true,
+            ty::Adt(_, _) if self.shared_handle_slice(ty) => true,
+            ty::Adt(_, _) if self.shared_handle_data_at(ty, depth, visiting, shared_cycle) => true,
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
@@ -1705,6 +1705,7 @@ impl<'tcx> Types<'tcx> {
                     .collect::<Result<Vec<_>, _>>()?;
                 Ok(format!("({})", fields.join(", ")))
             }
+            ty::Adt(..) if self.shared_text(ty) => Ok("str".into()),
             ty::Adt(def, args)
                 if tcx.is_diagnostic_item(sym::Vec, def.did())
                     || tcx.is_lang_item(def.did(), crate::LangItem::Option) =>
@@ -2063,11 +2064,11 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
                 }
-                if let Some(element) = self.shared_arc_slice_element(ty) {
+                if let Some(element) = self.shared_handle_slice_element(ty) {
                     return Ok(format!("Vec<{}>", self.blood(element)?));
                 }
-                if self.shared_arc_data(ty) {
-                    let target = self.shared_arc_target(ty).expect("checked Arc data");
+                if self.shared_handle_data(ty) {
+                    let target = self.shared_handle_target(ty).expect("checked shared handle");
                     return self.blood(target);
                 }
                 // Shared text is immutable, so a copy is indistinguishable
@@ -2297,16 +2298,18 @@ impl<'tcx> Types<'tcx> {
             })
     }
 
-    pub fn shared_arc_target(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    pub fn shared_handle_target(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let ty::Adt(def, args) = ty.kind() else {
             return None;
         };
-        (self.tcx.is_diagnostic_item(sym::Arc, def.did()) && self.global_allocator(args))
+        ((self.tcx.is_diagnostic_item(sym::Arc, def.did())
+            || self.tcx.is_diagnostic_item(sym::Rc, def.did()))
+            && self.global_allocator(args))
             .then(|| args.type_at(0))
     }
 
-    pub fn shared_arc_slice_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
-        let ty::Slice(element) = *self.shared_arc_target(ty)?.kind() else {
+    pub fn shared_handle_slice_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Slice(element) = *self.shared_handle_target(ty)?.kind() else {
             return None;
         };
         // Do not recurse into cloneable_data here. A node can itself contain
@@ -2348,7 +2351,7 @@ impl<'tcx> Types<'tcx> {
                     || self.hash_map(value)
                     || self.hash_set(value)
                     || self.tree_map(value)
-                    || self.shared_arc_target(value).is_some();
+                    || self.shared_handle_target(value).is_some();
                 if library_container {
                     let result = args
                         .types()
@@ -2399,22 +2402,22 @@ impl<'tcx> Types<'tcx> {
         ty.is_freeze(self.tcx, env)
     }
 
-    // An Arc slice of immutable cloneable data has the same observable value
+    // An Rc or Arc slice of immutable cloneable data has the same observable value
     // as a Blood vector when only shared reads cross the representation. The
     // strong count and allocation are not observable in the supported subset;
     // Freeze still rejects Cell/RefCell/atomics inside the element.
-    pub fn shared_arc_slice(&self, ty: Ty<'tcx>) -> bool {
-        self.shared_arc_slice_element(ty).is_some()
+    pub fn shared_handle_slice(&self, ty: Ty<'tcx>) -> bool {
+        self.shared_handle_slice_element(ty).is_some()
     }
 
-    fn shared_arc_data_at(
+    fn shared_handle_data_at(
         &self,
         ty: Ty<'tcx>,
         depth: u32,
         visiting: &mut Vec<Ty<'tcx>>,
         shared_cycle: &mut bool,
     ) -> bool {
-        let Some(target) = self.shared_arc_target(ty) else {
+        let Some(target) = self.shared_handle_target(ty) else {
             return false;
         };
         // Only erase a record handle. Scalar handles can themselves be
@@ -2422,7 +2425,7 @@ impl<'tcx> Types<'tcx> {
         if !target.ty_adt_def().is_some_and(|def| def.is_struct()) {
             return false;
         }
-        // Erasing the Arc indirection must not make a finite shared recursive
+        // Erasing the shared indirection must not make a finite shared recursive
         // type into an infinite value type.
         if visiting.contains(&target) {
             return false;
@@ -2435,8 +2438,8 @@ impl<'tcx> Types<'tcx> {
     // Shared ownership of immutable destructor-free data is transparent for
     // the value operations this representation admits. Identity and strong
     // counts remain unsupported, so deep cloning cannot be observed.
-    pub fn shared_arc_data(&self, ty: Ty<'tcx>) -> bool {
-        self.shared_arc_data_at(ty, 0, &mut Vec::new(), &mut false)
+    pub fn shared_handle_data(&self, ty: Ty<'tcx>) -> bool {
+        self.shared_handle_data_at(ty, 0, &mut Vec::new(), &mut false)
     }
 
     pub fn shared_text(&self, ty: Ty<'tcx>) -> bool {
@@ -2541,7 +2544,7 @@ impl<'tcx> Types<'tcx> {
 
     // Blood hashes these types with the same equality as Rust. Nominal keys
     // need Blood trait impls and may define their own equality in Rust.
-    fn hash_key(&self, ty: Ty<'tcx>) -> bool {
+    pub fn hash_key(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Str => true,
             ty::Ref(_, inner, hir::Mutability::Not) => self.hash_key(*inner),

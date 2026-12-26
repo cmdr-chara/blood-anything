@@ -146,15 +146,19 @@ impl<'tcx> Types<'tcx> {
                 *id,
                 unique(format!("{}View", name.trim_start_matches("r#"))),
             );
-            // A complete type may contain an opaque RefCell. Its existing
-            // representation is still needed outside this optional field.
+            // A complete type may contain an opaque RefCell. A projection
+            // through Option or a shared loan can use just its inert fields.
             for field in def.all_fields() {
                 let ty = self
                     .tcx
                     .type_of(field.did)
                     .instantiate_identity()
                     .skip_normalization();
-                if let Some(payload) = self.option_payload(ty)
+                let candidate = match *ty.kind() {
+                    ty::Ref(_, inner, hir::Mutability::Not) => Some(inner),
+                    _ => self.option_payload(ty),
+                };
+                if let Some(payload) = candidate
                     && let ty::Adt(inner, args) = *payload.kind()
                     && inner.did().is_local()
                     && inner.is_struct()
@@ -242,7 +246,7 @@ impl<'tcx> Types<'tcx> {
                 self.prepare_view(child, pending, requested);
             }
             let nested = nested.filter(|child| {
-                if optional.is_some() {
+                if optional.is_some() || ty.is_ref() {
                     self.views.get(child).is_some_and(|v| !v.fields.is_empty())
                 } else {
                     self.views.contains_key(child) && !self.names.contains_key(child)
@@ -257,6 +261,9 @@ impl<'tcx> Types<'tcx> {
                         name
                     }
                 })
+            } else if self.shared_record_field(ty, env) {
+                partial = true;
+                self.blood(projected).ok()
             } else if self.view_field(ty, env) {
                 self.blood(ty).ok()
             } else {
@@ -428,6 +435,19 @@ impl<'tcx> Types<'tcx> {
             .flatten()?;
         let payload = self.option_payload(check.expr_ty(field))?;
         (payload.ty_adt_def()?.did() == child).then_some(field)
+    }
+
+    // If the entire referent becomes representable, an outer partial
+    // view can still project its fields. The host keeps the shared loan
+    // while Blood reads a frozen record, without exposing the pointer.
+    fn shared_record_field(&self, ty: Ty<'tcx>, env: ty::TypingEnv<'tcx>) -> bool {
+        let ty::Ref(_, record, hir::Mutability::Not) = *ty.kind() else {
+            return false;
+        };
+        record.ty_adt_def().is_some_and(|def| def.is_struct() && self.names.contains_key(&def.did()))
+            && !record.has_non_region_param()
+            && self.view_field(record, env)
+            && self.snapshot_cloneable_data(record)
     }
 
     fn view_field(&self, ty: Ty<'tcx>, env: ty::TypingEnv<'tcx>) -> bool {
@@ -968,9 +988,19 @@ impl<'tcx> Types<'tcx> {
         ty: Ty<'tcx>,
         view_tail: Option<hir::HirId>,
     ) -> Code {
-        let ty::Ref(_, inner, _) = *ty.kind() else {
+        let ty::Ref(_, inner, mutability) = *ty.kind() else {
+            if self.rc_target(ty).is_some()
+                && !(self.shared_handle_data(ty) && moves_into_record(body, index))
+            {
+                // Only a direct move into the result preserves the caller's
+                // strong reference without requiring a decrement here.
+                return Err("owned Rc input".into());
+            }
             return self.signature_type(ty);
         };
+        if mutability == hir::Mutability::Mut && self.shared_handle_target(inner).is_some() {
+            return Err("mutable shared handle".into());
+        }
         if let ty::Ref(_, _, hir::Mutability::Not) = *ty.kind()
             && let Some(def) = inner.ty_adt_def()
             && let Some(name) = self.enum_views.get(&def.did())
@@ -1121,6 +1151,16 @@ fn independent_loan(inputs: &[Ty<'_>], index: usize) -> bool {
         && inputs.iter().enumerate().all(|(i, input)| {
             i == index || !input.walk().any(|arg| arg.as_region() == Some(region))
         })
+}
+
+fn moves_into_record(body: &hir::Body<'_>, index: usize) -> bool {
+    let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = body.params[index].pat.kind else {
+        return false;
+    };
+    let E::Block(block, _) = body.value.kind else { return false };
+    let Some(expr) = block.expr else { return false };
+    let E::Struct(_, fields, hir::StructTailExpr::None) = expr.kind else { return false };
+    block.stmts.is_empty() && fields.iter().any(|field| local_path(field.expr, binding))
 }
 
 fn getter_tail<'tcx>(body: &'tcx hir::Body<'tcx>) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>)> {
@@ -1312,6 +1352,22 @@ impl<'tcx> Uses<'_, 'tcx> {
                         continue;
                     }
                     let Some(nested) = nested else {
+                        if self.types.shared_record_field(ty, self.env) {
+                            let Some((_, hir::Node::Expr(next))) = parents.next() else {
+                                break;
+                            };
+                            let direct = matches!(next.kind, E::Field(base, _) if base.hir_id == parent.hir_id)
+                                && check.expr_ty_adjusted(parent) == ty.peel_refs();
+                            let forwarded = matches!(check.expr_ty_adjusted(parent).kind(),
+                                ty::Ref(_, inner, hir::Mutability::Not) if *inner == ty.peel_refs())
+                                && self.borrowed_input(next, parent.hir_id) == ty.peel_refs().ty_adt_def().map(|d| d.did());
+                            if !direct && !forwarded {
+                                return Err(format!("whole use of shared record {field}"));
+                            }
+                            self.check_adjustments(parent)?;
+                            self.shared_projection = true;
+                            return Ok(());
+                        }
                         // A generic field can hide a destructor or interior
                         // mutability at its point of use.
                         if !self.types.view_field(ty, self.env) {

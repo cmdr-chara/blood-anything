@@ -4319,6 +4319,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.item_name(id).as_str() == "new"
             && let ty::Adt(def, _) = self.check.expr_ty(e).kind()
         {
+            if let [arg] = args
+                && matches!(fun.kind, E::Path(_))
+                && tcx.trait_of_assoc(id).is_none()
+                && let Some(owner) = tcx.impl_of_assoc(id)
+                && tcx.type_of(owner).skip_binder().ty_adt_def() == Some(*def)
+                && self.program.types.shared_handle_data(self.check.expr_ty(e))
+            {
+                // The handle itself is erased only for inert data. Move the
+                // argument exactly once into the shared snapshot.
+                return self.value(arg);
+            }
             if def.is_box()
                 && tcx.crate_name(id.krate).as_str() == "alloc"
                 && let [arg] = args
@@ -7749,6 +7760,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    fn clone_sequence_elements(&mut self, receiver: &'tcx Expr<'tcx>, element: Ty<'tcx>) -> Code {
+        let input = self.join_parts(receiver, element)?;
+        let item = self.ty(element)?;
+        let source = self.unique_local("baCloneSlice".into());
+        let target = self.unique_local("baCloneItems".into());
+        let index = self.unique_local("baCloneAt".into());
+        // Clone can change the value. Read the receiver once and
+        // invoke the type's operation once per element in order.
+        let witness = self.clone_witness().ok_or("sequence Clone witness")?;
+        Ok(block(&[
+            format!("let {source}: [{item}] = {input}"),
+            format!("let {target}: Vec<{item}> = []"),
+            format!("for {index} in 0u64..{source}.len() {{ {target}.push({witness}.clone_op({source}[{index}])) }}"),
+            target,
+        ]))
+    }
+
     fn method_inner(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -8556,6 +8584,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             && self.check.expr_ty(receiver).peel_refs() == ty
         {
             let env = ty::TypingEnv::post_analysis(tcx, self.id);
+            if let ty::Adt(def, params) = ty.kind()
+                && tcx.is_diagnostic_item(sym::Vec, def.did())
+                && self.program.types.global_allocator(params)
+                && matches!(params.type_at(0).kind(), ty::Param(_))
+                && self.check.expr_ty(e) == ty
+            {
+                return self.clone_sequence_elements(receiver, params.type_at(0));
+            }
             let instance = ty::Instance::try_resolve(tcx, env, id, tcx.mk_args(&[ty.into()]))
                 .ok()
                 .flatten();
@@ -9078,9 +9114,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "unwrap_or"
             && self.is_option_method(id)
             && let [fallback] = args
-            && crate::types::shared_str(self.check.expr_ty(e))
+            && (crate::types::shared_str(self.check.expr_ty(e))
+                || matches!(self.check.expr_ty(e).kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                    if self.program.types.shared_handle_target(self.check.expr_ty(fallback).peel_refs()) == Some(*inner)
+                        && self.program.types.shared_handle_data(self.check.expr_ty(fallback).peel_refs())))
         {
-            // Rust copies Option<&str>, whereas Blood consumes Option<str>.
+            // Rust copies the shared borrow. Blood consumes the option
+            // and the eagerly evaluated default, both stored as snapshots.
             let source = self.expr(receiver)?;
             let default = self.expr(fallback)?;
             return Ok(format!("({source}).clone().unwrap_or(({default}).clone())"));
@@ -9612,49 +9652,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             if element.has_non_region_param() {
                 if let ty::Param(_) = element.kind()
-                    && ty.is_slice()
-                    && !tcx.type_is_copy_modulo_regions(
-                        ty::TypingEnv::post_analysis(tcx, self.id),
-                        element,
-                    )
+                    && (ty.is_slice() || is(sym::Vec))
                 {
-                    let input = self.expr(receiver)?;
-                    let item = self.ty(element)?;
-                    let source = self.unique_local("baCloneSlice".into());
-                    let target = self.unique_local("baCloneItems".into());
-                    let index = self.unique_local("baCloneAt".into());
-                    // Clone can change the value. Read the receiver once and
-                    // invoke the type's operation once per element in order.
-                    let witness = self.clone_witness().ok_or("slice Clone witness")?;
-                    return Ok(block(&[
-                        format!("let {source}: [{item}] = {input}"),
-                        format!("let {target}: Vec<{item}> = []"),
-                        format!("for {index} in 0u64..{source}.len() {{ {target}.push({witness}.clone_op({source}[{index}])) }}"),
-                        target,
-                    ]));
+                    return self.clone_sequence_elements(receiver, element);
                 }
-                let mut base = receiver;
-                loop {
-                    match base.kind {
-                        E::Index(inner, ..) | E::Field(inner, _) => base = inner,
-                        E::MethodCall(_, inner, [], _) => base = inner,
-                        E::Unary(UnOp::Deref, inner) => base = inner,
-                        _ => break,
-                    }
-                }
-                let base_ty = self.check.expr_ty(base);
-                let external_slice = matches!(
-                    base_ty.kind(),
-                    ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()
-                ) || base_ty.is_slice();
-                if !external_slice
-                    || !tcx.type_is_copy_modulo_regions(
-                        ty::TypingEnv::post_analysis(tcx, self.id),
-                        element,
-                    )
-                {
-                    return Err("generic to_vec requires a shared Copy slice".into());
-                }
+                return Err("generic sequence element".into());
             } else if !element.is_numeric()
                 && !element.is_bool()
                 && !element.is_char()
