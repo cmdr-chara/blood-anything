@@ -5123,8 +5123,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     tcx.is_lang_item(tr.def_id, crate::LangItem::Iterator) || double_ended;
                 let concrete_local_iterator = std_iterator
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
-                if (tr.def_id.is_local() || concrete_local_iterator)
-                    && tr.args.types().count() == 1
+                // A manual Into impl for a concrete local source is not the
+                // standard blanket impl. Register its concrete target witness
+                // separately; witness_impls drops a source with competing
+                // target impls because Blood cannot select among them.
+                let manual_into = tcx.is_diagnostic_item(rustc_span::sym::Into, tr.def_id)
+                    && tr.args.types().count() == 2
+                    && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
+                    && !tr.args.type_at(1).has_non_region_param();
+                if (tr.def_id.is_local() || concrete_local_iterator || manual_into)
+                    && (tr.args.types().count() == 1 || manual_into)
                     && !tr.self_ty().has_non_region_param()
                 {
                     types

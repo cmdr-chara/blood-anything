@@ -90,6 +90,49 @@ fn compare_effects(xs: &[u64]) -> u64 {
     }).copied().unwrap_or(0);
     events * 10 + min
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct TieKey { group: u64, position: u64 }
+impl PartialOrd for TieKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+    fn lt(&self, other: &Self) -> bool {
+        // Deliberately use the positions rather than the equality group.
+        // The selected item therefore records the exact ordered pair passed
+        // to this override even when all keys compare as a tie by group.
+        self.position < other.position
+    }
+}
+impl Ord for TieKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.group.cmp(&other.group)
+    }
+    fn min(self, _other: Self) -> Self { panic!("Ord::min is not the iterator comparison") }
+    fn max(self, _other: Self) -> Self { panic!("Ord::max is not the iterator comparison") }
+}
+fn tie_trace(xs: &[u64], maximum: bool) -> u64 {
+    let mut projections = 0u64;
+    let selected = if maximum {
+        xs.iter().enumerate().max_by_key(|&(position, _)| {
+            projections += 1;
+            TieKey { group: 7, position: position as u64 }
+        }).map(|(position, _)| position as u64).unwrap_or(0)
+    } else {
+        xs.iter().enumerate().min_by_key(|&(position, _)| {
+            projections += 1;
+            TieKey { group: 7, position: position as u64 }
+        }).map(|(position, _)| position as u64).unwrap_or(0)
+    };
+    selected.wrapping_mul(100).wrapping_add(projections)
+}
+fn empty_projection_trace(xs: &[u64]) -> u64 {
+    let mut projections = 0u64;
+    let selected = xs.iter().enumerate().max_by_key(|&(_, value)| {
+        projections += 1;
+        *value
+    }).map(|(_, &value)| value).unwrap_or(7);
+    selected.wrapping_mul(10).wrapping_add(projections)
+}
 fn inclusive(xs: &[u64], start: usize, end: usize) -> u64 {
     xs[start..=end].iter().sum::<u64>() + 100
 }
@@ -140,6 +183,18 @@ pub fn compare_probe(n: i32) -> i32 {
     let xs = [3u64, 1, (n as u64 % 2) + 2, 2];
     compare_effects(&xs) as i32
 }
+pub fn tie_max_probe(n: i32) -> i32 {
+    let xs = [1u64 + (n as u64 % 2), 2, 3];
+    tie_trace(&xs, true) as i32
+}
+pub fn tie_min_probe(n: i32) -> i32 {
+    let xs = [1u64 + (n as u64 % 2), 2, 3];
+    tie_trace(&xs, false) as i32
+}
+pub fn empty_effect_probe(n: i32) -> i32 {
+    let xs: [u64; 0] = [];
+    (empty_projection_trace(&xs) + (n as u64 % 2)) as i32
+}
 pub fn inclusive_probe(n: i32) -> i32 {
     let xs = [1u64, 2, 3, 4];
     let start = (n as usize) % 3;
@@ -167,6 +222,7 @@ pub fn range_effect_probe(n: i32) -> i32 {
                     "max_probe", "generic_probe", "effect_probe", "empty_probe",
                     "compare_probe", "reverse_probe", "reverse_effect_probe", "compare_reverse_probe",
                     "inclusive_probe", "inclusive_empty_probe", "range_effect_probe",
+                    "tie_max_probe", "tie_min_probe", "empty_effect_probe",
                 ],
             )
             self.assertGreaterEqual(report["verified_samples"], 200)

@@ -87,3 +87,59 @@ pub fn mutable_probe(n: i32) -> i32 {
             )
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+
+
+    def test_manual_into_witness_excludes_blanket_and_ambiguous_targets(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "manual.rs"
+            source.write_text(r"""
+pub struct OnlyInto;
+impl Into<u64> for OnlyInto {
+    fn into(self) -> u64 { 42 }
+}
+pub fn convert<T, S: Into<T>>(x: S) -> T { x.into() }
+pub fn probe() -> u64 { convert::<u64, OnlyInto>(OnlyInto) }
+pub struct Ambiguous;
+impl Into<u64> for Ambiguous {
+    fn into(self) -> u64 { 1 }
+}
+impl Into<u32> for Ambiguous {
+    fn into(self) -> u32 { 2 }
+}
+pub fn use_ambiguous() -> u64 {
+    let a: u64 = convert::<u64, Ambiguous>(Ambiguous);
+    let b: u32 = convert::<u32, Ambiguous>(Ambiguous);
+    a + b as u64
+}
+""")
+            port = root / "port"
+            result = subprocess.run(
+                [*CLI, source, port, "--verify", "--edges"],
+                capture_output=True,
+                text=True,
+                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            self.assertIn("probe", report["verified_symbols"])
+            text = (port / "module.blood").read_text()
+            self.assertIn("impl BaTrait_std_convert_Into<u64> for OnlyInto", text)
+            self.assertIn("fn into_T(move this: OnlyInto) -> u64 { OnlyInto_into(move this) }", text)
+            self.assertNotIn("impl BaTrait_std_convert_Into<u64> for Ambiguous", text)
+            self.assertNotIn("impl BaTrait_std_convert_Into<u32> for Ambiguous", text)
+            test = port / "manual_into_test.blood"
+            test.write_text(
+                'test "direct manual generic into" {\n'
+                '    assert baport.convert<u64, baport.OnlyInto>(move baport.OnlyInto {}) == 42u64\n'
+                '}\n'
+            )
+            native = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "manual-db", test],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=1 passed=1", native.stdout)
