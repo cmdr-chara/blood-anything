@@ -184,6 +184,40 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
+    pub(super) fn enum_discriminant(&mut self, value: &'tcx Expr<'tcx>) -> Code {
+        let source = self.check.expr_ty(value).peel_refs();
+        let def = source.ty_adt_def().ok_or("enum discriminant")?;
+        if !def.is_enum() || def.variants().is_empty() {
+            return Err("enum discriminant".into());
+        }
+        let mut arms = Vec::new();
+        for (index, discr) in def.discriminants(self.tcx) {
+            let variant = def.variant(index);
+            let name = ident(variant.name);
+            let pattern = if variant.fields.is_empty() {
+                format!(".{name}")
+            } else {
+                format!(".{name} {{ .. }}")
+            };
+            let (repr, signed) = discr.ty.int_size_and_signed(self.tcx);
+            let bits = if signed {
+                repr.sign_extend(discr.val) as u128
+            } else {
+                discr.val
+            };
+            arms.push(format!(
+                "{pattern} => ({}u64, {}u64)",
+                bits as u64,
+                (bits >> 64) as u64
+            ));
+        }
+        Ok(format!(
+            "(match {} {{ {} }})",
+            self.expr(value)?,
+            arms.join(", ")
+        ))
+    }
+
     // Keep concrete substitutions literal, including fixed array lengths.
     pub(super) fn const_param(&self, id: DefId) -> Code {
         let unsupported = || format!("value {}", self.tcx.def_path_str(id));

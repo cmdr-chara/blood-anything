@@ -5012,18 +5012,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 && (!tcx
                     .impl_of_assoc(id)
                     .is_some_and(|imp| tcx.is_automatically_derived(imp))
-                    // Derived Debug is the one derive whose expansion this
-                    // lowering reproduces byte for byte through the debug
-                    // builder methods; other derives stay excluded.
+                    // Derived Debug and PartialEq expansions have dedicated
+                    // lowering support; other derives stay excluded.
                     || tcx.impl_of_assoc(id).is_some_and(|imp| {
                         tcx.is_automatically_derived(imp)
-                            && tcx.is_diagnostic_item(
-                                rustc_span::sym::Debug,
-                                tcx.impl_trait_ref(imp)
+                            && {
+                                let tr = tcx
+                                    .impl_trait_ref(imp)
                                     .instantiate_identity()
                                     .skip_normalization()
-                                    .def_id,
-                            )
+                                    .def_id;
+                                tcx.is_diagnostic_item(rustc_span::sym::Debug, tr)
+                                    || tcx.is_lang_item(tr, crate::LangItem::PartialEq)
+                            }
                     }))
         })
         .collect();
@@ -5099,16 +5100,24 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             );
             // A type can implement both Display and Debug; keep the Display
             // name stable and disambiguate the Debug one deterministically.
-            let debug_impl = matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true })
-                && tcx.is_diagnostic_item(
-                    rustc_span::sym::Debug,
+            let trait_impl = matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true })
+                .then(|| {
                     tcx.impl_trait_ref(imp)
                         .instantiate_identity()
                         .skip_normalization()
-                        .def_id,
-                );
+                        .def_id
+                });
+            let debug_impl = trait_impl
+                .is_some_and(|tr| tcx.is_diagnostic_item(rustc_span::sym::Debug, tr));
+            let derived_eq_impl = tcx.is_automatically_derived(imp)
+                && trait_impl.is_some_and(|tr| tcx.is_lang_item(tr, crate::LangItem::PartialEq));
             if debug_impl {
                 format!("{stem}_debug")
+            } else if derived_eq_impl {
+                // Derived implementations are support code, not inventory.
+                // Keep the names of handwritten impls stable when a derive
+                // becomes representable.
+                format!("{stem}_derived")
             } else {
                 stem
             }
