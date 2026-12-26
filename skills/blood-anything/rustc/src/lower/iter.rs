@@ -2307,7 +2307,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(step)
     }
 
-    fn range_bounds(
+    pub(super) fn range_bounds(
         &mut self,
         x: &'tcx Expr<'tcx>,
         setup: &mut Vec<String>,

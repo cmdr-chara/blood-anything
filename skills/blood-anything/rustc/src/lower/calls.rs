@@ -3723,6 +3723,46 @@ impl<'tcx> Lower<'_, 'tcx> {
             "let {source_name}: {source_ty} = {}",
             self.expr(receiver)?
         )];
+        if let ("get", [range]) = (name, args)
+            && self.check.expr_ty(range) != self.tcx.types.usize
+        {
+            // Rust evaluates both endpoints, in field order, even for an
+            // invalid range. Guard the Blood view before slicing.
+            let len = format!("{source_name}.len()");
+            let (start, mut end, inclusive) = if let Some(bounds) =
+                self.range_bounds(range, &mut lines)?
+            {
+                bounds
+            } else if self.range_full(range) {
+                ("0u64".into(), len.clone(), false)
+            } else if self.partial_range(range)
+                && let E::Struct(_, [field], hir::StructTailExpr::None) = range.kind
+            {
+                let bound = self.unique_local(format!("baBound{n}"));
+                lines.push(format!("let {bound}: u64 = {}", self.expr(field.expr)?));
+                if field.ident.name.as_str() == "start" {
+                    (bound, len.clone(), false)
+                } else {
+                    let def = self.check.expr_ty(range).ty_adt_def().unwrap();
+                    let inclusive = self.tcx.is_lang_item(def.did(), LangItem::RangeToInclusive);
+                    ("0u64".into(), bound, inclusive)
+                }
+            } else {
+                return Err("slice access shape".into());
+            };
+            let valid = if inclusive {
+                // Check before incrementing, including for usize::MAX.
+                let valid = format!("{end} < {len} && {start} <= ({end} + 1u64)");
+                end = format!("({end} + 1u64)");
+                valid
+            } else {
+                format!("{start} <= {end} && {end} <= {len}")
+            };
+            lines.push(format!(
+                "if {valid} {{ {option}.Some({source_name}[{start}..{end}]) }} else {{ {option}.None }}"
+            ));
+            return Ok(Some(block(&lines)));
+        }
         let some = |index: String| format!("{option}.Some((({source_name}[{index}])).clone())");
         let result = match (name, args) {
             ("get", [index]) if self.check.expr_ty(index) == self.tcx.types.usize => {
