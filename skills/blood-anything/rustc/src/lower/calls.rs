@@ -2056,7 +2056,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         operation.owner == owner
                             && matches!(
                                 self.tcx.item_name(operation.method).as_str(),
-                                "all" | "any" | "find" | "try_fold" | "min" | "max" | "size_hint"
+                                "all" | "any" | "find" | "try_fold" | "min" | "max" | "size_hint" | "count" | "last"
                             )
                     })
                 {

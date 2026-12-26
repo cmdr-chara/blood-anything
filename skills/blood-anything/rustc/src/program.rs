@@ -3998,6 +3998,7 @@ impl<'tcx> Program<'tcx> {
                         self,
                         operation,
                         imp,
+                        implementor_ty,
                         implementor,
                         associated,
                         arguments,
@@ -4705,6 +4706,7 @@ fn synthesized_iterator_reduction<'tcx>(
     program: &Program<'tcx>,
     operation: &Operation<'tcx>,
     imp: DefId,
+    implementor_ty: Ty<'tcx>,
     implementor: &str,
     associated: &[DefId],
     arguments: &[String],
@@ -4719,7 +4721,8 @@ fn synthesized_iterator_reduction<'tcx>(
     let method_name = tcx.item_name(operation.method).as_str().to_owned();
     let folding = matches!(method_name.as_str(), "fold" | "rfold");
     let extremum = matches!(method_name.as_str(), "min" | "max");
-    if !folding && !extremum && !matches!(method_name.as_str(), "all" | "any") {
+    let terminal = iterator && matches!(method_name.as_str(), "count" | "last");
+    if !folding && !extremum && !terminal && !matches!(method_name.as_str(), "all" | "any") {
         return None;
     }
     if (method_name.as_str() == "rfold") != double_ended
@@ -4742,15 +4745,17 @@ fn synthesized_iterator_reduction<'tcx>(
             return None;
         }
     }
-    if extremum {
+    if extremum || terminal {
         // Iterator::{min,max} dispatch through reduce, whose default body in
-        // turn dispatches through fold. Synthesizing the inherited method is
-        // exact only if neither of those two methods is overridden.
-        for dependency in ["reduce", "fold"] {
+        // turn dispatches through fold. count and last dispatch through fold
+        // directly. Synthesizing any inherited method here is exact only when
+        // every method on that dispatch chain keeps its rustc default.
+        let dependencies: &[&str] = if extremum { &["reduce", "fold"] } else { &["fold"] };
+        for dependency in dependencies {
             if tcx
                 .associated_items(operation.owner)
                 .in_definition_order()
-                .find(|item| item.name().as_str() == dependency)
+                .find(|item| item.name().as_str() == *dependency)
                 .is_some_and(|dependency| implemented.contains_key(&dependency.def_id))
             {
                 return None;
@@ -4774,10 +4779,18 @@ fn synthesized_iterator_reduction<'tcx>(
     if step.output != format!("Option<{item_ty}>") {
         return None;
     }
+    if terminal {
+        let Some(item_rust) = implemented_type(tcx, implementor_ty, associated[item_index]) else {
+            return None;
+        };
+        if item_rust.needs_drop(tcx, ty::TypingEnv::fully_monomorphized()) {
+            return None;
+        }
+    }
     let inputs = operation_input_parts_named(&operation.declaration)?;
     let expected_inputs = if folding {
         3
-    } else if extremum {
+    } else if extremum || terminal {
         1
     } else {
         2
@@ -4815,7 +4828,7 @@ fn synthesized_iterator_reduction<'tcx>(
         .map(|(mode, name, ty)| format!("{mode}{name}: {ty}"))
         .collect::<Vec<_>>()
         .join(", ");
-    let input_name = if folding || extremum { "baInput" } else { "arg0" };
+    let input_name = if folding || extremum || terminal { "baInput" } else { "arg0" };
     let step_call = format!("move {}(mut {input_name})", step.name);
     let mut lines = Vec::new();
     if extremum {
@@ -4844,6 +4857,36 @@ fn synthesized_iterator_reduction<'tcx>(
     }}
 }}"
         ));
+        lines.push("baAcc".into());
+    } else if terminal {
+        lines.push("let baInput = arg0".to_owned());
+        if method_name.as_str() == "count" {
+            if result != "u64" {
+                return None;
+            }
+            lines.push("let baAcc: u64 = 0u64".to_owned());
+            lines.push(format!(
+                "loop {{
+    match {step_call} {{
+        .Some(baItem) => {{ baAcc = baAcc + 1u64 }},
+        .None => break
+    }}
+}}"
+            ));
+        } else {
+            if result != format!("Option<{item_ty}>") {
+                return None;
+            }
+            lines.push(format!("let baAcc: Option<{item_ty}> = .None"));
+            lines.push(format!(
+                "loop {{
+    match {step_call} {{
+        .Some(baItem) => {{ baAcc = .Some(baItem) }},
+        .None => break
+    }}
+}}"
+            ));
+        }
         lines.push("baAcc".into());
     } else if folding {
         let (callback_inputs, callback_result) =
@@ -7178,6 +7221,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     &program,
                     operation,
                     imp,
+                    implementor_ty,
                     &implementor,
                     &associated,
                     &arguments,
