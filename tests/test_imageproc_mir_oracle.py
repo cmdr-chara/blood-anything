@@ -168,7 +168,7 @@ test "projected callback mutates backing and handles zero dimensions" {
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=3 passed=3 failed=0", native.stdout + native.stderr)
+            self.assertIn("executed=4 passed=4 failed=0", native.stdout + native.stderr)
 
     def test_projected_callback_rejects_mutable_input(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -269,6 +269,11 @@ fn main() {
     let bl = Rgb([50u8, 60, 70]);
     let br = Rgb([200u8, 150, 100]);
     println!("bb={:?}", blend_bilinear(&tl, &tr, &bl, &br, 0.25, 0.75).0);
+    println!("bbx={:?}", blend_bilinear(&tl, &tr, &bl, &br, 1.5, -0.25).0);
+    println!("wshi={:?}", weighted_sum(Rgb([255u8, 255, 255]), Rgb([255u8, 255, 255]), 1.5, 1.5).0);
+    println!("wslo={:?}", weighted_sum(Rgb([0u8, 0, 0]), Rgb([0u8, 0, 0]), -1.0, 0.0).0);
+    println!("ithi={:?}", interpolate(Rgb([255u8, 255, 255]), Rgb([0u8, 0, 0]), 1.5).0);
+    println!("itlo={:?}", interpolate(Rgb([255u8, 255, 255]), Rgb([0u8, 0, 0]), -0.5).0);
     let image = image::ImageBuffer::<Rgb<u8>, Vec<u8>>::from_vec(
         2,
         2,
@@ -285,6 +290,14 @@ fn main() {
         "out={:?}",
         interpolate_nearest(&image, -4.0, 8.0, border).0
     );
+    println!(
+        "ibr={:?}",
+        interpolate_bilinear(&image, -4.0, 8.0, Border::Replicate).0
+    );
+    println!(
+        "inw={:?}",
+        interpolate_nearest(&image, -4.0, 8.0, Border::Wrap).0
+    );
 }
 """
             )
@@ -296,7 +309,10 @@ fn main() {
             for line in run.stdout.splitlines():
                 name, data = line.split("=", 1)
                 values[name] = data.strip()
-            self.assertEqual(set(values), {"ws", "it", "bb", "ib", "in", "out"})
+            self.assertEqual(
+                set(values),
+                {"ws", "it", "bb", "bbx", "wshi", "wslo", "ithi", "itlo", "ib", "in", "out", "ibr", "inw"},
+            )
 
             port = root / "port"
             result = subprocess.run(
@@ -379,6 +395,21 @@ test "blend bilinear direct generic" {
     let br = Ext_image__Rgb<u8> { field0: [200, 150, 100] }
     let bb = blend_bilinear<u8, Ext_image__Rgb<u8>>(tl, tr, bl, br, 0.25f32, 0.75f32)
     assert bb.field0 == %(bb)s
+    let bbx = blend_bilinear<u8, Ext_image__Rgb<u8>>(tl, tr, bl, br, 1.5f32, -0.25f32)
+    assert bbx.field0 == %(bbx)s
+}
+
+test "channel clamp extremes direct generics" {
+    let high = Ext_image__Rgb<u8> { field0: [255, 255, 255] }
+    let low = Ext_image__Rgb<u8> { field0: [0, 0, 0] }
+    let wshi = weighted_sum<u8, Ext_image__Rgb<u8>>(move high, move high, 1.5f32, 1.5f32)
+    assert wshi.field0 == %(wshi)s
+    let wslo = weighted_sum<u8, Ext_image__Rgb<u8>>(move low, move low, -1.0f32, 0.0f32)
+    assert wslo.field0 == %(wslo)s
+    let ithi = interpolate<u8, Ext_image__Rgb<u8>>(move high, move low, 1.5f32)
+    assert ithi.field0 == %(ithi)s
+    let itlo = interpolate<u8, Ext_image__Rgb<u8>>(move high, move low, -0.5f32)
+    assert itlo.field0 == %(itlo)s
 }
 
 test "interpolate bilinear and nearest direct generics" {
@@ -391,6 +422,12 @@ test "interpolate bilinear and nearest direct generics" {
     assert inside.field0 == %(in)s
     let outside = interpolate_nearest<u8, Ext_image__Rgb<u8>>(image, -4.0f32, 8.0f32, move border)
     assert outside.field0 == %(out)s
+    let replicate = Border<Ext_image__Rgb<u8>>.Replicate
+    let ibr = interpolate_bilinear<u8, Ext_image__Rgb<u8>>(image, -4.0f32, 8.0f32, move replicate)
+    assert ibr.field0 == %(ibr)s
+    let wrap = Border<Ext_image__Rgb<u8>>.Wrap
+    let inw = interpolate_nearest<u8, Ext_image__Rgb<u8>>(image, -4.0f32, 8.0f32, move wrap)
+    assert inw.field0 == %(inw)s
 }
 """ % values
             (port / "pixelops_oracle.blood").write_text(blood)
@@ -412,7 +449,7 @@ test "interpolate bilinear and nearest direct generics" {
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=3 passed=3 failed=0", native.stdout + native.stderr)
+            self.assertIn("executed=4 passed=4 failed=0", native.stdout + native.stderr)
 
     def test_operation_closure_rejects_mutable_capture(self):
         with tempfile.TemporaryDirectory() as temporary:
