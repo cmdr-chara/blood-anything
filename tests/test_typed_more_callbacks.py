@@ -61,6 +61,43 @@ pub fn numeric(n: u32) -> u32 {
         self.assertCountEqual(report["verified_symbols"], ["blank", "ascii", "numeric"])
         self.assertEqual(report["verified_samples"], 120)
 
+    def test_named_filter_map(self):
+        report = self.translate(r"""
+struct Category { value: u32 }
+impl Category {
+    fn saved(&self) -> Option<u32> {
+        if self.value % 2 == 0 { Some(self.value) } else { None }
+    }
+}
+fn checked(n: u32) -> Option<u32> {
+    if n == 0 { None } else { Some(n.wrapping_add(7)) }
+}
+pub fn saved(n: u32) -> u32 {
+    let xs = [Category { value: n }, Category { value: 1 }, Category { value: 4 }];
+    let mut calls = 0;
+    let ys: Vec<u32> = xs.iter().map(|v| { calls += 1; v })
+        .filter_map(Category::saved).filter_map(checked).take(1).collect();
+    ys.iter().fold(calls, |a, &b| a ^ b)
+}
+""", "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 40)
+
+    def test_filter_map_rejects_borrows_and_effects(self):
+        report = self.translate(r"""
+fn borrowed(x: &u32) -> Option<&u32> { Some(x) }
+pub fn escaping(xs: &[u32]) -> usize { xs.iter().filter_map(borrowed).count() }
+fn copied(x: &u32) -> Option<u32> { Some(*x) }
+pub fn effect(xs: &[u32]) -> usize {
+    let mut calls = 0;
+    let count = xs.iter().filter_map({ calls += 1; copied }).count();
+    calls + count
+}
+""")
+        items = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(items["escaping"]["todo"], "filter_map item")
+        self.assertEqual(items["effect"]["todo"], "filter_map callback")
+
     def test_numeric_functions(self):
         report = self.translate(r"""
 pub fn levels(n: i32, limit: u32) -> i32 {
