@@ -62,10 +62,6 @@ pub fn borrowed_reused(value: &Vec<u64>) -> u64 {
 
             (port / "direct_test.blood").write_text("""namespace baport
 
-impl BaTrait_std_convert_Into<Alt> for u64 {
-    fn into_T(move arg0: u64) -> Alt { Alt_from(arg0) }
-}
-
 test "reflexive into keeps order and identity" {
     let values: Vec<str> = ["a", "b", "c"]
     let out = identity<str>(move values)

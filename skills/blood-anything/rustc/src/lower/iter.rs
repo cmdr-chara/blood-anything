@@ -2848,6 +2848,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 projection: Some(projection),
                 method_types: Vec::new(),
                 concrete_witness: false,
+                byte_buffer_args: Vec::new(),
             });
         }
         let initial = self.expr(into_expr)?;
