@@ -195,11 +195,44 @@ test "at length" {
 """)
         self.check_bounds(port)
 
+    def test_truncate(self):
+        port, _ = self.translate("""
+pub struct Row { pub names: Vec<String> }
+pub fn cut<T>(v: &mut Vec<T>, n: usize) { Vec::truncate(v, n); }
+pub fn truncated(seed: u32) -> u32 {
+    let mut rows = vec![Row { names: vec!["ab".to_string(), "c".to_string(), "def".to_string()] }];
+    let mut order = 0u32;
+    Vec::truncate(&mut rows[{ order += 2; 0 }].names, {
+        order *= 3;
+        (seed % 5) as usize
+    });
+    vec![{ order += 1; "x".to_string() }].truncate({ order *= 2; 0 });
+    cut(&mut rows[0].names, usize::MAX);
+    let mut score = order;
+    for name in &rows[0].names { score = score * 10 + name.len() as u32; }
+    score
+}
+""", "truncated")
+        (port / "truncate.blood").write_text("""namespace baport
+test "a larger length never grows the vector" {
+    let v: Vec<str> = ["alpha", "beta"]
+    cut<str>(mut v, 3)
+    assert v.len() == 2 && v[1] == "beta"
+    cut<str>(mut v, 0)
+    cut<str>(mut v, 1)
+    assert v.is_empty()
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
 pub fn make() -> Row { Row { data: vec![3] } }
 pub fn temporary() -> u32 { make().data.remove(0) }
+pub struct Guard(u32);
+impl Drop for Guard { fn drop(&mut self) { panic!() } }
+pub fn drop_truncate(v: &mut Vec<Guard>) { Vec::truncate(v, 0); }
 pub fn cell(v: &mut Vec<std::cell::Cell<u32>>) { v.remove(0); }
 pub fn append_views<'a>(dst: &mut Vec<&'a u32>, src: &mut Vec<&'a u32>) {
     dst.append(src);
@@ -208,6 +241,7 @@ pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
         self.assertIn("vector edit receiver", todos["temporary"])
+        self.assertIn("Guard", todos["drop_truncate"])
         self.assertIn("append requires owned data", todos["append_views"])
         self.assertIn("vector edit", todos["borrowed"])
         self.assertIn("vector edit", todos["cell"])
