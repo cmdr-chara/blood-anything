@@ -1,0 +1,99 @@
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SKILL = Path(__file__).resolve().parents[1] / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+
+@unittest.skipUnless(
+    shutil.which("rustup") and shutil.which("blood")
+    and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
+    "requires Blood and the pinned rustc-dev nightly",
+)
+class OwnedFilterMap(unittest.TestCase):
+    def translate(self, code, *args):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "callbacks.rs"
+            source.write_text(code)
+            port = root / "port"
+            result = subprocess.run([*CLI, source, port, *args], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            subprocess.run(["blood", "check"], cwd=port, check=True)
+            report = json.loads((port / "translation.json").read_text())
+            return report, (port / "port.blood").read_text()
+
+    def test_owned_payloads(self):
+        report, code = self.translate(r"""
+struct Saved { id: u32, label: String }
+fn save(x: &u32) -> Option<Saved> {
+    if x % 2 == 0 { None } else { Some(Saved { id: *x, label: x.to_string() }) }
+}
+pub fn kept(n: u32) -> u32 {
+    let mut inputs = [n, 0, 31, 47];
+    let mut visits = 0;
+    let mut output: Vec<Saved> = inputs.iter().map(|x| { visits += 1; x })
+        .filter_map(save).take((n % 4) as usize).collect();
+    inputs[0] = n.wrapping_add(9);
+    if !output.is_empty() { output[0].id = n; }
+    output.iter().fold(inputs[0] ^ (visits * 1000), |s, item| {
+        s.wrapping_add(item.id ^ item.label.len() as u32)
+    })
+}
+fn label(s: &String) -> Option<String> {
+    if s.is_empty() { None } else { Some(s.clone()) }
+}
+pub fn replay(n: u32) -> u32 {
+    let mut inputs = [n.to_string(), String::new(), "中古".to_string()];
+    let mut output: Vec<String> = inputs.iter().filter_map(label).collect();
+    inputs[0] = "changed".to_string();
+    output[1] = "new".to_string();
+    let again: Vec<String> = inputs.iter().filter_map(label).collect();
+    (inputs[0].len() * 10 + output[0].len() + again[0].len() * 100 + again[1].len() * 1000 + output[1].len() * 10000) as u32
+}
+pub fn short(n: u32) -> u32 {
+    let xs = [n, 0, 3, 4, 5];
+    let mut visits = 0;
+    let mut count = 0;
+    let found = xs.iter().filter_map(|x| { visits += 1; save(x) })
+        .any(|x| { count += 1; x.id % 3 == 0 });
+    visits * 100 + count * 10 + found as u32
+}
+""", "--verify", "--edges", "--count", "60")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 180)
+        self.assertIn("match move baKept", code)
+        self.assertIn(".push(move baKept", code)
+
+    def test_reject_shared_borrowed_and_effectful(self):
+        report, _ = self.translate(r"""
+use std::{rc::Rc, cell::RefCell};
+fn shared(_: usize) -> Option<Rc<RefCell<String>>> { None }
+pub fn aliases(n: usize) -> usize { (0..n).filter_map(shared).count() }
+struct Data<'a> { label: String, link: &'a u32 }
+fn borrow(n: &u32) -> Option<Data<'_>> { Some(Data { label: n.to_string(), link: n }) }
+pub fn escaping(xs: &[u32]) -> usize { xs.iter().filter_map(borrow).count() }
+struct Guard(String);
+impl Drop for Guard { fn drop(&mut self) { self.0.push_str("!"); } }
+fn guard(x: u32) -> Option<Guard> { Some(Guard(x.to_string())) }
+pub fn destructor(n: u32) -> usize { (0..n).filter_map(guard).count() }
+fn text(x: u32) -> Option<String> { Some(x.to_string()) }
+pub fn effects(n: u32) -> usize {
+    let mut calls = 0;
+    let kept = (0..n).filter_map({ calls += 1; text }).take(0).count();
+    calls + kept
+}
+""")
+        items = {f["name"]: f["todo"] for f in report["functions"]}
+        for name in ("aliases", "escaping", "destructor"):
+            self.assertEqual(items[name], "filter_map item")
+        self.assertEqual(items["effects"], "filter_map callback")
