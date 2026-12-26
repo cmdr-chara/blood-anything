@@ -924,6 +924,9 @@ pub struct Types<'tcx> {
     pub implementations: HashMap<DefId, Vec<DefId>>,
     pub trait_implementations: HashMap<DefId, Vec<DefId>>,
     pub all_trait_impls: HashMap<DefId, Vec<DefId>>,
+    // Private unsafe functions whose raw mutable scalar parameters are
+    // proven write-only out-parameters at every closed direct call site.
+    pub unsafe_outparams: HashMap<DefId, BTreeSet<usize>>,
 }
 
 impl<'tcx> Types<'tcx> {

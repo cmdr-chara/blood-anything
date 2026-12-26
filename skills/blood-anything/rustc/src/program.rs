@@ -15,6 +15,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod virtual_input;
 mod direct_result;
+mod unsafe_outparams;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {
@@ -2241,7 +2242,12 @@ impl<'tcx> Function<'tcx> {
             Some(ty::TypingEnv::post_analysis(tcx, id))
         });
         let sig = normalized_signature(tcx, key)?;
-        if sig.safety().is_unsafe() || sig.c_variadic() {
+        let unsafe_outparams = if key.args.is_none() {
+            types.unsafe_outparams.get(&id).cloned().unwrap_or_default()
+        } else {
+            BTreeSet::new()
+        };
+        if sig.c_variadic() || (sig.safety().is_unsafe() && unsafe_outparams.is_empty()) {
             return Err("unsafe or variadic function".into());
         }
         let body = tcx.hir_body_owned_by(id.expect_local());
@@ -2643,6 +2649,14 @@ impl<'tcx> Function<'tcx> {
                     "str".into()
                 };
                 self.params.push((name, mapped));
+                continue;
+            }
+            if unsafe_outparams.contains(&index) {
+                let ty::RawPtr(pointee, hir::Mutability::Mut) = *ty.kind() else {
+                    return Err("proved raw out-parameter type".into());
+                };
+                self.effects.mutable.insert(index);
+                self.params.push((name, types.blood(pointee)?));
                 continue;
             }
             let mapped = match ty.peel_refs().kind() {
@@ -5166,14 +5180,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         implementations: HashMap::new(),
         trait_implementations: HashMap::new(),
         all_trait_impls: HashMap::new(),
+        unsafe_outparams: HashMap::new(),
     };
     let mut functions = HashMap::new();
     if let Some(workspace) = workspace {
         workspace.import(tcx, &mut types, &mut functions);
     }
-    let ids: Vec<_> = tcx
-        .hir_body_owners()
-        .map(|id| id.to_def_id())
+    let body_owners: Vec<_> = tcx.hir_body_owners().map(|id| id.to_def_id()).collect();
+    let ids: Vec<_> = body_owners
+        .iter()
+        .copied()
         .filter(|&id| {
             matches!(tcx.def_kind(id), DefKind::Fn | DefKind::AssocFn)
                 && (!tcx
@@ -5336,6 +5352,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let needed_trait_map = needed_trait_uses(tcx, &ids, &types.all_trait_impls);
     let empty_traits = TraitUses::default();
     let required_traits = |id: DefId| needed_trait_map.get(&id).unwrap_or(&empty_traits);
+    types.unsafe_outparams = unsafe_outparams::proven(tcx, &body_owners);
     let mut ids: Vec<_> = ids.into_iter().map(Key::original).collect();
     let mut program = Program {
         types,

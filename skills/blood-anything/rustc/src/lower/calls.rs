@@ -3447,6 +3447,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // The out-parameter proof excludes reads, aliasing and indirect uses.
+        if tcx.is_diagnostic_item(rustc_span::Symbol::intern("ptr_write"), id)
+            && let [dest, value] = args
+            && let E::Path(path) = dest.kind
+            && let Res::Local(local) = self.check.qpath_res(&path, dest.hir_id)
+            && let Some(&index) = self.origins.get(&local)
+            && self
+                .program
+                .types
+                .unsafe_outparams
+                .get(&self.id)
+                .is_some_and(|indexes| self.key.args.is_none() && indexes.contains(&index))
+            && let Some(place) = self.bindings.get(&local).cloned()
+        {
+            let value = self.expr(value)?;
+            return Ok(block(&[format!("{place} = {value}"), "()".into()]));
+        }
         // ub_checks is a compilation-time intrinsic. Its value must be the
         // value of this rustc session because user code can observe it.
         if tcx.is_intrinsic(id, sym::ub_checks) && args.is_empty() {
