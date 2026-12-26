@@ -2892,6 +2892,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
+        if let Some(pending) = self.full_vec_drain(source, &mut setup)? {
+            if !matches!(
+                field.pat.kind,
+                PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, _, _, None)
+                    | PatKind::Wild
+            ) {
+                return Err("Vec::drain requires a by-value binding".into());
+            }
+            steps.push(format!("let {binder} = {}", Self::pop_nonempty(&pending)));
+            self.bind_pattern(field.pat, &binder, &mut steps)?;
+            steps.push(self.loop_body(head.hir_id, false, some.body)?);
+            setup.push(format!("while !{pending}.is_empty() {}", block(&steps)));
+            return Ok(block(&setup));
+        }
         // A mutable subslice alias iterates as an indexed write-through
         // scan of its owner. Blood does not accept a ranged slice itself as
         // a mutable iteration place.
