@@ -101,7 +101,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         names: &[&str],
         setup: &mut Vec<String>,
     ) -> Code {
-        let ty::FnDef(id, _) = *self.check.expr_ty(expr).kind() else {
+        let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind() else {
             return self.closure(expr, names, setup);
         };
         // A block returning a function item may have effects even on an
@@ -109,9 +109,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !matches!(expr.kind, E::Path(_)) {
             return Err("iterator callback is not a closure".into());
         }
+        if id.is_local() {
+            return self.callback(id, args.skip_binder(), names, true);
+        }
         let tcx = self.tcx;
         if let [item] = names
-            && !id.is_local()
             && tcx.crate_name(id.krate).as_str() == "core"
             && tcx.trait_of_assoc(id).is_none()
             && let Some(imp) = tcx.impl_of_assoc(id)
@@ -154,7 +156,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind()
             && id.is_local()
         {
-            return self.callback(id, args.skip_binder(), names);
+            return self.callback(id, args.skip_binder(), names, false);
         }
         if let [item] = names
             && let Some(callback) = self.text_callback(expr)
@@ -311,17 +313,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         copy.then_some(TextCallback::Copy)
     }
 
-    // Call a local function passed by name with scalar values.
-    fn callback(&mut self, id: DefId, args: ty::GenericArgsRef<'tcx>, names: &[&str]) -> Code {
+    fn callback(
+        &mut self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        names: &[&str],
+        allow_shared: bool,
+    ) -> Code {
         let key = Key::original(id);
         let sig = normalized_signature(self.tcx, key)?;
+        // An iterator's item is available for the call, but a borrow of it
+        // must not escape the iteration. Exclude interior mutation as well.
+        let shared = allow_shared && !self.program.types.borrowed(sig.output());
         if self.tcx.trait_of_assoc(id).is_some()
             || args.iter().any(|arg| arg.as_region().is_none())
             || sig.inputs().len() != names.len()
             || !sig
                 .inputs()
                 .iter()
-                .all(|ty| ty.is_primitive() && !wide_int(*ty))
+                .all(|ty| (ty.is_primitive() && !wide_int(*ty))
+                    || (shared && self.program.types.snapshot_ref(*ty)))
             || result_parts(self.tcx, sig.output()).is_some()
         {
             return Err("unsupported function callback".into());
@@ -331,6 +342,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             .functions
             .get(&key)
             .ok_or("function callback")?;
+        if !function.effects.mutable.is_empty() || function.loan_projection.is_some() {
+            return Err("unsupported function callback".into());
+        }
         self.calls.push(Call {
             target: key,
             handles_error: false,
@@ -2866,8 +2880,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                     let refers = element
                         .walk()
                         .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()));
-                    let fresh = matches!(recv.kind, E::MethodCall(path, _, [f], _)
-                        if path.ident.name.as_str() == "map" && matches!(f.kind, E::Closure(_)));
+                    let fresh = matches!(recv.kind, E::MethodCall(_, _, [f], _)
+                        if self.iterator_method(recv, "map")
+                        && (matches!(f.kind, E::Closure(_))
+                            || matches!(self.check.expr_ty(f).kind(), ty::FnDef(id, _) if id.is_local())));
                     // Both baTrim and the copy conversions yield owned Blood
                     // strings, including when Rust returns a shared str.
                     let mapped_text = matches!(recv.kind, E::MethodCall(_, _, [f], _)
