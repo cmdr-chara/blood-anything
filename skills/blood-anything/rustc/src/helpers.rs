@@ -378,11 +378,13 @@ const MATCH_CHARS: &str = "fn baMatchChars(s: str, set: [u32]) -> Vec<(u64, str)
     found
 }";
 
-const REPLACE_CHARS: &str = "fn baReplaceChars(s: str, set: [u32], to: str) -> str {
+const REPLACE_CHARS: &str = "fn baReplaceChars(s: str, set: [u32], to: str, limit: u64) -> str {
     let out: str = \"\"
+    let remaining = limit
     for c in s.chars() {
-        if baCharIn(set, c) {
+        if remaining > 0 && baCharIn(set, c) {
             std.text.push(mut out, to)
+            remaining -= 1
         } else {
             std.text.push_scalar(mut out, c)
         }
@@ -390,22 +392,27 @@ const REPLACE_CHARS: &str = "fn baReplaceChars(s: str, set: [u32], to: str) -> s
     out
 }";
 
-const REPLACE: &str = "fn baReplace(s: str, from: str, to: str) -> str {
+const REPLACE: &str = "fn baReplace(s: str, from: str, to: str, limit: u64) -> str {
     let out: str = \"\"
     let at: u64 = 0
+    let remaining = limit
     if from.len() == 0 {
         for c in s.chars() {
-            std.text.push(mut out, to)
+            if remaining > 0 {
+                std.text.push(mut out, to)
+                remaining -= 1
+            }
             std.text.push_scalar(mut out, c)
         }
-        std.text.push(mut out, to)
+        if remaining > 0 { std.text.push(mut out, to) }
         return out
     }
-    while at <= s.len() {
+    while remaining > 0 && at <= s.len() {
         let next: u64 = match (try s.find_from(from, at)) { .Ok(i) => i, .Err(_) => break }
         std.text.push(mut out, s[at..next])
         std.text.push(mut out, to)
         at = next + from.len()
+        remaining -= 1
     }
     std.text.push(mut out, s[at..])
     out

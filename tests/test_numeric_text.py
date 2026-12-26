@@ -297,3 +297,34 @@ test "replace every matching scalar once" {
     assert change("ax", [97]) == "_!"
 }
 """, ["effect"])
+
+    def test_replacen(self):
+        self.translate(r"""
+pub fn limited(s: &str, pat: &str, to: &str, n: usize) -> String {
+    str::replacen(s, pat, to, n)
+}
+pub fn rebound(mut s: &str, mut pat: &str, mut to: &str) -> String {
+    s.replacen(pat, to, { s = ""; pat = ""; to = "a"; s.len() + pat.len() + to.len() })
+}
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 5 { 0 => "", 1 => "𐀀éaé", 2 => "aaaaa", 3 => "aé\0a", _ => "aa𐀀aa" };
+    let n = (x % 7) as usize;
+    let a = limited(s, "aa", "b", n);
+    let b = s.replacen("", "!", n);
+    let c = s.replacen(['a', 'é'], "", n);
+    let d = s.replacen('a', "𐀀", n);
+    (a.len() + 32 * b.len() + 1024 * c.len() + 32768 * d.len()) as u64
+}
+pub fn effect(s: &str) -> String {
+    let mut n = 0;
+    s.replacen(|_| { n += 1; n == 1 }, "_", 1)
+}
+""", """
+test "limit non-overlapping replacements and insertions" {
+    assert limited("keep keep x", "keep ", "", 1) == "keep x"
+    assert limited("aaa", "aa", "b", 2) == "ba"
+    assert limited("é𐀀", "", "-", 2) == "-é-𐀀"
+    assert limited("", "", "x", 0) == "" && limited("", "", "x", 1) == "x"
+    assert rebound("xx", "x", "y") == "yx"
+}
+""", ["effect"])
