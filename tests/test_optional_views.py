@@ -1,0 +1,141 @@
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+from test_typed import CLI, TOOLCHAIN, installed
+
+
+SOURCE = """
+#![allow(dead_code)]
+use std::{cell::RefCell, rc::Rc};
+pub struct Mesh {
+    vertices: Vec<[f32; 3]>, faces: Vec<u32>, materials: Vec<i32>,
+    faces_start: RefCell<Vec<u32>>,
+}
+pub struct Geometry { id: u32, mesh: Option<Mesh>, handle: Rc<u32> }
+pub fn present(g: &Geometry) -> bool { g.mesh.is_some() }
+pub fn count(g: &Geometry) -> usize { g.mesh.as_ref().unwrap().faces.len() }
+pub fn direct(m: &Mesh) -> usize { m.faces.len() }
+pub fn convert_mesh(g: &Geometry) -> u32 {
+    if g.mesh.is_none() { return 0; }
+    let mesh = g.mesh.as_ref().unwrap();
+    if mesh.vertices.is_empty() || mesh.faces.is_empty() { return 1; }
+    let ids = &mesh.materials;
+    g.id.wrapping_add(ids.len() as u32)
+}
+"""
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class OptionalViews(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.port = self.root / "out"
+
+    def translate(self, code):
+        path = self.root / "views.rs"
+        path.write_text(code)
+        subprocess.run([*CLI, path, self.port], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run(["blood", "check"], cwd=self.port, check=True)
+        report = json.loads((self.port / "translation.json").read_text())
+        return {f["name"]: f["todo"] for f in report["functions"]}
+
+    def compare(self, code, main):
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(code + main)
+        binary = self.root / ("oracle.exe" if sys.platform == "win32" else "oracle")
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition=2024", oracle, "-o", binary], check=True)
+        tests = subprocess.check_output([binary], text=True)
+        (self.port / "views_test.blood").write_text("namespace baport\n" + tests)
+        subprocess.run(["blood", "test"], cwd=self.port, check=True)
+
+    def test_only_frozen_fields(self):
+        todos = self.translate(SOURCE)
+        for name in ("present", "count", "direct", "convert_mesh"):
+            self.assertIsNone(todos[name], name)
+        port = (self.port / "port.blood").read_text()
+        self.assertIn("fn direct(m: Mesh)", port)
+        self.assertIn("mesh: Option<MeshView>", port)
+        self.assertNotIn("faces_start", next(s for s in port.splitlines() if "struct MeshView " in s))
+        self.compare(SOURCE, r'''
+fn main() {
+    let handle = Rc::new(9);
+    for i in 0..4 {
+        let mesh = (i != 0).then(|| Mesh {
+            vertices: if i == 1 { vec![] } else { vec![[1.0, 2.0, 3.0]] },
+            faces: if i == 2 { vec![] } else { vec![7, 3] },
+            materials: vec![2, 7],
+            faces_start: RefCell::new(vec![13]),
+        });
+        let g = Geometry { mesh, id: u32::MAX, handle: handle.clone() };
+        let guard = g.mesh.as_ref().map(|m| m.faces_start.borrow_mut());
+        println!("test \"optional mesh {i}\" {{");
+        if let Some(m) = &g.mesh {
+            println!("    let m = MeshView {{ vertices: {:?}, faces: {:?}, materials: {:?} }}",
+                m.vertices, m.faces, m.materials);
+            println!("    let g = GeometryView {{ id: {}, mesh: .Some(move m) }}", g.id);
+            println!("    assert count(g) == {}", count(&g));
+        } else {
+            println!("    let g = GeometryView {{ id: {}, mesh: .None }}", g.id);
+        }
+        println!("    assert convert_mesh(g) == {}", convert_mesh(&g));
+        println!("    assert present(g) == {}\n}}", present(&g));
+        if let Some(cache) = guard { assert_eq!(*cache, [13]); }
+        assert_eq!(Rc::strong_count(&handle), 2);
+    }
+    assert_eq!(Rc::strong_count(&handle), 1);
+}
+''')
+
+    def test_pruned_generic_payload(self):
+        code = """
+use std::rc::Rc;
+pub struct Item<T> { pub data: T, pub hidden: Rc<u32> }
+pub struct Owner<T> { pub item: Option<Item<T>> }
+pub fn read<T: Copy>(owner: &Owner<T>) -> T {
+    let item = owner.item.as_ref().unwrap();
+    let alias = item;
+    alias.data
+}
+pub fn hidden(owner: &Owner<u32>) -> u32 { *owner.item.as_ref().unwrap().hidden }
+"""
+        todos = self.translate(code)
+        self.assertIsNone(todos["read"])
+        self.assertTrue(todos["hidden"])
+        self.compare(code, r'''
+fn main() {
+    let p = Owner { item: Some(Item { data: u32::MAX, hidden: Rc::new(13) }) };
+    println!("test \"generic option\" {{");
+    println!("    let item = ItemView<u32> {{ data: {} }}", u32::MAX);
+    println!("    let p = OwnerView<u32> {{ item: .Some(move item) }}");
+    println!("    assert read<u32>(p) == {}\n}}", read(&p));
+}
+''')
+
+    def test_reject_unchecked_uses(self):
+        todos = self.translate(SOURCE + """
+fn cache(g: &Geometry) -> usize {
+    let mesh = g.mesh.as_ref().unwrap();
+    let alias = mesh;
+    alias.faces_start.borrow().len()
+}
+fn cache_mut(g: &Geometry) { g.mesh.as_ref().unwrap().faces_start.borrow_mut().clear(); }
+fn mutate(g: &mut Geometry) { g.mesh.as_mut().unwrap().faces.push(2); }
+fn take(g: &mut Geometry) -> bool { g.mesh.take().is_some() }
+fn relay(g: &Geometry) -> usize { direct(g.mesh.as_ref().unwrap()) }
+fn handle(g: &Geometry) -> usize { Rc::strong_count(&g.handle) }
+fn leak(g: &Geometry) -> &Vec<u32> { &g.mesh.as_ref().unwrap().faces }
+fn export<'a>(g: &'a Geometry, slot: &mut Option<&'a Vec<u32>>) {
+    *slot = Some(&g.mesh.as_ref().unwrap().faces);
+}
+fn pattern(g: &Geometry) -> bool {
+    if let Some(m) = &g.mesh { m.faces_start.borrow().is_empty() } else { true }
+}
+""")
+        for name in ("cache", "cache_mut", "mutate", "take", "relay", "handle", "leak", "export", "pattern"):
+            self.assertTrue(todos[name], name)
