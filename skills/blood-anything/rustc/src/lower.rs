@@ -13,7 +13,7 @@ mod transparent;
 mod wide;
 mod wide_division;
 
-use crate::program::{Call, Effects, Key, Program, normalized_signature};
+use crate::program::{Call, Effects, Key, Program, builtin_derived_impl, normalized_signature};
 use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
 use hir::intravisit;
 use hir::{
@@ -5344,8 +5344,190 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
 
     // Handle sequences at the operator boundary. Recursively expanding a
     // Vec field here would never terminate for a tree with Vec<Self>.
+    // Resolve the equality implementation rustc selects for one element type.
+    // Primitive/textual leaves use Blood's native value equality; local impls
+    // (derived or handwritten) are invoked so overrides and float semantics
+    // stay exactly the Rust ones.
+    fn typed_equality_test(
+        &mut self,
+        operands: &[&'tcx Expr<'tcx>],
+        ty: Ty<'tcx>,
+        left: &str,
+        right: &str,
+    ) -> Result<String, String> {
+        if self.native_equality(ty) {
+            return Ok(format!("({left} == {right})"));
+        }
+        let tcx = self.tcx;
+        let partial_eq = tcx
+            .lang_items()
+            .get(crate::LangItem::PartialEq)
+            .ok_or("PartialEq trait")?;
+        let method = tcx
+            .associated_items(partial_eq)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "eq")
+            .map(|item| item.def_id)
+            .ok_or("PartialEq::eq")?;
+        if let ty::Param(_) = ty.peel_refs().kind()
+            && let Some(owner) = self.bound_trait(method, ty)
+        {
+            self.operations.push(Operation {
+                owner,
+                method,
+                name: "eq".into(),
+                declaration: "fn eq(arg0: Self, arg1: Self) -> bool".into(),
+                result: "bool".into(),
+                arg_count: 2,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: None,
+                method_types: Vec::new(),
+                concrete_witness: false,
+            });
+            let name = crate::types::trait_name(self.tcx, owner);
+            return Ok(format!("{name}.eq({left}, {right})"));
+        }
+        let Some((key, negate)) = self.local_equality(method, ty, ty, false) else {
+            return Err("equality element implementation".into());
+        };
+        let call = self.invoke_instantiated(key, operands, None, None, Some(&[left, right]))?;
+        Ok(if negate { format!("!({call})") } else { call })
+    }
+
+    // Lower Vec equality at the operator boundary. Recursively expanding the
+    // elements structurally would not terminate for Vec<Self>, while resolving
+    // the element implementation preserves handwritten PartialEq exactly.
+    fn vec_operator_equality(
+        &mut self,
+        operator: hir::HirId,
+        x: &'tcx Expr<'tcx>,
+        y: &'tcx Expr<'tcx>,
+        vector: Ty<'tcx>,
+        unequal: bool,
+    ) -> Result<Option<String>, String> {
+        let ty::Adt(def, args) = *vector.peel_refs().kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_diagnostic_item(sym::Vec, def.did()) {
+            return Ok(None);
+        }
+        let elem = args.type_at(0);
+        // The operator loop only reads elements. Keep the existing inert-data
+        // restriction as a conservative proof until non-Copy generic witnesses
+        // are represented without the legacy Copy fallback.
+        let Some(clone_method) = self.tcx.lang_items().clone_fn() else {
+            return Err("Clone::clone".into());
+        };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let unproven_generic_copy = matches!(elem.kind(), ty::Param(_) | ty::Alias(..))
+            && !self.tcx.type_is_copy_modulo_regions(env, elem);
+        if unproven_generic_copy
+            || !self.program.types.cloneable_data(elem)
+            || self.handwritten_clone_in_tree(elem, clone_method, 0, &mut HashSet::new())
+        {
+            return Err("vector equality element is not clone-inert".into());
+        }
+        let suffix = operator.local_id.as_u32();
+        let left = self.unique_local(format!("baVecEqL{suffix}"));
+        let right = self.unique_local(format!("baVecEqR{suffix}"));
+        let at = self.unique_local(format!("baVecEqAt{suffix}"));
+        let equal = self.unique_local(format!("baVecEq{suffix}"));
+        let same = self.unique_local(format!("baVecEqSame{suffix}"));
+        let vector_ty = self.ty(vector.peel_refs())?;
+        let left_item = format!("{left}[{at}]");
+        let right_item = format!("{right}[{at}]");
+        let item_test = self.typed_equality_test(&[x, y], elem, &left_item, &right_item)?;
+        let body = block(&[
+            format!("let {left}: {vector_ty} = {}", self.expr(x)?),
+            format!("let {right}: {vector_ty} = {}", self.expr(y)?),
+            format!("let {equal}: bool = {left}.len() == {right}.len()"),
+            format!("let {at}: u64 = 0"),
+            format!(
+                "while {equal} && {at} < {left}.len() {}",
+                block(&[
+                    format!("let {same}: bool = {item_test}"),
+                    format!("if !{same} {{ {equal} = false }}"),
+                    format!("{at} += 1"),
+                ])
+            ),
+            if unequal {
+                format!("!({equal})")
+            } else {
+                equal.clone()
+            },
+        ]);
+        Ok(Some(body))
+    }
+
+    // Resolve a handwritten PartialEq implementation for a leaf type.
+    // PartialEq receives shared references in Rust, so Blood's default read
+    // passing uses the existing values without copying them. Derived
+    // implementations are deliberately left to the structural walker.
+    fn handwritten_equality(
+        &mut self,
+        left: &str,
+        ty: Ty<'tcx>,
+        right: &str,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let Some(partial_eq) = tcx.lang_items().get(crate::LangItem::PartialEq) else {
+            return Ok(None);
+        };
+        let Some(method) = tcx
+            .associated_items(partial_eq)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "eq")
+            .map(|item| item.def_id)
+        else {
+            return Ok(None);
+        };
+        let args = tcx.mk_args(&[ty.into(), ty.into()]);
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let Ok(Some(instance)) = ty::Instance::try_resolve(tcx, env, method, args) else {
+            return Ok(None);
+        };
+        let target = instance.def_id();
+        if target == method || !target.is_local() {
+            return Ok(None);
+        }
+        let Some(imp) = tcx.impl_of_assoc(target) else {
+            return Ok(None);
+        };
+        let trait_impl = tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization()
+            .def_id;
+        if tcx.is_lang_item(trait_impl, crate::LangItem::PartialEq)
+            && builtin_derived_impl(tcx, imp, trait_impl, sym::PartialEq)
+        {
+            return Ok(None);
+        }
+        let Some(clone_method) = tcx.lang_items().clone_fn() else {
+            return Err("Clone::clone".into());
+        };
+        if !self.program.types.cloneable_data(ty)
+            || self.handwritten_clone_in_tree(ty, clone_method, 0, &mut HashSet::new())
+        {
+            return Err("equality data is not clone-inert".into());
+        }
+        let key = self.call_key(target, instance.args)?;
+        if self.program.functions[&key].todo.is_some() {
+            return Err("handwritten equality implementation".into());
+        }
+        let name = self.program.functions[&key].name.clone();
+        self.calls.push(crate::program::Call {
+            target: key,
+            handles_error: false,
+            origins: vec![None],
+        });
+        Ok(Some(format!("{name}({left}, {right})")))
+    }
+
     fn structural_comparison(
-        &self,
+        &mut self,
         left: &str,
         ty: Ty<'tcx>,
         right: &str,
@@ -5391,7 +5573,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     }
 
     fn structural_equality(
-        &self,
+        &mut self,
         left: &str,
         ty: Ty<'tcx>,
         right: &str,
@@ -5433,6 +5615,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         {
             let (_, test) = self.structural_comparison(left, ty, right)?;
             return Ok(vec![format!("({test})")]);
+        }
+        if !ty.is_structural_eq_shallow(self.tcx)
+            && let Some(custom) = self.handwritten_equality(left, ty, right)?
+        {
+            return Ok(vec![custom]);
         }
         // Option has a library PartialEq implementation. For user types the
         // shallow structural marker certifies derive only at this level.
@@ -9068,6 +9255,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let rhs = self.slice_operand(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
+                // A handwritten ne is not necessarily !eq. Dispatch it before
+                // structural equality would negate the eq-shaped comparison.
+                if equality
+                    && op.node.as_str() == "!="
+                    && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
+                    && let Some((key, negate)) =
+                        self.local_equality(id, left, self.check.expr_ty(y), true)
+                    && !negate
+                {
+                    return self.invoke(key, &[x, y], None);
+                }
                 // Compare both operands exactly once and in source order.
                 // Only use structural equality when every field supports it.
                 if equality
@@ -9117,6 +9315,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             format!("({result})"),
                         ]));
                     }
+                }
+                if equality
+                    && let Some(compared) =
+                        self.vec_operator_equality(e.hir_id, x, y, left, op.node.as_str() == "!=")?
+                {
+                    return Ok(compared);
                 }
                 let textual = |ty: Ty<'tcx>| {
                     let peeled = ty.peel_refs();

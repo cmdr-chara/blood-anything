@@ -3394,6 +3394,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if tcx.is_intrinsic(id, sym::ub_checks) && args.is_empty() {
             return Ok(rustc_middle::mir::RuntimeChecks::UbChecks.value(tcx.sess).to_string());
         }
+        if tcx.is_intrinsic(id, sym::discriminant_value) && args.len() == 1 {
+            return self.enum_discriminant(&args[0]);
+        }
         // A direct import is identified by its linker symbol, C calling
         // convention and entire signature. A local Rust function with the
         // same spelling, or an alias of another symbol, is unrelated.
@@ -11519,6 +11522,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
         if self.program.types.tree_map(ty)
+            && name == "eq"
+            && args.len() == 1
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::PartialEq))
+        {
+            return self.tree_map_equality(e, receiver, ty, args);
+        }
+        if self.program.types.tree_map(ty)
             && name == "clone_from"
             && args.len() == 1
             && tcx
@@ -12258,6 +12270,71 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok((setup, greater, equal))
     }
 
+    // BTreeMap equality compares lengths and then key/value pairs in sorted
+    // iteration order. The sorted-vector representation has the same order;
+    // each element comparison dispatches to the exact PartialEq implementation
+    // selected by rustc, including handwritten float equality below Value.
+    fn tree_map_equality(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        map: Ty<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        if args.len() != 1 || self.check.expr_ty(&args[0]).peel_refs() != map {
+            return Err("tree map equality operands".into());
+        }
+        let ty::Adt(_, params) = map.kind() else {
+            return Err("tree map equality receiver".into());
+        };
+        let (key, value) = (params.type_at(0), params.type_at(1));
+        let Some(clone_method) = self.tcx.lang_items().clone_fn() else {
+            return Err("Clone::clone".into());
+        };
+        for part in [key, value] {
+            if !self.program.types.cloneable_data(part)
+                || self.handwritten_clone_in_tree(part, clone_method, 0, &mut HashSet::new())
+            {
+                return Err("tree map equality data is not clone-inert".into());
+            }
+        }
+        let n = e.hir_id.local_id.as_u32();
+        let [left, right, at, equal, same] = ["L", "R", "At", "Eq", "Same"]
+            .map(|part| self.unique_local(format!("baTreeEq{part}{n}")));
+        let pair_ty = format!("({}, {})", self.ty(key)?, self.ty(value)?);
+        let key_test = self.typed_equality_test(
+            &[receiver, &args[0]],
+            key,
+            &format!("({left}[{at}]).0"),
+            &format!("({right}[{at}]).0"),
+        )?;
+        let value_test = self.typed_equality_test(
+            &[receiver, &args[0]],
+            value,
+            &format!("({left}[{at}]).1"),
+            &format!("({right}[{at}]).1"),
+        )?;
+        Ok(block(&[
+            format!("let {left}: Vec<{pair_ty}> = {}", self.expr(receiver)?),
+            format!("let {right}: Vec<{pair_ty}> = {}", self.expr(&args[0])?),
+            format!("let {equal}: bool = {left}.len() == {right}.len()"),
+            format!("let {at}: u64 = 0"),
+            format!(
+                "while {equal} && {at} < {left}.len() {}",
+                block(&[
+                    format!("let {same}: bool = {key_test}"),
+                    format!(
+                        "if {same} {}",
+                        block(&[format!("{same} = {value_test}")])
+                    ),
+                    format!("if !{same} {{ {equal} = false }}"),
+                    format!("{at} += 1"),
+                ])
+            ),
+            equal,
+        ]))
+    }
+
     // Pop larger keys first and reverse once. On a tie keep the original
     // key and the value from the appended map.
     fn append_map(
@@ -12605,7 +12682,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // impls distinguish a deep structural copy from user code. Non-local
     // types use their library impls, which for the representable container
     // shapes are structural copies of cloneable contents.
-    fn handwritten_clone_in_tree(
+    pub(super) fn handwritten_clone_in_tree(
         &self,
         value: Ty<'tcx>,
         clone_method: DefId,
