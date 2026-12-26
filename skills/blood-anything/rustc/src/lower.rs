@@ -232,6 +232,11 @@ impl LocalNames {
     }
 }
 
+pub(super) struct RawByteSlice<'tcx> {
+    pub source: &'tcx Expr<'tcx>,
+    pub len: String,
+}
+
 pub struct Lower<'a, 'tcx> {
     program: &'a Program<'tcx>,
     tcx: TyCtxt<'tcx>,
@@ -259,6 +264,7 @@ pub struct Lower<'a, 'tcx> {
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    raw_byte_slices: HashMap<hir::HirId, RawByteSlice<'tcx>>,
     lazy_iterators: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     char_cursors: HashMap<hir::HirId, text::CharCursor>,
     text_splits: HashSet<hir::HirId>,
@@ -586,6 +592,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             byte_buffer_casts: HashMap::new(),
+            raw_byte_slices: HashMap::new(),
             lazy_iterators: HashMap::new(),
             char_cursors: HashMap::new(),
             text_splits: HashSet::new(),
@@ -7494,6 +7501,22 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     {
                         let local_ty = self.program.types.signature_type(ty)?;
                         lines.push(format!("let {}: {local_ty} = {}", self.local_name(key), view?));
+                        continue;
+                    }
+                    if let Some(init) = local.init
+                        && local.els.is_none()
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) =
+                            local.pat.kind
+                        && let Some((source, len)) = self.raw_parts_byte_source(init)
+                        && self.single_pointer_use(b, key)
+                    {
+                        let bound = self.unique_local(format!(
+                            "baRawSliceLen{}",
+                            init.hir_id.local_id.as_u32()
+                        ));
+                        let len = self.expr(len)?;
+                        lines.push(format!("let {bound}: u64 = {len}"));
+                        self.raw_byte_slices.insert(key, RawByteSlice { source, len: bound });
                         continue;
                     }
                     if let Some(init) = local.init

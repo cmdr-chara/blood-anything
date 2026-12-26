@@ -1684,7 +1684,31 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("generic trait operation".into());
         }
-        if sig.safety().is_unsafe() || sig.inputs().len() != args.len() {
+        if sig.inputs().len() != args.len() {
+            return Err("unsupported trait operation".into());
+        }
+        // An unsafe trait operation is representable when each raw mutable
+        // byte-pointer input is directly constructed from a proven
+        // MaybeUninit<u8> backing slice. The pointer itself is not a Blood
+        // value: the operation ABI passes the backing mutable byte view and
+        // the Rust zero-based cursor belonging to that input.
+        let raw_byte_args: Vec<usize> = args
+            .iter()
+            .enumerate()
+            .filter(|(index, arg)| {
+                matches!(
+                    sig.inputs()[*index].kind(),
+                    ty::RawPtr(pointee, hir::Mutability::Mut) if *pointee == tcx.types.u8
+                ) && matches!(
+                    declaration_sig.inputs()[*index].kind(),
+                    ty::RawPtr(pointee, hir::Mutability::Mut) if *pointee == tcx.types.u8
+                ) && self
+                    .byte_raw_pointer_source(arg, hir::Mutability::Mut)
+                    .is_some()
+            })
+            .map(|(index, _)| index)
+            .collect();
+        if sig.safety().is_unsafe() && raw_byte_args.is_empty() {
             return Err("unsupported trait operation".into());
         }
         let this = tcx.types.self_param;
@@ -1714,6 +1738,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let compound_assign = tcx.item_name(method).as_str().ends_with("_assign");
         let mut lowered: Vec<Option<String>> = vec![None; args.len()];
         let mut byte_buffer_args = Vec::new();
+        let mut raw_byte_cursors = Vec::new();
         if compound_assign && args.len() == 2 {
             lowered[1] = Some(self.direct_value(args[1])?);
             lowered[0] = Some(self.direct_value(args[0])?);
@@ -1723,7 +1748,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 while let E::Use(inner, _) | E::DropTemps(inner) = function_arg.kind {
                     function_arg = inner;
                 }
-                lowered[index] = Some(if let Some(assoc) = self.byte_buffer_projection(self.check.expr_ty(arg)) {
+                lowered[index] = Some(if raw_byte_args.contains(&index) {
+                    let source = self
+                        .byte_raw_pointer_source(arg, hir::Mutability::Mut)
+                        .ok_or("raw byte buffer provenance")?;
+                    let base = self.expr(source)?;
+                    format!("({base})[..]")
+                } else if let Some(assoc) = self.byte_buffer_projection(self.check.expr_ty(arg)) {
                     let formal = declaration_sig.inputs()[index];
                     if self.byte_buffer_projection(formal) != Some(assoc)
                         || !matches!(formal.peel_refs().kind(), ty::Alias(_, alias)
@@ -1830,6 +1861,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 continue;
             }
             let ty = operand_type(raw_ty);
+            if raw_byte_args.contains(&index) {
+                params.push(format!("mut arg{index}: [Option<u8>]"));
+                params.push(format!("mut baCursor{index}: i64"));
+                values.push(format!("mut {}", lowered[index].take().unwrap()));
+                let cursor = self.unique_local(format!(
+                    "baCursorArg{}x{index}",
+                    e.hir_id.local_id.as_u32()
+                ));
+                values.push(format!("mut {cursor}"));
+                raw_byte_cursors.push(cursor);
+                continue;
+            }
             let byte_buffer_input = byte_buffer_args.iter().any(|&(slot, _)| slot == index);
             if self.byte_buffer_projection(ty).is_some() != byte_buffer_input {
                 return Err("associated buffer input".into());
@@ -2413,7 +2456,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             declaration: format!("fn {name}({}) -> {result}{view_row}", params.join(", ")),
             result: result.clone(),
             name: name.clone(),
-            arg_count: args.len(),
+            arg_count: params.len(),
             fallible: channel_error || error_value,
             error_value,
             constant: false,
@@ -2528,6 +2571,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 format!("{owner_name}.{name}({})", values.join(", "))
             };
+        if !raw_byte_cursors.is_empty() {
+            let mut lines: Vec<String> = raw_byte_cursors
+                .iter()
+                .map(|cursor| format!("let {cursor}: i64 = 0i64"))
+                .collect();
+            lines.push(call);
+            call = block(&lines);
+        }
         if let Some((rhs, value)) = compound_rhs {
             call = format!("{{ let {rhs} = {value}; {call} }}");
         }

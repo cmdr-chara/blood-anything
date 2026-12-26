@@ -297,6 +297,87 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         (capacity <= storage_width).then_some(source)
     }
 
+    // Prove `slice.as_ptr().cast::<u8>()` or the mutable form when the slice
+    // elements are genuine MaybeUninit<u8>. Unlike the associated-buffer
+    // proof above, the target is the byte element itself: the whole backing
+    // storage is passed as a mutable/initialized view and the callee contract
+    // determines the initialized prefix. Only effect-free structural places
+    // are accepted because the raw pointer may be consumed after construction.
+    pub(super) fn byte_raw_pointer_source(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+        mutability: Mutability,
+    ) -> Option<&'tcx Expr<'tcx>> {
+        let expr = strip_trivial_hir(expr);
+        let E::MethodCall(_, cast_input, [], _) = expr.kind else {
+            return None;
+        };
+        let cast = self.check.type_dependent_def_id(expr.hir_id)?;
+        let cast_item = match mutability {
+            Mutability::Mut => rustc_span::sym::ptr_cast,
+            Mutability::Not => rustc_span::sym::const_ptr_cast,
+        };
+        if !self.tcx.is_diagnostic_item(cast_item, cast) {
+            return None;
+        }
+        let ty::RawPtr(pointee, mutability_of_pointer) = *self.check.raw.expr_ty(expr).kind() else {
+            return None;
+        };
+        if pointee != self.tcx.types.u8 || mutability_of_pointer != mutability {
+            return None;
+        }
+        let cast_input = strip_trivial_hir(cast_input);
+        let E::MethodCall(_, source, [], _) = cast_input.kind else {
+            return None;
+        };
+        let as_ptr = self.check.type_dependent_def_id(cast_input.hir_id)?;
+        let name = match mutability {
+            Mutability::Mut => "as_mut_ptr",
+            Mutability::Not => "as_ptr",
+        };
+        if !self.inherent_slice_method(as_ptr, &[name]) {
+            return None;
+        }
+        let ty::RawPtr(element, element_mutability) = *self.check.expr_ty(cast_input).kind() else {
+            return None;
+        };
+        if element_mutability != mutability || !crate::types::maybe_uninit_u8(self.tcx, element) {
+            return None;
+        }
+        if !self.byte_buffer_place(source) {
+            return None;
+        }
+        Some(source)
+    }
+
+    // Resolve `core::slice::from_raw_parts(ptr, len)` when the pointer is the
+    // proven immutable byte view of a MaybeUninit<u8> backing slice. The
+    // caller still decides how the resulting bytes are consumed; this helper
+    // only proves element type, origin and input shape with rustc types.
+    pub(super) fn raw_parts_byte_source(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let expr = strip_trivial_hir(expr);
+        let E::Call(fun, [ptr, len]) = expr.kind else {
+            return None;
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return None;
+        };
+        if !self.tcx.is_diagnostic_item(rustc_span::sym::slice_from_raw_parts, id) {
+            return None;
+        }
+        let output_ty = self.check.expr_ty(expr).peel_refs();
+        if !matches!(output_ty.kind(), ty::Slice(element) if *element == self.tcx.types.u8)
+            || !self.check.expr_ty(len).is_usize()
+        {
+            return None;
+        }
+        let source = self.byte_raw_pointer_source(ptr, Mutability::Not)?;
+        Some((source, len))
+    }
+
     // The only supported use of that provenance is the unique direct mutable
     // reborrow `&mut *ptr` feeding a trait operation whose formal input is
     // the proven associated buffer type. Removing the entry makes a second

@@ -24,6 +24,7 @@
 // SOFTWARE.
 
 use super::*;
+use crate::program::strip_trivial_hir;
 use crate::LangItem;
 use hir::def::DefKind;
 use rustc_middle::ty::TypeVisitableExt;
@@ -4855,6 +4856,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             // behavior, so trapping is a sound refinement.
             return Ok("{ assert false }".into());
         }
+        if let [_, _] = args
+            && !id.is_local()
+            && tcx.is_diagnostic_item(sym::slice_from_raw_parts, id)
+        {
+            // Raw byte slices carry provenance rather than a Blood value. A
+            // single use by `str::from_utf8_unchecked` is reconstructed at
+            // that use; standalone materialization is not representable.
+            return Err("raw byte slice use".into());
+        }
         if let [bytes] = args
             && !id.is_local()
             && tcx.is_diagnostic_item(sym::str_from_utf8_unchecked, id)
@@ -4867,6 +4877,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             // trap if the contract is violated; valid inputs are exact.
             let suffix = e.hir_id.local_id.as_u32();
             let input = self.unique_local(format!("baUtf8Unchecked{suffix}"));
+            let mut raw_parts = None;
+            if let hir::ExprKind::Path(hir::QPath::Resolved(None, path)) =
+                strip_trivial_hir(bytes).kind
+                && let hir::def::Res::Local(local) = path.res
+            {
+                raw_parts = self.raw_byte_slices.remove(&local);
+            }
+            if raw_parts.is_none()
+                && let Some((source, len_expr)) = self.raw_parts_byte_source(bytes)
+            {
+                raw_parts = Some(RawByteSlice { source, len: self.expr(len_expr)? });
+            }
+            if let Some(RawByteSlice { source, len }) = raw_parts {
+                let copied = self.unique_local(format!("baUtf8Bytes{suffix}"));
+                let at = self.unique_local(format!("baUtf8At{suffix}"));
+                let byte = self.unique_local(format!("baUtf8Byte{suffix}"));
+                let mut lines = Vec::new();
+                lines.push(format!(
+                    "let {input}: [Option<u8>] = ({})[..]",
+                    self.expr(source)?
+                ));
+                lines.push(format!("let {copied}: Vec<u8> = []"));
+                lines.push(format!(
+                    "for {at} in 0u64..{len} {{ match {input}[{at}] {{ .Some({byte}) => {copied}.push({byte}), .None => {{ assert false }} }} }}"
+                ));
+                lines.push(format!(
+                    "match (try std.text.from_utf8_slice({copied}[..])) {{ .Ok(baUtf8Text) => baUtf8Text, .Err(_) => {{ assert false }} }}"
+                ));
+                return Ok(block(&lines));
+            }
             if let Some(uninit) = crate::program::unsafe_utf8::byte_source(
                 self.tcx,
                 self.check.raw,
