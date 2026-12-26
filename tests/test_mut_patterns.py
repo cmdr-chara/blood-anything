@@ -178,3 +178,63 @@ pub fn valid() -> i32 { 1 }
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         for name in ["interior", "rebind"]:
             self.assertEqual(todos[name], "non-scalar tuple binding", name)
+
+    def test_match_field_writeback(self):
+        report = self.translate("""
+struct Limit { value: i32, initial: i32 }
+struct Names { values: Vec<i32>, defaults: Vec<i32> }
+enum Mode { Number(Limit), List(Names) }
+struct Config { mode: Mode, observed: i32 }
+impl Config {
+    fn read(&self) -> i32 {
+        match &self.mode {
+            Mode::Number(n) => n.value,
+            Mode::List(s) => s.values[0],
+        }
+    }
+    fn reset(&mut self, early: bool) -> i32 {
+        match &mut self.mode {
+            Mode::Number(n) => {
+                n.value = n.initial;
+                if early { return self.read(); }
+                n.value += 1;
+                self.observed = self.read();
+                self.mode = Mode::Number(Limit { value: 9, initial: 4 });
+            }
+            Mode::List(s) => s.values = s.defaults.clone(),
+        }
+        10 + self.read()
+    }
+}
+pub fn change(n: u32) -> i32 {
+    let mode = if n % 3 == 0 { Mode::List(Names { values: vec![5], defaults: vec![8] }) }
+        else { Mode::Number(Limit { value: 3, initial: 4 }) };
+    let mut c = Config { mode, observed: 0 };
+    let x = c.reset(n % 3 == 1);
+    x * 100 + c.observed * 10 + c.read()
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["change"])
+        self.assertEqual(report["verified_samples"], 128)
+        (self.port / "match_test.blood").write_text("""namespace baport
+test "read and replace owner in match after last payload use" {
+    assert change(0) == 1808 && change(1) == 404 && change(2) == 1959
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_nested_mutation_stays_blocked(self):
+        report = self.translate("""
+struct Data { items: Vec<i32> }
+enum Mode { On(Data), Off }
+fn update(mode: &mut Mode) {
+    match mode {
+        Mode::On(p) => p.items[0] = 5,
+        _ => {}
+    }
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertEqual(todos["update"], "mutable pattern alias")
