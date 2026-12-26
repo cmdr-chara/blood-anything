@@ -2380,25 +2380,41 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             let else_env = env.clone();
             let then = self.eval_block(target, then_env, gas, path)?;
             let otherwise = self.eval_block(otherwise, else_env, gas, path)?;
-            return Ok(self.value(
-                format!(
+            let shape = if matches!(then.shape, MirShape::FormattedText)
+                && matches!(otherwise.shape, MirShape::FormattedText)
+            {
+                MirShape::FormattedText
+            } else {
+                MirShape::Plain
+            };
+            return Ok(MirValue {
+                text: format!(
                     "(if {} == {} {{ {} }} else {{ {} }})",
                     discr.text, literals[0], then.text, otherwise.text
                 ),
-                then.ty,
-            ));
+                ty: then.ty,
+                shape,
+            });
         }
         let mut expr = self.eval_block(otherwise, env.clone(), gas, path)?;
         for ((_, target), literal) in cases.iter().zip(&literals).rev() {
             let arm_env = env.clone();
             let arm = self.eval_block(*target, arm_env, gas, path)?;
-            expr = self.value(
-                format!(
+            let shape = if matches!(arm.shape, MirShape::FormattedText)
+                && matches!(expr.shape, MirShape::FormattedText)
+            {
+                MirShape::FormattedText
+            } else {
+                MirShape::Plain
+            };
+            expr = MirValue {
+                text: format!(
                     "(if {} == {literal} {{ {} }} else {{ {} }})",
                     discr.text, arm.text, expr.text
                 ),
-                arm.ty,
-            );
+                ty: arm.ty,
+                shape,
+            };
         }
         return Ok(expr);
     }
@@ -2738,6 +2754,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 mir::TerminatorKind::Goto { .. }
                     | mir::TerminatorKind::Call { .. }
                     | mir::TerminatorKind::Return
+                    | mir::TerminatorKind::SwitchInt { .. }
             )
         {
             path.remove(&start);
@@ -2843,7 +2860,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                             inputs.push(input);
                         }
                         let direct_write = self.is_formatter_write_str(id);
-                        let fmt_write = self.is_formatter_write_fmt(id)
+                        let fmt_write = self.is_formatter_write_fmt(id, nested_args)
                             && matches!(
                                 inputs.get(1).map(|input| &input.shape),
                                 Some(MirShape::FormattedText)

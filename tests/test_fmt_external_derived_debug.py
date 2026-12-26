@@ -49,6 +49,20 @@ impl<T> core::fmt::Debug for GenericManual<T> {
     }
 }
 
+pub struct Ignoring(pub usize);
+impl core::fmt::Debug for Ignoring {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "ignored")
+    }
+}
+
+pub struct Twice(pub usize);
+impl core::fmt::Debug for Twice {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        core::fmt::Write::write_fmt(f, format_args!("{}{}", self.0, self.0))
+    }
+}
+
 pub struct StaticManual;
 impl core::fmt::Debug for StaticManual {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -67,6 +81,24 @@ pub struct Branchy(pub usize);
 impl core::fmt::Debug for Branchy {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         if self.0 == 0 { write!(f, "zero") } else { write!(f, "n{}", self.0) }
+    }
+}
+
+pub struct Matchy(pub usize);
+impl core::fmt::Debug for Matchy {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self.0 {
+            0 => write!(f, "zero"),
+            1 => write!(f, "one"),
+            _ => write!(f, "n{}", self.0),
+        }
+    }
+}
+
+pub struct PartialWrite(pub usize);
+impl core::fmt::Debug for PartialWrite {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        if self.0 == 0 { write!(f, "zero") } else { Ok(()) }
     }
 }
 
@@ -91,7 +123,7 @@ pub struct Interior(pub std::cell::Cell<u8>);
 '''
 
 APP = r'''
-use depfmt::{Branchy, CloneEffect, ExtNamed, ExtTuple, ExtUnit, GenericManual, Interior, Manual, ManualText, MultiWrite, StaticManual};
+use depfmt::{Branchy, CloneEffect, ExtNamed, ExtTuple, ExtUnit, GenericManual, Interior, Manual, ManualText, MultiWrite, StaticManual, Matchy, PartialWrite, Ignoring, Twice};
 
 pub fn named(x: ExtNamed) -> String {
     format!("{x:?}")
@@ -128,6 +160,18 @@ pub fn manual(x: Manual) -> String {
     format!("{x:?}")
 }
 
+pub fn ignore_effect() -> (usize, String) {
+    let mut calls = 0usize;
+    let text = format!("{:?}", { calls += 1; Ignoring(9) });
+    (calls, text)
+}
+
+pub fn twice_effect() -> (usize, String) {
+    let mut calls = 0usize;
+    let text = format!("{:?}", { calls += 1; Twice(8) });
+    (calls, text)
+}
+
 pub fn manual_static() -> String {
     format!("{:?}", StaticManual)
 }
@@ -154,6 +198,14 @@ pub fn generic_u32() -> String {
     manual_generic(GenericManual(5, 1u32))
 }
 
+pub fn matchy(x: Matchy) -> String {
+    format!("{x:?}")
+}
+
+pub fn partial_write(x: PartialWrite) -> String {
+    format!("{x:?}")
+}
+
 pub fn branchy(x: Branchy) -> String {
     format!("{x:?}")
 }
@@ -172,7 +224,7 @@ pub fn interior(x: Interior) -> String {
 '''
 
 ORACLE = r'''
-use depfmt::{make, ExtTuple, ExtUnit, Manual, ManualText, GenericManual, StaticManual};
+use depfmt::{make, ExtTuple, ExtUnit, Manual, ManualText, GenericManual, StaticManual, Branchy, Matchy};
 fn main() {
     println!("{}", app::named(make(7, "a\n'é".to_string())));
     println!("{}", app::tuple(ExtTuple(9, vec![false, true].into_boxed_slice())));
@@ -189,7 +241,15 @@ fn main() {
     println!("{}|{}", me.0, me.1);
     println!("{}", app::manual_generic(GenericManual(5, true)));
     println!("{}", app::manual_text(ManualText("é🦀")));
+    let ie = app::ignore_effect();
+    println!("{}|{}", ie.0, ie.1);
+    let te = app::twice_effect();
+    println!("{}|{}", te.0, te.1);
     println!("{}", app::manual_static());
+    println!("{}", app::branchy(Branchy(0)));
+    println!("{}", app::branchy(Branchy(4)));
+    println!("{}", app::matchy(Matchy(1)));
+    println!("{}", app::matchy(Matchy(7)));
 }
 '''
 
@@ -237,15 +297,15 @@ class ExternalDerivedDebug(unittest.TestCase):
             (app / "src/lib.rs").write_text(APP)
             (app / "src/main.rs").write_text(ORACLE)
             oracle = subprocess.check_output(["cargo", "run", "--quiet"], cwd=app, text=True).splitlines()
-            self.assertEqual(len(oracle), 13)
+            self.assertEqual(len(oracle), 19)
 
             port = root / "port"
             subprocess.run([*CLI, app / "Cargo.toml", port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ("named", "tuple", "unit", "no_clone", "reuse", "effect", "literal", "manual", "manual_literal", "manual_effect", "manual_generic", "generic_u32", "manual_text", "manual_static"):
+            for name in ("named", "tuple", "unit", "no_clone", "reuse", "effect", "literal", "manual", "manual_literal", "manual_effect", "manual_generic", "generic_u32", "manual_text", "manual_static", "ignore_effect", "twice_effect", "branchy", "matchy"):
                 self.assertIsNone(items[name]["todo"], name)
-            for name in ("bad_clone", "interior", "branchy", "multi_write"):
+            for name in ("bad_clone", "interior", "multi_write", "partial_write"):
                 self.assertIsNotNone(items[name]["todo"], name)
 
             checked = subprocess.run(
@@ -274,7 +334,14 @@ class ExternalDerivedDebug(unittest.TestCase):
                 '    assert manual_effect() == (1u64, ' + blood_string(oracle[9].split('|', 1)[1]) + ')',
                 '    assert manual_generic<bool>(Ext_depfmt__GenericManual { field0: 5u64, field1: true }) == ' + blood_string(oracle[10]),
                 '    assert manual_text(Ext_depfmt__ManualText { field0: "é🦀" }) == ' + blood_string(oracle[11]),
-                '    assert manual_static() == ' + blood_string(oracle[12]),
+                '    assert ignore_effect() == (1u64, ' + blood_string(oracle[12].split('|', 1)[1]) + ')',
+                '    assert twice_effect() == (1u64, ' + blood_string(oracle[13].split('|', 1)[1]) + ')',
+                '    assert manual_static() == ' + blood_string(oracle[14]),
+                '    assert branchy(Ext_depfmt__Branchy { field0: 0u64 }) == ' + blood_string(oracle[15]),
+                '    assert branchy(Ext_depfmt__Branchy { field0: 4u64 }) == ' + blood_string(oracle[16]),
+                '    assert matchy(Ext_depfmt__Matchy { field0: 1u64 }) == ' + blood_string(oracle[17]),
+                '    assert matchy(Ext_depfmt__Matchy { field0: 7u64 }) == ' + blood_string(oracle[18]),
+
 
                 '}',
                 '',

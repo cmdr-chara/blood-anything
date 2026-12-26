@@ -280,19 +280,33 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     // `write_fmt` is the formatting protocol entry used by `write!`. In the
     // in-memory formatter its `Arguments` have already been reduced to exact
     // UTF-8 text by the MIR formatter, and the writer cannot fail.
-    pub(super) fn is_formatter_write_fmt(&self, id: DefId) -> bool {
+    pub(super) fn is_formatter_write_fmt(
+        &self,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> bool {
         let tcx = self.tcx();
-        if tcx.crate_name(id.krate).as_str() != "core"
+        if !matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
             || !tcx.def_path_str(id).contains("fmt::")
             || tcx.item_name(id).as_str() != "write_fmt"
         {
             return false;
         }
         let sig = tcx.instantiate_bound_regions_with_erased(
-            tcx.fn_sig(id).instantiate_identity().skip_normalization(),
+            tcx.fn_sig(id).instantiate(tcx, args).skip_normalization(),
         );
         let inputs = sig.inputs();
+        let formatter_receiver = matches!(
+            inputs.first().map(|input| input.kind()),
+            Some(ty::Ref(_, receiver, hir::Mutability::Mut))
+                if matches!(receiver.kind(), ty::Adt(def, _)
+                    if matches!(
+                        tcx.def_path_str(def.did()).as_str(),
+                        "core::fmt::Formatter" | "std::fmt::Formatter"
+                    ))
+        );
         if inputs.len() != 2
+            || !formatter_receiver
             || !matches!(inputs[1].kind(), ty::Adt(def, _)
                 if tcx.def_path_str(def.did()).contains("fmt::Arguments"))
         {
