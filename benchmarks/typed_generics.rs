@@ -5270,6 +5270,108 @@ fn cipher_expect_snapshots() {
     println!("}}");
 }
 
+fn regex_set_matches() {
+    fn bool_vec(values: &[bool]) -> String {
+        format!(
+            "[{}]",
+            values
+                .iter()
+                .map(|value| value.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+
+    fn print_case(
+        flavor: &str,
+        case: usize,
+        set_type: &str,
+        iter_type: &str,
+        len_fn: &str,
+        any_fn: &str,
+        all_fn: &str,
+        matched_fn: &str,
+        iter_fn: &str,
+        capacity: usize,
+        hits: &[bool],
+        matched_any: bool,
+        matched_all: bool,
+    ) {
+        let len = hits.iter().filter(|hit| **hit).count();
+        let which = bool_vec(hits);
+        println!("test \"regex {flavor} set matches {case}\" {{");
+        println!(
+            "    let matches = {set_type} {{ field0: Ext_regex_automata__PatternSet {{ len: {len}u64, which: {which} }} }}"
+        );
+        println!("    assert {len_fn}(matches) == {capacity}u64");
+        println!("    assert {any_fn}(matches) == {matched_any}");
+        println!("    assert {all_fn}(matches) == {matched_all}");
+        for index in 0..=capacity {
+            let expected = hits.get(index).copied().unwrap_or(false);
+            println!("    assert {matched_fn}(matches, {index}u64) == {expected}");
+        }
+        println!("    let iter = {iter_fn}(move matches)");
+        println!("    assert iter.it == (0u64, {capacity}u64)");
+        println!("    assert iter.patset.len == {len}u64 && iter.patset.which == {which}");
+        println!("    let _iter_type: {iter_type} = iter");
+        println!("}}");
+    }
+
+    let patterns = [r"foo", r"bar", r"[aeiou]"];
+    for (case, text) in ["foo bar", "foo", "zzz"].iter().enumerate() {
+        let string_set = regex::RegexSet::new(patterns).unwrap();
+        let string = string_set.matches(text);
+        let capacity = string.len();
+        let hits = (0..capacity)
+            .map(|index| string.matched(index))
+            .collect::<Vec<_>>();
+        assert_eq!(string.matched_any(), hits.iter().any(|hit| *hit));
+        assert_eq!(string.matched_all(), hits.iter().all(|hit| *hit));
+        assert!(!string.matched(capacity));
+        print_case(
+            "string",
+            case,
+            "SetMatches_2",
+            "SetMatchesIntoIter_2",
+            "regexset__string__SetMatches_len",
+            "regexset__string__SetMatches_matched_any",
+            "regexset__string__SetMatches_matched_all",
+            "regexset__string__SetMatches_matched",
+            "regexset__string__SetMatches_into_iter",
+            capacity,
+            &hits,
+            string.matched_any(),
+            string.matched_all(),
+        );
+
+        let bytes_set = regex::bytes::RegexSet::new(patterns).unwrap();
+        let bytes = bytes_set.matches(text.as_bytes());
+        assert_eq!(bytes.len(), capacity);
+        let byte_hits = (0..capacity)
+            .map(|index| bytes.matched(index))
+            .collect::<Vec<_>>();
+        assert_eq!(byte_hits, hits);
+        assert_eq!(bytes.matched_any(), string.matched_any());
+        assert_eq!(bytes.matched_all(), string.matched_all());
+        assert!(!bytes.matched(capacity));
+        print_case(
+            "bytes",
+            case,
+            "SetMatches",
+            "SetMatchesIntoIter",
+            "regexset__bytes__SetMatches_len",
+            "regexset__bytes__SetMatches_matched_any",
+            "regexset__bytes__SetMatches_matched_all",
+            "regexset__bytes__SetMatches_matched",
+            "regexset__bytes__SetMatches_into_iter",
+            capacity,
+            &byte_hits,
+            bytes.matched_any(),
+            bytes.matched_all(),
+        );
+    }
+}
+
 fn regex_matches() {
     let string_re = regex::Regex::new("α+").unwrap();
     let bytes_re = regex::bytes::Regex::new("α+").unwrap();
@@ -6517,6 +6619,7 @@ fn main() {
             typed_fmt::forward_regex();
             byte_search();
             regex_matches();
+            regex_set_matches();
             regex_cow_snapshots();
             typed_witness::regex();
         }
