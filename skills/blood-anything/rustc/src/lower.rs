@@ -4,6 +4,7 @@ mod integer;
 mod iter;
 mod mir_inline;
 mod text;
+mod thread_local;
 mod traits;
 mod wide;
 
