@@ -4033,6 +4033,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .is_some_and(|imp| tcx.is_automatically_derived(imp))
     }
 
+    fn eq_method(&self, method: DefId) -> Option<DefId> {
+        let owner = self.tcx.trait_of_assoc(method)?;
+        self.tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "eq")
+            .map(|item| item.def_id)
+    }
+
     // The standard shared-reference impl forwards both eq and ne. Resolve
     // the same method on the referent, including a user override of ne.
     fn local_equality(
@@ -4053,12 +4062,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             // Only the actual trait default is equivalent to !eq.
             if unequal && target == method {
-                let owner = tcx.trait_of_assoc(method)?;
-                let eq = tcx
-                    .associated_items(owner)
-                    .in_definition_order()
-                    .find(|item| item.name().as_str() == "eq")?;
-                let (target, types) = self.resolved(eq.def_id, args);
+                let (target, types) = self.resolved(self.eq_method(method)?, args);
                 if !target.is_local() {
                     return None;
                 }
@@ -4075,6 +4079,32 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             left = lhs;
             right = rhs;
         }
+    }
+
+    // Option compares two Some payloads with eq, even for Option::ne.
+    // Keep a handwritten implementation as a real call in that match arm.
+    fn option_equality_key(&self, operator: hir::HirId, ty: Ty<'tcx>) -> Option<Key<'tcx>> {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return None;
+        };
+        if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
+            return None;
+        }
+        let inner = args.type_at(0);
+        if !inner.is_adt()
+            || inner.is_structural_eq_shallow(self.tcx)
+            || !self.program.types.is_copy(inner)
+        {
+            return None;
+        }
+        let method = self.eq_method(self.check.type_dependent_def_id(operator)?)?;
+        let (key, _) = self.local_equality(method, inner, inner, false)?;
+        if let Some(function) = self.program.functions.get(&key)
+            && (!function.effects.mutable.is_empty() || !function.owned.is_empty())
+        {
+            return None;
+        }
+        Some(key)
     }
 
     // Blood compares these representations by value. Check every leaf so that
@@ -7243,7 +7273,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     let n = e.hir_id.local_id.as_u32();
                     let a = self.unique_local(format!("baEqL{n}"));
                     let b = self.unique_local(format!("baEqR{n}"));
-                    if let Ok((tycode, joined)) = self.structural_comparison(&a, comparison, &b) {
+                    let mut comparison_code = self.structural_comparison(&a, comparison, &b);
+                    if comparison_code.is_err()
+                        && let Some(key) = self.option_equality_key(e.hir_id, comparison)
+                    {
+                        let l = self.unique_local(format!("baSomeL{n}"));
+                        let r = self.unique_local(format!("baSomeR{n}"));
+                        let call =
+                            self.invoke_instantiated(key, &[x, y], None, None, Some(&[&l, &r]))?;
+                        let test = format!(
+                            "(match ({a}, {b}) {{ (.None, .None) => true, (.Some({l}), .Some({r})) => {call}, _ => false }})"
+                        );
+                        comparison_code = Ok((self.ty(comparison)?, test));
+                    }
+                    if let Ok((tycode, joined)) = comparison_code {
                         let result = if op.node.as_str() == "==" {
                             joined
                         } else {

@@ -163,6 +163,23 @@ pub fn zones(a: &[Zone], b: &[Zone]) -> bool { a != b }
 pub fn arrays(x: i32) -> u32 { ([Zone(0),Zone(x)] == [Zone(0),Zone(1)]) as u32 }
 """
 
+OPTION_IDS = """
+use std::marker::PhantomData;
+pub struct Id<T> { raw: u32, marker: PhantomData<fn() -> T> }
+impl<T> Clone for Id<T> { fn clone(&self) -> Self { *self } }
+impl<T> Copy for Id<T> {}
+impl<T> PartialEq for Id<T> {
+    fn eq(&self, b: &Self) -> bool { self.raw % 10 == b.raw % 10 }
+    fn ne(&self, b: &Self) -> bool { self.raw == b.raw }
+}
+pub fn same<T>(a: Option<Id<T>>, b: Option<Id<T>>) -> bool { a == b }
+pub fn probe(x: u32) -> u32 {
+    let a: Option<Id<u32>> = if x == 0 { None } else { Some(Id { raw: x, marker: PhantomData }) };
+    let b = Some(Id { raw: 2, marker: PhantomData });
+    (a == b) as u32 + 2 * (a != b) as u32 + 4 * (a != None) as u32
+}
+"""
+
 NEGATIVE = """
 #[derive(Clone, Copy)]
 pub struct Key(pub i32);
@@ -300,6 +317,21 @@ test "compare structural elements without moving either sequence" {
                   Option<Handle>.Some(Handle { name: "a", index: 1 }))
     assert !handle(Option<Handle>.Some(Handle { name: "a", index: 1 }),
                    Option<Handle>.Some(Handle { name: "b", index: 1 }))
+}
+""")
+
+    def test_optional_custom_payload(self):
+        self.verify(OPTION_IDS, ["probe"], """
+test "Option dispatches eq in the Some arm" {
+    let a = Id<u32> { raw: 2, marker: () }
+    let b = Id<u32> { raw: 12, marker: () }
+    assert Id_T__eq<u32>(a, b)
+    assert same<u32>(Option<Id<u32>>.Some(a), Option<Id<u32>>.Some(b))
+    assert same<u32>(Option<Id<u32>>.None, Option<Id<u32>>.None)
+    assert !same<u32>(Option<Id<u32>>.None, Option<Id<u32>>.Some(a))
+    assert probe(0) == 2
+    assert probe(12) == 5
+    assert probe(3) == 6
 }
 """)
 

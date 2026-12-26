@@ -1035,7 +1035,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &[&'tcx Expr<'tcx>],
         payload: Option<&str>,
         instantiation: Option<ty::GenericArgsRef<'tcx>>,
-        receiver_override: Option<&str>,
+        bound_args: Option<&[&str]>,
     ) -> Code {
         let Some(function) = self.program.functions.get(&key) else {
             if key.args.is_some() && self.program.functions.contains_key(&Key::original(key.id)) {
@@ -1284,10 +1284,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                         true
                     }
                 });
-            let mut value = if index == 0
-                && let Some(overridden) = receiver_override
-            {
-                overridden.to_owned()
+            let mut value = if let Some(&binding) = bound_args.and_then(|args| args.get(index)) {
+                binding.to_owned()
             } else if index == 0
                 && let Some(binding) = payload
             {
@@ -4959,7 +4957,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let value = self.unique_local(format!("baBoxMut{serial}"));
         let inner_ty = self.ty(inner)?;
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
-        let call = self.invoke_instantiated(key, &all, None, Some(types), Some(&value))?;
+        let call = self.invoke_instantiated(key, &all, None, Some(types), Some(&[&value]))?;
         let scope = block(&[
             format!("let {value}: {inner_ty} = {place}.take()"),
             format!("defer {place}.set(move {value})"),
