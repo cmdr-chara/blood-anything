@@ -7,6 +7,7 @@ mod enums;
 mod payload;
 mod optional_rc;
 mod rc_cell;
+pub(crate) use rc_cell::snapshot_literal;
 mod rc_collection;
 mod summaries;
 use summaries::Projection;
@@ -601,7 +602,7 @@ impl<'tcx> Types<'tcx> {
                     source = literal;
                 }
                 E::Lit(lit)
-                    if inputs.is_empty() && rc_cell::snapshot_literal(self.tcx, ty, lit.node) =>
+                    if inputs.is_empty() && snapshot_literal(self.tcx, ty, lit.node) =>
                 {
                     break;
                 }

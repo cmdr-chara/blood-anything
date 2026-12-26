@@ -2706,6 +2706,14 @@ impl<'tcx> Function<'tcx> {
         if self.snapshot_borrows {
             self.snapshot_text = true;
         }
+        // A direct None creates neither a loan nor an owner of the payload.
+        // Preserve the full Option ABI whenever it is available. Otherwise
+        // expose only the tag at the output boundary, like direct Ok above.
+        let absent = || {
+            let tail = direct_tail(body.value)?;
+            let check = tcx.typeck_body(body.id());
+            loan_option_none(tcx, check, tail).then_some(tail.hir_id)
+        };
         if !self.snapshot_text
             && !self.error_value
             && types.borrowed(output)
@@ -2714,6 +2722,11 @@ impl<'tcx> Function<'tcx> {
             && !types.mutable_view_output(output)
             && !types.mutable_loan_output(output)
         {
+            if let Some(site) = absent() {
+                self.output_constructor = Some(site);
+                self.output = "Option<()>".into();
+                return Ok(());
+            }
             return Err("escaping borrow".into());
         }
         // Copy-out loans keep priority whenever their body projection really
@@ -2788,6 +2801,10 @@ impl<'tcx> Function<'tcx> {
         } else {
             match types.signature_type(output) {
                 Ok(name) => name,
+                Err(_) if let Some(site) = absent() => {
+                    self.output_constructor = Some(site);
+                    "Option<()>".into()
+                }
                 Err(reason) => {
                     let Some(tail) = direct_tail(body.value) else {
                         return Err(reason);
@@ -3445,6 +3462,10 @@ pub struct Program<'tcx> {
     pub functions: HashMap<Key<'tcx>, Function<'tcx>>,
     pub global_names: HashSet<String>,
     pub into_string: std::cell::Cell<bool>,
+    // Vec<T> dereferences to its element slice for every T. A generic caller
+    // can therefore forward the standard witness even when the element type is
+    // an associated projection; emit the blanket witness once when needed.
+    pub std_vec_deref_blanket: std::cell::Cell<bool>,
     // Concrete standard implementors (Vec/array/slice) that need a synthesized
     // Deref impl because a generic body is instantiated on them:
     // (trait, implementor, target, body).
@@ -5172,6 +5193,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         types,
         functions,
         into_string: std::cell::Cell::new(false),
+        std_vec_deref_blanket: std::cell::Cell::new(false),
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
@@ -6176,26 +6198,32 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         // Vec, array or slice. The bodies are the exact standard semantics:
         // Vec<T> and [T; N] deref to a view of their elements, [T] to itself.
         if tcx.lang_items().deref_trait() == Some(id) {
-            let mut seen = std::collections::HashSet::new();
-            for (owner, implementor, target, body) in program.std_deref_impls.borrow().iter() {
-                if *owner != id || !seen.insert((implementor.clone(), target.clone())) {
-                    continue;
-                }
+            let emit = |generics: &str, implementor: &str, target: &str, body: &str| {
                 let arguments = if associated.is_empty() {
                     String::new()
                 } else {
-                    format!("<{}>", vec![target.clone(); associated.len()].join(", "))
+                    format!("<{}>", vec![target; associated.len()].join(", "))
                 };
-                // A bound alone can register a container without any live
-                // call to deref. Such a trait only needs a marker impl.
+                // Bounds without a live deref call only need a marker impl.
                 let method = if operations.contains_key("deref") {
                     format!("fn deref(arg0: {implementor}) -> {target} {{ {body} }}")
                 } else {
                     String::new()
                 };
-                definitions.push(format!(
-                    "impl {name}{arguments} for {implementor} {{\n    {method}\n}}"
-                ));
+                format!("impl{generics} {name}{arguments} for {implementor} {{\n    {method}\n}}")
+            };
+            if program.std_vec_deref_blanket.get() {
+                definitions.push(emit("<T>", "Vec<T>", "[T]", "arg0[..]"));
+            }
+            let mut seen = std::collections::HashSet::new();
+            for (owner, implementor, target, body) in program.std_deref_impls.borrow().iter() {
+                if program.std_vec_deref_blanket.get() && implementor.starts_with("Vec<") {
+                    continue;
+                }
+                if *owner != id || !seen.insert((implementor.clone(), target.clone())) {
+                    continue;
+                }
+                definitions.push(emit("", implementor, target, body));
             }
         }
         if matches!(

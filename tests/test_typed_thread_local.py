@@ -240,10 +240,13 @@ pub fn write(x: i64) { CURRENT.with(|c| c.set(x)) }
 pub fn update(x: i64) -> i64 { let old = read(); write(x); old }
 pub fn effect(hits: &mut i64) { CURRENT.with(|c| c.set({ *hits += 1; *hits })) }
 pub fn replace() -> i64 { CURRENT.with(|c| c.replace(4)) }
+pub fn replace_effect(hits: &mut i64) -> i64 {
+    CURRENT.with(|c| c.replace({ *hits += 1; *hits }))
+}
 '''
         report = self.translate(source)
         blocked = {item["name"] for item in report["functions"] if item["todo"]}
-        self.assertEqual(blocked, {"effect", "replace"})
+        self.assertEqual(blocked, {"effect", "replace_effect"})
         port = (self.port / "port.blood").read_text()
         service = re.search(r"fn read\(.*?needs \{ (BaThreadCell\d+) \}", port)[1]
         self.assertEqual(len(set(re.findall(r"pub service (BaThreadCell\d+)", port))), 2)
@@ -253,6 +256,7 @@ fn main() {
     for x in [5, -56, 0, i64::MAX] {
         println!("        assert update({x}) == ({})", update(x));
         println!("        assert fetch() == ({})", fetch());
+        println!("        assert replace() == ({})", replace());
         println!("        assert read() == ({})", read());
     }
 }
@@ -275,6 +279,65 @@ CHECKS
     }
 }
 '''.replace("CellService", service).replace("CHECKS", checks))
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+    def test_optional_cell_presence_and_exchange(self):
+        source = r'''
+use std::cell::Cell;
+thread_local! { static SLOT: Cell<Option<i32>> = const { Cell::new(None) }; }
+pub fn present() -> bool { SLOT.with(|c| c.get().is_some()) }
+pub fn absent() -> bool { SLOT.with(|c| c.get().is_none()) }
+pub fn exchange(x: Option<i32>) -> Option<i32> { SLOT.with(|c| c.replace(x)) }
+pub fn observed(x: &mut i32) -> bool {
+    SLOT.with(|c| c.replace({ *x += 1; None }).is_some())
+}
+'''
+        report = self.translate(source)
+        blocked = {item["name"] for item in report["functions"] if item["todo"]}
+        self.assertEqual(blocked, {"observed"})
+        port = (self.port / "port.blood").read_text()
+        service, = re.findall(r"pub service (BaThreadCell\d+)", port)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for x in [None, Some(i32::MIN), Some(0), Some(i32::MAX), None] {
+        let old = exchange(x);
+        let expected = match old {
+            Some(n) => format!(".Some(v) => v == {n}i32, .None => false"),
+            None => ".Some(_) => false, .None => true".to_owned(),
+        };
+        println!("        assert match exchange(Option<i32>.{x:?}) {{ {expected} }}");
+        println!("        assert present() == {}", present());
+        println!("        assert absent() == {}", absent());
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        (self.port / "presence_test.blood").write_text(r'''
+namespace baport
+layer Slot: CellService {
+    let state: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(2147483648i64)
+    fn get() -> Option<i32> {
+        let value = state.load(std.sync.Ordering.Acquire)
+        if value == 2147483648i64 { .None } else { .Some(value.to_i32()) }
+    }
+    fn set(value: Option<i32>) {
+        let bits = match value { .Some(v) => v.to_i64(), .None => 2147483648i64 }
+        state.store(bits, std.sync.Ordering.Release)
+    }
+}
+test "presence and previous contents" {
+    provide { Slot } {
+'''.replace("CellService", service) + checks + "    }\n}\n")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db",
+                        self.root / "check.db"], cwd=self.port, check=True)
         result = subprocess.check_output(
             ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
             cwd=self.port, text=True,
@@ -534,7 +597,8 @@ pub fn observable() -> u32 { MASK.with(|_| std::process::id()) }
 pub fn writer() { STATE.set(123) }
 ''')
         blocked = {f["name"] for f in report["functions"] if f["todo"]}
-        self.assertTrue({"address", "writes", "lazy", "capture", "escape", "indirect",
+        self.assertNotIn("writes", blocked)
+        self.assertTrue({"address", "lazy", "capture", "escape", "indirect",
                          "observable", "writer"} <= blocked, blocked)
 
     def test_reject_cells_with_other_uses(self):

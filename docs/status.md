@@ -19,9 +19,9 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 12,701 checked bodies out of 29,796 (42.63%) across 49 libraries and one binary. The remaining 17,095 bodies have TODOs. The checked subset includes 1,107 of 1,560 bodies in `pz-core` (70.96%) and 732 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.23, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 12,761 checked bodies out of 29,796 (42.83%) across 49 libraries and one binary. The remaining 17,035 bodies have TODOs. The checked subset includes 1,107 of 1,560 bodies in `pz-core` (70.96%) and 732 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
-The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 322 native Blood tests passed. The fixtures contain 4,477 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
+The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. In the current run, all 326 native Blood tests passed. The fixtures contain 4,696 assertions, including direct calls to generic `GameCharacter<I>` getters, chat settings, table operations, radial menu angles and serialization. In a separate run, all 22 infallible getters tested with conflicting borrows trapped as expected.
 
 ~~~sh
 git clone https://github.com/H4ZM47/pz-rs.git ../pz-rs
@@ -39,7 +39,7 @@ For optional fields with a projected payload, the host supplies `Option<ChildVie
 
 ### Shared allocations and serialization in pz-rs
 
-The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generates 208 of the 322 native tests for the linked package, with 3,591 assertions. Tests interleave two thread-local random number generators across crate boundaries and compare the raw bits of colors and degradation values with Rust. Java reader cases check the cursor position after truncated input and compare floating-point results by bits. Cases include parser searches, bitwise float packet round trips, inventory item methods and the state returned by `SpriteModel::set`. Four network tests compare each returned writer and its receiver byte for byte after chained writes and check the final access-denied packet. Eight exercise `TableRef` length and emptiness, including the fallible getters during a write. Another 30 cover chat, Java maps, global objects and retired table values. It checks 48 pairs of table handles against `TableRef::ptr_eq` with no borrow, a reader or a writer. Rust owns the tables and assigns one token per allocation. Two more getters use snapshots after changes through aliases (seven preset limits and four frame indices). The three serialization tests compare 15 byte buffers, including supplementary Unicode characters. The table map and garbage collector remain in Rust.
+The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generates 212 of the 326 native tests for the linked package, with 3,810 assertions. Two UTF-16 comparisons each cover 100 pairs of strings, including surrogate pairs and the endpoints of the Unicode range. Other tests check absent handles and a save request consumed exactly once. Tests interleave two thread-local random number generators across crate boundaries and compare the raw bits of colors and degradation values with Rust. Java reader cases check the cursor position after truncated input and compare floating-point results by bits. Cases include parser searches, bitwise float packet round trips, inventory item methods and the state returned by `SpriteModel::set`. Four network tests compare each returned writer and its receiver byte for byte after chained writes and check the final access-denied packet. Eight exercise `TableRef` length and emptiness, including the fallible getters during a write. Another 30 cover chat, Java maps, global objects and retired table values. It checks 48 pairs of table handles against `TableRef::ptr_eq` with no borrow, a reader or a writer. Rust owns the tables and assigns one token per allocation. Two more getters use snapshots after changes through aliases (seven preset limits and four frame indices). The three serialization tests compare 15 byte buffers, including supplementary Unicode characters. The table map and garbage collector remain in Rust.
 
 Run from the repository root after translating the workspace above. The Rust oracle builds `pz-engine` and needs the native build dependencies of pz-rs.
 
@@ -105,27 +105,27 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 61.95% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in one library, `libm`.** It left 2,546 bodies (38.05%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 with Blood 0.0.23 the experimental driver generated 62.24% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It generated every active source body in one library, `libm`.** It left 2,527 bodies (37.76%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,102 native Blood tests with Clang 19. Separate fixtures passed 115 tests covering iterators (60), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding (2), matrix indexing (1) and JSON reader construction (1). Eight negative cases trapped as expected, including integer overflow and out-of-bounds pixel access.
+All ten packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 2,107 native Blood tests with Clang 19. Separate fixtures passed 115 tests covering iterators (60), tuple images (41), image buffers (8), dependency MIR in `imageproc` (2), `RegexSet` and replacement forwarding (2), matrix indexing (1) and JSON reader construction (1). Nine negative cases trapped as expected, including integer overflow and out-of-bounds pixel access.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 893 | 444 | 66.79% | 442 |
+| Rust | 1,337 | 895 | 442 | 66.94% | 442 |
 | imageproc | 504 | 216 | 288 | 42.86% | 90 |
 | itertools | 914 | 448 | 466 | 49.02% | 51 |
 | itoa | 26 | 6 | 20 | 23.08% | 1 |
 | ryu | 40 | 28 | 12 | 70.00% | 1 |
 | regex | 311 | 174 | 137 | 55.95% | 67 |
 | log | 81 | 57 | 24 | 70.37% | 22 |
-| json | 1,009 | 640 | 369 | 63.43% | 560 |
-| image | 1,441 | 655 | 786 | 45.45% | 226 |
+| json | 1,009 | 654 | 355 | 64.82% | 563 |
+| image | 1,441 | 658 | 783 | 45.66% | 228 |
 | libm | 1,029 | 1,029 | 0 | 100% | 642 |
-| **Total** | **6,692** | **4,146** | **2,546** | **61.95%** | **2,102** |
+| **Total** | **6,692** | **4,165** | **2,527** | **62.24%** | **2,107** |
 
-The ten translations took 19.72 seconds in sequence. The native test commands took 28.19 seconds with fresh databases. The regex byte replacement trait now requires both `no_expansion` and `replace_append`. The standalone `no_expansion` body for byte slices is available, but the driver cannot generate a complete trait implementation for them yet.
+The ten translations took 48.60 seconds in sequence. The native test commands took 25.60 seconds with fresh databases. All 4,146 previously generated signatures at `8ad3cca` remain. In `image`, a generic `Deref` implementation for `Vec<T>` replaces the byte-only implementation and supports `ImageBuffer::from_vec` with an associated subpixel type. The regex byte replacement trait now requires both `no_expansion` and `replace_append`. The standalone `no_expansion` body for byte slices is available, but the driver cannot generate a complete trait implementation for them yet.
 
-The JSON fixtures call 58 generic deserializer bodies with owned and borrowed maps. They compare the error text for unconsumed entries against Rust. The iterator fixtures compare predicate calls as well as the result of `find_or_first`.
+The JSON fixtures call 58 generic deserializer bodies with owned and borrowed maps. They compare the error text for unconsumed entries against Rust. Thirteen generic `MapKey` methods and the reader forwarding method exercise escaped and borrowed strings with test readers. The checks cover visitor selection, cursor position and scratch storage. The iterator fixtures compare predicate calls as well as the result of `find_or_first`.
 
 The builder fixtures check the receiver and the returned value after 72 syntax updates across the four regex builders and eight setters on `log::RecordBuilder`. A mutable partial view can return the original receiver when rustc identifies a unique mutable input and the final expression names that input.
 
@@ -217,7 +217,7 @@ The driver represents `PhantomData` as unit and retains type arguments on the en
 
 Local closure probes check 32 tuple updates in TheAlgorithms/Rust and 80 results from the two `roundeven` entry points and their wrappers in `libm`. The floating-point comparisons include signed zeros, halfway cases, subnormals, infinities and NaNs. On macOS arm64, the public `rint` functions select the `frintn` instruction, which lowers to `round_ties_even`.
 
-Six Fibonacci functions account for 1,118 comparisons. The tests check both words of every 128-bit value, including both members of the pair returned by the recursive logarithmic helper. Two functions run through index 186 and four through 185. The mapped character collector in `gronsfeld::process` runs in both directions on six strings, comparing each result byte for byte.
+Eight Fibonacci functions account for 1,491 calls. The tests check both words of every 128-bit value, including both members of the pair returned by the recursive logarithmic helper. Three functions run through index 186 and five through 185. A separate call to `memoized_fibonacci(187)` traps on overflow. The mapped character collector in `gronsfeld::process` runs in both directions on six strings, comparing each result byte for byte.
 
 The text and collection tests compare 156 letter shifts, six Morse fragments, four XOR vectors and one complete character table. Two depreciation functions each receive six inputs, checking error variants and every returned float by its bits. The disjoint set constructors in TheAlgorithms/Rust and `imageproc` each receive four sizes, including zero. Each returned collection counts once. Together these nine functions account for 187 comparisons.
 

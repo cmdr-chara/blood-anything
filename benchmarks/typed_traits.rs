@@ -106,10 +106,44 @@ pub struct MutableImageProbe {{ data: [u8; 16], width: u32, height: u32 }}");
 }}");
 }
 
+fn image_from_vec() {
+    let constructor = "images__buffer__ImageBuffer_P__std__vec__Vec__P_as_traits__Pixel___Subpixel___from_vec";
+    println!("test \"image buffer length and trailing bytes\" {{");
+    for (width, height, len) in [(0, 1, 0), (2, 1, 7), (2, 1, 8), (2, 1, 9), (u32::MAX, u32::MAX, 1)] {
+        let bytes: Vec<u8> = (0..len).collect();
+        let image = image::ImageBuffer::<image::Rgba<u8>, _>::from_vec(width, height, bytes.clone());
+        println!("    match {constructor}<u8, Rgba<u8>>({width}u32, {height}u32, {bytes:?}) {{");
+        if let Some(image) = image {
+            println!("        .Some(img) => {{");
+            println!("            assert img.width == {}u32", image.width());
+            println!("            assert img.height == {}u32", image.height());
+            println!("            assert img.data.len() == {}u64", image.as_raw().len());
+            for (i, byte) in image.as_raw().iter().enumerate() {
+                println!("            assert img.data[{i}] == {byte}u8");
+            }
+            println!("        }}, .None => assert false");
+        } else {
+            println!("        .Some(_) => assert false, .None => assert true");
+        }
+        println!("    }}");
+    }
+    println!("}}");
+}
+
 pub fn image_generic_mutation() {
+    image_from_vec();
     print_mutable_image_probe();
-    println!("test \"image generic in-place operations\" {{");
     let initial = MutableImageProbe::new().data;
+    let mut probe = MutableImageProbe::new();
+    let shared = probe.to_pixel_view().is_none();
+    let exclusive = image::GenericImage::to_pixel_view_mut(&mut probe).is_none();
+    println!("test \"default pixel views preserve the image\" {{");
+    println!("    let p = MutableImageProbe {{ data: {initial:?}, width: 4, height: 4 }}");
+    println!("    assert (match to_pixel_view<Luma<u8>, MutableImageProbe>(p) {{ .None => true, .Some(_) => false }}) == {shared}");
+    println!("    assert (match to_pixel_view_mut<Luma<u8>, MutableImageProbe>(mut p) {{ .None => true, .Some(_) => false }}) == {exclusive}");
+    println!("    assert p.data == {:?}", probe.data);
+    println!("}}");
+    println!("test \"image generic in-place operations\" {{");
     let unary: [(&str, fn(&mut MutableImageProbe)); 4] = [
         ("invert", |p| image::imageops::invert(p)),
         ("flip_horizontal_in_place", |p| image::imageops::flip_horizontal_in_place(p)),
@@ -1341,6 +1375,7 @@ pub fn json() {
         ("u128", ", move arg1: (u64, u64)", 10, "arg1.0"),
         ("unit", "", 4, "0"),
         ("borrowed_str", ", arg1: str", 5, "arg1.len()"),
+        ("str", ", arg1: str", 11, "arg1.len()"),
         ("string", ", move arg1: str", 6, "arg1.len()"),
     ] {
         println!(

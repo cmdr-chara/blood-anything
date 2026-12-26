@@ -2261,13 +2261,14 @@ fn signed_wide_recovered() {
 fn wide_fibonacci() {
     use the_algorithms_rust::dynamic_programming::{
         classical_fibonacci, fibonacci, logarithmic_fibonacci, matrix_fibonacci,
-        recursive_fibonacci,
+        memoized_fibonacci, recursive_fibonacci,
     };
     for n in 0..=186 {
         if n % 10 == 0 {
             println!("test \"Fibonacci from {n}\" {{");
         }
         check_words(&format!("classical_fibonacci({n})"), classical_fibonacci(n));
+        check_words(&format!("memoized_fibonacci({n})"), memoized_fibonacci(n));
         check_words(
             &format!("logarithmic_fibonacci({n})"),
             logarithmic_fibonacci(n),
@@ -7390,6 +7391,7 @@ fn json_utf8_as_str_oracle() {
     println!("    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {{ .Err(witness_json_error()) }}");
     println!("    fn discard(mut arg0: Self) -> () {{ () }}");
     println!("    fn ignore_str(mut arg0: Self) -> std.Result<(), Error> {{ .Ok(()) }}");
+    println!("    fn parse_str(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<str>, Error> {{ .Err(witness_json_error()) }}");
     println!("    fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> {{ .Ok(Option<u8>.None) }}");
     println!("    fn peek(mut arg0: Self) -> std.Result<Option<u8>, Error> {{ .Ok(Option<u8>.None) }}");
     println!("    fn peek_position(arg0: Self) -> Position {{ Position {{ line: arg0.line, column: arg0.column }} }}");

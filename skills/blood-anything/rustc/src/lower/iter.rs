@@ -3103,6 +3103,41 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    // Only the standard UTF-16 encoders can be consumed eagerly here.
+    // Their next() and u16 comparisons have no observable effects.
+    fn utf16_comparison(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        left: &'tcx Expr<'tcx>,
+        right: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let source = |operand: &'tcx Expr<'tcx>| match operand.kind {
+            E::MethodCall(_, text, [], _)
+                if self.is_text_call(operand, &["encode_utf16"])
+                    && self.check.expr_ty(text).peel_refs().is_str() => Some(text),
+            _ => None,
+        };
+        let (Some(left), Some(right)) = (source(left), source(right)) else {
+            return Ok(None);
+        };
+        self.helper("baUtf16");
+        let a = self.unique_local("baLeftUnits".into());
+        let b = self.unique_local("baRightUnits".into());
+        let at = self.unique_local("baUnitIndex".into());
+        let order = self.ty(self.check.expr_ty(e))?;
+        Ok(Some(block(&[
+            format!("let {a} = baUtf16({})", self.expr(left)?),
+            format!("let {b} = baUtf16({})", self.expr(right)?),
+            format!("let {at}: u64 = 0"),
+            format!("while {at} < {a}.len() && {at} < {b}.len() && {a}[{at}] == {b}[{at}] {{ {at} += 1 }}"),
+            format!(
+                "if {at} == {a}.len() && {at} == {b}.len() {{ {order}.Equal }} \
+                 else if {at} == {a}.len() || ({at} < {b}.len() && {a}[{at}] < {b}[{at}]) {{ {order}.Less }} \
+                 else {{ {order}.Greater }}"
+            ),
+        ])))
+    }
+
     pub(super) fn reduce(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -3110,6 +3145,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         name: &str,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
+        if let ("cmp", [right]) = (name, args)
+            && self.iterator_method(e, "cmp")
+            && let Some(value) = self.utf16_comparison(e, recv, right)?
+        {
+            return Ok(value);
+        }
         if let ("rfind", [predicate]) = (name, args) {
             return self.reverse_find(e, recv, predicate);
         }

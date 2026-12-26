@@ -1190,6 +1190,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         false
     }
 
+    // Vec<T> always dereferences to [T], even when T is a projection.
+    // Keep references distinct: the Target of &Vec<T> is Vec<T>.
+    fn forwarded_std_vec_deref(&self, tr: DefId, actual: Ty<'tcx>) -> bool {
+        if self.tcx.lang_items().deref_trait() != Some(tr)
+            || !actual.ty_adt_def().is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+            || !self.trait_bound_proven(tr, actual)
+        {
+            return false;
+        }
+        self.program.std_vec_deref_blanket.set(true);
+        true
+    }
+
     // String and &str both become Blood str. Only direct borrowed arguments
     // can be cloned here: moving a container may invalidate other shared data.
     fn string_substitution(
@@ -1335,6 +1348,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                             bound.self_ty() == arg
                                 && crate::types::trait_includes(self.tcx, bound.def_id(), tr)
                         }))
+                    || self.forwarded_std_vec_deref(tr, arg)
             });
             if !forwarded {
                 return Err("unresolved trait argument".into());
@@ -11497,8 +11511,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let old = self.unique_local(format!("baHashOld{n}"));
                 let kt = self.ty(key_ty)?;
                 let vt = self.ty(value_ty)?;
-                let key = self.expr(key)?;
-                let value = self.expr(value)?;
+                let key = self.direct_value(key)?;
+                let value = self.direct_value(value)?;
                 lines.extend([
                     format!("let {k}: {kt} = {key}"),
                     format!("let {v}: {vt} = {value}"),

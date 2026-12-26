@@ -15,6 +15,58 @@ use std::fmt::Write;
 use std::path::Path;
 use std::{cell::Cell, rc::Rc};
 
+fn absent_handles() -> (String, String) {
+    use pz_inventory::{ItemContext, ItemEnv, api::Offline, env::NoItemEnv};
+    use pz_lua_api::chat::ChatPlayers;
+
+    struct NoPlayers;
+    impl ChatPlayers for NoPlayers {}
+
+    fn check(test: &mut String, call: &str, absent: bool) {
+        writeln!(test, "    assert (match {call} {{ .None => true, .Some(_) => false }}) == {absent}").unwrap();
+    }
+
+    let mut items = String::from("namespace ba_pz_inventory\ntest \"offline inventory defaults\" {\n");
+    for id in [i16::MIN, -1, 0, i16::MAX] {
+        check(&mut items, &format!("template<NoItemEnv>(NoItemEnv {{}}, {id}i16)"),
+              NoItemEnv.template(id).is_none());
+    }
+    for name in ["", "Base.Axe", "è"] {
+        check(&mut items, &format!("api__Offline_script(Offline {{}}, {name:?})"),
+              Offline.script(name).is_none());
+        check(&mut items, &format!("create_item<Offline>(Offline {{}}, {name:?})"),
+              Offline.create_item(name).is_none());
+    }
+    items.push_str("}\n");
+
+    let mut chat = String::from("namespace ba_pz_lua_api\ntest \"absent chat players\" {\n");
+    check(&mut chat, "instance_5<NoPlayers>(NoPlayers {})", NoPlayers.instance().is_none());
+    for index in [0, 1, usize::MAX] {
+        check(&mut chat, &format!("player_2<NoPlayers>(NoPlayers {{}}, {index}u64)"),
+              NoPlayers.player(index).is_none());
+    }
+    chat.push_str("}\n");
+    (items, chat)
+}
+
+fn utf16_order() -> String {
+    let mut tests = String::from("namespace ba_pz_scripts\ntest \"script and Lua UTF-16 ordering\" {\n");
+    // The leading surrogate of U+10000 sorts before U+E000 in UTF-16.
+    let texts = ["", "a", "ab", "a\0", "\u{d7ff}", "\u{e000}", "\u{ffff}",
+                 "\u{10000}", "\u{10001}", "\u{10ffff}"];
+    for a in texts {
+        for b in texts {
+            let args = format!("\"{}\", \"{}\"", a.escape_unicode(), b.escape_unicode());
+            let script = pz_scripts::java::compare(a, b);
+            let lua = pz_kahlua::exec::java_compare(a, b);
+            writeln!(tests, "    assert match compare({args}) {{ .{script:?} => true, _ => false }}").unwrap();
+            writeln!(tests, "    assert match ba_pz_kahlua.java_compare({args}) {{ .{lua:?} => true, _ => false }}").unwrap();
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn value_tags() -> String {
     use pz_kahlua::vm::{LuaClosure, NativeFunction};
 
@@ -1741,6 +1793,38 @@ test "reset an initialized visited map twice" {{
     tests
 }
 
+fn save_requests(module: &str) -> String {
+    use pz_kahlua::{Thread, stdlib};
+    use pz_lua_api::{bind_character_sim, bind_game_window::take_save_request};
+
+    let mut thread = Thread::new(TableRef::new());
+    stdlib::install(&mut thread, None).unwrap();
+    bind_character_sim::register_shared(&mut thread);
+    let save = stdlib::load_string("save(true)", Some("request"), thread.globals().clone()).unwrap();
+    let service = cell_service(module, "pub fn take_save_request(");
+    assert_eq!(service, cell_service(module, "priv fn request_save("));
+    let mut tests = format!(r#"namespace ba_pz_lua_api
+layer SaveRequests: {service} {{
+    let flag: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>(0)
+    fn get() -> bool {{ flag.load(.Acquire) != 0 }}
+    fn set(value: bool) {{ flag.store(if value {{ 1 }} else {{ 0 }}, .Release) }}
+}}
+test "consume pending saves once" {{
+    provide {{ SaveRequests }} {{
+"#);
+    for count in [0, 1, 0, 2, 0] {
+        for _ in 0..count {
+            thread.call(&save, &[]).unwrap();
+            tests.push_str("        request_save()\n");
+        }
+        let pending = take_save_request();
+        assert_eq!(pending, count != 0);
+        writeln!(tests, "        assert take_save_request() == {pending}").unwrap();
+    }
+    tests.push_str("    }\n}\n");
+    tests
+}
+
 fn player_count(module: &str) -> String {
     use pz_lua_api::bind_players::{num_players, set_num_players};
     let service = cell_service(module, "pub fn num_players(");
@@ -2732,6 +2816,9 @@ fn main() -> std::io::Result<()> {
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    let (items, chat) = absent_handles();
+    std::fs::write(output.join("absent_items_test.blood"), items)?;
+    std::fs::write(output.join("absent_chat_test.blood"), chat)?;
     std::fs::write(output.join("java_primitive_test.blood"), java_primitive_reads())?;
     let (class, lua, sqlite) = unicode_readers();
     std::fs::write(output.join("class_utf_test.blood"), class)?;
@@ -2783,12 +2870,15 @@ fn main() -> std::io::Result<()> {
     let misc = std::fs::read_to_string(output.join("pz_lua_api/bind_misc/mod.blood"))?;
     std::fs::write(output.join("transition_test.blood"), transition_clock(&misc))?;
     let players = std::fs::read_to_string(output.join("pz_lua_api/bind_players/mod.blood"))?;
+    let window = std::fs::read_to_string(output.join("pz_lua_api/bind_game_window/mod.blood"))?;
+    std::fs::write(output.join("save_requests_test.blood"), save_requests(&window))?;
     std::fs::write(output.join("player_count_test.blood"), player_count(&players))?;
     let maps = std::fs::read_to_string(output.join("pz_lua_api/bind_basements/mod.blood"))?;
     std::fs::write(output.join("registry_test.blood"), basement_registry(&maps))?;
     let visited = std::fs::read_to_string(output.join("pz_lua_api/worldmap/visited/mod.blood"))?;
     std::fs::write(output.join("visited_test.blood"), visited_map(&visited))?;
     std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
+    std::fs::write(output.join("utf16_order_test.blood"), utf16_order())?;
     std::fs::write(output.join("constructors_test.blood"), value_constructors())?;
     std::fs::write(output.join("square_test.blood"), square_value())?;
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;

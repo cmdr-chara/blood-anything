@@ -35,6 +35,72 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_wide_hash_insert_order_and_replacement(self):
+        source = self.root / "wide_insert.rs"
+        source.write_text("""
+use std::collections::HashMap;
+fn mark(trace: &mut u32, digit: u32, value: u128) -> u128 {
+    *trace = *trace * 10 + digit;
+    value
+}
+pub fn replace(cache: &mut HashMap<u128, u128>, trace: &mut u32, base: u128) -> Option<u128> {
+    cache.insert(mark(trace, 1, base) + mark(trace, 2, 7),
+                 mark(trace, 3, base) + mark(trace, 4, 9))
+}
+""")
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + """
+fn main() {
+    let mut cache = HashMap::new();
+    let base = (1u128 << 100) + 5;
+    let mut trace = 0;
+    assert_eq!(replace(&mut cache, &mut trace, base), None);
+    assert_eq!(trace, 1234);
+    assert_eq!(cache.get(&(base + 7)), Some(&(base + 9)));
+    assert_eq!(replace(&mut cache, &mut trace, base), Some(base + 9));
+    assert_eq!(trace, 12341234);
+    assert!(std::panic::catch_unwind(|| replace(&mut HashMap::new(), &mut 0, u128::MAX)).is_err());
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", oracle, "-C", "overflow-checks=on",
+                        "-o", binary], check=True)
+        subprocess.run([binary], check=True, capture_output=True)
+        port = self.root / "port"
+        report, _ = self.translate(source, port)
+        self.assertEqual(report["blocked"], 0)
+        (port / "insert_test.blood").write_text("""
+namespace baport
+test "insert wide key and value in Rust evaluation order" {
+    let cache: Map<(u64, u64), (u64, u64)> = Map.new()
+    let trace: u32 = 0
+    let base = (5u64, 1099511627776u64)
+    assert replace(mut cache, mut trace, base).is_none()
+    assert trace == 1234
+    let expected = Option<(u64, u64)>.Some((14u64, 1099511627776u64))
+    assert (try cache.get((12u64, 1099511627776u64))).ok() == expected
+    assert replace(mut cache, mut trace, base) == expected
+    assert trace == 12341234
+}
+""")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db",
+                        self.root / "check.db"], cwd=port, check=True)
+        subprocess.run(["blood", "test", "--engine", "native", "--db",
+                        self.root / "native.db"], cwd=port, check=True)
+        (port / "overflow_test.blood").write_text("""
+namespace baport
+test "addition overflows before insertion" {
+    let cache: Map<(u64, u64), (u64, u64)> = Map.new()
+    let trace: u32 = 0
+    let ignored = replace(mut cache, mut trace, (std.u64.MAX, std.u64.MAX))
+}
+""")
+        result = subprocess.run(["blood", "test", "--engine", "native", "--db",
+                                 self.root / "overflow.db", "overflow_test.blood"],
+                                cwd=port, capture_output=True, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("integer_overflow", result.stdout + result.stderr)
+
     def test_consuming_set_key_and_borrowed_box_receiver(self):
         source = self.root / "storage.rs"
         source.write_text("""
@@ -1697,6 +1763,57 @@ test "partial output carries the complete selected variant" {
     assert match result {
         .Detail { code: c, text: t, kind: k } => c == -13 && t == "è" && k == "input"
     }
+}
+""")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db",
+                        self.root / "check.db"], cwd=out, check=True)
+        subprocess.run(["blood", "test", "--engine", "native", "--db",
+                        self.root / "native.db"], cwd=out, check=True)
+
+    def test_direct_none_without_a_payload_representation(self):
+        source = self.root / "absent.rs"
+        source.write_text("""
+use std::{cell::RefCell, rc::Rc};
+type Slot = Rc<RefCell<String>>;
+fn missing() -> Option<Slot> { None }
+fn empty<T>() -> Option<Rc<RefCell<T>>> { Option::None }
+fn absent(_x: &mut String) -> Option<&mut dyn std::fmt::Display> { None }
+fn plain() -> Option<u32> { None }
+fn forward() -> bool { missing().is_none() }
+fn early(n: bool) -> Option<Slot> {
+    if n { return Some(Rc::default()); }
+    None
+}
+fn changed(n: &mut u32) -> Option<Slot> { *n += 1; None }
+fn main() {
+    assert!(missing().is_none() && empty::<i32>().is_none());
+    let mut s = String::from("x");
+    assert!(absent(&mut s).is_none() && s == "x");
+    assert_eq!(plain(), None);
+    assert!(early(true).is_some());
+    let mut n = 0;
+    assert!(changed(&mut n).is_none() && n == 1);
+}
+""")
+        oracle = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", source, "-o", oracle], check=True)
+        subprocess.run([oracle], check=True)
+        out = self.root / "port"
+        _, functions = self.translate(source, out)
+        for name in ("missing", "empty", "absent", "plain"):
+            self.assertFalse(functions[name]["todo"])
+        for name in ("forward", "early", "changed"):
+            self.assertTrue(functions[name]["todo"])
+        (out / "absent_test.blood").write_text("""
+namespace baport
+test "absent payload needs neither a handle nor a loan" {
+    assert match missing() { .None => true, .Some(_) => false }
+    assert match empty<i32>() { .None => true, .Some(_) => false }
+    let s = "x".clone()
+    assert match absent(mut s) { .None => true, .Some(_) => false }
+    assert s == "x"
+    let ordinary: Option<u32> = plain()
+    assert match ordinary { .None => true, .Some(_) => false }
 }
 """)
         subprocess.run(["blood", "check", "--json", "--all-errors", "--db",

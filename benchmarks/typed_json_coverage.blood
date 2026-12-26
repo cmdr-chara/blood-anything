@@ -104,6 +104,9 @@ impl BaTrait_serde_de_Visitor<u64> for CowProbeVisitor {
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> {
         std.Result<u64, Error>.Ok(1000 + arg1.len())
     }
+    fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<u64, Error> {
+        std.Result<u64, Error>.Ok(1500 + arg1.len())
+    }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<u64, Error> {
         std.Result<u64, Error>.Ok(0)
     }

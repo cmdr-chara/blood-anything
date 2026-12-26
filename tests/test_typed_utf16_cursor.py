@@ -8,6 +8,17 @@ from test_typed import CLI, TOOLCHAIN, installed
 
 
 SOURCE = r"""
+pub fn compare(a: &str, b: &str) -> std::cmp::Ordering {
+    a.encode_utf16().cmp(b.encode_utf16())
+}
+
+pub fn evaluated(a: &str, b: &str) -> u32 {
+    let mut calls = 0;
+    let _order = { calls += 1; a }.encode_utf16()
+        .cmp({ calls *= 10; b }.encode_utf16());
+    calls
+}
+
 pub fn same(a: &str, b: &str) -> bool {
     let mut left = a.encode_utf16();
     let mut right = b.encode_utf16();
@@ -50,8 +61,11 @@ fn main() {
         println!("test \"cursor {i}\" {{");
         let left = a.escape_unicode().to_string();
         println!("    assert read(\"{left}\") == {}", read(a));
+        println!("    assert evaluated(\"{left}\", \"a\") == {}", evaluated(a, "a"));
         for b in texts {
             println!("    assert same(\"{left}\", \"{}\") == {}", b.escape_unicode(), same(a, b));
+            println!("    assert match compare(\"{left}\", \"{}\") {{ .{:?} => true, _ => false }}",
+                     b.escape_unicode(), compare(a, b));
         }
         let (x, y) = first_pair(a.to_string());
         println!("    let (x, y) = first_pair(\"{left}\")");

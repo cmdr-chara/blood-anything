@@ -15,7 +15,7 @@ pub struct SnapshotRead<'tcx> {
 
 // With overflowing_literals allowed, Rust may truncate an integer or round
 // a float to infinity. Blood rejects the original magnitude in either case.
-pub(super) fn snapshot_literal<'tcx>(
+pub(crate) fn snapshot_literal<'tcx>(
     tcx: ty::TyCtxt<'tcx>,
     ty: ty::Ty<'tcx>,
     kind: LitKind,

@@ -3398,6 +3398,75 @@ impl<'de, R: serde_json::de::Read<'de>> MiniJson<R> {
     }
 }
 
+fn json_map_key_dispatch() {
+    use serde_core::de::{Deserialize, Deserializer, Visitor};
+    use serde_json::de::{Read, SliceRead};
+    use std::collections::BTreeMap;
+
+    #[derive(Eq, PartialEq, Ord, PartialOrd)]
+    struct Key(u64);
+    struct KeyVisitor;
+    impl<'de> Visitor<'de> for KeyVisitor {
+        type Value = Key;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("a JSON map key")
+        }
+        fn visit_borrowed_str<E>(self, s: &'de str) -> Result<Key, E> {
+            Ok(Key(1000 + s.len() as u64))
+        }
+        fn visit_str<E>(self, s: &str) -> Result<Key, E> {
+            Ok(Key(1500 + s.len() as u64))
+        }
+    }
+    impl<'de> Deserialize<'de> for Key {
+        fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+            d.deserialize_any(KeyVisitor)
+        }
+    }
+
+    // The pinned MapKey forwards all twelve methods to deserialize_any.
+    for (case, key) in [r#""水""#, r#""a\nb""#, r#""""#].into_iter().enumerate() {
+        let object = format!("{{{key}:null}}");
+        let map: BTreeMap<Key, ()> = serde_json::from_str(&object).unwrap();
+        let expected = map.keys().next().unwrap().0;
+        let mut reader = SliceRead::new(key.as_bytes());
+        reader.discard();
+        let mut scratch = Vec::new();
+        let decoded = reader.parse_str(&mut scratch).unwrap().to_string();
+        let variant = if scratch.is_empty() { "Borrowed" } else { "Copied" };
+        let end = reader.byte_offset();
+        println!("test \"map key visitor {case}\" {{");
+        for kind in ["MissingSliceRead", "MissingStrRead"] {
+            let expr = |index| if kind == "MissingSliceRead" {
+                json_slice_expr(key.as_bytes(), index)
+            } else {
+                json_str_expr(key.as_bytes(), index)
+            };
+            let var = format!("read_{kind}");
+            println!("    let {var} = {}", expr(1));
+            println!("    let buf_{kind}: Vec<u8> = []");
+            println!("    assert match (try _mut_R_parse_str<{kind}>(mut {var}, mut buf_{kind})) {{ .Ok(s) => match s {{ .{variant} {{ field0: t }} => t == {decoded:?}, _ => false }}, .Err(_) => false }}");
+            println!("    assert {} == {end}", json_index_expr(kind, &var));
+            for method in ["any", "char", "str", "string", "unit", "unit_struct", "seq",
+                           "tuple", "tuple_struct", "map", "struct", "identifier", "ignored_any"] {
+                let extra = match method {
+                    "unit_struct" => "\"K\", ",
+                    "tuple" => "1, ",
+                    "tuple_struct" => "\"K\", 1, ",
+                    "struct" => "\"K\", [\"field\"], ",
+                    _ => "",
+                };
+                let var = format!("key_{kind}_{method}");
+                println!("    let {var} = Deserializer<{kind}> {{ read: {}, scratch: [42u8], remaining_depth: 128u8 }}", expr(0));
+                println!("    assert match (try de__MapKey__a__R__deserialize_{method}<{kind}, u64, CowProbeVisitor>(mut {var}, {extra}move CowProbeVisitor {{}})) {{ .Ok(n) => n == {expected}, .Err(_) => false }}");
+                println!("    assert {} == {end}", json_index_expr(kind, &format!("{var}.read")));
+                println!("    assert {var}.scratch.len() == {}", scratch.len());
+            }
+        }
+        println!("}}");
+    }
+}
+
 pub fn json() {
     println!("{}", r#"@derive(Copy)
 pub struct MissingSliceRead { data: [u8; 64], len: u64, index: u64 }
@@ -3521,11 +3590,45 @@ fn json_slice_ignore_str(mut arg0: MissingSliceRead) -> std.Result<(), Error> {
     }
     std.Result<(), Error>.Ok(())
 }
+// Reader fixture for plain UTF-8 keys and newline escapes. The translated
+// generic calls this method after consuming the opening quote.
+fn json_slice_parse_str(mut reader: MissingSliceRead, mut scratch: Vec<u8>) -> std.Result<Reference<str>, Error> {
+    let start = reader.index
+    match json_slice_ignore_str(mut reader) {
+        .Err(e) => return std.Result<Reference<str>, Error>.Err(e),
+        .Ok(_) => (),
+    }
+    let end = reader.index - 1
+    let at = start
+    while at < end && reader.data[at] != 92 { at += 1 }
+    if at == end && scratch.len() == 0 {
+        match (try std.text.from_utf8_slice(reader.data[start..end])) {
+            .Ok(s) => return std.Result<Reference<str>, Error>.Ok(Reference<str>.Borrowed { field0: s.clone() }),
+            .Err(_) => return std.Result<Reference<str>, Error>.Err(error__Error_syntax(ErrorCode.InvalidUnicodeCodePoint, 1, reader.index)),
+        }
+    }
+    at = start
+    while at < end {
+        if reader.data[at] == 92 {
+            at += 1
+            assert reader.data[at] == 110
+            scratch.push(10)
+        } else {
+            scratch.push(reader.data[at])
+        }
+        at += 1
+    }
+    match (try std.text.from_utf8_slice(scratch[..])) {
+        .Ok(s) => std.Result<Reference<str>, Error>.Ok(Reference<str>.Copied { field0: s.clone() }),
+        .Err(_) => std.Result<Reference<str>, Error>.Err(error__Error_syntax(ErrorCode.InvalidUnicodeCodePoint, 1, reader.index)),
+    }
+}
 impl BaTrait_read_Read for MissingSliceRead {
     fn byte_offset(arg0: Self) -> u64 { arg0.index }
     fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> { json_slice_decode_hex(mut arg0) }
     fn discard(mut arg0: Self) -> () { arg0.index = arg0.index + 1 }
     fn ignore_str(mut arg0: Self) -> std.Result<(), Error> { json_slice_ignore_str(mut arg0) }
+    fn parse_str(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<str>, Error> { json_slice_parse_str(mut arg0, mut arg1) }
     fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> { if arg0.index < arg0.len {
             let ch = arg0.data[arg0.index]
             arg0.index = arg0.index + 1
@@ -3558,6 +3661,7 @@ impl BaTrait_read_Read for MissingStrRead {
     }
     fn discard(mut arg0: Self) -> () { arg0.delegate.index = arg0.delegate.index + 1 }
     fn ignore_str(mut arg0: Self) -> std.Result<(), Error> { json_slice_ignore_str(mut arg0.delegate) }
+    fn parse_str(mut arg0: Self, mut arg1: Vec<u8>) -> std.Result<Reference<str>, Error> { json_slice_parse_str(mut arg0.delegate, mut arg1) }
     fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> { BaTrait_read_Read.next(mut arg0.delegate) }
     fn peek(mut arg0: Self) -> std.Result<Option<u8>, Error> { BaTrait_read_Read.peek(mut arg0.delegate) }
     fn peek_position(arg0: Self) -> Position {
@@ -3590,6 +3694,7 @@ impl BaTrait_read_private_Sealed for MissingStrRead {
         reader
     }
 
+    json_map_key_dispatch();
     println!("test \"missing json read cursor\" {{");
     for (case, bytes, index) in [
         (0usize, b"".as_slice(), 0usize),
@@ -4264,6 +4369,7 @@ pub struct WideProbe { }
 impl BaTrait_serde_de_Visitor<(u64, u64)> for WideProbe {
     fn visit_bool_error__Error(move arg0: Self, move arg1: bool) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_borrowed_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
+    fn visit_str_error__Error(move arg0: Self, arg1: str) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_enum_value__de__BorrowedCowStrDeserializer____(move arg0: Self, move arg1: BorrowedCowStrDeserializer) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_f64_error__Error(move arg0: Self, move arg1: f64) -> std.Result<(u64, u64), Error> { .Err(wide_error()) }
     fn visit_i128_error__Error(move arg0: Self, move arg1: (u64, u64)) -> std.Result<(u64, u64), Error> { .Ok(arg1) }

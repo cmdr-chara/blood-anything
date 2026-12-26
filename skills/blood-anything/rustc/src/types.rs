@@ -2294,7 +2294,13 @@ impl<'tcx> Types<'tcx> {
                             params.push(self.snapshot_type(arg)?);
                             continue;
                         }
+                        // Blood `str` denotes immutable text data rather than
+                        // a loan. Copying it is therefore the same snapshot
+                        // semantics used for a shared reference. Slices are
+                        // views in Blood and remain rejected here.
+                        let unsized_snapshot = arg.is_str() && self.cloneable_data(arg);
                         if (regionful || unsized_borrow)
+                            && !unsized_snapshot
                             && !(self.cloneable_data(arg)
                                 && self.immutable_iterator_item(arg).is_some())
                         {

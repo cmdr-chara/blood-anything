@@ -49,6 +49,13 @@ fn scalar(ty: Ty<'_>) -> bool {
     ty.is_bool() || ty.is_char() || (ty.is_integral() && !wide_int(ty))
 }
 
+enum CellAccess<'tcx> {
+    Read,
+    Write(&'tcx Expr<'tcx>),
+    Replace(&'tcx Expr<'tcx>),
+    Present(bool),
+}
+
 enum GuardOp {
     Clear,
     Len,
@@ -130,15 +137,32 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [callback] = operands
             && let Some((service, ty, input)) = self.cell_access(args.type_at(0), callback)
                 .map(|(ty, input)| (format!("BaThreadCell{}", key.index.as_u32()), ty, input))
-                .or_else(|| self.borrowed_field(key, args.type_at(0), callback))
+                .or_else(|| {
+                    let (service, ty, value) = self.borrowed_field(key, args.type_at(0), callback)?;
+                    Some((service, ty, value.map_or(CellAccess::Read, CellAccess::Write)))
+                })
         {
             if self.unique_local(service.clone()) != service {
                 return Err("thread-local service name collision".into());
             }
             let ty = self.ty(ty)?;
             let call = match input {
-                Some(value) => format!("{service}.set({})", self.expr(value)?),
-                None => format!("{service}.get()"),
+                CellAccess::Read => format!("{service}.get()"),
+                CellAccess::Write(value) => format!("{service}.set({})", self.expr(value)?),
+                CellAccess::Replace(value) => {
+                    // The key is thread-local and Copy payloads cannot run
+                    // drop glue. No user code may run between get and set.
+                    let next = self.expr(value)?;
+                    let old = self.unique_local("baPreviousCell".into());
+                    block(&[
+                        format!("let {old}: {ty} = {service}.get()"),
+                        format!("{service}.set({next})"),
+                        old,
+                    ])
+                }
+                CellAccess::Present(some) => format!(
+                    "match {service}.get() {{ .Some(_) => {some}, .None => {} }}", !some
+                ),
             };
             self.program.types.witness_declarations.borrow_mut()
                 .entry(service.clone())
@@ -203,6 +227,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let plain = |value: Ty<'tcx>| scalar(value) || value.is_floating_point();
         match *ty.kind() {
             ty::Tuple(fields) => !fields.is_empty() && fields.iter().all(plain),
+            ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
+                plain(args.type_at(0))
+            }
             ty::Adt(def, args) if def.is_struct() && args.is_empty() => {
                 let fields = &def.non_enum_variant().fields;
                 !fields.is_empty()
@@ -218,7 +245,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn cell_input(&self, value: &Expr<'tcx>) -> bool {
         match value.kind {
             E::Path(ref path) => matches!(self.check.qpath_res(path, value.hir_id), Res::Local(_)),
-            E::Lit(_) => self.check.expr_ty(value).is_bool(),
+            E::Lit(lit) => crate::types::views::snapshot_literal(
+                self.tcx, self.check.expr_ty(value), lit.node,
+            ),
             E::Tup(items) => items.iter().all(|item| self.cell_input(item)),
             _ => false,
         }
@@ -228,7 +257,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         &self,
         cell: Ty<'tcx>,
         callback: &'tcx Expr<'tcx>,
-    ) -> Option<(Ty<'tcx>, Option<&'tcx Expr<'tcx>>)> {
+    ) -> Option<(Ty<'tcx>, CellAccess<'tcx>)> {
         let tcx = self.tcx;
         let ty::Adt(def, args) = *cell.kind() else {
             return None;
@@ -240,6 +269,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.cell_payload(inner) {
             return None;
         }
+        let mut read = CellAccess::Read;
         let (method, operands) = match callback.kind {
             E::Closure(closure) => {
                 let body = tcx.hir_body(closure.body);
@@ -248,7 +278,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 else {
                     return None;
                 };
-                let E::MethodCall(_, receiver, operands, _) = body.value.kind else {
+                let mut operation = body.value;
+                if let E::MethodCall(_, get, [], _) = operation.kind
+                    && let Some(id) = self.check.type_dependent_def_id(operation.hir_id)
+                    && self.program.types.is_option_method(id)
+                    && self.check.expr_ty(get) == inner
+                {
+                    read = match tcx.item_name(id).as_str() {
+                        "is_some" => CellAccess::Present(true),
+                        "is_none" => CellAccess::Present(false),
+                        _ => return None,
+                    };
+                    operation = get;
+                }
+                let E::MethodCall(_, receiver, operands, _) = operation.kind else {
                     return None;
                 };
                 let E::Path(ref path) = receiver.kind else {
@@ -258,7 +301,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return None;
                 }
                 (
-                    self.check.type_dependent_def_id(body.value.hir_id)?,
+                    self.check.type_dependent_def_id(operation.hir_id)?,
                     operands,
                 )
             }
@@ -277,11 +320,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         match (tcx.item_name(method).as_str(), operands) {
-            ("get", []) => Some((inner, None)),
-            ("set", [value])
-                if self.check.expr_ty(value) == inner && self.cell_input(value) =>
+            ("get", []) => Some((inner, read)),
+            (name @ ("set" | "replace"), [value])
+                if matches!(read, CellAccess::Read)
+                    && self.check.expr_ty(value) == inner && self.cell_input(value) =>
             {
-                Some((inner, Some(value)))
+                let access = if name == "replace" {
+                    CellAccess::Replace(value)
+                } else {
+                    CellAccess::Write(value)
+                };
+                Some((inner, access))
             }
             _ => None,
         }
