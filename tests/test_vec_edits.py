@@ -273,6 +273,37 @@ test "empty vector past the end" {
 """)
         self.check_bounds(port)
 
+    def test_reverse_owned_vec(self):
+        port, _ = self.translate("""
+pub struct Point { pub x: u32, pub values: Vec<u32> }
+pub struct Path { pub points: Vec<Point> }
+pub fn flip<T>(v: &mut Vec<T>) { v.reverse(); }
+pub fn reverse_field(seed: u32) -> u32 {
+    let mut paths = vec![Path { points: vec![
+        Point { x: seed, values: vec![1] },
+        Point { x: 4, values: vec![2] },
+        Point { x: 9, values: vec![3] }] }];
+    let mut times = 0u32;
+    paths[{ times += 1; 0 }].points.reverse();
+    let mut score = times;
+    for p in &paths[0].points {
+        score = score.wrapping_mul(13).wrapping_add(p.x);
+        score = score.wrapping_add(p.values[0]);
+    }
+    let mut tags = vec!["ab".to_string(), "c".to_string()];
+    flip(&mut tags);
+    score.wrapping_add(tags[0].len() as u32)
+}
+""", "reverse_field")
+        (port / "reverse.blood").write_text("""namespace baport
+test "generic in-place reversal" {
+    let names: Vec<str> = ["a", "bc", "d"]
+    flip<str>(mut names)
+    assert names[0] == "d" && names[1] == "bc" && names[2] == "a"
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
@@ -286,6 +317,7 @@ pub fn append_views<'a>(dst: &mut Vec<&'a u32>, src: &mut Vec<&'a u32>) {
     dst.append(src);
 }
 pub fn split_views(v: &mut Vec<&u32>) { v.split_off(0); }
+pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
@@ -293,6 +325,7 @@ pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(
         self.assertIn("Guard", todos["drop_truncate"])
         self.assertIn("append requires owned data", todos["append_views"])
         self.assertIn("vector edit", todos["borrowed"])
+        self.assertIn("reverse of a non-scalar", todos["reverse_slice"])
         self.assertIn("split_off of borrowed elements", todos["split_views"])
         self.assertIn("vector edit", todos["cell"])
         self.assertIn("VecDeque", todos["deque"])
