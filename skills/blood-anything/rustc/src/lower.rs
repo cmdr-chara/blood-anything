@@ -6128,14 +6128,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         self.bindings.insert(key, access);
                         continue;
                     }
-                    let value = if let Some(init) = local.init
+                    if let Some(init) = local.init
                         && local.els.is_none()
-                        && crate::types::shared_slice(ty)
+                        && matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice())
                         && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
                         && let Some(view) = self.stored_join_view(b, key, init)
                     {
-                        view?
-                    } else if let Some(init) = local.init {
+                        let local_ty = self.program.types.signature_type(ty)?;
+                        lines.push(format!("let {}: {local_ty} = {}", self.local_name(key), view?));
+                        continue;
+                    }
+                    let value = if let Some(init) = local.init {
                         self.text_copy_value(init)?
                     } else {
                         if !matches!(local.pat.kind, PatKind::Binding(_, _, _, None)) {

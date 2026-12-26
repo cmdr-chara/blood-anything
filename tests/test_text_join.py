@@ -18,7 +18,7 @@ fn hash(s: &str) -> u32 {
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class TextJoin(unittest.TestCase):
-    def verify(self, rust, symbols):
+    def verify(self, rust, symbols, native=None):
         with tempfile.TemporaryDirectory() as tmp:
             source = Path(tmp) / "text.rs"
             port = source.parent / "port"
@@ -33,6 +33,13 @@ class TextJoin(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             self.assertCountEqual(report["verified_symbols"], symbols)
             self.assertEqual(report["verified_samples"], 128 * len(symbols))
+            if native:
+                (port / "join_test.blood").write_text("namespace baport\n" + native, encoding="utf-8")
+                run = subprocess.run(
+                    ["blood", "test", "--engine", "native"], cwd=port, capture_output=True, text=True
+                )
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                self.assertIn("passed=1", run.stdout + run.stderr)
             return {fn["name"]: fn["todo"] for fn in report["functions"]}
 
     def test_join_borrows_and_evaluation_order(self):
@@ -251,3 +258,46 @@ pub fn reassigned(parts: &[String]) -> String {
 """, ["reused", "subrange"])
         for name in ("escape", "captured", "reassigned"):
             self.assertIn("non-Copy slice element", todos[name])
+
+    def test_stored_boxed_and_borrowed_views(self):
+        todos = self.verify(r"""
+pub fn both(parts: &[Box<str>], sep: &Box<str>) -> String {
+    let tail = &parts[1..];
+    let a = tail.join(sep);
+    a + &tail.concat()
+}
+pub fn boxed(parts: Box<[Box<str>]>, sep: Box<str>) -> String {
+    let head = &parts[..2];
+    let a = head.join(&sep);
+    a + &parts.join(&sep)
+}
+pub fn maps(n: u32) -> u32 {
+    let names = vec![n.to_string(), "森".to_owned(), "é".to_owned()].into_boxed_slice();
+    let view = &names[(n % 4) as usize..];
+    let joined = view.join(";");
+    let moved = names;
+    hash(&joined) ^ hash(&moved.concat())
+}
+pub fn radio(n: u32) -> u32 {
+    let line = format!("language=Ñ=={}=東京", n);
+    let parts = line.split('=').collect::<Vec<&str>>().into_boxed_slice();
+    let suffix = &parts[1..];
+    let joined: String = suffix.concat();
+    hash(&joined) ^ hash(&suffix.join("=")) ^ hash(&line)
+}
+pub fn bytes(parts: &[Box<[u8]>]) -> Vec<u8> { parts.concat() }
+pub fn escape(parts: &[Box<str>]) -> &[Box<str>] {
+    let tail = &parts[1..];
+    let _s = tail.concat();
+    tail
+}
+""", ["maps", "radio"], native="""
+test "boxed elements and separator" {
+    let parts: Vec<str> = ["猫", "", "λ"]
+    assert both(parts, "☃") == "☃λλ"
+    let sep: str = "!"
+    assert boxed(move parts, move sep) == "猫!猫!!λ"
+}
+""")
+        self.assertIn("join element", todos["bytes"])
+        self.assertIn("non-Copy slice element", todos["escape"])
