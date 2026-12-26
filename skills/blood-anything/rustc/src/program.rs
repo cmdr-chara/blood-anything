@@ -55,6 +55,28 @@ impl Key<'_> {
     }
 }
 
+// #[automatically_derived] is only an attribute and can be written by hand.
+// Treat an impl as a standard derive expansion only when rustc hygiene proves
+// that the impl came from the derive macro for the very trait being examined.
+pub(crate) fn builtin_derived_impl(
+    tcx: TyCtxt<'_>,
+    implementation: DefId,
+    trait_id: DefId,
+    macro_name: rustc_span::Symbol,
+) -> bool {
+    if !tcx.is_automatically_derived(implementation) {
+        return false;
+    }
+    let expansion = tcx.def_span(implementation).ctxt().outer_expn_data();
+    matches!(
+        expansion.kind,
+        rustc_span::hygiene::ExpnKind::Macro(
+            rustc_span::hygiene::MacroKind::Derive,
+            name
+        ) if name == macro_name
+    ) && expansion.macro_def_id.is_some_and(|mac| mac.krate == trait_id.krate)
+}
+
 pub struct Call<'tcx> {
     pub target: Key<'tcx>,
     pub handles_error: bool,
@@ -106,6 +128,9 @@ pub struct Function<'tcx> {
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub copied_callback: Option<DefId>,
+    // Owned symbolic arrays represented as vectors retain their Rust length
+    // constraint through an entry assertion against the const witness.
+    pub array_len_guards: BTreeMap<usize, String>,
     // Repeated trait instances require a verified dispatch body. Never
     // lower the generic expression with just the first instance.
     pub(crate) repeated_bound: bool,
@@ -1166,6 +1191,19 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.iterator_cursors.insert(param.index);
                     }
+                    // Extend's contract requires the input to be an
+                    // IntoIterator. The consuming implementation needs that
+                    // witness state even though the trait method receiver is
+                    // already concrete.
+                    if self.tcx.item_name(method).as_str() == "extend"
+                        && self.tcx.item_name(tr).as_str() == "Extend"
+                        && self.tcx.crate_name(tr.krate).as_str() == "core"
+                        && let [input] = args
+                        && let ty::Param(param) = self.check.expr_ty(input).kind()
+                        && let Some(into_iter) = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)
+                    {
+                        self.uses.insert((into_iter, param.index));
+                    }
                     let native_comparison = self.native_comparison(tr, ty);
                     if native_comparison.is_some() {
                         if let ty::Param(param) = ty.peel_refs().kind() {
@@ -1296,11 +1334,25 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     let ty = self.check.expr_ty(left);
                     // Option<&H> forwards equality to H through two library
                     // impls. The generic function needs the payload witness.
+                    let vec_eq_param = |value: ty::Ty<'tcx>| -> Option<ty::Ty<'tcx>> {
+                        let ty::Adt(def, args) = *value.peel_refs().kind() else {
+                            return None;
+                        };
+                        self.tcx
+                            .is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                            .then(|| args.type_at(0).peel_refs())
+                            .filter(|elem| matches!(elem.kind(), ty::Param(_)))
+                    };
                     if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
                         && ty == self.check.expr_ty(right)
                         && let Some(inner) = option_ref_copy_param(self.tcx, self.owner, ty)
                     {
                         self.record(inner, tr);
+                    } else if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
+                        && ty == self.check.expr_ty(right)
+                        && let Some(elem) = vec_eq_param(ty)
+                    {
+                        self.record(elem, tr);
                     } else if self.native_comparison(tr, ty).is_some() {
                         if let ty::Param(param) = ty.peel_refs().kind() {
                             self.comparisons.insert(param.index);
@@ -1310,8 +1362,25 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     }
                 }
             }
-            hir::ExprKind::Call(fun, _) => {
+            hir::ExprKind::Call(fun, call_args) => {
                 if let ty::FnDef(method, args) = *self.check.expr_ty(fun).kind() {
+                    // The FromIterator contract itself requires the input to be
+                    // an IntoIterator. Even when rustc resolves a concrete
+                    // external implementation, lowering that consumption needs
+                    // the input iterator witness and its associated state.
+                    if self.tcx.item_name(method).as_str() == "from_iter"
+                        && self.tcx.trait_of_assoc(method).is_some_and(|tr| {
+                            matches!(
+                                self.tcx.def_path_str(tr).as_str(),
+                                "core::iter::traits::collect::FromIterator" | "core::iter::FromIterator" | "std::iter::FromIterator"
+                            )
+                        })
+                        && let [input] = call_args
+                        && let ty::Param(param) = self.check.expr_ty(input).kind()
+                        && let Some(into_iter) = self.tcx.get_diagnostic_item(rustc_span::sym::IntoIterator)
+                    {
+                        self.uses.insert((into_iter, param.index));
+                    }
                     if self.tcx.crate_name(method.krate).as_str() == "core"
                         && self
                             .tcx
@@ -2896,6 +2965,17 @@ impl<'tcx> Function<'tcx> {
                                 )
                         }
                     };
+                    if !can_borrow
+                        && let ty::Array(_, _) = ty.kind()
+                        && let ty::Param(_) = element.kind()
+                        && let PatKind::Binding(hir::BindingMode::NONE, _, _, None) = param.pat.kind
+                        && let ty::ConstKind::Param(length) = size.kind()
+                    {
+                        self.owned.insert(index);
+                        self.array_len_guards.insert(index, type_param_name(length.name, length.index));
+                        self.params.push((name, format!("Vec<{}>", types.blood(*element)?)));
+                        continue;
+                    }
                     if !can_borrow
                         || element
                             .walk()
@@ -5009,6 +5089,345 @@ fn synthesized_iterator_reduction<'tcx>(
     ))
 }
 
+fn synthesized_into_implementations<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    trait_name: &str,
+    into: DefId,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+) -> Vec<String> {
+    let Some(from_trait) = tcx.get_diagnostic_item(rustc_span::sym::From) else {
+        return Vec::new();
+    };
+    struct Conversion {
+        method: DefId,
+        source_name: String,
+        target_name: String,
+        contains_reference: bool,
+        erasure_decided_late: bool,
+    }
+    let mut conversions = Vec::new();
+    let mut consider = |imp: DefId, method_name: &str, source: Ty<'tcx>, target: Ty<'tcx>| {
+        // Into consumes the source object itself. A Rust reference source is
+        // Copy and does not transfer ownership of its referent, but Blood
+        // erases that distinction, so an automatic witness for it could make
+        // a shared source look consumed.
+        if !imp.is_local() || source.has_non_region_param() || target.has_non_region_param() {
+            return;
+        }
+        let (Ok(source_name), Ok(target_name)) =
+            (program.types.blood(source), program.types.blood(target))
+        else {
+            return;
+        };
+        let Some(method) = tcx
+            .associated_items(imp)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == method_name)
+            .map(|item| item.def_id)
+        else {
+            return;
+        };
+        conversions.push(Conversion {
+            method,
+            source_name,
+            target_name,
+            contains_reference: [source, target].iter().any(|part| {
+                part.walk().any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()))
+            }),
+            erasure_decided_late: crate::types::cow_str(tcx, source)
+                || crate::types::cow_byte_slice(tcx, source),
+        });
+    };
+    for imp in tcx.all_impls(from_trait) {
+        let tref = tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        if tref.has_non_region_param() {
+            continue;
+        }
+        let pair: Vec<_> = tref.args.types().collect();
+        if pair.len() == 2 {
+            consider(imp, "from", pair[1], pair[0]);
+        }
+    }
+    for imp in tcx.all_impls(into) {
+        let tref = tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        if tref.has_non_region_param() {
+            continue;
+        }
+        let pair: Vec<_> = tref.args.types().collect();
+        if pair.len() == 2 {
+            consider(imp, "into", pair[0], pair[1]);
+        }
+    }
+    // Blood's coherence check treats two impls with the same Self type as
+    // overlapping even when the target type parameter differs. Rust can
+    // select either target from type inference, so emitting only one of such
+    // a pair would choose a conversion the caller did not necessarily mean.
+    let mut counts = HashMap::<String, usize>::new();
+    for conversion in &conversions {
+        *counts.entry(conversion.source_name.clone()).or_default() += 1;
+    }
+    conversions.retain(|conversion| counts[&conversion.source_name] == 1);
+    conversions.sort_by_key(|conversion| {
+        (conversion.source_name.clone(), conversion.target_name.clone())
+    });
+    let mut definitions = Vec::new();
+    for conversion in conversions {
+        // Cow inputs may be erased to plain text/bytes in the public
+        // signature when their variant is unobserved. That decision is made
+        // during final signature emission after callers are known, so this
+        // earlier witness pass cannot yet know the exact parameter type.
+        if conversion.contains_reference || conversion.erasure_decided_late {
+            continue;
+        }
+        let key = Key::original(conversion.method);
+        let Some(function) = program.functions.get(&key) else {
+            continue;
+        };
+        if function.todo.is_some()
+            || !function.effects.mutable.is_empty()
+            || !function.effects.needs.is_empty()
+            || !function.effects.fails.is_empty()
+            || function.error.is_some()
+            || function.output != conversion.target_name
+            || function.params.len() != 1
+            || function.params[0].1 != conversion.source_name
+        {
+            continue;
+        }
+        let mut methods = Vec::new();
+        let mut supported = true;
+        for operation in operations.values() {
+            if operation.constant
+                || operation.projection.is_some()
+                || operation.arg_count != 1
+                || operation.fallible
+                || operation.error_value
+                || !function.supports_operation(operation)
+            {
+                supported = false;
+                break;
+            }
+            let Some(inputs) = operation_input_parts(&operation.declaration) else {
+                supported = false;
+                break;
+            };
+            if inputs.len() != 1 {
+                supported = false;
+                break;
+            }
+            // Into has one type parameter named T in all supported Rust
+            // toolchains; using the trait generic's own name keeps this a
+            // type substitution rather than a conversion-specific shape.
+            let formal = tcx
+                .generics_of(into)
+                .own_params
+                .iter()
+                .find(|param| param.name != rustc_span::kw::SelfUpper)
+                .map(|param| ident(param.name));
+            let Some(formal) = formal else {
+                supported = false;
+                break;
+            };
+            let result = replace_type_tokens(
+                &operation.result,
+                &[(formal.clone(), conversion.target_name.clone())],
+            );
+            let input = replace_type_tokens(
+                &inputs[0].1,
+                &[
+                    (formal, conversion.target_name.clone()),
+                    ("Self".into(), conversion.source_name.clone()),
+                ],
+            );
+            if input != conversion.source_name || result != conversion.target_name {
+                supported = false;
+                break;
+            }
+            let mode = inputs[0].0;
+            let forward = if function.owned.contains(&0) {
+                "move arg0"
+            } else {
+                "arg0"
+            };
+            methods.push(format!(
+                "fn {}({mode}arg0: {}) -> {} {{ {}({forward}) }}",
+                operation.name, conversion.source_name, conversion.target_name, function.name
+            ));
+        }
+        if !supported || methods.len() != operations.len() {
+            continue;
+        }
+        definitions.push(format!(
+            "impl {trait_name}<{}> for {} {{\n    {}\n}}",
+            conversion.target_name,
+            conversion.source_name,
+            methods.join("\n    ")
+        ));
+    }
+    definitions
+}
+
+fn synthesized_blanket_into_iterators<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    trait_name: &str,
+    into_iterator: DefId,
+    operations: &BTreeMap<String, Operation<'tcx>>,
+) -> Vec<String> {
+    if operations.len() != 2
+        || !operations.values().any(|operation| {
+            tcx.trait_of_assoc(operation.method) == Some(into_iterator)
+                && tcx.item_name(operation.method).as_str() == "into_iter"
+        })
+        || !operations.values().any(|operation| operation.name == "into_iter_next")
+    {
+        return Vec::new();
+    }
+    let Some(iterator_trait) = tcx.lang_items().iterator_trait() else {
+        return Vec::new();
+    };
+    let Some(next) = tcx
+        .associated_items(iterator_trait)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "next")
+        .map(|item| item.def_id)
+    else {
+        return Vec::new();
+    };
+    let Some(item_assoc) = tcx
+        .associated_items(iterator_trait)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "Item")
+        .map(|item| item.def_id)
+    else {
+        return Vec::new();
+    };
+    let mut rows = Vec::new();
+    for imp in tcx.all_impls(iterator_trait) {
+        if !imp.is_local() {
+            continue;
+        }
+        let implementor_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+        if implementor_ty.has_non_region_param()
+            || !matches!(implementor_ty.kind(), ty::Adt(def, _) if def.did().is_local())
+        {
+            continue;
+        }
+        let Ok(implementor) = program.types.blood(implementor_ty) else {
+            continue;
+        };
+        let implemented = tcx.impl_item_implementor_ids(imp);
+        // This composite witness is a next-loop. Any overridden provided
+        // Iterator method may have effects or change the actual map/collect
+        // chain, so only implementations that override nothing but the
+        // required next method are exact.
+        if tcx
+            .associated_items(iterator_trait)
+            .in_definition_order()
+            .any(|item| {
+                item.is_fn() && item.def_id != next && implemented.contains_key(&item.def_id)
+            })
+        {
+            continue;
+        }
+        let Some(next_impl) = implemented.get(&next).copied() else {
+            continue;
+        };
+        let key = Key::original(next_impl);
+        let Some(function) = program.functions.get(&key) else {
+            continue;
+        };
+        let Some(item_ty) = implemented_type(tcx, implementor_ty, item_assoc) else {
+            continue;
+        };
+        let Ok(item) = program.types.blood(item_ty) else {
+            continue;
+        };
+        if function.todo.is_some()
+            || !function.effects.needs.is_empty()
+            || !function.effects.fails.is_empty()
+            || function.error.is_some()
+            || function.params.len() != 1
+            || !function.effects.mutable.contains(&0)
+            || function.output != format!("Option<{item}>")
+        {
+            continue;
+        }
+        rows.push((implementor, item, function.name.clone()));
+    }
+    let mut counts = HashMap::<String, usize>::new();
+    for (implementor, _, _) in &rows {
+        *counts.entry(implementor.clone()).or_default() += 1;
+    }
+    rows.retain(|(implementor, _, _)| counts[implementor] == 1);
+    rows.sort();
+    let mut definitions = Vec::new();
+    for (implementor, item, next_name) in rows {
+        let replacements = [
+            ("Self".into(), implementor.clone()),
+            ("Self_Item".into(), item.clone()),
+            ("Self_IntoIter".into(), implementor.clone()),
+        ];
+        let mut methods = Vec::new();
+        let mut supported = true;
+        for operation in operations.values() {
+            let Some(inputs) = operation_input_parts(&operation.declaration) else {
+                supported = false;
+                break;
+            };
+            if inputs.len() != 1 {
+                supported = false;
+                break;
+            }
+            let input = replace_type_tokens(&inputs[0].1, &replacements);
+            let result = replace_type_tokens(&operation.result, &replacements);
+            if input != implementor {
+                supported = false;
+                break;
+            }
+            let mode = inputs[0].0;
+            if tcx.trait_of_assoc(operation.method) == Some(into_iterator)
+                && tcx.item_name(operation.method).as_str() == "into_iter"
+            {
+                if result != implementor {
+                    supported = false;
+                    break;
+                }
+                methods.push(format!(
+                    "fn {}({mode}arg0: {implementor}) -> {implementor} {{ arg0 }}",
+                    operation.name
+                ));
+            } else if operation.name == "into_iter_next" {
+                if result != format!("Option<{item}>") {
+                    supported = false;
+                    break;
+                }
+                methods.push(format!(
+                    "fn {}({mode}arg0: {implementor}) -> {result} {{ {next_name}(mut arg0) }}",
+                    operation.name
+                ));
+            } else {
+                supported = false;
+                break;
+            }
+        }
+        if supported && methods.len() == operations.len() {
+            definitions.push(format!(
+                "impl {trait_name}<{item}, {implementor}> for {implementor} {{\n    {}\n}}",
+                methods.join("\n    ")
+            ));
+        }
+    }
+    definitions
+}
+
 fn iterator_reduction_trait_default(
     tcx: TyCtxt<'_>,
     operation: &Operation<'_>,
@@ -5674,18 +6093,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 && (!tcx
                     .impl_of_assoc(id)
                     .is_some_and(|imp| tcx.is_automatically_derived(imp))
-                    // Derived Debug is the one derive whose expansion this
-                    // lowering reproduces byte for byte through the debug
-                    // builder methods; other derives stay excluded.
+                    // Derived Debug and PartialEq expansions have dedicated
+                    // lowering support; other derives stay excluded.
                     || tcx.impl_of_assoc(id).is_some_and(|imp| {
-                        tcx.is_automatically_derived(imp)
-                            && tcx.is_diagnostic_item(
-                                rustc_span::sym::Debug,
-                                tcx.impl_trait_ref(imp)
-                                    .instantiate_identity()
-                                    .skip_normalization()
-                                    .def_id,
-                            )
+                        tcx.is_automatically_derived(imp) && {
+                            let tr = tcx
+                                .impl_trait_ref(imp)
+                                .instantiate_identity()
+                                .skip_normalization()
+                                .def_id;
+                            tcx.is_diagnostic_item(rustc_span::sym::Debug, tr)
+                                || tcx.is_lang_item(tr, crate::LangItem::PartialEq)
+                        }
                     }))
         })
         .collect();
@@ -5734,7 +6153,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     && tcx.item_name(tr.def_id).as_str() == "DoubleEndedIterator";
                 let std_iterator =
                     tcx.is_lang_item(tr.def_id, crate::LangItem::Iterator) || double_ended;
-                let concrete_local_iterator = std_iterator
+                let concrete_local_iterator = (std_iterator
+                    || tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tr.def_id))
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
                 let concrete_local_deref = tcx.lang_items().deref_trait() == Some(tr.def_id)
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
@@ -5778,16 +6198,25 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             );
             // A type can implement both Display and Debug; keep the Display
             // name stable and disambiguate the Debug one deterministically.
-            let debug_impl = matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true })
-                && tcx.is_diagnostic_item(
-                    rustc_span::sym::Debug,
+            let trait_impl = matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: true })
+                .then(|| {
                     tcx.impl_trait_ref(imp)
                         .instantiate_identity()
                         .skip_normalization()
-                        .def_id,
-                );
+                        .def_id
+                });
+            let debug_impl = trait_impl
+                .is_some_and(|tr| tcx.is_diagnostic_item(rustc_span::sym::Debug, tr));
+            let derived_eq_impl = trait_impl
+                .filter(|tr| tcx.is_lang_item(*tr, crate::LangItem::PartialEq))
+                .is_some_and(|tr| builtin_derived_impl(tcx, imp, tr, rustc_span::sym::PartialEq));
             if debug_impl {
                 format!("{stem}_debug")
+            } else if derived_eq_impl {
+                // Derived implementations are support code, not inventory.
+                // Keep the names of handwritten impls stable when a derive
+                // becomes representable.
+                format!("{stem}_derived")
             } else {
                 stem
             }
@@ -6961,6 +7390,24 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             };
             definitions.push(format!("impl {name}<str> for str {{\n    {method}\n}}"));
         }
+        if tcx.is_diagnostic_item(rustc_span::sym::Into, id) {
+            definitions.extend(synthesized_into_implementations(
+                tcx,
+                &program,
+                &name,
+                id,
+                &operations,
+            ));
+        }
+        if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, id) {
+            definitions.extend(synthesized_blanket_into_iterators(
+                tcx,
+                &program,
+                &name,
+                id,
+                &operations,
+            ));
+        }
         // Synthesized Deref impls for the standard containers, needed when a
         // generic body using the Deref witness is instantiated on a concrete
         // Vec, array or slice. The bodies are the exact standard semantics:
@@ -7166,6 +7613,30 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     } else {
                         supported = false;
                         break;
+                    };
+                    if supported
+                        && tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, operation.owner)
+                        && tcx.is_lang_item(method_trait, crate::LangItem::Iterator)
+                        && tcx.item_name(operation.method).as_str() == "next"
+                    {
+                        // The composite opaque-iterator row is exact only when
+                        // the concrete iterator uses every inherited Iterator
+                        // method. An override of map/collect/fold/size_hint or
+                        // any other provided method can have effects or change
+                        // the chain that this next-loop witness represents.
+                        let implemented = tcx.impl_item_implementor_ids(dispatch_imp);
+                        if tcx
+                            .associated_items(method_trait)
+                            .in_definition_order()
+                            .any(|item| {
+                                item.is_fn()
+                                    && item.def_id != operation.method
+                                    && implemented.contains_key(&item.def_id)
+                            })
+                        {
+                            supported = false;
+                            break;
+                        }
                     }
                 }
                 if operation.projection.is_some()

@@ -5,6 +5,7 @@ use calls::{ascii_predicate, ascii_ranges};
 pub(super) enum CharCursor {
     CharIndices { text: String, index: String },
     Utf16 { units: String, index: String },
+    Bytes { text: String, index: String },
     Case { scalars: String, index: String },
 }
 
@@ -140,7 +141,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .insert(key, CharCursor::Case { scalars, index });
             return Ok(true);
         }
-        if self.str_method(id, "encode_utf16") {
+        if self.str_method(id, "encode_utf16") || self.str_method(id, "bytes") {
             let ty = self.check.expr_ty(receiver).peel_refs();
             if !ty.is_str()
                 && !ty
@@ -148,6 +149,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::String))
             {
                 return Ok(false);
+            }
+            if self.str_method(id, "bytes") {
+                let input = self.expr(receiver)?;
+                let text = self.unique_local(format!("baCursorText{n}"));
+                let index = self.unique_local(format!("baCursor{n}"));
+                lines.push(format!("let {text}: str = ({input})[0..].clone()"));
+                lines.push(format!("let {index}: u64 = 0"));
+                self.char_cursors
+                    .insert(key, CharCursor::Bytes { text, index });
+                return Ok(true);
             }
             // Snapshot the units once. Each next() advances by one code unit,
             // including when only the first half of a surrogate pair was read.
@@ -215,6 +226,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.helper("baReadCase");
                 Ok(Some(format!("baReadCase({scalars}, mut {index})")))
             }
+            CharCursor::Bytes { text, index } if next => {
+                self.helper("baReadByte");
+                Ok(Some(format!("baReadByte({text}, mut {index})")))
+            }
+            CharCursor::Bytes { .. } => Err("unsupported byte cursor operation".into()),
             CharCursor::Utf16 { units, index } if next => {
                 self.helper("baReadUtf16");
                 Ok(Some(format!("baReadUtf16({units}, mut {index})")))

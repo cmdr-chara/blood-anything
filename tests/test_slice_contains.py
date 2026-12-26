@@ -149,6 +149,9 @@ pub struct Wrapped(Key);
 pub fn manual(v: &[Key], k: Key) -> bool { v.contains(&k) }
 pub fn nested(v: &Vec<(i32, Key)>, k: Key) -> bool { v.contains(&(0,k)) }
 pub fn wrapped(v: &[Wrapped], k: Wrapped) -> bool { v.contains(&k) }
+pub fn wrapped_probe(n: i32) -> i32 {
+    wrapped(&[Wrapped(Key(11)), Wrapped(Key(-9))], Wrapped(Key(n))) as i32
+}
 pub fn generic<T: PartialEq>(v: &[T], k: &T) -> bool { v.contains(k) }
 """
 
@@ -200,11 +203,14 @@ class SliceContains(unittest.TestCase):
         (self.port / "contains_test.blood").write_text(BLOOD)
         subprocess.run(["blood", "test", "--engine", "native"], cwd=self.port, check=True)
 
-    def test_custom_or_unknown_equality_stays_blocked(self):
-        report = self.translate(NEGATIVE)
+    def test_wrapped_manual_equality_and_unsupported_elements(self):
+        report = self.translate(NEGATIVE, "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["verified_symbols"], ["wrapped_probe"])
+        self.assertEqual(report["verified_samples"], 128)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertIsNone(todos["manual"])
-        for name in ("nested", "wrapped", "generic"):
+        self.assertIsNone(todos["wrapped"])
+        for name in ("nested", "generic"):
             with self.subTest(name=name):
                 self.assertIn("contains of a non-scalar element", todos[name])
 

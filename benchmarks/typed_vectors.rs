@@ -273,9 +273,9 @@ fn check_text(expr: &str, expected: &str) {
 
 fn string_edits() {
     use the_algorithms_rust::{
-        ciphers::{base64_encode, gronsfeld_decrypt, gronsfeld_encrypt},
+        ciphers::{base64_decode, base64_encode, gronsfeld_decrypt, gronsfeld_encrypt},
         compression::move_to_front_decode,
-        conversions::{decimal_to_hexadecimal, hexadecimal_to_binary},
+        conversions::{decimal_to_binary, decimal_to_hexadecimal, hexadecimal_to_binary},
         math::get_week_day,
     };
     println!("test \"Collect mapped characters\" {{");
@@ -307,6 +307,19 @@ fn string_edits() {
         );
     }
     println!("}}");
+    println!("test \"Binary digits from a local character iterator\" {{");
+    for n in [0, 1, 2, 13, 255, 1 << 63, u64::MAX] {
+        println!("    assert decimal_to_binary({n}u64) == {:?}", decimal_to_binary(n));
+    }
+    println!("}}");
+    println!("test \"Invalid Base64 byte and padding errors\" {{");
+    for input in ["A", "Zm8", "Z!", "水", "abcé"] {
+        let (message, byte) = base64_decode(input).unwrap_err();
+        println!("    match (try base64_decode({input:?})) {{");
+        println!("        .Err(e) => {{ assert e.value.0 == {message:?}; assert e.value.1 == {byte} }},");
+        println!("        _ => {{ assert false }}\n    }}");
+    }
+    println!("}}");
     for (i, bytes) in [
         vec![],
         vec![0],
@@ -326,10 +339,13 @@ fn string_edits() {
         println!("}}");
         println!("test \"Encoding bytes {i}\" {{");
         println!("    let data: Vec<u8> = {bytes:?}");
-        println!(
-            "    assert base64_encode(data) == {:?}",
-            base64_encode(&bytes)
-        );
+        let encoded = base64_encode(&bytes);
+        let decoded = base64_decode(&encoded).unwrap();
+        println!("    assert base64_encode(data) == {encoded:?}");
+        println!("    let expected: Vec<u8> = {decoded:?}");
+        println!("    match (try base64_decode({encoded:?})) {{");
+        println!("        .Ok(actual) => {{ assert actual == expected }},");
+        println!("        _ => {{ assert false }}\n    }}");
         println!("}}");
     }
     for n in [0, 1, 3, 84, 85, 86, 7224, 7225, 7226, u32::MAX] {

@@ -1656,7 +1656,6 @@ pub fn image_direct_generic_blend() {
 }
 
 pub fn json_direct_generic_option_from() {
-    println!("impl BaTrait_core_convert_Into<Value> for bool {{\n    fn into_T(move x: bool) -> Value {{ Value.Bool {{ field0: x }} }}\n}}");
     println!("impl BaTrait_core_convert_Into<Value> for u64 {{\n    fn into_T(move x: u64) -> Value {{ Value.Number {{ field0: number__Number_from_5(x) }} }}\n}}");
     println!("impl BaTrait_core_convert_Into<Value> for str {{\n    fn into_T(move x: str) -> Value {{ value__Value_from_14(move x) }}\n}}");
     for input in [vec![], vec![""], vec!["first", "é", "中", "first"]] {

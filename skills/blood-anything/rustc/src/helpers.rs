@@ -881,6 +881,14 @@ const LOSSY_UTF16: &str = r#"fn baLossyUtf16(units: [u16]) -> str {
     out
 }"#;
 
+const BYTE_CURSOR: &str = "fn baReadByte(text: str, mut at: u64) -> Option<u8> {
+    let bytes: [u8] = text
+    if at == bytes.len() { return .None }
+    let byte: u8 = bytes[at]
+    at += 1
+    .Some(byte)
+}";
+
 const UTF16_CURSOR: &str = "fn baReadUtf16(units: [u16], mut at: u64) -> Option<u16> {
     if at == units.len() { return .None }
     let unit: u16 = units[at]
@@ -1131,6 +1139,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baEqAsciiBytes" => &[EQ_ASCII_BYTES],
         "baUtf16" => &[UTF16],
         "baLossyUtf16" => &[LOSSY_UTF16],
+        "baReadByte" => &[BYTE_CURSOR],
         "baReadUtf16" => &[UTF16_CURSOR],
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],

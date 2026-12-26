@@ -2493,7 +2493,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .skip_normalization();
             let generics = self.tcx.generics_of(key.id);
             for &(owner, index) in &function.traits {
-                if owner != imp_trait {
+                if owner != imp_trait || owner.is_local() {
                     continue;
                 }
                 let actual = generics
@@ -3756,6 +3756,76 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{callback}({})", operands.join(", ")))
     }
 
+    // Extending an ordered map is exactly ordered insertion of every item
+    // in iteration order. As with FromIterator, the generic input is consumed
+    // through its own IntoIterator state so custom iteration effects and
+    // duplicate replacement stay observable.
+    fn ordered_map_consume(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: Option<&'tcx Expr<'tcx>>,
+        input: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let (map, operation) = match receiver {
+            Some(place) => (self.check.expr_ty(place).peel_refs(), "extend"),
+            None => (self.check.expr_ty(e), "from_iter"),
+        };
+        let Some((key, value)) = self.program.types.tree_map_parts(map) else {
+            return Err(format!("ordered map {operation} target"));
+        };
+        let source_ty = self.check.expr_ty(input);
+        let into_trait = self
+            .tcx
+            .get_diagnostic_item(sym::IntoIterator)
+            .ok_or("IntoIterator")?;
+        let item_assoc = self
+            .tcx
+            .associated_items(into_trait)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "Item")
+            .map(|item| item.def_id)
+            .ok_or("IntoIterator::Item")?;
+        let projection = Ty::new_projection(
+            self.tcx,
+            ty::IsRigid::No,
+            item_assoc,
+            self.tcx.mk_args(&[source_ty.into()]),
+        );
+        let element = self
+            .tcx
+            .try_normalize_erasing_regions(
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+                ty::Unnormalized::new_wip(projection),
+            )
+            .map_err(|_| "unresolved ordered map iterator item")?;
+        if !self.ordered_map_item(key, value, element) {
+            return Err(format!("ordered map {operation} item"));
+        }
+        let mut setup = Vec::new();
+        let n = e.hir_id.local_id.as_u32();
+        let place = match receiver {
+            Some(receiver) => self.exclusive_place(receiver, &mut setup)?
+                .ok_or("ordered map extend receiver")?,
+            None => self.unique_local(format!("baFromIterMap{n}")),
+        };
+        let Some(next_call) = self.opaque_iterator_source(input, source_ty, &mut setup)? else {
+            return Err(format!("ordered map {operation} source"));
+        };
+        if receiver.is_none() {
+            setup.push(format!("let {place}: {} = []", self.ty(map)?));
+        }
+        let item = self.unique_local(format!("baMapItem{n}"));
+        let step = self.ordered_map_insert_step(key, value, &place, &item, n)?;
+        setup.push(format!(
+            "while true {}",
+            block(&[format!(
+                "match {next_call} {{ .Some({item}) => {step}, .None => break }}"
+            )])
+        ));
+        setup.push(if receiver.is_some() { "()".into() } else { place });
+        Ok(block(&setup))
+    }
+
     pub(super) fn call(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -3850,6 +3920,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         // value of this rustc session because user code can observe it.
         if tcx.is_intrinsic(id, sym::ub_checks) && args.is_empty() {
             return Ok(rustc_middle::mir::RuntimeChecks::UbChecks.value(tcx.sess).to_string());
+        }
+        if tcx.is_intrinsic(id, sym::discriminant_value) && args.len() == 1 {
+            return self.enum_discriminant(&args[0]);
+        }
+        if args.len() == 1
+            && tcx.item_name(id).as_str() == "from_iter"
+            && tcx.trait_of_assoc(id).is_some_and(|tr| {
+                matches!(
+                    tcx.def_path_str(tr).as_str(),
+                    "core::iter::traits::collect::FromIterator" | "core::iter::FromIterator" | "std::iter::FromIterator"
+                )
+            })
+            && self.program.types.tree_map(self.check.expr_ty(e))
+        {
+            return self.ordered_map_consume(e, None, &args[0]);
         }
         // A direct import is identified by its linker symbol, C calling
         // convention and entire signature. A local Rust function with the
@@ -10131,6 +10216,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         // and immutable strings, and cloneable data is cloned per element,
         // which matches extend exactly for data elements. The receiver must
         // be an exclusive place so the pushes land on the original vector.
+        if extend
+            && let [source_arg] = args
+            && self.program.types.tree_map(ty)
+        {
+            return self.ordered_map_consume(e, Some(receiver), source_arg);
+        }
         if extend && let [source_arg] = args {
             let recv_ty = ty.peel_refs();
             let element = match recv_ty.kind() {
@@ -12376,6 +12467,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
         if self.program.types.tree_map(ty)
+            && name == "eq"
+            && args.len() == 1
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::PartialEq))
+        {
+            return self.tree_map_equality(e, receiver, ty, args);
+        }
+        if self.program.types.tree_map(ty)
             && name == "clone_from"
             && args.len() == 1
             && tcx
@@ -13117,6 +13217,71 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok((setup, greater, equal))
     }
 
+    // BTreeMap equality compares lengths and then key/value pairs in sorted
+    // iteration order. The sorted-vector representation has the same order;
+    // each element comparison dispatches to the exact PartialEq implementation
+    // selected by rustc, including handwritten float equality below Value.
+    fn tree_map_equality(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        map: Ty<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        if args.len() != 1 || self.check.expr_ty(&args[0]).peel_refs() != map {
+            return Err("tree map equality operands".into());
+        }
+        let ty::Adt(_, params) = map.kind() else {
+            return Err("tree map equality receiver".into());
+        };
+        let (key, value) = (params.type_at(0), params.type_at(1));
+        let Some(clone_method) = self.tcx.lang_items().clone_fn() else {
+            return Err("Clone::clone".into());
+        };
+        for part in [key, value] {
+            if !self.program.types.cloneable_data(part)
+                || self.handwritten_clone_in_tree(part, clone_method, 0, &mut HashSet::new())
+            {
+                return Err("tree map equality data is not clone-inert".into());
+            }
+        }
+        let n = e.hir_id.local_id.as_u32();
+        let [left, right, at, equal, same] = ["L", "R", "At", "Eq", "Same"]
+            .map(|part| self.unique_local(format!("baTreeEq{part}{n}")));
+        let pair_ty = format!("({}, {})", self.ty(key)?, self.ty(value)?);
+        let key_test = self.typed_equality_test(
+            &[receiver, &args[0]],
+            key,
+            &format!("({left}[{at}]).0"),
+            &format!("({right}[{at}]).0"),
+        )?;
+        let value_test = self.typed_equality_test(
+            &[receiver, &args[0]],
+            value,
+            &format!("({left}[{at}]).1"),
+            &format!("({right}[{at}]).1"),
+        )?;
+        Ok(block(&[
+            format!("let {left}: Vec<{pair_ty}> = {}", self.expr(receiver)?),
+            format!("let {right}: Vec<{pair_ty}> = {}", self.expr(&args[0])?),
+            format!("let {equal}: bool = {left}.len() == {right}.len()"),
+            format!("let {at}: u64 = 0"),
+            format!(
+                "while {equal} && {at} < {left}.len() {}",
+                block(&[
+                    format!("let {same}: bool = {key_test}"),
+                    format!(
+                        "if {same} {}",
+                        block(&[format!("{same} = {value_test}")])
+                    ),
+                    format!("if !{same} {{ {equal} = false }}"),
+                    format!("{at} += 1"),
+                ])
+            ),
+            equal,
+        ]))
+    }
+
     // Pop larger keys first and reverse once. On a tie keep the original
     // key and the value from the appended map.
     fn append_map(
@@ -13505,7 +13670,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // impls distinguish a deep structural copy from user code. Non-local
     // types use their library impls, which for the representable container
     // shapes are structural copies of cloneable contents.
-    fn handwritten_clone_in_tree(
+    pub(super) fn handwritten_clone_in_tree(
         &self,
         value: Ty<'tcx>,
         clone_method: DefId,

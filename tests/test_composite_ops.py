@@ -261,6 +261,13 @@ impl PartialEq for CustomKind {
 #[derive(PartialEq)]
 pub struct Filter { values: Vec<CustomKind> }
 pub fn custom_filter(a: Option<Filter>, b: Option<Filter>) -> bool { a == b }
+pub fn nested_probe(n: i32) -> i32 {
+    let pair = nested(vec![(1, Key(n))], vec![(1, Key(11))]);
+    let option = custom_option(Some(Wrapper::Value(Key(n))), Some(Wrapper::Value(Key(-9))));
+    let a = Filter { values: vec![CustomKind::Water] };
+    let b = Filter { values: vec![CustomKind::Milk] };
+    pair as i32 + 2 * option as i32 + 4 * custom_filter(Some(a), Some(b)) as i32
+}
 impl std::ops::Add<Key> for u32 {
     type Output = u32;
     fn add(self, _key: Key) -> u32 { self ^ std::process::id() }
@@ -433,11 +440,17 @@ test "direct generic map dispatches payload equality" {
 """)
 
     def test_unsupported_operators(self):
-        report = self.translate(NEGATIVE)
+        report = self.translate(NEGATIVE, "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["verified_symbols"], ["nested_probe"])
+        self.assertEqual(report["verified_samples"], 128)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
-        self.assertIn("<Keys as std::cmp::PartialEq>::eq", todos["custom_array"])
+        self.assertEqual(todos["custom_array"], "blocked by Keys_eq_derived")
+        derived = {item["name"]: item["todo"] for item in report["derived"]}
+        self.assertEqual(derived["Keys_eq_derived"], "overloaded binary operation")
         self.assertTrue(todos["unsupported"])
         self.assertIn("blocked by Host_eq", todos["unavailable"])
-        for name in ("nested", "unknown", "borrowed", "custom_option", "custom_filter"):
+        for name in ("nested", "custom_option", "custom_filter"):
+            self.assertIsNone(todos[name], name)
+        for name in ("unknown", "borrowed"):
             with self.subTest(name=name):
                 self.assertIn("overloaded binary operation", todos[name])

@@ -97,6 +97,43 @@ pub fn range_fold(n: i32) -> i32 { (1..4).rev().fold(n % 2, |acc, x| acc * 10 + 
         self.assertEqual(report["verified_samples"], 448)
         self.assertIsNone(items["slice_sum"]["todo"])
 
+    def test_immediate_local_chars_reverse(self):
+        source = self.root / "chars.rs"
+        source.write_text("""
+pub fn reverse_local(text: &str) -> String {
+    let chars = text.chars();
+    chars.rev().collect()
+}
+pub fn digits(mut n: u64) -> String {
+    let mut out = String::new();
+    loop {
+        out.push_str(&(n % 2).to_string());
+        n /= 2;
+        if n == 0 { break; }
+    }
+    let bits = out.chars();
+    bits.rev().collect()
+}
+pub fn text_probe(n: u64) -> u64 {
+    let text = match n % 4 { 0 => "", 1 => "é中𝄞", 2 => "é", _ => "aab" };
+    let mut hash = 0u64;
+    for b in reverse_local(text).bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(b as u64);
+    }
+    for b in digits(n).bytes() {
+        hash = hash.wrapping_mul(31).wrapping_add(b as u64);
+    }
+    hash
+}
+""")
+        report, items = self.translate(
+            source, self.root / "chars_port", "--verify", "--edges", "--count", "128"
+        )
+        self.assertIsNone(items["digits"]["todo"])
+        self.assertIsNone(items["reverse_local"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["text_probe"])
+        self.assertEqual(report["verified_samples"], 128)
+
     def test_real_reverse_body_differentially(self):
         source = self.root / "reverse_real.rs"
         source.write_text("""

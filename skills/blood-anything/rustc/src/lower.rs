@@ -19,7 +19,9 @@ mod transparent;
 mod wide;
 mod wide_division;
 
-use crate::program::{Call, Effects, Key, Program, normalized_signature, track_caller};
+use crate::program::{
+    Call, Effects, Key, Program, builtin_derived_impl, normalized_signature, track_caller,
+};
 use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
 use byte_cursor::ByteCursor;
 pub(crate) use constants::ConstantExpr;
@@ -268,6 +270,7 @@ pub struct Lower<'a, 'tcx> {
     expr_substitutions: HashMap<hir::HirId, String>,
     local_names: RefCell<LocalNames>,
     origins: HashMap<hir::HirId, usize>,
+    owned_arrays: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
@@ -314,6 +317,7 @@ pub struct Lower<'a, 'tcx> {
     closure_result_value: bool,
     loop_depth: usize,
     loop_labels: HashMap<hir::HirId, usize>,
+    while_exit: Option<(usize, Option<String>)>,
     fmt_target: Option<(hir::HirId, String)>,
     fmt_lets: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     fmt_debug_maps: HashMap<hir::HirId, String>,
@@ -530,6 +534,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let id = key.id;
         let tcx = program.types.tcx;
         let mut origins = HashMap::new();
+        let mut owned_arrays = HashMap::new();
         let mut bindings = HashMap::new();
         let mut local_names = LocalNames::default();
         for (param, _) in &program.functions[&key].params {
@@ -546,6 +551,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .enumerate()
         {
             if let PatKind::Binding(mode, binding, _, _) = param.pat.kind {
+                if let Some(length) = program.functions[&key].array_len_guards.get(&i) {
+                    let source = &program.functions[&key].params[i].0;
+                    prologues.push(format!(
+                        "assert {source}.len() == BaConst_usize.value<{length}>()"
+                    ));
+                    owned_arrays.insert(binding, i);
+                }
                 let ty = sig.inputs()[i];
                 let rebindable_shared = mode == hir::BindingMode::MUT
                     && (crate::types::shared_str(ty) || crate::types::shared_slice(ty));
@@ -610,6 +622,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             expr_substitutions: HashMap::new(),
             local_names: RefCell::new(local_names),
             origins,
+            owned_arrays,
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             byte_buffer_casts: HashMap::new(),
@@ -659,6 +672,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             closure_result_value: false,
             loop_depth: 0,
             loop_labels: HashMap::new(),
+            while_exit: None,
             fmt_target: None,
             fmt_lets: Default::default(),
             fmt_debug_maps: Default::default(),
@@ -4896,6 +4910,134 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(Some((loan, self.place_root(owner), owner_place, subject)))
     }
 
+    // Struct-variant match ergonomics can hand out several disjoint mutable
+    // field loans at once. Blood has no stored mutable loans, so bind a copy
+    // of every field and reconstruct the variant with a deferred store. The
+    // scan below rejects owner overlap and alias escapes; disjoint field
+    // copies therefore observe the same method calls and early-error state.
+    fn struct_variant_writeback(
+        &self,
+        head: &'tcx Expr<'tcx>,
+        arm: &'tcx hir::Arm<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Option<StructVariantWriteback<'tcx>> {
+        if arm.guard.is_some() || self.program.types.borrowed(output) {
+            return None;
+        }
+        if self
+            .program
+            .types
+            .mutable_view_output(normalized_signature(self.tcx, self.key).ok()?.output())
+        {
+            return None;
+        }
+        let PatKind::Struct(ref path, pattern_fields, _) = arm.pat.kind else {
+            return None;
+        };
+        let ctor = self.check.qpath_res(path, arm.pat.hir_id).opt_def_id()?;
+        let variant_did = if self.tcx.def_kind(ctor) == hir::def::DefKind::Variant {
+            ctor
+        } else {
+            self.tcx.parent(ctor)
+        };
+        if self.tcx.def_kind(variant_did) != hir::def::DefKind::Variant {
+            return None;
+        }
+        let place = match head.kind {
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) => place,
+            _ => head,
+        };
+        let mut root = place;
+        while let E::Field(base, _) = root.kind {
+            let ty = self.check.expr_ty(base).peel_refs();
+            let def = ty.ty_adt_def()?;
+            if self.check.expr_ty_adjusted(base).peel_refs() != ty
+                || !def.is_struct()
+                || !def.did().is_local()
+                || def.has_dtor(self.tcx)
+            {
+                return None;
+            }
+            root = base;
+        }
+        let E::Path(ref head_path) = root.kind else {
+            return None;
+        };
+        let Res::Local(scrut) = self.check.qpath_res(head_path, root.hir_id) else {
+            return None;
+        };
+        let scrut_ty = self.check.expr_ty(head);
+        let ty::Adt(adt, args) = scrut_ty.peel_refs().kind() else {
+            return None;
+        };
+        if !adt.did().is_local() || !adt.is_enum() || adt.has_dtor(self.tcx) {
+            return None;
+        }
+        let variant = adt
+            .variants()
+            .iter()
+            .find(|variant| variant.def_id == variant_did)?;
+        let mut bindings_by_name = HashMap::new();
+        for field in pattern_fields {
+            match field.pat.kind {
+                PatKind::Binding(_, key, _, None) => {
+                    bindings_by_name.insert(field.ident.name.as_str().to_owned(), key);
+                }
+                PatKind::Wild => {}
+                _ => return None,
+            }
+        }
+        let serial = arm.pat.hir_id.local_id.as_u32();
+        let mut fields = Vec::new();
+        let mut mutable_bindings = 0usize;
+        for (index, field) in variant.fields.iter().enumerate() {
+            let field_ty = self
+                .tcx
+                .type_of(field.did)
+                .instantiate(self.tcx, args)
+                .skip_normalization();
+            if !self.program.types.cloneable_data(field_ty) {
+                return None;
+            }
+            let key = bindings_by_name.get(field.name.as_str()).copied();
+            if let Some(key) = key {
+                if !matches!(
+                    self.check.instantiate(self.check.node_type(key)).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) {
+                    return None;
+                }
+                mutable_bindings += 1;
+                let mut scan = WritebackScan {
+                    check: &self.check,
+                    key,
+                    scrut,
+                    allowed: HashSet::new(),
+                    violation: false,
+                };
+                intravisit::Visitor::visit_expr(&mut scan, arm.body);
+                if scan.violation {
+                    return None;
+                }
+            }
+            fields.push(StructVariantField {
+                key,
+                name: ident(field.name),
+                source: self.unique_local(format!("baSwsrc{serial}_{index}")),
+                copy: self.unique_local(format!("baSwcopy{serial}_{index}")),
+            });
+        }
+        if mutable_bindings == 0 {
+            return None;
+        }
+        Some(StructVariantWriteback {
+            scrut,
+            place,
+            variant: ident(self.tcx.item_name(variant_did)),
+            fields,
+        })
+    }
+
     fn refmut_writeback(
         &self,
         head: &'tcx Expr<'tcx>,
@@ -5482,8 +5624,191 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
 
     // Handle sequences at the operator boundary. Recursively expanding a
     // Vec field here would never terminate for a tree with Vec<Self>.
+    // Resolve the equality implementation rustc selects for one element type.
+    // Primitive/textual leaves use Blood's native value equality; local impls
+    // (derived or handwritten) are invoked so overrides and float semantics
+    // stay exactly the Rust ones.
+    fn typed_equality_test(
+        &mut self,
+        operands: &[&'tcx Expr<'tcx>],
+        ty: Ty<'tcx>,
+        left: &str,
+        right: &str,
+    ) -> Result<String, String> {
+        if self.native_equality(ty) {
+            return Ok(format!("({left} == {right})"));
+        }
+        let tcx = self.tcx;
+        let partial_eq = tcx
+            .lang_items()
+            .get(crate::LangItem::PartialEq)
+            .ok_or("PartialEq trait")?;
+        let method = tcx
+            .associated_items(partial_eq)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "eq")
+            .map(|item| item.def_id)
+            .ok_or("PartialEq::eq")?;
+        if let ty::Param(_) = ty.peel_refs().kind()
+            && let Some(owner) = self.bound_trait(method, ty)
+        {
+            self.operations.push(Operation {
+                owner,
+                method,
+                name: "eq".into(),
+                declaration: "fn eq(arg0: Self, arg1: Self) -> bool".into(),
+                result: "bool".into(),
+                arg_count: 2,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: None,
+                method_types: Vec::new(),
+                concrete_witness: false,
+                byte_buffer_args: Vec::new(),
+            });
+            let name = crate::types::trait_name(self.tcx, owner);
+            return Ok(format!("{name}.eq({left}, {right})"));
+        }
+        let Some((key, negate)) = self.local_equality(method, ty, ty, false) else {
+            return Err("equality element implementation".into());
+        };
+        let call = self.invoke_instantiated(key, operands, None, None, Some(&[left, right]), None)?;
+        Ok(if negate { format!("!({call})") } else { call })
+    }
+
+    // Lower Vec equality at the operator boundary. Recursively expanding the
+    // elements structurally would not terminate for Vec<Self>, while resolving
+    // the element implementation preserves handwritten PartialEq exactly.
+    fn vec_operator_equality(
+        &mut self,
+        operator: hir::HirId,
+        x: &'tcx Expr<'tcx>,
+        y: &'tcx Expr<'tcx>,
+        vector: Ty<'tcx>,
+        unequal: bool,
+    ) -> Result<Option<String>, String> {
+        let ty::Adt(def, args) = *vector.peel_refs().kind() else {
+            return Ok(None);
+        };
+        if !self.tcx.is_diagnostic_item(sym::Vec, def.did()) {
+            return Ok(None);
+        }
+        let elem = args.type_at(0);
+        // The operator loop only reads elements. Keep the existing inert-data
+        // restriction as a conservative proof until non-Copy generic witnesses
+        // are represented without the legacy Copy fallback.
+        let Some(clone_method) = self.tcx.lang_items().clone_fn() else {
+            return Err("Clone::clone".into());
+        };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let unproven_generic_copy = matches!(elem.kind(), ty::Param(_) | ty::Alias(..))
+            && !self.tcx.type_is_copy_modulo_regions(env, elem);
+        if unproven_generic_copy
+            || !self.program.types.cloneable_data(elem)
+            || self.handwritten_clone_in_tree(elem, clone_method, 0, &mut HashSet::new())
+        {
+            return Err("vector equality element is not clone-inert".into());
+        }
+        let suffix = operator.local_id.as_u32();
+        let left = self.unique_local(format!("baVecEqL{suffix}"));
+        let right = self.unique_local(format!("baVecEqR{suffix}"));
+        let at = self.unique_local(format!("baVecEqAt{suffix}"));
+        let equal = self.unique_local(format!("baVecEq{suffix}"));
+        let same = self.unique_local(format!("baVecEqSame{suffix}"));
+        let vector_ty = self.ty(vector.peel_refs())?;
+        let left_item = format!("{left}[{at}]");
+        let right_item = format!("{right}[{at}]");
+        let item_test = self.typed_equality_test(&[x, y], elem, &left_item, &right_item)?;
+        let body = block(&[
+            format!("let {left}: {vector_ty} = {}", self.expr(x)?),
+            format!("let {right}: {vector_ty} = {}", self.expr(y)?),
+            format!("let {equal}: bool = {left}.len() == {right}.len()"),
+            format!("let {at}: u64 = 0"),
+            format!(
+                "while {equal} && {at} < {left}.len() {}",
+                block(&[
+                    format!("let {same}: bool = {item_test}"),
+                    format!("if !{same} {{ {equal} = false }}"),
+                    format!("{at} += 1"),
+                ])
+            ),
+            if unequal {
+                format!("!({equal})")
+            } else {
+                equal.clone()
+            },
+        ]);
+        Ok(Some(body))
+    }
+
+    // Resolve a handwritten PartialEq implementation for a leaf type.
+    // PartialEq receives shared references in Rust, so Blood's default read
+    // passing uses the existing values without copying them. Derived
+    // implementations are deliberately left to the structural walker.
+    fn handwritten_equality(
+        &mut self,
+        left: &str,
+        ty: Ty<'tcx>,
+        right: &str,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let Some(partial_eq) = tcx.lang_items().get(crate::LangItem::PartialEq) else {
+            return Ok(None);
+        };
+        let Some(method) = tcx
+            .associated_items(partial_eq)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "eq")
+            .map(|item| item.def_id)
+        else {
+            return Ok(None);
+        };
+        let args = tcx.mk_args(&[ty.into(), ty.into()]);
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let Ok(Some(instance)) = ty::Instance::try_resolve(tcx, env, method, args) else {
+            return Ok(None);
+        };
+        let target = instance.def_id();
+        if target == method || !target.is_local() {
+            return Ok(None);
+        }
+        let Some(imp) = tcx.impl_of_assoc(target) else {
+            return Ok(None);
+        };
+        let trait_impl = tcx
+            .impl_trait_ref(imp)
+            .instantiate_identity()
+            .skip_normalization()
+            .def_id;
+        if tcx.is_lang_item(trait_impl, crate::LangItem::PartialEq)
+            && builtin_derived_impl(tcx, imp, trait_impl, sym::PartialEq)
+        {
+            return Ok(None);
+        }
+        let Some(clone_method) = tcx.lang_items().clone_fn() else {
+            return Err("Clone::clone".into());
+        };
+        if !self.program.types.cloneable_data(ty)
+            || self.handwritten_clone_in_tree(ty, clone_method, 0, &mut HashSet::new())
+        {
+            return Err("equality data is not clone-inert".into());
+        }
+        let key = self.call_key(target, instance.args)?;
+        if self.program.functions[&key].todo.is_some() {
+            return Err("handwritten equality implementation".into());
+        }
+        let name = self.program.functions[&key].name.clone();
+        self.calls.push(crate::program::Call {
+            target: key,
+            handles_error: false,
+            origins: vec![None],
+        });
+        Ok(Some(format!("{name}({left}, {right})")))
+    }
+
     fn structural_comparison(
-        &self,
+        &mut self,
         left: &str,
         ty: Ty<'tcx>,
         right: &str,
@@ -5529,7 +5854,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     }
 
     fn structural_equality(
-        &self,
+        &mut self,
         left: &str,
         ty: Ty<'tcx>,
         right: &str,
@@ -5571,6 +5896,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         {
             let (_, test) = self.structural_comparison(left, ty, right)?;
             return Ok(vec![format!("({test})")]);
+        }
+        if !ty.is_structural_eq_shallow(self.tcx)
+            && let Some(custom) = self.handwritten_equality(left, ty, right)?
+        {
+            return Ok(vec![custom]);
         }
         // Option has a library PartialEq implementation. For user types the
         // shallow structural marker certifies derive only at this level.
@@ -7204,7 +7534,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                                     && matches!(init.kind, E::MethodCall(_, recv, [], _)
                                         if self.direct_array_chunks_parts(recv).is_some()
                                             || self.direct_mutable_array_chunks_parts(init).is_some());
-                                adapter || grouped
+                                // A local str or String has no evaluation effects.
+                                // Construct its Chars at the immediately following use.
+                                let text = self.direct_chars_receiver(init)
+                                    .is_some_and(|recv| self.expr_local(recv).is_some());
+                                adapter || grouped || text
                             })
                         && match b.stmts.get(statement_index + 1).map(|next| next.kind) {
                             Some(StmtKind::Let(next)) => next.init,
@@ -8706,6 +9040,24 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         ]))
     }
 
+    // A unit break from a while body to its immediate enclosing loop
+    // needs a second break after the inner loop has finished its cleanups.
+    fn break_from_while(&mut self, e: &Expr<'tcx>, dest: &hir::Destination) -> Code {
+        let target = dest.target_id.map_err(|_| "unresolved loop label")?;
+        if self.loop_labels.get(&target).map(|depth| *depth + 1) != Some(self.loop_depth) {
+            return Err("nonlocal break".into());
+        }
+        let flag = self.unique_local(format!("baOuterBreak{}", e.hir_id.local_id.as_u32()));
+        let Some((depth, exit)) = &mut self.while_exit else {
+            return Err("unsupported labeled break".into());
+        };
+        if *depth != self.loop_depth {
+            return Err("unsupported labeled break".into());
+        }
+        let flag = exit.get_or_insert(flag);
+        Ok(block(&[format!("{flag} = true"), "break".into()]))
+    }
+
     fn loop_jump(&self, dest: &hir::Destination) -> bool {
         if dest.label.is_none() {
             return true;
@@ -9492,6 +9844,17 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let rhs = self.slice_operand(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
+                // A handwritten ne is not necessarily !eq. Dispatch it before
+                // structural equality would negate the eq-shaped comparison.
+                if equality
+                    && op.node.as_str() == "!="
+                    && let Some(id) = self.check.type_dependent_def_id(e.hir_id)
+                    && let Some((key, negate)) =
+                        self.local_equality(id, left, self.check.expr_ty(y), true)
+                    && !negate
+                {
+                    return self.invoke(key, &[x, y], None);
+                }
                 // Compare both operands exactly once and in source order.
                 // Only use structural equality when every field supports it.
                 if equality
@@ -9541,6 +9904,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             format!("({result})"),
                         ]));
                     }
+                }
+                if equality
+                    && let Some(compared) =
+                        self.vec_operator_equality(e.hir_id, x, y, left, op.node.as_str() == "!=")?
+                {
+                    return Ok(compared);
                 }
                 let textual = |ty: Ty<'tcx>| {
                     let peeled = ty.peel_refs();
@@ -10279,14 +10648,25 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     ));
                 }
                 let condition = self.expr(cond)?;
-                let body = self.loop_body(e.hir_id, label.is_some(), body)?;
-                Ok(format!("while {condition} {body}"))
+                let previous = self.while_exit.replace((self.loop_depth + 1, None));
+                let body = self.loop_body(e.hir_id, label.is_some(), body);
+                let exit = std::mem::replace(&mut self.while_exit, previous);
+                let code = format!("while {condition} {}", body?);
+                if let Some((_, Some(flag))) = exit {
+                    return Ok(block(&[
+                        format!("let {flag}: bool = false"),
+                        code,
+                        format!("if {flag} {{ break }}"),
+                    ]));
+                }
+                Ok(code)
             }
             E::Loop(b, label, LoopSource::Loop, _) => {
                 let body = self.loop_block(e.hir_id, label.is_some(), b)?;
                 Ok(format!("loop {body}"))
             }
             E::Break(dest, None) if self.loop_jump(&dest) => Ok("break".into()),
+            E::Break(dest, None) => self.break_from_while(e, &dest),
             E::Continue(dest) if self.loop_jump(&dest) => Ok("continue".into()),
             E::Ret(_) if self.in_closure => Err("early return from iterator closure".into()),
             E::Ret(None) => {
@@ -10842,6 +11222,34 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 }
                 Ok(call)
             }
+            E::Match(..) => self.match_expr(e),
+            E::InlineAsm(asm) => self
+                .pure_float_asm(asm)?
+                .ok_or_else(|| "unsupported inline assembly".into()),
+            E::Closure(closure)
+                if self.tcx.closure_captures(closure.def_id).is_empty()
+                    && matches!(self.check.expr_ty_adjusted(e).kind(), ty::FnPtr(..)) =>
+            {
+                // Rust coerces a non-capturing closure to a function pointer.
+                // Blood function values are first-class, so the literal can be
+                // stored and called without capturing or cloning any state.
+                self.closure_literal(e, None)
+            }
+            E::Closure(_) => Err("escaping closure".into()),
+            _ => Err(format!(
+                "unsupported expression at {}",
+                self.tcx
+                    .sess
+                    .source_map()
+                    .span_to_diagnostic_string(e.span.source_callsite())
+            )),
+        }
+    }
+
+    // Keep the match lowering temporaries off the recursive expression
+    // stack for long operator chains in unoptimized compiler builds.
+    fn match_expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        match e.kind {
             E::Match(head, arms, MatchSource::ForLoopDesugar) => self.for_loop(head, arms),
             E::Match(head, _, MatchSource::TryDesugar(_)) => {
                 let E::Call(_, [value]) = head.kind else {
@@ -11308,6 +11716,85 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             continue;
                         }
                     }
+                    if let Some(writeback) =
+                        self.struct_variant_writeback(head, arm, self.check.expr_ty(e))
+                    {
+                        let outer = if matches!(writeback.place.kind, E::Path(_)) {
+                            self.bindings
+                                .get(&writeback.scrut)
+                                .cloned()
+                                .unwrap_or_else(|| self.local_name(writeback.scrut))
+                        } else {
+                            self.exclusive_place(writeback.place, &mut Vec::new())?
+                                .ok_or("unstable match owner")?
+                        };
+                        let saved: Vec<_> = writeback
+                            .fields
+                            .iter()
+                            .filter_map(|field| {
+                                field.key.map(|key| {
+                                    (key, self.bindings.insert(key, field.copy.clone()))
+                                })
+                            })
+                            .collect();
+                        let lowered = (|| {
+                            let enum_ty = self.ty(self.check.expr_ty(head).peel_refs())?;
+                            let mut lines = Vec::new();
+                            for field in &writeback.fields {
+                                lines.push(format!(
+                                    "let {} = ({}).clone()",
+                                    field.copy, field.source
+                                ));
+                            }
+                            let reconstruction = writeback
+                                .fields
+                                .iter()
+                                .map(|field| format!("{}: {}", field.name, field.copy))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            lines.push(format!(
+                                "defer {outer} = {enum_ty}.{} {{ {reconstruction} }}",
+                                writeback.variant
+                            ));
+                            if let E::Block(arm_block, None) = arm.body.kind {
+                                lines.extend(self.statement_lines(arm_block)?);
+                                match arm_block.expr {
+                                    Some(tail) if self.check.expr_ty(tail).is_unit() => {
+                                        lines.push(self.expr(tail)?);
+                                    }
+                                    Some(tail) => lines.push(self.direct_value(tail)?),
+                                    None => {}
+                                }
+                            } else if self.check.expr_ty(arm.body).is_unit() {
+                                lines.push(self.expr(arm.body)?);
+                            } else {
+                                lines.push(self.direct_value(arm.body)?);
+                            }
+                            Ok::<_, String>(block(&lines))
+                        })();
+                        for (key, previous) in saved {
+                            match previous {
+                                Some(previous) => {
+                                    self.bindings.insert(key, previous);
+                                }
+                                None => {
+                                    self.bindings.remove(&key);
+                                }
+                            }
+                        }
+                        let body = lowered?;
+                        let pattern_fields = writeback
+                            .fields
+                            .iter()
+                            .map(|field| format!("{}: {}", field.name, field.source))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        cases.push(format!(
+                            ".{} {{ {pattern_fields} }} => {body}",
+                            writeback.variant
+                        ));
+                        continue;
+                    }
                     if let Some(writeback) = self.refmut_writeback(head, arm) {
                         let serial = arm.pat.hir_id.local_id.as_u32();
                         let source = self.unique_local(format!("baWsrc{serial}"));
@@ -11510,28 +11997,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     cases.join(", ")
                 ))
             }
-            E::InlineAsm(asm) => self
-                .pure_float_asm(asm)?
-                .ok_or_else(|| "unsupported inline assembly".into()),
-            E::Closure(closure)
-                if self.tcx.closure_captures(closure.def_id).is_empty()
-                    && matches!(self.check.expr_ty_adjusted(e).kind(), ty::FnPtr(..)) =>
-            {
-                // Rust coerces a non-capturing closure to a function pointer.
-                // Blood function values are first-class, so the literal can be
-                // stored and called without capturing or cloning any state.
-                self.closure_literal(e, None)
-            }
-            E::Closure(_) => Err("escaping closure".into()),
-            _ => Err(format!(
-                "unsupported expression at {}",
-                self.tcx
-                    .sess
-                    .source_map()
-                    .span_to_diagnostic_string(e.span.source_callsite())
-            )),
+            _ => Err("unsupported match source".into()),
         }
     }
+}
+
+struct StructVariantField {
+    key: Option<hir::HirId>,
+    name: String,
+    source: String,
+    copy: String,
+}
+
+struct StructVariantWriteback<'tcx> {
+    scrut: hir::HirId,
+    place: &'tcx Expr<'tcx>,
+    variant: String,
+    fields: Vec<StructVariantField>,
 }
 
 struct Writeback<'tcx> {
