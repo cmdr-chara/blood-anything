@@ -54,6 +54,7 @@ pub struct Callable {
 pub enum LoanProjectionKind {
     Whole(hir::HirId),
     Field(Vec<String>),
+    OptionalField(String),
     EnumVariant(String),
     // A one-element slice into the owner's vector. The caller writes
     // through it directly, even when several vectors can supply the loan.
@@ -70,6 +71,9 @@ pub struct LoanProjection<'tcx> {
 #[derive(Default)]
 pub struct Function<'tcx> {
     pub name: String,
+    // A direct constructor can return one fully represented variant even
+    // when other variants have opaque owners. This is an output-only ABI.
+    pub output_constructor: Option<hir::HirId>,
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub copied_callback: Option<DefId>,
@@ -1304,7 +1308,7 @@ fn ensure_generic_bound(generics: &mut Vec<String>, name: &str, bound: &str) {
     generics.push(format!("{name}: {bound}"));
 }
 
-fn loan_tail<'a, 'tcx>(expr: &'a hir::Expr<'tcx>) -> Option<&'a hir::Expr<'tcx>> {
+fn direct_tail<'a, 'tcx>(expr: &'a hir::Expr<'tcx>) -> Option<&'a hir::Expr<'tcx>> {
     let hir::ExprKind::Block(block, _) = expr.kind else {
         return None;
     };
@@ -1565,8 +1569,49 @@ fn loan_projection<'tcx>(
             kind: LoanProjectionKind::Indexed(root),
         });
     }
-    let tail = loan_tail(body.value)?;
+    let tail = direct_tail(body.value)?;
     if !optional {
+        // A direct Option field can return its payload by exclusive borrow.
+        // Only erase the standard Box dereference and a literal panic message.
+        if let hir::ExprKind::MethodCall(_, borrowed, args, _) = tail.kind
+            && let hir::ExprKind::MethodCall(_, field, [], _) = borrowed.kind
+            && let hir::ExprKind::Field(base, name) = field.kind
+            && loan_path_local(check, base) == Some(root)
+            && check.expr_ty(base).peel_refs() == owner
+            && owner.ty_adt_def().is_some_and(|def| def.is_struct() && def.did().is_local())
+            && !types.is_partial_view(owner)
+            && check.expr_adjustments(base).iter().all(|adj| matches!(adj.kind,
+                ty::adjustment::Adjust::Deref(ty::adjustment::DerefAdjustKind::Builtin)))
+            && let ty::Adt(option, params) = *check.expr_ty(field).kind()
+            && tcx.is_lang_item(option.did(), crate::LangItem::Option)
+            && types.snapshot_cloneable_data(payload)
+        {
+            let method = check.type_dependent_def_id(tail.hir_id)?;
+            let borrow = check.type_dependent_def_id(borrowed.hir_id)?;
+            if method.krate != option.did().krate || borrow.krate != option.did().krate
+                || tcx.trait_of_assoc(method).is_some() || tcx.trait_of_assoc(borrow).is_some()
+            {
+                return None;
+            }
+            match (tcx.item_name(method).as_str(), args) {
+                ("unwrap", []) => {}
+                ("expect", [msg]) if matches!(msg.kind, hir::ExprKind::Lit(_)) => {}
+                _ => return None,
+            }
+            let inner = params.type_at(0);
+            match tcx.item_name(borrow).as_str() {
+                "as_mut" if inner == payload => {}
+                "as_deref_mut" if let ty::Adt(def, args) = *inner.kind()
+                    && def.is_box() && types.global_allocator(args)
+                    && types.erased_box(args) && args.type_at(0) == payload => {}
+                _ => return None,
+            }
+            return Some(LoanProjection {
+                input: input_index,
+                payload,
+                kind: LoanProjectionKind::OptionalField(ident(name)),
+            });
+        }
         let hir::ExprKind::AddrOf(_, hir::Mutability::Mut, place) = tail.kind else {
             return None;
         };
@@ -2256,7 +2301,19 @@ impl<'tcx> Function<'tcx> {
         } else if types.mutable_loan_output(output) {
             types.mutable_loan_type(output)?
         } else {
-            types.signature_type(output)?
+            match types.signature_type(output) {
+                Ok(name) => name,
+                Err(reason) => {
+                    let Some(tail) = direct_tail(body.value) else {
+                        return Err(reason);
+                    };
+                    let Some(name) = types.output_variant(body, tail, output) else {
+                        return Err(reason);
+                    };
+                    self.output_constructor = Some(tail.hir_id);
+                    name
+                }
+            }
         };
         let numeric = |t: ty::Ty<'_>| {
             t.is_numeric()
@@ -3162,6 +3219,7 @@ impl<'tcx> Program<'tcx> {
                 matches!(
                     loan.kind,
                     LoanProjectionKind::Field(_) | LoanProjectionKind::EnumVariant(_)
+                        | LoanProjectionKind::OptionalField(_)
                 )
             })
         {
@@ -3940,7 +3998,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             base
         };
         // Reserve the prefixes used by generated declarations.
-        let base = if ["BaError", "BaOpaque", "BaTrait_", "BaConst_", "BaMarker_"]
+        let base = if ["BaError", "BaOpaque", "BaTrait_", "BaConst_", "BaMarker_", "BaVariant_"]
             .iter()
             .any(|prefix| base.starts_with(prefix))
         {

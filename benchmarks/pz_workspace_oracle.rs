@@ -841,6 +841,99 @@ fn scanlines(namespace: &str, constructor: &str, prefix: &str, operation: &str) 
     tests
 }
 
+fn runtime_errors() -> (String, String) {
+    use pz_kahlua::LuaError;
+    use pz_lua_api::{bind_credits::JavaError, chat::ChatError};
+
+    fn compare(test: &mut String, call: &str, expected: LuaError) {
+        let LuaError::Runtime { message, class } = expected else {
+            panic!("expected a runtime error");
+        };
+        writeln!(test, "    assert match {call} {{ .Runtime {{ message: m, class: c }} => m == {message:?} && c == {class:?} }}").unwrap();
+    }
+
+    let mut vm = String::from(r#"namespace ba_pz_kahlua
+impl BaTrait_std_convert_Into<str> for str {
+    fn into_T(move arg0: str) -> str { arg0 }
+}
+test "generic runtime error constructor" {
+"#);
+    let mut api = String::from("namespace ba_pz_lua_api\ntest \"runtime error conversions\" {\n");
+    for (class, text) in [("java.lang.Exception", ""), ("pz.host.Borrowed", "è già in uso"), ("xyz", "\"x\"\n")] {
+        compare(&mut vm, &format!("vm__LuaError_runtime<str>({text:?})"), LuaError::runtime(text));
+        let java = JavaError { class, message: text.to_owned() };
+        let chat = ChatError::new(class, text);
+        for (name, ty, expected) in [
+            ("pz_kahlua__LuaError_from", "JavaError", LuaError::from(java)),
+            ("pz_kahlua__LuaError_from_2", "ChatError", LuaError::from(chat)),
+        ] {
+            let call = format!("{name}({ty} {{ class: {class:?}, message: {text:?} }})");
+            compare(&mut api, &call, expected);
+        }
+    }
+    vm.push_str("}\n");
+    api.push_str("}\n");
+    (vm, api)
+}
+
+fn rigid_body() -> String {
+    use pz_bullet::bt::{collision_object::CollisionObject, linear_math::Vec3};
+
+    const OBJECT: &str = "bt__collision_object__CollisionObject";
+    let mut tests = String::from(r#"namespace ba_pz_bullet
+test "mutable rigid body payload" {
+    let o = bt__collision_object__CollisionObject_new()
+    let z = bt__linear_math__Vec3_new(0.0, 0.0, 0.0)
+    let factors = bt__linear_math__Vec3_new(0.5, -1.0, 2.0)
+    o.body = .Some(RigidBody {
+        inv_inertia_tensor_world: Mat3 { el: [z, z, z] }, linear_velocity: z,
+        angular_velocity: z, inverse_mass: 0.25, linear_factor: factors,
+        gravity: z, gravity_acceleration: z, inv_inertia_local: z,
+        total_force: z, total_torque: z, linear_damping: 0.0, angular_damping: 0.0,
+        additional_damping: false, additional_damping_factor: 0.0,
+        additional_linear_damping_threshold_sqr: 0.0, additional_angular_damping_threshold_sqr: 0.0,
+        additional_angular_damping_factor: 0.0, linear_sleeping_threshold: 0.0,
+        angular_sleeping_threshold: 0.0, optional_motion_state: .None, constraint_refs: [],
+        rigidbody_flags: 0, debug_body_id: 0, delta_linear_velocity: z,
+        delta_angular_velocity: z, angular_factor: factors, inv_mass: z,
+        push_velocity: z, turn_velocity: z, contact_solver_type: 0, friction_solver_type: 0
+    })
+"#);
+    let mut o = CollisionObject::new();
+    o.body = Some(Box::default());
+    let rb = o.rb_mut();
+    rb.linear_factor = Vec3::new(0.5, -1.0, 2.0);
+    rb.angular_factor = rb.linear_factor;
+    rb.inverse_mass = 0.25;
+    let v = Vec3::new(4.0, -0.0, -2.5);
+    tests.push_str("    let v = bt__linear_math__Vec3_new(4.0, -0.0, -2.5)\n");
+    for (i, method) in ["set_linear_velocity", "set_angular_velocity", "apply_central_force",
+        "apply_torque", "apply_central_impulse", "clear_forces"].iter().enumerate() {
+        match *method {
+            "set_linear_velocity" => o.set_linear_velocity(&v),
+            "set_angular_velocity" => o.set_angular_velocity(&v),
+            "apply_central_force" => o.apply_central_force(&v),
+            "apply_torque" => o.apply_torque(&v),
+            "apply_central_impulse" => o.apply_central_impulse(&v),
+            "clear_forces" => o.clear_forces(),
+            _ => unreachable!(),
+        }
+        let args = if *method == "clear_forces" { "" } else { ", v" };
+        writeln!(tests, "    {OBJECT}_{method}(mut o{args})").unwrap();
+        writeln!(tests, "    let rb{i} = {OBJECT}_rb(o)").unwrap();
+        writeln!(tests, "    assert o.update_revision == {}", o.update_revision).unwrap();
+        let rb = o.rb();
+        for (name, value) in [("linear_velocity", rb.linear_velocity), ("angular_velocity", rb.angular_velocity),
+            ("total_force", rb.total_force), ("total_torque", rb.total_torque)] {
+            for (axis, n) in [("x", value.x), ("y", value.y), ("z", value.z), ("w", value.w)] {
+                writeln!(tests, "    assert rb{i}.{name}.{axis}.to_bits() == {}u64", n.to_bits()).unwrap();
+            }
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn vehicle_bounds() -> String {
     use pz_pathfind::VehiclePoly;
 
@@ -906,6 +999,10 @@ fn main() -> std::io::Result<()> {
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
     std::fs::write(output.join("pool_test.blood"), pool_reads())?;
+    std::fs::write(output.join("rigid_test.blood"), rigid_body())?;
+    let (vm, api) = runtime_errors();
+    std::fs::write(output.join("vm_errors_test.blood"), vm)?;
+    std::fs::write(output.join("api_errors_test.blood"), api)?;
     std::fs::write(output.join("vehicle_test.blood"), vehicle_bounds())?;
     std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;

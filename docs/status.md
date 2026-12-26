@@ -55,6 +55,7 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+pz-bullet = { path = "$pz_crates/pz-bullet" }
 pz-characters = { path = "$pz_crates/pz-characters" }
 pz-core = { path = "$pz_crates/pz-core" }
 pz-engine = { path = "$pz_crates/pz-engine" }

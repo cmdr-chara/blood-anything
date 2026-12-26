@@ -196,6 +196,7 @@ impl Workspace {
 // projections or helper types. Keep existing MIR fallback for those calls.
 fn portable(f: &Function<'_>) -> bool {
     f.loan_projection.is_none()
+        && f.output_constructor.is_none()
         && !f.display_fmt
         && f.fmt_param.is_none()
         && f.effects.needs.is_empty()

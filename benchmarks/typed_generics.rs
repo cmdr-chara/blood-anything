@@ -4330,6 +4330,15 @@ fn subimage_projection_snapshots() {
 }
 
 fn imageproc_borrow_snapshots() {
+    println!("test \"column lengths use height on non-square images\" {{");
+    println!("    let color = Ext_image__metadata__cicp__CicpRgb {{ primaries: .SRgb, transfer: .SRgb, luminance: .NonConstant }}");
+    for (case, (width, height)) in [(3, 0), (1, 7), (4, 2)].into_iter().enumerate() {
+        let image = image::GrayImage::new(width, height);
+        println!("    let image{case} = Ext_image__ImageBuffer<Ext_image__Luma<u8>, Vec<u8>> {{ width: {width}, height: {height}, color: color.clone(), data: {:?}, _phantom: () }}", image.as_raw());
+        println!("    let column{case} = Column {{ image: image{case}, column: {} }}", width - 1);
+        println!("    assert distance_transform__Column_____len(column{case}) == {}", image.height());
+    }
+    println!("}}");
     println!("test \"imageproc kernel slice snapshot\" {{");
     for (case, (data, width, height)) in [
         (vec![1i32, 0, -1, 2, 0, -2], 3u32, 2u32),

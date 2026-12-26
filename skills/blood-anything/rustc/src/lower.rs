@@ -4339,6 +4339,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             crate::program::LoanProjectionKind::EnumVariant(variant) => {
                 format!("{owner_place} = .{variant}({payload})")
             }
+            crate::program::LoanProjectionKind::OptionalField(field) => {
+                format!("{owner_place}.{field} = .Some({payload})")
+            }
         }
     }
 
@@ -4371,6 +4374,63 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             _ => return None,
         };
         Some((loan, owner))
+    }
+
+    // A local copy-out loan must write back before the owner becomes
+    // observable. Only accept a direct parameter whose sole use is the call.
+    fn optional_field_alias(
+        &mut self,
+        init: &'tcx Expr<'tcx>,
+        key: hir::HirId,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let Some((loan, owner)) = self.loan_source(init) else {
+            return Ok(false);
+        };
+        if !matches!(loan.kind, crate::program::LoanProjectionKind::OptionalField(_))
+            || self.check.expr_ty_adjusted(owner).peel_refs() != self.check.expr_ty(owner).peel_refs()
+        {
+            return Ok(false);
+        }
+        let E::Path(ref path) = owner.kind else { return Ok(false) };
+        let Res::Local(root) = self.check.qpath_res(path, owner.hir_id) else { return Ok(false) };
+        let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+        if !body.params.iter().any(|param| matches!(param.pat.kind,
+            PatKind::Binding(_, id, _, None) if id == root))
+        {
+            return Ok(false);
+        }
+        struct OtherUse<'a, 'tcx> {
+            check: &'a Checked<'tcx>,
+            owner: hir::HirId,
+            root: hir::HirId,
+            found: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for OtherUse<'_, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                if matches!(expr.kind, E::Closure(..))
+                    || (expr.hir_id != self.owner && matches!(expr.kind, E::Path(ref path)
+                        if self.check.qpath_res(path, expr.hir_id) == Res::Local(self.root)))
+                {
+                    self.found = true;
+                } else {
+                    intravisit::walk_expr(self, expr);
+                }
+            }
+        }
+        let mut scan = OtherUse { check: &self.check, owner: owner.hir_id, root, found: false };
+        intravisit::Visitor::visit_expr(&mut scan, body.value);
+        if scan.found {
+            return Ok(false);
+        }
+        let Some((name, value, writeback, _)) = self.mutable_loan_receiver(init, &[])? else {
+            return Ok(false);
+        };
+        lines.push(format!("let {name} = {value}"));
+        lines.push(format!("defer {writeback}"));
+        self.bindings.insert(key, format!("{name}[0]"));
+        self.aliases.insert(key, root);
+        Ok(true)
     }
 
     // Indexed loans are live one-element views. Bind the call once and
@@ -6854,7 +6914,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         {
                             if mode == hir::BindingMode::NONE
                                 && (self.try_slice_alias(init, key, &mut lines)?
-                                    || self.indexed_loan_alias(init, key, &mut lines)?)
+                                    || self.indexed_loan_alias(init, key, &mut lines)?
+                                    || self.optional_field_alias(init, key, &mut lines)?)
                             {
                                 continue;
                             }
@@ -7294,6 +7355,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let option = format!("Option<Vec<{payload_ty}>>");
                 Ok(block(&[format!(
                     "match {owner} {{ .{variant} {{ field0: baLoanPayload }} => {option}.Some([(baLoanPayload).clone()]), _ => {option}.None }}"
+                )]))
+            }
+            crate::program::LoanProjectionKind::OptionalField(field) => {
+                Ok(block(&[format!(
+                    "match {owner}.{field} {{ .Some(value) => [(value).clone()], .None => {{ assert false }} }}"
                 )]))
             }
         }
@@ -8956,6 +9022,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             return self.call_operation(e, owner, id, &[x, y], false);
                         }
                     }
+                    // Overloaded assignment evaluates the receiver before the
+                    // operand, just like an explicit AddAssign::add_assign call.
+                    let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
+                    if target.is_local() {
+                        return self.invoke(self.call_key(target, types)?, &[x, y], None);
+                    }
                     return Err("overloaded compound assignment".into());
                 }
                 if wide_int(place) {
@@ -9638,11 +9710,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.value(fields[0].expr)
             }
             E::Struct(path, fields, hir::StructTailExpr::None) => {
-                let mut name = self.constructor_ty(ty)?;
+                let function = &self.program.functions[&self.key];
+                let mut name = if function.output_constructor == Some(e.hir_id) {
+                    function.output.clone()
+                } else {
+                    self.constructor_ty(ty)?
+                };
                 if let Res::Def(hir::def::DefKind::Variant, id) =
                     self.check.qpath_res(path, e.hir_id)
                 {
-                    name.push_str(&format!(".{}", self.tcx.item_name(id)));
+                    name.push_str(&format!(".{}", ident(self.tcx.item_name(id))));
                 }
                 let mut entries = Vec::new();
                 for field in fields {

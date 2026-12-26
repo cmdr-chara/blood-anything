@@ -1612,6 +1612,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         // An unresolved call may select an override and a concrete generic
         // impl may lack a Blood witness. Keep the new defaults standalone
         // until we can prove both dispatch and witness availability.
+        if function.output_constructor.is_some() {
+            return Err("output-only enum variant".into());
+        }
         if function.copied_callback.is_some() {
             return Err("unresolved callback default witness".into());
         }

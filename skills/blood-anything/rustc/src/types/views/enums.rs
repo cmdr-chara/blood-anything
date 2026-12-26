@@ -84,6 +84,55 @@ impl<'tcx> EnumUses<'_, 'tcx> {
 }
 
 impl<'tcx> Types<'tcx> {
+    // Keep the original tag and every field of the constructed variant.
+    // The type never enters the ordinary type map: accepting it there would
+    // also permit inputs, where Rust can supply an unrepresented variant.
+    pub fn output_variant(
+        &self,
+        body: &'tcx hir::Body<'tcx>,
+        tail: &'tcx hir::Expr<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Option<String> {
+        let tcx = self.tcx;
+        let ty::Adt(def, args) = *output.kind() else { return None };
+        if !def.is_enum() || !args.is_empty() || def.has_dtor(tcx) {
+            return None;
+        }
+        let E::Struct(ref path, fields, hir::StructTailExpr::None) = tail.kind else {
+            return None;
+        };
+        let check = tcx.typeck_body(body.id());
+        let Res::Def(DefKind::Variant, id) = check.qpath_res(path, tail.hir_id) else {
+            return None;
+        };
+        if tcx.parent(id) != def.did() || check.expr_ty(tail) != output {
+            return None;
+        }
+        let variant = def.variant_with_id(id);
+        if variant.fields.len() != fields.len() || fields.is_empty() {
+            return None;
+        }
+        let mut members = Vec::new();
+        for field in &variant.fields {
+            let ty = tcx.type_of(field.did).instantiate_identity().skip_normalization();
+            if !(scalar(ty)
+                || super::super::shared_str(ty)
+                || ty.ty_adt_def().is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String)))
+            {
+                return None;
+            }
+            members.push(format!("{}: {}", ident(field.name), self.blood(ty).ok()?));
+        }
+        let name = format!("BaVariant_{}", self.external_name(id));
+        let declaration = format!(
+            "pub enum {name} {{ {} {{ {} }} }}",
+            ident(variant.name), members.join(", ")
+        );
+        let mut declarations = self.witness_declarations.borrow_mut();
+        let existing = declarations.entry(name.clone()).or_insert_with(|| declaration.clone());
+        (*existing == declaration).then_some(name)
+    }
+
     pub(super) fn enum_input(
         &self,
         body: &'tcx hir::Body<'tcx>,

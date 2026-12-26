@@ -287,6 +287,65 @@ pub fn custom(q: &mut BinaryHeap<std::cmp::Reverse<u32>>) { q.pop(); }
         self.assertEqual(report["verified_samples"], 32)
         self.assertTrue(items["custom"]["todo"])
 
+    def test_local_compound_assignment_order(self):
+        source = self.root / "compound.rs"
+        source.write_text("""
+struct Acc { value: i32 }
+impl std::ops::AddAssign<i32> for Acc {
+    fn add_assign(&mut self, operand: i32) {
+        self.value = self.value.wrapping_mul(3) ^ operand;
+    }
+}
+pub fn probe(x: i32) -> i32 {
+    let mut entries = [Acc { value: x }, Acc { value: !x }];
+    let mut index = 0usize;
+    entries[{ index += 1; index }] += { let v = index as i32; index = 0; v };
+    entries[0].value ^ entries[1].value.rotate_left(3) ^ index as i32
+}
+""")
+        report, _ = self.translate(source, self.root / "compound", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["probe"])
+
+    def test_optional_field_loan(self):
+        source = self.root / "optional.rs"
+        source.write_text("""
+pub struct Entry { value: i32 }
+pub struct Table { entry: Option<Box<Entry>> }
+fn increment(entry: &mut Entry, fail: bool) -> Result<i32, i32> {
+    entry.value ^= 5;
+    if fail { return Err(1); }
+    Ok(entry.value)
+}
+impl Table {
+    pub fn entry(&mut self) -> &mut Entry {
+        self.entry.as_deref_mut().expect("missing")
+    }
+    fn update(&mut self, fail: bool) -> Result<i32, i32> {
+        let slot = self.entry();
+        let before = increment(slot, fail)?;
+        return Ok({ slot.value ^= 12; before });
+    }
+    pub fn later(&mut self) -> i32 {
+        let slot = self.entry();
+        slot.value = 7;
+        self.entry.as_deref().unwrap().value
+    }
+    pub fn effect(&mut self, text: &str) -> &mut Entry {
+        self.entry.as_deref_mut().expect(text)
+    }
+}
+pub fn verify(x: i32, flag: i32) -> i32 {
+    let fail = flag < 0;
+    let mut table = Table { entry: Some(Box::new(Entry { value: x })) };
+    let result = table.update(fail).unwrap_or(0);
+    table.entry.as_deref().unwrap().value ^ result.rotate_left(7)
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["verify"])
+        self.assertTrue(items["Table_later"]["todo"])
+        self.assertTrue(items["Table_effect"]["todo"])
+
     def test_indexed_mutable_loans(self):
         source = self.root / "indexed.rs"
         source.write_text("""
@@ -1516,6 +1575,43 @@ test "function parameter" {
 }
 """)
         subprocess.run(["blood", "test"], cwd=out, check=True)
+
+    def test_direct_variant_output_with_other_opaque_variants(self):
+        source = self.root / "variants.rs"
+        source.write_text("""
+use std::rc::Rc;
+pub enum Failure {
+    Detail { code: i32, text: String, kind: &'static str },
+    Other { owner: Rc<i32> },
+}
+pub fn detail(n: i32, text: String) -> Failure {
+    Failure::Detail { code: n, text, kind: "input" }
+}
+pub fn opaque(n: i32) -> Failure { Failure::Other { owner: Rc::new(n) } }
+pub fn passthrough(f: Failure) -> Failure { f }
+pub enum Resource { Scalar { code: i32 }, Other(Rc<i32>) }
+impl Drop for Resource { fn drop(&mut self) { println!("released"); } }
+pub fn resource() -> Resource { Resource::Scalar { code: 1 } }
+""")
+        out = self.root / "port"
+        _, functions = self.translate(source, out)
+        self.assertFalse(functions["detail"]["todo"])
+        for name in ("opaque", "passthrough", "resource"):
+            self.assertTrue(functions[name]["todo"])
+        (out / "output_test.blood").write_text("""
+namespace baport
+test "partial output carries the complete selected variant" {
+    let message = "è".clone()
+    let result = detail(-13, move message)
+    assert match result {
+        .Detail { code: c, text: t, kind: k } => c == -13 && t == "è" && k == "input"
+    }
+}
+""")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db",
+                        self.root / "check.db"], cwd=out, check=True)
+        subprocess.run(["blood", "test", "--engine", "native", "--db",
+                        self.root / "native.db"], cwd=out, check=True)
 
     def test_boxed_errors_and_recursive_layouts(self):
         source = self.root / "boxed.rs"

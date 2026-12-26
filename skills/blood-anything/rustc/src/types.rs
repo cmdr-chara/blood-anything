@@ -1228,7 +1228,7 @@ impl<'tcx> Types<'tcx> {
     // Sized Rust boxes have the same unique ownership as Blood's std.Box.
     // Unsized box contents and interiors whose mutation/destruction would be
     // observable stay outside this representation.
-    fn erased_box(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
+    pub(crate) fn erased_box(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
         let inner = args.type_at(0);
         inner.is_primitive()
             || inner.is_str()
@@ -1686,6 +1686,19 @@ impl<'tcx> Types<'tcx> {
         borrowed
     }
 
+    fn normalized_alias(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        if !matches!(ty.kind(), ty::Alias(..)) {
+            return None;
+        }
+        let env = (*self.typing_env.borrow()).or_else(|| {
+            (!ty.has_non_region_param()).then(ty::TypingEnv::fully_monomorphized)
+        })?;
+        self.tcx
+            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
+            .ok()
+            .filter(|&normal| normal != ty)
+    }
+
     // Ordered-map cursor iterators are finite snapshots of their remaining
     // sequence. The vector representation consumes elements as `next` or
     // `next_back` yields them, so no copying out of a generic view is needed.
@@ -1693,6 +1706,7 @@ impl<'tcx> Types<'tcx> {
     // stored loan rather than ownership of the remaining sequence.
     pub fn sequence_cursor_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let tcx = self.tcx;
+        let ty = self.normalized_alias(ty).unwrap_or(ty);
         let ty::Adt(def, args) = *ty.kind() else {
             return None;
         };
@@ -1816,13 +1830,7 @@ impl<'tcx> Types<'tcx> {
                 return self.blood(forwarded);
             }
         }
-        if matches!(ty.kind(), ty::Alias(..))
-            && ty.has_non_region_param()
-            && let Some(env) = *self.typing_env.borrow()
-            && let Ok(normal) =
-                tcx.try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
-            && normal != ty
-        {
+        if let Some(normal) = self.normalized_alias(ty) {
             return self.blood(normal);
         }
         match *ty.kind() {
