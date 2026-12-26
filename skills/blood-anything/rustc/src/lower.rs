@@ -665,13 +665,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Err(format!("unsupported struct update {ty}"));
         }
-        if !matches!(base.kind, E::Call(..) | E::MethodCall(..)) {
-            return Err("struct update of existing place".into());
-        }
         let name = self.constructor_ty(ty)?;
-        let result = self.unique_local(format!("updated{}", base.hir_id.local_id.as_u32()));
         let mut lines = Vec::new();
-        let mut writes = Vec::new();
+        let mut overrides = Vec::new();
         for field in fields {
             let field_ty = self.check.expr_ty_adjusted(field.expr);
             if field_ty.is_ref() || wide_int(field_ty) {
@@ -685,21 +681,85 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ));
             let value = self.value(field.expr)?;
             lines.push(format!("let {temp}: {} = {value}", self.ty(field_ty)?));
-            writes.push(format!("{result}.{key} = {temp}"));
+            overrides.push((key, temp));
         }
-        let initial = if let E::Call(fun, []) = base.kind
+        let result = self.unique_local(format!("updated{}", base.hir_id.local_id.as_u32()));
+        let initial = if self.update_place(base) {
+            let place = self.expr(base)?;
+            if !types.is_copy(ty) {
+                let value = self.copy_update_fields(ty, &place, &overrides)?;
+                return Ok(with_setup(lines, value));
+            }
+            format!("({place}).clone()")
+        } else if let E::Call(fun, []) = base.kind
             && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
             && self.tcx.is_diagnostic_item(sym::default_fn, id)
             && self.derived_struct_default(ty)
         {
             self.with_callee(fun, |lower| lower.update_default(ty, id))?
         } else {
+            if !matches!(base.kind, E::Call(..) | E::MethodCall(..) | E::Struct(..)) {
+                return Err("computed struct update place".into());
+            }
             self.value(base)?
         };
         lines.push(format!("let {result}: {name} = {initial}"));
-        lines.extend(writes);
+        for (key, temp) in overrides {
+            lines.push(format!("{result}.{key} = {temp}"));
+        }
         lines.push(format!("move {result}"));
         Ok(block(&lines))
+    }
+
+    // A non-Copy base may remain usable, or even be partially moved already.
+    // Read only the fields Rust copies and leave the others with their owner.
+    fn copy_update_fields(
+        &self,
+        ty: Ty<'tcx>,
+        place: &str,
+        overrides: &[(String, String)],
+    ) -> Code {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return Err("struct update type".into());
+        };
+        let types = &self.program.types;
+        let mut entries = Vec::new();
+        for field in def.all_fields() {
+            let key = ident(field.name);
+            if let Some((_, value)) = overrides.iter().find(|(name, _)| *name == key) {
+                entries.push(format!("{key}: {value}"));
+                continue;
+            }
+            let inner = field.ty(self.tcx, args).skip_normalization();
+            if !types.is_copy(inner) || types.borrowed(inner) || !self.plain_copy_data(inner) {
+                return Err(format!("non-copy struct update field {}", field.name));
+            }
+            let value = if inner.is_primitive() {
+                format!("{place}.{key}")
+            } else {
+                format!("({place}.{key}).clone()")
+            };
+            entries.push(format!("{key}: {value}"));
+        }
+        let name = self.constructor_ty(ty)?;
+        Ok(format!("{name} {{ {} }}", entries.join(", ")))
+    }
+
+    // These places have no evaluation effects, even if every field is
+    // overridden. Calls, indexing and user-defined Deref need a single read.
+    fn update_place(&self, expr: &Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Path(ref path) => matches!(self.check.qpath_res(path, expr.hir_id), Res::Local(_)),
+            E::Field(base, _) => {
+                self.check.expr_ty(base).peel_refs()
+                    == self.check.expr_ty_adjusted(base).peel_refs()
+                    && self.update_place(base)
+            }
+            E::Unary(UnOp::Deref, inner) => {
+                self.check.expr_ty(inner).is_ref() && self.update_place(inner)
+            }
+            _ => false,
+        }
     }
 
     fn place_root(&self, expr: &Expr<'_>) -> Option<hir::HirId> {
