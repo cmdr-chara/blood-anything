@@ -3752,13 +3752,193 @@ fn private_float_candidate(tcx: TyCtxt<'_>, owner: DefId) -> bool {
     })
 }
 
+fn strip_trivial_hir<'e, 'tcx>(mut expr: &'e Expr<'tcx>) -> &'e Expr<'tcx> {
+    loop {
+        match expr.kind {
+            ExprKind::DropTemps(inner) | ExprKind::Use(inner, _) => expr = inner,
+            ExprKind::Block(block, _) if block.stmts.is_empty() && block.expr.is_some() => {
+                expr = block.expr.unwrap();
+            }
+            _ => return expr,
+        }
+    }
+}
+
+fn binding_of_pattern(pattern: &hir::Pat<'_>) -> Option<hir::HirId> {
+    match pattern.kind {
+        PatKind::Binding(_, id, _, None) => Some(id),
+        _ => None,
+    }
+}
+
+fn local_path_binding(check: &TypeckResults<'_>, expr: &Expr<'_>) -> Option<hir::HirId> {
+    let expr = strip_trivial_hir(expr);
+    let ExprKind::Path(ref path) = expr.kind else {
+        return None;
+    };
+    match check.qpath_res(path, expr.hir_id) {
+        Res::Local(id) => Some(id),
+        _ => None,
+    }
+}
+
+fn same_width_primitive_ints<'tcx>(tcx: TyCtxt<'tcx>, left: Ty<'tcx>, right: Ty<'tcx>) -> bool {
+    if !matches!(left.kind(), ty::Int(_) | ty::Uint(_))
+        || !matches!(right.kind(), ty::Int(_) | ty::Uint(_))
+    {
+        return false;
+    }
+    let env = ty::TypingEnv::fully_monomorphized();
+    let left = tcx.layout_of(env.as_query_input(left));
+    let right = tcx.layout_of(env.as_query_input(right));
+    left.is_ok_and(|left| right.is_ok_and(|right| left.size == right.size))
+}
+
+// Prove that one concrete implementation method is exactly a forwarding call
+// to another implementation of the same trait. This is not a textual shape
+// match for a particular crate: rustc resolves the callee and parameter
+// bindings, and the integer cast must be width-preserving for the target.
+fn forwarding_impl_method<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    trait_method: DefId,
+    canonical_impl_method: DefId,
+    duplicate_impl_method: DefId,
+    source_ty: Ty<'tcx>,
+    target_ty: Ty<'tcx>,
+) -> bool {
+    let Some(local) = duplicate_impl_method.as_local() else {
+        return false;
+    };
+    let body = tcx.hir_body_owned_by(local);
+    let check = tcx.typeck(local);
+    if body.params.is_empty() {
+        return false;
+    }
+    let Some(self_binding) = binding_of_pattern(body.params[0].pat) else {
+        return false;
+    };
+    let value = strip_trivial_hir(body.value);
+    let ExprKind::MethodCall(_, receiver, args, _) = value.kind else {
+        return false;
+    };
+    let called = check.type_dependent_def_id(value.hir_id);
+    if called != Some(trait_method) && called != Some(canonical_impl_method) {
+        return false;
+    }
+    let receiver = strip_trivial_hir(receiver);
+    let ExprKind::Cast(cast_input, _) = receiver.kind else {
+        return false;
+    };
+    if check.expr_ty(receiver) != target_ty
+        || check.expr_ty(cast_input) != source_ty
+        || !same_width_primitive_ints(tcx, source_ty, target_ty)
+        || local_path_binding(check, cast_input) != Some(self_binding)
+    {
+        return false;
+    }
+    if args.len() + 1 != body.params.len() {
+        return false;
+    }
+    args.iter().enumerate().all(|(index, arg)| {
+        binding_of_pattern(body.params[index + 1].pat)
+            .is_some_and(|binding| local_path_binding(check, arg) == Some(binding))
+    })
+}
+
+fn forwarding_equivalent_impls<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    canonical_imp: DefId,
+    canonical_ty: Ty<'tcx>,
+    duplicate_imp: DefId,
+    duplicate_ty: Ty<'tcx>,
+) -> bool {
+    for item in tcx.associated_items(owner).in_definition_order() {
+        match item.kind {
+            ty::AssocKind::Type { .. } => {
+                let Some(canonical) = implemented_type(tcx, canonical_ty, item.def_id) else {
+                    return false;
+                };
+                let Some(duplicate) = implemented_type(tcx, duplicate_ty, item.def_id) else {
+                    return false;
+                };
+                if canonical != duplicate {
+                    return false;
+                }
+            }
+            ty::AssocKind::Const { .. } => {
+                let Some(&canonical_const) = tcx
+                    .impl_item_implementor_ids(canonical_imp)
+                    .get(&item.def_id)
+                else {
+                    return false;
+                };
+                let Some(&duplicate_const) = tcx
+                    .impl_item_implementor_ids(duplicate_imp)
+                    .get(&item.def_id)
+                else {
+                    return false;
+                };
+                let canonical_args = tcx.mk_args(&[canonical_ty.into()]);
+                let duplicate_args = tcx.mk_args(&[duplicate_ty.into()]);
+                let Ok(canonical_value) = constant_value(tcx, canonical_const, canonical_args)
+                else {
+                    return false;
+                };
+                let Ok(duplicate_value) = constant_value(tcx, duplicate_const, duplicate_args)
+                else {
+                    return false;
+                };
+                if canonical_value != duplicate_value {
+                    return false;
+                }
+            }
+            ty::AssocKind::Fn { .. } => {
+                // Method-level type or const arguments could be inferred
+                // differently after changing the receiver type. Lifetimes erase.
+                if tcx.generics_of(item.def_id).own_params.iter().any(|param| {
+                    matches!(
+                        param.kind,
+                        ty::GenericParamDefKind::Type { .. }
+                            | ty::GenericParamDefKind::Const { .. }
+                    )
+                }) {
+                    return false;
+                }
+                let Some(&canonical_impl_method) = tcx
+                    .impl_item_implementor_ids(canonical_imp)
+                    .get(&item.def_id)
+                else {
+                    return false;
+                };
+                let Some(&duplicate_impl_method) = tcx
+                    .impl_item_implementor_ids(duplicate_imp)
+                    .get(&item.def_id)
+                else {
+                    return false;
+                };
+                if !forwarding_impl_method(
+                    tcx,
+                    item.def_id,
+                    canonical_impl_method,
+                    duplicate_impl_method,
+                    duplicate_ty,
+                    canonical_ty,
+                ) {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
 impl<'tcx> Program<'tcx> {
     // Specialization and emission must agree on the concrete witnesses.
     // In particular, usize/u64 and isize/i64 can collide after erasure.
     fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
         let tcx = self.types.tcx;
         let mut rows = Vec::new();
-        let mut counts = HashMap::<_, usize>::new();
         for &imp in self
             .types
             .trait_implementations
@@ -3772,12 +3952,48 @@ impl<'tcx> Program<'tcx> {
                 continue;
             }
             if let Ok(name) = self.types.blood(ty) {
-                *counts.entry(name.clone()).or_default() += 1;
                 rows.push((imp, ty, name));
             }
         }
-        rows.retain(|(_, _, name)| counts[name] == 1);
-        rows
+        // Equal Blood representations are normally ambiguous. Keep one member
+        // of a collision group only when associated types and constants are
+        // equal and every duplicate method is a rustc-resolved width-preserving
+        // forwarder to that canonical impl. Otherwise either implementation
+        // could change behavior depending on a Rust type distinction that
+        // Blood no longer carries.
+        let mut groups: Vec<(String, Vec<(DefId, Ty<'tcx>, String)>)> = Vec::new();
+        for row in rows {
+            if let Some((_, group)) = groups.iter_mut().find(|(name, _)| name == &row.2) {
+                group.push(row);
+            } else {
+                groups.push((row.2.clone(), vec![row]));
+            }
+        }
+        let mut selected = Vec::new();
+        for (_, group) in groups {
+            if group.len() == 1 {
+                selected.extend(group);
+                continue;
+            }
+            let canonical = (0..group.len()).find(|&canonical| {
+                let (canonical_imp, canonical_ty, _) = group[canonical];
+                group.iter().enumerate().all(|(index, &(duplicate_imp, duplicate_ty, _))| {
+                    index == canonical
+                        || forwarding_equivalent_impls(
+                            tcx,
+                            tr,
+                            canonical_imp,
+                            canonical_ty,
+                            duplicate_imp,
+                            duplicate_ty,
+                        )
+                })
+            });
+            if let Some(canonical) = canonical {
+                selected.push(group[canonical].clone());
+            }
+        }
+        selected
     }
 
     // Equal Blood representations alone cannot prove dispatch. In particular,

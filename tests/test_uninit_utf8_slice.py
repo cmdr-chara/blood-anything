@@ -329,6 +329,7 @@ impl Buffer {{
 {''.join(implementations)}
 '''
 
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class BufferCastProofLimits(unittest.TestCase):
     def translate(self, source):
         tmp = tempfile.TemporaryDirectory()
@@ -382,6 +383,81 @@ impl<T: Copy> Integer for Wrap<T> {}
             ("usize", "usize", "[std::mem::MaybeUninit<u8>; 20]"),
         ]))
         self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+        self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
+
+    def test_wide_signed_unsigned_witnesses_stay_unemitted(self):
+        functions, blood = self.translate(buffer_fixture(impls=[
+            ("u128", "u128", "[std::mem::MaybeUninit<u8>; 39]"),
+            ("i128", "i128", "[std::mem::MaybeUninit<u8>; 39]"),
+        ]))
+        self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+        self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 39]> for (u64, u64)", blood)
+
+    def test_duplicate_constant_values_must_match(self):
+        def limits(equal):
+            duplicate = 20 if equal else 21
+            return buffer_fixture(
+                impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
+                extra=f"""pub trait Limited {{ const LIMIT: usize; }}
+impl Limited for u64 {{ const LIMIT: usize = 20; }}
+impl Limited for usize {{ const LIMIT: usize = {duplicate}; }}
+pub fn limited<T: Limited>(value: T) -> usize {{
+    let _ = value;
+    T::LIMIT
+}}
+""",
+            )
+
+        _, blood = self.translate(limits(True))
+        self.assertIn("impl BaTrait_Limited for u64", blood)
+        _, blood = self.translate(limits(False))
+        self.assertNotIn("impl BaTrait_Limited for u64", blood)
+
+    def test_width_preserving_forwarder_allows_canonical_witness(self):
+        forwarding = """impl private::Sealed for usize {
+    type Buffer = <u64 as private::Sealed>::Buffer;
+    fn write(self, buf: &mut Self::Buffer) -> &str { (self as u64).write(buf) }
+}
+impl Integer for usize {}
+"""
+        functions, blood = self.translate(buffer_fixture(
+            impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
+            extra=forwarding,
+        ))
+        self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+        self.assertIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
+
+    def test_noncanonical_or_effectful_forwarders_stay_unemitted(self):
+        wrong_target = """impl private::Sealed for u32 {
+    type Buffer = [std::mem::MaybeUninit<u8>; 20];
+    fn write(self, _buf: &mut Self::Buffer) -> &str { "" }
+}
+impl Integer for u32 {}
+impl private::Sealed for usize {
+    type Buffer = [std::mem::MaybeUninit<u8>; 20];
+    fn write(self, buf: &mut Self::Buffer) -> &str { (self as u32).write(buf) }
+}
+impl Integer for usize {}
+"""
+        _, blood = self.translate(buffer_fixture(
+            impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
+            extra=wrong_target,
+        ))
+        self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
+
+        effectful = """impl private::Sealed for usize {
+    type Buffer = <u64 as private::Sealed>::Buffer;
+    fn write(self, buf: &mut Self::Buffer) -> &str {
+        let _effect = 0;
+        (self as u64).write(buf)
+    }
+}
+impl Integer for usize {}
+"""
+        _, blood = self.translate(buffer_fixture(
+            impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
+            extra=effectful,
+        ))
         self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
 
     def test_reused_raw_pointer_stays_blocked(self):
@@ -481,6 +557,7 @@ def pinned_buffer_format_positive():
     lines.append(f"    assert fmt8.bytes[2] == {byte(ord('7'))}")
     lines.extend(format_case("fmt16", 5, "u16", "u16", 65535))
     lines.extend(format_case("fmt32", 10, "u32", "u32", 4294967295))
+    lines.extend(format_case("fmt64", 20, "u64", "u64", 18446744073709551615))
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -501,6 +578,33 @@ test "pinned range bounds trap" {
 '''
 
 
+def pinned_rust_format_oracle(checkout, root):
+    oracle = root / "rust-oracle"
+    (oracle / "src").mkdir(parents=True)
+    (oracle / "Cargo.toml").write_text(f'''[package]
+name = "itoa-format-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+itoa = {{ path = "{checkout}" }}
+''')
+    (oracle / "src/main.rs").write_text(r'''fn main() {
+    let mut buffer = itoa::Buffer::new();
+    println!("u8={}", buffer.format(255u8));
+    println!("u16={}", buffer.format(65535u16));
+    println!("u32={}", buffer.format(4294967295u32));
+    println!("u64={}", buffer.format(18446744073709551615u64));
+    println!("usize={}", buffer.format(123456789usize));
+    println!("u128={}", buffer.format(123456789u128));
+}
+''')
+    output = subprocess.run(
+        ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"],
+        cwd=oracle, check=True, capture_output=True, text=True, timeout=300,
+    ).stdout.splitlines()
+    return dict(line.split("=", 1) for line in output)
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class PinnedItoaSliceBuffer(unittest.TestCase):
     def test_pinned_slice_buffer_to_str(self):
@@ -520,6 +624,15 @@ class PinnedItoaSliceBuffer(unittest.TestCase):
             self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
             for name in ["u8_write", "u16_write", "u32_write", "u64_write", "u128_write", "usize_write"]:
                 self.assertIsNone(functions[name]["todo"], functions[name])
+            oracle = pinned_rust_format_oracle(checkout, root)
+            self.assertEqual(oracle, {
+                "u8": "255",
+                "u16": "65535",
+                "u32": "4294967295",
+                "u64": "18446744073709551615",
+                "usize": "123456789",
+                "u128": "123456789",
+            })
             with open(port / "port.blood", "a") as file:
                 file.write(PINNED_POSITIVE)
                 file.write(pinned_unsigned_positive())
