@@ -720,17 +720,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     .iter()
                     .all(|token| matches!(token, FmtToken::Lit(text) if text.is_empty()));
         }
-        let variant_len = |ctor: DefId| {
+        let ctor_shape = |ctor: DefId| {
             let parent = self.tcx.parent(ctor);
             match self.tcx.def_kind(parent) {
-                DefKind::Variant => Some(
-                    self.tcx
-                        .adt_def(self.tcx.parent(parent))
-                        .variant_with_id(parent)
-                        .fields
-                        .len(),
-                ),
-                DefKind::Struct => Some(self.tcx.adt_def(parent).non_enum_variant().fields.len()),
+                DefKind::Variant => {
+                    let adt = self.tcx.adt_def(self.tcx.parent(parent));
+                    let index = adt.variants().iter().position(|variant| variant.def_id == parent)?;
+                    // Be conservative: only the first declaration-order
+                    // variant is compatible with the canonical zero tag used
+                    // by projected summaries. Later variants carry identity
+                    // that omission cannot represent.
+                    Some((adt.variant_with_id(parent).fields.len(), index == 0))
+                }
+                DefKind::Struct => Some((
+                    self.tcx.adt_def(parent).non_enum_variant().fields.len(),
+                    true,
+                )),
                 _ => None,
             }
         };
@@ -741,7 +746,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 else {
                     return false;
                 };
-                variant_len(ctor) == Some(0)
+                ctor_shape(ctor) == Some((0, true))
             }
             E::Call(fun, args) => {
                 // The callee itself must be a direct constructor path. A
@@ -755,7 +760,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 else {
                     return false;
                 };
-                if variant_len(ctor) != Some(args.len()) {
+                if ctor_shape(ctor) != Some((args.len(), true)) {
                     return false;
                 }
                 args.iter().all(|arg| self.representation_empty_expr(arg))
@@ -10600,16 +10605,20 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     name.push_str(&format!(".{}", ident(self.tcx.item_name(id))));
                 }
                 let def_has_drop = ty.ty_adt_def().is_some_and(|def| def.has_dtor(self.tcx));
-                let partial_fields = if self.program.types.is_partial_view(ty)
+                let partial_view = if self.program.types.is_partial_view(ty)
                     && let ty::Adt(def, _) = ty.kind()
                 {
-                    self.program.types.views.get(&def.did()).map(|view| &view.fields)
+                    self.program.types.views.get(&def.did())
                 } else {
                     None
                 };
+                let partial_fields = partial_view.map(|view| &view.fields);
                 let mut entries = Vec::new();
                 for field in fields {
                     if partial_fields.is_some_and(|fields| !fields.contains_key(&field.ident.name)) {
+                        if partial_view.is_some_and(|view| view.has_summary(field.ident.name)) {
+                            return Err("construction of summarized partial field".into());
+                        }
                         if !def_has_drop && self.representation_empty_expr(field.expr) {
                             continue;
                         }

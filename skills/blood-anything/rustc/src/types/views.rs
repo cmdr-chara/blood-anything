@@ -58,6 +58,10 @@ pub struct ExportedView {
 }
 
 impl View {
+    pub(crate) fn has_summary(&self, name: Symbol) -> bool {
+        self.summaries.contains(&name)
+    }
+
     pub fn export(&self, namespace: &str, emitted: &HashSet<&str>) -> Option<ExportedView> {
         emitted
             .contains(self.declaration.as_str())
