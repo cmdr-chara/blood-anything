@@ -33,6 +33,73 @@ class StdBatch3(unittest.TestCase):
         report = json.loads((output / "translation.json").read_text())
         return report, {item["name"]: item for item in report["functions"]}
 
+    def test_push_into_optional_vector(self):
+        source = self.root / "optional_vec.rs"
+        source.write_text("""
+pub struct Bag<T> { pub data: Option<Vec<T>> }
+pub fn add<T>(bag: &mut Bag<T>, value: T) {
+    bag.data.get_or_insert_with(Vec::new).push(value);
+}
+pub fn append(bag: &mut Bag<String>, value: &str) {
+    bag.data.get_or_insert_with(Vec::new).push(value.to_string());
+}
+pub fn early(bag: &mut Bag<u64>, stop: bool) {
+    bag.data.get_or_insert_with(Vec::new).push(if stop { return; } else { 3 });
+}
+pub fn sequence(seed: u64) -> u64 {
+    let mut bag = Bag { data: None };
+    early(&mut bag, seed % 2 == 0);
+    if bag.data.is_none() { return 99; }
+    add(&mut bag, seed % 20);
+    add(&mut bag, 8);
+    let mut result = 0;
+    for x in bag.data.unwrap() { result = result * 100 + x; }
+    result
+}
+
+pub struct Factory;
+impl Factory {
+    pub fn new() -> Vec<u64> { vec![11] }
+}
+pub fn custom(bag: &mut Bag<u64>) {
+    bag.data.get_or_insert_with(Factory::new).push(3);
+}
+pub fn counted(bag: &mut Bag<u64>, counter: &mut u64) {
+    bag.data.get_or_insert_with(|| { *counter += 1; Vec::new() }).push(7);
+}
+""")
+        output = self.root / "optional-vec"
+        report, functions = self.translate(source, output, "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["verified_symbols"], ["sequence"])
+        self.assertEqual(report["verified_samples"], 128)
+        for name in ["custom", "counted"]:
+            self.assertEqual(functions[name]["todo"], "optional vector initializer")
+        (output / "direct_test.blood").write_text("""
+namespace baport
+test "install before early return and retain earlier values" {
+    let bag = Bag<u64> { data: .None }
+    early(mut bag, true)
+    assert bag.data.is_some()
+    add<u64>(mut bag, 4u64)
+    early(mut bag, true)
+    add__u64(mut bag, 9u64)
+    assert match bag.data { .Some(v) => v.len() == 2 && v[0] == 4 && v[1] == 9, .None => false }
+    let strings = Bag<str> { data: .None }
+    append(mut strings, "α")
+    add<str>(mut strings, "東京")
+    append(mut strings, "")
+    assert match strings.data { .Some(v) => v.len() == 3 && v[0] == "α" && v[1] == "東京" && v[2] == "", .None => false }
+}
+""")
+        subprocess.run(
+            ["blood", "check", "--all-errors", "--db", self.root / "check.db"],
+            cwd=output, check=True,
+        )
+        subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=output, check=True,
+        )
+
     def test_integer_methods_and_parse_predicates(self):
         source = self.root / "numeric.rs"
         source.write_text("""

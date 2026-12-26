@@ -90,7 +90,7 @@ These results come from the [workspace preview](docs/status.md). â€œTranslatedâ€
 | Project | Translated | TODOs | Native tests passed |
 | --- | ---: | ---: | ---: |
 | [Ten libraries](docs/status.md#typed-library-inventory) | 4,323 / 6,692 (64.60%) | 2,369 | 2,573 / 2,573 |
-| [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 12,934 / 29,796 (43.41%) | 16,862 | 390 / 390 |
+| [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 12,939 / 29,796 (43.43%) | 16,857 | 394 / 394 |
 
 Native tests cover a subset of the generated code. For example, the [array tests](tests/test_mut_array_try_into.py) check both the return value and the bytes written back to the caller. Before switching, compare both versions on inputs your app uses, including empty inputs and values near a limit. [How verification works](skills/blood-anything/references/verification.md)
 

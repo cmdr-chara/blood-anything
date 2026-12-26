@@ -3657,6 +3657,98 @@ fn numeric_methods(output: &Path) -> std::io::Result<()> {
     std::fs::write(output.join("bounded_random_test.blood"), tests)
 }
 
+fn optional_vectors(output: &Path) -> std::io::Result<()> {
+    use pz_scripts::objects::entity::components::crafting::CraftRecipe;
+    use pz_scripts::objects::recipes::{Fixing, Recipe};
+    use pz_scripts::{ScriptManager, ScriptObject};
+    use pz_server_settings::ServerSettings;
+
+    let types = std::fs::read_to_string(output.join("pz_scripts/mod.blood"))?;
+    let base = |kind: &str| view_record(&types, "BaseScriptObjectView", &[
+        ("script_object_type", format!(".{kind}")),
+        ("script_version", "-1i64".into()),
+        ("enabled", "true".into()),
+    ]);
+    let recipe = view_record(&types, "RecipeView", &[("base", base("Recipe"))]);
+    let craft = view_record(&types, "CraftRecipeView", &[
+        ("base", base("CraftRecipe")),
+        ("lua_calls", "[.None, .None, .None, .None, .None]".into()),
+    ]);
+    let mut tests = format!("namespace ba_pz_scripts\ntest \"required skills\" {{\n    let recipe = {recipe}\n    let craft = {craft}\n");
+    let mut recipe = Recipe::new();
+    let mut craft = CraftRecipe::new();
+    for (perk, level) in [("Woodwork", 1), ("Électricité", 0), ("Woodwork", -1)] {
+        recipe.add_required_skill(perk, level);
+        craft.add_required_skill(perk, level);
+        writeln!(tests, "    objects__recipes__recipe__Recipe_add_required_skill(mut recipe, {perk:?}, {level})").unwrap();
+        writeln!(tests, "    objects__entity__components__crafting__craft_recipe__CraftRecipe_add_required_skill(mut craft, {perk:?}, {level})").unwrap();
+        for (owner, count) in [("recipe", recipe.required_skill_count()), ("craft", craft.required_skill_count())] {
+            writeln!(tests, "    assert match {owner}.skill_required {{ .Some(v) => v.len() == {count}, .None => false }}").unwrap();
+            for i in 0..count {
+                let (name, value) = if owner == "recipe" {
+                    let skill = recipe.required_skill(i as i32).unwrap();
+                    (skill.perk(), skill.level())
+                } else {
+                    let skill = &craft.skill_required.as_ref().unwrap()[i];
+                    (skill.perk(), skill.level())
+                };
+                writeln!(tests, "    assert match {owner}.skill_required {{ .Some(v) => v[{i}].perk == {name:?} && v[{i}].level == {value}, .None => false }}").unwrap();
+            }
+        }
+    }
+    tests.push_str("}\n");
+
+    let state = view_record(&types, "FixingView", &[
+        ("base", base("Fixing")),
+        ("condition_modifier", "1.0f32".into()),
+    ]);
+    let scripts = ScriptManager::new();
+    for (case, values) in [
+        vec!["Require = Tape ; 木 ", "Require=Tape", "ConditionModifier=0.5"],
+        vec!["ignored", "Require=Glue", "ConditionModifier=bad", "Require=Skipped"],
+    ].iter().enumerate() {
+        let mut fixing = Fixing::new();
+        fixing.add_required_item("First");
+        let body = format!("fixing Repair {{ {} }}", values.join(","));
+        let success = fixing.load(&scripts, "Repair", &body).is_ok();
+        writeln!(tests, "test \"repair requirements {case}\" {{\n    let f = {state}").unwrap();
+        writeln!(tests, "    objects__recipes__fixing__Fixing_add_required_item(mut f, \"First\")").unwrap();
+        writeln!(tests, "    let values: Vec<str> = {values:?}").unwrap();
+        writeln!(tests, "    assert (try objects__recipes__fixing__Fixing_load_values(mut f, \"Repair\", values)).is_ok() == {success}").unwrap();
+        writeln!(tests, "    assert f.condition_modifier == {:?}f32", fixing.condition_modifier()).unwrap();
+        let items = fixing.required_item().unwrap();
+        writeln!(tests, "    assert match f.require {{ .Some(v) => v.len() == {}, .None => false }}", items.len()).unwrap();
+        for (i, item) in items.iter().enumerate() {
+            writeln!(tests, "    assert match f.require {{ .Some(v) => v[{i}] == {item:?}, .None => false }}").unwrap();
+        }
+        tests.push_str("}\n");
+    }
+    std::fs::write(output.join("requirements_test.blood"), tests)?;
+
+    let types = std::fs::read_to_string(output.join("pz_server_settings/mod.blood"))?;
+    let state = view_record(&types, "ServerSettings", &[("valid", "true".into())]);
+    let mut settings = ServerSettings::new("", &[], None, str::to_owned);
+    let mut tests = format!("namespace ba_pz_server_settings\ntest \"spawn region paths\" {{\n    let s = {state}\n");
+    for (name, file) in [("Town", "media/maps/town.lua"), ("城", "server.lua"), ("Town", "Media")] {
+        settings.add_spawn_region(name, file);
+        writeln!(tests, "    settings__ServerSettings_add_spawn_region(mut s, {name:?}, {file:?})").unwrap();
+        let regions = settings.spawn_regions.as_ref().unwrap();
+        writeln!(tests, "    assert match s.spawn_regions {{ .Some(v) => v.len() == {}, .None => false }}", regions.len()).unwrap();
+        for (i, region) in regions.iter().enumerate() {
+            writeln!(tests, "    assert match s.spawn_regions {{ .Some(v) => v[{i}].name == {:?}, .None => false }}", region.name).unwrap();
+            for (field, path) in [("file", &region.file), ("serverfile", &region.serverfile)] {
+                let check = match path {
+                    Some(text) => format!("match v[{i}].{field} {{ .Some(p) => p == {text:?}, .None => false }}"),
+                    None => format!("v[{i}].{field}.is_none()"),
+                };
+                writeln!(tests, "    assert match s.spawn_regions {{ .Some(v) => {check}, .None => false }}").unwrap();
+            }
+        }
+    }
+    tests.push_str("}\n");
+    std::fs::write(output.join("spawn_regions_test.blood"), tests)
+}
+
 fn indexed_loans(output: &Path) -> std::io::Result<()> {
     use pz_characters::character::BodyDamage;
     use pz_scripts::{ScriptManager, registry::builtin::BodyPartDecl};
@@ -3761,6 +3853,7 @@ fn main() -> std::io::Result<()> {
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
     numeric_methods(output)?;
+    optional_vectors(output)?;
     indexed_loans(output)?;
     std::fs::write(output.join("xml_prolog_test.blood"), xml_probe::prologs())?;
     let (paths, lua_strings) = paths_and_lua_strings();

@@ -445,7 +445,7 @@ impl<'tcx> Types<'tcx> {
         );
     }
 
-    fn option_payload(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    pub(crate) fn option_payload(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
         let ty::Adt(def, args) = *ty.kind() else {
             return None;
         };

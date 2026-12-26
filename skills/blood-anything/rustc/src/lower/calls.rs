@@ -11509,6 +11509,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let vec_deque = is(rustc_span::Symbol::intern("VecDeque"));
         let deque = vec_deque || is(rustc_span::Symbol::intern("LinkedList"));
         let vector = is(sym::Vec) || deque;
+        if name == "push"
+            && is(sym::Vec)
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+            && let [item] = args
+            && let E::MethodCall(_, slot, [init], _) = receiver.kind
+            && let Some(get) = self.check.type_dependent_def_id(receiver.hir_id)
+            && self.is_option_method(get)
+            && tcx.item_name(get).as_str() == "get_or_insert_with"
+        {
+            return self.optional_vec_push(slot, init, item);
+        }
         if name == "drain"
             && is(sym::Vec)
             && let [range] = args
@@ -12898,6 +12910,61 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => return None,
         };
         Some(self.float_operation(e, ty, receiver, name, blood, args))
+    }
+
+    fn optional_vec_push(
+        &mut self,
+        slot: &'tcx Expr<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        item: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let option = self.check.expr_ty(slot).peel_refs();
+        let Some(vector) = self.program.types.option_payload(option) else {
+            return Err("optional vector receiver".into());
+        };
+        let ty::Adt(def, params) = vector.kind() else {
+            return Err("optional vector payload".into());
+        };
+        if !self.tcx.is_diagnostic_item(sym::Vec, def.did())
+            || !self.program.types.global_allocator(params)
+            || !self.local_field_place(slot)
+            || self.program.types.borrowed(vector)
+        {
+            return Err("optional vector place".into());
+        }
+        let E::Path(_) = init.kind else {
+            return Err("optional vector initializer".into());
+        };
+        let ty::FnDef(new, _) = *self.check.expr_ty(init).kind() else {
+            return Err("optional vector initializer".into());
+        };
+        if self.tcx.def_kind(new) != DefKind::AssocFn
+            || self.tcx.trait_of_assoc(new).is_some()
+            || self.tcx.item_name(new).as_str() != "new"
+            || !self.tcx.impl_of_assoc(new).is_some_and(|imp| {
+                self.tcx.type_of(imp).skip_binder().ty_adt_def() == Some(*def)
+            })
+        {
+            return Err("optional vector initializer".into());
+        }
+        // The empty vector is already installed if evaluating the item
+        // returns early. Move the payload out only after evaluation.
+        self.require_storable(vector)?;
+        let place = self.expr(slot)?;
+        let option_ty = self.ty(option)?;
+        let elem = self.ty(params.type_at(0))?;
+        let id = item.hir_id.local_id.as_u32();
+        let value = self.unique_local(format!("baPushValue{id}"));
+        let values = self.unique_local(format!("baPushVec{id}"));
+        let payload = self.unique_local(format!("baPushPayload{id}"));
+        let arg = self.value(item)?;
+        Ok(block(&[
+            format!("if !{place}.is_some() {{ {place} = {option_ty}.Some([]) }}"),
+            format!("let {value}: {elem} = {arg}"),
+            format!("let {values} = match move std.mem.replace(mut {place}, {option_ty}.None) {{ .Some({payload}) => {payload}, .None => {{ assert false }} }}"),
+            format!("{values}.push({value})"),
+            format!("{place} = {option_ty}.Some({values})"),
+        ]))
     }
 
     // Methods that expose iteration order stay TODOs.
