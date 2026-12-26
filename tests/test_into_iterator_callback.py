@@ -48,7 +48,7 @@ pub fn convert<T: Into<Out>>(value: Vec<T>) -> Out {
     Out::from(value)
 }
 
-pub fn convert_slice<T: Copy + Into<Out>>(value: &[T]) -> Out {
+pub fn convert_slice<T: Clone + Into<Out>>(value: &[T]) -> Out {
     Out::List(value.iter().cloned().map(Into::into).collect())
 }
 
@@ -73,7 +73,7 @@ pub fn summary(value: &Out) -> String {
             items = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(items["Out_from_2"]["todo"])
             self.assertIsNone(items["convert"]["todo"])
-            self.assertEqual(items["convert_slice"]["todo"], "cloned item")
+            self.assertIsNone(items["convert_slice"]["todo"])
             self.assertEqual(items["convert_indirect"]["todo"], "value std::convert::Into::into")
 
             check_env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -125,6 +125,11 @@ test "direct generic into conversion" {
     let two_items = expect_list(move convert<str>(move two), 2)
     expect_text(move two_items[0].clone(), "a")
     expect_text(move two_items[1].clone(), "bc")
+
+    let slice: [str] = ["x", "yz"]
+    let slice_items = expect_list(move convert_slice<str>(slice), 2)
+    expect_text(move slice_items[0].clone(), "x")
+    expect_text(move slice_items[1].clone(), "yz")
 }
 """)
             runtime = subprocess.run(
@@ -145,6 +150,7 @@ fn main() {
     println!("empty {}", summary(&convert(empty)));
     println!("one {}", summary(&convert(vec!["xyz".to_string()])));
     println!("two {}", summary(&convert(vec!["a".to_string(), "bc".to_string()])));
+    println!("slice {}", summary(&convert_slice(&["x".to_string(), "yz".to_string()])));
 }
 """)
             binary = root / "oracle"
@@ -152,5 +158,5 @@ fn main() {
             output = subprocess.check_output([binary], text=True)
             self.assertEqual(
                 output,
-                "empty L0[]\none L1[T:xyz]\ntwo L2[T:a,T:bc]\n",
+                "empty L0[]\none L1[T:xyz]\ntwo L2[T:a,T:bc]\nslice L2[T:x,T:yz]\n",
             )

@@ -1039,6 +1039,28 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.uses.insert((clone, param.index));
                     }
+                    if self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                        && self.tcx.item_name(method).as_str() == "cloned"
+                        && let Some(item_id) = self.tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)
+                        && let Some(clone) = self.tcx.lang_items().clone_trait()
+                    {
+                        let projection = ty::Ty::new_projection(
+                            self.tcx,
+                            ty::IsRigid::No,
+                            item_id,
+                            [ty],
+                        );
+                        let item = self
+                            .tcx
+                            .try_normalize_erasing_regions(
+                                ty::TypingEnv::post_analysis(self.tcx, self.owner),
+                                ty::Unnormalized::new_wip(projection),
+                            )
+                            .ok();
+                        if let Some(ty::Param(param)) = item.map(|item| *item.peel_refs().kind()) {
+                            self.uses.insert((clone, param.index));
+                        }
+                    }
                 }
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id) {
                     let input = self.check.expr_ty(receiver).peel_refs();
@@ -5094,6 +5116,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         .or_default()
                         .push(id);
                 }
+                // A handwritten Clone implementation is user behavior, not a
+                // structural copy. Register concrete local implementors so a
+                // Clone witness can forward to the actual method body.
+                if tcx.is_lang_item(tr.def_id, crate::LangItem::Clone)
+                    && !tcx.is_automatically_derived(id)
+                    && matches!(tr.self_ty().kind(), ty::Adt(adt, _) if adt.did().is_local())
+                    && !tr.self_ty().has_non_region_param()
+                {
+                    types
+                        .trait_implementations
+                        .entry(tr.def_id)
+                        .or_default()
+                        .push(id);
+                }
                 let double_ended = tcx.crate_name(tr.def_id.krate).as_str() == "core"
                     && tcx.item_name(tr.def_id).as_str() == "DoubleEndedIterator";
                 let std_iterator =
@@ -5995,7 +6031,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let primitive_impls = [
                 "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
             ];
-            'implementors: for implementor in primitive_impls {
+            let clone_scalars = if tcx.is_lang_item(id, crate::LangItem::Clone) {
+                &["bool", "str"][..]
+            } else {
+                &[][..]
+            };
+            'implementors: for implementor in primitive_impls.iter().chain(clone_scalars).copied() {
                 if radix_trait && matches!(implementor, "f32" | "f64") {
                     continue;
                 }
@@ -6023,8 +6064,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         continue;
                     }
                     if operation.name == "clone_op" {
+                        let body = if implementor == "str" { "(arg0).clone()" } else { "arg0" };
                         methods.push(format!(
-                            "fn clone_op(arg0: {implementor}) -> {implementor} {{ arg0 }}"
+                            "fn clone_op(arg0: {implementor}) -> {implementor} {{ {body} }}"
                         ));
                         continue;
                     }
