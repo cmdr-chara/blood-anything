@@ -215,6 +215,35 @@ test "borrowed stack stays outside the projection" {
 """)
         subprocess.run(["blood", "test"], cwd=self.port, check=True)
 
+    def test_shared_field_projects_only_the_borrowed_pointee(self):
+        todos = self.translate("""
+use std::rc::Rc;
+use std::cell::Cell;
+pub struct Config { bias: i32, counter: Rc<Cell<i32>> }
+pub struct State { config: Rc<Config>, value: i32 }
+pub fn add(s: &mut State) -> i32 { s.value += s.config.bias; s.value }
+pub fn hidden(s: &State) -> i32 { s.config.counter.get() }
+pub fn alias(s: &State) -> Rc<Config> { s.config.clone() }
+pub fn replace(s: &mut State, other: &mut State) {
+    std::mem::swap(&mut s.config, &mut other.config);
+}
+pub fn escapes(s: &State) -> &i32 { &s.config.bias }
+pub fn unique(s: &mut State) -> bool { Rc::get_mut(&mut s.config).is_some() }
+""")
+        self.assertIsNone(todos["add"], todos)
+        for name in ("hidden", "alias", "replace", "escapes", "unique"):
+            self.assertTrue(todos[name], name)
+        (self.port / "shared_test.blood").write_text("""
+namespace baport
+test "shared config and mutable field" {
+    let state = StateView { config: ConfigView { bias: 3 }, value: 7 }
+    assert add(mut state) == 10
+    assert state.value == 10 && state.config.bias == 3
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "shared.db"],
+                       cwd=self.port, check=True)
+
     def test_opaque_copy_field_stays_in_rust(self):
         todos = self.translate("""
 pub struct Entry<'a> { args: std::fmt::Arguments<'a>, level: u32 }

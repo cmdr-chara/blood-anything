@@ -201,7 +201,8 @@ fn chat_states(tests: &mut String) {
     let alias = Rc::clone(&chat);
     let mut check = |chat: &ChatBase, state: &str, count: usize, present: bool| {
         writeln!(tests, r#"test "chat {state}" {{
-    let view = ChatBaseView {{ kind: .General, title_id: "", chat_type: .General, custom_tag: "", settings: .None, chat_tab: .Some({present}), messages: .Some({count}u64) }}
+    let color = ColorView {{ r: ColorChannelView {{ index: 0 }}, g: ColorChannelView {{ index: 1 }}, b: ColorChannelView {{ index: 2 }}, a: ColorChannelView {{ index: 3 }} }}
+    let view = ChatBaseView {{ kind: .General, title_id: "", chat_type: .General, custom_tag: "", discord_color: color, settings: .None, chat_tab: .Some({present}), messages: .Some({count}u64) }}
     assert chat__base__ChatBase_message_count(view) == {}u64
     assert chat__base__ChatBase_has_chat_tab(view) == {}
 }}"#, chat.message_count(), chat.has_chat_tab()).unwrap();
@@ -453,11 +454,199 @@ fn float_packets() -> String {
     tests
 }
 
+// Fill unrelated fields of the two large generated inventory views with
+// neutral values. Only the fields read by these methods come from the case.
+fn inventory_record(types: &str, name: &str, inputs: &[(&str, String)]) -> String {
+    let prefix = format!("pub struct {name} {{ ");
+    let fields = types
+        .lines()
+        .find_map(|line| line.strip_prefix(&prefix))
+        .unwrap()
+        .strip_suffix(" }")
+        .unwrap();
+    let mut result = format!("{name} {{ ");
+    for (i, field) in fields.split(", ").enumerate() {
+        let (key, ty) = field.split_once(": ").unwrap();
+        if i != 0 {
+            result.push_str(", ");
+        }
+        let value = match inputs.iter().find(|(k, _)| *k == key) {
+            Some((_, value)) => value.clone(),
+            None => match ty {
+                "bool" => "false".into(),
+                "str" => "\"\"".into(),
+                "f32" => "0.0f32".into(),
+                "i8" | "i16" | "i32" | "u64" => format!("0{ty}"),
+                "[f32; 4]" => "[0.0f32, 0.0f32, 0.0f32, 0.0f32]".into(),
+                "ba_pz_entity.RuntimeComponentsView" => format!("{ty} {{ entries: 0u64 }}"),
+                _ if ty.starts_with("Option<") => ".None".into(),
+                _ if ty.starts_with("Vec<") => "[]".into(),
+                _ => inventory_record(types, ty, &[]),
+            },
+        };
+        write!(result, "{key}: {value}").unwrap();
+    }
+    result.push_str(" }");
+    result
+}
+
+fn inventory(types: &str) -> String {
+    use pz_inventory::{InventoryItem, ItemClass, ItemTemplate, api::Offline};
+    let mut tests = String::from("namespace ba_pz_inventory\n");
+    let classes = [
+        ItemClass::Normal,
+        ItemClass::Drainable,
+        ItemClass::WeaponPart,
+    ];
+    for (i, bits) in [0u32, 0x80000000, 1, 0x3f000000, 0x7f800000, 0x7fc01234]
+        .into_iter()
+        .enumerate()
+    {
+        let mut t = ItemTemplate::new(classes[i % classes.len()], "Mód", "Boot");
+        t.alcoholic = i & 1 != 0;
+        t.is_aimed_firearm = i & 2 != 0;
+        t.ranged = i & 4 != 0;
+        t.disappear_on_use = i % 3 == 0;
+        t.equipped_no_sprint = i % 3 == 1;
+        t.protect_from_rain_when_equipped = i % 3 == 2;
+        t.two_hand_weapon = i < 3;
+        t.insulation = f32::from_bits(bits);
+        t.windresist = -(i as f32);
+        t.waterresist = i as f32 * 0.25;
+        t.weight_wet = 1.25;
+        t.use_delta = 0.75;
+        t.body_location = t.alcoholic.then(|| "Foot".into());
+        t.on_break = t.ranged.then(|| "hook".into());
+        let text = |s: &Option<String>| {
+            s.as_ref()
+                .map_or(".None".into(), |v| format!(".Some({v:?})"))
+        };
+        let float = |f: f32| format!("f32.from_bits({}u32)", f.to_bits());
+        let template = inventory_record(
+            types,
+            "ItemTemplateView",
+            &[
+                ("class", format!(".{:?}", t.class)),
+                ("module", format!("{:?}", t.module)),
+                ("alcoholic", t.alcoholic.to_string()),
+                ("is_aimed_firearm", t.is_aimed_firearm.to_string()),
+                ("ranged", t.ranged.to_string()),
+                ("disappear_on_use", t.disappear_on_use.to_string()),
+                ("equipped_no_sprint", t.equipped_no_sprint.to_string()),
+                (
+                    "protect_from_rain_when_equipped",
+                    t.protect_from_rain_when_equipped.to_string(),
+                ),
+                ("two_hand_weapon", t.two_hand_weapon.to_string()),
+                ("insulation", float(t.insulation)),
+                ("windresist", float(t.windresist)),
+                ("waterresist", float(t.waterresist)),
+                ("weight_wet", float(t.weight_wet)),
+                ("use_delta", float(t.use_delta)),
+                ("body_location", text(&t.body_location)),
+                ("on_break", text(&t.on_break)),
+            ],
+        );
+        let shared = Rc::new(t);
+        let mut item = InventoryItem::create(shared.clone(), 0);
+        let view = inventory_record(
+            types,
+            "InventoryItemView",
+            &[
+                ("template", template),
+                ("type_", format!("{:?}", item.type_)),
+            ],
+        );
+        writeln!(
+            tests,
+            "test \"shared template {i}\" {{\n    let item = {view}"
+        )
+        .unwrap();
+        for (method, expected) in [
+            ("is_alcoholic", item.is_alcoholic()),
+            ("is_aimed_firearm", item.is_aimed_firearm()),
+            ("is_ranged", item.is_ranged()),
+            ("is_disappear_on_use", item.is_disappear_on_use()),
+            ("is_keep_on_deplete", item.is_keep_on_deplete()),
+            ("is_equipped_no_sprint", item.is_equipped_no_sprint()),
+            (
+                "is_protect_from_rain_while_equipped",
+                item.is_protect_from_rain_while_equipped(),
+            ),
+            ("is_two_hand_weapon", item.is_two_hand_weapon()),
+        ] {
+            writeln!(
+                tests,
+                "    assert item__InventoryItem_{method}(item) == {expected}"
+            )
+            .unwrap();
+        }
+        for (method, expected) in [
+            ("item__InventoryItem_get_insulation", item.get_insulation()),
+            (
+                "item__InventoryItem_get_windresistance",
+                item.get_windresistance(),
+            ),
+            ("item__InventoryItem_get_weight_wet", item.get_weight_wet()),
+            (
+                "item__InventoryItem_instance_use_delta",
+                item.instance_use_delta(),
+            ),
+            (
+                "ba_pz_characters.water_resistance",
+                pz_characters::character::items::water_resistance(&item),
+            ),
+        ] {
+            writeln!(
+                tests,
+                "    assert {method}(item).to_bits() == {}u32",
+                expected.to_bits()
+            )
+            .unwrap();
+        }
+        writeln!(
+            tests,
+            "    assert item__InventoryItem_get_full_type(item) == {:?}",
+            item.get_full_type()
+        )
+        .unwrap();
+        for key in ["FOOT", "Hand"] {
+            writeln!(
+                tests,
+                "    assert item__InventoryItem_is_body_location(item, {key:?}) == {}",
+                item.is_body_location(key)
+            )
+            .unwrap();
+        }
+        for broken in [true, false] {
+            let result = item.set_broken(broken, &Offline);
+            writeln!(tests, "    let calls{broken} = item__InventoryItem_set_broken(mut item, {broken}, .AsOffline(Offline {{ }})).on_break_calls").unwrap();
+            writeln!(tests, "    assert item.broken == {}", item.broken).unwrap();
+            writeln!(
+                tests,
+                "    assert calls{broken}.len() == {}u64",
+                result.on_break_calls.len()
+            )
+            .unwrap();
+            if let Some(call) = result.on_break_calls.first() {
+                writeln!(tests, "    assert calls{broken}[0u64] == {call:?}").unwrap();
+            }
+        }
+        tests.push_str("}\n");
+    }
+    tests
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    let inventory_types = std::fs::read_to_string(output.join("pz_inventory/mod.blood"))?;
+    std::fs::write(
+        output.join("inventory_test.blood"),
+        inventory(&inventory_types),
+    )?;
     std::fs::write(output.join("scans_test.blood"), script_scans())?;
     std::fs::write(output.join("floats_test.blood"), float_packets())?;
     std::fs::write(output.join("identity_test.blood"), identity())?;

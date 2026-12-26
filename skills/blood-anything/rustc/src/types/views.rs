@@ -73,7 +73,12 @@ impl View {
                 // Resolve the same pointee used by the defining crate.
                 let projected = match *ty.kind() {
                     ty::Ref(_, inner, hir::Mutability::Not) => inner,
-                    ty::Adt(def, args) if def.is_box() => args.type_at(0),
+                    ty::Adt(def, args)
+                        if def.is_box()
+                            || tcx.is_diagnostic_item(rustc_span::sym::Rc, def.did()) =>
+                    {
+                        args.type_at(0)
+                    }
                     ty::Adt(def, args) if tcx.is_lang_item(def.did(), LangItem::Option) => {
                         args.type_at(0)
                     }
@@ -220,7 +225,7 @@ impl<'tcx> Types<'tcx> {
                 {
                     args.type_at(0)
                 }
-                _ => optional.unwrap_or(ty),
+                _ => self.rc_target(ty).or(optional).unwrap_or(ty),
             };
             let nested = projected.ty_adt_def().map(|d| d.did());
             if let Some(child) = nested {
@@ -1138,6 +1143,20 @@ impl<'tcx> Uses<'_, 'tcx> {
                         }
                         return Ok(());
                     };
+                    if let Some(target) = self.types.rc_target(ty) {
+                        // The view stores the pointee's projected fields, never
+                        // the handle. Require direct field access via Rc's
+                        // built-in Deref. In particular, &mut owner must not
+                        // permit replacing or swapping its Rc fields.
+                        if check.expr_ty_adjusted(parent) != target
+                            || !matches!(tcx.parent_hir_node(parent.hir_id),
+                                hir::Node::Expr(hir::Expr { kind: E::Field(base, _), .. })
+                                if base.hir_id == parent.hir_id)
+                        {
+                            return Err(format!("whole use of shared field {field}"));
+                        }
+                        self.shared_projection = true;
+                    }
                     self.shared_projection |= ty.is_ref();
                     current = nested;
                 }
