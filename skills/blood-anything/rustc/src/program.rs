@@ -57,8 +57,8 @@ pub(crate) fn builtin_derived_impl(
         expansion.kind,
         rustc_span::hygiene::ExpnKind::Macro(
             rustc_span::hygiene::MacroKind::Derive,
-            macro_name
-        )
+            name
+        ) if name == macro_name
     ) && expansion.macro_def_id.is_some_and(|mac| mac.krate == trait_id.krate)
 }
 
