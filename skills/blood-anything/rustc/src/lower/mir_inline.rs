@@ -169,12 +169,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     _ => value.ty,
                 };
                 if self.machine
-                    && matches!(operand, mir::Operand::Move(_))
                     && !self.lower.program.types.is_copy(copy_ty)
                     && !copy_ty.is_unit()
                 {
                     if matches!(value.ty.kind(), ty::Param(_)) {
                         return Err("machine move of type parameter".into());
+                    }
+                    if !self.lower.program.types.cloneable_data(copy_ty) {
+                        return Err(format!("machine noncopy operand {copy_ty}"));
                     }
                     return Ok(MirValue {
                         text: format!("{}.clone()", value.text),
@@ -244,6 +246,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .map_err(|_| format!("mir unreadable string {ty}"))?;
             let text = std::str::from_utf8(bytes).map_err(|_| "mir invalid UTF-8")?;
             return Ok(self.value(super::string_literal(text)?, ty));
+        }
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && let ty::Array(element, count) = inner.kind()
+            && count.try_to_target_usize(self.tcx()) == Some(0)
+        {
+            let element = self.lower.ty(*element)?;
+            let name = self.lower.unique_local("baMirEmptyArray".into());
+            return Ok(self.value(
+                format!("{{ let {name}: [{element}; 0] = []; {name} }}"),
+                ty,
+            ));
         }
         if let Some(width) = self.lower.scalar_width(ty) {
             let bits = value
@@ -547,7 +560,13 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         } else {
             env.get(&place.local)
                 .cloned()
-                .ok_or_else(|| format!("uninitialized mir local _{}", place.local.as_usize()))?
+                .ok_or_else(|| {
+                    format!(
+                        "uninitialized mir local _{}: {}",
+                        place.local.as_usize(),
+                        self.body.local_decls[place.local].ty
+                    )
+                })?
         };
         for elem in place.projection {
             value = self.project(value, elem, env)?;
@@ -1026,6 +1045,31 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 .is_some_and(|bits| bits <= 32) =>
                     {
                         Ok(self.value(format!("({}).to_f64()", operand.text), target))
+                    }
+                    mir::CastKind::PointerCoercion(ty::adjustment::PointerCoercion::Unsize, _)
+                        if {
+                            let array = match operand.ty.kind() {
+                                ty::Ref(_, inner, hir::Mutability::Not) => match inner.kind() {
+                                    ty::Array(element, _) => Some(*element),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let slice = match target.kind() {
+                                ty::Ref(_, inner, hir::Mutability::Not) => match inner.kind() {
+                                    ty::Slice(element) => Some(*element),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            array.is_some() && array == slice && !array.is_some_and(|element| {
+                                matches!(element.kind(), ty::Param(_))
+                            })
+                        } =>
+                    {
+                        // Shared array-to-slice unsizing is a whole-array view.
+                        // Both sides erase the shared reference in Blood.
+                        Ok(self.value(format!("(({})[..])", operand.text), target))
                     }
                     mir::CastKind::PtrToPtr | mir::CastKind::Transmute
                         if crate::types::nonzero_primitive(self.tcx(), operand.ty)
@@ -1736,6 +1780,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 format!("({})", parts.join(", "))
             });
         }
+        if self.lower.program.types.shared_arc_slice(ty) {
+            return Ok("[]".into());
+        }
+        if let Some(target) = self.lower.program.types.shared_arc_target(ty)
+            && self.lower.program.types.shared_arc_data(ty)
+        {
+            return self.machine_zero(target);
+        }
         if let ty::Adt(def, args) = ty.kind() {
             if def.is_phantom_data() {
                 return Ok("()".into());
@@ -1955,11 +2007,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Err("machine expansion limit".into());
         }
         let machine_return = self.instantiate_ty(self.body.return_ty());
+        let machine_return_data = match machine_return.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+            _ => machine_return,
+        };
         if self.machine_zero(machine_return).is_err()
             || self.machine_local_type(machine_return).is_err()
-            || (!self.lower.program.types.is_copy(machine_return)
-                && !machine_return.is_unit()
-                && !self.lower.program.types.cloneable_data(machine_return))
+            || (!self.lower.program.types.is_copy(machine_return_data)
+                && !machine_return_data.is_unit()
+                && !self.lower.program.types.cloneable_data(machine_return_data))
         {
             return Err("machine return type".into());
         }
@@ -2241,76 +2297,99 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     // Option combinators with a closure argument: the closure
                     // cannot be a Blood value, so the combination is a match
                     // with the closure machine inline.
-                    let closure_input = args.get(1).and_then(|operand| match &operand.node {
-                        mir::Operand::Move(place) | mir::Operand::Copy(place) => {
-                            if place.projection.is_empty() {
-                                return self.closures.borrow().get(&place.local).cloned();
-                            }
-                            None
-                        }
-                        mir::Operand::Constant(constant) => {
-                            let constant_ty = self.instantiate_ty(constant.const_.ty());
-                            let ty::Closure(closure_id, closure_args) = constant_ty.kind() else {
-                                return None;
-                            };
-                            if closure_args.as_closure().upvar_tys().is_empty() {
-                                Some((*closure_id, *closure_args, Vec::new()))
-                            } else {
+                    let method = self.tcx().item_name(id).as_str().to_owned();
+                    let closure_index = match (method.as_str(), args.len()) {
+                        ("map" | "and_then" | "unwrap_or_else", 2) => Some(1),
+                        ("map_or", 3) => Some(2),
+                        _ => None,
+                    };
+                    let closure_input = closure_index.and_then(|index| {
+                        match &args[index].node {
+                            mir::Operand::Move(place) | mir::Operand::Copy(place) => {
+                                if place.projection.is_empty() {
+                                    return self.closures.borrow().get(&place.local).cloned();
+                                }
                                 None
                             }
+                            mir::Operand::Constant(constant) => {
+                                let constant_ty = self.instantiate_ty(constant.const_.ty());
+                                let ty::Closure(closure_id, closure_args) = constant_ty.kind() else {
+                                    return None;
+                                };
+                                if closure_args.as_closure().upvar_tys().is_empty() {
+                                    Some((*closure_id, *closure_args, Vec::new()))
+                                } else {
+                                    None
+                                }
+                            }
+                            mir::Operand::RuntimeChecks(_) => None,
                         }
-                        mir::Operand::RuntimeChecks(_) => None,
                     });
                     if let Some((closure_id, closure_args, captures)) = closure_input {
-                        let method = self.tcx().item_name(id);
-                        let combination = matches!(
-                            method.as_str(),
-                            "and_then" | "map" | "map_or" | "unwrap_or_else" | "ok_or_else"
-                        );
-                        let receiver = self.place_ty_of(&args[0].node);
+                        let receiver = self.instantiate_ty(self.place_ty_of(&args[0].node));
                         let option_method = receiver.ty_adt_def().is_some_and(|def| {
                             self.tcx().is_lang_item(def.did(), crate::LangItem::Option)
-                        }) && self.tcx().crate_name(id.krate).as_str()
-                            == "core";
-                        if combination && option_method && args.len() == 2 {
-                            let opt = self.eval_operand(&args[0].node, &env)?;
-                            let binding = format!("baMthen{}", destination.local.as_u32());
-                            let subject = if method.as_str() == "map_or"
-                                || method.as_str() == "unwrap_or_else"
-                                || method.as_str() == "ok_or_else"
-                            {
-                                return Err(format!("machine option combinator {method}"));
-                            } else {
-                                binding.clone()
+                        }) && self.tcx().crate_name(id.krate).as_str() == "core";
+                        if closure_index.is_some() && option_method {
+                            let ty::Adt(_, option_args) = receiver.kind() else {
+                                return Err("machine option receiver".into());
                             };
-                            let _ = subject;
+                            let payload_ty = self.instantiate_ty(option_args.type_at(0));
+                            let opt = self.eval_operand(&args[0].node, &env)?;
+                            let binding = format!(
+                                "baMthen{}x{}",
+                                self.depth,
+                                destination.local.as_u32()
+                            );
                             let binding_value = MirValue {
                                 text: binding.clone(),
-                                ty: self
-                                    .instantiate_ty(self.body.local_decls[destination.local].ty),
+                                ty: payload_ty,
                                 shape: MirShape::Plain,
+                            };
+                            let call_args = if method == "unwrap_or_else" {
+                                Vec::new()
+                            } else {
+                                vec![binding_value]
                             };
                             let applied = self.eval_closure_call(
                                 closure_id,
                                 closure_args,
                                 captures,
-                                vec![binding_value],
+                                call_args,
                             )?;
-                            let dest_rendered = self.machine_local_type(
-                                self.instantiate_ty(self.body.local_decls[destination.local].ty),
-                            )?;
-                            let some_arm = if method.as_str() == "map" {
-                                format!("{dest_rendered}.Some({applied})")
-                            } else {
-                                applied
+                            let combined = match method.as_str() {
+                                "map" | "and_then" => {
+                                    let dest_rendered = self.machine_local_type(
+                                        self.instantiate_ty(
+                                            self.body.local_decls[destination.local].ty,
+                                        ),
+                                    )?;
+                                    let some_arm = if method == "map" {
+                                        format!("{dest_rendered}.Some({applied})")
+                                    } else {
+                                        applied
+                                    };
+                                    format!(
+                                        "match {} {{ .Some({binding}) => {some_arm}, .None => {dest_rendered}.None }}",
+                                        opt.text
+                                    )
+                                }
+                                "map_or" => {
+                                    let default = self.eval_operand(&args[1].node, &env)?;
+                                    format!(
+                                        "match {} {{ .Some({binding}) => {applied}, .None => {} }}",
+                                        opt.text, default.text
+                                    )
+                                }
+                                "unwrap_or_else" => format!(
+                                    "match {} {{ .Some({binding}) => {binding}, .None => {applied} }}",
+                                    opt.text
+                                ),
+                                _ => return Err("machine option combinator".into()),
                             };
                             let target = self
                                 .machine_place_target(*destination, &env)
                                 .unwrap_or_else(|_| env[&destination.local].text.clone());
-                            let combined = format!(
-                                "match {} {{ .Some({binding}) => {some_arm}, .None => {dest_rendered}.None }}",
-                                opt.text
-                            );
                             lines.push(format!("{target} = {combined}"));
                             lines.push(format!("baMbb = {}u32", next.as_u32()));
                             arms.push(format!(
@@ -2371,7 +2450,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         // The result leaves the machine scope: a view borrow cannot escape,
         // so a non-Copy result moves out (the variable is dead afterwards).
         let return_ty = self.instantiate_ty(self.body.return_ty());
-        let escape = if self.lower.program.types.is_copy(return_ty) || return_ty.is_unit() {
+        let return_data = match return_ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+            _ => return_ty,
+        };
+        let escape = if self.lower.program.types.is_copy(return_data) || return_data.is_unit() {
             result_name.clone()
         } else {
             // A clone, not a move: the machine loop reassigns the slot, so
@@ -3367,9 +3450,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 shape: MirShape::Plain,
                             }
                         }
-                        Err(_machine_error) => {
-                            return Ok(None);
-                        }
+                        Err(_) => return Ok(None),
                     }
                 }
             };

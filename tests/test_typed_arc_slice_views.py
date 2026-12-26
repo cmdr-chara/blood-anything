@@ -82,6 +82,17 @@ pub fn recursive_value(r: &Rec) -> u32 {
     r.value + r.next.as_ref().map(|n| n.value).unwrap_or(0)
 }
 
+pub struct Node {
+    value: u32,
+    next: Option<Arc<Node>>,
+}
+pub struct NodeSlice {
+    values: Arc<[Node]>,
+}
+pub fn node_slice(v: &NodeSlice) -> &[Node] {
+    &v.values
+}
+
 pub struct OddClone {
     x: u32,
 }
@@ -180,6 +191,7 @@ class TypedArcSliceViews(unittest.TestCase):
             self.assertIsNone(items["NameTable_new"]["todo"])
             self.assertIsNone(items["lookup"]["todo"])
             self.assertEqual(items["recursive_value"]["todo"], "unavailable field Rec.next")
+            self.assertEqual(items["node_slice"]["todo"], "unsupported item NodeSlice")
             self.assertEqual(items["odd_clone_value"]["todo"], "unsupported item OddCloneBox")
             self.assertEqual(items["odd_clone_slice"]["todo"], "unsupported item OddCloneSlice")
             self.assertEqual(items["strong_count"]["todo"], "call to std::sync::Arc::<T, A>::strong_count")
@@ -192,6 +204,7 @@ class TypedArcSliceViews(unittest.TestCase):
             self.assertIn("pub struct NameTable { table: Map<str, u32> }", blood)
             self.assertNotIn("pub struct CellPatterns", blood)
             self.assertNotIn("pub struct DropPatterns", blood)
+            self.assertNotIn("pub struct NodeSlice", blood)
             self.assertNotIn("pub struct OddCloneBox", blood)
             self.assertNotIn("pub struct OddCloneSlice", blood)
 

@@ -1812,12 +1812,33 @@ impl<'tcx> Types<'tcx> {
         if !matches!(ty.kind(), ty::Alias(..)) {
             return None;
         }
-        let env = (*self.typing_env.borrow())
-            .or_else(|| (!ty.has_non_region_param()).then(ty::TypingEnv::fully_monomorphized))?;
+        let env = (*self.typing_env.borrow()).or_else(|| {
+            (!ty.has_non_region_param()).then(ty::TypingEnv::fully_monomorphized)
+        })?;
         self.tcx
             .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
             .ok()
             .filter(|&normal| normal != ty)
+    }
+
+    // A regionful iterator over immutable, cloneable data can be represented
+    // as the remaining immutable sequence. This is not available to borrowed
+    // data types in general: their lifetime may come from a mutable lender.
+    pub fn immutable_iterator_item(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let tcx = self.tcx;
+        let item = tcx.get_diagnostic_item(sym::IteratorItem)?;
+        let projected = Ty::new_projection(tcx, ty::IsRigid::No, item, [ty]);
+        let env = (*self.typing_env.borrow())
+            .or_else(|| (!ty.has_non_region_param()).then(ty::TypingEnv::fully_monomorphized))?;
+        let item = tcx
+            .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(projected))
+            .ok()?;
+        (self.cloneable_data(item) && !item.walk().any(|part| {
+            part.as_type().is_some_and(|part| {
+                matches!(part.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            })
+        }))
+        .then_some(item)
     }
 
     // Ordered-map cursor iterators are finite snapshots of their remaining
@@ -2129,7 +2150,10 @@ impl<'tcx> Types<'tcx> {
                                 .is_some_and(|region| region != tcx.lifetimes.re_static)
                         });
                         let unsized_borrow = matches!(arg.kind(), ty::Slice(_) | ty::Str);
-                        if regionful || unsized_borrow {
+                        if (regionful || unsized_borrow)
+                            && !(self.cloneable_data(arg)
+                                && self.immutable_iterator_item(arg).is_some())
+                        {
                             return Err(format!("borrowed generic argument {arg}"));
                         }
                         let value = self.blood(arg)?;

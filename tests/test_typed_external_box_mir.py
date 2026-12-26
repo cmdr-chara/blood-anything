@@ -98,6 +98,10 @@ impl CaptureState {
     pub fn mapped(start: Option<usize>) -> Option<(usize, usize)> {
         start.map(|start| (start, start + 1))
     }
+    pub fn map_or_group_start(&self, pid: Option<usize>) -> usize {
+        let start = pid.map_or(99, |pid| self.group.ranges[pid].0);
+        start + self.slots.len()
+    }
 }
 
 pub struct DropCell(String);
@@ -145,6 +149,10 @@ pub fn capture_mapped(start: Option<usize>) -> Option<(usize, usize)> {
     CaptureState::mapped(start)
 }
 
+pub fn capture_map_or_group_start(state: &CaptureState, pid: Option<usize>) -> usize {
+    state.map_or_group_start(pid)
+}
+
 pub fn drop_probe(set: &DropBox) -> bool {
     set.erase_is_unsound()
 }
@@ -185,6 +193,12 @@ fn main() {
     assert_eq!(state.slot_pair(2), None);
     assert_eq!(CaptureState::mapped(Some(4)), Some((4, 5)));
     assert_eq!(CaptureState::mapped(None), None);
+    assert_eq!(state.map_or_group_start(Some(0)), 4);
+    assert_eq!(state.map_or_group_start(None), 103);
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        state.map_or_group_start(Some(9))
+    }))
+    .is_err());
 }
 '''
 
@@ -222,6 +236,7 @@ class TypedExternalBoxMir(unittest.TestCase):
                 "capture_group_len",
                 "capture_slot_pair",
                 "capture_mapped",
+                "capture_map_or_group_start",
             ):
                 self.assertIsNone(items[name]["todo"])
             self.assertEqual(
@@ -269,6 +284,8 @@ test "option try map checked arithmetic and transparent arc" {
     assert capture_slot_pair(state, 2u64) == Option<(u64, u64)>.None
     assert capture_mapped(Option<u64>.Some(4u64)) == Option<(u64, u64)>.Some((4u64, 5u64))
     assert capture_mapped(Option<u64>.None) == Option<(u64, u64)>.None
+    assert capture_map_or_group_start(state, Option<u64>.Some(0u64)) == 4u64
+    assert capture_map_or_group_start(state, Option<u64>.None) == 103u64
 }
 
 test "mir literal and effect receivers" {
@@ -281,6 +298,7 @@ test "mir literal and effect receivers" {
     let state = Ext_depbox__CaptureState { group: group, slots: [Option<u64>.Some(1u64), Option<u64>.Some(2u64)] }
     assert capture_group_len(state, 0u64) == Option<u64>.Some(2u64)
     assert capture_slot_pair(state, 0u64) == Option<(u64, u64)>.Some((1u64, 2u64))
+    assert capture_map_or_group_start({ let effect = state; effect }, Option<u64>.Some(0u64)) == 2u64
 }
 ''')
             db = root / "native" / "native.db"
@@ -295,6 +313,21 @@ test "mir literal and effect receivers" {
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=4 passed=4", result.stdout + result.stderr)
+
+            (port / "mapor_panic_test.blood").write_text("""namespace baport
+test "map_or closure indexing keeps the bounds assert" {
+    let group = Ext_depbox__Group { ranges: [(0u64, 4u64)] }
+    let state = Ext_depbox__CaptureState { group: group, slots: [] }
+    assert capture_map_or_group_start(state, Option<u64>.Some(9u64)) >= 0u64
+}
+""")
+            mapor_trap = subprocess.run(
+                ["blood", "test", "map_or closure indexing keeps the bounds assert", "--engine", "native",
+                 "--db", str(root / "mapor-panic.db")],
+                cwd=port, env=env, capture_output=True, text=True,
+            )
+            self.assertNotEqual(mapor_trap.returncode, 0)
+            self.assertIn("blood trap:", mapor_trap.stdout + mapor_trap.stderr)
 
             (port / "panic_test.blood").write_text('''namespace baport
 test "discarded index result still checks bounds" {
