@@ -3211,7 +3211,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(element);
             }
             let recv = self.expr(arg)?;
-            return self.unwrap_option(self.check.expr_ty(e), &recv);
+            return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
         }
         if let [needle, haystack] = args
             && !id.is_local()
@@ -4537,7 +4537,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         matches!(parent.kind, E::MethodCall(_, receiver, ..) if receiver.hir_id == e.hir_id)
     }
 
-    fn unwrap_snapshot_option(&self, value: Ty<'tcx>, receiver: &str) -> Code {
+    fn exact_option_snapshot(&self, value: Ty<'tcx>) -> Result<bool, String> {
+        let types = &self.program.types;
+        Ok(types.snapshot_borrowed_output(value)
+            && types.cloneable_data(value)
+            && types.snapshot_type(value)? == self.ty(value)?)
+    }
+
+    fn unwrap_option_call(&self, value: Ty<'tcx>, receiver: &str, method_receiver: bool) -> Code {
+        // A shared Rust reference may own an entire record in Blood. Read
+        // Copy payloads without consuming the Option, and move a mixed
+        // payload containing owned fields only when Rust also consumes it.
+        if self.program.types.borrowed(value) && self.exact_option_snapshot(value)? {
+            return Ok(self.match_option_payload(value, receiver));
+        }
+        if !method_receiver {
+            return self.unwrap_option(value, receiver);
+        }
         let value = match value.kind() {
             ty::Ref(_, inner, hir::Mutability::Not)
                 if self.program.types.cloneable_data(*inner) =>
@@ -4563,17 +4579,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.program.types.borrowed(value) {
             return Err("non-Copy or borrowed Option payload".into());
         }
+        Ok(self.match_option_payload(value, receiver))
+    }
+
+    fn match_option_payload(&self, value: Ty<'tcx>, receiver: &str) -> String {
         // Match evaluates the receiver once. A missing value traps in Blood.
         // An affine payload must move out of an owned receiver; Rust has
         // already rejected moving it out of a shared borrow.
-        let mode = if self.program.types.is_copy(value) {
-            ""
+        let (mode, payload) = if !self.program.types.is_copy(value) {
+            ("move ", "baValue")
+        } else if self.program.types.borrowed(value) {
+            ("", "baValue.clone()")
         } else {
-            "move "
+            ("", "baValue")
         };
-        Ok(format!(
-            "(match {mode}{receiver} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
-        ))
+        format!(
+            "(match {mode}{receiver} {{ .Some(baValue) => {payload}, .None => {{ assert false }} }})"
+        )
     }
 
     // Reading the sign bit also distinguishes negative zero and signed NaNs.
@@ -4730,10 +4752,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !types.borrowed(ty) || types.snapshot_output(ty) || types.owned_text(ty) {
             return Ok(false);
         }
-        if !types.snapshot_borrowed_output(ty)
-            || !types.cloneable_data(ty)
-            || types.snapshot_type(ty)? != self.ty(ty)?
-        {
+        if !self.exact_option_snapshot(ty)? {
             return Err("borrowed Option callback".into());
         }
         Ok(true)
@@ -7276,7 +7295,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && matches!(args[0].kind, E::Lit(_));
         if option && literal_expect {
             let recv = self.expr(receiver)?;
-            return self.unwrap_option(self.check.expr_ty(e), &recv);
+            return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
         }
         if option && self.is_option_unwrap(id) {
             if let Some(place) = self.mutable_slice_place(e)? {
@@ -7286,10 +7305,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(element);
             }
             let recv = self.expr(receiver)?;
-            if self.snapshot_unwrap_receiver(e) {
-                return self.unwrap_snapshot_option(self.check.expr_ty(e), &recv);
-            }
-            return self.unwrap_option(self.check.expr_ty(e), &recv);
+            return self.unwrap_option_call(
+                self.check.expr_ty(e),
+                &recv,
+                self.snapshot_unwrap_receiver(e),
+            );
         }
         // VecDeque and LinkedList are emulated on Blood's Vec, so they share
         // the vector paths. The emulated front operations cost O(n).
