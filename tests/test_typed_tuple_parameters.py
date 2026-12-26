@@ -23,6 +23,8 @@ def installed():
 
 
 SOURCE = r'''
+use std::cell::Cell;
+
 pub fn read_ref_tuple(&(a, b, n): &(&str, &str, u32)) -> (String, u32) {
     (a.to_string() + b, n)
 }
@@ -43,6 +45,9 @@ pub fn mutate_after_call() -> ((String, u32), u32) {
     tuple.2 = 3;
     (seen, tuple.2)
 }
+pub fn cell_tuple_set(&(ref x,): &(Cell<u32>,)) {
+    x.set(3);
+}
 '''
 
 ORACLE = SOURCE + r'''
@@ -50,6 +55,9 @@ fn main() {
     println!("before={:?}", mutate_before_call());
     println!("owned={:?}", mutate_owned_param(("orig", 2)));
     println!("after={:?}", mutate_after_call());
+    let tuple = (Cell::new(1u32),);
+    cell_tuple_set(&tuple);
+    println!("cell={}", tuple.0.get());
 }
 '''
 
@@ -69,7 +77,7 @@ class TypedTupleParameters(unittest.TestCase):
             oracle = subprocess.run([oracle_bin], check=True, capture_output=True, text=True).stdout
             self.assertEqual(
                 oracle,
-                'before=("xb", 7)\nowned=("changed", 9)\nafter=(("ab", 1), 3)\n',
+                'before=("xb", 7)\nowned=("changed", 9)\nafter=(("ab", 1), 3)\ncell=3\n',
             )
 
             src = root / "tuple_params.rs"
@@ -85,6 +93,7 @@ class TypedTupleParameters(unittest.TestCase):
                 "mutate_after_call",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
+            self.assertIsNotNone(items["cell_tuple_set"]["todo"])
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
