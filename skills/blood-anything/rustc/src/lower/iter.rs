@@ -1179,6 +1179,36 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .ok_or("iterator method")?;
             let op = self.tcx.item_name(id);
             let ty = self.check.expr_ty(recv).peel_refs();
+            // `repeat(value).take(count)` is finite even though Repeat itself
+            // is infinite. Evaluate value and count once, in method-call order,
+            // then iterate that many copies of the immutable scalar value.
+            if op.as_str() == "take"
+                && let [count] = args
+                && let E::Call(fun, [value]) = recv.kind
+                && let ty::FnDef(repeat_id, _) = *self.check.expr_ty(fun).kind()
+                && !repeat_id.is_local()
+                && self.tcx.crate_name(repeat_id.krate).as_str() == "core"
+                && matches!(
+                    self.tcx.def_path_str(repeat_id).as_str(),
+                    "core::iter::repeat" | "std::iter::repeat"
+                )
+            {
+                let element_ty = self.check.expr_ty(value);
+                if !element_ty.is_primitive() || wide_int(element_ty) {
+                    return Err("repeat element".into());
+                }
+                let n = x.hir_id.local_id.as_u32();
+                let element = self.unique_local(format!("baRepeatValue{n}"));
+                let len = self.unique_local(format!("baRepeatLen{n}"));
+                setup.push(format!(
+                    "let {element}: {} = {}",
+                    self.ty(element_ty)?,
+                    self.expr(value)?
+                ));
+                setup.push(format!("let {len}: u64 = {}", self.expr(count)?));
+                *item = element;
+                return Ok((format!("0..{len}"), false));
+            }
             if args.is_empty()
                 && self.inherent_slice_method(id, &["iter", "iter_mut"])
                 && let E::Path(ref path) = recv.kind
