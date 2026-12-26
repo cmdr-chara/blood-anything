@@ -95,6 +95,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    // These inherent predicates inspect only the discriminant and need no
+    // snapshot, even when the payload is not Copy.
+    fn variant_predicate(&self, expr: &Expr<'tcx>) -> Option<rustc_span::Symbol> {
+        let tcx = self.tcx;
+        let ty::FnDef(id, _) = *self.check.expr_ty(expr).kind() else {
+            return None;
+        };
+        if !matches!(expr.kind, E::Path(_))
+            || id.is_local()
+            || tcx.crate_name(id.krate).as_str() != "core"
+            || tcx.trait_of_assoc(id).is_some()
+        {
+            return None;
+        }
+        let owner = tcx.type_of(tcx.impl_of_assoc(id)?).skip_binder();
+        let name = tcx.item_name(id);
+        match name.as_str() {
+            "is_some" | "is_none"
+                if tcx.is_lang_item(owner.ty_adt_def()?.did(), crate::LangItem::Option) =>
+            {
+                Some(name)
+            }
+            "is_ok" | "is_err" if result_parts(tcx, owner).is_some() => Some(name),
+            _ => None,
+        }
+    }
+
     fn iterator_callback(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -111,6 +138,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if id.is_local() || self.program.types.imported_functions.contains(&id) {
             return self.callback(id, args.skip_binder(), names, true);
+        }
+        if let [item] = names
+            && let Some(test) = self.variant_predicate(expr)
+        {
+            return Ok(format!("({item}).{test}()"));
         }
         let tcx = self.tcx;
         if let [item] = names
@@ -2587,14 +2619,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let (source, indexable) = pipelined?;
         self.seal_positions(&source, &mut steps);
         if let ("position" | "rposition", [f]) = (name, args) {
-            let E::Closure(closure) = f.kind else {
+            if let E::Closure(closure) = f.kind {
+                let input = self.tcx.hir_body(closure.body).params[0].pat;
+                let input = self.check.pat_ty(input);
+                if !self.plain_copy_data(input) && !self.program.types.snapshot_ref(input) {
+                    return Err("position item".into());
+                }
+            } else if self.variant_predicate(f).is_none()
+                || (name == "rposition" && !steps.is_empty())
+            {
                 return Err("position predicate".into());
-            };
-            let input = self.tcx.hir_body(closure.body).params[0].pat;
-            let input = self.check.pat_ty(input);
-            let shared = self.program.types.snapshot_ref(input);
-            if !self.plain_copy_data(input) && !shared {
-                return Err("position item".into());
             }
             let index = self.unique_local(format!("baPosition{n}"));
             if name == "rposition" && indexable && steps.is_empty() {
