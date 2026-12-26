@@ -1475,6 +1475,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         // move is enough, so a concrete type that moves cannot be passed.
         let declared = self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder();
         for (input, &arg) in declared.iter().zip(args) {
+            // A caller-supplied identity cannot be synthesized from a normal
+            // value or a partial view, including through an implicit Deref.
+            if self.program.types.rc_identity_input(*input) {
+                return Err("call requires an Rc allocation identity".into());
+            }
             let input = input.peel_refs();
             let whole_actual = self.check.expr_ty_adjusted(arg).peel_refs();
             let mut seen = Vec::new();
@@ -2723,6 +2728,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        if let Some([left, right]) = self.program.types.rc_ptr_eq(self.check.raw, e) {
+            let params = &self.program.functions[&self.key].params;
+            let token = |binding| {
+                self.origins
+                    .get(&binding)
+                    .and_then(|&i| params.get(i))
+                    .filter(|(_, ty)| ty == crate::types::views::RC_IDENTITY)
+                    .map(|(name, _)| name)
+                    .ok_or("missing Rc identity")
+            };
+            return Ok(format!(
+                "({}.token == {}.token)",
+                token(left)?,
+                token(right)?
+            ));
+        }
         if let [value] = args
             && matches!(fun.kind, E::Path(_))
             && let Some(code) = self.num_cast(e, id, generic_args.skip_binder(), value)
