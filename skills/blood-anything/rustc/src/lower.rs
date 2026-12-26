@@ -2183,10 +2183,54 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    // Lower if-let with a single mutable aggregate payload. Local enums
+    // have named fields in Blood, while Option uses positional syntax.
+    fn conditional_payload(
+        &mut self,
+        key: hir::HirId,
+        owner: &str,
+        variant: Option<(&str, &str)>,
+        yes: &'tcx Expr<'tcx>,
+        no: Option<&'tcx Expr<'tcx>>,
+    ) -> Code {
+        let mut scan = PayloadUses::new(self, key);
+        intravisit::Visitor::visit_expr(&mut scan, yes);
+        if scan.violation {
+            return Err(if variant.is_some() {
+                "mutable pattern alias".into()
+            } else {
+                "unsafe Option::as_mut alias use".into()
+            });
+        }
+        let writes = scan.writes;
+        let source = self.unique_local(format!("baSource{}", key.local_id.as_u32()));
+        let copy = self.local_name(key);
+        let pattern = if let Some((name, variant)) = variant {
+            self.register_payload_stores(writes, owner, name, variant, &copy);
+            format!(".{variant} {{ field0: {source} }}")
+        } else {
+            for site in writes {
+                self.payload_stores
+                    .insert(site, format!("{owner} = .Some(({copy}).clone())"));
+            }
+            format!(".Some({source})")
+        };
+        self.bindings.insert(key, copy.clone());
+        let yes = self.expr(yes)?;
+        let arm = block(&[format!("let {copy} = ({source}).clone()"), yes]);
+        let fallback = no
+            .map(|e| self.expr(e))
+            .transpose()?
+            .unwrap_or_else(|| "()".into());
+        Ok(format!(
+            "match {owner} {{ {pattern} => {arm}, _ => {fallback} }}"
+        ))
+    }
+
     // Primitive Option payloads use a copy written back on exit and forbid
     // owner reads. Aggregate mutations write through at the mutation site
     // so a later owner read or replacement observes Rust's state.
-    fn option_as_mut_writeback(
+    fn conditional_writeback(
         &mut self,
         cond: &'tcx Expr<'tcx>,
         yes: &'tcx Expr<'tcx>,
@@ -2195,6 +2239,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let E::Let(local) = cond.kind else {
             return Ok(None);
         };
+        if let Some(payload) = self.enum_payload(local.init, local.pat)
+            && self.direct_payload(local.init, payload.key)
+        {
+            let owner = self
+                .exclusive_place(payload.place, &mut Vec::new())?
+                .ok_or("unstable conditional owner")?;
+            let name = self.ty(self.check.expr_ty(local.init).peel_refs())?;
+            return self
+                .conditional_payload(
+                    payload.key,
+                    &owner,
+                    Some((&name, &payload.variant)),
+                    yes,
+                    no,
+                )
+                .map(Some);
+        }
         let mut receiver = local.init;
         let mut direct_reference = true;
         if let E::MethodCall(_, explicit, [], _) = local.init.kind {
@@ -2322,29 +2383,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             if !self.builtin_projection(owner) {
                 return Err("Option::as_mut receiver place".into());
             }
-            let mut scan = PayloadUses::new(self, key);
-            intravisit::Visitor::visit_expr(&mut scan, yes);
-            if scan.violation {
-                return Err("unsafe Option::as_mut alias use".into());
-            }
-            let writes = scan.writes;
-            let source =
-                self.unique_local(format!("baSome{}", local.init.hir_id.local_id.as_u32()));
-            let copy = self.local_name(key);
-            for site in writes {
-                self.payload_stores
-                    .insert(site, format!("{place} = .Some(({copy}).clone())"));
-            }
-            self.bindings.insert(key, copy.clone());
-            let yes = self.expr(yes)?;
-            let arm = block(&[format!("let {copy} = ({source}).clone()"), yes]);
-            let none = no
-                .map(|e| self.expr(e))
-                .transpose()?
-                .unwrap_or_else(|| "()".into());
-            return Ok(Some(format!(
-                "match {place} {{ .Some({source}) => {arm}, .None => {none} }}"
-            )));
+            return self
+                .conditional_payload(key, &place, None, yes, no)
+                .map(Some);
         }
 
         let mut scan = OptionAsMutScan {
@@ -8639,7 +8680,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(code)
             }
             E::If(cond, yes, no)
-                if let Some(code) = self.option_as_mut_writeback(cond, yes, no)? =>
+                if let Some(code) = self.conditional_writeback(cond, yes, no)? =>
             {
                 Ok(code)
             }
