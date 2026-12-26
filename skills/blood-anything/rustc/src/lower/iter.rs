@@ -258,6 +258,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.closure(expr, names, setup)
     }
 
+    // Blood stores a shared reference inside an aggregate as a value.
+    // Mutating a Cell through this copy would silently lose the write.
+    fn has_interior_borrow(&self, ty: Ty<'tcx>) -> bool {
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        ty.walk().filter_map(|arg| arg.as_type()).any(|part| {
+            matches!(part.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                if !inner.has_non_region_param() && !inner.is_freeze(self.tcx, env))
+        })
+    }
+
     pub(super) fn closure(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -335,10 +345,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         if body.params.len() != names.len() {
             return Err("closure arity".into());
         }
-        // A move closure owns one copy for its entire lifetime. Take it when
-        // the adapter is constructed, before any later arguments run.
+        // Bind owned captures once, before later arguments can reinitialize
+        // the moved-from variable. A moved &mut or &Cell still points at
+        // the original storage, even though &Cell itself is Copy.
         let outer = self.bindings.clone();
         for (i, capture) in self.tcx.closure_captures(closure.def_id).iter().enumerate() {
+            let ty = capture.place.base_ty;
+            if self.has_interior_borrow(ty.peel_refs()) {
+                return Err("iterator capture with interior borrow".into());
+            }
             if capture.is_by_ref() {
                 continue;
             }
@@ -350,15 +365,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .get(&key)
                 .cloned()
                 .unwrap_or_else(|| self.local_name(key));
-            let ty = capture.place.base_ty;
-            let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-            if self.tcx.type_is_copy_modulo_regions(env, ty) {
+            if ty.is_ref() && !self.program.types.cloneable_data(ty) {
+                self.bindings.insert(key, source);
+            } else {
                 let name =
                     self.unique_local(format!("baCapture{}_{i}", expr.hir_id.local_id.as_u32()));
                 setup.push(format!("let {name}: {} = {source}", self.ty(ty)?));
                 self.bindings.insert(key, name);
-            } else {
-                self.bindings.insert(key, source);
             }
         }
         let mut locals = Vec::new();
@@ -1675,7 +1688,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.seal_positions(&source, steps);
                         let found = match *self.check.expr_ty(f).kind() {
                             ty::Closure(_, parts) => {
-                                parts.as_closure().sig().output().skip_binder()
+                                let sig = parts.as_closure().sig().skip_binder();
+                                if sig.inputs().iter().any(|&ty| self.has_interior_borrow(ty)) {
+                                    return Err("filter_map input with interior borrow".into());
+                                }
+                                sig.output()
                             }
                             ty::FnDef(id, args)
                                 if matches!(f.kind, E::Path(_))
