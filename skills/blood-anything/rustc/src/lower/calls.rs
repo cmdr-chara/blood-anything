@@ -993,16 +993,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         // a concrete copy: Blood correctly propagates mutable access through
         // the type parameter, while a concrete array projection would look
         // like immutable copied storage.
-        let mut snapshot = None;
         if let Ok(sig) = normalized_signature(self.tcx, Key::original(target)) {
             let output = sig.output();
-            // A shared &T can use an owned structural snapshot once T is
-            // concrete, even if the generic declaration required Copy.
-            if let ty::Ref(_, inner, hir::Mutability::Not) = output.kind()
-                && let ty::Param(param) = inner.kind()
-            {
-                snapshot = args.get(param.index as usize).and_then(|arg| arg.as_type());
-            }
             if crate::types::mutable_view(self.tcx, output) || crate::types::mutable_unit(output) {
                 return Ok(Key::original(target));
             }
@@ -11351,10 +11343,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.program.types.tree_map(ty)
             && matches!(
                 name,
-                "insert" | "remove" | "remove_entry" | "append" | "contains_key" | "get" | "get_key_value"
+                "insert" | "remove" | "remove_entry" | "append" | "contains_key" | "get" | "get_key_value" | "index"
             )
-            && tcx.crate_name(id.krate).as_str() == "alloc"
-            && tcx.trait_of_assoc(id).is_none()
+            && (tcx.crate_name(id.krate).as_str() == "alloc" || name == "index")
+            && (tcx.trait_of_assoc(id).is_none()
+                || (name == "index"
+                    && tcx.trait_of_assoc(id).is_some_and(|tr| {
+                        tcx.crate_name(tr.krate).as_str() == "core"
+                            && matches!(tcx.def_path_str(tr).as_str(), "core::ops::Index" | "std::ops::Index")
+                    })))
         {
             if name == "append" {
                 return self.append_map(receiver, ty, args);
@@ -12127,6 +12124,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "get_key_value" {
             lines.push(format!(
                 "if {found} {{ Option<({key_ty}, {value_ty})>.Some((({recv}[{at}].0).clone(), ({recv}[{at}].1).clone())) }} else {{ Option<({key_ty}, {value_ty})>.None }}"
+            ));
+            return Ok(block(&lines));
+        }
+        if name == "index" {
+            lines.push(format!(
+                "if {found} {{ ({recv}[{at}].1).clone() }} else {{ assert false }}"
             ));
             return Ok(block(&lines));
         }
