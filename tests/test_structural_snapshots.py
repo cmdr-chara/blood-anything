@@ -52,6 +52,13 @@ impl Clone for Manual {
     fn clone(&self) -> Self { Manual(self.0 + 1) }
 }
 pub struct ManualRef<'a> { value: &'a Manual }
+pub struct Cycle<'a> { next: Option<&'a Cycle<'a>>, value: u32 }
+pub struct CycleRef<'a> { value: &'a Cycle<'a> }
+pub struct Dropish(String);
+impl Drop for Dropish {
+    fn drop(&mut self) {}
+}
+pub struct PhantomReader<'a, T> { value: &'a u32, marker: std::marker::PhantomData<T> }
 
 pub fn cell_root(input: &std::cell::Cell<u32>) -> Store<BadCell<'_>> {
     Store { reader: BadCell { value: input } }
@@ -59,6 +66,14 @@ pub fn cell_root(input: &std::cell::Cell<u32>) -> Store<BadCell<'_>> {
 
 pub fn manual_root(input: &Manual) -> Store<ManualRef<'_>> {
     Store { reader: ManualRef { value: input } }
+}
+
+pub fn cyclic_root<'a>(input: &'a Cycle<'a>) -> Store<CycleRef<'a>> {
+    Store { reader: CycleRef { value: input } }
+}
+
+pub fn phantom_root(input: &u32) -> Store<PhantomReader<'_, Dropish>> {
+    Store { reader: PhantomReader { value: input, marker: std::marker::PhantomData } }
 }
 
 pub fn mut_root(input: &mut u32) -> Store<Mut<'_>> {
@@ -76,6 +91,8 @@ pub fn mut_root(input: &mut u32) -> Store<Mut<'_>> {
             self.assertEqual(items["cell_root"]["todo"], "borrowed generic argument BadCell<'_>")
             self.assertEqual(items["mut_root"]["todo"], "loan wrapper return")
             self.assertEqual(items["manual_root"]["todo"], "borrowed generic argument ManualRef<'_>")
+            self.assertEqual(items["cyclic_root"]["todo"], "whole use of partial struct Cycle")
+            self.assertEqual(items["phantom_root"]["todo"], "unsupported item Dropish")
 
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             (port / "structural_snapshot_test.blood").write_text("""namespace baport
