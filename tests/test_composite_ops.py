@@ -65,6 +65,13 @@ pub struct Zone(pub i32);
 #[derive(PartialEq)]
 pub struct Key { pub name: String, pub value: i32 }
 pub fn keys(x: &Key, y: &Key) -> bool { x == y }
+#[derive(PartialEq)]
+pub struct Record { name: String, value: f32 }
+pub fn repeated(x: f32) -> u32 {
+    let label = Some(String::from("abc"));
+    let record = Some(Record { name: String::from("abc"), value: x });
+    (label == label) as u32 + 2 * (record != record) as u32
+}
 pub fn zones(x: i32) -> u32 {
     let a = if x < 0 { None } else { Some(Zone(x)) };
     (a == Some(Zone(0))) as u32 + 2 * (a != None) as u32 + 4 * (a == a) as u32
@@ -260,7 +267,7 @@ test "derived matrix equality" {
 """)
 
     def test_derived_equality(self):
-        self.verify(DERIVED, ["zones", "cmp", "nested", "effects"], """
+        self.verify(DERIVED, ["zones", "cmp", "nested", "effects", "repeated"], """
 test "variant payloads and derived fields" {
     assert keys(Key { name: "abc", value: 1 }, Key { name: "abc", value: 1 })
     assert !keys(Key { name: "abc", value: 1 }, Key { name: "", value: 1 })
@@ -271,6 +278,8 @@ test "variant payloads and derived fields" {
     assert nested(f32.from_bits(2143289345)) == 2
     assert effects(0) == 7
     assert effects(2) == 6
+    assert repeated(0.0) == 1
+    assert repeated(f32.from_bits(2143289345)) == 3
     let a = Target.Window { north: true, k: 3 }
     assert windows(a, Target.Window { north: true, k: 4 })
     assert !windows(a, a)
