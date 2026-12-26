@@ -2880,9 +2880,15 @@ impl<'tcx> Function<'tcx> {
                 PatKind::Binding(_, _, name, None) => ident(name),
                 PatKind::Wild => format!("unused{index}"),
                 kind if matches!(kind, PatKind::Tuple(..))
+                    || (matches!(kind, PatKind::Slice(_, None, []))
+                        && matches!(ty.kind(), ty::Array(element, _) if crate::lower::scalar_default(*element).is_some()))
                     || matches!(kind, PatKind::Ref(inner, ..) if matches!(inner.kind, PatKind::Tuple(..))) =>
                 {
-                    let mut name = format!("baTuple{index}");
+                    let mut name = if matches!(kind, PatKind::Slice(..)) {
+                        format!("baArray{index}")
+                    } else {
+                        format!("baTuple{index}")
+                    };
                     while body.params.iter().any(|param| {
                         matches!(param.pat.kind, PatKind::Binding(_, _, other, None) if ident(other) == name)
                     }) {
@@ -6048,7 +6054,7 @@ const LIBM_UNARY: &[&str] = &[
     "sin", "cos", "tan", "asin", "acos", "atan", "sinh", "cosh", "tanh", "exp", "exp2", "log",
     "log2", "log10",
 ];
-const LIBM_BINARY: &[&str] = &["atan2", "fmod", "pow"];
+const LIBM_BINARY: &[&str] = &["atan2", "fmod", "hypot", "pow"];
 
 pub fn libm_symbol(symbol: &str, output: Ty<'_>, arity: usize) -> bool {
     let base = match output.kind() {

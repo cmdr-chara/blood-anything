@@ -3625,7 +3625,9 @@ fn double_formats() -> (String, String) {
     (core, text)
 }
 
-// Extract the two private functions from the same checkout as the translation.
+mod pz_geometry;
+
+// Extract the private functions from the same checkout as the translation.
 include!("numeric.rs");
 
 fn numeric_methods(output: &Path) -> std::io::Result<()> {
@@ -3883,6 +3885,7 @@ fn main() -> std::io::Result<()> {
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
     numeric_methods(output)?;
+    pz_geometry::generate(output)?;
     optional_vectors(output)?;
     cached_revision(output)?;
     indexed_loans(output)?;

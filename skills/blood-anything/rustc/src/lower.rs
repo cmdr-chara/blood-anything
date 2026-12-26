@@ -7359,6 +7359,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             && b.hir_id == root.hir_id
         {
             for (index, param) in body.params.iter().enumerate() {
+                if matches!(param.pat.kind, PatKind::Slice(_, None, [])) {
+                    let name = self.program.functions[&self.key].params[index].0.clone();
+                    self.bind_parts(param.pat, &name, &mut lines)?;
+                }
                 if matches!(param.pat.kind, PatKind::Tuple(..))
                     || matches!(param.pat.kind, PatKind::Ref(inner, ..) if matches!(inner.kind, PatKind::Tuple(..)))
                 {

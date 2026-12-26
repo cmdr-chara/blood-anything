@@ -33,6 +33,49 @@ class StdBatch3(unittest.TestCase):
         report = json.loads((output / "translation.json").read_text())
         return report, {item["name"]: item for item in report["functions"]}
 
+    def test_geometry_float_methods_and_array_parameters(self):
+        source = self.root / "geometry.rs"
+        source.write_text("""
+use std::cmp::Ordering;
+fn rank(order: Ordering) -> u64 {
+    match order { Ordering::Less => 1, Ordering::Equal => 2, Ordering::Greater => 3 }
+}
+#[allow(non_snake_case)]
+fn compare_bits([a, _, b]: [u64; 3], baArray0: u64) -> u64 {
+    let mut visits = 0;
+    let high = { visits += 1; f64::from_bits(a) }
+        .total_cmp(&{ visits *= 10; f64::from_bits(b) });
+    let low = f32::total_cmp(&f32::from_bits(a as u32), &f32::from_bits(b as u32));
+    visits * 100 + rank(high) * 10 + rank(low) + baArray0
+}
+pub fn compare(a: u64, b: u64) -> u64 { compare_bits([a, 0, b], 7) }
+pub fn limits(seed: u64) -> u64 {
+    let bits = [
+        0u64, 0x8000000000000000, 1, 0x7ff0000000000000, 0xfff0000000000000,
+        0x7ff0000000000001, 0x7ff8000000000002, 0xfff8000000000001,
+        0x80000000, 0x7f800000, 0xff800000, 0x7f800001, 0x7fc00002, 0xffc00001,
+    ];
+    let mut acc = seed;
+    for a in bits {
+        for b in bits {
+            acc = acc.wrapping_mul(37).wrapping_add(compare(a, b));
+        }
+    }
+    acc
+}
+pub fn distance(a: f64, b: f64) -> u64 { a.hypot(b).to_bits() }
+pub fn small(a: f32, b: f32) -> u32 { f32::hypot(a, b).to_bits() }
+pub fn borrowed([x, y]: &mut [u64; 2]) { *x += *y; }
+pub fn owned([a, _]: [String; 2]) -> String { a }
+""")
+        report, functions = self.translate(
+            source, self.root / "geometry", "--verify", "--edges", "--count", "512"
+        )
+        self.assertCountEqual(report["verified_symbols"], ["compare", "limits", "distance", "small"])
+        self.assertEqual(report["verified_samples"], 2048)
+        for name in ["borrowed", "owned"]:
+            self.assertTrue(functions[name]["todo"])
+
     def test_question_mark_on_number_with_unit_error(self):
         source = self.root / "parse.rs"
         source.write_text("""

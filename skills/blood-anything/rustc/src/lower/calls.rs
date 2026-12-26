@@ -12840,6 +12840,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // Bias positive encodings above the negatives, and reverse every bit of
+    // negative encodings. Unsigned comparison then orders even NaN payloads.
+    fn float_total_cmp(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        ty: Ty<'tcx>,
+        left: &'tcx Expr<'tcx>,
+        right: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let sign = match ty.kind() {
+            ty::Float(ty::FloatTy::F32) => "2147483648u32",
+            ty::Float(ty::FloatTy::F64) => "9223372036854775808u64",
+            _ => return Err("unsupported float width for total ordering".into()),
+        };
+        let suffix = e.hir_id.local_id.as_u32();
+        let order = self.ty(self.check.expr_ty(e))?;
+        let key = |bits: &str| format!("if {bits} >= {sign} {{ ~{bits} }} else {{ {bits} ^ {sign} }}");
+        let x = self.unique_local(format!("baLeftBits{suffix}"));
+        let y = self.unique_local(format!("baRightBits{suffix}"));
+        let a = self.unique_local(format!("baLeftKey{suffix}"));
+        let b = self.unique_local(format!("baRightKey{suffix}"));
+        Ok(block(&[
+            format!("let {x} = ({}).to_bits()", self.expr(left)?),
+            format!("let {y} = ({}).to_bits()", self.expr(right)?),
+            format!("let {a} = {}", key(&x)),
+            format!("let {b} = {}", key(&y)),
+            format!("if {a} < {b} {{ {order}.Less }} else if {a} > {b} {{ {order}.Greater }} else {{ {order}.Equal }}"),
+        ]))
+    }
+
     fn float_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -12850,6 +12880,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Option<Code> {
         if matches!(name, "to_be_bytes" | "to_le_bytes" | "to_ne_bytes") && args.is_empty() {
             return Some(self.encode_bytes(e, ty, receiver, name));
+        }
+        if name == "total_cmp" && let [right] = args {
+            return Some(self.float_total_cmp(e, ty, receiver, right));
         }
         // Mirrors core::num::f64::midpoint exactly: the branch on the
         // overflow-safe halves is part of the definition, so the bits match
@@ -12899,7 +12932,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 0,
             ) => Some(name),
             ("ln", 0) => Some("log"),
-            ("atan2", 1) => Some("atan2"),
+            ("atan2" | "hypot", 1) => Some(name),
             _ => None,
         };
         if let Some(symbol) = c_symbol
