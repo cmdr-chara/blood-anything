@@ -197,6 +197,8 @@ impl Workspace {
 fn portable(f: &Function<'_>) -> bool {
     f.loan_projection.is_none()
         && f.output_constructor.is_none()
+        && f.cell_setter.is_none()
+        && f.any_type_id.is_none()
         && !f.erased_borrows
         && !f.display_fmt
         && f.fmt_param.is_none()

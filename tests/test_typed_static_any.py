@@ -69,6 +69,7 @@ struct ImmutableColor { r: f32, g: f32, b: f32, a: f32 }
 impl LuaObject for ImmutableColor { fn as_any(&self) -> &dyn Any { self } }
 struct LuaBindingSet { generation: u64, index: usize }
 impl LuaObject for LuaBindingSet { fn as_any(&self) -> &dyn Any { self } }
+fn erase(color: &ImmutableColor) -> &dyn Any { color }
 fn color(o: &ImmutableColor) -> Option<ImmutableColor> {
     o.as_any().downcast_ref::<ImmutableColor>().copied()
 }
@@ -84,11 +85,44 @@ pub fn probe(x: u32) -> u32 {
     v + 1000 * binding(&set) as u32 + 2000 * c.as_any().downcast_ref::<ImmutableColor>().is_some() as u32
         + 4000 * calls + 8000 * absent as u32 + (set.index % 7) as u32
 }
-""", verify=True)
-        self.assertEqual({name: error for name, error in items.items() if error}, {
-            "ImmutableColor_as_any": "escaping borrow",
-            "LuaBindingSet_as_any": "escaping borrow",
-        })
+""", verify=True, native="""
+namespace baport
+test "identity and concrete type across Any coercions" {
+    let first = BaObjectRef { token: 7u64 }
+    let second = BaObjectRef { token: 29u64 }
+    let a = ImmutableColor_as_any(first)
+    let b = erase(second)
+    let c = LuaBindingSet_as_any(second)
+    assert a.object.token == 7u64
+    assert b.object.token == 29u64
+    assert c.object.token == 29u64
+    assert a.tag == b.tag
+    assert a.tag != c.tag
+}
+""")
+        self.assertFalse(any(items.values()), items)
+
+    def test_any_borrow_retains_origin(self):
+        with tempfile.TemporaryDirectory() as folder:
+            source = Path(folder) / "objects.rs"
+            source.write_text("""
+pub struct Owned(String);
+pub fn erase(x: &Owned) -> &dyn std::any::Any { x }
+""")
+            port = source.parent / "port"
+            subprocess.run([*CLI, source, port], check=True, stdout=subprocess.PIPE)
+            (port / "escape_test.blood").write_text("""
+namespace baport
+test "live erased object" {
+    let object = BaObjectRef { token: 3u64 }
+    let erased = erase(object)
+    object.token = 9u64
+    assert erased.object.token == 3u64
+}
+""")
+            result = subprocess.run(["blood", "check"], cwd=port, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("live_view", result.stdout + result.stderr)
 
     def test_non_copy_places_and_typed_temporaries(self):
         items = self.translate(r"""
@@ -192,7 +226,7 @@ pub fn custom(x: &Outer) -> bool { (&x.value as &dyn Any).is::<u32>() }
 """)
         for name in [
             "redirect", "effect", "dynamic", "upcast", "stored", "escape", "cell",
-            "generic", "mutable", "modify", "erased", "conditional",
+            "generic", "mutable", "modify", "erased", "conditional", "Redirect_as_any", "Effect_as_any",
         ]:
             self.assertTrue(items[name], (name, items))
         self.assertEqual(items["custom"], "Any projection through custom dereference")

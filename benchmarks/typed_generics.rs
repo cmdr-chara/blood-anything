@@ -6430,8 +6430,64 @@ fn byte_vec(bytes: &[u8]) -> String {
 }
 
 fn regex_cow_snapshots() {
+    use std::borrow::Cow;
     use regex::bytes::Replacer as BytesReplacer;
     use regex::Replacer as StringReplacer;
+
+    println!("{}", r#"
+struct Replacement { bytes: [u8; 3], text: str }
+impl BaTrait_core_convert_AsRef for Replacement {
+    fn as_ref__u8_(arg0: Self) -> [u8] { arg0.bytes[..] }
+    fn as_ref_str(arg0: Self) -> str { (arg0.text).clone() }
+}
+"#);
+    for (i, text) in ["é!", "a$1"].into_iter().enumerate() {
+        let bytes = text.as_bytes();
+        let vector = bytes.to_vec();
+        let string = text.to_owned();
+        let data = byte_vec(bytes);
+        println!("test \"regex transparent replacements {i}\" {{");
+        println!("    let input = Replacement {{ bytes: {data}, text: {text:?} }}");
+        fn compare<T: ?Sized + ToOwned + PartialEq>(
+            call: &str, result: Option<Cow<'_, T>>, expected: &T, literal: &str,
+        ) {
+            match result {
+                None => println!("    assert match {call} {{ .None => true, .Some(_) => false }}"),
+                Some(Cow::Borrowed(value)) => {
+                    assert!(value == expected);
+                    println!("    assert match {call} {{ .Some(c) => match c {{ .Borrowed {{ field0: x }} => x == {literal}, .Owned {{ field0: _ }} => false }}, .None => false }}");
+                }
+                Some(Cow::Owned(_)) => panic!("unexpected owned replacement"),
+            }
+        }
+        let literal = format!("{text:?}");
+        let mut byte_cow = Cow::Owned(vector.clone());
+        let borrowed_bytes = Cow::Borrowed(bytes);
+        let mut text_cow = Cow::Owned(string.clone());
+        let borrowed_text = Cow::Borrowed(text);
+        compare("no_expansion_2<Replacement>(input)", BytesReplacer::no_expansion(&mut &vector), bytes, &data);
+        compare("no_expansion_4<Replacement>(input)", StringReplacer::no_expansion(&mut &string), text, &literal);
+        for (name, value, method, result) in [
+            ("slice", data.clone(), "__a__u8__no_expansion", BytesReplacer::no_expansion(&mut &bytes[..])),
+            ("vec", format!("{data}[..].to_vec()"), "__a_alloc__vec__Vec_u8__no_expansion", BytesReplacer::no_expansion(&mut &vector)),
+            ("bc", format!("BaCowBytes.Owned {{ field0: {data} }}"), "alloc__borrow__Cow__a___u8___no_expansion", BytesReplacer::no_expansion(&mut byte_cow)),
+            ("br", format!("BaCowBytes.Borrowed {{ field0: {data} }}"), "__a_alloc__borrow__Cow__a___u8___no_expansion", BytesReplacer::no_expansion(&mut &borrowed_bytes)),
+        ] {
+            println!("    let {name} = {value}");
+            compare(&format!("{method}(mut {name})"), result, bytes, &data);
+        }
+        for (name, value, method, result) in [
+            ("s", literal.clone(), "__a_str_no_expansion", StringReplacer::no_expansion(&mut &string[..])),
+            ("shared", literal.clone(), "__a_alloc__string__String_no_expansion", StringReplacer::no_expansion(&mut &string)),
+            ("owned", literal.clone(), "alloc__string__String_no_expansion", StringReplacer::no_expansion(&mut string.clone())),
+            ("tc", format!("BaCowStr.Owned {{ field0: {literal} }}"), "alloc__borrow__Cow__a__str__no_expansion", StringReplacer::no_expansion(&mut text_cow)),
+            ("tr", format!("BaCowStr.Borrowed {{ field0: {literal} }}"), "__a_alloc__borrow__Cow__a__str__no_expansion", StringReplacer::no_expansion(&mut &borrowed_text)),
+        ] {
+            println!("    let {name} = {value}");
+            compare(&format!("{method}(mut {name})"), result, text, &literal);
+        }
+        println!("}}");
+    }
 
     struct ByteDefault;
     impl BytesReplacer for ByteDefault {

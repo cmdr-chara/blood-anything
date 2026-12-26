@@ -120,12 +120,23 @@ impl Owner {
     pub fn exclusive(&self) -> i32 { self.state.borrow_mut().value }
     pub fn hidden(&self) -> u32 { *self.st().hidden }
     pub fn write(&self) { self.state.borrow_mut().value = 5; }
+    pub fn loan(&self) -> std::cell::RefMut<'_, State> { self.state.borrow_mut() }
+    pub fn set(&self, value: i32) { self.loan().value = value; }
+    #[allow(non_snake_case)]
+    pub fn inline(&self, baState: i32) { self.state.borrow_mut().value = baState }
+    pub fn forward(&self, n: i32) { self.set(n) }
+    pub fn changed_loan(&self) -> std::cell::RefMut<'_, State> { self.write(); self.loan() }
+    pub fn indirect(&self, n: i32) { self.changed_loan().value = n; }
+    pub fn side_effect(&self, n: i32) { self.state.borrow_mut().value = { self.write(); n }; }
+    #[allow(overflowing_literals)]
+    pub fn overflow(&self) { self.state.borrow_mut().value = 4294967296; }
     pub fn effect(&self) -> Ref<'_, State> { self.write(); self.state.borrow() }
     pub fn changed(&self) -> i32 { self.effect().value }
 }
 """)
         _, items = self.translate(source, output)
-        for name in ("st", "hidden", "write", "effect", "changed", "exclusive"):
+        for name in ("st", "hidden", "effect", "changed", "exclusive",
+                     "forward", "indirect", "side_effect", "overflow"):
             self.assertTrue(items["Owner_" + name]["todo"])
         runner = self.root / "oracle.rs"
         runner.write_text("""
@@ -142,8 +153,19 @@ fn main() {
         println!("    assert Owner_nonzero(o) == {}", o.nonzero());
         println!("    assert Owner_point(o).x == {}", o.point().x);
         println!("    assert Owner_nested(o) == {}", o.nested());
-        println!("    assert Owner_wide(o) == {}\\n}}", o.wide());
+        println!("    assert Owner_wide(o) == {}", o.wide());
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.set(10))).is_err());
         drop(_shared);
+        o.write();
+        println!("    Owner_write(mut o)");
+        println!("    assert Owner_read(o) == {}", o.read());
+        o.set(x);
+        println!("    Owner_set(mut o, {x})");
+        println!("    assert Owner_read(o) == {}", o.read());
+        o.inline(value);
+        println!("    Owner_inline(mut o, {value})");
+        println!("    assert Owner_read(o) == {}", o.read());
+        println!("    assert Owner_nested(o) == {}\\n}}", o.nested());
         let _exclusive = o.state.borrow_mut();
         assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| o.read())).is_err());
     }
@@ -159,6 +181,10 @@ test "conflicting borrow" {
     let value = Owner_read(OwnerView { state: .None })
     assert value == value
 }
+test "conflicting writer" {
+    let owner = OwnerView { state: .None }
+    Owner_set(mut owner, 10)
+}
 """)
         reads = subprocess.run(
             ["blood", "test", "getter_test.blood", "--engine", "native"],
@@ -168,6 +194,12 @@ test "conflicting borrow" {
         self.assertIn("passed=3", reads.stdout + reads.stderr)
         trap = subprocess.run(
             ["blood", "test", "conflicting borrow", "--engine", "native"],
+            cwd=output, capture_output=True, text=True,
+        )
+        self.assertNotEqual(trap.returncode, 0)
+        self.assertIn("blood trap:", trap.stderr + trap.stdout)
+        trap = subprocess.run(
+            ["blood", "test", "conflicting writer", "--engine", "native"],
             cwd=output, capture_output=True, text=True,
         )
         self.assertNotEqual(trap.returncode, 0)
@@ -1584,6 +1616,8 @@ use std::rc::Rc;
 pub struct Resource(Rc<i32>);
 impl Drop for Resource { fn drop(&mut self) { println!("released"); } }
 pub fn constant(_: &Resource) -> i32 { 7 }
+pub fn ignore_callback(_: &mut dyn FnMut(i32), n: i32) -> i32 { n }
+pub fn invoke(callback: &mut dyn FnMut(i32)) { callback(1); }
 pub fn shadowed(resource: &mut Resource, n: i32) -> i32 {
     let resource = n + 3;
     resource
@@ -1597,14 +1631,15 @@ pub fn forward(_: &Resource) -> i32 {
 """)
         out = self.root / "port"
         _, functions = self.translate(source, out)
-        for name in ("constant", "shadowed"):
+        for name in ("constant", "shadowed", "ignore_callback"):
             self.assertIsNone(functions[name]["todo"], name)
-        for name in ("consumed", "read", "capture", "forward"):
+        for name in ("consumed", "read", "capture", "forward", "invoke"):
             self.assertTrue(functions[name]["todo"], name)
         (out / "unused_test.blood").write_text("""
 namespace baport
 test "opaque unused borrows" {
     assert constant(()) == 7
+    assert ignore_callback((), 31) == 31
     assert shadowed((), 9) == 12
 }
 """)

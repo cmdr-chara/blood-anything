@@ -515,18 +515,28 @@ fn float_packets() -> String {
     tests
 }
 
-// Fill unrelated fields of the two large generated inventory views with
+// Fill unrelated fields of the generated inventory, UI and vehicle views with
 // neutral values. Only the fields read by these methods come from the case.
-fn inventory_record(types: &str, name: &str, inputs: &[(&str, String)]) -> String {
+fn view_record(types: &str, name: &str, inputs: &[(&str, String)]) -> String {
     let prefix = format!("pub struct {name} {{ ");
     let fields = types
         .lines()
         .find_map(|line| line.strip_prefix(&prefix))
-        .unwrap()
+        .unwrap_or_else(|| panic!("missing view {name}"))
         .strip_suffix(" }")
         .unwrap();
     let mut result = format!("{name} {{ ");
-    for (i, field) in fields.split(", ").enumerate() {
+    // A field type can contain tuples and collections of tuples.
+    let mut depth = 0;
+    let fields = fields.split(|c| {
+        match c {
+            '(' | '<' | '[' => depth += 1,
+            ')' | '>' | ']' => depth -= 1,
+            _ => {}
+        }
+        c == ',' && depth == 0
+    });
+    for (i, field) in fields.map(str::trim).enumerate() {
         let (key, ty) = field.split_once(": ").unwrap();
         if i != 0 {
             result.push_str(", ");
@@ -537,12 +547,21 @@ fn inventory_record(types: &str, name: &str, inputs: &[(&str, String)]) -> Strin
                 "bool" => "false".into(),
                 "str" => "\"\"".into(),
                 "f32" => "0.0f32".into(),
-                "i8" | "i16" | "i32" | "u64" => format!("0{ty}"),
+                "f64" => "0.0f64".into(),
+                "i8" | "i16" | "i32" | "i64" | "u64" => format!("0{ty}"),
+                "Authorization" => ".Server".into(),
+                "Transmission" => ".N".into(),
+                "[f32; 8]" => format!("[{}]", ["0.0f32"; 8].join(", ")),
+                "[Option<VehicleImpulse>; 4]" => "[.None, .None, .None, .None]".into(),
+                "[WheelInfo; 4]" | "[Vector2; 4]" => {
+                    let element = ty[1..].split_once(';').unwrap().0;
+                    format!("[{}]", vec![view_record(types, element, &[]); 4].join(", "))
+                }
                 "[f32; 4]" => "[0.0f32, 0.0f32, 0.0f32, 0.0f32]".into(),
                 "ba_pz_entity.RuntimeComponentsView" => format!("{ty} {{ entries: 0u64 }}"),
                 _ if ty.starts_with("Option<") => ".None".into(),
                 _ if ty.starts_with("Vec<") => "[]".into(),
-                _ => inventory_record(types, ty, &[]),
+                _ => view_record(types, ty, &[]),
             },
         };
         write!(result, "{key}: {value}").unwrap();
@@ -583,7 +602,7 @@ fn inventory(types: &str) -> String {
                 .map_or(".None".into(), |v| format!(".Some({v:?})"))
         };
         let float = |f: f32| format!("f32.from_bits({}u32)", f.to_bits());
-        let template = inventory_record(
+        let template = view_record(
             types,
             "ItemTemplateView",
             &[
@@ -610,7 +629,7 @@ fn inventory(types: &str) -> String {
         );
         let shared = Rc::new(t);
         let mut item = InventoryItem::create(shared.clone(), 0);
-        let view = inventory_record(
+        let view = view_record(
             types,
             "InventoryItemView",
             &[
@@ -961,6 +980,241 @@ test "mutable rigid body payload" {
     tests
 }
 
+// Exercise each public setter through the same mutable snapshot. Rust
+// reads through another Rc after each assignment and supplies the expected
+// value. A second pass flips every flag and checks for stale writes.
+fn any_views() -> String {
+    use pz_kahlua::LuaObject;
+    use pz_lua_api::bind_java_util::{JavaInteger, JavaList};
+
+    let list = JavaList::new(vec![Value::Nil]);
+    let other = JavaList::new(vec![]);
+    let map = JavaMap::hash_map();
+    let number = JavaInteger(37);
+    let _writer = list.items.borrow_mut();
+    let objects: [(&dyn LuaObject, &str); 5] = [
+        (&list, "JavaList"),
+        (&other, "JavaList"),
+        (&map, "JavaMap"),
+        (&number, "JavaInteger"),
+        (&list, "JavaList"),
+    ];
+    let mut tests =
+        String::from("namespace ba_pz_lua_api\ntest \"borrowed object identity and type\" {\n");
+    for (i, (object, name)) in objects.iter().enumerate() {
+        let erased = object.as_any();
+        assert!(std::ptr::addr_eq(*object, erased));
+        let first = objects
+            .iter()
+            .position(|(o, _)| std::ptr::eq(*o, *object))
+            .unwrap();
+        if first == i {
+            writeln!(tests, "    let h{i} = BaObjectRef {{ token: {i}u64 }}").unwrap();
+        }
+        writeln!(
+            tests,
+            "    let a{i} = bind_java_util__{name}_as_any(h{first})"
+        )
+        .unwrap();
+        writeln!(tests, "    assert a{i}.object.token == {first}u64").unwrap();
+        for (j, (previous, _)) in objects[..i].iter().enumerate() {
+            let earlier = previous.as_any();
+            let same_type = earlier.type_id() == erased.type_id();
+            let same_object = std::ptr::addr_eq(earlier, erased);
+            writeln!(tests, "    assert (a{i}.tag == a{j}.tag) == {same_type}").unwrap();
+            writeln!(
+                tests,
+                "    assert (a{i}.object.token == a{j}.object.token) == {same_object}"
+            )
+            .unwrap();
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
+fn cell_setters(ui: &str, vehicles: &str) -> (String, String) {
+    let element = pz_ui::UIElement::new(None);
+    let car = pz_vehicles::BaseVehicle::new();
+    let ui_alias = element.clone();
+    let car_alias = car.clone();
+    let mut ui_tests = format!(
+        "namespace ba_pz_ui\ntest \"element state writeback\" {{\n    let u = UIElementView {{ state: .Some({}) }}\n",
+        view_record(ui, "UIElementStateView", &[])
+    );
+    let mut vehicle_tests = format!(
+        "namespace ba_pz_vehicles\ntest \"vehicle state writeback\" {{\n    let v = BaseVehicleView {{ st: .Some({}) }}\n",
+        view_record(vehicles, "VehicleStateView", &[])
+    );
+    for (flag, number) in [(true, -37), (false, i32::MAX)] {
+        macro_rules! element_set {
+            ($method:ident, $field:ident, $value:expr) => {{
+                element.$method($value);
+                writeln!(
+                    ui_tests,
+                    "    element__UIElement_{}(mut u, {})",
+                    stringify!($method),
+                    $value
+                )
+                .unwrap();
+                writeln!(
+                    ui_tests,
+                    "    assert match u.state {{ .Some(s) => s.{} == {}, .None => false }}",
+                    stringify!($field),
+                    ui_alias.st().$field
+                )
+                .unwrap();
+            }};
+        }
+        element_set!(set_always_on_top, always_on_top, flag);
+        element_set!(set_consume_mouse_events, consume_mouse_events, flag);
+        element_set!(set_scroll_children, scroll_children, flag);
+        element_set!(set_scroll_with_parent, scroll_with_parent, flag);
+        element_set!(set_render_clipped_children, render_clipped_children, flag);
+        element_set!(set_capture, capture, flag);
+        element_set!(set_ignore_loss_control, ignore_loss_control, flag);
+        element_set!(set_default_draw, default_draw, flag);
+        element_set!(set_follow_game_world, follow_game_world, flag);
+        element_set!(set_render_this_player_only, render_this_player_only, number);
+        element_set!(set_visible, visible, flag);
+        element_set!(set_enabled, enabled, flag);
+        element_set!(set_player_context, player_context, !number);
+        element_set!(set_want_key_events, want_key_events, flag);
+        element_set!(set_want_extra_mouse_events, want_extra_mouse_events, flag);
+        element_set!(set_force_cursor_visible, force_cursor_visible, flag);
+        writeln!(
+            ui_tests,
+            "    assert element__UIElement_get_render_this_player_only(u) == {}",
+            element.get_render_this_player_only()
+        )
+        .unwrap();
+
+        macro_rules! car_set {
+            ($method:ident, $field:ident, $value:expr) => {{
+                car.$method($value);
+                writeln!(
+                    vehicle_tests,
+                    "    vehicle__BaseVehicle_{}(mut v, {})",
+                    stringify!($method),
+                    $value
+                )
+                .unwrap();
+                writeln!(
+                    vehicle_tests,
+                    "    assert match v.st {{ .Some(s) => s.{} == {}, .None => false }}",
+                    stringify!($field),
+                    car_alias.st().$field
+                )
+                .unwrap();
+            }};
+        }
+        car_set!(set_key_id, key_id, number);
+        car_set!(set_good_car, is_good_car, flag);
+        car_set!(set_stoplights_on, stoplights_on, flag);
+        car_set!(set_regulator, regulator, flag);
+        car_set!(set_need_parts_update, need_parts_update, flag);
+        car_set!(set_hotwired, hotwired, flag);
+        car_set!(set_hotwired_broken, hotwired_broken, flag);
+        car_set!(set_previously_moved, previously_moved, flag);
+        car_set!(set_add_thump_world_sound, add_thump_world_sound, flag);
+    }
+    for value in [-0.0, f64::INFINITY, f64::NEG_INFINITY, 1.0 / 3.0, f64::NAN] {
+        element.set_x(value);
+        element.set_y(value);
+        element.set_width_only(value);
+        element.set_height_only(value);
+        element.set_scroll_height(value);
+        element.set_max_draw_height(value);
+        for (setter, getter, expected) in [
+            ("set_x", "get_x", ui_alias.get_x()),
+            ("set_y", "get_y", ui_alias.get_y()),
+            ("set_width_only", "get_width", ui_alias.get_width()),
+            ("set_height_only", "get_height", ui_alias.get_height()),
+            (
+                "set_scroll_height",
+                "get_scroll_height",
+                ui_alias.get_scroll_height(),
+            ),
+            (
+                "set_max_draw_height",
+                "get_max_draw_height",
+                ui_alias.get_max_draw_height(),
+            ),
+        ] {
+            writeln!(
+                ui_tests,
+                "    element__UIElement_{setter}(mut u, f64.from_bits({}u64))",
+                value.to_bits()
+            )
+            .unwrap();
+            writeln!(
+                ui_tests,
+                "    assert element__UIElement_{getter}(u).to_bits() == {}u64",
+                expected.to_bits()
+            )
+            .unwrap();
+        }
+    }
+    element.clear_max_draw_height();
+    element.back_most();
+    ui_tests.push_str("    element__UIElement_clear_max_draw_height(mut u)\n    element__UIElement_back_most(mut u)\n");
+    writeln!(
+        ui_tests,
+        "    assert element__UIElement_get_max_draw_height(u).to_bits() == {}u64",
+        ui_alias.get_max_draw_height().to_bits()
+    )
+    .unwrap();
+    writeln!(
+        ui_tests,
+        "    assert element__UIElement_is_back_most(u) == {}",
+        ui_alias.is_back_most()
+    )
+    .unwrap();
+    for bits in [0x80000000, 0x7fc01234, 0x3fa00000, 1] {
+        let value = f32::from_bits(bits);
+        car.set_regulator_speed(value);
+        car.set_current_steering(value);
+        car.set_speed_kmh(value);
+        for (setter, field, expected) in [
+            (
+                "set_regulator_speed",
+                "regulator_speed",
+                car_alias.regulator_speed(),
+            ),
+            (
+                "set_current_steering",
+                "current_steering",
+                car_alias.current_steering(),
+            ),
+            ("set_speed_kmh", "jni_speed", car_alias.st().jni_speed),
+        ] {
+            writeln!(
+                vehicle_tests,
+                "    vehicle__BaseVehicle_{setter}(mut v, f32.from_bits({bits}u32))"
+            )
+            .unwrap();
+            writeln!(vehicle_tests, "    assert match v.st {{ .Some(s) => s.{field}.to_bits() == {}u32, .None => false }}", expected.to_bits()).unwrap();
+        }
+    }
+    car.update_damage_overlay_later();
+    vehicle_tests.push_str("    vehicle__BaseVehicle_update_damage_overlay_later(mut v)\n");
+    writeln!(
+        vehicle_tests,
+        "    assert match v.st {{ .Some(s) => s.do_damage_overlay == {}, .None => false }}",
+        car_alias.st().do_damage_overlay
+    )
+    .unwrap();
+    writeln!(
+        vehicle_tests,
+        "    assert vehicle__BaseVehicle_key_id(v) == {}",
+        car.key_id()
+    )
+    .unwrap();
+    ui_tests.push_str("}\n");
+    vehicle_tests.push_str("}\n");
+    (ui_tests, vehicle_tests)
+}
+
 fn vehicle_bounds() -> String {
     use pz_pathfind::VehiclePoly;
 
@@ -1025,6 +1279,13 @@ fn main() -> std::io::Result<()> {
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    std::fs::write(output.join("any_test.blood"), any_views())?;
+    let (ui, vehicles) = cell_setters(
+        &std::fs::read_to_string(output.join("pz_ui/mod.blood"))?,
+        &std::fs::read_to_string(output.join("pz_vehicles/mod.blood"))?,
+    );
+    std::fs::write(output.join("ui_setters_test.blood"), ui)?;
+    std::fs::write(output.join("vehicle_setters_test.blood"), vehicles)?;
     std::fs::write(output.join("pool_test.blood"), pool_reads())?;
     std::fs::write(output.join("rigid_test.blood"), rigid_body())?;
     let (vm, api) = runtime_errors();

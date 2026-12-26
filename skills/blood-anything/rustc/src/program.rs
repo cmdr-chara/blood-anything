@@ -75,6 +75,8 @@ pub struct Function<'tcx> {
     // when other variants have opaque owners. This is an output-only ABI.
     pub output_constructor: Option<hir::HirId>,
     pub erased_borrows: bool,
+    pub cell_setter: Option<crate::types::views::CellSetter<'tcx>>,
+    pub any_type_id: Option<u128>,
     pub params: Vec<(String, String)>,
     pub owned: BTreeSet<usize>,
     pub copied_callback: Option<DefId>,
@@ -1317,7 +1319,7 @@ fn unused_borrow<'tcx>(
     ty: Ty<'tcx>,
 ) -> bool {
     use hir::intravisit::{self, Visitor};
-    if !matches!(ty.kind(), ty::Ref(_, inner, _) if inner.is_adt()) {
+    if !matches!(ty.kind(), ty::Ref(_, inner, _) if inner.is_adt() || inner.is_trait()) {
         return false;
     }
     let binding = match pat.kind {
@@ -1701,6 +1703,62 @@ fn loan_projection<'tcx>(
     })
 }
 
+// The host owns a concrete object and lends a handle to Blood. Erasing
+// &T to &dyn Any changes only the type metadata, never the data pointer.
+// Dynamic upcasts, redirects, adjusted receivers and arbitrary expressions
+// need more than this single borrowed handle.
+fn any_identity<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    id: DefId,
+    sig: ty::FnSig<'tcx>,
+    body: &'tcx hir::Body<'tcx>,
+) -> Option<u128> {
+    use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind, PointerCoercion};
+    let ty::Ref(_, erased, hir::Mutability::Not) = *sig.output().kind() else {
+        return None;
+    };
+    if !erased.is_trait()
+        || !tcx.is_diagnostic_item(
+            rustc_span::Symbol::intern("Any"),
+            crate::types::dynamic(erased)?,
+        )
+        || tcx.generics_of(id).count() != 0
+    {
+        return None;
+    }
+    let [input] = sig.inputs() else { return None };
+    let ty::Ref(_, actual, hir::Mutability::Not) = *input.kind() else {
+        return None;
+    };
+    let [param] = body.params else { return None };
+    let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = param.pat.kind else {
+        return None;
+    };
+    let hir::ExprKind::Block(block, None) = body.value.kind else {
+        return None;
+    };
+    let tail = block.expr?;
+    let hir::ExprKind::Path(hir::QPath::Resolved(_, path)) = tail.kind else {
+        return None;
+    };
+    let check = tcx.typeck_body(body.id());
+    if !block.stmts.is_empty()
+        || path.res != Res::Local(binding)
+        || !actual.is_adt()
+        || !check.expr_adjustments(tail).iter().all(|adj| {
+            matches!(
+                adj.kind,
+                Adjust::Deref(DerefAdjustKind::Builtin)
+                    | Adjust::Borrow(_)
+                    | Adjust::Pointer(PointerCoercion::Unsize)
+            )
+        })
+    {
+        return None;
+    }
+    Some(tcx.type_id_hash(actual).as_u128())
+}
+
 impl<'tcx> Function<'tcx> {
     fn supports_operation(&self, operation: &Operation) -> bool {
         let forwards_error = self.effects.fails.len() == 1
@@ -1716,6 +1774,9 @@ impl<'tcx> Function<'tcx> {
             self.error.is_none() && self.effects.fails.is_empty()
         };
         self.todo.is_none()
+            && !self.erased_borrows
+            && self.cell_setter.is_none()
+            && self.any_type_id.is_none()
             && self.effects.needs.is_empty()
             && self.params.len() == operation.arg_count
             && error_matches
@@ -1749,6 +1810,19 @@ impl<'tcx> Function<'tcx> {
         types.projections.borrow_mut().clear();
         types.projection_types.borrow_mut().clear();
         types.nested_constants.borrow_mut().clear();
+        if let Some(tag) = any_identity(tcx, id, sig, body) {
+            let mut declarations = types.witness_declarations.borrow_mut();
+            declarations
+                .entry("BaObjectRef".into())
+                .or_insert_with(|| "pub struct BaObjectRef { token: u64 }".into());
+            declarations.entry("BaAnyRef".into()).or_insert_with(|| {
+                "pub struct BaAnyRef { object: view BaObjectRef, tag: (u64, u64) }".into()
+            });
+            self.any_type_id = Some(tag);
+            self.params.push(("this".into(), "BaObjectRef".into()));
+            self.output = "BaAnyRef".into();
+            return Ok(());
+        }
         let needed_traits = &uses.direct;
         let generics = tcx.generics_of(id);
         self.repeated_bound =
@@ -2107,6 +2181,15 @@ impl<'tcx> Function<'tcx> {
             } else {
                 name
             };
+            if index == 0
+                && sig.output().is_unit()
+                && let Some((mapped, setter)) = types.cell_setter(body)
+            {
+                self.params.push((name, mapped));
+                self.effects.mutable.insert(index);
+                self.cell_setter = Some(setter);
+                continue;
+            }
             if display_fmt && index == 1 {
                 self.fmt_param = Some(index);
                 let receiver = sig.inputs()[0].peel_refs();
@@ -2834,7 +2917,9 @@ impl<'tcx> Function<'tcx> {
         if self.output != "()" {
             head.push_str(&format!(" -> {}", self.output));
         }
-        if let Some(LoanProjection {
+        if self.any_type_id.is_some() {
+            head.push_str(" from { this }");
+        } else if let Some(LoanProjection {
             kind: LoanProjectionKind::Indexed(_),
             input,
             ..
@@ -3249,6 +3334,34 @@ impl<'tcx> Program<'tcx> {
             Err(REPEATED_BOUND.into())
         } else if self.functions[&key].display_fmt {
             lower.fmt_root(body.value)
+        } else if let Some(tag) = self.functions[&key].any_type_id {
+            Ok(format!(
+                "{{\n    BaAnyRef {{ object: this, tag: ({}u64, {}u64) }}\n}}",
+                tag as u64,
+                tag >> 64
+            ))
+        } else if let Some(setter) = &self.functions[&key].cell_setter {
+            let params = &self.functions[&key].params;
+            let owner = &params[0].0;
+            let cell = &setter.cell;
+            let field = &setter.field;
+            let mut used = params.iter().map(|p| p.0.clone()).collect();
+            let state = unique_name("baState".into(), &mut used);
+            let value = unique_name("baValue".into(), &mut used);
+            lower.expr(setter.rhs).map(|rhs| {
+                format!(
+                    "{{
+    let {value} = {rhs}
+    match move {owner}.{cell} {{
+        .Some({state}) => {{
+            {state}.{field} = {value}
+            {owner}.{cell} = .Some(move {state})
+        }},
+        .None => {{ assert false }},
+    }}
+}}"
+                )
+            })
         } else if let Some(read) = self.types.rc_collection(body) {
             let function = &self.functions[&key];
             read.render(&function.params[0].0, function.error.as_deref())

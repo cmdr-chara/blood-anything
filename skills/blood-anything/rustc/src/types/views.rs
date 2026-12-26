@@ -24,13 +24,19 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub const RC_IDENTITY: &str = "BaOpaqueRcIdentity";
 
+pub struct CellSetter<'tcx> {
+    pub cell: String,
+    pub field: String,
+    pub rhs: &'tcx hir::Expr<'tcx>,
+}
+
 pub struct View {
     pub(super) name: String,
     pub(super) declaration: String,
     params: Vec<usize>,
     // A nested view is still partial. Only a complete field ends the check.
     fields: HashMap<Symbol, Option<DefId>>,
-    // Available only to a checked Copy read. Never expose the RefCell
+    // Available only to checked field reads and writes. Never expose the RefCell
     // itself as a projected place or pass a guard across a call boundary.
     cells: HashMap<Symbol, DefId>,
     summaries: HashSet<Symbol>,
@@ -482,6 +488,90 @@ impl<'tcx> Types<'tcx> {
         if !self.is_copy(field_ty) || field_ty.walk().any(|arg| arg.as_region().is_some()) {
             return None;
         }
+        let (receiver, cell) = self.cell_guard(body, binding, guard, field.name, "borrow")?;
+        Some((read.hir_id, receiver, Some(cell)))
+    }
+
+    // At a host entry point the caller passes Some(state) iff try_borrow_mut
+    // succeeds and writes back the projected fields before releasing the guard.
+    // Require a pure scalar argument, so acquiring the guard cannot reorder
+    // effects with either argument evaluation or destruction of the old value.
+    pub fn cell_setter(&self, body: &'tcx hir::Body<'tcx>) -> Option<(String, CellSetter<'tcx>)> {
+        let [owner, inputs @ ..] = body.params else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = owner.pat.kind else {
+            return None;
+        };
+        let E::Block(block, _) = body.value.kind else {
+            return None;
+        };
+        let assignment = match (block.stmts, block.expr) {
+            ([], Some(expr)) => expr,
+            ([stmt], None) => match stmt.kind {
+                hir::StmtKind::Semi(expr) => expr,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        let E::Assign(place, rhs, _) = assignment.kind else {
+            return None;
+        };
+        let E::Field(guard, field) = place.kind else {
+            return None;
+        };
+        let check = self.tcx.typeck_body(body.id());
+        if check.expr_ty(place) != check.expr_ty(rhs) {
+            return None;
+        }
+        let mut source = rhs;
+        loop {
+            let ty = check.expr_ty(source);
+            if !(ty.is_numeric() || ty.is_bool() || ty.is_char())
+                || !check.expr_adjustments(source).is_empty()
+            {
+                return None;
+            }
+            match source.kind {
+                E::Cast(inner, _) => source = inner,
+                E::Unary(hir::UnOp::Neg, literal) if matches!(literal.kind, E::Lit(_)) => {
+                    source = literal;
+                }
+                E::Lit(lit)
+                    if inputs.is_empty() && rc_cell::snapshot_literal(self.tcx, ty, lit.node) =>
+                {
+                    break;
+                }
+                E::Path(_)
+                    if matches!(inputs, [param]
+                    if matches!(param.pat.kind, PatKind::Binding(hir::BindingMode::NONE, id, _, None)
+                        if local_path(source, id))) =>
+                {
+                    break;
+                }
+                _ => return None,
+            }
+        }
+        let (receiver, cell) = self.cell_guard(body, binding, guard, field.name, "borrow_mut")?;
+        let target = check.expr_ty(receiver).peel_refs();
+        let mapped = self.view_type(target.ty_adt_def()?.did(), target).ok()?;
+        let setter = CellSetter {
+            cell: ident(cell),
+            field: ident(field),
+            rhs,
+        };
+        Some((mapped, setter))
+    }
+
+    fn cell_guard(
+        &self,
+        body: &'tcx hir::Body<'tcx>,
+        binding: hir::HirId,
+        guard: &'tcx hir::Expr<'tcx>,
+        field: Symbol,
+        operation: &str,
+    ) -> Option<(&'tcx hir::Expr<'tcx>, Symbol)> {
+        let check = self.tcx.typeck_body(body.id());
         let E::MethodCall(_, receiver, [], _) = guard.kind else {
             return None;
         };
@@ -513,7 +603,7 @@ impl<'tcx> Types<'tcx> {
         };
         let inner = *view.cells.get(&cell.name)?;
         let borrow_id = types.type_dependent_def_id(borrow.hir_id)?;
-        if method.ident.name.as_str() != "borrow"
+        if method.ident.name.as_str() != operation
             || !local_path(base, this)
             || self.tcx.trait_of_assoc(borrow_id).is_some()
             || !self.tcx.is_diagnostic_item(
@@ -527,11 +617,11 @@ impl<'tcx> Types<'tcx> {
                 .ty_adt_def()?
                 .did()
                 != inner
-            || self.views.get(&inner)?.fields.get(&field.name) != Some(&None)
+            || self.views.get(&inner)?.fields.get(&field) != Some(&None)
         {
             return None;
         }
-        Some((read.hir_id, receiver, Some(cell.name)))
+        Some((receiver, cell.name))
     }
 
     fn rc_target(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {

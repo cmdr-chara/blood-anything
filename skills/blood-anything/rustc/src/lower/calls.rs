@@ -734,7 +734,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: ty::GenericArgsRef<'tcx>,
     ) -> Result<Key<'tcx>, String> {
         if target.is_local()
-            && let Some(view) = crate::types::array_as_ref(self.tcx, target, args)
+            && let Some(view) = crate::types::shared_as_ref_view(self.tcx, target, args)
         {
             self.check_ordering(target, view)?;
             return Ok(Key {
@@ -1615,6 +1615,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         if function.output_constructor.is_some() {
             return Err("output-only enum variant".into());
         }
+        if function.any_type_id.is_some() {
+            return Err("Any projection requires a borrowed host handle".into());
+        }
+        if function.cell_setter.is_some() {
+            return Err("RefCell setter requires an exclusive host borrow".into());
+        }
         if function.erased_borrows {
             return Err("unrepresented borrowed call argument".into());
         }
@@ -1838,6 +1844,38 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let streams = (!function.streams.is_empty() || !function.readers.is_empty())
             .then(|| self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder());
+        // shared_as_ref_view rewrites a helper to the transparent target
+        // view. Cow is the one supported implementor whose representation is
+        // not already that view, so passing it across the rewritten boundary
+        // performs exactly the read that Cow::as_ref performs in Rust.
+        let cow_as_ref_read = key
+            .args
+            .filter(|key_args| {
+                instantiation.is_some_and(|instantiation| {
+                    crate::types::shared_as_ref_view(self.tcx, key.id, instantiation)
+                        .is_some_and(|view| view == *key_args)
+                })
+            })
+            .and_then(|key_args| {
+                let original = instantiation?.types().next()?;
+                let view = key_args.types().next()?.peel_refs();
+                let mut source = original;
+                while let ty::Ref(_, inner, hir::Mutability::Not) = source.kind() {
+                    source = *inner;
+                }
+                if view.is_str() && crate::types::cow_str(self.tcx, source) {
+                    Some("baCowStrRead")
+                } else if matches!(
+                    view.kind(),
+                    ty::Slice(element)
+                        if matches!(element.kind(), ty::Uint(ty::UintTy::U8))
+                ) && crate::types::cow_byte_slice(self.tcx, source)
+                {
+                    Some("baCowBytesRead")
+                } else {
+                    None
+                }
+            });
         let mut setup = Vec::new();
         let mut values = Vec::new();
         let mut read_name = None;
@@ -1931,6 +1969,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 self.direct_value(arg)?
             };
+            if index == 0 && let Some(read) = cow_as_ref_read {
+                value = format!("{read}(({value}).clone())");
+            }
             let actual = self.check.expr_ty(arg);
             let expected = self.check.expr_ty_adjusted(arg);
             if let Some(tr) = dynamic(expected)
