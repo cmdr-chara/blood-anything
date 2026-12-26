@@ -2268,6 +2268,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        if let [receiver, index] = args
+            && let Some(code) = self.vec_index_edit(e, id, receiver, index)?
+        {
+            return Ok(code);
+        }
         if let Some(code) = self.iterator_identity_constructor(e, id, args)? {
             return Ok(code);
         }
@@ -3902,6 +3907,64 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!("assert {radix_local} >= 2 && {radix_local} <= 36"),
             inner,
         ])))
+    }
+
+    // Share the receiver and index evaluation between method syntax and
+    // Vec::method(&mut place, index). Only owned rvalues can use a temporary.
+    fn vec_index_edit(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        id: DefId,
+        receiver: &'tcx Expr<'tcx>,
+        index: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        if tcx.item_name(id).as_str() != "swap_remove"
+            || id.is_local()
+            || tcx.crate_name(id.krate).as_str() != "alloc"
+            || tcx.trait_of_assoc(id).is_some()
+        {
+            return Ok(None);
+        }
+        let receiver = receiver.peel_borrows();
+        let ty = self.check.expr_ty(receiver);
+        if !ty
+            .peel_refs()
+            .ty_adt_def()
+            .is_some_and(|d| tcx.is_diagnostic_item(sym::Vec, d.did()))
+        {
+            return Ok(None);
+        }
+        let n = e.hir_id.local_id.as_u32();
+        let mut lines = Vec::new();
+        let place = if !ty.is_ref()
+            && matches!(
+                receiver.kind,
+                E::Call(..) | E::MethodCall(..) | E::Block(..)
+            ) {
+            let tmp = self.unique_local(format!("baVec{n}"));
+            lines.push(format!(
+                "let {tmp}: {} = {}",
+                self.ty(ty)?,
+                self.expr(receiver)?
+            ));
+            tmp
+        } else {
+            self.exclusive_place(receiver, &mut lines)?
+                .ok_or("vector edit receiver")?
+        };
+        let at = self.unique_local(format!("baAt{n}"));
+        lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+        // Swap with the last element, then move out the old value. Check
+        // first so an empty vector cannot underflow when computing the end.
+        let len = self.unique_local(format!("baLen{n}"));
+        lines.push(format!("let {len}: u64 = {place}.len()"));
+        lines.push(format!("assert {at} < {len}"));
+        lines.push(format!("{place}.swap({at}, {len} - 1)"));
+        lines.push(format!(
+            "match (try {place}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
+        ));
+        Ok(Some(block(&lines)))
     }
 
     fn owned_vector_element(&self, element: Ty<'tcx>) -> bool {
@@ -8233,39 +8296,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push("()".into());
             return Ok(block(&lines));
         }
-        // Vec::swap_remove(i) moves the last element into position i and
-        // returns the original element: a swap with the end followed by pop,
-        // which moves values only and needs no copy at any element type. Rust
-        // panics when the index is out of bounds; Blood's swap traps the same
-        // way, and the bounds check keeps the pop unreachable-error branch
-        // dead.
-        if name == "swap_remove"
-            && let [index] = args
-            && !id.is_local()
-            && tcx.crate_name(id.krate).as_str() == "alloc"
-            && tcx.trait_of_assoc(id).is_none()
-            && self
-                .check
-                .expr_ty(receiver)
-                .peel_refs()
-                .ty_adt_def()
-                .is_some_and(|d| tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did()))
+        if let [index] = args
+            && let Some(code) = self.vec_index_edit(e, id, receiver, index)?
         {
-            let mut lines = Vec::new();
-            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
-                return Err("swap_remove of a non-place".into());
-            };
-            let n = e.hir_id.local_id.as_u32();
-            let len = self.unique_local(format!("baLen{n}"));
-            let at = self.unique_local(format!("baAt{n}"));
-            lines.push(format!("let {len}: u64 = {place}.len()"));
-            lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
-            lines.push(format!("if !({at} < {len}) {{ assert false }}"));
-            lines.push(format!("{place}.swap({at}, {len} - 1)"));
-            lines.push(format!(
-                "match (try {place}.pop()) {{ .Ok(v) => v, .Err(_) => {{ assert false }} }}"
-            ));
-            return Ok(block(&lines));
+            return Ok(code);
         }
         if name == "sort_by_key"
             && let [callback] = args

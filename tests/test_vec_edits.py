@@ -70,6 +70,9 @@ test "insert past length" {
     insert_at(mut row, 3)
 }
 """)
+        self.check_bounds(port)
+
+    def check_bounds(self, port):
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0)
@@ -159,6 +162,38 @@ pub fn collected(n: u32) -> u32 {
     (q.items.len() as u32).wrapping_mul(10).wrapping_add(out[1])
 }
 """, "grouped", "append_rows", "collected")
+
+    def test_swap_remove(self):
+        port, _ = self.translate("""
+pub struct Bag { pub items: Vec<String> }
+pub fn take_at<T>(list: &mut Vec<T>, k: usize) -> T { Vec::swap_remove(list, k) }
+pub fn swapped(seed: u32) -> u32 {
+    let mut bags = vec![Bag { items: vec!["ab".to_string(), "c".to_string(), "def".to_string()] }];
+    let mut order = 0u32;
+    let mut removed = Vec::swap_remove(&mut bags[{ order += 1; 0 }].items,
+        { order *= 2; (seed % 3) as usize });
+    removed.push('!');
+    let next = take_at(&mut bags[0].items, 0);
+    let last = vec![removed, next].swap_remove({ order += 3; (seed % 2) as usize });
+    order * 100 + last.len() as u32 * 10 + bags[0].items[0].len() as u32
+}
+""", "swapped")
+        (port / "swap.blood").write_text("""namespace baport
+test "move last into hole" {
+    let v: Vec<str> = ["red", "green", "blue"]
+    let old = take_at<str>(mut v, 0)
+    assert old == "red" && v.len() == 2 && v[0] == "blue"
+}
+test "empty" {
+    let v: Vec<str> = []
+    let ignored = take_at<str>(mut v, 0)
+}
+test "at length" {
+    let v: Vec<str> = ["red"]
+    let ignored = take_at<str>(mut v, 1)
+}
+""")
+        self.check_bounds(port)
 
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
