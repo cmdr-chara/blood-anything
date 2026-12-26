@@ -396,6 +396,15 @@ const STRIP_SUFFIX_CHARS: &str = "fn baStripSuffixChars(s: str, set: [u32]) -> O
     if baCharIn(set, std.text.scalar_at(s, at)) { .Some((s[0..at]).clone()) } else { .None }
 }";
 
+const FIND_CHARS: &str = "fn baFindChars(s: str, set: [u32]) -> Option<u64> {
+    let at: u64 = 0
+    for c in s.chars() {
+        if baCharIn(set, c) { return .Some(at) }
+        at += baCharWidth(c)
+    }
+    .None
+}";
+
 const RFIND_CHARS: &str = "fn baRfindChars(s: str, set: [u32]) -> Option<u64> {
     let at = s.len()
     while at > 0 {
@@ -613,6 +622,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baStripPrefix" => &[STRIP_PREFIX],
         "baStripSuffix" => &[STRIP_SUFFIX],
         "baStripSuffixChars" => &[CHAR_IN, STRIP_SUFFIX_CHARS],
+        "baFindChars" => &[CHAR_IN, CHAR_WIDTH, FIND_CHARS],
         "baRfindChars" => &[CHAR_IN, RFIND_CHARS],
         "baCharWidth" => &[CHAR_WIDTH],
         "baCharFromU32" => &[CHAR_FROM_U32],

@@ -7525,22 +7525,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let inherent =
             text && tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
-        // str::contains with a string pattern: blood carries the same
-        // substring test. Char and closure patterns stay out.
-        if inherent
-            && name == "contains"
-            && let [pat] = args
-        {
-            let pat_ty = self.check.expr_ty(pat).peel_refs();
-            let pattern = if pat_ty.is_str() {
-                self.expr(pat)?
-            } else if pat_ty.is_char() {
-                format!("std.text.from_scalar({})", self.expr(pat)?)
-            } else {
-                return Err("contains pattern".into());
-            };
-            return Ok(format!("({}).contains({})", self.expr(receiver)?, pattern));
-        }
         // str::starts_with/ends_with with a string or char pattern: blood
         // carries the same prefix/suffix test over byte indices, exact for
         // chars because their UTF-8 encoding cannot straddle a boundary.
@@ -7614,26 +7598,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             lines.push(out);
             return Ok(block(&lines));
-        }
-        // str::find returns the byte index as an Option; blood's find is a
-        // fail-channel substring search over byte offsets, exact for both.
-        if inherent
-            && name == "find"
-            && let [pat] = args
-        {
-            let pat_ty = self.check.expr_ty(pat).peel_refs();
-            let pattern = if pat_ty.is_str() {
-                self.expr(pat)?
-            } else if pat_ty.is_char() {
-                format!("std.text.from_scalar({})", self.expr(pat)?)
-            } else {
-                return Err("find pattern".into());
-            };
-            return Ok(format!(
-                "(try ({}).find({})).ok()",
-                self.expr(receiver)?,
-                pattern
-            ));
         }
         if let Some(value) = self.ascii_sequence(id, receiver, args)? {
             return Ok(value);
