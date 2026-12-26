@@ -13,6 +13,12 @@ pub fn remove(v: &mut Vec<u32>, id: u32) {
     v.retain(|&x| x != id);
 }
 
+#[derive(PartialEq)]
+pub enum Entry { Data(u32), Marker(u32) }
+pub fn exclude(v: &mut Vec<Entry>, id: u32) {
+    v.retain(|x| *x != Entry::Data(id));
+}
+
 pub struct Row { pub slot: u32, pub weights: Vec<u32> }
 pub struct Table { pub rows: Vec<Row> }
 pub fn prune(t: &mut Table, limit: u32) {
@@ -48,6 +54,15 @@ pub fn probe(a: u32, b: u32, c: u32) -> u32 {
 """
 
 BEHAVIOR = """namespace baport
+
+test "retain compares both variant and payload" {
+    let v: Vec<Entry> = [Entry.Data { field0: 2 }, Entry.Marker { field0: 2 },
+                         Entry.Data { field0: 1 }, Entry.Data { field0: 2 }]
+    exclude(mut v, 2)
+    assert v.len() == 2
+    assert (match v[0] { .Marker { field0: n } => n == 2, _ => false })
+    assert (match v[1] { .Data { field0: n } => n == 1, _ => false })
+}
 
 test "visit each original item once and preserve survivor order" {
     let v: Vec<u32> = [3, 4, 1, 4, 2, 7]
@@ -95,6 +110,23 @@ test "move owned rows into holes in a vector field" {
 """
 
 NEGATIVE = """
+pub enum Custom { Item(u32) }
+impl PartialEq for Custom {
+    fn eq(&self, _: &Self) -> bool { panic!() }
+}
+pub fn manual(v: &mut Vec<Custom>) {
+    v.retain(|x| *x != Custom::Item(1));
+}
+#[derive(PartialEq)]
+pub enum Nested { Item(Custom), Empty }
+pub fn nested(v: &mut Vec<Nested>) {
+    v.retain(|x| *x == Nested::Empty);
+}
+#[derive(PartialEq)]
+pub enum Data { Item(u32) }
+pub fn constructor(v: &mut Vec<Data>, n: u32) {
+    v.retain(|x| *x == Data::Item(n + 1));
+}
 pub fn panics(v: &mut Vec<u32>) {
     v.retain(|&x| { assert!(x != 3); x != 0 });
 }
@@ -148,7 +180,7 @@ class VecRetainTest(unittest.TestCase):
     def test_unsupported_predicates_and_receivers(self):
         _, report = self.translate(NEGATIVE)
         todos = {f["rust"]: f["todo"] for f in report["functions"]}
-        for name in ("panics", "fails", "divides", "lookup", "overflow"):
+        for name in ("panics", "fails", "divides", "lookup", "overflow", "manual", "nested", "constructor"):
             self.assertEqual(todos[name], "Vec::retain predicate")
         self.assertEqual(todos["alias"], "Vec::retain capture")
         self.assertEqual(todos["views"], "Vec::retain element")
