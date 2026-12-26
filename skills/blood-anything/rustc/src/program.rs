@@ -1,4 +1,4 @@
-use crate::lower::{Lower, Operation};
+use crate::lower::{Lower, Operation, method_type_fixed_or_closure};
 use crate::types::{
     Code, Types, associated_types, encodes_trait_type_parameters, ident, projection_copy,
     projection_name, projection_owner_name, result_parts, trait_name, type_param_name, wide_int,
@@ -3548,6 +3548,17 @@ fn regex_lite_word_present(text: &str, word: &str) -> bool {
     false
 }
 
+#[derive(Clone, PartialEq)]
+pub struct StdRangeIteratorImpl<'tcx> {
+    pub owner: DefId,
+    pub ty: Ty<'tcx>,
+    pub implementor: String,
+    pub item: String,
+    pub fold_safe: bool,
+    pub sum_safe: bool,
+    pub extrema_exact: bool,
+}
+
 pub struct Program<'tcx> {
     pub types: Types<'tcx>,
     pub functions: HashMap<Key<'tcx>, Function<'tcx>>,
@@ -3563,9 +3574,8 @@ pub struct Program<'tcx> {
     pub std_to_string_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String)>>,
     // Concrete integer Range implementors whose Iterator cursor is the exact
-    // half-open tuple representation: (trait, self type, implementor, item, default reductions safe).
-    pub std_range_iterator_impls:
-        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, Ty<'tcx>, String, String, bool)>>,
+    // half-open tuple representation.
+    pub std_range_iterator_impls: std::cell::RefCell<Vec<StdRangeIteratorImpl<'tcx>>>,
     // Dependency-crate impls required by concrete instantiations:
     // (trait, impl block, self type).
     pub cross_impls:
@@ -3822,26 +3832,37 @@ impl<'tcx> Program<'tcx> {
     fn range_iterator_operation_supported(
         tcx: TyCtxt<'tcx>,
         operation: &Operation<'tcx>,
-        item: &str,
-        reductions_safe: bool,
+        range: &StdRangeIteratorImpl<'tcx>,
     ) -> bool {
-        operation.name == "next"
-            || (reductions_safe
-                && tcx.item_name(operation.method).as_str() == "sum"
-                && operation.result == item)
+        if operation.name == "next" {
+            return true;
+        }
+        match tcx.item_name(operation.method).as_str() {
+            "sum" => range.sum_safe && operation.result == range.item,
+            "fold" => {
+                range.fold_safe
+                    && operation.arg_count == 3
+                    && operation
+                        .method_types
+                        .iter()
+                        .all(|(_, actual)| method_type_fixed_or_closure(*actual))
+            }
+            "min" | "max" => range.extrema_exact,
+            _ => false,
+        }
     }
 
     fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
         let tcx = self.types.tcx;
         let erased = tcx.erase_and_anonymize_regions(actual);
-        if let Some((item, reductions_safe)) = self
+        if let Some(range) = self
             .std_range_iterator_impls
             .borrow()
             .iter()
-            .find(|(trait_owner, ty, _, _, _)| {
-                *trait_owner == owner && tcx.erase_and_anonymize_regions(*ty) == erased
+            .find(|range| {
+                range.owner == owner && tcx.erase_and_anonymize_regions(range.ty) == erased
             })
-            .map(|(_, _, _, item, reductions_safe)| (item.clone(), *reductions_safe))
+            .cloned()
         {
             let mut seen = HashSet::new();
             for operation in self
@@ -3854,12 +3875,7 @@ impl<'tcx> Program<'tcx> {
                 if !seen.insert((operation.method, operation.name.clone(), operation.projection.map(|(item, _)| item))) {
                     continue;
                 }
-                if !Self::range_iterator_operation_supported(
-                    tcx,
-                    operation,
-                    &item,
-                    reductions_safe,
-                ) {
+                if !Self::range_iterator_operation_supported(tcx, operation, &range) {
                     return false;
                 }
             }
@@ -6322,12 +6338,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 .any(|operation| operation.name == "next")
         {
             let mut seen = std::collections::HashSet::new();
-            for (owner, _, implementor, item, reductions_safe) in
-                program.std_range_iterator_impls.borrow().iter()
-            {
-                if *owner != id || !seen.insert((implementor.clone(), item.clone())) {
+            for range in program.std_range_iterator_impls.borrow().iter() {
+                if range.owner != id
+                    || !seen.insert((range.implementor.clone(), range.item.clone()))
+                {
                     continue;
                 }
+                let item = &range.item;
                 let next = format!(
                     "fn next(mut arg0: Self) -> Option<{item}> {{
         let baRangeNext: {item} = arg0.0
@@ -6345,23 +6362,23 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     if operation.name == "next" {
                         continue;
                     }
-                    if !*reductions_safe
-                        || tcx.item_name(operation.method).as_str() != "sum"
-                        || operation.result != *item
-                    {
-                        supported = false;
-                        break;
-                    }
-                    // Integer Sum::sum is iter.fold(0, |a, b| a + b). The
-                    // registration checked that this Range impl overrides neither
-                    // fold nor try_fold, so a loop over next is the same reduction.
-                    let accumulate = if tcx.sess.overflow_checks() {
-                        "baSumAcc += baRangeNext"
-                    } else {
-                        "baSumAcc = baSumAcc.wrapping_add(baRangeNext)"
-                    };
-                    methods.push(format!(
-                        "{} {{
+                    let method_name = tcx.item_name(operation.method);
+                    let declaration = replace_type_tokens(
+                        &operation.declaration,
+                        &[("Self_Item".into(), item.clone())],
+                    );
+                    let method = match method_name.as_str() {
+                        "sum" if range.sum_safe && operation.result == *item => {
+                            // Integer Sum::sum is iter.fold(0, |a, b| a + b). The
+                            // registration checked that this Range impl overrides neither
+                            // fold nor try_fold, so a loop over next is the same reduction.
+                            let accumulate = if tcx.sess.overflow_checks() {
+                                "baSumAcc += baRangeNext"
+                            } else {
+                                "baSumAcc = baSumAcc.wrapping_add(baRangeNext)"
+                            };
+                            format!(
+                                "{} {{
         let baSumAcc: {item} = 0
         while arg0.0 < arg0.1 {{
             let baRangeNext: {item} = arg0.0
@@ -6370,12 +6387,71 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         }}
         baSumAcc
     }}",
-                        operation.declaration
-                    ));
+                                declaration
+                            )
+                        }
+                        "fold"
+                            if range.fold_safe
+                                && operation.arg_count == 3
+                                && operation
+                                    .method_types
+                                    .iter()
+                                    .all(|(_, actual)| method_type_fixed_or_closure(*actual)) =>
+                        {
+                            // Pinned Range does not override fold or try_fold, so
+                            // Iterator::fold is exactly a left fold over next.
+                            let result = &operation.result;
+                            format!(
+                                "{} {{
+        let baFoldAcc: {result} = arg1
+        while arg0.0 < arg0.1 {{
+            let baRangeNext: {item} = arg0.0
+            arg0.0 += 1
+            baFoldAcc = arg2(move baFoldAcc, move baRangeNext)
+        }}
+        baFoldAcc
+    }}",
+                                declaration
+                            )
+                        }
+                        "min" if range.extrema_exact => {
+                            // The pinned Range override of min is self.next().
+                            format!(
+                                "{} {{
+        if arg0.0 < arg0.1 {{
+            Option<{item}>.Some(arg0.0)
+        }} else {{
+            Option<{item}>.None
+        }}
+    }}",
+                                declaration
+                            )
+                        }
+                        "max" if range.extrema_exact => {
+                            // The pinned Range override of max is self.next_back().
+                            // start < end rules out unsigned/signed underflow here.
+                            format!(
+                                "{} {{
+        if arg0.0 < arg0.1 {{
+            Option<{item}>.Some((arg0.1 - 1))
+        }} else {{
+            Option<{item}>.None
+        }}
+    }}",
+                                declaration
+                            )
+                        }
+                        _ => {
+                            supported = false;
+                            break;
+                        }
+                    };
+                    methods.push(method);
                 }
                 if supported {
                     definitions.push(format!(
-                        "impl {name}<{item}> for {implementor} {{\n    {}\n}}",
+                        "impl {name}<{item}> for {} {{\n    {}\n}}",
+                        range.implementor,
                         methods.join("\n    ")
                     ));
                 }

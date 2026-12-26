@@ -1996,13 +1996,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     continue;
                 };
                 let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
-                if owner.is_local() && !actual.has_non_region_param() {
-                    self.concrete_witnesses.push((owner, actual));
-                }
                 let local = actual
                     .peel_refs()
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
+                if (owner.is_local() || local) && !actual.has_non_region_param() {
+                    self.concrete_witnesses.push((owner, actual));
+                }
                 if self.tcx.lang_items().iterator_trait() == Some(owner)
                     && function.operations.iter().any(|operation| {
                         operation.owner == owner
@@ -7998,22 +7998,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Ok(implementor) = self.program.types.blood(actual) else {
             return Ok(false);
         };
-        let reductions_safe = self.resolve_cross_impl(owner, actual).is_some_and(|imp| {
-            let implemented = self.tcx.impl_item_implementor_ids(imp);
-            let mut items = self.tcx.associated_items(owner).in_definition_order();
-            let next = items
-                .find(|item| item.name().as_str() == "next")
-                .map(|item| item.def_id);
-            let overridden = ["try_fold", "fold", "sum"].iter().any(|name| {
-                self.tcx
-                    .associated_items(owner)
-                    .in_definition_order()
-                    .any(|item| {
-                        item.name().as_str() == *name && implemented.contains_key(&item.def_id)
-                    })
-            });
-            next.is_some_and(|next| implemented.contains_key(&next)) && !overridden
-        });
+        let (fold_safe, sum_safe, extrema_exact) = self
+            .resolve_cross_impl(owner, actual)
+            .map(|imp| {
+                let implemented = self.tcx.impl_item_implementor_ids(imp);
+                let implementor_method = |name: &str| {
+                    self.tcx
+                        .associated_items(owner)
+                        .in_definition_order()
+                        .any(|item| {
+                            item.name().as_str() == name
+                                && implemented.contains_key(&item.def_id)
+                        })
+                };
+                let next = implementor_method("next");
+                let fold_override = implementor_method("fold") || implementor_method("try_fold");
+                let fold_safe = next && !fold_override;
+                let sum_safe = fold_safe && !implementor_method("sum");
+                let minmax_overridden = implementor_method("min") && implementor_method("max");
+                let double_ended_next_back = self
+                    .tcx
+                    .get_diagnostic_item(rustc_span::symbol::Symbol::intern("DoubleEndedIterator"))
+                    .is_some_and(|double_ended| {
+                        self.resolve_cross_impl(double_ended, actual).is_some()
+                    });
+                let extrema_exact = next && double_ended_next_back && minmax_overridden;
+                (fold_safe, sum_safe, extrema_exact)
+            })
+            .unwrap_or((false, false, false));
         if required_operations
             .iter()
             .filter(|operation| operation.owner == owner)
@@ -8021,14 +8033,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if operation.name == "next" {
                     return false;
                 }
-                !(reductions_safe
-                    && self.tcx.item_name(operation.method).as_str() == "sum"
-                    && operation.result == item)
+                match self.tcx.item_name(operation.method).as_str() {
+                    "sum" => !(sum_safe && operation.result == item),
+                    "fold" => {
+                        !(fold_safe
+                            && operation.arg_count == 3
+                            && operation
+                                .method_types
+                                .iter()
+                                .all(|(_, actual)| {
+                                    crate::lower::method_type_fixed_or_closure(*actual)
+                                }))
+                    }
+                    "min" | "max" => !extrema_exact,
+                    _ => true,
+                }
             })
         {
             return Err("range Iterator operation witness".into());
         }
-        let entry = (owner, actual, implementor, item, reductions_safe);
+        let entry = crate::program::StdRangeIteratorImpl {
+            owner,
+            ty: actual,
+            implementor,
+            item,
+            fold_safe,
+            sum_safe,
+            extrema_exact,
+        };
         let mut impls = self.program.std_range_iterator_impls.borrow_mut();
         if !impls.contains(&entry) {
             impls.push(entry);

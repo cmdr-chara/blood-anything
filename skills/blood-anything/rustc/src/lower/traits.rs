@@ -184,6 +184,12 @@ fn numeric_literal(expr: &Expr<'_>) -> bool {
     }
 }
 
+// Method type parameters that are only carried as closure values do not
+// need a concrete witness instantiation: the caller passes their behavior.
+pub fn method_type_fixed_or_closure(ty: Ty<'_>) -> bool {
+    !ty.has_non_region_param() || matches!(ty.kind(), ty::Closure(..))
+}
+
 // A Blood trait cannot declare associated types or generic operations. Pass the
 // associated types as trait parameters and declare only the operations used,
 // with the method arguments fixed by the call site.

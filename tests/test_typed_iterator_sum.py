@@ -197,22 +197,30 @@ test "range sum overflow traps" {
                 self.assertNotEqual(trapped.returncode, 0, trapped.stdout + trapped.stderr)
                 self.assertIn("blood trap:", trapped.stdout + trapped.stderr, trap_test)
 
-    def test_unsupported_range_operation_is_rejected_without_invalid_witness(self):
+    def test_range_min_after_partial_next_matches_rust(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             source = root / "min.rs"
             source.write_text(MIN_SOURCE)
+            oracle = root / "oracle.rs"
+            oracle.write_text(MIN_SOURCE + r'''
+fn main() {
+    assert_eq!(first_range(), Some(2));
+    assert_eq!(min_range(), 5);
+}
+''')
+            binary = root / "oracle-bin"
+            subprocess.run(
+                ["rustc", "+" + TOOLCHAIN, "--edition", "2021", oracle, "-o", binary],
+                check=True,
+            )
+            subprocess.run([binary], check=True)
             port = root / "port"
             subprocess.run([*CLI, source, port], check=True)
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            self.assertIsNone(items["first"]["todo"])
-            self.assertIsNone(items["next_then_min"]["todo"])
-            self.assertEqual(items["first_range"]["todo"], "concrete trait witness")
-            self.assertEqual(items["min_range"]["todo"], "range Iterator operation witness")
-            blood = (port / "port.blood").read_text()
-            self.assertNotIn("first<(u32, u32)>", blood)
-            self.assertNotIn("next_then_min<(u32, u32)>", blood)
+            for name in ("first", "first_range", "next_then_min", "min_range"):
+                self.assertIsNone(items[name]["todo"], items[name]["todo"])
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors"],
                 cwd=port,
@@ -221,6 +229,28 @@ test "range sum overflow traps" {
                 text=True,
             )
             self.assertTrue(json.loads(checked.stdout)["ok"])
+            (port / "behavior.blood").write_text('''namespace baport
+
+test "range min consumes only the remaining state" {
+    assert first_range() == Option<u32>.Some(2)
+    assert min_range() == 5
+    assert first<(u32, u32)>(move (2, 5)) == Option<u32>.Some(2)
+    assert first<(u32, u32)>(move (5, 2)) == Option<u32>.None
+    assert next_then_min<(u32, u32)>(move (2, 5)) == 5
+}
+''')
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            db = root / "native" / "native.db"
+            db.parent.mkdir()
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", str(db)],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1 passed=1", result.stdout + result.stderr)
 
     def test_overflow_checks_off_uses_wrapping_sum(self):
         with tempfile.TemporaryDirectory() as tmp:

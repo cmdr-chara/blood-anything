@@ -30,7 +30,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 pub(crate) use constants::ConstantExpr;
 pub(crate) use num_cast::num_cast_impl;
-pub use traits::Operation;
+pub use traits::{Operation, method_type_fixed_or_closure};
 pub(crate) use traits::copied_callback;
 
 #[derive(Clone, Copy, PartialEq)]
