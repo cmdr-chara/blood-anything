@@ -1883,10 +1883,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             *payload
         };
         let boxed_payload = self.program.types.boxed_value(payload).is_some();
-        if direct_reference && !boxed_payload {
+        let aggregate = payload.ty_adt_def().is_some_and(|def| {
+            self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                || (def.did().is_local() && def.is_struct())
+        }) && self.program.types.cloneable_data(payload);
+        if direct_reference && !boxed_payload && !aggregate {
             return Ok(None);
         }
-        if (!payload.is_primitive() || wide_int(payload)) && !boxed_payload {
+        if (!payload.is_primitive() || wide_int(payload)) && !boxed_payload && !aggregate {
             return Err("non-scalar Option::as_mut payload".into());
         }
         let receiver_option = self.check.expr_ty(receiver).peel_refs();
@@ -1910,6 +1914,39 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(root) = self.place_root(receiver) else {
             return Err("Option::as_mut receiver root".into());
         };
+
+        if aggregate {
+            let owner = match receiver.kind {
+                E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) => place,
+                _ => receiver,
+            };
+            if !self.builtin_projection(owner) {
+                return Err("Option::as_mut receiver place".into());
+            }
+            let mut scan = PayloadUses::new(self, key);
+            intravisit::Visitor::visit_expr(&mut scan, yes);
+            if scan.violation {
+                return Err("unsafe Option::as_mut alias use".into());
+            }
+            let writes = scan.writes;
+            let source =
+                self.unique_local(format!("baSome{}", local.init.hir_id.local_id.as_u32()));
+            let copy = self.local_name(key);
+            for site in writes {
+                self.payload_stores
+                    .insert(site, format!("{place} = .Some(({copy}).clone())"));
+            }
+            self.bindings.insert(key, copy.clone());
+            let yes = self.expr(yes)?;
+            let arm = block(&[format!("let {copy} = ({source}).clone()"), yes]);
+            let none = no
+                .map(|e| self.expr(e))
+                .transpose()?
+                .unwrap_or_else(|| "()".into());
+            return Ok(Some(format!(
+                "match {place} {{ .Some({source}) => {arm}, .None => {none} }}"
+            )));
+        }
 
         let mut scan = OptionAsMutScan {
             check: &self.check,
@@ -4233,17 +4270,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     }
 
     // Avoid erasing user-defined deref or index operations when projecting
-    // a shared binding directly from the original place.
-    fn shared_tuple_place(&self, expr: &'tcx Expr<'tcx>) -> bool {
+    // a binding directly from the original place.
+    fn builtin_projection(&self, expr: &'tcx Expr<'tcx>) -> bool {
         match expr.kind {
             E::Path(_) => self.place_root(expr).is_some(),
             E::Field(base, _) => {
                 self.check.expr_ty_adjusted(base).peel_refs()
                     == self.check.expr_ty(base).peel_refs()
-                    && self.shared_tuple_place(base)
+                    && self.builtin_projection(base)
             }
             E::Index(base, index, _) => {
-                self.builtin_index(base, index) && self.shared_tuple_place(base)
+                self.builtin_index(base, index) && self.builtin_projection(base)
             }
             _ => false,
         }
@@ -4275,7 +4312,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = item.kind else {
                 return Ok(false);
             };
-            if !self.shared_tuple_place(place)
+            if !self.builtin_projection(place)
                 || !self.shared_tuple_element(self.check.expr_ty(place))
             {
                 return Ok(false);
@@ -5602,7 +5639,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 if matches!(inner.kind(), ty::Tuple(..))
                                     && !self.plain_copy_data(*inner)
                                     && let E::AddrOf(hir::BorrowKind::Ref, _, place) = init.kind
-                                    && self.shared_tuple_place(place) =>
+                                    && self.builtin_projection(place) =>
                             {
                                 Some(*inner)
                             }
@@ -8349,7 +8386,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok("assert false".into())
             }
             E::Call(fun, args) => self.with_callee(fun, |lower| lower.call(e, fun, args)),
-            E::MethodCall(_, receiver, args, _) => self.method(e, receiver, args),
+            E::MethodCall(_, receiver, args, _) => {
+                let call = self.method(e, receiver, args)?;
+                if let Some(store) = self.payload_stores.get(&e.hir_id) {
+                    return Ok(block(&[call, store.clone()]));
+                }
+                Ok(call)
+            }
             E::Match(head, arms, MatchSource::ForLoopDesugar) => self.for_loop(head, arms),
             E::Match(head, _, MatchSource::TryDesugar(_)) => {
                 let E::Call(_, [value]) = head.kind else {
@@ -9004,6 +9047,29 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
         let Some((_, hir::Node::Expr(place))) = parents.next() else {
             return false;
         };
+        // Only inherent Vec operations with no escaping alias. The mutators
+        // return unit and cannot fail after changing cloneable elements.
+        if let E::MethodCall(_, receiver, ..) = place.kind
+            && receiver.hir_id == path.hir_id
+            && self
+                .check
+                .expr_ty(path)
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
+            && let Some(method) = self.check.type_dependent_def_id(place.hir_id)
+            && self.tcx.crate_name(method.krate).as_str() == "alloc"
+            && self.tcx.trait_of_assoc(method).is_none()
+        {
+            return match self.tcx.item_name(method).as_str() {
+                "clear" | "push" => {
+                    self.writes.push(place.hir_id);
+                    true
+                }
+                "len" | "is_empty" => true,
+                _ => false,
+            };
+        }
         if !matches!(place.kind, E::Field(..) | E::Unary(UnOp::Deref, _))
             || self.check.expr_ty_adjusted(path).peel_refs() != self.check.expr_ty(path).peel_refs()
             || matches!(
