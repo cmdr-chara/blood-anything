@@ -841,6 +841,49 @@ fn hdr_readers() {
     println!("}}");
 }
 
+
+fn webp_metadata_setters() {
+    use image::codecs::webp::{WebPDecoder, WebPEncoder};
+    use image::{ExtendedColorType, ImageDecoder, ImageEncoder};
+    use std::io::Cursor;
+
+    let icc = vec![1u8, 2, 3];
+    let exif = vec![4u8, 5, 6, 7];
+    let first_xmp = vec![9u8];
+    let xmp = b"<x:xmpmeta/>".to_vec();
+
+    // Prove against the real codec that these setters store replacement
+    // metadata which survives in the encoded container. The Blood assertions
+    // below inspect the same structural encoder state directly.
+    let mut output = Cursor::new(Vec::new());
+    {
+        let mut encoder = WebPEncoder::new_lossless(&mut output);
+        encoder.set_icc_profile(icc.clone()).unwrap();
+        encoder.set_exif_metadata(exif.clone()).unwrap();
+        encoder.set_xmp_metadata(first_xmp.clone()).unwrap();
+        encoder.set_xmp_metadata(xmp.clone()).unwrap();
+        encoder
+            .write_image(&[255, 0, 0, 255], 1, 1, ExtendedColorType::Rgba8)
+            .unwrap();
+    }
+    let data = output.into_inner();
+    let mut decoder = WebPDecoder::new(Cursor::new(&data)).unwrap();
+    assert_eq!(decoder.icc_profile().unwrap(), Some(icc.clone()));
+    assert_eq!(decoder.exif_metadata().unwrap(), Some(exif.clone()));
+    assert_eq!(decoder.xmp_metadata().unwrap(), Some(xmp.clone()));
+
+    println!("test \"webp metadata setters\" {{");
+    println!("    let encoder = WebPEncoder<WitnessTape> {{ inner: Ext_image_webp__WebPEncoder<WitnessTape> {{ writer: WitnessTape {{ data: [], at: 0, calls: 0, fail_at: 4294967295 }}, icc_profile: [], exif_metadata: [], xmp_metadata: [], params: Ext_image_webp__EncoderParams {{ use_predictor_transform: true, use_lossy: false, lossy_quality: 95 }} }} }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_icc_profile<WitnessTape>(mut encoder, {icc:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_exif_metadata<WitnessTape>(mut encoder, {exif:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_xmp_metadata<WitnessTape>(mut encoder, {first_xmp:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert match (try codecs__webp__encoder__WebPEncoder_W__set_xmp_metadata<WitnessTape>(mut encoder, {xmp:?})) {{ .Ok(_) => true, .Err(_) => false }}");
+    println!("    assert encoder.inner.icc_profile == {icc:?}");
+    println!("    assert encoder.inner.exif_metadata == {exif:?}");
+    println!("    assert encoder.inner.xmp_metadata == {xmp:?}");
+    println!("}}\n");
+}
+
 fn png_xmp_metadata() {
     use image::ImageEncoder;
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
@@ -888,6 +931,7 @@ fn png_xmp_metadata() {
 
 pub fn image() {
     println!("{IMAGE}");
+    webp_metadata_setters();
     png_xmp_metadata();
     hdr_readers();
     println!("test \"image chunk swizzles and color conversion\" {{");
