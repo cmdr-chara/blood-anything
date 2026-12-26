@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -385,6 +386,81 @@ fn main() {
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertTrue(json.loads(check.stdout)["ok"])
 
+
+
+    def test_iterator_item_specializations_share_symbolic_next(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "items.rs"
+            source.write_text(r"""
+use std::io;
+pub struct Bytes { left: u8 }
+impl Iterator for Bytes {
+    type Item = Result<u8, io::Error>;
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 { None } else { self.left -= 1; Some(Ok(self.left)) }
+    }
+}
+pub struct Pairs { left: u8 }
+impl Iterator for Pairs {
+    type Item = (String, u64);
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.left == 0 { None } else { self.left -= 1; Some((String::new(), self.left as u64)) }
+    }
+}
+pub fn take_byte<I: Iterator<Item = Result<u8, io::Error>>>(mut iter: I) -> u8 {
+    match iter.next() { Some(Ok(x)) => x, _ => 0 }
+}
+pub fn take_pair<I: Iterator<Item = (String, u64)>>(mut iter: I) -> u64 {
+    match iter.next() { Some((_, x)) => x, _ => 0 }
+}
+pub fn byte_value() -> u8 { take_byte(Bytes { left: 2 }) }
+pub fn pair_value() -> u64 { take_pair(Pairs { left: 2 }) }
+""")
+            oracle = root / "oracle.rs"
+            oracle.write_text(source.read_text() + r"""
+fn main() {
+    assert_eq!(byte_value(), 1);
+    assert_eq!(pair_value(), 1);
+    assert_eq!(take_byte(Bytes { left: 2 }), 1);
+    assert_eq!(take_pair(Pairs { left: 2 }), 1);
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(
+                ["rustc", f"+{TOOLCHAIN}", "--edition", "2024", oracle, "-o", binary],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run([binary], check=True, capture_output=True)
+            port = root / "port"
+            result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            text = (port / "port.blood").read_text()
+            self.assertIn("fn next(mut arg0: Self) -> Option<Self_Item>", text)
+            self.assertIn(
+                "impl BaTrait_std_iter_Iterator<std.Result<u8, BaIoError>> for Bytes",
+                text,
+            )
+            self.assertIn("impl BaTrait_std_iter_Iterator<(str, u64)> for Pairs", text)
+            with (port / "port.blood").open("a") as output:
+                output.write(r"""
+test "distinct iterator item specializations dispatch" {
+    assert byte_value() == 1u8
+    assert pair_value() == 1u64
+    assert take_byte(Bytes { left: 2 }) == 1u8
+    assert take_pair(Pairs { left: 2 }) == 1u64
+}
+""")
+            run = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "store"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("executed=1 passed=1", run.stdout + run.stderr)
 
     def test_projection_operations_hidden_fields_and_clone_witnesses_differentially(self):
         with tempfile.TemporaryDirectory() as temporary:

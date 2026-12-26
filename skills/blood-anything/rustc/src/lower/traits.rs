@@ -3,7 +3,7 @@ use crate::types::{
     encodes_trait_type_parameters, projection_name, projection_owner_name, result_parts,
     trait_includes, trait_name, type_param_name,
 };
-use rustc_middle::ty::TypeVisitableExt;
+use rustc_middle::ty::{TypeFoldable, TypeVisitableExt};
 
 // Recognize a default that copies *self, forwards its arguments to a
 // required method on that copy and returns it. Blood treats a local bound
@@ -354,7 +354,6 @@ fn representable_method_ty<'tcx>(
     }
 }
 
-
 // Resolve the exact try_fold implementation rustc selects for an iterator.
 // std forwards Iterator for &mut I to the pointee for sized iterators, so a
 // reference layer is transparent only when the pointee itself uses the
@@ -402,6 +401,66 @@ pub(super) fn iterator_try_fold_overridden<'tcx>(
         return iterator_try_fold_overridden(tcx, env, owner, *inner);
     }
     true
+}
+
+fn has_owner_projection<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    implementor: Option<Ty<'tcx>>,
+    ty: Ty<'tcx>,
+) -> bool {
+    ty.walk().filter_map(|arg| arg.as_type()).any(|part| {
+        let ty::Alias(_, alias) = part.peel_refs().kind() else {
+            return false;
+        };
+        let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+            return false;
+        };
+        if !trait_includes(tcx, owner, tcx.parent(assoc)) {
+            return false;
+        }
+        let root = alias.args.type_at(0).peel_refs();
+        implementor.is_some_and(|implementor| root == implementor)
+            || matches!(root.kind(), ty::Param(param) if param.name == rustc_span::kw::SelfUpper)
+    })
+}
+
+fn rebind_owner_projection_to_self<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    implementor: Option<Ty<'tcx>>,
+    ty: Ty<'tcx>,
+) -> Ty<'tcx> {
+    let Some(implementor) = implementor else {
+        return ty;
+    };
+    let mut folder = ty::BottomUpFolder {
+        tcx,
+        ty_op: |ty: Ty<'tcx>| {
+            let ty::Alias(_, alias) = ty.kind() else {
+                return ty;
+            };
+            let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+                return ty;
+            };
+            let self_rooted = matches!(
+                alias.args.type_at(0).peel_refs().kind(),
+                ty::Param(param) if param.name == rustc_span::kw::SelfUpper
+            );
+            if !trait_includes(tcx, owner, tcx.parent(assoc))
+                || (!self_rooted && alias.args.type_at(0).peel_refs() != implementor)
+            {
+                return ty;
+            }
+            let args = tcx.mk_args_from_iter(alias.args.iter().enumerate().map(|(index, arg)| {
+                if index == 0 { tcx.types.self_param.into() } else { arg }
+            }));
+            Ty::new_projection_from_args(tcx, ty::IsRigid::No, assoc, args)
+        },
+        lt_op: |region| region,
+        ct_op: |constant| constant,
+    };
+    ty.fold_with(&mut folder)
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
@@ -529,7 +588,43 @@ impl<'tcx> Lower<'_, 'tcx> {
     // rebind every projection token to the witness declaration scope. Type
     // parameters not represented by such a projection remain method-generic
     // and therefore cannot appear in a Blood trait operation.
-    fn projected_operation_type(&self, owner: DefId, ty: Ty<'tcx>) -> Code {
+    fn projected_operation_type(
+        &self,
+        owner: DefId,
+        implementor: Option<Ty<'tcx>>,
+        ty: Ty<'tcx>,
+        symbolic_associations: bool,
+    ) -> Code {
+        let rebound = if symbolic_associations {
+            rebind_owner_projection_to_self(self.tcx, owner, implementor, ty)
+        } else {
+            ty
+        };
+        let has_self_projection = rebound
+            .walk()
+            .filter_map(|arg| arg.as_type())
+            .any(|part| {
+                let ty::Alias(_, alias) = part.peel_refs().kind() else {
+                    return false;
+                };
+                let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
+                    return false;
+                };
+                trait_includes(self.tcx, owner, self.tcx.parent(assoc))
+                    && matches!(
+                        alias.args.type_at(0).peel_refs().kind(),
+                        ty::Param(param) if param.name == rustc_span::kw::SelfUpper
+                    )
+            });
+        if symbolic_associations
+            && has_self_projection
+            && let Ok(mapped) = self
+                .program
+                .types
+                .in_trait(owner, |types| types.signature_type(rebound))
+        {
+            return Ok(mapped);
+        }
         let mut replacements = Vec::new();
         if !self.projection_operands(owner, ty, &mut replacements) || replacements.is_empty() {
             return Err("generic trait operation".into());
@@ -1318,6 +1413,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             .instantiate(tcx, mixed)
             .skip_normalization();
         let sig = tcx.instantiate_bound_regions_with_erased(sig);
+        let declaration_mixed = tcx.mk_args_from_iter(identity.iter().enumerate().map(
+            |(index, arg)| {
+                let actual = site.get(index).copied().unwrap_or(arg);
+                if index == 0 || formal_trait_parameter(index) { arg } else { actual }
+            },
+        ));
+        let declaration_sig = tcx
+            .fn_sig(method)
+            .instantiate(tcx, declaration_mixed)
+            .skip_normalization();
+        let declaration_sig = tcx.instantiate_bound_regions_with_erased(declaration_sig);
         let trait_args = if owner == tr && encodes_trait_type_parameters(tcx, tr) {
             site.iter()
                 .take(parents)
@@ -1444,7 +1550,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 normal
             }
         };
-        for (index, (&arg, &raw_ty)) in args.iter().zip(sig.inputs()).enumerate() {
+        for (index, (&arg, (&actual_ty, &declaration_ty))) in args
+            .iter()
+            .zip(sig.inputs().iter().zip(declaration_sig.inputs()))
+            .enumerate()
+        {
+            let raw_ty = if owner == tr && has_owner_projection(tcx, owner, implementor, actual_ty) {
+                declaration_ty
+            } else {
+                actual_ty
+            };
             if let ty::Param(param) = raw_ty.kind()
                 && let Some(callback) = self.program.functions[&self.key]
                     .callables
@@ -1539,7 +1654,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .types
                     .in_trait(tr, |types| types.signature_type(ty))?
             } else if ty.has_non_region_param() {
-                self.projected_operation_type(owner, ty)
+                self.projected_operation_type(owner, implementor, ty, true)
                     .map_err(|_| "generic trait operation argument".to_string())?
             } else {
                 self.program.types.signature_type(ty)?
@@ -1699,7 +1814,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 values.push(format!("{call_mode}{value}"));
             }
         }
-        let output = |ty: Ty<'tcx>| {
+        let output = |ty: Ty<'tcx>, symbolic_associations: bool| {
             let ty = operand_type(ty);
             let self_output = implementor_is_contextual_self
                 && implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
@@ -1737,7 +1852,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .types
                     .in_trait(tr, |types| types.signature_type(ty))
             } else if ty.has_non_region_param() {
-                self.projected_operation_type(owner, ty)
+                self.projected_operation_type(owner, implementor, ty, symbolic_associations)
             } else {
                 self.program
                     .types
@@ -1772,11 +1887,26 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let error = tcx.erase_and_anonymize_regions(error);
                 e == error || projection_eq(e, error)
             });
+            let raw_value = result_parts(tcx, sig.output())
+                .map(|(value, _)| value)
+                .unwrap_or(value);
+            let declaration_value = result_parts(tcx, declaration_sig.output())
+                .map(|(value, _)| value)
+                .unwrap_or(value);
+            let output_value = if owner == tr && has_owner_projection(tcx, owner, implementor, raw_value) {
+                declaration_value
+            } else {
+                value
+            };
             if self.program.types.error_needs_value(error) {
                 if !same {
                     return Err("trait operation error type".into());
                 }
-                let ty = format!("std.Result<{}, {}>", output(value)?, output(error)?);
+                let ty = format!(
+                    "std.Result<{}, {}>",
+                    output(output_value, true)?,
+                    output(error, false)?
+                );
                 error_value = true;
                 ty
             } else {
@@ -1806,7 +1936,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     error_conversion = Some(name);
                 }
                 channel_error = true;
-                format!("std.Result<{}, {}>", output(value)?, output(error)?)
+                format!(
+                    "std.Result<{}, {}>",
+                    output(output_value, true)?,
+                    output(error, false)?
+                )
             }
         } else {
             if self.program.types.borrowed(sig.output())
@@ -1815,7 +1949,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Err("borrowed trait operation result".into());
             }
-            output(sig.output())?
+            output(
+                if owner == tr && has_owner_projection(tcx, owner, implementor, sig.output()) {
+                    declaration_sig.output()
+                } else {
+                    sig.output()
+                },
+                true,
+            )?
         };
         if let Some(key) = conversion_call {
             self.calls.push(crate::program::Call {
