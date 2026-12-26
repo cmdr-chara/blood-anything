@@ -1573,12 +1573,41 @@ impl<'tcx> Lower<'_, 'tcx> {
             matches!(ty.kind(), ty::Param(param)
                 if self.program.functions[&self.key].callables.contains_key(&param.index))
         };
+        let identity_sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method).instantiate_identity().skip_normalization(),
+        );
+        let stateless_closure_parameter = |index: usize, ty: Ty<'tcx>| {
+            let Some(formal) = identity
+                .get(index)
+                .and_then(|arg| arg.as_type())
+                .and_then(|ty| match ty.kind() {
+                    ty::Param(param) => Some(param),
+                    _ => None,
+                })
+            else {
+                return false;
+            };
+            if !identity_sig.inputs().iter().any(|input| {
+                matches!(input.kind(), ty::Param(param) if param.index == formal.index)
+            }) {
+                return false;
+            }
+            // A captureless closure has no object state whose FnMut effects
+            // could be lost when it is represented as a Blood function value.
+            matches!(ty.kind(), ty::Closure(_, closure_args)
+                if closure_args.as_closure().upvar_tys().is_empty())
+        };
         if !forwarded
             && site
                 .iter()
+                .enumerate()
                 .skip(parents)
-                .filter_map(|arg| arg.as_type())
-                .any(|ty| !representable_method_arg(ty) && !callable_parameter(ty))
+                .filter_map(|(index, arg)| arg.as_type().map(|ty| (index, ty)))
+                .any(|(index, ty)| {
+                    !representable_method_arg(ty)
+                        && !callable_parameter(ty)
+                        && !stateless_closure_parameter(index, ty)
+                })
         {
             return Err("generic trait operation".into());
         }

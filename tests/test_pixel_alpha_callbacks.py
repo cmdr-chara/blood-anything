@@ -1,0 +1,172 @@
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+IMAGE_ENV = os.environ.get("BA_IMAGE_CHECKOUT")
+IMAGE = Path(IMAGE_ENV) if IMAGE_ENV else None
+
+
+def installed():
+    return (
+        IMAGE is not None
+        and IMAGE.exists()
+        and shutil.which("rustup")
+        and shutil.which("blood")
+        and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+    )
+
+
+ALPHA_TEST = """
+namespace baport
+
+impl BaTrait_traits_Pixel<u8> for LumaA<u8> {
+    fn CHANNEL_COUNT() -> u8 { 2u8 }
+    fn HAS_ALPHA() -> bool { true }
+    fn apply(mut p: Self, f: (u8) -> u8) { color__LumaA_T__apply<u8>(mut p, f) }
+    fn apply2(mut p: Self, other: Self, f: (u8, u8) -> u8) { color__LumaA_T__apply2<u8>(mut p, other, f) }
+    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) { color__LumaA_T__apply_with_alpha<u8>(mut p, f, g) }
+    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {
+        let end: u64 = 1u64
+        let at: u64 = 0
+        while at < end {
+            p.field0[at] = f(p.field0[at])
+            at = at + 1
+        }
+        if 1u64 < p.field0.len() {
+            p.field0[1] = g(move p.field0[1])
+        } else { () }
+    }
+    fn broadcast(move x: u8) -> Self { color__LumaA_T__broadcast<u8>(move x) }
+    fn from_slice(data: [u8]) -> Self { color__LumaA_T__from_slice<u8>(data) }
+    fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
+    fn subpixel_zero() -> u8 { 0u8 }
+    fn to_luma_alpha(p: Self) -> LumaA<u8> { LumaA<u8> { field0: [p.field0[0], p.field0[1]] } }
+}
+
+test "apply without alpha preserves callback state" {
+    let px = LumaA<u8> { field0: [10, 40] }
+    let n: u8 = 0
+    apply_without_alpha<u8, LumaA<u8>>(mut px, { (x: u8) -> u8 => {
+        n += 1
+        x + n
+    } })
+    assert px.field0 == [11, 40]
+    assert n == 1
+}
+"""
+
+
+@unittest.skipUnless(installed(), "requires Blood, pinned rustc and BA_IMAGE_CHECKOUT")
+class PixelAlphaCallbacks(unittest.TestCase):
+    def test_captureless_default_closure_and_mutable_callback_effects(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            probe = root / "probe.rs"
+            probe.write_text("""
+pub trait Pix: Copy {
+    type Subpixel: Copy;
+    fn apply_with_alpha<F, G>(&mut self, f: F, g: G)
+    where
+        F: FnMut(Self::Subpixel) -> Self::Subpixel,
+        G: FnMut(Self::Subpixel) -> Self::Subpixel;
+    fn apply_id<F>(&mut self, f: F)
+    where
+        F: FnMut(Self::Subpixel) -> Self::Subpixel,
+    {
+        self.apply_with_alpha(f, |x| x);
+    }
+    fn apply_captureful<F>(&mut self, f: F, base: Self::Subpixel)
+    where
+        F: FnMut(Self::Subpixel) -> Self::Subpixel,
+    {
+        self.apply_with_alpha(f, |x| base);
+    }
+}
+""")
+            probe_port = root / "probe-port"
+            result = subprocess.run(
+                [*CLI, probe, probe_port], capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            probe_report = json.loads((probe_port / "translation.json").read_text())
+            probe_items = {item["name"]: item for item in probe_report["functions"]}
+            self.assertIsNone(probe_items["apply_id"]["todo"])
+            self.assertEqual(probe_items["apply_captureful"]["todo"], "generic trait operation")
+
+            oracle = root / "oracle"
+            (oracle / "src").mkdir(parents=True)
+            (oracle / "Cargo.toml").write_text(
+                """[package]
+name = "pixel-alpha-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+image = { path = "%s", default-features = false }
+"""
+                % IMAGE.as_posix()
+            )
+            (oracle / "src/main.rs").write_text(
+                """use image::{LumaA, Pixel};
+
+fn main() {
+    let mut px = LumaA([10u8, 40]);
+    let mut n = 0u8;
+    px.apply_without_alpha(|x| {
+        n += 1;
+        x + n
+    });
+    println!("{:?} {}", px.0, n);
+}
+"""
+            )
+            run = subprocess.run(
+                ["cargo", "run", "--quiet"], cwd=oracle, capture_output=True, text=True
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("[11, 40] 1", run.stdout)
+
+            port = root / "port"
+            result = subprocess.run(
+                [*CLI, IMAGE / "Cargo.toml", port], capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["apply_without_alpha"]["todo"])
+            self.assertEqual(
+                items["map_without_alpha"]["todo"], "unresolved callback default witness"
+            )
+
+            (port / "alpha_test.blood").write_text(ALPHA_TEST)
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(
+                ["blood", "--db", str(root / "check-db"), "check", "--json", "--all-errors"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "--db", str(root / "test-db"), "test", "--engine", "native", "alpha_test.blood"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)

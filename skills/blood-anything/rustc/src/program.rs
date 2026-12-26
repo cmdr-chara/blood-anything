@@ -2285,7 +2285,8 @@ impl<'tcx> Function<'tcx> {
                             types,
                             id,
                             param,
-                            self.copied_callback.is_some(),
+                            self.copied_callback.is_some()
+                                || matches!(sig.inputs().first().map(|ty| ty.kind()), Some(ty::Ref(_, _, hir::Mutability::Mut))),
                         )? =>
                 {
                     self.callables.insert(param.index, callable);
