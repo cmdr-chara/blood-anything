@@ -637,6 +637,66 @@ fn inventory(types: &str) -> String {
     tests
 }
 
+fn sprite_model() -> String {
+    use pz_scripts::objects::models::SpriteModel;
+    let mut source = SpriteModel::new();
+    source.scale = 1.5;
+    source.translate.x = -0.0;
+    source.rotate.z = -2.0;
+    source.animation_time = 4.0;
+    source.texture_name = Some("snow".into());
+    source.runtime_string = Some("source".into());
+    source.base.enabled = false;
+    let mut owner = SpriteModel::new();
+    owner.runtime_string = Some("owner".into());
+    let mut tests = String::from(
+        r#"namespace ba_pz_scripts
+
+test "sprite setter preserves receiver state" {
+    let base = BaseScriptObjectView { loaded_script_bodies: [], script_object_type: .SpriteModel, script_object_name: .None, script_version: -1, enabled: true, debug_only: false }
+    let zero = Vector3 { x: 0.0f32, y: 0.0f32, z: 0.0f32 }
+    let owner = SpriteModelView { base: base, model_script_name: .None, texture_name: .None, translate: zero, rotate: zero, scale: 1.0f32, animation_name: .None, animation_time: -1.0f32, runtime_string: .Some("owner") }
+    let source = owner.clone()
+    source.base.enabled = false
+    source.scale = 1.5f32
+    source.translate.x = f32.from_bits(2147483648u32)
+    source.rotate.z = -2.0f32
+    source.animation_time = 4.0f32
+    source.texture_name = .Some("snow")
+    source.runtime_string = .Some("source")
+    let returned = objects__models__sprite_model__SpriteModel_set(mut owner, source)
+    assert returned.len() == 1
+"#,
+    );
+    fn check(tests: &mut String, name: &str, model: &SpriteModel) {
+        writeln!(tests, "    assert {name}.base.enabled == {}", model.base.enabled).unwrap();
+        for (field, value) in [
+            ("translate.x", model.translate.x),
+            ("rotate.z", model.rotate.z),
+            ("scale", model.scale),
+            ("animation_time", model.animation_time),
+        ] {
+            writeln!(tests, "    assert {name}.{field}.to_bits() == {}u32", value.to_bits()).unwrap();
+        }
+        for (field, value) in [
+            ("runtime_string", model.runtime_string.as_deref()),
+            ("texture_name", model.texture_name.as_deref()),
+        ] {
+            writeln!(
+                tests,
+                "    assert (match {name}.{field} {{ .Some(s) => s == {:?}, .None => false }})",
+                value.unwrap()
+            )
+            .unwrap();
+        }
+    }
+    check(&mut tests, "returned[0]", owner.set(&source));
+    check(&mut tests, "owner", &owner);
+    check(&mut tests, "source", &source);
+    tests.push_str("}\n");
+    tests
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
@@ -648,6 +708,7 @@ fn main() -> std::io::Result<()> {
         inventory(&inventory_types),
     )?;
     std::fs::write(output.join("scans_test.blood"), script_scans())?;
+    std::fs::write(output.join("sprite_test.blood"), sprite_model())?;
     std::fs::write(output.join("floats_test.blood"), float_packets())?;
     std::fs::write(output.join("identity_test.blood"), identity())?;
     // The driver numbers failure wrappers in discovery order.

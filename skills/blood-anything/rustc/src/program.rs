@@ -52,7 +52,7 @@ pub struct Callable {
 
 #[derive(Clone)]
 pub enum LoanProjectionKind {
-    Whole,
+    Whole(hir::HirId),
     Field(Vec<String>),
     EnumVariant(String),
     // A one-element slice into the owner's vector. The caller writes
@@ -1506,7 +1506,12 @@ fn loan_projection<'tcx>(
     let [(input_index, owner)] = mutable_inputs[..] else {
         return None;
     };
-    let (payload, optional) = if let Some(payload) = types.mutable_loan_payload(output) {
+    let (payload, optional) = if let ty::Ref(_, inner, hir::Mutability::Mut) = *output.kind()
+        && inner == owner
+        && types.is_partial_view(owner)
+    {
+        (owner, false)
+    } else if let Some(payload) = types.mutable_loan_payload(output) {
         (payload, false)
     } else if let ty::Adt(def, args) = output.kind()
         && tcx.is_lang_item(def.did(), crate::LangItem::Option)
@@ -1541,7 +1546,7 @@ fn loan_projection<'tcx>(
             return Some(LoanProjection {
                 input: input_index,
                 payload,
-                kind: LoanProjectionKind::Whole,
+                kind: LoanProjectionKind::Whole(tail.hir_id),
             });
         }
     }
@@ -1946,7 +1951,25 @@ impl<'tcx> Function<'tcx> {
                             "core::fmt::Formatter" | "std::fmt::Formatter"))
             );
         self.display_fmt = display_fmt;
+        // A partial view may cross the return boundary only as the exact
+        // input place. Keep the proven tail separate from all other uses.
+        let view_loan = if let ty::Ref(_, inner, hir::Mutability::Mut) = *sig.output().kind()
+            && types.is_partial_view(inner)
+        {
+            loan_projection(tcx, types, key, sig)
+                .filter(|loan| matches!(loan.kind, LoanProjectionKind::Whole(_)))
+        } else {
+            None
+        };
         for (index, (param, &ty)) in body.params.iter().zip(sig.inputs()).enumerate() {
+            let view_tail = match &view_loan {
+                Some(LoanProjection {
+                    input,
+                    kind: LoanProjectionKind::Whole(tail),
+                    ..
+                }) if *input == index => Some(*tail),
+                _ => None,
+            };
             let rebindable_shared = matches!(
                 param.pat.kind,
                 PatKind::Binding(hir::BindingMode::MUT, _, _, None)
@@ -2065,7 +2088,7 @@ impl<'tcx> Function<'tcx> {
                         .push((name, format!("[{}]", types.blood(item)?)));
                     continue;
                 }
-                _ => types.input_type(body, index, ty)?,
+                _ => types.input_type(body, index, ty, view_tail)?,
             };
             let callable_mut_ref = matches!(
                 ty.kind(),
@@ -2159,6 +2182,7 @@ impl<'tcx> Function<'tcx> {
         if !self.snapshot_text
             && !self.error_value
             && types.borrowed(output)
+            && view_loan.is_none()
             && !types.mutable_view_output(output)
             && !types.mutable_loan_output(output)
         {
@@ -2168,7 +2192,9 @@ impl<'tcx> Function<'tcx> {
         // applies: the element copy then reinserts exactly. When it does not,
         // a contiguous mutable unit view is tried next, since a borrowed
         // vector/slice element writes through without any copy.
-        self.loan_projection = if types.mutable_loan_output(output) {
+        self.loan_projection = if view_loan.is_some() {
+            view_loan
+        } else if types.mutable_loan_output(output) {
             loan_projection(tcx, types, key, sig)
         } else {
             None
@@ -2198,6 +2224,14 @@ impl<'tcx> Function<'tcx> {
             } else {
                 format!("Option<{view}>")
             }
+        } else if let Some(LoanProjection {
+            input,
+            kind: LoanProjectionKind::Whole(_),
+            payload,
+        }) = &self.loan_projection
+            && types.is_partial_view(*payload)
+        {
+            format!("Vec<{}>", self.params[*input].1)
         } else if self.loan_projection.is_some() {
             types.mutable_loan_type(output)?
         } else if types.mutable_view_output(output) {

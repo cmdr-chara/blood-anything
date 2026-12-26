@@ -269,6 +269,45 @@ test "independent field beside opaque arguments" {
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "entry.db"],
                        cwd=self.port, check=True)
 
+    def test_partial_view_can_return_the_unique_input_place(self):
+        todos = self.translate(r"""
+use std::rc::Rc;
+pub struct Options { value: u32, hidden: Rc<u32> }
+impl Options {
+    pub fn set(&mut self, n: u32) -> &mut Self { self.value = n; self }
+    pub fn increment(&mut self, n: u32) { self.value += n; }
+    pub fn identity(&mut self) -> &mut Self { self }
+    pub fn stash(&mut self, other: Rc<u32>) -> &mut Self { self.hidden = other; self }
+    pub fn opaque(&mut self) -> &mut Self { let _ = &self.hidden; self }
+}
+pub fn chained(options: &mut Options) -> u32 {
+    let mut calls = 0;
+    options.set({ calls += 1; 7 }).increment({ calls += 2; 4 });
+    options.value * 10 + calls
+}
+pub fn choose<'a>(x: &'a mut Options, y: &'a mut Options) -> &'a mut Options {
+    if x.value == 0 { return y; }
+    x
+}
+pub fn indirect(x: &mut Options) -> &mut Options { let other = x; other }
+""")
+        for name in ("Options_set", "Options_identity", "chained"):
+            self.assertIsNone(todos[name], todos)
+        for name in ("Options_stash", "Options_opaque", "choose", "indirect"):
+            self.assertTrue(todos[name], name)
+        (self.port / "loan_test.blood").write_text("""
+namespace baport
+test "update the same owner" {
+    let options = OptionsView { value: 0 }
+    let returned = Options_set(mut options, 42)
+    assert returned[0].value == 42 && options.value == 42
+    assert chained(mut options) == 113
+    assert options.value == 11
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "loan.db"],
+                       cwd=self.port, check=True)
+
     def test_whole_or_hidden_uses_are_blocked(self):
         todos = self.translate(SOURCE + r"""
 pub fn consume(s: State<u32>) -> u32 { s.counter.n }

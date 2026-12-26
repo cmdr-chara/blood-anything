@@ -4324,7 +4324,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let payload = format!("({loan_name}[0]).clone()");
         match &loan.kind {
             crate::program::LoanProjectionKind::Indexed(_) => String::new(),
-            crate::program::LoanProjectionKind::Whole => {
+            crate::program::LoanProjectionKind::Whole(_) => {
                 format!("{owner_place} = {payload}")
             }
             crate::program::LoanProjectionKind::Field(fields) => {
@@ -7183,7 +7183,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some(loan) = self.program.functions[&self.key].loan_projection.clone() else {
             return Ok(None);
         };
-        if !matches!(loan.kind, crate::program::LoanProjectionKind::Whole) {
+        if !matches!(loan.kind, crate::program::LoanProjectionKind::Whole(_)) {
             return Ok(None);
         }
         let mut cursor = expr;
@@ -7223,7 +7223,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let owner = function.params[loan.input].0.clone();
         let payload_ty = self.ty(loan.payload)?;
         match &loan.kind {
-            crate::program::LoanProjectionKind::Whole
+            crate::program::LoanProjectionKind::Whole(_)
             | crate::program::LoanProjectionKind::Indexed(_) => Err("expected copy-out loan".into()),
             crate::program::LoanProjectionKind::Field(fields) => {
                 let mut place = owner;

@@ -4931,6 +4931,57 @@ fn maybe_static_str_snapshots() {
 }
 
 fn record_snapshots() {
+    let mut builder = log::Record::builder();
+    println!("test \"record setters return the updated view\" {{");
+    println!(
+        "    let b = RecordBuilderView {{ record: RecordView {{ metadata: Metadata {{ level: .Info, target: \"\" }}, module_path: .None, file: .None, line: .None }} }}"
+    );
+    macro_rules! update {
+        ($field:ident, $value:expr, $input:expr) => {{
+            let snapshot = builder.$field($value).build();
+            let field = stringify!($field);
+            println!(
+                "    let updated_{field} = RecordBuilder__a__{field}(mut b, {})",
+                $input
+            );
+            println!("    assert updated_{field}.len() == 1");
+            for source in ["b.record".to_string(), format!("updated_{field}[0].record")] {
+                println!(
+                    "    assert match Record__a__level({source}) {{ .{:?} => true, _ => false }}",
+                    snapshot.level()
+                );
+                println!(
+                    "    assert Record__a__target({source}) == {:?}",
+                    snapshot.target()
+                );
+                println!(
+                    "    assert Record__a__line({source}) == Option<u32>.{:?}",
+                    snapshot.line()
+                );
+                for (name, expected) in [
+                    ("module_path", snapshot.module_path()),
+                    ("module_path_static", snapshot.module_path_static()),
+                    ("file", snapshot.file()),
+                    ("file_static", snapshot.file_static()),
+                ] {
+                    println!("    assert Record__a__{name}({source}) == Option<str>.{expected:?}");
+                }
+            }
+        }};
+    }
+    let meta = log::Metadata::builder()
+        .level(log::Level::Error)
+        .target("α")
+        .build();
+    update!(metadata, meta, r#"Metadata { level: .Error, target: "α" }"#);
+    update!(level, log::Level::Trace, ".Trace");
+    update!(target, "é", r#""é""#);
+    update!(module_path_static, Some("core"), r#".Some("core")"#);
+    update!(module_path, Some("水"), r#".Some("水")"#);
+    update!(file, Some("test.rs"), r#".Some("test.rs")"#);
+    update!(file_static, None, ".None");
+    update!(line, Some(37), ".Some(37)");
+    println!("}}");
     for (i, line) in [None, Some(0), Some(u32::MAX)].into_iter().enumerate() {
         let mut builder = log::Record::builder();
         builder.level(log::Level::Warn).target("é").line(line);
@@ -5268,6 +5319,80 @@ fn cipher_expect_snapshots() {
         println!("    assert pair{case}.1.n == {} && pair{case}.1.d == {}", private.n, private.d);
     }
     println!("}}");
+}
+
+fn regex_builders() {
+    // The pinned crate exposes the syntax options through derived Debug.
+    // Compare the entire configuration after each setter to catch resets.
+    fn config(builder: &impl std::fmt::Debug) -> String {
+        let debug = format!("{builder:?}");
+        let (_, fields) = debug.split_once("syntaxc: Config { ").unwrap();
+        fields.split_once(" }").unwrap().0.to_owned()
+    }
+    macro_rules! exercise {
+        ($builder:expr, $prefix:literal, $view:literal) => {{
+            let mut builder = $builder;
+            let initial = config(&builder);
+            println!("test \"{} syntax configuration\" {{", $prefix);
+            println!("    let cfg = Ext_regex_automata__util__syntax__Config {{ {initial} }}");
+            println!(
+                "    let b = {} {{ builder: BuilderView {{ pats: [\"a+\"], syntaxc: cfg }} }}",
+                $view
+            );
+            macro_rules! set {
+                ($field:ident, $value:expr) => {{
+                    let field = stringify!($field);
+                    let expected = config(builder.$field($value));
+                    let result = format!("returned_{field}_{}", $value);
+                    println!(
+                        "    let {result} = builders__{}_{field}(mut b, {})",
+                        $prefix, $value
+                    );
+                    println!("    assert {result}.len() == 1");
+                    for subject in ["b".into(), format!("{result}[0]")] {
+                        println!("    assert {subject}.builder.pats[0] == \"a+\"");
+                        for option in expected.split(", ") {
+                            let (name, value) = option.split_once(": ").unwrap();
+                            println!("    assert {subject}.builder.syntaxc.{name} == {value}");
+                        }
+                    }
+                }};
+            }
+            for flag in [true, false] {
+                set!(case_insensitive, flag);
+                set!(multi_line, flag);
+                set!(dot_matches_new_line, flag);
+                set!(crlf, flag);
+                set!(swap_greed, flag);
+                set!(ignore_whitespace, flag);
+                set!(unicode, flag);
+                set!(octal, flag);
+            }
+            set!(nest_limit, 0);
+            set!(nest_limit, u32::MAX);
+            println!("}}");
+        }};
+    }
+    exercise!(
+        regex::RegexBuilder::new("a+"),
+        "string__RegexBuilder",
+        "RegexBuilderView"
+    );
+    exercise!(
+        regex::RegexSetBuilder::new(["a+"]),
+        "string__RegexSetBuilder",
+        "RegexSetBuilderView"
+    );
+    exercise!(
+        regex::bytes::RegexBuilder::new("a+"),
+        "bytes__RegexBuilder",
+        "RegexBuilder_2View"
+    );
+    exercise!(
+        regex::bytes::RegexSetBuilder::new(["a+"]),
+        "bytes__RegexSetBuilder",
+        "RegexSetBuilder_2View"
+    );
 }
 
 fn regex_matches() {
@@ -6515,6 +6640,7 @@ fn main() {
         }
         Some("regex") => {
             typed_fmt::forward_regex();
+            regex_builders();
             byte_search();
             regex_matches();
             regex_cow_snapshots();

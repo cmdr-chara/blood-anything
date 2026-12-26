@@ -799,7 +799,19 @@ impl<'tcx> Types<'tcx> {
         Some(target.ty_adt_def()?.did())
     }
 
-    pub fn input_type(&self, body: &'tcx hir::Body<'tcx>, index: usize, ty: Ty<'tcx>) -> Code {
+    pub fn is_partial_view(&self, ty: Ty<'tcx>) -> bool {
+        ty.ty_adt_def().is_some_and(|def| {
+            self.views.contains_key(&def.did()) && !self.names.contains_key(&def.did())
+        })
+    }
+
+    pub fn input_type(
+        &self,
+        body: &'tcx hir::Body<'tcx>,
+        index: usize,
+        ty: Ty<'tcx>,
+        view_tail: Option<hir::HirId>,
+    ) -> Code {
         let ty::Ref(_, inner, _) = *ty.kind() else {
             return self.signature_type(ty);
         };
@@ -881,6 +893,7 @@ impl<'tcx> Types<'tcx> {
                     check: self.tcx.typeck_body(body.id()),
                     env,
                     places: HashMap::from([(binding, root)]),
+                    view_tail,
                     complete: view.is_none().then_some(root),
                     shared_projection: rc.is_some(),
                     optional_projection: false,
@@ -1003,6 +1016,7 @@ struct Uses<'a, 'tcx> {
     check: &'a ty::TypeckResults<'tcx>,
     env: ty::TypingEnv<'tcx>,
     places: HashMap<hir::HirId, DefId>,
+    view_tail: Option<hir::HirId>,
     complete: Option<DefId>,
     shared_projection: bool,
     optional_projection: bool,
@@ -1011,7 +1025,7 @@ struct Uses<'a, 'tcx> {
 
 impl<'tcx> Visitor<'tcx> for Uses<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
-        if self.error.is_some() {
+        if self.error.is_some() || self.view_tail == Some(expr.hir_id) {
             return;
         }
         if let E::Path(hir::QPath::Resolved(_, path)) = expr.kind

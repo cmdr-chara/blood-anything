@@ -55,11 +55,13 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+pz-characters = { path = "$pz_crates/pz-characters" }
 pz-engine = { path = "$pz_crates/pz-engine" }
 pz-inventory = { path = "$pz_crates/pz-inventory" }
 pz-kahlua = { path = "$pz_crates/pz-kahlua" }
 pz-lua-api = { path = "$pz_crates/pz-lua-api" }
 pz-script-parser = { path = "$pz_crates/pz-script-parser" }
+pz-scripts = { path = "$pz_crates/pz-scripts" }
 pz-network = { path = "$pz_crates/pz-network" }
 pz-world-render = { path = "$pz_crates/pz-world-render" }
 EOF

@@ -286,6 +286,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind()
             && id.is_local()
         {
+            if matches!(self.tcx.def_kind(id), hir::def::DefKind::Ctor(..))
+                && matches!(expr.kind, E::Path(_))
+                && args.skip_binder().iter().all(|a| a.as_region().is_some())
+                && let [item] = names
+            {
+                let sig = normalized_signature(self.tcx, Key::original(id))?;
+                if matches!(sig.inputs(), [ty] if crate::types::shared_str(*ty)) {
+                    // Blood owns the text even when Rust stores a borrowed
+                    // string. The source may still be read after this call.
+                    return self.tuple_constructor(id, sig.output(), &format!("({item}).clone()"));
+                }
+                return self.scalar_constructor(id, sig, item);
+            }
             return self.callback(id, args.skip_binder(), names, false);
         }
         if let [item] = names

@@ -1237,7 +1237,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Err("unsupported constructor callback".into());
         }
-        let mut name = self.constructor_ty(sig.output())?;
+        self.tuple_constructor(id, sig.output(), item)
+    }
+
+    pub(super) fn tuple_constructor(&self, id: DefId, output: Ty<'tcx>, item: &str) -> Code {
+        let mut name = self.constructor_ty(output)?;
         let parent = self.tcx.parent(id);
         if self.tcx.def_kind(parent) == DefKind::Variant {
             name.push('.');
@@ -6967,7 +6971,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("computed mutable loan owner".into());
         }
         let loan_name = self.unique_local(format!("baLoan{}", receiver.hir_id.local_id.as_u32()));
-        let direct_place = matches!(loan.kind, crate::program::LoanProjectionKind::Whole)
+        let direct_place = matches!(loan.kind, crate::program::LoanProjectionKind::Whole(_))
             .then(|| owner_place.clone());
         let writeback = if direct_place.is_some() {
             String::new()
