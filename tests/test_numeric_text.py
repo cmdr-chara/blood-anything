@@ -23,6 +23,25 @@ class NumericText(unittest.TestCase):
             for command in ("check", "test"):
                 subprocess.run(["blood", command], cwd=port, check=True)
 
+    def test_unwrap_parse(self):
+        self.translate(r"""
+pub fn exponent(s: &str) -> i32 { s.parse().unwrap() }
+pub fn unsigned(s: &str) -> u16 { str::parse(s).expect("digits") }
+pub fn double(s: &str) -> f64 { s.parse::<f64>().unwrap() }
+pub fn probe(x: u32) -> u64 {
+    let text = match x % 5 { 0 => "-324", 1 => "+308", 2 => "0", 3 => "-0", _ => "0007" };
+    double(text).to_bits() ^ (exponent(text) as u64) ^ (unsigned("+65535") as u64)
+}
+pub fn unsupported(s: &str) -> bool { s.parse::<bool>().unwrap() }
+pub fn error(s: &str) -> String { s.parse::<i32>().unwrap_err().to_string() }
+""", """
+test "unwrap standard numeric parse" {
+    assert exponent("-2147483648") == -2147483648
+    assert unsigned("+65535") == 65535
+    assert double("-0").to_bits() == 9223372036854775808
+}
+""", ["unsupported", "error"])
+
     def test_unwrap_split(self):
         self.translate(r"""
 pub fn lengths(s: &str) -> usize {

@@ -7762,11 +7762,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // Evaluation order is exact: the receiver first, then the
                 // expect message, then the match. A literal message has no
                 // effects and needs no evaluation.
-                let captured = self.capture_result(receiver)?;
                 let Some((payload, _)) = result_parts(tcx, ty) else {
                     return Err("not a Result".into());
                 };
                 let expect_message = name == "expect" && !matches!(args[0].kind, E::Lit(_));
+                if !expect_message && let Some(parsed) = self.parse_number(receiver)? {
+                    return self.unwrap_option(payload, &parsed);
+                }
+                let captured = self.capture_result(receiver)?;
                 if !expect_message {
                     return self.unwrap_option(payload, &format!("({captured}).ok()"));
                 }
