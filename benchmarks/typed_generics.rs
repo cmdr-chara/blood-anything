@@ -5591,6 +5591,64 @@ fn regex_capture_names() {
     );
 }
 
+
+fn regexset_patterns() {
+    macro_rules! emit_patterns {
+        ($set:expr, $expected:expr, $kind:literal, $view:literal, $case:expr) => {{
+            let set = $set;
+            let expected: &[&str] = $expected;
+            let actual: Vec<&str> = set.patterns().iter().map(String::as_str).collect();
+            assert_eq!(actual, expected);
+            let rendered = actual
+                .iter()
+                .map(|pattern| format!("{pattern:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let prefix = concat!("regexset__", $kind, "__RegexSet_patterns");
+            println!("test \"regexset patterns {} {}\" {{", $kind, $case);
+            println!("    let set = {} {{ patterns: [{}] }}", $view, rendered);
+            println!(
+                "    assert {prefix}(set).len() == {}u64",
+                actual.len()
+            );
+            for (index, pattern) in actual.iter().enumerate() {
+                println!("    assert {prefix}(set)[{index}] == {pattern:?}");
+            }
+            println!("}}");
+        }};
+    }
+    let patterns = ["a+", "^b", "α$"];
+    emit_patterns!(
+        regex::RegexSet::new(patterns).unwrap(),
+        &patterns,
+        "string",
+        "RegexSet_2View",
+        0
+    );
+    emit_patterns!(
+        regex::bytes::RegexSet::new(patterns).unwrap(),
+        &patterns,
+        "bytes",
+        "RegexSetView",
+        1
+    );
+    let empty: [&str; 0] = [];
+    emit_patterns!(
+        regex::RegexSet::empty(),
+        &empty,
+        "string",
+        "RegexSet_2View",
+        2
+    );
+    emit_patterns!(
+        regex::bytes::RegexSet::empty(),
+        &empty,
+        "bytes",
+        "RegexSetView",
+        3
+    );
+}
+
 fn regex_matches() {
     let string_re = regex::Regex::new("α+").unwrap();
     let bytes_re = regex::bytes::Regex::new("α+").unwrap();
@@ -6897,6 +6955,7 @@ fn main() {
             regex_matches();
             regex_set_matches();
             regex_capture_names();
+            regexset_patterns();
             regex_cow_snapshots();
             typed_witness::regex();
         }
