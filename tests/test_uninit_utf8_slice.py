@@ -325,6 +325,7 @@ def pinned_unsigned_positive():
         ("u16_write", "u16", 65535, 5),
         ("u32_write", "u32", 100000, 10),
         ("u64_write", "u64", 18446744073709551615, 20),
+        ("usize_write", "u64", 123456789, 20),
     ]:
         lines.extend(case(function, suffix, value, width))
     lines.extend(encoded_lines("enc_generic", "enc_16lsd<Off2>", 18, 2))
@@ -375,7 +376,7 @@ class PinnedItoaSliceBuffer(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(functions["slice_buffer_to_str"]["todo"], functions["slice_buffer_to_str"])
-            for name in ["u8_write", "u16_write", "u32_write", "u64_write", "u128_write"]:
+            for name in ["u8_write", "u16_write", "u32_write", "u64_write", "u128_write", "usize_write"]:
                 self.assertIsNone(functions[name]["todo"], functions[name])
             with open(port / "port.blood", "a") as file:
                 file.write(PINNED_POSITIVE)
