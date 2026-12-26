@@ -7152,6 +7152,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         source: String,
     ) -> Code {
         let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
+            if crate::types::shared_slice(self.check.expr_ty(base))
+                && self.program.types.integer_range(self.check.expr_ty(index))
+            {
+                let n = index.hir_id.local_id.as_u32();
+                let source = self.unique_local(format!("baSlice{n}"));
+                let bounds = self.unique_local(format!("baBounds{n}"));
+                let source_ty = self.ty(self.check.expr_ty(base))?;
+                // Evaluate the base before the range, and the range just
+                // once even when a callback computes both endpoints.
+                return Ok(block(&[
+                    format!("let {source}: {source_ty} = {}", self.expr(base)?),
+                    format!("let {bounds}: (u64, u64) = {}", self.expr(index)?),
+                    format!("assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {source}.len()"),
+                    format!("{source}[{bounds}.0..{bounds}.1]"),
+                ]));
+            }
             return Err("stored slice range".into());
         };
         let (start, end) = match fields {
