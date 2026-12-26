@@ -17,6 +17,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         methods.next().is_none().then_some(method)
     }
 
+    fn fmt_error_def(&self) -> Option<DefId> {
+        let tcx = self.tcx();
+        let display = tcx.get_diagnostic_item(sym::Display)?;
+        let method = tcx
+            .associated_items(display)
+            .in_definition_order()
+            .find(|item| item.is_method())?;
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method.def_id)
+                .instantiate_identity()
+                .skip_normalization(),
+        );
+        let (_, error) = crate::types::result_parts(tcx, sig.output())?;
+        match error.kind() {
+            ty::Adt(def, _) => Some(def.did()),
+            _ => None,
+        }
+    }
+
     fn fmt_signature(&self, method: DefId) -> Option<DefId> {
         let tcx = self.tcx();
         if tcx.generics_of(method).count() != 1 {
@@ -34,15 +53,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         {
             return None;
         }
+        let formatter_type = tcx.get_diagnostic_item(sym::Formatter);
+        let error_type = self.fmt_error_def();
         let formatter_is = |input: Ty<'tcx>| {
             matches!(
                 input.kind(),
                 ty::Ref(_, formatter, hir::Mutability::Mut)
                     if matches!(formatter.kind(), ty::Adt(def, _)
-                        if matches!(
-                            tcx.def_path_str(def.did()).as_str(),
-                            "core::fmt::Formatter" | "std::fmt::Formatter"
-                        ))
+                        if Some(def.did()) == formatter_type)
             )
         };
         if !formatter_is(inputs[1]) {
@@ -54,11 +72,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         }
         matches!(
             error.kind(),
-            ty::Adt(def, _)
-                if matches!(
-                    tcx.def_path_str(def.did()).as_str(),
-                    "core::fmt::Error" | "std::fmt::Error"
-                )
+            ty::Adt(def, _) if Some(def.did()) == error_type
         )
         .then_some(method)
     }
@@ -250,9 +264,23 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 
     pub(super) fn is_formatter_write_str(&self, id: DefId) -> bool {
         let tcx = self.tcx();
-        if tcx.crate_name(id.krate).as_str() != "core"
-            || !tcx.def_path_str(id).contains("fmt::Formatter")
-            || tcx.item_name(id).as_str() != "write_str"
+        if tcx.item_name(id).as_str() != "write_str" {
+            return false;
+        }
+        let Some(formatter_type) = tcx.get_diagnostic_item(sym::Formatter) else {
+            return false;
+        };
+        let Some(error_type) = self.fmt_error_def() else {
+            return false;
+        };
+        let Some(imp) = tcx.impl_of_assoc(id) else {
+            return false;
+        };
+        if tcx.impl_opt_trait_ref(imp).is_some()
+            || !matches!(
+                tcx.type_of(imp).instantiate_identity().skip_normalization().kind(),
+                ty::Adt(def, _) if def.did() == formatter_type
+            )
         {
             return false;
         }
@@ -269,11 +297,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         ok.is_unit()
             && matches!(
                 error.kind(),
-                ty::Adt(def, _)
-                    if matches!(
-                        tcx.def_path_str(def.did()).as_str(),
-                        "core::fmt::Error" | "std::fmt::Error"
-                    )
+                ty::Adt(def, _) if def.did() == error_type
             )
     }
 
@@ -286,17 +310,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         args: ty::GenericArgsRef<'tcx>,
     ) -> bool {
         let tcx = self.tcx();
-        let write_trait = tcx.get_diagnostic_item(rustc_span::Symbol::intern("FmtWrite"));
-        let formatter_type = tcx.get_diagnostic_item(sym::Formatter);
-        let protocol = tcx.trait_of_assoc(id) == write_trait
+        let Some(write_trait) = tcx.get_diagnostic_item(rustc_span::Symbol::intern("FmtWrite"))
+        else {
+            return false;
+        };
+        let Some(formatter_type) = tcx.get_diagnostic_item(sym::Formatter) else {
+            return false;
+        };
+        let Some(error_type) = self.fmt_error_def() else {
+            return false;
+        };
+        let protocol = tcx.trait_of_assoc(id) == Some(write_trait)
             || tcx.impl_of_assoc(id).is_some_and(|imp| {
                 let implements_write = tcx.impl_opt_trait_ref(imp).is_some_and(|tr| {
-                    Some(tr.instantiate_identity().skip_normalization().def_id) == write_trait
+                    tr.instantiate_identity().skip_normalization().def_id == write_trait
                 });
                 let inherent_formatter = tcx.impl_opt_trait_ref(imp).is_none()
                     && matches!(
                         tcx.type_of(imp).instantiate_identity().skip_normalization().kind(),
-                        ty::Adt(def, _) if Some(def.did()) == formatter_type
+                        ty::Adt(def, _) if def.did() == formatter_type
                     );
                 implements_write || inherent_formatter
             });
@@ -311,15 +343,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             inputs.first().map(|input| input.kind()),
             Some(ty::Ref(_, receiver, hir::Mutability::Mut))
                 if matches!(receiver.kind(), ty::Adt(def, _)
-                    if matches!(
-                        tcx.def_path_str(def.did()).as_str(),
-                        "core::fmt::Formatter" | "std::fmt::Formatter"
-                    ))
+                    if def.did() == formatter_type)
         );
         if inputs.len() != 2
             || !formatter_receiver
             || !matches!(inputs[1].kind(), ty::Adt(def, _)
-                if tcx.def_path_str(def.did()).contains("fmt::Arguments"))
+                if tcx.is_lang_item(def.did(), LangItem::FormatArguments))
         {
             return false;
         }
@@ -329,11 +358,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         ok.is_unit()
             && matches!(
                 error.kind(),
-                ty::Adt(def, _)
-                    if matches!(
-                        tcx.def_path_str(def.did()).as_str(),
-                        "core::fmt::Error" | "std::fmt::Error"
-                    )
+                ty::Adt(def, _) if def.did() == error_type
             )
     }
 
