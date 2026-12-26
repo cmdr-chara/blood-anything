@@ -329,6 +329,51 @@ impl Buffer {{
 {''.join(implementations)}
 '''
 
+
+def wide_dispatch_fixture(same_width=False):
+    fixture = r'''
+use std::mem::MaybeUninit;
+mod private {
+    pub trait Sealed: Copy {
+        type Buffer: 'static;
+        fn write(self, buf: &mut Self::Buffer) -> &str;
+    }
+}
+pub trait Integer: private::Sealed {}
+pub struct Buffer { bytes: [MaybeUninit<u8>; 40] }
+impl Buffer {
+    pub fn format<I: Integer>(&mut self, i: I) -> &str {
+        let p = self.bytes.as_mut_ptr().cast::<I::Buffer>();
+        i.write(unsafe { &mut *p })
+    }
+}
+impl private::Sealed for u128 {
+    type Buffer = [MaybeUninit<u8>; 39];
+    fn write(self, _buf: &mut Self::Buffer) -> &str {
+        if self == u128::MAX { "umax" } else if self == (1u128 << 127) { "uhigh" } else { "u" }
+    }
+}
+impl Integer for u128 {}
+impl private::Sealed for i128 {
+    type Buffer = [MaybeUninit<u8>; 40];
+    fn write(self, _buf: &mut Self::Buffer) -> &str {
+        if self == -1i128 { "minus" } else if self == i128::MIN { "imin" } else { "i" }
+    }
+}
+impl Integer for i128 {}
+pub fn outer<I: Integer>(buffer: &mut Buffer, value: I) -> &str { buffer.format(value) }
+pub fn outer_u(buffer: &mut Buffer, value: u128) -> &str { outer(buffer, value) }
+pub fn outer_i(buffer: &mut Buffer, value: i128) -> &str { outer(buffer, value) }
+pub fn call_u(buffer: &mut Buffer, value: u128) -> &str { buffer.format(value) }
+pub fn call_i(buffer: &mut Buffer, value: i128) -> &str { buffer.format(value) }
+'''
+    if same_width:
+        fixture = fixture.replace(
+            "type Buffer = [MaybeUninit<u8>; 40];",
+            "type Buffer = [MaybeUninit<u8>; 39];",
+        )
+    return fixture
+
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class BufferCastProofLimits(unittest.TestCase):
     def translate(self, source):
@@ -392,6 +437,183 @@ impl<T: Copy> Integer for Wrap<T> {}
         ]))
         self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
         self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 39]> for (u64, u64)", blood)
+
+    def test_wide_static_dispatch_preserves_type_identity(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = wide_dispatch_fixture()
+            source = root / "wide.rs"
+            source.write_text(fixture)
+            port = root / "port"
+            subprocess.run(
+                [*CLI, source, port],
+                check=True, capture_output=True, text=True, timeout=600,
+            )
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in report["functions"]}
+            for name in ["Buffer_format", "u128_write", "i128_write", "call_u", "call_i"]:
+                self.assertIsNone(functions[name]["todo"], functions[name])
+            instances = {item["name"]: item for item in report["instances"]}
+            self.assertIsNone(instances["Buffer_format__u128"]["todo"], instances["Buffer_format__u128"])
+            self.assertIsNone(instances["Buffer_format__i128"]["todo"], instances["Buffer_format__i128"])
+            self.assertIsNone(instances["outer__u128"]["todo"], instances["outer__u128"])
+            self.assertIsNone(instances["outer__i128"]["todo"], instances["outer__i128"])
+            blood = (port / "port.blood").read_text()
+            self.assertIn("u128_write(i, mut baDirectBuffer", blood)
+            self.assertIn("i128_write(i, mut baDirectBuffer", blood)
+
+            oracle_source = root / "oracle.rs"
+            oracle_source.write_text(fixture + r'''
+fn main() {
+    let mut unsigned_ones = Buffer { bytes: [MaybeUninit::new(88); 40] };
+    println!("u-ones={}", call_u(&mut unsigned_ones, u128::MAX));
+    let mut signed_ones = Buffer { bytes: [MaybeUninit::new(88); 40] };
+    println!("i-ones={}", call_i(&mut signed_ones, -1i128));
+    let mut unsigned_high = Buffer { bytes: [MaybeUninit::new(88); 40] };
+    println!("u-high={}", call_u(&mut unsigned_high, 1u128 << 127));
+    let mut signed_high = Buffer { bytes: [MaybeUninit::new(88); 40] };
+    println!("i-high={}", call_i(&mut signed_high, i128::MIN));
+}
+''')
+            binary = root / "oracle"
+            subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", oracle_source, "-O", "-o", binary], check=True)
+            oracle = dict(
+                line.split("=", 1)
+                for line in subprocess.check_output([binary], text=True).splitlines()
+            )
+            self.assertEqual(oracle, {
+                "u-ones": "umax",
+                "i-ones": "minus",
+                "u-high": "uhigh",
+                "i-high": "imin",
+            })
+            ones = "(18446744073709551615u64, 18446744073709551615u64)"
+            high = "(0u64, 9223372036854775808u64)"
+            with open(port / "port.blood", "a") as file:
+                file.write(f'''
+test "wide erased bits keep rustc type identity" {{
+    let ones = {ones}
+    let high = {high}
+    let bu1 = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert call_u(mut bu1, ones) == "{oracle['u-ones']}"
+    let bi1 = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert call_i(mut bi1, ones) == "{oracle['i-ones']}"
+    let bu2 = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert call_u(mut bu2, high) == "{oracle['u-high']}"
+    let bi2 = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert call_i(mut bi2, high) == "{oracle['i-high']}"
+    let direct = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert Buffer_format<[Option<u8>; 39], (u64, u64)>(mut direct, ones) == "{oracle['u-ones']}"
+}}
+''')
+            env, check, check_report = run_blood(port, root)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(check_report.get("diagnostics"), [], check_report)
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "test-db"],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            output = result.stdout + result.stderr
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output, output[-2500:])
+
+            negative = root / "negative-port"
+            shutil.copytree(port, negative)
+            with open(negative / "port.blood", "a") as file:
+                file.write(f'''
+test "signed wide key is not the unsigned witness" {{
+    let wrong = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert Buffer_format<[Option<u8>; 40], (u64, u64)>(mut wrong, {ones}) == "must not typecheck"
+}}
+''')
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "negative-db"],
+                cwd=negative, env=env, capture_output=True, text=True, timeout=600,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output[-2500:])
+            self.assertIn("refused=1", output, output[-2500:])
+            self.assertIn("type_mismatch", output, output[-2500:])
+
+    def test_same_width_wide_impls_use_static_rustc_dispatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fixture = wide_dispatch_fixture(same_width=True)
+            source = root / "wide_same.rs"
+            source.write_text(fixture)
+            port = root / "port"
+            subprocess.run(
+                [*CLI, source, port],
+                check=True, capture_output=True, text=True, timeout=600,
+            )
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in report["functions"]}
+            for name in ["Buffer_format", "u128_write", "i128_write", "call_u", "call_i"]:
+                self.assertIsNone(functions[name]["todo"], functions[name])
+            instances = {item["name"]: item for item in report["instances"]}
+            self.assertIsNone(instances["Buffer_format__u128"]["todo"], instances["Buffer_format__u128"])
+            self.assertIsNone(instances["Buffer_format__i128"]["todo"], instances["Buffer_format__i128"])
+            blood = (port / "port.blood").read_text()
+            self.assertNotIn("impl BaTrait_private_Sealed", blood)
+            self.assertIn("u128_write(i, mut baDirectBuffer", blood)
+            self.assertIn("i128_write(i, mut baDirectBuffer", blood)
+
+            oracle_source = root / "oracle.rs"
+            oracle_source.write_text(fixture + r'''
+fn main() {
+    let mut unsigned_ones = Buffer { bytes: [MaybeUninit::new(88); 40] };
+    println!("u-ones={}", call_u(&mut unsigned_ones, u128::MAX));
+    let mut signed_ones = Buffer { bytes: [MaybeUninit::new(88); 40] };
+    println!("i-ones={}", call_i(&mut signed_ones, -1i128));
+}
+''')
+            binary = root / "oracle"
+            subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", oracle_source, "-O", "-o", binary], check=True)
+            oracle = dict(
+                line.split("=", 1)
+                for line in subprocess.check_output([binary], text=True).splitlines()
+            )
+            self.assertEqual(oracle, {"u-ones": "umax", "i-ones": "minus"})
+            ones = "(18446744073709551615u64, 18446744073709551615u64)"
+            with open(port / "port.blood", "a") as file:
+                file.write(f'''
+test "same width wide static dispatch" {{
+    let ones = {ones}
+    let unsigned = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert call_u(mut unsigned, ones) == "{oracle['u-ones']}"
+    let signed = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert call_i(mut signed, ones) == "{oracle['i-ones']}"
+    let nested_unsigned = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert outer_u(mut nested_unsigned, ones) == "{oracle['u-ones']}"
+    let nested_signed = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert outer_i(mut nested_signed, ones) == "{oracle['i-ones']}"
+}}
+''')
+            env, check, check_report = run_blood(port, root)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(check_report.get("diagnostics"), [], check_report)
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "test-db"],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            output = result.stdout + result.stderr
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output, output[-2500:])
+
+            negative = root / "negative-port"
+            shutil.copytree(port, negative)
+            with open(negative / "port.blood", "a") as file:
+                file.write(f'''
+test "same width erased types have no dynamic witness" {{
+    let direct = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert Buffer_format<[Option<u8>; 39], (u64, u64)>(mut direct, {ones}) == "must not typecheck"
+}}
+''')
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "negative-db"],
+                cwd=negative, env=env, capture_output=True, text=True, timeout=600,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output[-2500:])
+            self.assertIn("refused=1", output, output[-2500:])
 
     def test_duplicate_constant_values_must_match(self):
         def limits(equal):
@@ -549,6 +771,20 @@ def pinned_buffer_format_positive():
             lines.append(f"    assert {variable}.bytes[{index}] == {byte(expected)}")
         return lines
 
+    def format_wide_case(variable, tuple_value, text):
+        assoc_width = 39
+        offset = assoc_width - len(text)
+        lines = [
+            f"    let {variable} = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}",
+            f"    assert Buffer_format<[Option<u8>; 39], (u64, u64)>(mut {variable}, {tuple_value}) == \"{text}\"",
+        ]
+        for index in range(40):
+            expected = 88
+            if index < assoc_width and index >= offset:
+                expected = ord(text[index - offset])
+            lines.append(f"    assert {variable}.bytes[{index}] == {byte(expected)}")
+        return lines
+
     lines = ['test "pinned buffer format writes through byte views" {']
     lines.extend(format_case("fmt8", 3, "u8", "u8", 255))
     lines.append('    assert Buffer_format<[Option<u8>; 3], u8>(mut fmt8, 7u8) == "7"')
@@ -558,6 +794,9 @@ def pinned_buffer_format_positive():
     lines.extend(format_case("fmt16", 5, "u16", "u16", 65535))
     lines.extend(format_case("fmt32", 10, "u32", "u32", 4294967295))
     lines.extend(format_case("fmt64", 20, "u64", "u64", 18446744073709551615))
+    lines.extend(format_wide_case("fmt128zero", "(0u64, 0u64)", "0"))
+    lines.extend(format_wide_case("fmt128high", "(0u64, 9223372036854775808u64)", "170141183460469231731687303715884105728"))
+    lines.extend(format_wide_case("fmt128max", "(18446744073709551615u64, 18446744073709551615u64)", "340282366920938463463374607431768211455"))
     lines.append("}")
     return "\n".join(lines) + "\n"
 
@@ -597,6 +836,9 @@ itoa = {{ path = "{checkout}" }}
     println!("u64={}", buffer.format(18446744073709551615u64));
     println!("usize={}", buffer.format(123456789usize));
     println!("u128={}", buffer.format(123456789u128));
+    println!("u128zero={}", buffer.format(0u128));
+    println!("u128high={}", buffer.format(1u128 << 127));
+    println!("u128max={}", buffer.format(u128::MAX));
 }
 ''')
     output = subprocess.run(
@@ -632,6 +874,9 @@ class PinnedItoaSliceBuffer(unittest.TestCase):
                 "u64": "18446744073709551615",
                 "usize": "123456789",
                 "u128": "123456789",
+                "u128zero": "0",
+                "u128high": "170141183460469231731687303715884105728",
+                "u128max": "340282366920938463463374607431768211455",
             })
             with open(port / "port.blood", "a") as file:
                 file.write(PINNED_POSITIVE)
@@ -659,6 +904,46 @@ class PinnedItoaSliceBuffer(unittest.TestCase):
             self.assertIn("executed=6 passed=3 failed=3 skipped=0 refused=0", output, output[-2500:])
             self.assertIn("assertion_failed", output)
             self.assertIn("bounds_check", output)
+
+            shadow = root / "itoa-shadow"
+            shutil.copytree(checkout, shadow)
+            with open(shadow / "src/lib.rs", "a") as file:
+                file.write("\n\npub fn call_u128(buffer: &mut Buffer, value: u128) -> &str { buffer.format(value) }\n")
+            shadow_port = root / "shadow-port"
+            subprocess.run(
+                [*CLI, shadow / "Cargo.toml", shadow_port],
+                check=True, capture_output=True, text=True, timeout=600,
+            )
+            shadow_report = json.loads((shadow_port / "translation.json").read_text())
+            shadow_functions = {item["name"]: item for item in shadow_report["functions"]}
+            self.assertIsNone(shadow_functions["call_u128"]["todo"], shadow_functions["call_u128"])
+            shadow_instances = {item["name"]: item for item in shadow_report["instances"]}
+            self.assertIsNone(
+                shadow_instances["Buffer_format__u128"]["todo"],
+                shadow_instances["Buffer_format__u128"],
+            )
+            with open(shadow_port / "port.blood", "a") as file:
+                file.write(f'''
+test "pinned u128 specialized format edge bits" {{
+    let high = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert call_u128(mut high, (0u64, 9223372036854775808u64)) == "{oracle['u128high']}"
+    assert high.bytes[39] == Option<u8>.Some(88u8)
+    let max = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}
+    assert call_u128(mut max, (18446744073709551615u64, 18446744073709551615u64)) == "{oracle['u128max']}"
+    assert max.bytes[39] == Option<u8>.Some(88u8)
+}}
+''')
+            shadow_root = root / "shadow-dbs"
+            shadow_root.mkdir()
+            env, check, check_report = run_blood(shadow_port, shadow_root)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(check_report.get("diagnostics"), [], check_report)
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "shadow-test-db"],
+                cwd=shadow_port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            output = result.stdout + result.stderr
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output, output[-2500:])
 
 
 if __name__ == "__main__":

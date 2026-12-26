@@ -1717,12 +1717,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             lowered[1] = Some(self.direct_value(args[1])?);
             lowered[0] = Some(self.direct_value(args[0])?);
         } else {
+            let byte_buffer_formals: Vec<_> = declaration_sig
+                .inputs()
+                .iter()
+                .map(|&declaration_ty| self.byte_buffer_projection(declaration_ty).is_some())
+                .collect();
             for (index, arg) in args.iter().enumerate() {
                 let mut function_arg: &'tcx Expr<'tcx> = *arg;
                 while let E::Use(inner, _) | E::DropTemps(inner) = function_arg.kind {
                     function_arg = inner;
                 }
-                lowered[index] = Some(if let Some(buffer) = self.byte_buffer_operation_arg(arg)? {
+                lowered[index] = Some(if let Some(buffer) = self.byte_buffer_operation_arg(
+                    arg,
+                    byte_buffer_formals.get(index).copied().unwrap_or(false),
+                )? {
                     buffer
                 } else if let E::Closure(closure) = function_arg.kind {
                     // The operation's callback ABI consumes by-value inputs,
@@ -1774,9 +1782,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             .zip(sig.inputs().iter().zip(declaration_sig.inputs()))
             .enumerate()
         {
-            let raw_ty = if owner == tr
-                && iterator_related_trait(tcx, owner)
-                && has_owner_projection(tcx, owner, implementor, actual_ty)
+            let raw_ty = if self.byte_buffer_projection(declaration_ty).is_some()
+                || (owner == tr
+                    && iterator_related_trait(tcx, owner)
+                    && has_owner_projection(tcx, owner, implementor, actual_ty))
             {
                 declaration_ty
             } else {

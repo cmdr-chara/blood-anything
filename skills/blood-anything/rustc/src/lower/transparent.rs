@@ -1,7 +1,7 @@
 use super::{ByteBufferCast, Lower, block};
 use crate::types::{array_len, ident};
 use hir::{Expr, ExprKind as E, Mutability, UnOp};
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeckResults};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeVisitableExt, TypeckResults};
 use rustc_span::def_id::DefId;
 
 #[derive(Clone, Copy)]
@@ -288,7 +288,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         expr: &'tcx Expr<'tcx>,
     ) -> Option<ByteBufferCast<'tcx>> {
         let expr = Self::strip_transparent_trivial(expr);
-        let E::MethodCall(_, cast_input, [], _) = expr.kind else {
+        let E::MethodCall(segment, cast_input, [], _) = expr.kind else {
             return None;
         };
         let cast = self.check.type_dependent_def_id(expr.hir_id)?;
@@ -301,12 +301,25 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let ty::RawPtr(pointee, Mutability::Mut) = self.check.expr_ty(expr).kind() else {
             return None;
         };
-        let ty::Alias(_, alias) = pointee.kind() else {
+        // A specialized instance normalizes the expression type to the
+        // concrete array, while the checked generic argument still records
+        // the projection written in Rust. Use that typed HIR argument as the
+        // identity proof and require its instantiation to be exactly the
+        // pointee rustc selected for this cast.
+        let args = segment.args?;
+        let [hir::GenericArg::Type(written_ty)] = args.args else {
+            return None;
+        };
+        let written = self.check.raw.node_type(written_ty.hir_id);
+        let ty::Alias(_, alias) = written.kind() else {
             return None;
         };
         let ty::AliasTyKind::Projection { def_id: assoc } = alias.kind else {
             return None;
         };
+        if self.check.instantiate(written) != *pointee {
+            return None;
+        }
         let owner = self.tcx.parent(assoc);
         self.program.types.byte_assoc_array_impls(owner, assoc)?;
 
@@ -346,7 +359,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // reborrow `&mut *ptr` feeding a trait operation whose formal input is
     // the proven associated buffer type. Removing the entry makes a second
     // use of the raw pointer fail conservatively instead of aliasing a view.
-    fn byte_buffer_cast_arg(&mut self, expr: &'tcx Expr<'tcx>) -> Option<String> {
+    pub(super) fn byte_buffer_cast_place(&mut self, expr: &'tcx Expr<'tcx>) -> Option<String> {
         let expr = Self::strip_transparent_trivial(expr);
         let E::AddrOf(hir::BorrowKind::Ref, Mutability::Mut, deref) = expr.kind else {
             return None;
@@ -363,8 +376,69 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return None;
         };
         let cast = self.byte_buffer_casts.remove(&key)?;
-        let source = self.expr(cast.source).ok()?;
-        Some(format!("({source})[..]"))
+        self.expr(cast.source).ok()
+    }
+
+    fn byte_buffer_cast_arg(&mut self, expr: &'tcx Expr<'tcx>) -> Option<String> {
+        self.byte_buffer_cast_place(expr)
+            .map(|source| format!("({source})[..]"))
+    }
+
+
+    // A statically resolved impl method may receive the concrete associated
+    // buffer type rather than the projection seen by the generic caller.
+    // Recover the rustc identity from the impl trait and require the formal
+    // mutable input to be exactly that normalized associated array.
+    pub(super) fn direct_byte_buffer_width(&self, method: DefId, formal: Ty<'tcx>) -> Option<u64> {
+        let tcx = self.tcx;
+        let imp = tcx.impl_of_assoc(method)?;
+        if !matches!(tcx.def_kind(imp), hir::def::DefKind::Impl { of_trait: true }) {
+            return None;
+        }
+        let tr = tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization();
+        let owner = tr.def_id;
+        let implementor = tr.self_ty();
+        if implementor.has_non_region_param() {
+            return None;
+        }
+        let formal = tcx
+            .try_normalize_erasing_regions(
+                ty::TypingEnv::fully_monomorphized(),
+                ty::Unnormalized::new_wip(formal),
+            )
+            .unwrap_or(formal);
+        let ty::Ref(_, pointee, Mutability::Mut) = formal.kind() else {
+            return None;
+        };
+        let ty::Array(element, len) = pointee.kind() else {
+            return None;
+        };
+        if !crate::types::maybe_uninit_u8(tcx, *element) {
+            return None;
+        }
+        let width = array_len(tcx, *len)?;
+        for item in tcx.associated_items(owner).in_definition_order() {
+            if !matches!(item.kind, ty::AssocKind::Type { .. }) {
+                continue;
+            }
+            let projection = Ty::new_projection(tcx, ty::IsRigid::No, item.def_id, [implementor]);
+            let normalized = tcx
+                .try_normalize_erasing_regions(
+                    ty::TypingEnv::fully_monomorphized(),
+                    ty::Unnormalized::new_wip(projection),
+                )
+                .ok()?;
+            if normalized == *pointee
+                && self
+                    .program
+                    .types
+                    .byte_assoc_array_impls(owner, item.def_id)
+                    .is_some()
+            {
+                return Some(width);
+            }
+        }
+        None
     }
 
     pub(super) fn byte_buffer_projection(&self, ty: Ty<'tcx>) -> Option<(DefId, DefId)> {
@@ -391,8 +465,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     pub(super) fn byte_buffer_operation_arg(
         &mut self,
         expr: &'tcx Expr<'tcx>,
+        formal: bool,
     ) -> Result<Option<String>, String> {
-        if self.byte_buffer_projection(self.check.expr_ty(expr)).is_none() {
+        if !formal && self.byte_buffer_projection(self.check.expr_ty(expr)).is_none() {
             return Ok(None);
         }
         if let Some(code) = self.byte_buffer_cast_arg(expr) {

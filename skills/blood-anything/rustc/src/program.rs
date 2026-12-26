@@ -3938,6 +3938,8 @@ impl<'tcx> Program<'tcx> {
     // In particular, usize/u64 and isize/i64 can collide after erasure.
     fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
         let tcx = self.types.tcx;
+        let associated = associated_types(tcx, tr);
+        let encode_trait_parameters = encodes_trait_type_parameters(tcx, tr);
         let mut rows = Vec::new();
         for &imp in self
             .types
@@ -3947,50 +3949,80 @@ impl<'tcx> Program<'tcx> {
             .flatten()
         {
             let ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
-            if ty.has_non_region_param() || wide_int(ty) || crate::types::uninhabited_ty(tcx, ty, 0)
+            if ty.has_non_region_param() || crate::types::uninhabited_ty(tcx, ty, 0)
             {
                 continue;
             }
             if let Ok(name) = self.types.blood(ty) {
-                rows.push((imp, ty, name));
+                // Two implementations overlap in Blood only when their whole
+                // rendered impl head overlaps: Self plus every explicit trait
+                // argument and associated projection that the witness carries.
+                // Rust type identities that survive in those arguments are
+                // therefore legitimate dispatch discriminants.
+                let mut key = vec![name.clone()];
+                let imp_trait = tcx
+                    .impl_trait_ref(imp)
+                    .instantiate_identity()
+                    .skip_normalization();
+                if encode_trait_parameters {
+                    for argument in imp_trait.args.types().skip(1) {
+                        key.push(
+                            self.types
+                                .blood(argument)
+                                .unwrap_or_else(|_| "opaque".to_owned()),
+                        );
+                    }
+                }
+                for &item in &associated {
+                    key.push(
+                        implemented_type(tcx, ty, item)
+                            .and_then(|implemented| self.types.blood(implemented).ok())
+                            .unwrap_or_else(|| "opaque".to_owned()),
+                    );
+                }
+                rows.push((imp, ty, name, key));
             }
         }
-        // Equal Blood representations are normally ambiguous. Keep one member
-        // of a collision group only when associated types and constants are
-        // equal and every duplicate method is a rustc-resolved width-preserving
-        // forwarder to that canonical impl. Otherwise either implementation
-        // could change behavior depending on a Rust type distinction that
-        // Blood no longer carries.
-        let mut groups: Vec<(String, Vec<(DefId, Ty<'tcx>, String)>)> = Vec::new();
-        for row in rows {
-            if let Some((_, group)) = groups.iter_mut().find(|(name, _)| name == &row.2) {
-                group.push(row);
+        // Blood coherence rejects overlapping implementations for the same
+        // erased Self representation even when their trait arguments differ.
+        // Therefore at most one row can survive each Self collision. A row is
+        // sound when every competing row either has a different rendered impl
+        // head—so a well-typed use of that other row cannot select this one—or
+        // is proved observationally equivalent to it. Distinct heads do not
+        // recover the competing implementations, but they do make the chosen
+        // one exact for the rustc identity encoded in its own arguments.
+        let mut groups: Vec<(String, Vec<(DefId, Ty<'tcx>, String, Vec<String>)>)> = Vec::new();
+        for (imp, ty, name, key) in rows {
+            if let Some((_, group)) = groups.iter_mut().find(|(old, _)| *old == name) {
+                group.push((imp, ty, name, key));
             } else {
-                groups.push((row.2.clone(), vec![row]));
+                groups.push((name.clone(), vec![(imp, ty, name, key)]));
             }
         }
         let mut selected = Vec::new();
         for (_, group) in groups {
             if group.len() == 1 {
-                selected.extend(group);
+                selected.extend(group.into_iter().map(|(imp, ty, name, _)| (imp, ty, name)));
                 continue;
             }
             let canonical = (0..group.len()).find(|&canonical| {
-                let (canonical_imp, canonical_ty, _) = group[canonical];
-                group.iter().enumerate().all(|(index, &(duplicate_imp, duplicate_ty, _))| {
+                let (canonical_imp, canonical_ty, _, canonical_key) = &group[canonical];
+                group.iter().enumerate().all(|(index, (duplicate_imp, duplicate_ty, _, key))| {
                     index == canonical
+                        || key != canonical_key
                         || forwarding_equivalent_impls(
                             tcx,
                             tr,
-                            canonical_imp,
-                            canonical_ty,
-                            duplicate_imp,
-                            duplicate_ty,
+                            *canonical_imp,
+                            *canonical_ty,
+                            *duplicate_imp,
+                            *duplicate_ty,
                         )
                 })
             });
             if let Some(canonical) = canonical {
-                selected.push(group[canonical].clone());
+                let (imp, ty, name, _) = group[canonical].clone();
+                selected.push((imp, ty, name));
             }
         }
         selected

@@ -716,55 +716,21 @@ pub fn associated_types(tcx: TyCtxt<'_>, tr: DefId) -> Vec<DefId> {
             inherited(tcx, parent, seen, out);
         }
     }
-    fn used_projections(ty: Ty<'_>, out: &mut HashSet<DefId>) {
-        for arg in ty.walk() {
-            let Some(ty) = arg.as_type() else {
-                continue;
-            };
-            if let ty::Alias(_, alias) = ty.kind()
-                && let ty::AliasTyKind::Projection { def_id } = alias.kind
-                && matches!(alias.args.type_at(0).kind(), ty::Param(param) if param.name == rustc_span::kw::SelfUpper)
-            {
-                out.insert(def_id);
-            }
-        }
-    }
     let mut out = direct(tcx, tr);
     let mut available = Vec::new();
     inherited(tcx, tr, &mut HashSet::new(), &mut available);
     if available.is_empty() {
         return out;
     }
-    let mut used = HashSet::new();
-    for item in tcx.associated_items(tr).in_definition_order() {
-        match item.kind {
-            ty::AssocKind::Fn { .. } => {
-                let sig = tcx.liberate_late_bound_regions(
-                    item.def_id,
-                    tcx.fn_sig(item.def_id)
-                        .instantiate_identity()
-                        .skip_norm_wip(),
-                );
-                for ty in sig.inputs_and_output.iter() {
-                    used_projections(ty, &mut used);
-                }
-            }
-            ty::AssocKind::Const { .. } => {
-                used_projections(
-                    tcx.type_of(item.def_id)
-                        .instantiate_identity()
-                        .skip_norm_wip(),
-                    &mut used,
-                );
-            }
-            _ => {}
-        }
-    }
     for item in available {
-        if used.contains(&item)
-            && !out
-                .iter()
-                .any(|old| tcx.item_name(*old) == tcx.item_name(item))
+        // Inherited projections are part of the implementing type's rustc
+        // identity even when no operation mentions them. Keeping them in the
+        // witness head can distinguish implementations whose Self types erase
+        // to the same Blood representation; collisions that remain are handled
+        // separately by the equivalence proof.
+        if !out
+            .iter()
+            .any(|old| tcx.item_name(*old) == tcx.item_name(item))
         {
             out.push(item);
         }

@@ -1123,7 +1123,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && def.non_enum_variant().fields.is_empty()
                         && !def.has_dtor(self.tcx))
             }
-            _ => scalar(t),
+            // Wide integers are finite scalar Rust identities even though
+            // Blood erases both pairs to (u64, u64). Keeping them in an
+            // instance key lets rustc resolve divergent trait impls in the
+            // specialized body instead of guessing from the erased tuple.
+            _ => scalar(t) || wide_int(t),
         };
         // i128 and u128 both map to (u64, u64). A generic default method
         // cannot select a trait witness on that tuple. Keep the Rust Self
@@ -2368,7 +2372,31 @@ impl<'tcx> Lower<'_, 'tcx> {
                         true
                     }
                 });
-            let mut value = if let Some(&binding) = bound_args.and_then(|args| args.get(index)) {
+            let byte_width = declared
+                .get(index)
+                .and_then(|formal| self.direct_byte_buffer_width(key.id, *formal));
+            let byte_buffer = byte_width.and_then(|width| {
+                self.byte_buffer_cast_place(arg)
+                    .map(|source| (width, source))
+            });
+            let mut value = if let Some((width, source)) = byte_buffer {
+                let suffix = format!("{}_{index}", arg.hir_id.local_id.as_u32());
+                let buffer = format!("baDirectBuffer{suffix}");
+                let width_name = format!("baDirectWidth{suffix}");
+                let input = format!("baDirectIn{suffix}");
+                let output = format!("baDirectOut{suffix}");
+                setup.push(format!(
+                    "let {buffer}: [Option<u8>; {width}] = [Option<u8>.None; {width}]"
+                ));
+                setup.push(format!("let {width_name}: u64 = {width}"));
+                setup.push(format!(
+                    "for {input} in 0u64..{width_name} {{ {buffer}[{input}] = {source}[{input}] }}"
+                ));
+                setup.push(format!(
+                    "defer {{ for {output} in 0u64..{width_name} {{ {source}[{output}] = {buffer}[{output}] }} }}"
+                ));
+                buffer
+            } else if let Some(&binding) = bound_args.and_then(|args| args.get(index)) {
                 binding.to_owned()
             } else if index == 0
                 && let Some(binding) = payload
