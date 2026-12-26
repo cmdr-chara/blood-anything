@@ -271,6 +271,11 @@ pub fn generic_all<I: Iterator, F: FnMut(I::Item) -> bool>(mut it: I, f: F) -> b
 pub fn generic_any<I: Iterator, F: FnMut(I::Item) -> bool>(mut it: I, f: F) -> bool { it.any(f) }
 pub fn try_all_case() -> i32 { if generic_all(TryCustom::new(), small) { 1 } else { 0 } }
 pub fn try_any_case() -> i32 { if generic_any(TryCustom::new(), hundred) { 1 } else { 0 } }
+pub fn try_ref_all_case() -> i32 {
+    let mut custom = TryCustom::new();
+    if generic_all(&mut custom, small) { 1 } else { 0 }
+}
+pub fn inclusive_range_all_case() -> i32 { if generic_all(1..=5, small) { 1 } else { 0 } }
 pub fn try_fused_all_case() -> i32 {
     let mut fused = TryCustom::new().fuse();
     if fused.all(small) { 1 } else { 0 }
@@ -317,6 +322,12 @@ fn main() {
             )
             self.assertEqual(
                 functions["try_any_case"]["todo"], "iterator try_fold witness"
+            )
+            self.assertEqual(
+                functions["try_ref_all_case"]["todo"], "iterator try_fold witness"
+            )
+            self.assertEqual(
+                functions["inclusive_range_all_case"]["todo"], "iterator try_fold witness"
             )
             self.assertEqual(functions["try_fused_all_case"]["todo"], "fused try_fold override")
             self.assertIn(
@@ -387,6 +398,39 @@ fn main() {
             self.assertTrue(json.loads(check.stdout)["ok"])
 
 
+
+
+    def test_non_iterator_associated_borrowed_outputs_stay_blocked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "pixel.rs"
+            source.write_text(r"""
+pub trait Pixel: Copy {
+    type Subpixel;
+    const CHANNEL_COUNT: u8;
+    fn channels(&self) -> &[Self::Subpixel];
+}
+pub struct Layout { pub channels: u8, pub width: u32 }
+pub struct FlatSamples<S> { pub samples: S, pub layout: Layout }
+impl<'a, T> FlatSamples<&'a [T]> {
+    pub fn with_monocolor<P>(pixel: &'a P, width: u32) -> Self
+    where P: Pixel<Subpixel = T> {
+        FlatSamples {
+            samples: pixel.channels(),
+            layout: Layout { channels: P::CHANNEL_COUNT, width },
+        }
+    }
+}
+""")
+            port = root / "port"
+            result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            translation = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in translation["functions"]}
+            self.assertIn(
+                functions["FlatSamples___a__T___with_monocolor"]["todo"],
+                {"borrowed trait operation result", "generic trait operation"},
+            )
 
     def test_iterator_item_specializations_share_symbolic_next(self):
         with tempfile.TemporaryDirectory() as temporary:

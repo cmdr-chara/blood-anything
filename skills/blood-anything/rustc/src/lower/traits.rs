@@ -403,6 +403,12 @@ pub(super) fn iterator_try_fold_overridden<'tcx>(
     true
 }
 
+fn iterator_related_trait(tcx: TyCtxt<'_>, owner: DefId) -> bool {
+    tcx.lang_items()
+        .iterator_trait()
+        .is_some_and(|iterator| trait_includes(tcx, owner, iterator))
+}
+
 fn has_owner_projection<'tcx>(
     tcx: TyCtxt<'tcx>,
     owner: DefId,
@@ -617,6 +623,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     )
             });
         if symbolic_associations
+            && iterator_related_trait(self.tcx, owner)
             && has_self_projection
             && let Ok(mapped) = self
                 .program
@@ -1555,7 +1562,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             .zip(sig.inputs().iter().zip(declaration_sig.inputs()))
             .enumerate()
         {
-            let raw_ty = if owner == tr && has_owner_projection(tcx, owner, implementor, actual_ty) {
+            let raw_ty = if owner == tr
+                && iterator_related_trait(tcx, owner)
+                && has_owner_projection(tcx, owner, implementor, actual_ty)
+            {
                 declaration_ty
             } else {
                 actual_ty
@@ -1893,7 +1903,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             let declaration_value = result_parts(tcx, declaration_sig.output())
                 .map(|(value, _)| value)
                 .unwrap_or(value);
-            let output_value = if owner == tr && has_owner_projection(tcx, owner, implementor, raw_value) {
+            let output_value = if owner == tr
+                && iterator_related_trait(tcx, owner)
+                && has_owner_projection(tcx, owner, implementor, raw_value)
+            {
                 declaration_value
             } else {
                 value
@@ -1950,7 +1963,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Err("borrowed trait operation result".into());
             }
             output(
-                if owner == tr && has_owner_projection(tcx, owner, implementor, sig.output()) {
+                if owner == tr
+                    && iterator_related_trait(tcx, owner)
+                    && has_owner_projection(tcx, owner, implementor, sig.output())
+                {
                     declaration_sig.output()
                 } else {
                     sig.output()

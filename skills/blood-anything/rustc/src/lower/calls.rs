@@ -1536,10 +1536,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let Some(actual) = instantiation
                     .get(index as usize)
                     .and_then(|arg| arg.as_type())
-                    .filter(|actual| !actual.has_non_region_param() && !actual.is_primitive())
                 else {
                     continue;
                 };
+                let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
                 let local = actual
                     .peel_refs()
                     .ty_adt_def()
@@ -1559,6 +1559,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ) {
                         return Err("iterator try_fold witness".into());
                     }
+                }
+                if !concrete_external {
+                    continue;
                 }
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
                     // Both String and &str map to Blood str. Only accept the
