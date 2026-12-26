@@ -316,7 +316,18 @@ pub fn cell(v: &mut Vec<std::cell::Cell<u32>>) { v.remove(0); }
 pub fn append_views<'a>(dst: &mut Vec<&'a u32>, src: &mut Vec<&'a u32>) {
     dst.append(src);
 }
-pub fn split_views(v: &mut Vec<&u32>) { v.split_off(0); }
+pub fn split_views(v: &mut Vec<&u32>) { let _ = v.split_off(0); }
+pub struct Wrapped { pub inner: Row }
+impl std::ops::Deref for Wrapped {
+    type Target = Row;
+    fn deref(&self) -> &Row { &self.inner }
+}
+impl std::ops::DerefMut for Wrapped {
+    fn deref_mut(&mut self) -> &mut Row { &mut self.inner }
+}
+pub fn split_deref(w: &mut Wrapped) { let _ = w.data.split_off(0); }
+pub fn flip_deref(w: &mut Wrapped) { w.data.reverse(); }
+pub fn take_deref(w: &mut Wrapped) { Vec::swap_remove(&mut w.data, 0); }
 pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
@@ -327,6 +338,8 @@ pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(
         self.assertIn("vector edit", todos["borrowed"])
         self.assertIn("reverse of a non-scalar", todos["reverse_slice"])
         self.assertIn("split_off of borrowed elements", todos["split_views"])
+        for name in ("split_deref", "flip_deref", "take_deref"):
+            self.assertIn("overloaded dereference", todos[name])
         self.assertIn("vector edit", todos["cell"])
         self.assertIn("VecDeque", todos["deque"])
 
