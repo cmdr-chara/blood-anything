@@ -114,7 +114,6 @@ pub fn probe(x: u32) -> u64 {
     };
     decimal(s).unwrap_or(-11.0).to_bits()
 }
-pub fn narrow(s: &str) -> Option<f32> { s.parse::<f32>().ok() }
 pub fn error(s: &str) -> Result<f64, String> {
     s.parse::<f64>().map_err(|e| e.to_string())
 }
@@ -126,7 +125,30 @@ test "parse errors and signed zero" {
     assert fallback("-.5") == -0.5 && fallback(".") == -11.0
     assert (try convert("x")).is_err() && (try convert("1.25")).ok().unwrap_or(0.0) == 1.25
 }
-""", ["narrow", "error"])
+""", ["error"])
+
+    def test_parse_f32(self):
+        self.translate(r"""
+pub fn narrow(s: &str) -> Option<f32> { s.parse::<f32>().ok() }
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 12 {
+        0 => "", 1 => "-0", 2 => "+1.e-4", 3 => "NaN", 4 => "-nAn", 5 => "-InFiNiTy",
+        6 => "1e-45", 7 => "-1e40", 8 => "1e-", 9 => "16777217",
+        10 => "3.4028235e38", _ => "1.00000005960464477539062500001"
+    };
+    narrow(s).unwrap_or(-11.0).to_bits() as u64
+}
+pub fn error(s: &str) -> Result<f32, String> {
+    s.parse::<f32>().map_err(|e| e.to_string())
+}
+""", """
+test "single rounding at a binary32 midpoint" {
+    assert narrow("1.000000059604644775390625").unwrap_or(0.0).to_bits() == 1065353216
+    assert narrow("1.00000005960464477539062500001").unwrap_or(0.0).to_bits() == 1065353217
+    assert narrow("-NaN").unwrap_or(0.0).to_bits() == 4290772992
+    assert narrow("1.0f").is_none()
+}
+""", ["error"])
 
     def test_split_to_owned_text(self):
         self.translate(r"""

@@ -4218,9 +4218,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         };
         // Parsing f32 through f64 would introduce double rounding.
-        if matches!(number.kind(), ty::Float(ty::FloatTy::F64)) {
-            self.helper("baParseF64");
-            return Ok(Some(format!("baParseF64({})", self.expr(text)?)));
+        if let ty::Float(width) = number.kind() {
+            let helper = match width {
+                ty::FloatTy::F32 => "baParseF32",
+                ty::FloatTy::F64 => "baParseF64",
+                _ => return Ok(None),
+            };
+            self.helper(helper);
+            return Ok(Some(format!("{helper}({})", self.expr(text)?)));
         }
         if !number.is_integral() || wide_int(number) {
             return Ok(None);
