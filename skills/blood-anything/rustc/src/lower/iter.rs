@@ -5040,17 +5040,31 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                     if let Some(place) = self.exclusive_place(place_expr, &mut place_setup)?
                         && place_setup.is_empty()
                     {
+                        let mut other_steps = Vec::new();
                         let (other_source, indexable) =
-                            self.pipeline(other, true, &mut setup, &mut steps, &mut item)?;
-                        self.seal_positions(&other_source, &mut steps);
-                        if !indexable || !steps.is_empty() {
+                            self.pipeline(other, true, &mut setup, &mut other_steps, &mut item)?;
+                        self.seal_positions(&other_source, &mut other_steps);
+                        let positional_other = !other_steps.is_empty() && other_source.starts_with("0..");
+                        if !(indexable || positional_other)
+                            || (!other_steps.is_empty() && !positional_other)
+                        {
                             return Err("zip iterable".into());
                         }
+                        steps.extend(other_steps);
+                        let other_value = if positional_other {
+                            item.clone()
+                        } else {
+                            format!("{other_source}[{binder}]")
+                        };
                         self.bindings.insert(key, format!("{place}[{binder}]"));
-                        self.bind_pattern(other_pat, &format!("{other_source}[{binder}]"), &mut steps)?;
+                        self.bind_pattern(other_pat, &other_value, &mut steps)?;
                         steps.push(self.expr(some.body)?);
                         let len = self.unique_local(format!("baZipLen{}", source.hir_id.local_id.as_u32()));
-                        setup.push(format!("let {len} = if {place}.len() < {other_source}.len() {{ {place}.len() }} else {{ {other_source}.len() }}"));
+                        let other_len = other_source
+                            .strip_prefix("0..")
+                            .map(str::to_string)
+                            .unwrap_or_else(|| format!("{other_source}.len()"));
+                        setup.push(format!("let {len} = if {place}.len() < {other_len} {{ {place}.len() }} else {{ {other_len} }}"));
                         setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
                         return Ok(block(&setup));
                     }
