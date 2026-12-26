@@ -5646,7 +5646,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     {
                         return Err("reassignable reference".into());
                     }
-                    let value = if let Some(init) = local.init {
+                    let value = if let Some(init) = local.init
+                        && local.els.is_none()
+                        && crate::types::shared_slice(ty)
+                        && let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = local.pat.kind
+                        && let Some(view) = self.stored_join_view(b, key, init)
+                    {
+                        view?
+                    } else if let Some(init) = local.init {
                         self.text_copy_value(init)?
                     } else {
                         if !matches!(local.pat.kind, PatKind::Binding(_, _, _, None)) {

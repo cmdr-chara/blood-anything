@@ -277,6 +277,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    fn text_join_owner(&self, id: DefId) -> Option<Ty<'tcx>> {
+        let tcx = self.tcx;
+        if id.is_local()
+            || !matches!(tcx.opt_item_name(id)?.as_str(), "join" | "concat")
+            || !matches!(tcx.crate_name(id.krate).as_str(), "alloc" | "std")
+            || tcx.trait_of_assoc(id).is_some()
+        {
+            return None;
+        }
+        let owner = tcx.type_of(tcx.impl_of_assoc(id)?).instantiate_identity();
+        Some(owner.skip_normalization())
+    }
+
     // Both method syntax and <[T]>::join/concat resolve to the inherent
     // slice methods in alloc. Avoid treating a similarly named trait as one.
     fn text_join_call(
@@ -285,28 +298,93 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Option<Code> {
-        if id.is_local() {
-            return None;
-        }
-        let tcx = self.tcx;
-        let sep = match (tcx.opt_item_name(id)?.as_str(), args) {
+        let owner = self.text_join_owner(id)?;
+        let sep = match (self.tcx.item_name(id).as_str(), args) {
             ("join", [sep]) => Some(sep),
             ("concat", []) => None,
             _ => return None,
         };
-        if !matches!(tcx.crate_name(id.krate).as_str(), "alloc" | "std")
-            || tcx.trait_of_assoc(id).is_some()
-        {
-            return None;
-        }
-        let owner = tcx
-            .type_of(tcx.impl_of_assoc(id)?)
-            .instantiate_identity()
-            .skip_normalization();
         if !owner.is_slice() {
             return Some(Err("join receiver".into()));
         }
         Some(self.join_text(receiver, sep))
+    }
+
+    fn is_join_receiver(&self, key: hir::HirId) -> bool {
+        let Some((_, hir::Node::Expr(parent))) = self.tcx.hir_parent_iter(key).next() else {
+            return false;
+        };
+        let id = match parent.kind {
+            E::MethodCall(_, recv, ..) if recv.hir_id == key => {
+                self.check.type_dependent_def_id(parent.hir_id)
+            }
+            E::Call(fun, [recv, ..])
+                if recv.hir_id == key
+                    && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() =>
+            {
+                Some(id)
+            }
+            _ => None,
+        };
+        id.and_then(|id| self.text_join_owner(id))
+            .is_some_and(|owner| owner.is_slice())
+    }
+
+    // Keep the slice as a real local view. Inlining the initializer into
+    // later joins would repeat bounds checks and reorder their effects.
+    pub(super) fn stored_join_view(
+        &mut self,
+        scope: &'tcx hir::Block<'tcx>,
+        key: hir::HirId,
+        init: &'tcx Expr<'tcx>,
+    ) -> Option<Code> {
+        let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = init.kind else {
+            return None;
+        };
+        if !matches!(place.kind, E::Index(..)) || !self.check.expr_ty(place).is_slice() {
+            return None;
+        }
+        let item = self.join_element(place)?;
+        if !item
+            .ty_adt_def()
+            .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
+        {
+            return None;
+        }
+
+        struct Uses<'a, 'b, 'tcx> {
+            lower: &'a Lower<'b, 'tcx>,
+            key: hir::HirId,
+            joined: bool,
+            other: bool,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for Uses<'_, '_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                let lower = self.lower;
+                if let E::Closure(c) = e.kind {
+                    self.other |= lower.tcx.closure_captures(c.def_id).iter()
+                        .any(|capture| capture.get_root_variable() == self.key);
+                }
+                if let E::Path(ref path) = e.kind
+                    && lower.check.qpath_res(path, e.hir_id) == Res::Local(self.key)
+                {
+                    let join = lower.is_join_receiver(e.hir_id);
+                    self.joined |= join;
+                    self.other |= !join;
+                }
+                if !self.other {
+                    intravisit::walk_expr(self, e);
+                }
+            }
+        }
+        let mut uses = Uses {
+            lower: self,
+            key,
+            joined: false,
+            other: false,
+        };
+        intravisit::Visitor::visit_block(&mut uses, scope);
+        (uses.joined && !uses.other).then(|| self.join_parts(place, item))
     }
 
     fn join_element(&self, expr: &'tcx Expr<'tcx>) -> Option<Ty<'tcx>> {
