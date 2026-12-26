@@ -866,8 +866,14 @@ mod powerset_private_probe {
 RS
 
 either_rlib=$(find "$probe/target/debug" -name 'libeither-*.rlib' | head -n 1)
+# Nightly can leave only a metadata stub in the rlib.
+set -- --extern either="$either_rlib"
+either_metadata="${either_rlib%.rlib}.rmeta"
+if [ -f "$either_metadata" ]; then
+    set -- "$@" --extern either="$either_metadata"
+fi
 rustc --edition 2021 --test "$probe/itertools-private-src/lib.rs" \
-    --extern either="$either_rlib" \
+    "$@" \
     --cfg 'feature="use_std"' --cfg 'feature="use_alloc"' \
     -o "$probe/itertools-private-test"
 "$probe/itertools-private-test" tuple_count_overflow_panics --quiet
