@@ -2638,7 +2638,7 @@ impl<'tcx> Program<'tcx> {
     // set of Rust instantiations. If an operation crosses two projection
     // owners, neither witness can name both types. Dispatch the free function
     // on this private bound and lower each instance with rustc instead.
-    fn float_dispatch(&self, key: Key<'tcx>) -> Option<(Operation, String)> {
+    fn float_dispatch(&self, key: Key<'tcx>) -> Option<(Operation<'tcx>, String)> {
         use rustc_infer::infer::TyCtxtInferExt;
         use rustc_infer::traits::Obligation;
         use rustc_middle::traits::ObligationCause;
@@ -2750,7 +2750,7 @@ impl<'tcx> Program<'tcx> {
 
     // Private float dispatch and direct local defaults need concrete
     // specializations. Projected operations have their own dispatch type.
-    pub fn default_targets(&self, op: &Operation) -> Vec<Key<'tcx>> {
+    pub fn default_targets(&self, op: &Operation<'tcx>) -> Vec<Key<'tcx>> {
         let tcx = self.types.tcx;
         let free_function = tcx.def_kind(op.method) == DefKind::Fn;
         if op.constant
