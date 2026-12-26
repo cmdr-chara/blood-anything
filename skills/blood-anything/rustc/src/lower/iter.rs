@@ -156,6 +156,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         names: &[&str],
         setup: &mut Vec<String>,
     ) -> Code {
+        // Rust implements FnMut for &mut F by forwarding to the same
+        // callable object. A reborrowed callable parameter can therefore be
+        // invoked without consuming or copying the parameter.
+        if let E::AddrOf(_, hir::Mutability::Mut, inner) = expr.kind
+            && let E::Path(ref path) = inner.kind
+            && let Res::Local(key) = self.check.qpath_res(path, inner.hir_id)
+            && let ty::Param(param) = self.check.expr_ty(inner).kind()
+            && self.program.functions[&self.key]
+                .callables
+                .contains_key(&param.index)
+        {
+            let callee = self
+                .bindings
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| self.local_name(key));
+            let moves = &self.program.functions[&self.key].callables[&param.index].moves;
+            let inputs = names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    if moves.get(index).copied().unwrap_or(false) {
+                        format!("move {name}")
+                    } else {
+                        (*name).to_owned()
+                    }
+                })
+                .collect::<Vec<_>>();
+            return Ok(format!("{callee}({})", inputs.join(", ")));
+        }
         if let ty::FnPtr(sig_tys, header) = self.check.expr_ty(expr).kind() {
             // A function pointer carries no environment, so the same callee
             // object can be evaluated once before the loop and invoked once

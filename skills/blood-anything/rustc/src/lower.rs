@@ -6368,11 +6368,21 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 }
             },
             PatKind::Struct(ref path, fields, rest) => {
-                let id = self
-                    .check
-                    .qpath_res(path, pat.hir_id)
-                    .opt_def_id()
-                    .ok_or("pattern constructor")?;
+                let resolved = self.check.qpath_res(path, pat.hir_id).opt_def_id();
+                let self_struct = || {
+                    if let ty::Adt(def, _) = self.check.pat_ty(pat).kind()
+                        && def.did().is_local()
+                        && def.is_struct()
+                    {
+                        Some(def.did())
+                    } else {
+                        None
+                    }
+                };
+                let id = match resolved {
+                    Some(id) => id,
+                    None => self_struct().ok_or("pattern constructor")?,
+                };
                 let kind = self.tcx.def_kind(id);
                 let ctor = if kind == hir::def::DefKind::Variant {
                     format!(".{}", ident(self.tcx.item_name(id)))
