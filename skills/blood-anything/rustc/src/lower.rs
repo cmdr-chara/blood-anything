@@ -4270,11 +4270,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 format!("({left}).1 == ({right}).1"),
             ]);
         }
-        if ty.is_numeric()
-            || ty.is_bool()
-            || ty.is_char()
-            || ty.is_array() && self.native_equality(ty)
-        {
+        if self.native_equality(ty) {
             return Ok(vec![format!("{left} == {right}")]);
         }
         if let ty::Tuple(fields) = ty.kind() {
@@ -4296,29 +4292,65 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let ty::Adt(def, args) = ty.kind() else {
             return Err("constant pattern type".into());
         };
-        if !def.did().is_local()
-            || !def.is_struct()
-            || def.has_dtor(self.tcx)
-            || !ty.is_structural_eq_shallow(self.tcx)
-        {
+        // Option has a library PartialEq implementation. For user types the
+        // shallow structural marker certifies derive only at this level.
+        let option = self.tcx.is_lang_item(def.did(), crate::LangItem::Option);
+        if def.has_dtor(self.tcx) || !(option || ty.is_structural_eq_shallow(self.tcx)) {
+            return Err("constant pattern type".into());
+        }
+        // External ADTs may instead use an erased or built-in representation
+        // (for example, Range is a tuple). Only project declared fields.
+        if !option && !def.did().is_local() {
+            let name = self.program.types.external_type(def.did())?;
+            if self.ty(ty)?.split('<').next() != Some(name.as_str()) {
+                return Err("constant pattern type".into());
+            }
+        }
+        if def.is_enum() {
+            let mut arms = Vec::new();
+            for variant in def.variants() {
+                let mut lhs = Vec::new();
+                let mut rhs = Vec::new();
+                let mut tests = Vec::new();
+                for (index, field) in variant.fields.iter().enumerate() {
+                    let field_ty = field.ty(self.tcx, args).skip_normalization();
+                    let a = self.unique_local(format!("baFieldL{index}"));
+                    let b = self.unique_local(format!("baFieldR{index}"));
+                    tests.extend(self.structural_equality(&a, field_ty, &b)?);
+                    let name = ident(field.name);
+                    lhs.push(if option { a } else { format!("{name}: {a}") });
+                    rhs.push(if option { b } else { format!("{name}: {b}") });
+                }
+                let pattern = |fields: Vec<String>| {
+                    let name = ident(variant.name);
+                    if fields.is_empty() {
+                        format!(".{name}")
+                    } else if option {
+                        format!(".{name}({})", fields[0])
+                    } else {
+                        format!(".{name} {{ {} }}", fields.join(", "))
+                    }
+                };
+                let equal = if tests.is_empty() {
+                    "true".to_owned()
+                } else {
+                    tests.join(" && ")
+                };
+                arms.push(format!("({}, {}) => {equal}", pattern(lhs), pattern(rhs)));
+            }
+            arms.push("_ => false".into());
+            return Ok(vec![format!(
+                "(match ({left}, {right}) {{ {} }})",
+                arms.join(", ")
+            )]);
+        }
+        if !def.is_struct() {
             return Err("constant pattern type".into());
         }
         let mut tests = Vec::new();
         for field in def.all_fields() {
-            let field_ty = self
-                .tcx
-                .type_of(field.did)
-                .instantiate(self.tcx, args)
-                .skip_normalization();
-            let name = if field
-                .name
-                .as_str()
-                .starts_with(|c: char| c.is_ascii_digit())
-            {
-                format!("field{}", field.name.as_str())
-            } else {
-                ident(field.name)
-            };
+            let field_ty = field.ty(self.tcx, args).skip_normalization();
+            let name = ident(field.name);
             tests.extend(self.structural_equality(
                 &format!("({left}).{name}"),
                 field_ty,
@@ -7420,25 +7452,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     let rhs = self.expr(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
-                // Derived equality on local structs compares leaf fields in
-                // order. Both operands are materialized once before the
-                // leaf tests, so effects keep Rust's left-to-right order;
-                // float leaves reproduce the NaN-unequal semantics exactly.
-                if matches!(op.node.as_str(), "==" | "!=")
-                    && left == self.check.expr_ty(y)
-                    && !left.is_ref()
-                    && matches!(left.kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local())
-                {
-                    if let Ok(tests) = (|| -> Result<Vec<String>, String> {
-                        let n = e.hir_id.local_id.as_u32();
-                        let a = self.unique_local(format!("baEqL{n}"));
-                        let b = self.unique_local(format!("baEqR{n}"));
+                // Compare both operands exactly once and in source order.
+                // Only use structural equality when every field supports it.
+                let comparison = left.peel_refs();
+                if equality && matches!(comparison.kind(), ty::Adt(..) | ty::Tuple(..)) {
+                    let n = e.hir_id.local_id.as_u32();
+                    let a = self.unique_local(format!("baEqL{n}"));
+                    let b = self.unique_local(format!("baEqR{n}"));
+                    if let Ok(tests) = self.structural_equality(&a, comparison, &b) {
                         let tycode = self.ty(left)?;
-                        let mut lines = vec![
-                            format!("let {a}: {tycode} = {}", self.expr(x)?),
-                            format!("let {b}: {tycode} = {}", self.expr(y)?),
-                        ];
-                        let tests = self.structural_equality(&a, left, &b)?;
                         let joined = if tests.is_empty() {
                             "true".to_owned()
                         } else {
@@ -7449,10 +7471,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         } else {
                             format!("!({joined})")
                         };
-                        lines.push(format!("({result})"));
-                        Ok(lines)
-                    })() {
-                        return Ok(block(&tests));
+                        return Ok(block(&[
+                            format!("let {a}: {tycode} = {}", self.expr(x)?),
+                            format!("let {b}: {tycode} = {}", self.expr(y)?),
+                            format!("({result})"),
+                        ]));
                     }
                 }
                 let textual = |ty: Ty<'tcx>| {
