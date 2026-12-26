@@ -18,6 +18,12 @@ struct MirValue<'tcx> {
 #[derive(Clone)]
 enum MirShape<'tcx> {
     Plain,
+    // A raw pointer produced by BoxDerefTransmute. The pointer itself is
+    // representationally collapsed to its referent; one dereference is the
+    // identity, after which the value is plain again.
+    BoxDeref,
+    // Number of erased shared-reference layers around an immutable snapshot.
+    SharedRef(usize),
     Tuple(Vec<MirValue<'tcx>>),
     Adt {
         variant: rustc_abi::VariantIdx,
@@ -484,6 +490,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         Ok(self.value(format!("{owner_name}.{constant}<{implementor}>()"), ty))
     }
 
+    // A box whose contents are plain immutable data has no observable
+    // ownership or destruction behavior in the value-level representation.
+    // Owned boxed slices use the equivalent vector representation.
+    fn plain_box(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        if !def.is_box() || !self.lower.program.types.global_allocator(args) {
+            return false;
+        }
+        let inner = args.type_at(0);
+        (self.lower.program.types.erased_box(args)
+            || matches!(inner.kind(), ty::Slice(_)))
+            && self.lower.program.types.cloneable_data(inner)
+    }
+
     fn eval_place(
         &mut self,
         place: mir::Place<'tcx>,
@@ -509,13 +531,49 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             mir::PlaceElem::Deref => {
                 if let ty::Ref(_, inner, _) = value.ty.kind() {
                     value.ty = *inner;
-                    Ok(value)
-                } else {
-                    Err("mir non-reference dereference".into())
+                    return Ok(value);
                 }
+                // The Blood representation erases a box whose ownership is
+                // indistinguishable from direct ownership, and represents an
+                // owned boxed slice as the corresponding vector. Dereferencing
+                // either form is therefore the identity on the machine value.
+                if let ty::Adt(_, args) = value.ty.kind()
+                    && self.plain_box(value.ty)
+                {
+                    value.ty = args.type_at(0);
+                    return Ok(value);
+                }
+                // A box-deref transmute below already collapses the pointer to
+                // its referent; exactly one subsequent dereference is the
+                // identity read. Unsized referents can never exist as plain
+                // owned MIR values, so a later dereference of one is another
+                // read through the erased reference.
+                if let MirShape::SharedRef(n) = value.shape {
+                    value.shape = if n == 1 {
+                        MirShape::Plain
+                    } else {
+                        MirShape::SharedRef(n - 1)
+                    };
+                    return Ok(value);
+                }
+                if matches!(value.shape, MirShape::BoxDeref) {
+                    value.shape = MirShape::Plain;
+                    return Ok(value);
+                }
+                if matches!(value.ty.kind(), ty::Slice(_) | ty::Str) {
+                    return Ok(value);
+                }
+                Err("mir non-reference dereference".into())
             }
             mir::PlaceElem::Field(field, field_ty) => {
                 let field_ty = self.instantiate(field_ty);
+                // rustc exposes the private pointer payload of Box when it
+                // lowers the built-in deref. For the erased/vector-backed
+                // representation that payload is representationally the box
+                // itself; only the later BoxDerefTransmute gives it meaning.
+                if field.as_usize() == 0 && self.plain_box(value.ty) {
+                    return Ok(value);
+                }
                 match value.shape.clone() {
                     MirShape::Tuple(fields) => fields
                         .get(field.as_usize())
@@ -525,7 +583,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .get(field.as_usize())
                         .cloned()
                         .ok_or_else(|| "mir adt projection".into()),
-                    MirShape::Plain => {
+                    MirShape::Plain | MirShape::BoxDeref | MirShape::SharedRef(_) => {
                         let access = match value.ty.kind() {
                             ty::Tuple(_) => format!("({}).{}", value.text, field.as_usize()),
                             ty::Adt(def, _) => {
@@ -609,7 +667,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         shape: value.shape,
                     });
                 }
-                Ok(value)
+                let layers = match value.shape {
+                    MirShape::SharedRef(n) => n + 1,
+                    _ => 1,
+                };
+                Ok(MirValue {
+                    text: value.text,
+                    ty: value.ty,
+                    shape: MirShape::SharedRef(layers),
+                })
             }
             mir::Rvalue::Discriminant(place) => {
                 let base = self.eval_place(*place, env)?;
@@ -791,6 +857,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 .is_some_and(|bits| bits <= 32) =>
                     {
                         Ok(self.value(format!("({}).to_f64()", operand.text), target))
+                    }
+                    mir::CastKind::BoxDerefTransmute => {
+                        if let ty::Adt(_, args) = operand.ty.kind()
+                            && self.plain_box(operand.ty)
+                        {
+                            let inner = args.type_at(0);
+                            return Ok(MirValue {
+                                text: operand.text,
+                                ty: inner,
+                                shape: MirShape::BoxDeref,
+                            });
+                        }
+                        Err("mir opaque box dereference".into())
                     }
                     mir::CastKind::PtrToPtr | mir::CastKind::Transmute => {
                         Err("mir pointer cast".into())
@@ -1146,7 +1225,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     }
                     let ty = self.local_ty(dest.local);
                     let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
-                    if ty.needs_drop(self.tcx(), typing_env) {
+                    if ty.needs_drop(self.tcx(), typing_env) && !self.plain_box(ty) {
                         return Err("mir drop-bearing assignment".into());
                     }
                     let value = self.eval_rvalue(rvalue, ty, &env)?;
@@ -1176,6 +1255,26 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 let out = self.switch_expression(discr, targets, &env, gas, path);
                 path.remove(&start);
                 out
+            }
+            mir::TerminatorKind::Assert {
+                cond,
+                expected,
+                target,
+                ..
+            } => {
+                let cond = self.eval_operand(cond, &env)?;
+                let out = self.eval_block(*target, env, gas, path);
+                path.remove(&start);
+                let out = out?;
+                let text = format!(
+                    "{{ assert {} == {expected}\n{}\n}}",
+                    cond.text, out.text
+                );
+                Ok(MirValue {
+                    text,
+                    ty: out.ty,
+                    shape: out.shape,
+                })
             }
             mir::TerminatorKind::Drop { place, target, .. } => {
                 let ty = self.place_ty(*place);
@@ -2347,19 +2446,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.len() != self.tcx.generics_of(id).count() {
             return Ok(None);
         }
-        let input_types: Vec<_> = hir_args
-            .iter()
-            .map(|arg| self.check.expr_ty_adjusted(arg))
-            .collect();
+        let body = self.tcx.optimized_mir(id);
+        if body.arg_count != hir_args.len() {
+            return Ok(None);
+        }
+        // Method receivers are autoderefed/autoref'ed before they reach MIR,
+        // so the HIR expression type is not necessarily the callee input type.
+        // Validate ownership against the actual MIR parameters instead.
+        let input_types: Vec<_> = {
+            let probe = MirInline {
+                lower: self,
+                body,
+                args,
+                depth: 0,
+                aliases: std::cell::RefCell::new(HashMap::new()),
+                closures: std::cell::RefCell::new(HashMap::new()),
+                machine: false,
+            };
+            (1..=body.arg_count)
+                .map(|index| {
+                    probe.instantiate_ty(body.local_decls[mir::Local::from_usize(index)].ty)
+                })
+                .collect()
+        };
         if input_types.iter().any(|input| match input.kind() {
             ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
             _ if input.has_escaping_bound_vars() => true,
             _ => !self.program.types.is_copy(*input),
         }) {
-            return Ok(None);
-        }
-        let body = self.tcx.optimized_mir(id);
-        if body.arg_count != hir_args.len() {
             return Ok(None);
         }
         let suffix = e.hir_id.local_id.as_u32();

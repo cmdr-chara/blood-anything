@@ -1227,7 +1227,7 @@ impl<'tcx> Types<'tcx> {
     // Sized Rust boxes have the same unique ownership as Blood's std.Box.
     // Unsized box contents and interiors whose mutation/destruction would be
     // observable stay outside this representation.
-    fn erased_box(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
+    pub(crate) fn erased_box(&self, args: ty::GenericArgsRef<'tcx>) -> bool {
         let inner = args.type_at(0);
         inner.is_primitive()
             || inner.is_str()
