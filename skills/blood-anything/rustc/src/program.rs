@@ -2275,12 +2275,19 @@ impl<'tcx> Function<'tcx> {
         } else {
             BTreeSet::new()
         };
-        if sig.c_variadic()
-            || (sig.safety().is_unsafe()
-                && unsafe_outparams.is_empty()
-                && !unsafe_utf8::proven(tcx, id))
-        {
+        if sig.c_variadic() {
             return Err("unsafe or variadic function".into());
+        }
+        if sig.safety().is_unsafe()
+            && unsafe_outparams.is_empty()
+            && !unsafe_utf8::proven(tcx, id)
+        {
+            // Rust requires an unsafe block at every call because the callee
+            // carries a contract the compiler cannot check. Blood has the
+            // same explicit boundary as an effect: callers must provide the
+            // std.Unsafe capability instead of the translator erasing or
+            // inventing the contract.
+            self.effects.needs.insert("std.Unsafe".into());
         }
         let body = tcx.hir_body_owned_by(id.expect_local());
         if key.args.is_none() {

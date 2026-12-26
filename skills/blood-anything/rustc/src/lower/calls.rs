@@ -204,7 +204,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         // rustc already proved equal sizes. Integral transmutes are therefore
         // same-width integer rewrites, exactly like scalar casts.
         let integer_pair = source.is_integral() && dest.is_integral();
-        (float_pair || integer_pair).then_some((arg, source, dest))
+        let integer_enum_pair = source.is_integral()
+            && dest
+                .ty_adt_def()
+                .is_some_and(|def| def.is_enum() && def.all_fields().next().is_none());
+        (float_pair || integer_pair || integer_enum_pair).then_some((arg, source, dest))
     }
 
     pub(super) fn direct_volatile_read(&self, e: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
@@ -3733,6 +3737,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if tcx.is_intrinsic(id, sym::ub_checks) && args.is_empty() {
             return Ok(rustc_middle::mir::RuntimeChecks::UbChecks.value(tcx.sess).to_string());
         }
+        if let Some(code) = self.spin_hint_call(id, args)? {
+            return Ok(code);
+        }
         // A direct import is identified by its linker symbol, C calling
         // convention and entire signature. A local Rust function with the
         // same spelling, or an alias of another symbol, is unrelated.
@@ -4537,6 +4544,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some((arg, source, dest)) = self.bit_transmute(e) {
             if source.is_integral() && dest.is_integral() {
                 return self.scalar_conversion(arg, dest);
+            }
+            if source.is_integral() && dest.is_enum() {
+                return self.checked_enum_transmute(arg, source, dest);
             }
             let value = self.expr(arg)?;
             return Ok(if source.is_floating_point() {
@@ -8981,6 +8991,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if matches!(name, "with" | "get")
             && let Some(code) = self.thread_local_call(id, receiver, args)?
         {
+            return Ok(code);
+        }
+        if let Some(code) = self.atomic_call(id, receiver, args)? {
             return Ok(code);
         }
         if !self.char_cursors.is_empty()

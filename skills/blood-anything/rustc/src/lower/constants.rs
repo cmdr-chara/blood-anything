@@ -950,3 +950,43 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(format!("[{}]", elements.join(", ")))
     }
 }
+
+impl<'tcx> Lower<'_, 'tcx> {
+    // Integral-to-fieldless-enum transmute is defined only for bit patterns
+    // of explicit discriminants. rustc proves equal layout for the intrinsic;
+    // here we additionally require the exact repr(usize) contract and emit a
+    // discriminant check. An invalid pattern is Rust UB, so the Blood trap is
+    // a sound refinement rather than an invented enum value.
+    pub(super) fn checked_enum_transmute(
+        &mut self,
+        value: &'tcx Expr<'tcx>,
+        source: Ty<'tcx>,
+        dest: Ty<'tcx>,
+    ) -> Code {
+        use rustc_abi::IntegerType;
+        let def = dest.ty_adt_def().ok_or("enum transmute target")?;
+        if !def.is_enum() || def.variants().is_empty() || def.all_fields().next().is_some() {
+            return Err("enum transmute target".into());
+        }
+        if def.repr().int != Some(IntegerType::Pointer(false)) || !source.is_usize() {
+            return Err("enum transmute repr".into());
+        }
+        self.ty(dest)?;
+        let width = self.scalar_width(source).ok_or("enum transmute width")?;
+        let suffix = value.hir_id.local_id.as_u32();
+        let input = self.unique_local(format!("baEnumBits{suffix}"));
+        let typed = self.ty(source)?;
+        let enum_ty = self.ty(dest)?;
+        let mut arms = Vec::new();
+        for (index, discr) in def.discriminants(self.tcx) {
+            let literal = self.render_scalar(source, discr.val, width, &typed)?;
+            let variant = ident(def.variant(index).name);
+            arms.push(format!("{literal} => {enum_ty}.{variant}"));
+        }
+        arms.push("_ => { assert false }".into());
+        Ok(block(&[
+            format!("let {input}: {typed} = {}", self.expr(value)?),
+            format!("match {input} {{ {} }}", arms.join(", ")),
+        ]))
+    }
+}

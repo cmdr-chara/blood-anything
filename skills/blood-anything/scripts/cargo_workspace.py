@@ -74,7 +74,13 @@ def write_package(pkg, files):
     pkg.mkdir(exist_ok=True)
     externs = r'fn \w+\([^)]*\) -> f(?:32|64) = "([^"]+)"'
     symbols = sorted(set(re.findall(externs, "\n".join(files.values()))))
-    ffi = "    ffi: Ffi { symbols: " + json.dumps(symbols) + " }\n" if symbols else ""
+    joined = "\n".join(files.values())
+    if symbols:
+        ffi = "    ffi: Ffi { symbols: " + json.dumps(symbols) + " }\n"
+    elif "std.Unsafe" in joined:
+        ffi = "    ffi: Ffi {}\n"
+    else:
+        ffi = ""
     (pkg / "package.blood").write_text(package_manifest("baport", ffi))
     for filename, text in files.items():
         path = pkg / filename

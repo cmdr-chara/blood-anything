@@ -2414,6 +2414,9 @@ impl<'tcx> Types<'tcx> {
             }
             ty::Adt(def, args) => {
                 let id = def.did();
+                if tcx.is_diagnostic_item(sym::Ordering, id) {
+                    return Ok("std.sync.Ordering".into());
+                }
                 if tcx.is_lang_item(id, crate::LangItem::String) {
                     return Ok("str".into());
                 }
