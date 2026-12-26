@@ -6632,6 +6632,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Err("non-Copy slice element".into());
         }
+        self.slice_range_expr(base, index)
+    }
+
+    fn slice_range_expr(&mut self, base: &'tcx Expr<'tcx>, index: &'tcx Expr<'tcx>) -> Code {
         let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
             return Err("stored slice range".into());
         };
