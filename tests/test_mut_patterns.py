@@ -611,3 +611,53 @@ pub fn valid() -> i32 { 1 }
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         for name in ["saved", "borrowed"]:
             self.assertEqual(todos[name], "unsafe Option::as_mut alias use")
+
+    def test_get_optional_slot(self):
+        report = self.translate("""
+struct Control { enabled: bool, axes: [i32; 2] }
+impl Control {
+    fn count(&self) -> usize { if self.enabled { 2 } else { 0 } }
+}
+pub fn set_axis(n: i32) -> i32 {
+    let mut slots = [Some(Control { enabled: n >= 0, axes: [1, 2] }), None];
+    let mut calls = 0;
+    let id = (n.unsigned_abs() % 3) as usize;
+    if let Some(c) = slots.get_mut({ calls += 1; id }).and_then(Option::as_mut) {
+        if c.count() != 0 {
+            c.axes[{ calls = calls * 10 + 2; 1 }] = { calls = calls * 10 + 1; 7 };
+        }
+    } else {
+        calls += 2;
+    }
+    match &slots[0] { Some(c) => calls * 10 + c.axes[1], None => 0 }
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["set_axis"])
+        self.assertEqual(report["verified_samples"], 128)
+        (self.port / "slot_test.blood").write_text("""namespace baport
+test "index before lookup, value before target index, fallback once" {
+    assert set_axis(0) == 1127 && set_axis(-3) == 12
+    assert set_axis(1) == 32 && set_axis(2) == 32
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_optional_slot_rejections(self):
+        report = self.translate("""
+fn effects(slots: &mut [Option<i32>], n: &mut i32) {
+    if let Some(c) = slots.get_mut(0).and_then({ *n += 1; Option::as_mut }) {
+        *c = 3;
+    }
+}
+fn alias(slots: &mut [Option<i32>]) {
+    if let Some(c) = slots.get_mut(0).and_then(Option::as_mut) {
+        let other = &mut *c;
+        *other = 2;
+    }
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertTrue(todos["effects"])
+        self.assertEqual(todos["alias"], "unsafe Option::as_mut alias use")

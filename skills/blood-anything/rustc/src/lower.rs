@@ -2032,8 +2032,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
             || args.type_at(0) != self.tcx.types.usize
-            || self.tcx.crate_name(method.krate).as_str() != "core"
-            || self.tcx.trait_of_assoc(method).is_some()
+            || !self.is_option_method(method)
             || self.tcx.item_name(method).as_str() != "and_then"
         {
             return None;
@@ -2060,6 +2059,26 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Some((input, body.value))
     }
 
+    // Only erase the actual Option::as_mut function item. Closures and
+    // user methods may have effects or select a different reference.
+    fn flatten_mut_slot(&self, init: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        let E::MethodCall(_, lookup, [callback], _) = init.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(init.hir_id)?;
+        let E::Path(_) = callback.kind else {
+            return None;
+        };
+        let ty::FnDef(project, _) = *self.check.expr_ty(callback).kind() else {
+            return None;
+        };
+        (self.is_option_method(method)
+            && self.tcx.item_name(method).as_str() == "and_then"
+            && self.is_option_method(project)
+            && self.tcx.item_name(project).as_str() == "as_mut")
+            .then_some(lookup)
+    }
+
     fn option_get_mut_writeback(
         &mut self,
         cond: &'tcx Expr<'tcx>,
@@ -2070,7 +2089,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return Ok(None);
         };
         let chained = self.optional_get_mut(local.init);
-        let lookup = chained.map_or(local.init, |(_, lookup)| lookup);
+        let slot = self.flatten_mut_slot(local.init);
+        let lookup = chained.map_or(slot.unwrap_or(local.init), |(_, lookup)| lookup);
         let E::MethodCall(_, receiver, call_args, _) = lookup.kind else {
             return Ok(None);
         };
@@ -2153,6 +2173,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             _ => unreachable!(),
         };
+        if slot.is_some() {
+            if index.is_none()
+                || !self.builtin_projection(receiver)
+                || !matches!(element.kind(), ty::Adt(def, args)
+                    if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    && !args.type_at(0).is_ref())
+            {
+                return Err("unsupported optional slot".into());
+            }
+            let guard = format!("{at} < {owner}.len()");
+            let branch = self.conditional_payload(key, &access, None, yes, no, Some(&guard))?;
+            return Ok(Some(with_setup(lines, branch)));
+        }
         let old = self.bindings.insert(key, access);
         let lowered_yes = self.expr(yes);
         if let Some(old) = old {
@@ -2174,7 +2207,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             // Blood cannot call array.len() in a pattern guard. Keep the
             // bounds check in the Some arm, after evaluating the input once.
             let subject = self.unique_local(format!("baIndexOption{n}"));
-            lines.push(format!("let {subject}: Option<u64> = {}", self.expr(input)?));
+            lines.push(format!(
+                "let {subject}: Option<u64> = {}",
+                self.expr(input)?
+            ));
             lines.push(format!(
                 "match {subject} {{ .Some({at}) => if {at} < {owner}.len() {yes} else {no}, .None => {no} }}"
             ));
@@ -2198,6 +2234,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         variant: Option<(&str, &str)>,
         yes: &'tcx Expr<'tcx>,
         no: Option<&'tcx Expr<'tcx>>,
+        guard: Option<&str>,
     ) -> Code {
         let mut scan = PayloadUses::new(self, key);
         intravisit::Visitor::visit_expr(&mut scan, yes);
@@ -2228,9 +2265,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .map(|e| self.expr(e))
             .transpose()?
             .unwrap_or_else(|| "()".into());
-        Ok(format!(
-            "match {owner} {{ {pattern} => {arm}, _ => {fallback} }}"
-        ))
+        let branch = format!("match {owner} {{ {pattern} => {arm}, _ => {fallback} }}");
+        Ok(if let Some(guard) = guard {
+            format!("if {guard} {{ {branch} }} else {{ {fallback} }}")
+        } else {
+            branch
+        })
     }
 
     // Primitive Option payloads use a copy written back on exit and forbid
@@ -2259,6 +2299,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     Some((&name, &payload.variant)),
                     yes,
                     no,
+                    None,
                 )
                 .map(Some);
         }
@@ -2391,7 +2432,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             // Capture the indices before matching so every store targets
             // the original slot, even after the index variable changes.
-            let branch = self.conditional_payload(key, &place, None, yes, no)?;
+            let branch = self.conditional_payload(key, &place, None, yes, no, None)?;
             return Ok(Some(with_setup(setup, branch)));
         }
 
@@ -8429,6 +8470,25 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                     return Err("mutable Box dereference".into());
                 }
+                if self.payload_stores.contains_key(&x.hir_id)
+                    && let E::Index(base, index, _) = x.kind
+                {
+                    // Keep scalar literals typed even in effectful blocks.
+                    // The value precedes the target index in Rust.
+                    let first =
+                        self.unique_local(format!("baAssigned{}", e.hir_id.local_id.as_u32()));
+                    let ty = self.ty(self.check.expr_ty(x))?;
+                    let mut lines = vec![
+                        format!("let {first}: {ty} = {}", self.value(y)?),
+                        format!(
+                            "{}[{}] = {first}",
+                            self.expr(base)?,
+                            self.slice_bound(index)?
+                        ),
+                    ];
+                    lines.extend(self.assignment_writebacks(x));
+                    return Ok(block(&lines));
+                }
                 let computed = self.computed_mutable_slice_index(x)?;
                 let place = if computed.is_some() {
                     String::new()
@@ -9983,6 +10043,22 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
         let Some((_, hir::Node::Expr(place))) = parents.next() else {
             return false;
         };
+        // An inherent read through &self can only expose a scalar here.
+        if let E::MethodCall(_, recv, ..) = place.kind
+            && recv.hir_id == path.hir_id
+            && self.check.expr_ty(place).is_primitive()
+            && let ty::Ref(_, inner, hir::Mutability::Not) =
+                self.check.expr_ty_adjusted(path).kind()
+            && *inner == self.check.expr_ty(path).peel_refs()
+            && self
+                .check
+                .type_dependent_def_id(place.hir_id)
+                .is_some_and(|method| {
+                    method.is_local() && self.tcx.trait_of_assoc(method).is_none()
+                })
+        {
+            return true;
+        }
         // Inherent Vec operations and scalar slice fill return no loan.
         // The fill lowering rejects non-scalars and evaluates the value
         // before changing any elements.
@@ -10048,6 +10124,20 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                         return false;
                     }
                     self.writes.push(place.hir_id);
+                    true
+                }
+                E::Index(base, index, _)
+                    if base.hir_id == place.hir_id
+                        && self.check.expr_ty(index).is_usize()
+                        && matches!(ty.kind(), ty::Array(element, _) if element.is_primitive() && !wide_int(*element)) =>
+                {
+                    let Some((_, hir::Node::Expr(write))) = parents.next() else {
+                        return false;
+                    };
+                    if !matches!(write.kind, E::Assign(lhs, ..) if lhs.hir_id == parent.hir_id) {
+                        return false;
+                    }
+                    self.writes.push(parent.hir_id);
                     true
                 }
                 E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) => true,
