@@ -2651,6 +2651,109 @@ impl<'tcx> Lower<'_, 'tcx> {
         Err(format!("iterator source {ty}"))
     }
 
+    // A lazy `map` over a generic IntoIterator projection cannot be
+    // represented as a Blood collection. Lower the terminal loop directly:
+    // conversion to the iterator state happens once, next mutates that state
+    // before the mapper runs, and the mapper still runs once per yielded item.
+    fn opaque_map_pipeline(
+        &mut self,
+        recv: &'tcx Expr<'tcx>,
+        setup: &mut Vec<String>,
+        steps: &mut Vec<String>,
+        item: &mut String,
+    ) -> Result<Option<(String, String)>, String> {
+        let E::MethodCall(_, into_expr, [mapper], _) = recv.kind else {
+            return Ok(None);
+        };
+        if !self.iterator_method(recv, "map") {
+            return Ok(None);
+        }
+        let E::MethodCall(_, source, [], _) = into_expr.kind else {
+            return Ok(None);
+        };
+        let Some(into_method) = self.check.type_dependent_def_id(into_expr.hir_id) else {
+            return Ok(None);
+        };
+        let Some(into_trait) = self.tcx.trait_of_assoc(into_method) else {
+            return Ok(None);
+        };
+        if !self.tcx.is_diagnostic_item(sym::IntoIterator, into_trait)
+            || self.tcx.item_name(into_method).as_str() != "into_iter"
+        {
+            return Ok(None);
+        }
+        let source_ty = self.check.expr_ty(source);
+        let iterator_ty = self.check.expr_ty(into_expr);
+        let ty::Param(param) = source_ty.peel_refs().kind() else {
+            return Ok(None);
+        };
+        let ty::Alias(_, alias) = iterator_ty.peel_refs().kind() else {
+            return Ok(None);
+        };
+        let ty::AliasTyKind::Projection { def_id: into_iter_assoc } = alias.kind else {
+            return Ok(None);
+        };
+        let owner = self.tcx.parent(into_iter_assoc);
+        if !self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
+            || self.tcx.item_name(into_iter_assoc).as_str() != "IntoIter"
+            || alias.args.type_at(0).peel_refs() != source_ty.peel_refs()
+        {
+            return Ok(None);
+        }
+        let iterator_trait = self.tcx.lang_items().iterator_trait().ok_or("Iterator")?;
+        let Some(next) = self
+            .tcx
+            .associated_items(iterator_trait)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "next")
+        else {
+            return Ok(None);
+        };
+        let projection = (into_iter_assoc, alias.args);
+        if !self.operations.iter().any(|operation| {
+            operation.owner == owner
+                && operation.method == next.def_id
+                && operation.projection == Some(projection)
+        }) {
+            self.operations.push(Operation {
+                owner,
+                method: next.def_id,
+                name: "into_iter_next".into(),
+                declaration: "fn into_iter_next(mut arg0: Self_IntoIter) -> Option<Self_Item>"
+                    .into(),
+                result: "Option<Self_Item>".into(),
+                arg_count: 1,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: Some(projection),
+                method_types: Vec::new(),
+                concrete_witness: false,
+            });
+        }
+        let initial = self.expr(into_expr)?;
+        let suffix = into_expr.hir_id.local_id.as_u32();
+        let state = self.unique_local(format!("baOpaqueIterator{suffix}"));
+        let state_ty = self.ty(iterator_ty)?;
+        setup.push(format!("let {state}: {state_ty} = {initial}"));
+        let owner_name = crate::types::trait_name(self.tcx, owner);
+        let implementor = type_param_name(param.name, param.index);
+        let next_call = format!("{owner_name}.into_iter_next<{implementor}>(mut {state})");
+        let input = item.clone();
+        let mapped = if let E::Path(_) = mapper.kind
+            && let ty::FnDef(fun, params) = *self.check.expr_ty(mapper).kind()
+            && self.is_option_unwrap(fun)
+        {
+            self.unwrap_option(params.skip_binder().type_at(0), &input)?
+        } else {
+            self.iterator_callback(mapper, &[&input], setup)?
+        };
+        let mapped_name = self.unique_local(format!("baMapped{suffix}"));
+        steps.push(format!("let {mapped_name} = {mapped}"));
+        *item = mapped_name;
+        Ok(Some((state, next_call)))
+    }
+
     // These adapters can discard a value, but never replace it with a
     // borrow from the source. The surviving payload can move into collect.
     fn filter_map_output(&self, mut recv: &Expr<'tcx>) -> bool {
@@ -3531,7 +3634,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let hash_rule = if self.order_free_chain(recv) { hash_rule } else { 0 };
         self.hash_reduce = hash_rule;
-        let pipelined = self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item);
+        let mut opaque_loop = None;
+        let pipelined = if name == "collect" {
+            match self.opaque_map_pipeline(recv, &mut setup, &mut steps, &mut item)? {
+                Some(loopinfo) => {
+                    opaque_loop = Some(loopinfo);
+                    Ok(("baOpaque".into(), false))
+                }
+                None => self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item),
+            }
+        } else {
+            self.pipeline(recv, before_args, &mut setup, &mut steps, &mut item)
+        };
         self.hash_reduce = 0;
         let (source, indexable) = pipelined?;
         self.seal_positions(&source, &mut steps);
@@ -3910,7 +4024,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         steps.push(update);
         setup.push(format!("let {acc}: {ty} = {init}"));
         setup.extend(captures);
-        setup.extend([format!("for {binder} in {source} {}", block(&steps)), acc]);
+        if let Some((_, next_call)) = opaque_loop {
+            let iteration = format!(
+                "match {next_call} {{ .Some({binder}) => {}, .None => break }}",
+                block(&steps)
+            );
+            setup.extend([format!("while true {}", block(&[iteration])), acc]);
+        } else {
+            setup.extend([format!("for {binder} in {source} {}", block(&steps)), acc]);
+        }
         Ok(block(&setup))
     }
 
