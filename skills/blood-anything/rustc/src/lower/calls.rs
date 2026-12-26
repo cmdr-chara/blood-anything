@@ -3919,7 +3919,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         index: &'tcx Expr<'tcx>,
     ) -> Result<Option<String>, String> {
         let tcx = self.tcx;
-        if tcx.item_name(id).as_str() != "swap_remove"
+        let name = tcx.item_name(id);
+        let name = name.as_str();
+        if !matches!(name, "swap_remove" | "truncate")
             || id.is_local()
             || tcx.crate_name(id.krate).as_str() != "alloc"
             || tcx.trait_of_assoc(id).is_some()
@@ -3928,10 +3930,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let receiver = receiver.peel_borrows();
         let ty = self.check.expr_ty(receiver);
-        if !ty
-            .peel_refs()
-            .ty_adt_def()
-            .is_some_and(|d| tcx.is_diagnostic_item(sym::Vec, d.did()))
+        // Method dispatch already checked the vector type, including the
+        // existing VecDeque truncate emulation. Check explicit calls here.
+        if matches!(e.kind, E::Call(..))
+            && !ty
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|d| tcx.is_diagnostic_item(sym::Vec, d.did()))
         {
             return Ok(None);
         }
@@ -3955,6 +3960,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let at = self.unique_local(format!("baAt{n}"));
         lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+        if name == "truncate" {
+            let gone = self.unique_local(format!("baGone{n}"));
+            lines.push(format!(
+                "while {place}.len() > {at} {{ let {gone}: bool = (try {place}.pop()).is_ok() }}"
+            ));
+            return Ok(Some(block(&lines)));
+        }
         // Swap with the last element, then move out the old value. Check
         // first so an empty vector cannot underflow when computing the end.
         let len = self.unique_local(format!("baLen{n}"));
@@ -7760,22 +7772,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&lines));
         }
         if vector
-            && name == "truncate"
-            && let [length] = args
-            && tcx.crate_name(id.krate).as_str() == "alloc"
-            && tcx.trait_of_assoc(id).is_none()
+            && let [index] = args
+            && let Some(code) = self.vec_index_edit(e, id, receiver, index)?
         {
-            let mut lines = Vec::new();
-            let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
-                return Err("truncated place".into());
-            };
-            let n = e.hir_id.local_id.as_u32();
-            let [keep, gone] = ["baKeep", "baGone"].map(|x| self.unique_local(format!("{x}{n}")));
-            lines.push(format!("let {keep}: u64 = {}", self.expr(length)?));
-            lines.push(format!(
-                "while {place}.len() > {keep} {{ let {gone}: bool = (try {place}.pop()).is_ok() }}"
-            ));
-            return Ok(block(&lines));
+            return Ok(code);
         }
         // Vec::pop is exactly `(try v.pop()).ok()`: both fail empty and
         // yield the last element otherwise, and the error carries no
@@ -8295,11 +8295,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             ));
             lines.push("()".into());
             return Ok(block(&lines));
-        }
-        if let [index] = args
-            && let Some(code) = self.vec_index_edit(e, id, receiver, index)?
-        {
-            return Ok(code);
         }
         if name == "sort_by_key"
             && let [callback] = args
