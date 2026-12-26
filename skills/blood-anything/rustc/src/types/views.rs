@@ -357,18 +357,40 @@ impl<'tcx> Types<'tcx> {
         Some((read.hir_id, receiver, cell.name))
     }
 
+    fn rc_target(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return None;
+        };
+        (self.tcx.is_diagnostic_item(rustc_span::sym::Rc, def.did()) && self.global_allocator(args))
+            .then(|| args.type_at(0))
+    }
+
     pub fn input_type(&self, body: &'tcx hir::Body<'tcx>, index: usize, ty: Ty<'tcx>) -> Code {
-        let ty::Ref(_, inner, _) = *ty.kind() else {
+        let ty::Ref(_, inner, mutability) = *ty.kind() else {
             return self.signature_type(ty);
         };
-        let Some(def) = inner
-            .ty_adt_def()
-            .filter(|d| self.views.contains_key(&d.did()))
-        else {
+        // Erase only a shared Rc input. The handle stays in Rust, and every
+        // use must project the pointee without observing the allocation.
+        let rc = self.rc_target(inner);
+        let inner = rc.unwrap_or(inner);
+        let Some(def) = inner.ty_adt_def() else {
             return self.signature_type(ty);
         };
+        let view = self.views.get(&def.did());
+        let env = ty::TypingEnv::post_analysis(self.tcx, body.value.hir_id.owner.def_id);
+        if rc.is_some() {
+            if mutability.is_mut()
+                || !def.is_struct()
+                || view.is_some_and(|v| v.fields.is_empty())
+                || (view.is_none() && !self.view_field(inner, env))
+            {
+                return Err(format!("unsupported Rc borrow {ty}"));
+            }
+        } else if view.is_none() {
+            return self.signature_type(ty);
+        }
         let pat = body.params[index].pat;
-        if !self.views[&def.did()].cells.is_empty() && self.cell_read(body).is_some() {
+        if view.is_some_and(|v| !v.cells.is_empty()) && self.cell_read(body).is_some() {
             return self.view_type(def.did(), inner);
         }
         match pat.kind {
@@ -376,9 +398,10 @@ impl<'tcx> Types<'tcx> {
                 let mut scan = Uses {
                     types: self,
                     check: self.tcx.typeck_body(body.id()),
-                    env: ty::TypingEnv::post_analysis(self.tcx, binding.owner.def_id),
+                    env,
                     places: HashMap::from([(binding, def.did())]),
-                    shared_projection: false,
+                    complete: view.is_none().then_some(def.did()),
+                    shared_projection: rc.is_some(),
                     error: None,
                 };
                 scan.visit_expr(body.value);
@@ -413,7 +436,11 @@ impl<'tcx> Types<'tcx> {
             PatKind::Wild => (),
             _ => return Err("destructuring partial struct".into()),
         }
-        self.view_type(def.did(), inner)
+        if view.is_some() {
+            self.view_type(def.did(), inner)
+        } else {
+            self.signature_type(inner)
+        }
     }
 }
 
@@ -443,6 +470,7 @@ struct Uses<'a, 'tcx> {
     check: &'a ty::TypeckResults<'tcx>,
     env: ty::TypingEnv<'tcx>,
     places: HashMap<hir::HirId, DefId>,
+    complete: Option<DefId>,
     shared_projection: bool,
     error: Option<String>,
 }
@@ -498,6 +526,9 @@ impl<'tcx> Uses<'_, 'tcx> {
                         != Some(current)
                     {
                         break;
+                    }
+                    if self.complete == Some(current) {
+                        return Ok(());
                     }
                     match self
                         .types
