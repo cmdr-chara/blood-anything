@@ -5302,13 +5302,17 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         for (target, args) in propagation_edges {
             edge_list.push((id, Key::original(target), args));
         }
-        let (effects, calls, operations, concrete_witnesses) = (
+        let (effects, calls, operations, concrete_witnesses, extra_generic_bounds) = (
             lower.effects,
             lower.calls,
             lower.operations,
             lower.concrete_witnesses,
+            lower.extra_generic_bounds,
         );
         let f = program.functions.get_mut(&id).unwrap();
+        for (owner, bound) in extra_generic_bounds {
+            ensure_generic_bound(&mut f.generics, &owner, &bound);
+        }
         for name in storable {
             for declaration in &mut f.generics {
                 if declaration == &name {
@@ -5615,6 +5619,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let mut lowered = initial_body;
             let mut final_operations = initial_lower.operations;
             let mut final_concrete_witnesses = initial_lower.concrete_witnesses;
+            let mut final_extra_generic_bounds = initial_lower.extra_generic_bounds;
             if lowered.is_err() && program.functions[&id].copy_relaxed && !fatal {
                 let name = program.functions[&id].name.clone();
                 let mut retry = Function {
@@ -5634,6 +5639,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     lowered = retried_body;
                     final_operations = retried_lower.operations;
                     final_concrete_witnesses = retried_lower.concrete_witnesses;
+                    final_extra_generic_bounds = retried_lower.extra_generic_bounds;
                 }
             }
             match lowered {
@@ -5643,6 +5649,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     // actually emitted; otherwise a virtual call can be missing
                     // from the trait declaration even though the body uses it.
                     let function = program.functions.get_mut(&id).unwrap();
+                    for (owner, bound) in final_extra_generic_bounds {
+                        ensure_generic_bound(&mut function.generics, &owner, &bound);
+                    }
                     function.operations = final_operations;
                     function.concrete_witnesses = final_concrete_witnesses;
                     bodies.insert(id, body);
