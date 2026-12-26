@@ -323,6 +323,7 @@ fn callable<'tcx>(
     types: &Types<'tcx>,
     id: DefId,
     param: &ty::GenericParamDef,
+    forwarded_mut_projection: bool,
 ) -> Result<Option<Callable>, String> {
     let tcx = types.tcx;
     let is_param = |t: ty::Ty<'tcx>| matches!(t.kind(), ty::Param(p) if p.index == param.index);
@@ -394,11 +395,23 @@ fn callable<'tcx>(
             && let ty::AliasTyKind::Projection { def_id } = alias.kind
             && let ty::Param(owner) = alias.args.type_at(0).kind()
         {
-            return Ok(projection_name(
-                tcx,
-                projection_owner_name(owner.name, owner.index),
-                def_id,
-            ));
+            let legacy = ty.is_ref()
+                || tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
+                || (tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
+                    && tcx.item_name(def_id).as_str() == "Item");
+            // Shared Fn values can carry an arbitrary projection once the
+            // signature declares its witness. FnMut is different: mutations
+            // of the callback state are preserved only by the copied-receiver
+            // forwarding pattern, not by an arbitrary function value.
+            let generalized = kinds.contains(&ty::ClosureKind::Fn)
+                || (forwarded_mut_projection && kinds.contains(&ty::ClosureKind::FnMut));
+            if legacy || generalized {
+                return Ok(projection_name(
+                    tcx,
+                    projection_owner_name(owner.name, owner.index),
+                    def_id,
+                ));
+            }
         }
         types.blood(ty)
     };
@@ -1234,7 +1247,9 @@ fn needed_trait_uses<'tcx>(
             let Some(bound) = clause.as_trait_clause() else {
                 continue;
             };
-            if tcx.fn_trait_kind_from_def_id(bound.skip_binder().def_id()).is_none() {
+            if tcx.fn_trait_kind_from_def_id(bound.skip_binder().def_id())
+                != Some(ty::ClosureKind::Fn)
+            {
                 continue;
             }
             for part in bound
@@ -1263,8 +1278,18 @@ fn needed_trait_uses<'tcx>(
                 continue;
             };
             let bound = bound.skip_binder();
+            let callback_param = matches!(bound.projection_term.self_ty().kind(), ty::Param(_));
+            let callback_fn = tcx.param_env(id).caller_bounds().any(|clause| {
+                clause.as_trait_clause().is_some_and(|candidate| {
+                    let candidate = candidate.skip_binder();
+                    candidate.self_ty() == bound.projection_term.self_ty()
+                        && tcx.fn_trait_kind_from_def_id(candidate.def_id())
+                            == Some(ty::ClosureKind::Fn)
+                })
+            });
             if !tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
-                || !matches!(bound.projection_term.self_ty().kind(), ty::Param(_))
+                || !callback_param
+                || !callback_fn
             {
                 continue;
             }
@@ -2256,7 +2281,12 @@ impl<'tcx> Function<'tcx> {
                         && !sig.output().walk().filter_map(|arg| arg.as_type()).any(
                             |ty| matches!(ty.kind(), ty::Param(part) if part.index == param.index),
                         )
-                        && let Some(callable) = callable(types, id, param)? =>
+                        && let Some(callable) = callable(
+                            types,
+                            id,
+                            param,
+                            self.copied_callback.is_some(),
+                        )? =>
                 {
                     self.callables.insert(param.index, callable);
                 }
