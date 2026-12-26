@@ -6926,6 +6926,77 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 ));
             }
         }
+        // rustc's blanket `impl<I: Iterator> IntoIterator for I` is the
+        // identity conversion. Coherence prevents an Iterator implementor
+        // from selecting a different IntoIterator impl, so the witness body
+        // can return its input directly for every concrete Iterator witness
+        // representable in this port.
+        if tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, id)
+            && let Some(iterator) = tcx.lang_items().get(crate::LangItem::Iterator)
+            && let Some(item_def) = tcx.get_diagnostic_item(rustc_span::sym::IteratorItem)
+        {
+            let mut rows = program.witness_impls(iterator);
+            for (_, actual) in program
+                .functions
+                .values()
+                .flat_map(|function| function.concrete_witnesses.iter().copied())
+                .filter(|(owner, _)| *owner == iterator)
+            {
+                if let Some((imp, implementor_ty)) = program.concrete_local_witness(iterator, actual)
+                    && let Ok(implementor) = program.types.blood(implementor_ty)
+                    && !rows.iter().any(|&(old_imp, old_ty, _)| {
+                        old_imp == imp && old_ty == implementor_ty
+                    })
+                {
+                    rows.push((imp, implementor_ty, implementor));
+                }
+            }
+            let mut seen = std::collections::HashSet::new();
+            for (_, implementor_ty, implementor) in rows {
+                if !seen.insert(implementor.clone()) {
+                    continue;
+                }
+                let Some(item_ty) = implemented_type(tcx, implementor_ty, item_def) else {
+                    continue;
+                };
+                let Ok(item) = program.types.blood(item_ty) else {
+                    continue;
+                };
+                let mut arguments = Vec::new();
+                let mut supported = true;
+                for &associated_item in &associated {
+                    let value = match tcx.item_name(associated_item).as_str() {
+                        "Item" => item.clone(),
+                        "IntoIter" => implementor.clone(),
+                        _ => {
+                            supported = false;
+                            break;
+                        }
+                    };
+                    arguments.push(value);
+                }
+                if !supported {
+                    continue;
+                }
+                let arguments = if arguments.is_empty() {
+                    String::new()
+                } else {
+                    format!("<{}>", arguments.join(", "))
+                };
+                let method = if operations.contains_key("into_iter") {
+                    format!(
+                        "fn into_iter(move arg0: {implementor}) -> {implementor} {{ arg0 }}"
+                    )
+                } else {
+                    String::new()
+                };
+                definitions.push(format!(
+                    "impl {name}{arguments} for {implementor} {{
+    {method}
+}}"
+                ));
+            }
+        }
         if tcx.is_diagnostic_item(rustc_span::sym::Into, id)
             && (program.into_string.get()
                 || workspace.is_some() && program.functions.values().any(|f| {

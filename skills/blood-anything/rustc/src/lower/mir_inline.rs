@@ -1407,6 +1407,22 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         Ok(format!("{}.clone()", value.text))
     }
 
+    // Overflow arithmetic conceptually inspects both the wrapped value and
+    // the overflow flag. A consuming call or mutation expression cannot be
+    // repeated for those two views: Rust evaluated its operands once. Those
+    // compound cases fall back to the machine, which binds them in evaluation
+    // order; pure projections, matches and structural copies may still be
+    // duplicated.
+    fn arithmetic_operand_single_use(text: &str) -> bool {
+        // In the erased representation every mutation supported by this
+        // inliner is written through a `mut` place, and consuming an
+        // implementor is written with `move`. Repeating either form can
+        // observe a different state. Pure projections, matches and structural
+        // clones may still be duplicated: evaluating them again yields the
+        // same value and cannot mutate the source.
+        !text.contains("mut ") && !text.contains("move ")
+    }
+
     fn eval_rvalue(
         &mut self,
         value: &mir::Rvalue<'tcx>,
@@ -1611,6 +1627,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 ) {
                     if !matches!(left.ty.kind(), ty::Uint(_) | ty::Int(_)) {
                         return Err("mir checked arithmetic type".into());
+                    }
+                    if !Self::arithmetic_operand_single_use(&left.text)
+                        || !Self::arithmetic_operand_single_use(&right.text)
+                    {
+                        return Err("mir duplicated arithmetic operand".into());
                     }
                     let method = match op {
                         mir::BinOp::AddWithOverflow => "add",
@@ -2295,12 +2316,42 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         {
             return Ok(None);
         }
+        // rustc's blanket `impl<I: Iterator> IntoIterator for I` is the
+        // identity conversion. Coherence means no implementor of Iterator can
+        // select a different IntoIterator impl, so returning the input is the
+        // exact method body rather than a missing synthetic witness.
+        if self.tcx().is_diagnostic_item(rustc_span::sym::IntoIterator, owner)
+            && self.tcx().item_name(method).as_str() == "into_iter"
+            && inputs.len() == 1
+            && sig.inputs()[0] == implementor_ty
+            && self
+                .tcx()
+                .lang_items()
+                .iterator_trait()
+                .is_some_and(|iterator| self.mir_trait_bound_proven(iterator, implementor_ty))
+        {
+            return Ok(Some(MirValue {
+                text: inputs[0].text.clone(),
+                ty: output_ty,
+                shape: inputs[0].shape.clone(),
+            }));
+        }
         let mutable_inputs: Vec<usize> = sig
             .inputs()
             .iter()
             .enumerate()
             .filter_map(|(index, input)| {
                 matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Mut)).then_some(index)
+            })
+            .collect();
+        let by_value_inputs: Vec<usize> = sig
+            .inputs()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, input)| {
+                (!matches!(input.kind(), ty::Ref(..))
+                    && !self.lower.program.types.is_copy(*input))
+                .then_some(index)
             })
             .collect();
         // Machine mode already represents the sole mutable input as a stable
@@ -2326,7 +2377,13 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         };
         let mut params = Vec::new();
         for (index, input) in identity_sig.inputs().iter().enumerate() {
-            let mode = if mutable_inputs.contains(&index) { "mut " } else { "" };
+            let mode = if mutable_inputs.contains(&index) {
+                "mut "
+            } else if by_value_inputs.contains(&index) {
+                "move "
+            } else {
+                ""
+            };
             params.push(format!("{mode}arg{index}: {}", render_ty(*input)?));
         }
         let result = render_ty(identity_sig.output())?;
@@ -2389,6 +2446,8 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             .map(|(index, input)| {
                 if mutable_inputs.contains(&index) {
                     format!("mut {}", input.text)
+                } else if by_value_inputs.contains(&index) {
+                    format!("move {}", input.text)
                 } else {
                     input.text.clone()
                 }
@@ -3294,19 +3353,32 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         fmt_tail: false,
                     };
                     let mut nested_env = HashMap::new();
-                    for (index, input) in inputs.into_iter().enumerate() {
+                    for (index, input) in inputs.iter().cloned().enumerate() {
                         nested_env.insert(mir::Local::from_usize(index + 1), input);
                     }
                     let mut nested_gas = 160;
                     let mut nested_path = HashSet::new();
-                    let value = nested.eval_block(
-                        mir::BasicBlock::ZERO,
-                        nested_env,
-                        &mut nested_gas,
-                        &mut nested_path,
-                    ).map_err(|error| {
-                        format!("{} in {}", error, resolved_name)
-                    })?;
+                    let nested_result = {
+                        let result = nested.eval_block(
+                            mir::BasicBlock::ZERO,
+                            nested_env,
+                            &mut nested_gas,
+                            &mut nested_path,
+                        );
+                        let checked = nested.has_bounds_check;
+                        result.map(|value| (value, checked))
+                    };
+                    let value = match nested_result {
+                        Ok((value, checked)) => {
+                            checked_call = checked;
+                            value
+                        }
+                        Err(error) if error.starts_with("mir duplicated arithmetic operand") => {
+                            let dest_ty = self.local_ty(destination.local);
+                            self.machine_call(id, nested_args, inputs, dest_ty)?
+                        }
+                        Err(error) => return Err(format!("{} in {}", error, resolved_name)),
+                    };
                     if matches!(value.shape, MirShape::LocalTail(_)) {
                         if !tail {
                             return Err("mir non-tail local consumer".into());
@@ -3314,7 +3386,6 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         path.remove(&start);
                         return Ok(value);
                     }
-                    checked_call = nested.has_bounds_check;
                     value
                     }
                 };
