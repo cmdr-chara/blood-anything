@@ -1344,6 +1344,12 @@ impl<'tcx> Types<'tcx> {
         if let ty::Slice(element) = inner.kind() {
             return self.cloneable_data(*element);
         }
+        if inner
+            .ty_adt_def()
+            .is_some_and(|def| self.views.contains_key(&def.did()))
+        {
+            return true;
+        }
         self.cloneable_data(*inner)
     }
 
@@ -1628,7 +1634,7 @@ impl<'tcx> Types<'tcx> {
             by_name.insert(self.external_name(id), declaration);
         }
         for (&id, view) in &self.views {
-            if id.is_local() {
+            if id.is_local() || !view.declaration.is_empty() {
                 by_name.insert(view.name.clone(), &view.declaration);
             }
         }
