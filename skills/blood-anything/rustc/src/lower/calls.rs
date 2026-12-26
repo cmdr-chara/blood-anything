@@ -2507,6 +2507,72 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Ok("{ assert false }".into());
         }
+        if let Some(instantiation) = instantiation {
+            for clause in self.tcx.param_env(key.id).caller_bounds() {
+                let Some(bound) = clause.as_trait_clause() else {
+                    continue;
+                };
+                let bound = bound.skip_binder();
+                if !self
+                    .tcx
+                    .is_lang_item(bound.def_id(), crate::LangItem::PartialEq)
+                {
+                    continue;
+                }
+                let tr = ty::EarlyBinder::bind(self.tcx, bound.trait_ref)
+                    .instantiate(self.tcx, instantiation)
+                    .skip_normalization();
+                if tr.args.type_at(1) != tr.self_ty() {
+                    continue;
+                }
+                let Ok(implementor) = self.program.types.blood(tr.self_ty()) else {
+                    continue;
+                };
+                if !matches!(
+                    implementor.as_str(),
+                    "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
+                ) {
+                    continue;
+                }
+                let namespace = if key.id.is_local() {
+                    String::new()
+                } else {
+                    function
+                        .name
+                        .rsplit_once('.')
+                        .map(|(namespace, _)| namespace.to_owned())
+                        .unwrap_or_default()
+                };
+                let declared_trait = match bound.self_ty().kind() {
+                    ty::Param(param) => {
+                        let base = if param.name == rustc_span::kw::SelfUpper {
+                            "BaSelf".into()
+                        } else {
+                            type_param_name(param.name, param.index)
+                        };
+                        function
+                            .generics
+                            .iter()
+                            .find(|generic| generic_base(generic) == base)
+                            .and_then(|generic| generic.split_once(':').map(|(_, bounds)| bounds))
+                            .and_then(|bounds| {
+                                bounds
+                                    .split('+')
+                                    .map(str::trim)
+                                    .find(|part| part.starts_with("BaTrait_"))
+                            })
+                            .map(str::to_owned)
+                    }
+                    _ => None,
+                };
+                let blood_trait = declared_trait
+                    .unwrap_or_else(|| crate::types::trait_name(self.tcx, bound.def_id()));
+                self.program
+                    .demanded_primitive_eq
+                    .borrow_mut()
+                    .insert((namespace, blood_trait, implementor));
+            }
+        }
         self.calls.push(Call {
             target: key,
             handles_error: false,

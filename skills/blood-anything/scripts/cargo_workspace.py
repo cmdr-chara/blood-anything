@@ -86,11 +86,15 @@ def assemble_workspace(crates, skipped, pkg):
     result = dict(functions=[], derived=[], instances=[], diagnostics=[], crates=[],
                   skipped_packages=sorted(skipped), definitions=[])
     groups = {}
+    crate_modules = {}
+    primitive_demands = []
     for namespace, crate in sorted(crates.items()):
         # A file per Rust module with a shared namespace so private items and
         # generated helpers remain visible to other modules in the same crate.
         directory = namespace[3:]
         modules = {(): [dict(code=code) for code in crate["definitions"]]}
+        for demand in crate.pop("demanded_primitive_eq", []):
+            primitive_demands.append((namespace, *demand))
         result["diagnostics"].extend(f"{namespace}: {d}" for d in crate["diagnostics"])
         for kind in ("functions", "derived", "instances"):
             for item in crate[kind]:
@@ -102,6 +106,37 @@ def assemble_workspace(crates, skipped, pkg):
                 item["calls"] = [name if "." in name else f"{namespace}.{name}"
                                  for name in item["calls"]]
                 result[kind].append(item)
+        crate_modules[namespace] = (directory, modules)
+
+    injected = set()
+    for requester, trait_namespace, trait, implementor in primitive_demands:
+        if not trait_namespace or (trait_namespace, trait, implementor) in injected:
+            continue
+        injected.add((trait_namespace, trait, implementor))
+        trait_text = "\n".join(
+            block["code"]
+            for _, blocks in crate_modules.get(trait_namespace, ("", {}))[1].items()
+            for block in blocks
+        )
+        marker = f"pub trait {trait}"
+        start = trait_text.find(marker)
+        end = trait_text.find("\n}", start) if start >= 0 else -1
+        declaration = trait_text[start:end] if start >= 0 and end >= 0 else ""
+        methods = [
+            f"fn eq(arg0: {implementor}, arg1: {implementor}) -> bool {{ arg0 == arg1 }}"
+        ]
+        if "fn ne(" in declaration:
+            methods.append(
+                f"fn ne(arg0: {implementor}, arg1: {implementor}) -> bool {{ arg0 != arg1 }}"
+            )
+        code = (
+            f"impl {trait_namespace}.{trait} for {implementor} {{\n    "
+            + "\n    ".join(methods)
+            + "\n}"
+        )
+        crate_modules[requester][1].setdefault((), []).append(dict(code=code))
+
+    for namespace, (directory, modules) in sorted(crate_modules.items()):
         for module, blocks in modules.items():
             filename = "/".join((directory, *module, "mod.blood"))
             require(filename.casefold() not in groups, f"module path collision: {filename}")

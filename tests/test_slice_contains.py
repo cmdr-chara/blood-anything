@@ -155,6 +155,11 @@ pub fn float_probe(n: i32) -> i32 {
     (generic_contains(&xs, FloatKey(nan)) as u64 * 2
         + generic_contains(&xs, FloatKey(0.0)) as u64) as i32
 }
+pub fn u64_probe(n: i32) -> i32 {
+    let mut xs = vec![1u64];
+    let added = push_unique(&mut xs, (n as u64) % 3);
+    (xs.len() as u64 * 10 + added as u64) as i32
+}
 """
 
 TRAP_SOURCE = r"""
@@ -260,9 +265,10 @@ class SliceContains(unittest.TestCase):
                 "choice_probe",
                 "outer_probe",
                 "float_probe",
+                "u64_probe",
             ],
         )
-        self.assertEqual(report["verified_samples"], 256)
+        self.assertEqual(report["verified_samples"], 288)
         generated = self.port.parent / "full"
         result = subprocess.run(
             [*CLI, self.source, generated], capture_output=True, text=True
@@ -272,6 +278,9 @@ class SliceContains(unittest.TestCase):
         self.assertIn(
             "pub fn generic_contains<T: Copy + BaTrait_std_cmp_PartialEq>", text
         )
+        self.assertIn("impl BaTrait_std_cmp_PartialEq for u64", text)
+        self.assertNotIn("impl BaTrait_std_cmp_PartialEq for u32", text)
+        self.assertNotIn("impl BaTrait_std_cmp_PartialEq for i32", text)
         test = generated / "direct_test.blood"
         test.write_text("""test "direct generic manual partial eq dispatch" {
     assert baport.generic_contains<baport.ReverseEq>([baport.ReverseEq { field0: 1u64 }], move baport.ReverseEq { field0: 3u64 })
@@ -432,6 +441,69 @@ pub fn probe(n: i32) -> i32 {
         native = subprocess.run(
             ["blood", "test", "--engine", "native", "--db", self.port / "noncopy-db", test],
             cwd=self.port,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "BLOOD_CC": "/usr/bin/clang-19",
+                "BLOOD_NO_VERDICT_CACHE": "1",
+            },
+        )
+        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+        self.assertIn("executed=1 passed=1", native.stdout)
+
+
+    def test_cross_crate_primitive_witness_is_injected_once(self):
+        root = self.port.parent / "workspace"
+        (root / "dep/src").mkdir(parents=True)
+        (root / "app/src").mkdir(parents=True)
+        (root / "Cargo.toml").write_text('[workspace]\nmembers=["dep","app"]\nresolver="2"\n')
+        (root / "dep/Cargo.toml").write_text('[package]\nname="depeq"\nversion="0.1.0"\nedition="2021"\n')
+        (root / "app/Cargo.toml").write_text('[package]\nname="appeq"\nversion="0.1.0"\nedition="2021"\n[dependencies]\ndepeq={path="../dep"}\n')
+        (root / "dep/src/lib.rs").write_text(r"""
+pub fn push_unique<T: PartialEq>(v: &mut Vec<T>, t: T) {
+    if !v.contains(&t) { v.push(t); }
+}
+""")
+        (root / "app/src/lib.rs").write_text(r"""
+use depeq::push_unique;
+pub fn probe(n: i32) -> i32 {
+    let mut ys = Vec::new();
+    push_unique(&mut ys, (n as u32) % 3);
+    push_unique(&mut ys, 1u32);
+    ys.len() as i32
+}
+""")
+        port = root / "port"
+        result = subprocess.run(
+            [*CLI, root / "Cargo.toml", port, "--workspace"],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads((port / "translation.json").read_text())
+        functions = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertIsNone(functions["ba_depeq.push_unique"])
+        self.assertIsNone(functions["ba_appeq.probe"])
+        app = (port / "appeq/mod.blood").read_text()
+        dep = (port / "depeq/mod.blood").read_text()
+        self.assertEqual(app.count("impl ba_depeq.BaTrait_std_cmp_PartialEq for u32"), 1)
+        self.assertNotIn("impl ba_depeq.BaTrait_std_cmp_PartialEq for u64", app)
+        self.assertNotIn("impl BaTrait_std_cmp_PartialEq for u32", dep)
+        test = port / "cross_test.blood"
+        test.write_text("""test "cross crate primitive witness" {
+    assert ba_appeq.probe(0) == 2
+    assert ba_appeq.probe(1) == 1
+    assert ba_appeq.probe(2) == 2
+    let xs: Vec<u32> = []
+    ba_depeq.push_unique<u32>(mut xs, move 1u32)
+    ba_depeq.push_unique<u32>(mut xs, move 1u32)
+    assert xs.len() == 1u64
+}
+""")
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", port / "cross-db", test],
+            cwd=port,
             capture_output=True,
             text=True,
             env={

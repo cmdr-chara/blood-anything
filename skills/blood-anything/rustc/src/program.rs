@@ -3510,6 +3510,10 @@ pub struct Program<'tcx> {
     // (trait, impl block, self type).
     pub cross_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, rustc_span::def_id::DefId, String)>>,
+    // Primitive PartialEq witnesses demanded by concrete instantiations of
+    // generic signatures. Blood cannot overload the inherent scalar equality
+    // through a trait without this target-specific witness.
+    pub demanded_primitive_eq: std::cell::RefCell<HashSet<(String, String, String)>>,
 }
 
 const REPEATED_BOUND: &str = "two instances of one parameterized trait";
@@ -5439,6 +5443,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
+        demanded_primitive_eq: std::cell::RefCell::new(HashSet::new()),
         global_names: used,
     };
     for &key in &ids {
@@ -6232,7 +6237,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             let primitive_impls = [
                 "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
             ];
+            let demanded_primitives: HashSet<String> = if partial_eq {
+                program
+                    .demanded_primitive_eq
+                    .borrow()
+                    .iter()
+                    .filter(|(namespace, _, _)| namespace.is_empty())
+                    .map(|(_, _, implementor)| implementor.clone())
+                    .collect()
+            } else {
+                HashSet::new()
+            };
             'implementors: for implementor in primitive_impls {
+                if partial_eq && !demanded_primitives.contains(implementor) {
+                    continue;
+                }
                 if radix_trait && matches!(implementor, "f32" | "f64") {
                     continue;
                 }
@@ -7097,7 +7116,13 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         definitions.insert(0, crate::case_tables::CASE_HELPERS.trim().to_owned());
     }
     definitions.extend(program.types.referenced_declarations(&used_external));
-    let mut output = json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics});
+    let demanded_primitive_eq: BTreeSet<_> = program
+        .demanded_primitive_eq
+        .borrow()
+        .iter()
+        .cloned()
+        .collect();
+    let mut output = json!({"functions":items, "derived":derived, "instances":instances, "definitions":definitions, "diagnostics":diagnostics, "demanded_primitive_eq":demanded_primitive_eq});
     if let Some(workspace) = workspace {
         workspace.export(&program, &clone_needing, &mut output);
     }

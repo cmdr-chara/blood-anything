@@ -207,6 +207,25 @@ impl Workspace {
 // These conventions depend on the defining crate's local witnesses, loan
 // projections or helper types. Keep existing MIR fallback for those calls.
 fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
+    let partial_eq_names: HashSet<String> = f
+        .traits
+        .iter()
+        .filter(|(owner, _)| tcx.is_lang_item(*owner, crate::LangItem::PartialEq))
+        .map(|(owner, _)| crate::types::trait_name(tcx, *owner))
+        .collect();
+    let portable_partial_eq = !f.traits.is_empty()
+        && f.traits
+            .iter()
+            .all(|(owner, _)| tcx.is_lang_item(*owner, crate::LangItem::PartialEq))
+        && f.generics.iter().all(|generic| {
+            let Some((_, bounds)) = generic.split_once(':') else {
+                return true;
+            };
+            bounds
+                .split('+')
+                .map(str::trim)
+                .all(|bound| bound == "Copy" || partial_eq_names.contains(bound))
+        });
     f.loan_projection.is_none()
         && f.output_constructor.is_none()
         && f.cell_setter.is_none()
@@ -221,6 +240,7 @@ fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
         && f.text_queries.is_empty()
         && f.projections.is_empty()
         && (into_string_param(tcx, f).is_some()
+            || portable_partial_eq
             || f.traits.is_empty()
                 && f.generics
                     .iter()
