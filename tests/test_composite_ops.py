@@ -52,6 +52,43 @@ pub fn compare(x: f32) -> u32 {
 }
 """
 
+DERIVED = """
+#[derive(Copy, Clone, PartialEq)]
+pub enum Target {
+    Main,
+    Chunk(u64),
+    Sky(u32, f32),
+    Window { north: bool, k: u32 },
+}
+#[derive(Copy, Clone, PartialEq)]
+pub struct Zone(pub i32);
+#[derive(PartialEq)]
+pub struct Key { pub name: String, pub value: i32 }
+pub fn keys(x: &Key, y: &Key) -> bool { x == y }
+pub fn zones(x: i32) -> u32 {
+    let a = if x < 0 { None } else { Some(Zone(x)) };
+    (a == Some(Zone(0))) as u32 + 2 * (a != None) as u32 + 4 * (a == a) as u32
+}
+pub fn cmp(x: f32) -> u32 {
+    let a = Target::Sky(3, x);
+    let b = Target::Sky(3, -0.0);
+    (a == b) as u32 + 2 * (a != Target::Main) as u32 + 4 * (a == a) as u32
+}
+pub fn nested(x: f32) -> u32 {
+    let a = Some(Some(Target::Sky(1, x)));
+    let b = Some(Some(Target::Sky(1, 0.0)));
+    (a == b) as u32 + 2 * (a != None) as u32 + 4 * (a == a) as u32
+}
+pub fn ord(a: Option<std::cmp::Ordering>, b: Option<std::cmp::Ordering>) -> bool { a == b }
+pub fn effects(x: i32) -> u32 {
+    let mut count = 1;
+    let same = { count += 1; Target::Chunk(x as u64) }
+        == { count *= 3; Target::Chunk(0) };
+    count + same as u32
+}
+pub fn windows(a: &Target, b: &Target) -> bool { a != b }
+"""
+
 NEGATIVE = """
 #[derive(Clone, Copy)]
 pub struct Key(pub i32);
@@ -63,6 +100,9 @@ pub fn unknown<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool { a == b }
 #[derive(Clone, Copy, PartialEq)]
 pub struct Keys { pub data: [[Key; 2]; 2] }
 pub fn custom_array(a: Keys, b: Keys) -> bool { a == b }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Wrapper { Value(Key), Blank }
+pub fn custom_option(a: Option<Wrapper>, b: Option<Wrapper>) -> bool { a == b }
 """
 
 BLOOD = """
@@ -123,10 +163,29 @@ test "derived matrix equality" {
 }
 """)
 
+    def test_derived_equality(self):
+        self.verify(DERIVED, ["zones", "cmp", "nested", "effects"], """
+test "variant payloads and derived fields" {
+    assert keys(Key { name: "abc", value: 1 }, Key { name: "abc", value: 1 })
+    assert !keys(Key { name: "abc", value: 1 }, Key { name: "", value: 1 })
+    assert zones(-1) == 4
+    assert zones(0) == 7
+    assert zones(3) == 6
+    assert cmp(-0.0) == 7
+    assert nested(f32.from_bits(2143289345)) == 2
+    assert effects(0) == 7
+    assert effects(2) == 6
+    let a = Target.Window { north: true, k: 3 }
+    assert windows(a, Target.Window { north: true, k: 4 })
+    assert !windows(a, a)
+    assert windows(a, Target.Main)
+}
+""")
+
     def test_unsupported_equality(self):
         report = self.translate(NEGATIVE)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertIn("<Keys as std::cmp::PartialEq>::eq", todos["custom_array"])
-        for name in ("nested", "unknown"):
+        for name in ("nested", "unknown", "custom_option"):
             with self.subTest(name=name):
                 self.assertIn("overloaded binary operation", todos[name])
