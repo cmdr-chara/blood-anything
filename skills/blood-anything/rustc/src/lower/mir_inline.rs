@@ -933,6 +933,53 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         Ok(value)
     }
 
+    fn partial_update_operand(
+        &self,
+        operand: &mir::Operand<'tcx>,
+        owner_ty: Ty<'tcx>,
+        field_index: usize,
+    ) -> bool {
+        let (mir::Operand::Move(place) | mir::Operand::Copy(place)) = operand else {
+            return false;
+        };
+        if place.projection.len() != 1 {
+            return false;
+        }
+        if !matches!(
+            place.projection[0],
+            mir::PlaceElem::Field(field, _) if field.as_usize() == field_index
+        ) {
+            return false;
+        }
+        self.instantiate_ty(self.body.local_decls[place.local].ty) == owner_ty
+    }
+
+    fn partial_view_field_inclusion(
+        &self,
+        ty: Ty<'tcx>,
+        variant: rustc_abi::VariantIdx,
+    ) -> Option<Vec<bool>> {
+        let payload = if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
+            *inner
+        } else {
+            self.lower.program.types.shared_handle_target(ty).unwrap_or(ty)
+        };
+        let ty::Adt(def, _) = payload.kind() else {
+            return None;
+        };
+        if self.lower.program.types.names.contains_key(&def.did()) {
+            return None;
+        }
+        let view = self.lower.program.types.views.get(&def.did())?;
+        Some(
+            def.variant(variant)
+                .fields
+                .iter()
+                .map(|field| view.fields.contains_key(&field.name))
+                .collect(),
+        )
+    }
+
     fn project(
         &mut self,
         mut value: MirValue<'tcx>,
@@ -1045,10 +1092,23 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .get(field.as_usize())
                         .cloned()
                         .ok_or_else(|| "mir tuple projection".into()),
-                    MirShape::Adt { fields, .. } => fields
-                        .get(field.as_usize())
-                        .cloned()
-                        .ok_or_else(|| "mir adt projection".into()),
+                    MirShape::Adt { fields, variant } => {
+                        let index = if let Some(included) =
+                            self.partial_view_field_inclusion(value.ty, variant)
+                        {
+                            let rust_index = field.as_usize();
+                            if !included.get(rust_index).copied().unwrap_or(false) {
+                                return Err("mir unrepresented partial field projection".into());
+                            }
+                            included[..rust_index].iter().filter(|present| **present).count()
+                        } else {
+                            field.as_usize()
+                        };
+                        fields
+                            .get(index)
+                            .cloned()
+                            .ok_or_else(|| "mir adt projection".into())
+                    }
                     MirShape::BoxStorage(_) | MirShape::BoxDeref | MirShape::BoxAddress { .. } => {
                         Err("mir box pointer field".into())
                     }
@@ -1120,6 +1180,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 ty::Tuple(_) => format!("({}).{}", value.text, field.as_usize()),
                                 ty::Adt(def, _) => {
                                     let variant = def.non_enum_variant();
+                                    if let Some(included) = self.partial_view_field_inclusion(
+                                        value.ty,
+                                        rustc_abi::VariantIdx::ZERO,
+                                    ) {
+                                        if !included.get(field.as_usize()).copied().unwrap_or(false) {
+                                            return Err("mir unrepresented partial field projection".into());
+                                        }
+                                    }
                                     let Some(field_def) = variant.fields.get(field) else {
                                         return Err("mir field projection".into());
                                     };
@@ -1802,8 +1870,34 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
             }
             mir::Rvalue::Aggregate(kind, operands) => {
+                let partial_inclusion = match (&**kind, dest_ty.kind()) {
+                    (mir::AggregateKind::Adt(_, variant, ..), ty::Adt(def, _))
+                        if def.is_struct() =>
+                    {
+                        let inclusion = self.partial_view_field_inclusion(dest_ty, *variant);
+                        if inclusion.as_ref().is_some_and(|fields| fields.len() != operands.len()) {
+                            return Err("mir partial view aggregate arity".into());
+                        }
+                        inclusion
+                    }
+                    _ => None,
+                };
                 let mut values = Vec::new();
-                for operand in operands.iter() {
+                for (operand_index, operand) in operands.iter().enumerate() {
+                    if partial_inclusion
+                        .as_ref()
+                        .is_some_and(|fields| !fields[operand_index])
+                    {
+                        // A struct update may carry an omitted field forward
+                        // from another value of the same partial view. That is
+                        // representationally invisible. Constructing a new
+                        // omitted value is not: its drop or presence could be
+                        // observable outside the represented subset.
+                        if !self.partial_update_operand(operand, dest_ty, operand_index) {
+                            return Err("mir construction of omitted partial field".into());
+                        }
+                        continue;
+                    }
                     values.push(self.eval_operand(operand, env)?);
                 }
                 if values
@@ -1873,13 +1967,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 shape: MirShape::ControlFlowOption,
                             });
                         }
-                        self.lower.ty(dest_ty)?;
+                        let raw_type_name = if partial_inclusion.is_some() {
+                            self.lower.mir_machine_type(dest_ty)?
+                        } else {
+                            self.lower.ty(dest_ty)?
+                        };
                         let variant_def = def.variant(*variant);
-                        let raw_type_name = self.lower.ty(dest_ty)?;
                         let tuple_struct = def.is_struct()
                             && values.len() > 1
                             && raw_type_name.starts_with('(')
                             && raw_type_name.ends_with(')');
+                        if tuple_struct && partial_inclusion.is_some() {
+                            return Err("mir tuple partial view aggregate".into());
+                        }
                         let type_name = Self::constructor_path(&raw_type_name);
                         let text = if self.tcx().is_lang_item(def.did(), LangItem::Option) {
                             if variant_def.name.as_str() == "None" {
@@ -1911,7 +2011,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 format!("({})", fields.join(", "))
                             } else {
                                 let mut fields = Vec::new();
-                                for (field, value) in variant_def.fields.iter().zip(&values) {
+                                for (field, value) in variant_def
+                                    .fields
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(index, _)| {
+                                        partial_inclusion.as_ref().is_none_or(|included| included[*index])
+                                    })
+                                    .map(|(_, field)| field)
+                                    .zip(&values)
+                                {
                                     let text = self.machine_duplicated_text(value)?;
                                     fields.push(format!("{}: {}", ident(field.name), text));
                                 }
@@ -1923,8 +2032,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 format!("{type_name}.{variant_name}")
                             } else {
                                 let mut fields = Vec::new();
-                                for (field, value) in variant_def.fields.iter().zip(&values) {
-                                    let text = self.machine_duplicated_text(&value)?;
+                                for (field, value) in variant_def
+                                    .fields
+                                    .iter()
+                                    .enumerate()
+                                    .filter(|(index, _)| {
+                                        partial_inclusion.as_ref().is_none_or(|included| included[*index])
+                                    })
+                                    .map(|(_, field)| field)
+                                    .zip(&values)
+                                {
+                                    let text = self.machine_duplicated_text(value)?;
                                     fields.push(format!("{}: {}", ident(field.name), text));
                                 }
                                 format!("{type_name}.{variant_name} {{ {} }}", fields.join(", "))
@@ -3550,6 +3668,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         ty::Tuple(_) => format!("{text}.{}", field.as_usize()),
                         ty::Adt(def, _) => {
                             let variant = def.non_enum_variant();
+                            if let Some(included) = self
+                                .partial_view_field_inclusion(ty, rustc_abi::VariantIdx::ZERO)
+                                && !included.get(field.as_usize()).copied().unwrap_or(false)
+                            {
+                                return Err("machine unrepresented partial field write".into());
+                            }
                             let Some(field_def) = variant.fields.get(field) else {
                                 return Err("machine field write".into());
                             };
@@ -5561,7 +5685,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     // MIR machine locals use the same partial representation as the caller's
     // access-restricted view. This applies both to a shared reference to a
     // partial struct and to a transparently projected shared Arc payload.
-    fn mir_partial_view_mirror(&self, ty: Ty<'tcx>) -> bool {
+    pub(super) fn mir_partial_view_mirror(&self, ty: Ty<'tcx>) -> bool {
         let payload = if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
             Some(*inner)
         } else {
@@ -5937,7 +6061,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
                 _ if input.has_escaping_bound_vars() => true,
                 _ => {
-                    !self.program.types.is_copy(*input) && !self.program.types.cloneable_data(*input)
+                    !self.program.types.is_copy(*input)
+                        && !self.program.types.cloneable_data(*input)
+                        && !self.mir_partial_view_mirror(*input)
                 }
             })
         {
