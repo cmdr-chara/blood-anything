@@ -154,6 +154,45 @@ fn main() {
 }
 ''')
 
+    def test_optional_shader_name(self):
+        code = """
+#![allow(dead_code)]
+pub struct Script { shader: Option<String> }
+pub fn shader_name(s: &Script) -> &str {
+    if s.shader.as_deref().is_none_or(|s| s.trim().is_empty()) {
+        "basicEffect"
+    } else {
+        s.shader.as_deref().unwrap()
+    }
+}
+pub fn key(s: &Script) -> String { shader_name(s).trim().to_string() }
+struct Custom(String);
+impl std::ops::Deref for Custom {
+    type Target = str;
+    fn deref(&self) -> &str { panic!() }
+}
+fn custom(s: &Option<Custom>) -> &str { s.as_deref().unwrap() }
+fn mutable(s: Option<&mut str>) -> &mut str { s.unwrap() }
+fn pointer(s: &Script) -> *const u8 { s.shader.as_deref().unwrap().as_ptr() }
+"""
+        todos = self.translate(code)
+        for name in ("shader_name", "key"):
+            self.assertIsNone(todos[name], name)
+        for name in ("custom", "mutable", "pointer"):
+            self.assertTrue(todos[name], name)
+        self.compare(code, r'''
+fn main() {
+    for (i, shader) in [None, Some(""), Some("   "), Some(" Δ車 "), Some("Basic")].into_iter().enumerate() {
+        let script = Script { shader: shader.map(String::from) };
+        let value = shader.map(|s| format!(".Some({s:?})")).unwrap_or(".None".to_string());
+        println!("test \"shader {i}\" {{");
+        println!("    let script = Script {{ shader: {value} }}");
+        println!("    assert shader_name(script) == {:?}", shader_name(&script));
+        println!("    assert key(script) == {:?}\n}}", key(&script));
+    }
+}
+''')
+
     def test_reject_unchecked_uses(self):
         todos = self.translate(SOURCE + """
 fn cache(g: &Geometry) -> usize {

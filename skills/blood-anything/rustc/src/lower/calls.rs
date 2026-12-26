@@ -7213,7 +7213,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(element);
             }
             let recv = self.expr(receiver)?;
-            if self.snapshot_unwrap_receiver(e) {
+            // Blood stores &str as owned text, including when the unwrap
+            // is the tail of a shared getter.
+            if self.snapshot_unwrap_receiver(e) || crate::types::shared_str(self.check.expr_ty(e)) {
                 return self.unwrap_snapshot_option(self.check.expr_ty(e), &recv);
             }
             return self.unwrap_option(self.check.expr_ty(e), &recv);
