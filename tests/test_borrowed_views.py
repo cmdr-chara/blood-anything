@@ -269,6 +269,44 @@ test "independent field beside opaque arguments" {
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "entry.db"],
                        cwd=self.port, check=True)
 
+    def test_shared_enum_tags_and_scalar_payloads(self):
+        todos = self.translate(r"""
+use std::rc::Rc;
+pub enum Item { None, Toggle(bool), Count(i32), Hidden(Rc<i32>) }
+impl Item {
+    pub fn truth(&self) -> bool { !matches!(self, Item::None | Item::Toggle(false)) }
+    pub fn both(&self, other: &Item) -> bool { self.truth() && other.truth() }
+    pub fn indirect(&self) -> i32 { self.read() }
+    pub fn count(&self) -> Option<i32> {
+        match self { Item::Count(x) => Some(*x), _ => None }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Item::None => "none", Item::Hidden(_) => "opaque",
+            Item::Toggle(_) | Item::Count(_) => "scalar"
+        }
+    }
+    pub fn read(&self) -> i32 { match self { Item::Hidden(r) => **r, _ => 0 } }
+    pub fn identity(&self) -> &Item { self }
+    pub fn clear(&mut self) { *self = Item::None; }
+}
+""")
+        self.assertCountEqual([name for name, todo in todos.items() if not todo],
+                              ["Item_truth", "Item_count", "Item_name", "Item_both"], todos)
+        (self.port / "enum_test.blood").write_text("""namespace baport
+test "opaque variants preserve their tag" {
+    assert !Item_truth(ItemView.None)
+    assert !Item_truth(ItemView.Toggle { field0: false })
+    assert Item_truth(ItemView.Toggle { field0: true })
+    assert Item_both(ItemView.Hidden { field0: () }, ItemView.Toggle { field0: true })
+    assert !Item_both(ItemView.Count { field0: 0 }, ItemView.None)
+    assert Item_count(ItemView.Count { field0: -6 }) == Option<i32>.Some(-6)
+    assert Item_name(ItemView.Hidden { field0: () }) == "opaque"
+    assert Item_name(ItemView.Count { field0: 1 }) == "scalar"
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "native"], cwd=self.port, check=True)
+
     def test_partial_view_can_return_the_unique_input_place(self):
         todos = self.translate(r"""
 use std::rc::Rc;

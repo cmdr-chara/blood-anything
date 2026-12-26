@@ -3810,6 +3810,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut types = Types {
         tcx,
         views: HashMap::new(),
+        enum_views: HashMap::new(),
         imported_functions: HashSet::new(),
         names: HashMap::new(),
         helpers: Default::default(),
@@ -3959,10 +3960,15 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             Ok(_) => true,
             Err(reason) => {
                 diagnostics.push(format!("{}: {reason}", tcx.def_path_str(id)));
-                if let Some(name) = types.names.remove(&id)
-                    && tcx.def_kind(id) == DefKind::Struct
-                {
-                    pruned_structs.push((id, name));
+                if let Some(name) = types.names.remove(&id) {
+                    match tcx.def_kind(id) {
+                        DefKind::Struct => pruned_structs.push((id, name)),
+                        DefKind::Enum if tcx.generics_of(id).count() == 0 => {
+                            let base = format!("{}View", name.trim_start_matches("r#"));
+                            types.enum_views.insert(id, unique_name(base, &mut used));
+                        }
+                        _ => (),
+                    }
                 }
                 false
             }

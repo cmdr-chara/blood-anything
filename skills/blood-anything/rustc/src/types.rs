@@ -800,6 +800,7 @@ pub fn erase_bound_regions<'tcx>(tcx: TyCtxt<'tcx>, value: Ty<'tcx>) -> Ty<'tcx>
 
 pub struct Types<'tcx> {
     pub views: HashMap<DefId, views::View>,
+    pub enum_views: HashMap<DefId, String>,
     pub imported_functions: HashSet<DefId>,
     pub opaque_fields: RefCell<BTreeSet<&'static str>>,
     pub io_error_used: std::cell::Cell<bool>,

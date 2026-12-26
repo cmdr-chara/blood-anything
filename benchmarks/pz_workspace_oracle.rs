@@ -15,6 +15,67 @@ use std::fmt::Write;
 use std::path::Path;
 use std::{cell::Cell, rc::Rc};
 
+fn value_tags() -> String {
+    use pz_kahlua::vm::{LuaClosure, NativeFunction};
+
+    struct Object;
+    impl pz_kahlua::LuaObject for Object {
+        fn class_name(&self) -> &str { "Object" }
+        fn as_any(&self) -> &dyn std::any::Any { self }
+    }
+
+    let table = TableRef::new();
+    let values = [
+        Value::Nil,
+        Value::Bool(false),
+        Value::Bool(true),
+        Value::Num(-0.0),
+        Value::Num(42.5),
+        Value::Num(f64::from_bits(0x7ff8000012345678)),
+        Value::str(""),
+        Value::Table(table.clone()),
+        Value::Closure(LuaClosure::new(Default::default(), table.clone())),
+        Value::Native(NativeFunction::new("probe", |_| Ok(0))),
+        Value::Coroutine(Default::default()),
+        Value::Object(Rc::new(Object)),
+    ];
+    let _writer = table.try_borrow_body_mut().unwrap();
+    let mut test = String::from("namespace ba_pz_kahlua\ntest \"borrowed Lua values\" {\n");
+    for (i, value) in values.iter().enumerate() {
+        let view = match value {
+            Value::Nil => "Nil".into(),
+            Value::Bool(b) => format!("Bool {{ field0: {b} }}"),
+            Value::Num(n) => format!("Num {{ field0: f64.from_bits({}u64) }}", n.to_bits()),
+            Value::Str(_) => "Str { field0: () }".into(),
+            Value::Table(_) => "Table { field0: () }".into(),
+            Value::Closure(_) => "Closure { field0: () }".into(),
+            Value::Native(_) => "Native { field0: () }".into(),
+            Value::Coroutine(_) => "Coroutine { field0: () }".into(),
+            Value::Object(_) => "Object { field0: () }".into(),
+        };
+        writeln!(test, "    let v{i}: ValueView = .{view}").unwrap();
+        for (method, expected) in [
+            ("is_nil", value.is_nil()),
+            ("truthy", value.truthy()),
+            ("is_function", value.is_function()),
+        ] {
+            writeln!(test, "    assert value__Value_{method}(v{i}) == {expected}").unwrap();
+        }
+        writeln!(test, "    assert value__Value_type_name(v{i}) == {:?}", value.type_name()).unwrap();
+        match value.as_num() {
+            Some(n) => writeln!(test, "    assert match value__Value_as_num(v{i}) {{ .Some(x) => x.to_bits() == {}u64, .None => false }}", n.to_bits()),
+            None => writeln!(test, "    assert value__Value_as_num(v{i}).is_none()"),
+        }.unwrap();
+    }
+    for (i, key) in values.iter().enumerate() {
+        for (j, value) in values.iter().enumerate() {
+            let expected = pz_kahlua::table_save::can_save(key, value);
+            writeln!(test, "    assert can_save(v{i}, v{j}) == {expected}").unwrap();
+        }
+    }
+    test + "}\n"
+}
+
 fn identity() -> String {
     let a = TableRef::new();
     let b = TableRef::new();
@@ -785,6 +846,7 @@ fn main() -> std::io::Result<()> {
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;
     std::fs::write(
         output.join("scanline_test.blood"),

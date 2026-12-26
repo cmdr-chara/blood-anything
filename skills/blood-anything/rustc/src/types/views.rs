@@ -2,6 +2,7 @@
 //! Types::names, so owned types, constructors, returns and snapshots still
 //! require the complete Rust representation.
 
+mod enums;
 mod rc_cell;
 mod rc_collection;
 mod summaries;
@@ -629,11 +630,11 @@ impl<'tcx> Types<'tcx> {
     // During signature collection the callee's Blood parameters may not be
     // available yet. Admit a single argument at a time, and check the emitted
     // parameter again at invocation. Never skip the other arguments' uses.
-    pub fn rc_identity_forward(
+    fn local_call_input(
         &self,
         check: &ty::TypeckResults<'tcx>,
         arg: &'tcx hir::Expr<'tcx>,
-    ) -> Option<(DefId, usize, hir::HirId)> {
+    ) -> Option<(DefId, usize, Ty<'tcx>)> {
         if !matches!(arg.kind, E::Path(_) | E::AddrOf(..)) {
             return None;
         }
@@ -661,8 +662,7 @@ impl<'tcx> Types<'tcx> {
             ),
             _ => return None,
         };
-        let local = id.as_local()?;
-        if tcx.trait_of_assoc(id).is_some() {
+        if !id.is_local() || tcx.trait_of_assoc(id).is_some() {
             return None;
         }
         let input = *tcx
@@ -671,6 +671,17 @@ impl<'tcx> Types<'tcx> {
             .skip_binder()
             .inputs()
             .get(index)?;
+        Some((id, index, input))
+    }
+
+    pub fn rc_identity_forward(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        arg: &'tcx hir::Expr<'tcx>,
+    ) -> Option<(DefId, usize, hir::HirId)> {
+        let (id, index, input) = self.local_call_input(check, arg)?;
+        let tcx = self.tcx;
+        let local = id.as_local()?;
         if !self.rc_identity_input(input) {
             return None;
         }
@@ -841,7 +852,9 @@ impl<'tcx> Types<'tcx> {
             })
             || !check.expr_adjustments(place).is_empty()
             || self.tcx.erase_and_anonymize_regions(check.expr_ty(place))
-                != self.tcx.erase_and_anonymize_regions(check.expr_ty_adjusted(tail).peel_refs())
+                != self
+                    .tcx
+                    .erase_and_anonymize_regions(check.expr_ty_adjusted(tail).peel_refs())
         {
             return None;
         }
@@ -865,6 +878,12 @@ impl<'tcx> Types<'tcx> {
         let ty::Ref(_, inner, _) = *ty.kind() else {
             return self.signature_type(ty);
         };
+        if let ty::Ref(_, _, hir::Mutability::Not) = *ty.kind()
+            && let Some(def) = inner.ty_adt_def()
+            && let Some(name) = self.enum_views.get(&def.did())
+        {
+            return self.enum_input(body, index, def, name);
+        }
         if self.rc_collection(body).is_some() {
             return Ok("Option<u64>".into());
         }
