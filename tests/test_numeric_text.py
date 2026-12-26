@@ -23,6 +23,38 @@ class NumericText(unittest.TestCase):
             for command in ("check", "test"):
                 subprocess.run(["blood", command], cwd=port, check=True)
 
+    def test_format_string_slices(self):
+        self.translate(r"""
+pub fn parts(x: f64) -> String {
+    let sci = format!("{:e}", x.abs());
+    let (mantissa, power) = sci.split_once('e').unwrap();
+    let exp: i32 = power.parse().unwrap();
+    let digits: String = mantissa.chars().filter(|c| *c != '.').collect();
+    format!("{}.{}E{}", &digits[..1], &digits[1..], exp)
+}
+pub fn slices(s: &str, at: usize) -> String {
+    format!("{1}|{0}|{1}", &s[..at], &s[at..])
+}
+pub fn probe(x: u32) -> u64 {
+    let value = match x % 4 {
+        0 => 1.25, 1 => 1.0e-3, 2 => 1000000000000000.25, _ => f64::from_bits(1)
+    };
+    let mut result = 0u64;
+    for b in parts(value).bytes() {
+        result = result.wrapping_mul(257).wrapping_add(b as u64);
+    }
+    result
+}
+pub fn precision(s: &str, x: f64) -> String { format!("{} {x:.3e}", &s[..1]) }
+""", """
+test "format two views into the same string" {
+    assert parts(1000000000000000.25) == "1.0000000000000003E15"
+    assert parts(-1.25) == "1.25E0"
+    assert slices("雪é", 3) == "é|雪|é"
+    assert slices("x", 0) == "x||x"
+}
+""", ["precision"])
+
     def test_unwrap_parse(self):
         self.translate(r"""
 pub fn exponent(s: &str) -> i32 { s.parse().unwrap() }
