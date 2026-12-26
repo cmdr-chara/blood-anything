@@ -139,6 +139,30 @@ pub fn digit(x: i32) -> u32 {
 }
 """
 
+SEQUENCES = """
+#[derive(Clone, PartialEq)]
+pub enum FluidRef { Type(i8), Modded(String) }
+#[derive(Clone, PartialEq)]
+pub struct Fluid {
+    pub fluid: Option<FluidRef>,
+    pub color: Option<[f32; 3]>,
+    pub amount: f32,
+}
+pub fn fluids(a: &Vec<Fluid>, b: &Vec<Fluid>) -> bool { a == b }
+pub fn values(x: f32) -> u32 {
+    let a = vec![Fluid { fluid: Some(FluidRef::Modded(String::from("a"))), color: None, amount: x }];
+    let b = vec![Fluid { fluid: Some(FluidRef::Modded(String::from("a"))), color: None, amount: 0.0 }];
+    (a == b) as u32 + 2 * (a != Vec::new()) as u32 + 4 * (a == a) as u32
+}
+#[derive(PartialEq)]
+pub struct Handle { name: std::sync::Arc<str>, index: i32 }
+pub fn handle(a: Option<Handle>, b: Option<Handle>) -> bool { a == b }
+#[derive(Clone, Copy, PartialEq)]
+pub struct Zone(pub i32);
+pub fn zones(a: &[Zone], b: &[Zone]) -> bool { a != b }
+pub fn arrays(x: i32) -> u32 { ([Zone(0),Zone(x)] == [Zone(0),Zone(1)]) as u32 }
+"""
+
 NEGATIVE = """
 #[derive(Clone, Copy)]
 pub struct Key(pub i32);
@@ -255,6 +279,27 @@ test "primitive receiver with a local RHS" {
     assert scale(0.0).to_bits() == 9223372036854775808
     assert digit(12) == 5
     assert digit(11) == 10
+}
+""")
+
+    def test_sequences(self):
+        self.verify(SEQUENCES, ["values", "arrays"], """
+test "compare structural elements without moving either sequence" {
+    assert fluids([], [])
+    assert values(-0.0) == 7
+    assert values(1.0) == 6
+    assert values(f32.from_bits(2143289345)) == 2
+    let one = Zone { field0: 1 }
+    let two = Zone { field0: 2 }
+    assert !zones([one, two], [one, two])
+    assert zones([one, two], [one])
+    assert zones([one, two], [two, one])
+    assert arrays(1) == 1
+    assert arrays(-1) == 0
+    assert handle(Option<Handle>.Some(Handle { name: "a", index: 1 }),
+                  Option<Handle>.Some(Handle { name: "a", index: 1 }))
+    assert !handle(Option<Handle>.Some(Handle { name: "a", index: 1 }),
+                   Option<Handle>.Some(Handle { name: "b", index: 1 }))
 }
 """)
 
