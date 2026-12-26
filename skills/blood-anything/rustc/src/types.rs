@@ -907,6 +907,8 @@ pub struct Types<'tcx> {
     pub cow_str_used: std::cell::Cell<bool>,
     pub cow_bytes_used: std::cell::Cell<bool>,
     pub fmt_radix_used: std::cell::Cell<bool>,
+    pub fmt_arguments_used: std::cell::Cell<bool>,
+    pub panic_location_used: std::cell::Cell<bool>,
     pub helpers: RefCell<BTreeSet<String>>,
     pub witness_declarations: RefCell<BTreeMap<String, String>>,
     // Associated types declared as parameters of the current function.
@@ -1417,6 +1419,8 @@ impl<'tcx> Types<'tcx> {
                     );
                 }
                 if tcx.is_lang_item(id, crate::LangItem::String)
+                    || tcx.is_lang_item(id, crate::LangItem::FormatArguments)
+                    || tcx.is_lang_item(id, crate::LangItem::PanicLocation)
                     || self.integer_range(ty)
                     || self.shared_text(ty)
                     || Some(id) == tcx.lang_items().ordering_enum()
@@ -1680,7 +1684,24 @@ impl<'tcx> Types<'tcx> {
                 .any(|t| matches!(*t.kind(), ty::Ref(..)) && !shared_str(t))
     }
 
+    pub fn format_arguments(&self, ty: Ty<'tcx>) -> bool {
+        matches!(
+            ty.kind(),
+            ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::FormatArguments)
+        )
+    }
+
+    pub fn panic_location(&self, ty: Ty<'tcx>) -> bool {
+        matches!(
+            ty.kind(),
+            ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::PanicLocation)
+        )
+    }
+
     pub fn borrowed(&self, ty: Ty<'tcx>) -> bool {
+        if self.format_arguments(ty) || self.panic_location(ty) {
+            return false;
+        }
         ty.walk().filter_map(|arg| arg.as_type()).any(|t| {
             matches!(*t.kind(), ty::Ref(region, ..) if region != self.tcx.lifetimes.re_static || !shared_str(t))
         })
@@ -1688,6 +1709,9 @@ impl<'tcx> Types<'tcx> {
 
     // Values whose only references are text, which Blood stores as owned copies.
     pub fn owned_text(&self, ty: Ty<'tcx>) -> bool {
+        if self.format_arguments(ty) || self.panic_location(ty) {
+            return true;
+        }
         self.cloneable_data(ty)
             && ty
                 .walk()
@@ -2305,6 +2329,14 @@ impl<'tcx> Types<'tcx> {
                 if tcx.is_lang_item(id, crate::LangItem::String) {
                     return Ok("str".into());
                 }
+                if tcx.is_lang_item(id, crate::LangItem::FormatArguments) {
+                    self.fmt_arguments_used.set(true);
+                    return Ok("BaFmtArguments".into());
+                }
+                if tcx.is_lang_item(id, crate::LangItem::PanicLocation) {
+                    self.panic_location_used.set(true);
+                    return Ok("BaLocation".into());
+                }
                 if tcx.is_diagnostic_item(sym::Cell, id) && args.type_at(0).is_primitive() {
                     return self.blood(args.type_at(0));
                 }
@@ -2564,7 +2596,9 @@ impl<'tcx> Types<'tcx> {
     }
 
     pub fn copies_static_text(&self, ty: Ty<'tcx>) -> bool {
-        !ty.is_ref() && self.contains_static_text(ty) && self.is_copy(ty)
+        !ty.is_ref()
+            && (self.format_arguments(ty) || self.panic_location(ty) || self.contains_static_text(ty))
+            && self.is_copy(ty)
     }
 
     // A local struct snapshotting Rust `&'static str` as owned Blood text

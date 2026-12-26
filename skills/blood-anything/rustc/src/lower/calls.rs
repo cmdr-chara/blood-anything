@@ -8048,6 +8048,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             if (self.program.types.borrowed(output) || region_escape)
                 && !chained_receiver
                 && !frozen_temporary_output
+                && !self.discarded_expressions.contains(&e.hir_id)
             {
                 return Err("mutable loan escape".into());
             }
@@ -8520,6 +8521,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if args.is_empty()
+            && Lower::inherent_lang_method(
+                tcx,
+                id,
+                crate::LangItem::FormatArguments,
+                &["as_str"],
+            )
+        {
+            // `literal` is exactly rustc's as_str result: Some for a
+            // statically literal template and None once a dynamic hole exists.
+            let receiver = self.expr(receiver)?;
+            return Ok(format!("(({receiver}).literal).clone()"));
+        }
+        if args.is_empty()
+            && Lower::inherent_lang_method(
+                tcx,
+                id,
+                crate::LangItem::PanicLocation,
+                &["file", "line", "column"],
+            )
+        {
+            let receiver = self.expr(receiver)?;
+            let field = match name {
+                "file" => "file",
+                "line" => "line",
+                "column" => "column",
+                _ => unreachable!(),
+            };
+            return Ok(format!("(({receiver}).{field}).clone()"));
+        }
         if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
             return Ok(code);
         }

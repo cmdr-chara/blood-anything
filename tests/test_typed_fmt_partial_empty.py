@@ -30,13 +30,14 @@ pub struct Rec<'a> {
     pub level: u32,
     args: fmt::Arguments<'a>,
     pub line: Option<u32>,
+    hidden: Option<*const u32>,
 }
 
 pub struct Bld<'a> { rec: Rec<'a> }
 
 impl<'a> Rec<'a> {
     pub fn new() -> Rec<'a> {
-        Rec { level: 3, args: format_args!(""), line: None }
+        Rec { level: 3, args: format_args!(""), line: None, hidden: None }
     }
 }
 
@@ -54,10 +55,10 @@ impl<'a, T> Gen<'a, T> {
 pub fn make_gen<T>(value: T) -> Gen<'static, T> { Gen::new(value) }
 
 pub fn nonempty<'a>() -> Rec<'a> {
-    Rec { level: 1, args: format_args!("x"), line: None }
+    Rec { level: 1, args: format_args!("x"), line: None, hidden: None }
 }
 pub fn hole<'a>(x: &'a u32) -> u32 {
-    let r = Rec { level: 1, args: format_args!("{}", x), line: None };
+    let r = Rec { level: 1, args: format_args!("{}", x), line: None, hidden: None };
     r.level
 }
 '''
@@ -81,7 +82,7 @@ impl Clone for Rec<'_> {
         if self.level == u32::MAX {
             std::process::abort();
         }
-        Rec { level: self.level, args: format_args!(""), line: self.line }
+        Rec { level: self.level, args: format_args!(""), line: self.line, hidden: None }
     }
 }
 '''
@@ -101,12 +102,12 @@ impl Clone for Effect {
 #[derive(Clone)]
 pub struct HiddenRec<'a> {
     pub level: u32,
-    hidden: (fmt::Arguments<'a>, Effect),
+    hidden: (fmt::Arguments<'a>, Effect, Option<*const u32>),
 }
 pub struct HiddenBld<'a> { rec: HiddenRec<'a> }
 impl<'a> HiddenRec<'a> {
     pub fn new() -> HiddenRec<'a> {
-        HiddenRec { level: 1, hidden: (format_args!(""), Effect(())) }
+        HiddenRec { level: 1, hidden: (format_args!(""), Effect(()), None) }
     }
 }
 impl<'a> HiddenBld<'a> {
@@ -116,12 +117,12 @@ impl<'a> HiddenBld<'a> {
 
 pub fn ctor_effect<'a>() -> u32 {
     let mut n = 0u32;
-    let _r = HiddenRec { level: 1, hidden: (format_args!(""), ({ n += 1; Effect })(())) };
+    let _r = HiddenRec { level: 1, hidden: (format_args!(""), ({ n += 1; Effect })(()), None) };
     n
 }
 pub fn arg_effect<'a>() -> u32 {
     let mut n = 0u32;
-    let _r = HiddenRec { level: 1, hidden: (format_args!(""), Effect({ n += 1; () })) };
+    let _r = HiddenRec { level: 1, hidden: (format_args!(""), Effect({ n += 1; () }), None) };
     n
 }
 
@@ -191,8 +192,8 @@ class TypedFmtPartialEmpty(unittest.TestCase):
                 "make_gen",
             ]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
-            self.assertIn("construction of omitted partial field", items["nonempty"]["todo"])
-            self.assertIn("construction of omitted partial field", items["hole"]["todo"])
+            self.assertIsNone(items["nonempty"]["todo"])
+            self.assertIsNotNone(items["hole"]["todo"])
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
@@ -214,6 +215,9 @@ test "empty format args state and derived clone" {
     assert r.line == Option<u32>.Some(7u32)
     let direct_generic = make_gen<u64>(move 5u64)
     assert direct_generic.value == 5u64
+    let nonempty_rec = nonempty()
+    assert (nonempty_rec.args.literal) == Option<str>.Some("x")
+    assert (nonempty_rec.args.text) == "x"
 }
 ''')
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
