@@ -61,6 +61,12 @@ pub fn collect_shifted<I: IntoIterator<Item = u64>>(iter: I, shift: u64) -> Vec<
 pub fn collect_owned<I: IntoIterator<Item = u64>>(iter: I, shift: Vec<u64>) -> Vec<u64> {
     iter.into_iter().map(move |x| x + shift[0]).collect()
 }
+pub fn collect_effect<I: IntoIterator<Item = u64>>(iter: I, log: &mut Vec<u64>) -> Vec<u64> {
+    iter.into_iter().map(|x| {
+        log.push(x);
+        x + 1
+    }).collect()
+}
 """
 
 NEGATIVE = r"""
@@ -86,27 +92,19 @@ class OpaqueIteratorCollect(unittest.TestCase):
             root = Path(temporary)
             port, report = self.translate(root, POSITIVE)
             items = {item["name"]: item for item in report["functions"]}
-            for name in ("Out_from", "Source_into_iter", "Stream_next", "collect_map", "collect_shifted", "collect_owned"):
+            for name in ("Out_from", "Source_into_iter", "Stream_next", "collect_map", "collect_shifted", "collect_owned", "collect_effect"):
                 self.assertIsNone(items[name]["todo"], name)
             generated = (port / "port.blood").read_text()
             self.assertIn("while true", generated)
             self.assertIn("into_iter_next<I>(mut baOpaqueIterator", generated)
+            self.assertIn("impl BaTrait_std_iter_IntoIterator<Token, Stream> for Source", generated)
+            self.assertIn("impl BaTrait_std_iter_IntoIterator<u64, NumStream> for NumSource", generated)
+            self.assertIn("impl BaTrait_std_convert_Into<Out> for Token", generated)
+            self.assertIn("impl BaTrait_std_iter_IntoIterator<u64, NumStream> for NumStream", generated)
             self.assertIn("BaTrait_std_convert_Into.into_T(move baItem", generated)
             self.assertNotIn("for baItem", generated)
 
             (port / "generic_test.blood").write_text(r"""namespace baport
-
-impl BaTrait_std_iter_IntoIterator<Token, Stream> for Source {
-    fn into_iter(move arg0: Source) -> Stream { Source_into_iter(move arg0) }
-    fn into_iter_next(mut arg0: Stream) -> Option<Token> { Stream_next(mut arg0) }
-}
-impl BaTrait_std_iter_IntoIterator<u64, NumStream> for NumSource {
-    fn into_iter(move arg0: NumSource) -> NumStream { NumSource_into_iter(move arg0) }
-    fn into_iter_next(mut arg0: NumStream) -> Option<u64> { NumStream_next(mut arg0) }
-}
-impl BaTrait_std_convert_Into<Out> for Token {
-    fn into_T(move arg0: Token) -> Out { Out_from(move arg0) }
-}
 
 test "opaque iterator collect direct generic calls" {
     let out = collect_map<Token, Stream, Source>(Source { start: 2u64, end: 5u64 })
@@ -125,6 +123,19 @@ test "opaque iterator collect direct generic calls" {
     assert owned.len() == 2
     assert owned[0] == 34u64
     assert owned[1] == 35u64
+    let self_iter = collect_shifted<NumStream, NumStream>(NumStream { index: 4u64, end: 7u64 }, 20u64)
+    assert self_iter.len() == 3
+    assert self_iter[0] == 24u64
+    assert self_iter[2] == 26u64
+    let log: Vec<u64> = []
+    let effects = collect_effect<NumStream, NumSource>(NumSource { start: 4u64, end: 7u64 }, mut log)
+    assert effects.len() == 3
+    assert effects[0] == 5u64
+    assert effects[2] == 7u64
+    assert log.len() == 3
+    assert log[0] == 4u64
+    assert log[1] == 5u64
+    assert log[2] == 6u64
 }
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -149,13 +160,18 @@ fn main() {
     println!("{} {} {}", shifted[0], shifted[1], shifted[2]);
     let owned = collect_owned(NumSource { start: 4, end: 6 }, vec![30]);
     println!("{} {}", owned[0], owned[1]);
+    let self_iter = collect_shifted(NumStream { index: 4, end: 7 }, 20);
+    println!("{} {}", self_iter[0], self_iter[2]);
+    let mut log = Vec::new();
+    let effects = collect_effect(NumSource { start: 4, end: 7 }, &mut log);
+    println!("{} {} {:?}", effects[0], effects[2], log);
 }
 """)
             binary = root / "oracle"
             subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
             self.assertEqual(
                 subprocess.check_output([binary], text=True),
-                "3 12 13 14\nempty 0\n24 25 26\n34 35\n",
+                "3 12 13 14\nempty 0\n24 25 26\n34 35\n24 26\n5 7 [4, 5, 6]\n",
             )
 
             check = subprocess.run(
@@ -182,40 +198,39 @@ fn main() {
             report = json.loads((port / "translation.json").read_text())
             item = {item["name"]: item for item in report["functions"]}["value__Value_from_iter"]
             self.assertIsNone(item["todo"])
+            generated = (port / "port.blood").read_text()
+            self.assertIn("impl BaTrait_core_convert_Into<Value> for bool", generated)
+            self.assertNotIn("impl BaTrait_core_convert_Into<Value> for str", generated)
             (port / "from_iter_test.blood").write_text(r"""namespace baport
 
 struct OpaqueTokenStream { index: u64 }
 struct OpaqueTokenSource { start: u64 }
 
-impl BaTrait_core_iter_Iterator<str> for OpaqueTokenStream {
-    fn next(mut arg0: Self) -> Option<str> {
+impl BaTrait_core_iter_Iterator<bool> for OpaqueTokenStream {
+    fn next(mut arg0: Self) -> Option<bool> {
         arg0.index += 1
-        if arg0.index == 1 { .Some("a") } else if arg0.index == 2 { .Some("bc") } else { .None }
+        if arg0.index == 1 { .Some(true) } else if arg0.index == 2 { .Some(false) } else { .None }
     }
 }
-impl BaTrait_core_iter_IntoIterator<str, OpaqueTokenStream> for OpaqueTokenSource {
+impl BaTrait_core_iter_IntoIterator<bool, OpaqueTokenStream> for OpaqueTokenSource {
     fn into_iter(move arg0: Self) -> OpaqueTokenStream { OpaqueTokenStream { index: arg0.start } }
-    fn into_iter_next(mut arg0: OpaqueTokenStream) -> Option<str> {
+    fn into_iter_next(mut arg0: OpaqueTokenStream) -> Option<bool> {
         BaTrait_core_iter_Iterator.next(mut arg0)
     }
 }
-impl BaTrait_core_convert_Into<Value> for str {
-    fn into_T(move arg0: str) -> Value { value__Value_from_15(arg0) }
-}
-
 test "serde Value from_iter opaque iterator" {
-    let out = value__Value_from_iter<str, OpaqueTokenStream, OpaqueTokenSource>(OpaqueTokenSource { start: 0u64 })
+    let out = value__Value_from_iter<bool, OpaqueTokenStream, OpaqueTokenSource>(OpaqueTokenSource { start: 0u64 })
     assert match out {
         .Array { field0: items } => items.len() == 2 && match items[0] {
-            .String { field0: text } => text == "a",
+            .Bool { field0: value } => value,
             _ => false,
         } && match items[1] {
-            .String { field0: text } => text == "bc",
+            .Bool { field0: value } => !value,
             _ => false,
         },
         _ => false,
     }
-    let empty = value__Value_from_iter<str, OpaqueTokenStream, OpaqueTokenSource>(OpaqueTokenSource { start: 2u64 })
+    let empty = value__Value_from_iter<bool, OpaqueTokenStream, OpaqueTokenSource>(OpaqueTokenSource { start: 2u64 })
     assert match empty { .Array { field0: items } => items.len() == 0, _ => false }
 }
 """)
@@ -239,17 +254,17 @@ test "serde Value from_iter opaque iterator" {
             (oracle_dir / "src/main.rs").write_text(r"""struct TokenSource { start: u64 }
 struct TokenStream { index: u64 }
 impl IntoIterator for TokenSource {
-    type Item = &'static str;
+    type Item = bool;
     type IntoIter = TokenStream;
     fn into_iter(self) -> TokenStream { TokenStream { index: self.start } }
 }
 impl Iterator for TokenStream {
-    type Item = &'static str;
-    fn next(&mut self) -> Option<&'static str> {
+    type Item = bool;
+    fn next(&mut self) -> Option<bool> {
         self.index += 1;
         match self.index {
-            1 => Some("a"),
-            2 => Some("bc"),
+            1 => Some(true),
+            2 => Some(false),
             _ => None,
         }
     }
@@ -257,8 +272,8 @@ impl Iterator for TokenStream {
 fn main() {
     let out = serde_json::Value::from_iter(TokenSource { start: 0 });
     let serde_json::Value::Array(items) = out else { panic!("not array") };
-    let first = matches!(&items[0], serde_json::Value::String(text) if text == "a");
-    let second = matches!(&items[1], serde_json::Value::String(text) if text == "bc");
+    let first = matches!(&items[0], serde_json::Value::Bool(value) if *value);
+    let second = matches!(&items[1], serde_json::Value::Bool(value) if !*value);
     let empty = serde_json::Value::from_iter(TokenSource { start: 2 });
     let serde_json::Value::Array(empty_items) = empty else { panic!("not array") };
     println!("{} {} {} {}", items.len(), first, second, empty_items.len());
@@ -271,6 +286,105 @@ fn main() {
                 text=True,
             )
             self.assertEqual(oracle_run.stdout, "2 true true 0\n")
+
+
+    def test_borrowed_receiver_and_iterator_overrides_stay_conservative(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            text = r"""
+pub struct BothStream { pub index: u64, pub end: u64 }
+impl Iterator for BothStream {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> {
+        if self.index >= self.end { None } else { self.index += 1; Some(self.index) }
+    }
+}
+pub struct Both { pub start: u64 }
+impl IntoIterator for Both {
+    type Item = u64;
+    type IntoIter = BothStream;
+    fn into_iter(self) -> BothStream { BothStream { index: self.start, end: self.start + 1 } }
+}
+impl<'a> IntoIterator for &'a Both {
+    type Item = u64;
+    type IntoIter = BothStream;
+    fn into_iter(self) -> BothStream { BothStream { index: self.start, end: self.start + 2 } }
+}
+pub fn collect_borrowed<'a, I>(iter: &'a I) -> Vec<u64>
+where
+    &'a I: IntoIterator<Item = u64>,
+{
+    iter.into_iter().map(|x| x + 1).collect()
+}
+
+pub struct FoldStream;
+impl Iterator for FoldStream {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> { None }
+    fn fold<B, F>(self, init: B, mut f: F) -> B
+    where
+        F: FnMut(B, u64) -> B,
+    {
+        f(init, 99)
+    }
+}
+pub struct FoldSource;
+impl IntoIterator for FoldSource {
+    type Item = u64;
+    type IntoIter = FoldStream;
+    fn into_iter(self) -> FoldStream { FoldStream }
+}
+
+pub struct CollectStream;
+impl Iterator for CollectStream {
+    type Item = u64;
+    fn next(&mut self) -> Option<u64> { None }
+    fn collect<B: std::iter::FromIterator<u64>>(self) -> B { panic!("collect override") }
+}
+pub struct CollectSource;
+impl IntoIterator for CollectSource {
+    type Item = u64;
+    type IntoIter = CollectStream;
+    fn into_iter(self) -> CollectStream { CollectStream }
+}
+
+pub struct Multi { pub n: u64 }
+pub struct TargetA { pub n: u64 }
+pub struct TargetB { pub n: u64 }
+impl From<Multi> for TargetA {
+    fn from(value: Multi) -> Self { TargetA { n: value.n } }
+}
+impl From<Multi> for TargetB {
+    fn from(value: Multi) -> Self { TargetB { n: value.n + 1 } }
+}
+
+pub struct RefToken { pub n: u64 }
+pub struct RefOut { pub n: u64 }
+impl<'a> From<&'a RefToken> for RefOut {
+    fn from(value: &'a RefToken) -> Self { RefOut { n: value.n + 20 } }
+}
+"""
+            port, report = self.translate(root, text)
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertEqual(items["collect_borrowed"]["todo"], "method std::iter::IntoIterator::into_iter")
+            generated = (port / "port.blood").read_text()
+            self.assertNotIn("impl BaTrait_std_iter_IntoIterator<u64, FoldStream> for FoldSource", generated)
+            self.assertNotIn("impl BaTrait_std_iter_IntoIterator<u64, CollectStream> for CollectSource", generated)
+            self.assertNotIn("impl BaTrait_std_iter_IntoIterator<u64, FoldStream> for FoldStream", generated)
+            self.assertNotIn("impl BaTrait_std_iter_IntoIterator<u64, CollectStream> for CollectStream", generated)
+            self.assertNotIn("impl BaTrait_std_convert_Into<TargetA> for Multi", generated)
+            self.assertNotIn("impl BaTrait_std_convert_Into<TargetB> for Multi", generated)
+            self.assertNotIn("impl BaTrait_std_convert_Into<RefOut> for RefToken", generated)
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(text + r"""
+fn main() {
+    println!("{} {}", collect_borrowed(&Both { start: 4 }).len(), (Both { start: 4 }).into_iter().count());
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
+            self.assertEqual(subprocess.check_output([binary], text=True), "2 1\n")
 
     def test_unsupported_projection_and_later_adapter_stay_rejected(self):
         with tempfile.TemporaryDirectory() as temporary:

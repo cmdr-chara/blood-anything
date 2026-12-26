@@ -2682,7 +2682,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(None);
         }
-        let source_ty = self.check.expr_ty(source);
+        let source_ty = self.check.expr_ty_adjusted(source);
         let iterator_ty = self.check.expr_ty(into_expr);
         let ty::Param(param) = source_ty.peel_refs().kind() else {
             return Ok(None);
@@ -2696,7 +2696,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let owner = self.tcx.parent(into_iter_assoc);
         if !self.tcx.is_diagnostic_item(sym::IntoIterator, owner)
             || self.tcx.item_name(into_iter_assoc).as_str() != "IntoIter"
-            || alias.args.type_at(0).peel_refs() != source_ty.peel_refs()
+            || alias.args.type_at(0) != source_ty
         {
             return Ok(None);
         }
