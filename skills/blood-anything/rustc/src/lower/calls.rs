@@ -3880,7 +3880,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     // Shared elements can be copied as immutable snapshots. Range access
-    // and split_first also keep a slice view into the original storage.
+    // and slice splits also keep a view into the original storage.
     fn slice_access(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -3889,7 +3889,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         name: &str,
         id: DefId,
     ) -> Result<Option<String>, String> {
-        if !matches!(name, "get" | "first" | "last" | "split_first")
+        if !matches!(name, "get" | "first" | "last" | "split_first" | "split_last")
             || id.is_local()
             || self.tcx.crate_name(id.krate).as_str() != "core"
             || self.tcx.trait_of_assoc(id).is_some()
@@ -3907,13 +3907,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.program.types.snapshot_output(output) {
             return Err("non-immutable slice access".into());
         }
-        // The tail borrows the source. In particular, rebinding an &mut &[T]
+        // The remainder borrows the source. Rebinding an &mut &[T]
         // cursor would overwrite its lender in Blood while the view is live.
-        if name == "split_first"
+        if matches!(name, "split_first" | "split_last")
             && (!crate::types::shared_slice(self.check.expr_ty_adjusted(receiver))
                 || self.slice_view_can_escape()?)
         {
-            return Err("escaping split_first view".into());
+            return Err(format!("escaping {name} view"));
         }
         let n = e.hir_id.local_id.as_u32();
         let source_name = self.unique_local(format!("baAccess{n}"));
@@ -3979,6 +3979,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             ("split_first", []) => format!(
                 "if {source_name}.len() > 0 {{ {option}.Some((({source_name}[0]).clone(), {source_name}[1..])) }} else {{ {option}.None }}"
             ),
+            ("split_last", []) => {
+                let last = self.unique_local(format!("baLast{n}"));
+                let present = block(&[
+                    format!("let {last} = {source_name}.len() - 1u64"),
+                    format!("{option}.Some((({source_name}[{last}]).clone(), {source_name}[0..{last}]))"),
+                ]);
+                format!("if {source_name}.len() > 0 {present} else {{ {option}.None }}")
+            }
             ("first", []) => format!(
                 "if {source_name}.len() > 0 {{ {} }} else {{ {option}.None }}",
                 some("0".into())
