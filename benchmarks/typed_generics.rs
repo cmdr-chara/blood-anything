@@ -5282,6 +5282,55 @@ fn regex_set_matches() {
         )
     }
 
+    fn blood_option(value: Option<usize>) -> String {
+        match value {
+            Some(index) => format!(".Some({index}u64)"),
+            None => ".None".to_owned(),
+        }
+    }
+
+    fn blood_size_hint(value: (usize, Option<usize>)) -> String {
+        let upper = match value.1 {
+            Some(index) => format!(".Some({index}u64)"),
+            None => ".None".to_owned(),
+        };
+        format!("({}u64, {upper})", value.0)
+    }
+
+    struct IterSequence {
+        initial: (usize, Option<usize>),
+        front: Option<usize>,
+        after_front: (usize, Option<usize>),
+        back: Option<usize>,
+        after_back: (usize, Option<usize>),
+        front2: Option<usize>,
+        back2: Option<usize>,
+        end: (usize, Option<usize>),
+    }
+
+    fn iter_sequence<I: Iterator<Item = usize> + DoubleEndedIterator>(
+        iter: &mut I,
+    ) -> IterSequence {
+        let initial = iter.size_hint();
+        let front = iter.next();
+        let after_front = iter.size_hint();
+        let back = iter.next_back();
+        let after_back = iter.size_hint();
+        let front2 = iter.next();
+        let back2 = iter.next_back();
+        let end = iter.size_hint();
+        IterSequence {
+            initial,
+            front,
+            after_front,
+            back,
+            after_back,
+            front2,
+            back2,
+            end,
+        }
+    }
+
     fn print_case(
         flavor: &str,
         case: usize,
@@ -5292,6 +5341,12 @@ fn regex_set_matches() {
         all_fn: &str,
         matched_fn: &str,
         iter_fn: &str,
+        borrowed_type: &str,
+        borrow_fn: &str,
+        borrow_next_fn: &str,
+        borrow_size_fn: &str,
+        borrow_back_fn: &str,
+        sequence: IterSequence,
         capacity: usize,
         hits: &[bool],
         matched_any: bool,
@@ -5310,6 +5365,16 @@ fn regex_set_matches() {
             let expected = hits.get(index).copied().unwrap_or(false);
             println!("    assert {matched_fn}(matches, {index}u64) == {expected}");
         }
+        println!("    let borrowed = {borrow_fn}(matches)");
+        println!("    let _borrowed_type: {borrowed_type} = borrowed");
+        println!("    assert {borrow_size_fn}(borrowed) == {}", blood_size_hint(sequence.initial));
+        println!("    assert {borrow_next_fn}(mut borrowed) == {}", blood_option(sequence.front));
+        println!("    assert {borrow_size_fn}(borrowed) == {}", blood_size_hint(sequence.after_front));
+        println!("    assert {borrow_back_fn}(mut borrowed) == {}", blood_option(sequence.back));
+        println!("    assert {borrow_size_fn}(borrowed) == {}", blood_size_hint(sequence.after_back));
+        println!("    assert {borrow_next_fn}(mut borrowed) == {}", blood_option(sequence.front2));
+        println!("    assert {borrow_back_fn}(mut borrowed) == {}", blood_option(sequence.back2));
+        println!("    assert {borrow_size_fn}(borrowed) == {}", blood_size_hint(sequence.end));
         println!("    let iter = {iter_fn}(move matches)");
         println!("    assert iter.it == (0u64, {capacity}u64)");
         println!("    assert iter.patset.len == {len}u64 && iter.patset.which == {which}");
@@ -5328,6 +5393,10 @@ fn regex_set_matches() {
         assert_eq!(string.matched_any(), hits.iter().any(|hit| *hit));
         assert_eq!(string.matched_all(), hits.iter().all(|hit| *hit));
         assert!(!string.matched(capacity));
+        let string_sequence = {
+            let mut borrowed = string.iter();
+            iter_sequence(&mut borrowed)
+        };
         print_case(
             "string",
             case,
@@ -5338,6 +5407,12 @@ fn regex_set_matches() {
             "regexset__string__SetMatches_matched_all",
             "regexset__string__SetMatches_matched",
             "regexset__string__SetMatches_into_iter",
+            "SetMatchesIter_2",
+            "regexset__string__SetMatches_iter",
+            "regexset__string__SetMatchesIter__a__next",
+            "regexset__string__SetMatchesIter__a__size_hint",
+            "regexset__string__SetMatchesIter__a__next_back",
+            string_sequence,
             capacity,
             &hits,
             string.matched_any(),
@@ -5354,6 +5429,10 @@ fn regex_set_matches() {
         assert_eq!(bytes.matched_any(), string.matched_any());
         assert_eq!(bytes.matched_all(), string.matched_all());
         assert!(!bytes.matched(capacity));
+        let bytes_sequence = {
+            let mut borrowed = bytes.iter();
+            iter_sequence(&mut borrowed)
+        };
         print_case(
             "bytes",
             case,
@@ -5364,6 +5443,12 @@ fn regex_set_matches() {
             "regexset__bytes__SetMatches_matched_all",
             "regexset__bytes__SetMatches_matched",
             "regexset__bytes__SetMatches_into_iter",
+            "SetMatchesIter",
+            "regexset__bytes__SetMatches_iter",
+            "regexset__bytes__SetMatchesIter__a__next",
+            "regexset__bytes__SetMatchesIter__a__size_hint",
+            "regexset__bytes__SetMatchesIter__a__next_back",
+            bytes_sequence,
             capacity,
             &byte_hits,
             bytes.matched_any(),
