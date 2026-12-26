@@ -7510,23 +7510,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let inherent =
             text && tcx.crate_name(id.krate).as_str() == "core" && tcx.trait_of_assoc(id).is_none();
-        // str::starts_with/ends_with with a string or char pattern: blood
-        // carries the same prefix/suffix test over byte indices, exact for
-        // chars because their UTF-8 encoding cannot straddle a boundary.
-        if inherent
-            && matches!(name, "starts_with" | "ends_with")
-            && let [pat] = args
-        {
-            let pat_ty = self.check.expr_ty(pat).peel_refs();
-            let pattern = if pat_ty.is_str() {
-                self.expr(pat)?
-            } else if pat_ty.is_char() {
-                format!("std.text.from_scalar({})", self.expr(pat)?)
-            } else {
-                return Err("starts_with pattern".into());
-            };
-            return Ok(format!("({}).{name}({})", self.expr(receiver)?, pattern));
-        }
         // <[T]>::join concatenates text items with the separator between
         // them: empty input is empty text, a single item has no separator.
         // Receiver and separator evaluate once each, receiver first. The
@@ -8428,10 +8411,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && args.len() == 2
                     && matches!(receiver.kind, E::Path(_))
                     && tcx.def_path_str(id) == "core::slice::<impl [T]>::swap"
-            }
-            "starts_with" | "ends_with" => {
-                inherent
-                    && matches!(args, [other] if self.check.expr_ty(other).peel_refs().is_str())
             }
             "is_none" | "is_some" | "unwrap_or" => option,
             "abs" | "copysign" => ty.is_floating_point(),

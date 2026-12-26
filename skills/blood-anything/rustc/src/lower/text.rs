@@ -433,6 +433,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let pat = self.check.expr_ty(pattern).peel_refs();
         if matches!(pat.kind(), ty::Array(c, _) | ty::Slice(c) if c.is_char()) {
+            let set = self.char_set_expr(pattern);
+            if matches!(method, "starts_with" | "ends_with") {
+                self.helper("baEdgeChar");
+                return Ok(format!(
+                    "baEdgeChar({input}, {}, {})",
+                    self.expr(set)?,
+                    method == "ends_with"
+                ));
+            }
             let helper = match method {
                 "find" | "contains" => "baFindChars",
                 "matches" => "baCountMatchesChars",
@@ -441,7 +450,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "strip_prefix" => "baStripPrefixChars",
                 _ => return Err(format!("{method} pattern")),
             };
-            let set = self.char_set_expr(pattern);
             self.helper(helper);
             let call = format!("{helper}({input}, {})", self.expr(set)?);
             return Ok(if method == "contains" {
@@ -463,7 +471,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         match method {
             "find" | "rfind" => Ok(format!("(try std.text.{method}({input}, {by})).ok()")),
-            "contains" => Ok(format!("({input}).contains({by})")),
+            "contains" | "starts_with" | "ends_with" => Ok(format!("({input}).{method}({by})")),
             "matches" => {
                 self.helper("baCountMatches");
                 Ok(format!("baCountMatches({input}, {by})"))
@@ -487,7 +495,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let options = match method {
-            "strip_suffix" | "strip_prefix" | "rfind" | "find" | "contains"
+            "strip_suffix" | "strip_prefix" | "rfind" | "find" | "contains" | "starts_with"
+            | "ends_with"
                 if let [pattern] = args =>
             {
                 return self.search_text(method, receiver, pattern).map(Some);
