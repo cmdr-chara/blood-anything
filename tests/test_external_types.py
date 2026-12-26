@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -312,3 +313,158 @@ test "noncopy external values move" {
                     )
                 tests.write('}\n')
             subprocess.run(["blood", "test"], cwd=port, check=True)
+    def test_external_conditional_copy_impls(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            dep = root / "dep"
+            (dep / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text(
+                '[package]\nname = "depcopy"\nversion = "0.1.0"\nedition = "2021"\n'
+            )
+            (dep / "src/lib.rs").write_text(r"""#![feature(negative_impls)]
+use std::marker::PhantomData;
+pub struct Conditional<T>(pub T);
+impl<T: Copy> Copy for Conditional<T> {}
+impl<T: Clone> Clone for Conditional<T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+
+pub struct Specialized<T>(pub T);
+impl Copy for Specialized<i32> {}
+impl Clone for Specialized<i32> {
+    fn clone(&self) -> Self { *self }
+}
+
+pub trait Extra {}
+pub struct ExtraBound<T>(pub T);
+impl<T: Copy + Extra> Copy for ExtraBound<T> {}
+impl<T: Clone + Extra> Clone for ExtraBound<T> {
+    fn clone(&self) -> Self { Self(self.0.clone()) }
+}
+pub trait Bound: Copy {}
+#[derive(Clone, Copy)]
+pub enum DerivedBound<T: Bound> { Empty, One(T) }
+#[derive(Clone, Copy)]
+pub struct HasExtra;
+impl Extra for HasExtra {}
+impl Bound for HasExtra {}
+
+pub struct Negative<T>(pub T);
+impl<T: Copy> !Copy for Negative<T> {}
+
+pub struct LifetimeExtra<'a, T>(pub T, pub PhantomData<&'a ()>);
+impl<'a, T: Copy + 'static> Copy for LifetimeExtra<'a, T> {}
+impl<'a, T: Clone + 'static> Clone for LifetimeExtra<'a, T> {
+    fn clone(&self) -> Self { Self(self.0.clone(), PhantomData) }
+}
+#[derive(Clone, Copy)]
+pub struct LifetimeImplied<'a, T: Copy + 'a>(pub T, pub PhantomData<&'a ()>);
+
+pub trait BoundB {}
+#[derive(Clone, Copy)]
+pub struct MultiBound<T: Bound + BoundB>(pub T);
+impl BoundB for HasExtra {}
+impl Bound for u8 {}
+impl BoundB for u8 {}
+
+pub trait Proj { type Out: Copy; }
+#[derive(Clone, Copy)]
+pub struct ProjectionHeld<T: Proj>(pub T::Out);
+impl Proj for HasExtra { type Out = u8; }
+
+pub trait ProjUnsized { type Out: ?Sized; }
+pub struct ProjectionSized<T: ProjUnsized>(pub PhantomData<T::Out>);
+impl<T: ProjUnsized + Copy> Copy for ProjectionSized<T> where T::Out: Sized {}
+impl<T: ProjUnsized + Copy> Clone for ProjectionSized<T> where T::Out: Sized {
+    fn clone(&self) -> Self { *self }
+}
+impl ProjUnsized for HasExtra { type Out = u8; }
+""")
+            app = root / "app"
+            (app / "src").mkdir(parents=True)
+            (app / "Cargo.toml").write_text(
+                '[package]\nname = "appcopy"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[dependencies]\ndepcopy = { path = "../dep" }\n'
+            )
+            (app / "src/lib.rs").write_text(r"""
+use depcopy::{Bound, BoundB, Conditional, DerivedBound, ExtraBound, HasExtra, LifetimeExtra, LifetimeImplied, MultiBound, Negative, ProjectionHeld, ProjectionSized, ProjUnsized, Specialized};
+pub fn useit(x: Conditional<u8>) -> Conditional<u8> { x }
+pub fn uses(x: Specialized<i32>) -> Specialized<i32> { x }
+pub fn usee(x: ExtraBound<HasExtra>) -> ExtraBound<HasExtra> { x }
+pub fn used(x: DerivedBound<HasExtra>) -> DerivedBound<HasExtra> { x }
+pub fn useneg(x: Negative<u8>) -> Negative<u8> { x }
+pub fn usele(x: LifetimeExtra<'static, u8>) -> LifetimeExtra<'static, u8> { x }
+pub fn useli(x: LifetimeImplied<'static, u8>) -> LifetimeImplied<'static, u8> { x }
+pub fn usemulti(x: MultiBound<HasExtra>) -> MultiBound<HasExtra> { x }
+pub fn useproj(x: ProjectionHeld<HasExtra>) -> ProjectionHeld<HasExtra> { x }
+pub fn useprojsized(x: ProjectionSized<HasExtra>) -> ProjectionSized<HasExtra> { x }
+pub fn usemulti_generic<T: Bound + BoundB>(x: MultiBound<T>) -> MultiBound<T> { x }
+""")
+            (app / "src/main.rs").write_text(r"""
+use depcopy::Conditional;
+fn main() {
+    let x = Conditional(7u8);
+    let y = appcopy::useit(x);
+    println!("{} {}", x.0, y.0);
+}
+""")
+            oracle = subprocess.run(
+                ["cargo", "+" + TOOLCHAIN, "run", "--quiet", "--manifest-path", str(app / "Cargo.toml")],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(oracle.returncode, 0, oracle.stdout + oracle.stderr)
+            self.assertEqual(oracle.stdout.split(), ["7", "7"])
+
+            port = root / "port"
+            result = subprocess.run(
+                [*CLI, app / "Cargo.toml", port], capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            blood = (port / "port.blood").read_text()
+            self.assertIn("@derive(Copy)\npub struct Ext_depcopy__Conditional<T>", blood)
+            self.assertIn("@derive(Copy)\npub enum Ext_depcopy__DerivedBound<T>", blood)
+            self.assertIn("@derive(Copy)\npub struct Ext_depcopy__LifetimeImplied<T>", blood)
+            self.assertIn("@derive(Copy)\npub struct Ext_depcopy__MultiBound<T>", blood)
+            self.assertIn("@derive(Copy)\npub struct Ext_depcopy__ProjectionHeld<T, T_Out>", blood)
+            self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__Negative<T>", blood)
+            self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__LifetimeExtra<T>", blood)
+            self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__ProjectionSized<T>", blood)
+            self.assertIn("pub fn useneg(move x:", blood)
+            self.assertIn("pub fn usemulti_generic<T: Copy>(move x:", blood)
+            self.assertIn("pub fn useli(x:", blood)
+            self.assertIn("pub fn usemulti(x:", blood)
+            self.assertIn("pub fn useproj(x:", blood)
+            self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__Specialized<T>", blood)
+            self.assertNotIn("@derive(Copy)\npub struct Ext_depcopy__ExtraBound<T>", blood)
+            (port / "copy_test.blood").write_text("""namespace baport
+
+test "conditional external copy value remains readable" {
+    let x = Ext_depcopy__Conditional<u8> { field0: 7 }
+    let y = useit(x)
+    assert x.field0 == 7
+    assert y.field0 == 7
+    let m = Ext_depcopy__MultiBound<u8> { field0: 9 }
+    assert usemulti_generic<u8>(move m).field0 == 9
+}
+""")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(
+                ["blood", "--db", str(root / "check-db"), "check", "--json", "--all-errors"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "--db", str(root / "test-db"), "test", "--engine", "native", "copy_test.blood"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
+
