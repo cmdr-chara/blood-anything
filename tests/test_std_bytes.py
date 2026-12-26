@@ -69,6 +69,19 @@ pub fn extend_check(seed: u64) -> u64 {
     v.extend_from_slice(&v.clone()[..2].to_vec());
     v.iter().fold(0u64, |a, &x| a.wrapping_mul(31).wrapping_add(x as u64))
 }
+pub fn extend_text(seed: u64) -> u64 {
+    let text = match seed % 4 {
+        0 => None,
+        1 => Some(""),
+        2 => Some("abc"),
+        _ => Some("à東京"),
+    };
+    let mut bytes = vec![9u8];
+    if let Some(value) = text {
+        bytes.extend_from_slice(value.as_bytes());
+    }
+    bytes.iter().fold(0u64, |a, &x| a.wrapping_mul(257).wrapping_add(x as u64))
+}
 pub fn try_into_check(seed: u64) -> u64 {
     let chunk = [1u8, 2, 3, 4, 5, 6, 7, 8];
     let i = (seed % 2) as usize;
@@ -112,7 +125,7 @@ pub fn enum_iter_mut(seed: u64) -> u64 {
         self.assertEqual(
             sorted(report["verified_symbols"]),
             sorted([
-                "to_be", "from_be", "signed_bytes", "extend_check",
+                "to_be", "from_be", "signed_bytes", "extend_check", "extend_text",
                 "try_into_check", "untyped_literal_fill", "chunks_loop", "enum_iter_mut",
             ]),
         )

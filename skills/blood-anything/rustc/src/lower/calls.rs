@@ -9459,7 +9459,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             let suffix = e.hir_id.local_id.as_u32();
             let src = self.unique_local(format!("baExtendSrc{suffix}"));
             let at = self.unique_local(format!("baExtendAt{suffix}"));
-            lines.push(format!("let {src} = {}", self.expr(source_expr)?));
+            // str::as_bytes needs a slice context in Blood. Keep the type
+            // before coercion so owned vectors and arrays retain their storage.
+            let source_ty = self.check.expr_ty(source_expr).peel_refs();
+            let value = self.expr(source_expr)?;
+            if matches!(source_ty.kind(), ty::Slice(_)) {
+                lines.push(format!("let {src}: {} = {value}", self.ty(source_ty)?));
+            } else {
+                lines.push(format!("let {src} = {value}"));
+            }
             lines.push(format!("let {at}: u64 = 0"));
             lines.push(format!(
                 "while {at} < {src}.len() {{ {place}.push({src}[{at}].clone()); {at} = {at} + 1 }}"
