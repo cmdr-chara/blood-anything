@@ -5824,6 +5824,123 @@ fn regex_capture_accessors() {
 }
 
 
+
+fn regex_subcapture_iterator_state() {
+    fn nonmax(value: usize) -> String {
+        format!(
+            "Option<Ext_regex_automata__util__primitives__NonMaxUsize>.Some(Ext_regex_automata__util__primitives__NonMaxUsize {{ field0: {}u64 }})",
+            value + 1
+        )
+    }
+    fn render_slots(len: usize, spans: &[Option<(usize, usize)>]) -> String {
+        let mut items = Vec::new();
+        for index in 0..len {
+            match spans[index] {
+                Some((start, end)) => {
+                    items.push(nonmax(start));
+                    items.push(nonmax(end));
+                }
+                None => {
+                    items.push("Option<Ext_regex_automata__util__primitives__NonMaxUsize>.None".to_string());
+                    items.push("Option<Ext_regex_automata__util__primitives__NonMaxUsize>.None".to_string());
+                }
+            }
+        }
+        format!("([{}]).to_vec()", items.join(", "))
+    }
+    fn names(len: usize) -> String {
+        let mut values = vec!["Option<str>.None".to_string()];
+        values.push("Option<str>.Some(\"year\")".to_string());
+        values.push("Option<str>.Some(\"month\")".to_string());
+        while values.len() < len {
+            values.push("Option<str>.None".to_string());
+        }
+        format!("([{}]).to_vec()", values.join(", "))
+    }
+    fn group_info(len: usize) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__GroupInfo {{ field0: Ext_regex_automata__util__captures__GroupInfoInner {{ slot_ranges: ([(Ext_regex_automata__util__primitives__SmallIndex {{ field0: 2u32 }}, Ext_regex_automata__util__primitives__SmallIndex {{ field0: {}u32 }})]).to_vec(), name_to_index: [], index_to_name: ([{}]).to_vec(), memory_extra: 0u64 }} }}",
+            len * 2,
+            names(len)
+        )
+    }
+    fn capture_state(len: usize, spans: &[Option<(usize, usize)>]) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__Captures {{ group_info: {}, pid: Option<Ext_regex_automata__PatternID>.Some(Ext_regex_automata__PatternID {{ field0: Ext_regex_automata__util__primitives__SmallIndex {{ field0: 0u32 }} }}), slots: {} }}",
+            group_info(len),
+            render_slots(len, spans)
+        )
+    }
+    fn iterator_state(len: usize) -> String {
+        format!(
+            "Ext_regex_automata__util__captures__CapturesPatternIter {{ caps: raw.clone(), names: Ext_core__iter__Enumerate<Ext_regex_automata__util__captures__GroupInfoPatternNames> {{ iter: Ext_regex_automata__util__captures__GroupInfoPatternNames {{ it: ({}, (0u64, {len}u64)) }}, count: 0u64 }} }}",
+            names(len)
+        )
+    }
+    macro_rules! emit_iter {
+        ($caps:expr, $haystack:expr, $kind:literal, $captures:literal, $subcaptures:literal, $case:expr, $bytes:literal) => {{
+            let caps = $caps;
+            let len = caps.len();
+            let spans = (0..len)
+                .map(|index| caps.get(index).map(|m| (m.start(), m.end())))
+                .collect::<Vec<_>>();
+            let mut oracle = caps.iter();
+            assert_eq!(oracle.size_hint(), (len, Some(len)));
+            assert_eq!(oracle.count(), len);
+            let raw = capture_state(len, &spans);
+            let iter = iterator_state(len);
+            let sub_prefix = concat!("regex__", $kind, "__SubCaptureMatches__c___h__");
+            let cap_prefix = concat!("regex__", $kind, "__Captures__h__iter");
+            println!("test \"regex subcapture iterator state {} {}\" {{", $kind, $case);
+            if $bytes {
+                println!("    let input = {{ let x: [u8] = {:?}; x }}", $haystack);
+                println!("    let raw = {raw}");
+                println!("    let state = {} {{ haystack: input, caps: raw.clone(), static_captures_len: Option<u64>.None }}", $captures);
+                println!("    let manual = {} {{ haystack: input, it: {iter} }}", $subcaptures);
+            } else {
+                println!("    let raw = {raw}");
+                println!("    let state = {} {{ haystack: {:?}, caps: raw.clone(), static_captures_len: Option<u64>.None }}", $captures, $haystack);
+                println!("    let manual = {} {{ haystack: {:?}, it: {iter} }}", $subcaptures, $haystack);
+            }
+            println!(
+                "    assert {}size_hint(manual) == ({}u64, Option<u64>.Some({}u64))",
+                sub_prefix, len, len
+            );
+            println!("    assert {}count(move manual) == {}u64", sub_prefix, len);
+            println!("    let made = {}(state)", cap_prefix);
+            println!(
+                "    assert {}size_hint(made) == ({}u64, Option<u64>.Some({}u64))",
+                sub_prefix, len, len
+            );
+            println!("    assert {}count(move made) == {}u64", sub_prefix, len);
+            println!("}}");
+        }};
+    }
+
+    let pattern = r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?";
+    let text = "2024-03x";
+    let string_re = regex::Regex::new(pattern).unwrap();
+    emit_iter!(
+        string_re.captures(text).unwrap(),
+        text,
+        "string",
+        "Captures_2",
+        "SubCaptureMatches_2",
+        0,
+        false
+    );
+    let bytes_re = regex::bytes::Regex::new(pattern).unwrap();
+    emit_iter!(
+        bytes_re.captures(text.as_bytes()).unwrap(),
+        text,
+        "bytes",
+        "Captures",
+        "SubCaptureMatches",
+        1,
+        true
+    );
+}
+
 fn regex_replacer_ref_forwarding() {
     struct AppendProbe {
         hits: usize,
@@ -7213,6 +7330,7 @@ fn main() {
             regex_capture_names();
             regexset_patterns();
             regex_capture_accessors();
+            regex_subcapture_iterator_state();
             regex_replacer_ref_forwarding();
             regex_cow_snapshots();
             typed_witness::regex();
