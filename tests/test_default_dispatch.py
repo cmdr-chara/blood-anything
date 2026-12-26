@@ -169,6 +169,54 @@ test "dispatch {n}" {{
             early = next(item for item in report["functions"] if item["name"] == "early")
             self.assertEqual(early["todo"], "mutable default dispatch expression")
 
+    def test_vector_length_in_default_argument(self):
+        source = SOURCE + """
+pub struct Inputs { pub items: Vec<i32> }
+impl Inputs {
+    pub fn len(&mut self) -> usize {
+        self.items.push(3);
+        self.items.len()
+    }
+}
+pub fn count(x: &mut dyn Counter, v: &Inputs) -> i32 {
+    match x.update(1 + v.items.len() as i32) { Ok(i) => i, Err(i) => i }
+}
+pub fn changed(x: &mut dyn Counter, v: &mut Inputs) -> i32 {
+    match x.update(v.len() as i32) { Ok(i) => i, Err(i) => i }
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.translate(root, source)
+            report = json.loads((root / "port/translation.json").read_text())
+            changed = next(item for item in report["functions"] if item["name"] == "changed")
+            self.assertEqual(changed["todo"], "mutable default dispatch expression")
+            (root / "oracle.rs").write_text(source + """
+fn main() {
+    for n in [0, 1, 4] {
+        let mut a = A(9);
+        let v = Inputs { items: vec![1; n] };
+        println!("{} {} {} {}", n, count(&mut a, &v), count(&mut a, &v), a.score(2));
+    }
+}
+""")
+            self.command("rustc", "+" + TOOLCHAIN, "oracle.rs", cwd=root)
+            checks = "namespace baport\n"
+            for line in self.command(root / "oracle", cwd=root).splitlines():
+                n, first, second, after = line.split()
+                values = ", ".join(["1"] * int(n))
+                checks += f"""
+test "vector length {n}" {{
+    let a = DynCounter.AsA(A {{ field0: 9 }})
+    let v = Inputs {{ items: [{values}] }}
+    assert count(mut a, v) == {first}
+    assert count(mut a, v) == {second}
+    assert invoke(a, 2) == {after}
+}}
+"""
+            (root / "port/length_test.blood").write_text(checks)
+            self.assertIn("passed=3", self.command("blood", "test", cwd=root / "port"))
+
     def test_blanket_parent_override_cannot_fall_back_to_default(self):
         with tempfile.TemporaryDirectory() as directory:
             code = self.translate(Path(directory), """

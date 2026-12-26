@@ -1999,21 +1999,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .get(target)
                 .is_some_and(|f| f.effects.mutable.contains(&0))
         });
-        // A numeric cast is evaluated once, inside the selected branch.
-        // Its operand must still be safe before the receiver is restored.
-        let pure_value = |arg: &Expr<'tcx>| {
-            Self::pure_projection(arg)
-                || matches!(arg.kind, E::Cast(value, _)
-                    if self.check.expr_ty(arg).is_numeric()
-                        && self.check.expr_ty(value).is_numeric()
-                        && Self::pure_projection(value))
-        };
         let pure_argument = |arg: &&Expr<'tcx>| {
-            pure_value(arg)
+            self.dispatch_value(arg)
                 || matches!(arg.kind, E::Call(fun, fields)
                     if matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
                         if matches!(self.tcx.def_kind(*id), DefKind::Ctor(..)))
-                        && fields.iter().all(pure_value))
+                        && fields.iter().all(|field| self.dispatch_value(field)))
         };
         if mutable
             && (owner != tr || targets.iter().any(|(_, target)| target.args.is_some()))
@@ -2087,6 +2078,37 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         lines.push(call);
         Ok(block(&lines))
+    }
+
+    // Arguments run inside a match arm, before the receiver is restored.
+    // Only Vec's inherent len is a read here: a trait method named len
+    // could have arbitrary effects.
+    fn dispatch_value(&self, value: &Expr<'tcx>) -> bool {
+        match value.kind {
+            E::Cast(inner, _) => {
+                self.check.expr_ty(value).is_numeric()
+                    && self.check.expr_ty(inner).is_numeric()
+                    && self.dispatch_value(inner)
+            }
+            E::Binary(_, left, right) => {
+                if self.check.type_dependent_def_id(value.hir_id).is_some() {
+                    return Self::pure_projection(value);
+                }
+                self.dispatch_value(left) && self.dispatch_value(right)
+            }
+            E::MethodCall(_, receiver, [], _) => {
+                let Some(id) = self.check.type_dependent_def_id(value.hir_id) else {
+                    return false;
+                };
+                !id.is_local()
+                    && self.tcx.trait_of_assoc(id).is_none()
+                    && self.tcx.item_name(id).as_str() == "len"
+                    && matches!(self.check.expr_ty(receiver).kind(), ty::Adt(def, _)
+                        if self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+                    && Self::pure_projection(receiver)
+            }
+            _ => Self::pure_projection(value),
+        }
     }
 
     // Pure reads and arithmetic on them have no side effects and can inline
