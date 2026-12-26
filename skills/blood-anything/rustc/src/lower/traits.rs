@@ -1879,14 +1879,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else if ty.has_non_region_param() {
                 self.projected_operation_type(owner, implementor, ty, true)
                     .map_err(|_| "generic trait operation argument".to_string())?
-            } else if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
-                && self.program.types.is_partial_view(*inner)
-                && self.program.types.partial_view_snapshot_stable(
-                    *inner,
-                    ty::TypingEnv::post_analysis(self.tcx, self.id),
-                )
-            {
-                self.program.types.partial_view_type(*inner)?
+            } else if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
+                if self.program.types.is_partial_view(*inner)
+                    && self.program.types.partial_view_snapshot_stable(
+                        *inner,
+                        ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    )
+                {
+                    self.program.types.partial_view_type(*inner)?
+                } else if self.program.types.snapshot_cloneable_data(*inner) {
+                    self.program.types.signature_type(ty)?
+                } else {
+                    return Err(format!("unstable snapshot input {inner}"));
+                }
             } else {
                 self.program.types.signature_type(ty)?
             };

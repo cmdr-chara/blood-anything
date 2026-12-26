@@ -287,6 +287,7 @@ pub struct Lower<'a, 'tcx> {
     writebacks: Vec<ActiveWriteback>,
     payload_stores: HashMap<hir::HirId, String>,
     loan_receivers: HashMap<hir::HirId, String>,
+    discarded_expressions: HashSet<hir::HirId>,
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
@@ -603,6 +604,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             writebacks: Vec::new(),
             payload_stores: HashMap::new(),
             loan_receivers: HashMap::new(),
+            discarded_expressions: HashSet::new(),
             temporary_loan_roots: HashMap::new(),
             indexed_loan_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
@@ -3514,6 +3516,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             return Ok(());
         }
+        if self.program.types.format_arguments(ty)
+            && matches!(ctor, FmtCtor::Display | FmtCtor::Debug)
+        {
+            // Display for fmt::Arguments writes its already formatted pieces;
+            // formatter width/alignment on the Arguments object itself is not
+            // a padding operation over the whole message. Debug uses the same
+            // message text for this type.
+            lines.push(format!("{buf}.push((({value}).text).clone())"));
+            return Ok(());
+        }
         let debug = ctor == FmtCtor::Debug;
         if let Some(spec) = spec {
             return self.fmt_push_spec(buf, ty, value, arg, spec, debug, ctors, bound, lines);
@@ -5609,6 +5621,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         let ty = self.check.pat_ty(pat);
         if !self.plain_copy_data(ty)
             && !self.program.types.owned_text(ty)
+            && !self.program.types.snapshot_borrowed_data(ty)
             && self.program.types.borrowed(ty)
         {
             return Err("non-scalar tuple binding".into());
@@ -6856,7 +6869,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             && b.hir_id == root.hir_id
         {
             for (index, param) in body.params.iter().enumerate() {
-                if matches!(param.pat.kind, PatKind::Tuple(..)) {
+                if matches!(param.pat.kind, PatKind::Tuple(..))
+                    || matches!(param.pat.kind, PatKind::Ref(inner, ..) if matches!(inner.kind, PatKind::Tuple(..)))
+                {
                     let pat = self.tuple_binding(param.pat)?;
                     let (name, ty) = &self.program.functions[&self.key].params[index];
                     lines.push(format!("let {pat}: {ty} = {name}"));
@@ -7664,7 +7679,15 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     // in Rust and must not impose unsupported fallback code.
                     let terminates = matches!(x.kind, E::If(cond, yes, _)
                         if literal_condition(cond) == Some(true) && definite_divergence(yes));
-                    let value = self.expr(x)?;
+                    let discarded = matches!(stmt.kind, StmtKind::Semi(_));
+                    if discarded {
+                        self.discarded_expressions.insert(x.hir_id);
+                    }
+                    let value = self.expr(x);
+                    if discarded {
+                        self.discarded_expressions.remove(&x.hir_id);
+                    }
+                    let value = value?;
                     if !ty.is_unit() && !ty.is_never() {
                         lines.push(format!(
                             "let ignored{} = {value}",
@@ -8812,6 +8835,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if self.program.types.format_arguments(self.check.expr_ty(e))
+            && let Some((tokens, ctors, _)) = self.fmt_parse_write(e)
+            && ctors.is_empty()
+            && tokens.iter().all(|token| matches!(token, FmtToken::Lit(_)))
+        {
+            let text = tokens
+                .iter()
+                .map(|token| match token {
+                    FmtToken::Lit(text) => text.as_str(),
+                    FmtToken::Hole { .. } => unreachable!(),
+                })
+                .collect::<String>();
+            let text = format!("\"{}\"", Self::fmt_escape(&text));
+            return Ok(block(&[format!(
+                "BaFmtArguments {{ text: {text}, literal: Option<str>.Some({text}) }}"
+            )]));
+        }
         if let Some(code) = self.expr_substitutions.get(&e.hir_id) {
             return Ok(code.clone());
         }

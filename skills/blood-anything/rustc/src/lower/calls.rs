@@ -8364,7 +8364,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && !output.is_ref()
                 && self.program.types.snapshot_cloneable_data(output)
                 && output.is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id));
-            if (self.program.types.borrowed(output) || region_escape) && !reborrow && !snapshot {
+            if (self.program.types.borrowed(output) || region_escape)
+                && !reborrow
+                && !snapshot
+                && !self.discarded_expressions.contains(&e.hir_id)
+            {
                 return Err("mutable loan escape".into());
             }
             let loan_place = direct_place.unwrap_or_else(|| format!("{loan_name}[0]"));
@@ -8848,6 +8852,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!(
                 "(match {value} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
             ));
+        }
+        if args.is_empty()
+            && Self::inherent_lang_method(
+                tcx,
+                id,
+                crate::LangItem::FormatArguments,
+                &["as_str"],
+            )
+        {
+            // `literal` is exactly rustc's as_str result: Some for a
+            // statically literal template and None once a dynamic hole exists.
+            let receiver = self.expr(receiver)?;
+            return Ok(format!("(({receiver}).literal).clone()"));
+        }
+        if args.is_empty()
+            && Self::inherent_lang_method(
+                tcx,
+                id,
+                crate::LangItem::PanicLocation,
+                &["file", "line", "column"],
+            )
+        {
+            let receiver = self.expr(receiver)?;
+            let field = match name {
+                "file" => "file",
+                "line" => "line",
+                "column" => "column",
+                _ => unreachable!(),
+            };
+            return Ok(format!("(({receiver}).{field}).clone()"));
         }
         if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
             return Ok(code);
