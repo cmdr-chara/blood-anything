@@ -804,3 +804,63 @@ pub fn valid() -> i32 { 1 }
         for name in ["borrow", "capture"]:
             self.assertEqual(todos[name], "unsafe mutable find alias use")
         self.assertEqual(todos["effects"], "mutable find predicate")
+
+    def test_tuple_accessors(self):
+        report = self.translate("""
+struct Row { name: String, weight: i32 }
+struct Rows { values: [Row; 2] }
+impl Rows {
+    fn get(&self, index: usize, calls: &mut i32) -> &Row {
+        *calls = *calls * 10 + index as i32 + 1;
+        &self.values[index]
+    }
+}
+fn choose<'a>(rows: &'a Rows, calls: &mut i32) -> &'a Row {
+    *calls = *calls * 10 + 7;
+    &rows.values[0]
+}
+pub fn access(n: u32) -> i32 {
+    let rows = Rows { values: [
+        Row { name: "é".to_string(), weight: 4 },
+        Row { name: "x".to_string(), weight: 5 },
+    ] };
+    let mut calls = 0;
+    let (a, _, b, c) = (
+        rows.get((n % 2) as usize, &mut calls),
+        rows.get(1, &mut calls),
+        choose(&rows, &mut calls),
+        &rows.values[{ calls = calls * 10 + 8; 1 }],
+    );
+    calls * 100 + a.weight + b.weight + c.weight + a.name.len() as i32 * 10
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["access"])
+        self.assertEqual(report["verified_samples"], 128)
+        (self.port / "accessor_test.blood").write_text("""namespace baport
+test "getters run once in order even for a discarded result" {
+    assert access(0) == 127833 && access(1) == 227824
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_tuple_accessor_rejections(self):
+        report = self.translate("""
+use std::cell::Cell;
+struct Row { name: String }
+fn get_mut(r: &mut Row) -> &mut Row { r }
+fn both(x: &mut Row, y: &mut Row) {
+    let (a, b) = (get_mut(x), get_mut(y));
+    a.name = b.name.clone();
+}
+fn get_cell(c: &Cell<i32>) -> &Cell<i32> { c }
+fn interior(c: &Cell<i32>) -> i32 {
+    let (a, b) = (get_cell(c), get_cell(c));
+    a.set(9);
+    b.get()
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertEqual(todos["both"], "stored mutable borrow")
+        self.assertEqual(todos["interior"], "non-scalar tuple binding")

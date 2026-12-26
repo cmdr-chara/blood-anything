@@ -5128,26 +5128,47 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let mut setup = Vec::new();
         let mut bindings = Vec::new();
         for (field, item) in fields.iter().zip(items) {
-            let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = item.kind else {
-                return Ok(false);
-            };
-            if !self.builtin_projection(place)
-                || !self.shared_tuple_element(self.check.expr_ty(place))
-            {
-                return Ok(false);
-            }
-            let Some(access) = self.exclusive_place(place, &mut setup)? else {
-                return Ok(false);
-            };
-            match field.kind {
-                PatKind::Wild => (),
+            let item_ty = self.check.expr_ty(item);
+            let key = match field.kind {
+                PatKind::Wild => None,
                 PatKind::Binding(hir::BindingMode::NONE, key, _, None)
-                    if self.check.instantiate(self.check.node_type(key))
-                        == self.check.expr_ty(item) =>
+                    if self.check.instantiate(self.check.node_type(key)) == item_ty =>
                 {
-                    bindings.push((key, place, access));
+                    Some(key)
                 }
                 _ => return Ok(false),
+            };
+            if let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = item.kind
+                && self.builtin_projection(place)
+                && self.shared_tuple_element(self.check.expr_ty(place))
+                && let Some(access) = self.exclusive_place(place, &mut setup)?
+            {
+                if let Some(key) = key {
+                    bindings.push((key, place, access));
+                }
+            } else if matches!(item.kind, E::Call(..) | E::MethodCall(..))
+                && let ty::Ref(_, inner, hir::Mutability::Not) = item_ty.kind()
+                && self.check.expr_ty_adjusted(item) == item_ty
+                && !inner.is_slice()
+                && !inner.is_str()
+                && self.shared_tuple_element(*inner)
+                && !self.program.types.borrowed(*inner)
+            {
+                // Accessors may have effects. Materialize their immutable
+                // results in tuple order, including discarded elements.
+                let name = match key {
+                    Some(key) => self.local_name(key),
+                    None => {
+                        self.unique_local(format!("baDiscard{}", field.hir_id.local_id.as_u32()))
+                    }
+                };
+                setup.push(format!(
+                    "let {name}: {} = {}",
+                    self.ty(*inner)?,
+                    self.value(item)?
+                ));
+            } else {
+                return Ok(false);
             }
         }
         lines.extend(setup);
