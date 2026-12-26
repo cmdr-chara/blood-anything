@@ -5457,6 +5457,89 @@ fn regex_set_matches() {
     }
 }
 
+fn regex_capture_names() {
+    fn render_item(value: Option<&str>) -> String {
+        value.map_or("Option<str>.None".to_string(), |name| {
+            format!("Option<str>.Some({name:?})")
+        })
+    }
+    fn render_next(value: Option<Option<&str>>) -> String {
+        value.map_or("Option<Option<str>>.None".to_string(), |item| {
+            format!("Option<Option<str>>.Some({})", render_item(item))
+        })
+    }
+    fn emit<'n, I: Iterator<Item = Option<&'n str>>>(
+        make: impl Fn() -> I,
+        kind: &str,
+        ty: &str,
+        case: usize,
+    ) {
+        let mut oracle = make();
+        let mut values = Vec::new();
+        while let Some(value) = oracle.next() {
+            values.push(value);
+        }
+        let len = values.len();
+        assert!(len > 0);
+        let rendered = values
+            .iter()
+            .map(|value| render_item(*value))
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("test \"regex capture names {kind} {case}\" {{");
+        println!(
+            "    let names = {ty} {{ field0: Ext_regex_automata__util__captures__GroupInfoPatternNames {{ it: ([{rendered}], (0u64, {len}u64)) }} }}"
+        );
+        let prefix = format!("regex__{kind}__CaptureNames__r");
+        let mut oracle = make();
+        assert_eq!(oracle.size_hint(), (len, Some(len)));
+        println!(
+            "    assert {prefix}__size_hint(names) == ({len}u64, Option<u64>.Some({len}u64))"
+        );
+        for index in 0..len {
+            let expected = oracle.next();
+            assert_eq!(expected, Some(values[index]));
+            println!(
+                "    assert {prefix}__next(mut names) == {}",
+                render_next(expected)
+            );
+            let remaining = len - index - 1;
+            assert_eq!(oracle.size_hint(), (remaining, Some(remaining)));
+            println!(
+                "    assert {prefix}__size_hint(names) == ({remaining}u64, Option<u64>.Some({remaining}u64))"
+            );
+        }
+        assert_eq!(oracle.next(), None);
+        println!(
+            "    assert {prefix}__next(mut names) == Option<Option<str>>.None"
+        );
+        let mut counting = make();
+        assert_eq!(counting.next(), Some(values[0]));
+        let remaining = counting.count();
+        assert_eq!(remaining, len - 1);
+        println!(
+            "    let rest = {ty} {{ field0: Ext_regex_automata__util__captures__GroupInfoPatternNames {{ it: ([{rendered}], (1u64, {len}u64)) }} }}"
+        );
+        println!("    assert {prefix}__count(move rest) == {remaining}u64");
+        println!("}}");
+    }
+
+    let string_re = regex::Regex::new(r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?").unwrap();
+    emit(
+        || string_re.capture_names(),
+        "string",
+        "CaptureNames_2",
+        0,
+    );
+    let bytes_re = regex::bytes::Regex::new(r"(?<year>[0-9]+)-(?<month>[0-9]+)(x)?").unwrap();
+    emit(
+        || bytes_re.capture_names(),
+        "bytes",
+        "CaptureNames",
+        1,
+    );
+}
+
 fn regex_matches() {
     let string_re = regex::Regex::new("α+").unwrap();
     let bytes_re = regex::bytes::Regex::new("α+").unwrap();
@@ -6820,6 +6903,7 @@ fn main() {
             byte_search();
             regex_matches();
             regex_set_matches();
+            regex_capture_names();
             regex_cow_snapshots();
             typed_witness::regex();
         }
