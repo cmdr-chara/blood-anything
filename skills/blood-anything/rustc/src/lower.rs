@@ -5851,6 +5851,25 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 self.bindings.insert(key, local);
                 Ok(())
             }
+            PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None)
+                if matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not)) =>
+            {
+                // Match ergonomics bind fields of a shared place by reference.
+                // For a Copy field the referent cannot change while that shared
+                // reference is live, so reading it once is the same value the
+                // reference would produce at every later use.
+                let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() else {
+                    return Err("destructuring binding".into());
+                };
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if !self.tcx.type_is_copy_modulo_regions(env, *inner) {
+                    return Err("destructuring binding".into());
+                }
+                let local = self.local_name(key);
+                lines.push(format!("let {local}: {} = {base}", self.ty(*inner)?));
+                self.bindings.insert(key, local);
+                Ok(())
+            }
             PatKind::Slice(parts, None, []) if matches!(ty.kind(), ty::Array(..)) => {
                 for (index, part) in parts.iter().enumerate() {
                     self.bind_parts(part, &format!("{base}[{index}]"), lines)?;
