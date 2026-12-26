@@ -9,7 +9,7 @@ from test_typed import CLI, installed
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class EscapeViews(unittest.TestCase):
-    def translate(self, source, *flags):
+    def translate(self, source, *flags, native=None):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         path = Path(tmp.name) / "views.rs"
@@ -17,10 +17,13 @@ class EscapeViews(unittest.TestCase):
         out = path.parent / "port"
         subprocess.run([*CLI, path, out, *flags], check=True, stdout=subprocess.PIPE)
         subprocess.run(["blood", "check"], cwd=out, check=True)
+        if native:
+            (out / "views_test.blood").write_text(native)
+            subprocess.run(["blood", "test"], cwd=out, check=True)
         return json.loads((out / "translation.json").read_text())
 
-    def differential(self, source):
-        report = self.translate(source, "--verify", "--edges", "--count", "64")
+    def differential(self, source, native=None):
+        report = self.translate(source, "--verify", "--edges", "--count", "64", native=native)
         self.assertEqual(report["blocked"], 0, report["functions"])
         self.assertIn("probe", report["verified_symbols"])
         self.assertGreaterEqual(report["verified_samples"], 64)
@@ -59,3 +62,50 @@ pub fn view(s: &[u16], b: bool) -> bool { b.then(|| s).is_some() }
 """)
         self.assertEqual(report["blocked"], 3)
         self.assertEqual({f["todo"] for f in report["functions"]}, {"escaping borrow", "then payload"})
+
+    def test_checked_slice_ranges(self):
+        self.differential(r"""
+pub fn tail<T: Copy>(s: &[T], at: usize) -> Option<&[T]> { s.get(at..) }
+fn take(s: &[u8], lo: usize, hi: usize) -> Result<&[u8], u32> {
+    let part = s.get(lo..hi).ok_or(9u32)?;
+    Ok(part)
+}
+fn word(s: &[u8], at: usize) -> Result<u16, u32> {
+    s.get(at..at + 2).map(|p| u16::from_le_bytes([p[0], p[1]])).ok_or(20)
+}
+fn score(x: Option<&[u8]>) -> u64 {
+    match x {
+        None => 0,
+        Some(s) if s.is_empty() => 1,
+        Some(s) => s.len() as u64 * 10 + s[0] as u64,
+    }
+}
+pub fn probe(x: u32) -> u64 {
+    let a = [2u8, 4, 6, 8];
+    let lo = x as usize % 6;
+    let hi = if x == 0 { usize::MAX } else { x as usize / 6 % 6 };
+    let mut seq = 0u64;
+    let range = a.get({ seq = seq * 10 + 1; lo }..{ seq = seq * 10 + 2; hi });
+    let n = match take(&a, lo, hi) { Ok(s) => s.len() as u64, Err(e) => e as u64 };
+    let w = match word(&a, lo) { Ok(w) => w as u64, Err(e) => e as u64 };
+    score(range) + 100 * score(a.get(lo..=hi)) + 10000 * score(tail(&a, lo))
+        + 1000000 * score(a.get(..hi)) + 100000000 * score(a.get(..=hi))
+        + 10000000000 * n + 100000000000 * w + 1000000000000000 * seq
+        + score(a.get(..))
+}
+""", r"""namespace baport
+test "generic tail" {
+    let a: [u8; 3] = [7, 8, 9]
+    let n = match tail<u8>(a, 1) { .Some(xs) => xs[0], .None => 0u8 }
+    assert n == 8
+}
+""")
+
+    def test_reject_untracked_ranges(self):
+        report = self.translate(r"""
+pub fn stored(a: &[u8], r: std::ops::RangeInclusive<usize>) -> Option<&[u8]> {
+    a.get(r)
+}
+pub fn cells(a: &[std::cell::Cell<u8>]) -> bool { a.get(1..2).is_some() }
+""")
+        self.assertEqual(report["blocked"], 2)
