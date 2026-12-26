@@ -38,21 +38,32 @@ impl BaTrait_traits_Pixel<u8> for LumaA<u8> {
     fn apply2(mut p: Self, other: Self, f: (u8, u8) -> u8) { color__LumaA_T__apply2<u8>(mut p, other, f) }
     fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) { color__LumaA_T__apply_with_alpha<u8>(mut p, f, g) }
     fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {
-        let end: u64 = 1u64
-        let at: u64 = 0
-        while at < end {
-            p.field0[at] = f(p.field0[at])
-            at = at + 1
-        }
-        if 1u64 < p.field0.len() {
-            p.field0[1] = g(move p.field0[1])
-        } else { () }
+        color__LumaA_T__apply_with_alpha<u8>(mut p, f, { (x: u8) -> u8 => g(move x) })
     }
     fn broadcast(move x: u8) -> Self { color__LumaA_T__broadcast<u8>(move x) }
     fn from_slice(data: [u8]) -> Self { color__LumaA_T__from_slice<u8>(data) }
     fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
     fn subpixel_zero() -> u8 { 0u8 }
     fn to_luma_alpha(p: Self) -> LumaA<u8> { LumaA<u8> { field0: [p.field0[0], p.field0[1]] } }
+}
+
+impl BaTrait_traits_Pixel<u8> for Rgba<u8> {
+    fn CHANNEL_COUNT() -> u8 { 4u8 }
+    fn HAS_ALPHA() -> bool { true }
+    fn apply(mut p: Self, f: (u8) -> u8) { color__Rgba_T__apply<u8>(mut p, f) }
+    fn apply2(mut p: Self, other: Self, f: (u8, u8) -> u8) { color__Rgba_T__apply2<u8>(mut p, other, f) }
+    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) { color__Rgba_T__apply_with_alpha<u8>(mut p, f, g) }
+    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {
+        color__Rgba_T__apply_with_alpha<u8>(mut p, f, { (x: u8) -> u8 => g(move x) })
+    }
+    fn broadcast(move x: u8) -> Self { color__Rgba_T__broadcast<u8>(move x) }
+    fn from_slice(data: [u8]) -> Self { color__Rgba_T__from_slice<u8>(data) }
+    fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
+    fn subpixel_zero() -> u8 { 0u8 }
+    fn to_luma_alpha(p: Self) -> LumaA<u8> {
+        let luma: u32 = (p.field0[0].to_u32() * 3566837u32 + p.field0[1].to_u32() * 11999065u32 + p.field0[2].to_u32() * 1211315u32 + 8388608u32) >> 24u32
+        LumaA<u8> { field0: [luma.to_u8(), p.field0[3]] }
+    }
 }
 
 test "apply without alpha preserves callback state" {
@@ -64,6 +75,17 @@ test "apply without alpha preserves callback state" {
     } })
     assert px.field0 == [11, 40]
     assert n == 1
+}
+
+test "rgba applies mutable callback once per non-alpha channel" {
+    let px = Rgba<u8> { field0: [10, 40, 10, 40] }
+    let n: u8 = 0
+    apply_without_alpha<u8, Rgba<u8>>(mut px, { (x: u8) -> u8 => {
+        n += 1
+        x + n
+    } })
+    assert px.field0 == [11, 42, 13, 40]
+    assert n == 3
 }
 """
 
@@ -94,6 +116,34 @@ pub trait Pix: Copy {
         self.apply_with_alpha(f, |x| base);
     }
 }
+
+pub struct Marker;
+impl Drop for Marker {
+    fn drop(&mut self) {}
+}
+
+pub trait BadCallbacks: Copy {
+    type Input: Copy + 'static;
+    type Output: Drop;
+    fn apply_mut_input<F>(&mut self, x: &mut Self::Input, mut f: F)
+    where
+        F: FnMut(&mut Self::Input) -> Self::Input,
+    {
+        let _ = f(x);
+    }
+    fn apply_ref_output<F>(&mut self, x: Self::Input, mut f: F)
+    where
+        F: FnMut(Self::Input) -> &'static Self::Input,
+    {
+        let _ = f(x);
+    }
+    fn apply_drop_output<F>(&mut self, x: Self::Input, mut f: F)
+    where
+        F: FnMut(Self::Input) -> Self::Output,
+    {
+        let _ = f(x);
+    }
+}
 """)
             probe_port = root / "probe-port"
             result = subprocess.run(
@@ -104,6 +154,8 @@ pub trait Pix: Copy {
             probe_items = {item["name"]: item for item in probe_report["functions"]}
             self.assertIsNone(probe_items["apply_id"]["todo"])
             self.assertEqual(probe_items["apply_captureful"]["todo"], "generic trait operation")
+            for negative in ("apply_mut_input", "apply_ref_output", "apply_drop_output"):
+                self.assertIsNotNone(probe_items[negative]["todo"], negative)
 
             oracle = root / "oracle"
             (oracle / "src").mkdir(parents=True)
@@ -129,6 +181,14 @@ fn main() {
         x + n
     });
     println!("{:?} {}", px.0, n);
+
+    let mut rgba = image::Rgba([10u8, 40, 10, 40]);
+    let mut n = 0u8;
+    rgba.apply_without_alpha(|x| {
+        n += 1;
+        x + n
+    });
+    println!("{:?} {}", rgba.0, n);
 }
 """
             )
@@ -137,6 +197,7 @@ fn main() {
             )
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("[11, 40] 1", run.stdout)
+            self.assertIn("[11, 42, 13, 40] 3", run.stdout)
 
             port = root / "port"
             result = subprocess.run(
@@ -169,4 +230,4 @@ fn main() {
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=1 passed=1 failed=0", native.stdout + native.stderr)
+            self.assertIn("executed=2 passed=2 failed=0", native.stdout + native.stderr)

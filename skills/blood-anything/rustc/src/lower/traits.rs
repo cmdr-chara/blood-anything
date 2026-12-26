@@ -1576,26 +1576,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         let identity_sig = tcx.instantiate_bound_regions_with_erased(
             tcx.fn_sig(method).instantiate_identity().skip_normalization(),
         );
-        let stateless_closure_parameter = |index: usize, ty: Ty<'tcx>| {
-            let Some(formal) = identity
+        let formal_callback_input = |index: usize| {
+            identity
                 .get(index)
                 .and_then(|arg| arg.as_type())
                 .and_then(|ty| match ty.kind() {
                     ty::Param(param) => Some(param),
                     _ => None,
                 })
-            else {
-                return false;
-            };
-            if !identity_sig.inputs().iter().any(|input| {
-                matches!(input.kind(), ty::Param(param) if param.index == formal.index)
-            }) {
+                .is_some_and(|formal| {
+                    identity_sig.inputs().iter().any(|input| {
+                        matches!(input.kind(), ty::Param(param) if param.index == formal.index)
+                    })
+                })
+        };
+        let stateless_closure_parameter = |index: usize, ty: Ty<'tcx>| {
+            if !formal_callback_input(index) {
                 return false;
             }
             // A captureless closure has no object state whose FnMut effects
             // could be lost when it is represented as a Blood function value.
+            // Keep borrowed or non-Copy results conservative: the operation
+            // ABI cannot express their ownership or provenance.
             matches!(ty.kind(), ty::Closure(_, closure_args)
-                if closure_args.as_closure().upvar_tys().is_empty())
+                if closure_args.as_closure().upvar_tys().is_empty()
+                    && {
+                        let output = closure_args.as_closure().sig().skip_binder().output();
+                        !self.program.types.borrowed(output)
+                            && self.program.types.is_copy(output.peel_refs())
+                    })
         };
         if !forwarded
             && site

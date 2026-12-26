@@ -403,8 +403,14 @@ fn callable<'tcx>(
             // signature declares its witness. FnMut is different: mutations
             // of the callback state are preserved only by the copied-receiver
             // forwarding pattern, not by an arbitrary function value.
+            let mutable_projection_copy = forwarded_mut_projection
+                && inputs.iter().all(|input| {
+                    !input.is_ref() && types.is_copy(input.peel_refs())
+                })
+                && !output.is_ref()
+                && types.is_copy(output.peel_refs());
             let generalized = kinds.contains(&ty::ClosureKind::Fn)
-                || (forwarded_mut_projection && kinds.contains(&ty::ClosureKind::FnMut));
+                || (mutable_projection_copy && kinds.contains(&ty::ClosureKind::FnMut));
             if legacy || generalized {
                 return Ok(projection_name(
                     tcx,
