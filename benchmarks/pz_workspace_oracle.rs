@@ -467,6 +467,72 @@ fn script_scans() -> String {
     tests
 }
 
+fn inventory_strings() -> String {
+    use pz_inventory::io::Reader;
+
+    let mut tests = String::from("namespace ba_pz_inventory\n");
+    let cases: &[&[u8]] = &[
+        &[], &[0], &[0, 0], &[255, 255, 65], &[0, 1, 0, 66],
+        &[0, 2, 0xc3, 0xa9, 65], &[0, 7, 0xf0, 0x90, 0x80, 0x80],
+        &[0, 3, 0xe2, 0x82], &[0, 4, 0xed, 0xa0, 0x80, 65, 66],
+    ];
+    for (i, bytes) in cases.iter().enumerate() {
+        let mut reader = Reader::new(bytes);
+        let expected = match reader.string() {
+            Ok(text) => format!(".Ok(s) => s == \"{}\"", text.escape_unicode()),
+            Err(error) => format!(".Err(e) => e.value.field0 == {:?}", error.0),
+        };
+        writeln!(tests, "test \"inventory text {i}\" {{").unwrap();
+        writeln!(tests, "    let input: Vec<u8> = {bytes:?}").unwrap();
+        writeln!(tests, "    let reader = io__Reader__a__new(input[..])").unwrap();
+        writeln!(tests, "    assert match (try io__Reader__a__string(mut reader)) {{ {expected}, _ => false }}").unwrap();
+        writeln!(tests, "    assert reader.pos == {}", reader.pos).unwrap();
+        writeln!(tests, "    assert io__Reader__a__remaining(reader) == {}", reader.remaining()).unwrap();
+        tests.push_str("}\n");
+    }
+    tests
+}
+
+fn attachment_bones() -> String {
+    use pz_scripts::objects::models::ModelAttachment;
+    let mut attachment = ModelAttachment::new("hook").unwrap();
+    let api = "objects__models__model_attachment__ModelAttachment";
+    let mut tests = format!(
+        "namespace ba_pz_scripts\ntest \"optional attachment text\" {{\n    match move (try {api}_new(\"hook\")) {{\n        .Err(_) => {{ assert false }},\n        .Ok(a) => {{\n"
+    );
+    for bone in ["", " head ", "  ", " é界 ", "\t", "right hand", ""] {
+        attachment.set_bone(bone);
+        writeln!(tests, "            {api}_set_bone(mut a, {bone:?})").unwrap();
+        let expected = match attachment.bone() {
+            Some(value) => format!("Option<str>.Some({value:?})"),
+            None => "Option<str>.None".to_owned(),
+        };
+        writeln!(tests, "            assert {api}_bone(a) == {expected}").unwrap();
+    }
+    tests.push_str("        }\n    }\n}\n");
+    tests
+}
+
+fn split_fields(namespace: &str, packet: bool) -> String {
+    use pz_network::packets::connection::AccessDeniedPacket;
+    let mut tests = format!("namespace {namespace}\ntest \"split fields\" {{\n");
+    for (i, reason) in ["", "##", "bad", "é##界##", "##v1####v2", "#####", "é#界"].into_iter().enumerate() {
+        let value = AccessDeniedPacket { reason: reason.into() };
+        let (call, expected) = if packet {
+            (format!("packets__connection__AccessDeniedPacket_parts(AccessDeniedPacket {{ reason: {reason:?} }})"), value.parts())
+        } else {
+            (format!("java_split({reason:?}, \"##\")"), pz_core::config::java_split(reason, "##"))
+        };
+        writeln!(tests, "    let fields{i} = {call}").unwrap();
+        writeln!(tests, "    assert fields{i}.len() == {}u64", expected.len()).unwrap();
+        for (j, field) in expected.iter().enumerate() {
+            writeln!(tests, "    assert fields{i}[{j}] == {field:?}").unwrap();
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn float_packets() -> String {
     use pz_network::buffer::{NetReader, NetWriter};
     let mut tests = String::from("namespace ba_pz_network\n");
@@ -806,6 +872,63 @@ test "sprite setter preserves receiver state" {
     tests
 }
 
+fn config_log(defs: &str) -> String {
+    use pz_core::config::{ConfigOption, set_log_hook};
+    use std::cell::RefCell;
+
+    let service = defs.lines()
+        .filter_map(|line| line.strip_prefix("pub service "))
+        .find(|name| name.starts_with("BaThreadCallback"))
+        .unwrap().split_whitespace().next().unwrap();
+    let mut tests = String::from("namespace ba_pz_core\n");
+    for enabled in [false, true] {
+        let messages = Rc::new(RefCell::new(Vec::<String>::new()));
+        if enabled {
+            let log = messages.clone();
+            set_log_hook(Some(Box::new(move |msg| log.borrow_mut().push(msg.to_owned()))));
+        }
+        let mut option = ConfigOption::integer("界", -3, 7, 0);
+        let mut body = String::from("        let opt = config__ConfigOption_integer(\"界\", -3, 7, 0)\n");
+        for value in [0, -3, -4, 7, 8, 5, 5] {
+            option.set_int(value);
+            writeln!(body, "        config__ConfigOption_set_int(mut opt, {value})").unwrap();
+            writeln!(body, "        assert config__ConfigOption_get_int(opt) == {}", option.get_int()).unwrap();
+        }
+        set_log_hook(None);
+        let messages = messages.borrow();
+        let step = if enabled { 3 } else { 2 };
+        let mut checks = String::new();
+        for (index, text) in messages.iter().enumerate() {
+            writeln!(checks, "        if n == {} {{ assert message == {text:?} }}", index * step + 1).unwrap();
+        }
+        writeln!(tests, r#"
+service Count{enabled} {{ fn total() -> u64; }}
+layer Log{enabled}: {service}, Count{enabled} {{
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn borrow() -> bool {{
+        let n = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        assert n % {step} == 0
+        {enabled}
+    }}
+    fn invoke(message: str) {{
+        let n = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        assert {enabled} && n % {step} == 1
+{checks}    }}
+    fn release() {{
+        let n = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        assert n % {step} == {}
+    }}
+    fn total() -> u64 {{ seen.load(std.sync.Ordering.Acquire) }}
+}}
+test "configuration change with hook {enabled}" {{
+    provide {{ Log{enabled} }} {{
+{body}        assert Count{enabled}.total() == {}
+    }}
+}}"#, step - 1, 4 + messages.len()).unwrap();
+    }
+    tests
+}
+
 fn debug_categories() -> String {
     use pz_core::debug::DebugType;
 
@@ -887,6 +1010,24 @@ test "unobserved receiver and HUD arguments" {
     tests
 }
 
+fn attached_locations() -> String {
+    use pz_characters::attached_items::AttachedLocation;
+    let mut tests = String::from("namespace ba_pz_characters\ntest \"linked string errors\" {\n");
+    for id in [None, Some(""), Some(" "), Some("arm"), Some("é界")] {
+        let arg = match id {
+            Some(s) => format!("Option<str>.Some({s:?})"),
+            None => "Option<str>.None".to_owned(),
+        };
+        let expected = match AttachedLocation::new(id) {
+            Ok(value) => format!(".Ok(v) => attached_items__AttachedLocation_id(v) == {:?}", value.id()),
+            Err(error) => format!(".Err(e) => e.value.field0 == {:?}", error.0),
+        };
+        writeln!(tests, "    assert match (try attached_items__AttachedLocation_new({arg})) {{ {expected}, _ => false }}").unwrap();
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn runtime_errors() -> (String, String) {
     use pz_kahlua::LuaError;
     use pz_lua_api::{bind_credits::JavaError, chat::ChatError};
@@ -899,9 +1040,6 @@ fn runtime_errors() -> (String, String) {
     }
 
     let mut vm = String::from(r#"namespace ba_pz_kahlua
-impl BaTrait_std_convert_Into<str> for str {
-    fn into_T(move arg0: str) -> str { arg0 }
-}
 test "generic runtime error constructor" {
 "#);
     let mut api = String::from("namespace ba_pz_lua_api\ntest \"runtime error conversions\" {\n");
@@ -1215,6 +1353,38 @@ fn cell_setters(ui: &str, vehicles: &str) -> (String, String) {
     (ui_tests, vehicle_tests)
 }
 
+fn vehicle_clock(env: &str) -> String {
+    use pz_vehicles::env::{now_ms, set_now_ms};
+
+    let service = env
+        .lines()
+        .find(|line| line.starts_with("pub fn now_ms("))
+        .and_then(|line| line.split_once("needs { "))
+        .and_then(|(_, needs)| needs.split_whitespace().next())
+        .expect("vehicle clock service");
+    let initial = now_ms();
+    let mut tests = format!(
+        r#"namespace ba_pz_vehicles
+layer Clock: {service} {{
+    let state: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>({initial})
+    fn get() -> i64 {{ state.load(std.sync.Ordering.Acquire) }}
+    fn set(value: i64) {{ state.store(value, std.sync.Ordering.Release) }}
+}}
+test "vehicle clock updates" {{
+    provide {{ Clock }} {{
+        assert now_ms() == {initial}
+"#
+    );
+    for ms in [10, -9, 0, 4_294_967_296, i64::MAX, 1] {
+        set_now_ms(ms);
+        writeln!(tests, "        set_now_ms({ms})").unwrap();
+        writeln!(tests, "        assert now_ms() == ({})", now_ms()).unwrap();
+    }
+    set_now_ms(initial);
+    tests.push_str("    }\n}\n");
+    tests
+}
+
 fn vehicle_bounds() -> String {
     use pz_pathfind::VehiclePoly;
 
@@ -1280,6 +1450,9 @@ fn main() -> std::io::Result<()> {
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
     std::fs::write(output.join("any_test.blood"), any_views())?;
+    std::fs::write(output.join("attachment_test.blood"), attachment_bones())?;
+    std::fs::write(output.join("inventory_strings_test.blood"), inventory_strings())?;
+    std::fs::write(output.join("location_test.blood"), attached_locations())?;
     let (ui, vehicles) = cell_setters(
         &std::fs::read_to_string(output.join("pz_ui/mod.blood"))?,
         &std::fs::read_to_string(output.join("pz_vehicles/mod.blood"))?,
@@ -1293,8 +1466,12 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("api_errors_test.blood"), api)?;
     std::fs::write(output.join("unused_borrows_test.blood"), unused_borrows())?;
     std::fs::write(output.join("vehicle_test.blood"), vehicle_bounds())?;
+    let env = std::fs::read_to_string(output.join("pz_vehicles/env/mod.blood"))?;
+    std::fs::write(output.join("clock_test.blood"), vehicle_clock(&env))?;
     std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;
+    let core = std::fs::read_to_string(output.join("pz_core/mod.blood"))?;
+    std::fs::write(output.join("config_log_test.blood"), config_log(&core))?;
     std::fs::write(
         output.join("scanline_test.blood"),
         scanlines("ba_pz_clipper", "engine__Clipper64_new()", "engine__Clipper64", "scanline"),
@@ -1311,6 +1488,9 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("scans_test.blood"), script_scans())?;
     std::fs::write(output.join("sprite_test.blood"), sprite_model())?;
     std::fs::write(output.join("floats_test.blood"), float_packets())?;
+    for (namespace, packet) in [("ba_pz_network", true), ("ba_pz_core", false)] {
+        std::fs::write(output.join(format!("{namespace}_split_test.blood")), split_fields(namespace, packet))?;
+    }
     std::fs::write(output.join("identity_test.blood"), identity())?;
     // The driver numbers failure wrappers in discovery order.
     let types = std::fs::read_to_string(output.join("pz_kahlua/mod.blood"))?;

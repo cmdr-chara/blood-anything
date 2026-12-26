@@ -26,6 +26,7 @@ pub mod geom {
         if x < 0 { Err(5) } else { Ok(x) }
     }
     pub fn ident<T>(x: T) -> T { x }
+    pub fn text(value: impl Into<String>) -> String { value.into() }
     pub struct Counter { pub count: i32, pub hidden: std::rc::Rc<i32> }
     impl Counter {
         pub fn add(&mut self, n: i32) { self.count += n; }
@@ -39,6 +40,13 @@ pub mod geom {
 MID = """
 use renamed::geom::*;
 pub use renamed::geom::{Board, Counter};
+pub fn borrowed(s: &str) -> usize { text(s).len() + s.len() }
+pub fn owned(s: String) -> String { text(s) }
+pub struct Prefix;
+impl From<Prefix> for String {
+    fn from(_: Prefix) -> String { "custom".to_string() }
+}
+pub fn custom() -> String { text(Prefix) }
 pub fn bump(c: &mut Counter) -> i32 { c.add(2); c.count }
 pub fn nested(b: &mut Board) -> i32 { b.counter.add(3); current(b) }
 pub fn nested_hidden(b: &Board) -> i32 { *b.counter.hidden }
@@ -65,6 +73,11 @@ pub fn blocked() -> usize { mid::wrong() }
 ORACLE = r'''
 fn main() {
     println!("namespace baport\ntest \"linked workspace\" {{");
+    for s in ["", "é", "hello"] {
+        println!("    assert ba_low.text<str>(move {s:?}.clone()) == {s:?}");
+        println!("    assert ba_mid.borrowed({s:?}) == {}u64", mid::borrowed(s));
+        println!("    assert ba_mid.owned(move {s:?}.clone()) == {:?}", mid::owned(s.to_string()));
+    }
     for x in [-7, 0, 5] {
         let mut c = mid::Counter { count: x, hidden: std::rc::Rc::new(8) };
         println!("    let c{} = ba_low.CounterView {{ count: {x} }}", x + 7);
@@ -122,12 +135,14 @@ class WorkspaceTranslation(unittest.TestCase):
             functions = {item["name"]: item for item in report["functions"]}
             self.assertEqual(functions["ba_low.mk"]["file"], "low/geom/mod.blood")
             self.assertIn("ba_low.mk", functions["ba_mid.answer"]["calls"])
+            self.assertIn("ba_low.text", functions["ba_mid.borrowed"]["calls"])
+            self.assertIn("ba_low.text", functions["ba_mid.owned"]["calls"])
             self.assertIn("ba_mid.answer", functions["ba_top.double"]["calls"])
             self.assertIn("ba_mid.bump", functions["ba_top.again"]["calls"])
             self.assertIn("ba_low.geom__Counter_add", functions["ba_mid.bump"]["calls"])
             self.assertIn("ba_low.geom__Counter_add", functions["ba_mid.nested"]["calls"])
             for name in ("ba_low.unhandled", "ba_mid.wrong", "ba_top.blocked",
-                         "ba_mid.hidden", "ba_mid.consume", "ba_mid.nested_hidden"):
+                         "ba_mid.hidden", "ba_mid.consume", "ba_mid.nested_hidden", "ba_mid.custom"):
                 self.assertTrue(functions[name]["todo"])
                 self.assertNotIn(name, report["symbols"])
             self.assertIn("ba_low.Point", (port / "mid/mod.blood").read_text())

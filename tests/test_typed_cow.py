@@ -79,6 +79,80 @@ pub fn run(n: u32) -> u32 {
         self.assertIn("Owned {", blood)
         self.assertIn("baCowStrRead((x.key).clone()) == \"true\"", blood)
 
+    def test_lossy_utf8_keeps_variant_and_consumes_input_once(self):
+        source = self.root / "lossy.rs"
+        source.write_text(r"""
+use std::borrow::Cow;
+
+pub fn decode(bytes: &[u8]) -> Cow<'_, str> {
+    String::from_utf8_lossy(bytes)
+}
+pub fn owned(bytes: &Vec<u8>) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+pub fn once(hits: &mut i32) -> String {
+    String::from_utf8_lossy({ *hits += 1; &[0xf0, 0x90, 0x80, 0x80] }).into_owned()
+}
+pub fn literal() -> String {
+    String::from_utf8_lossy(&[0xe0, 0x80, 0x80]).into_owned()
+}
+
+struct Bytes;
+impl std::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] { panic!("custom conversion") }
+}
+fn indirect(b: &Bytes) -> String { String::from_utf8_lossy(b).into_owned() }
+""")
+        output = self.root / "port"
+        report, items = self.translate(source, output)
+        self.assertEqual(report["blocked"], 1)
+        self.assertTrue(items["indirect"]["todo"])
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + r"""
+fn main() {
+    println!("namespace baport");
+    let mut cases: Vec<Vec<u8>> = vec![
+        vec![], vec![0], "naïve 界 �".into(), vec![0x80, 0xbf, 0xc0, 0xaf],
+        vec![0xe0, 0x80, 0x80], vec![0xed, 0xa0, 0x80], vec![0xf4, 0x90, 0x80, 0x80],
+        vec![0xe2, 0x82], vec![0xf0, 0x90, 0x80], vec![0xc2, 0x41, 0x80],
+        vec![0xf0, 0x90, 0x80, 0x41, 0xf5], vec![0xff, 0xe2, 0x82, 0xac, 0xfe],
+    ];
+    for len in 60..68 {
+        let mut bytes = vec![0xff];
+        bytes.extend("é".repeat(len / 2).as_bytes());
+        bytes.extend([0xf0, 0x90, 0x80, 0x80, 0xc2]);
+        cases.push(bytes);
+    }
+    for (i, bytes) in cases.iter().enumerate() {
+        let result = decode(bytes);
+        let borrowed = matches!(result, Cow::Borrowed(_));
+        let expected = result.escape_unicode();
+        println!("test \"lossy UTF-8 {i}\" {{");
+        println!("    let input: Vec<u8> = {bytes:?}");
+        println!("    let text = decode(input[..])");
+        println!("    assert baCowStrIsBorrowed(text) == {borrowed}");
+        println!("    assert baCowStrRead(text) == \"{expected}\"");
+        println!("    assert owned(input) == \"{}\"", owned(bytes).escape_unicode());
+        println!("}}");
+    }
+    let mut hits = 0;
+    println!("test \"lossy argument\" {{");
+    println!("    let calls: i32 = 0");
+    println!("    assert once(mut calls) == \"{}\"", once(&mut hits).escape_unicode());
+    println!("    assert calls == {hits}");
+    println!("    assert literal() == \"{}\"", literal().escape_unicode());
+    println!("}}");
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition", "2024", oracle, "-o", binary],
+                       check=True)
+        (output / "lossy_test.blood").write_bytes(subprocess.check_output([binary]))
+        subprocess.run(["blood", "check", "--db", self.root / "check.db"], cwd=output, check=True)
+        subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "test.db"],
+                       cwd=output, check=True)
+
     def test_observable_cow_variant_translates(self):
         source = self.root / "cow_negative.rs"
         source.write_text("""

@@ -90,6 +90,8 @@ pub struct Function<'tcx> {
     pub copies: BTreeSet<u32>,
     // Borrowed key parameters of a String map are represented as text.
     pub text_queries: BTreeSet<u32>,
+    // The defining workspace crate supplies the standard Into<String> impl.
+    pub imported_into_string: Option<u32>,
     // Traits whose associated types are passed as extra parameters.
     pub traits: Vec<(DefId, u32)>,
     pub projections: BTreeSet<String>,
@@ -5163,7 +5165,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         {
             definitions.push(implementation);
         }
-        if tcx.is_diagnostic_item(rustc_span::sym::Into, id) && program.into_string.get() {
+        if tcx.is_diagnostic_item(rustc_span::sym::Into, id)
+            && (program.into_string.get()
+                || workspace.is_some() && program.functions.values().any(|f| {
+                    f.todo.is_none() && crate::workspace::into_string_param(tcx, f).is_some()
+                }))
+        {
             // The caller has already copied any borrowed source. String's
             // identity conversion can now return the owned text directly.
             let method = if operations.is_empty() {

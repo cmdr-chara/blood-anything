@@ -106,11 +106,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(id) = self.check.type_dependent_def_id(init.hir_id) else {
             return Ok(false);
         };
-        // A char pattern has no callbacks. Evaluate both operands here, even
+        // Char and &str patterns have no callbacks. Evaluate both operands here, even
         // if collect follows other reads or assignments to those operands.
         if mode == hir::BindingMode::NONE
             && let [pat] = args
-            && self.check.expr_ty(pat).is_char()
+            && (self.check.expr_ty(pat).is_char()
+                || crate::types::shared_str(self.check.expr_ty(pat)))
             && self.str_method(id, "split")
             && let Some(value) = self.split_parts(receiver, "split", args)?
         {
@@ -764,6 +765,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let n = receiver.hir_id.local_id.as_u32();
         let mut setup = Vec::new();
         let (limit, pat) = match (method, split_args) {
+            ("split", [by]) if crate::types::shared_str(self.check.expr_ty(by)) => {
+                // The pattern can reassign the binding that supplied the input.
+                // Capture the text before the pattern and own each returned field.
+                let input = self.unique_local(format!("baInput{n}"));
+                let text = self.expr(receiver)?;
+                let separator = self.expr(by)?;
+                self.helper("baSplitOwned");
+                return Ok(Some(block(&[
+                    format!("let {input}: str = ({text})[0..].clone()"),
+                    format!("baSplitOwned({input}, {separator})"),
+                ])));
+            }
             ("split_whitespace", []) => {
                 self.helper("baSplitWhitespace");
                 return Ok(Some(format!("baSplitWhitespace({})", self.expr(receiver)?)));

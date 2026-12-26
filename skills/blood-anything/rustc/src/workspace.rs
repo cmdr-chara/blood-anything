@@ -16,6 +16,7 @@ use std::{env, fs};
 #[derive(Serialize, Deserialize)]
 struct Export {
     name: String,
+    into_string: Option<u32>,
     owned: BTreeSet<usize>,
     copies: BTreeSet<u32>,
     ordered: BTreeSet<u32>,
@@ -105,6 +106,7 @@ impl Workspace {
                     key,
                     Function {
                         name: export.name,
+                        imported_into_string: export.into_string,
                         owned: export.owned,
                         copies: export.copies,
                         ordered: export.ordered,
@@ -152,7 +154,7 @@ impl Workspace {
                 || !tcx.visibility(key.id).is_public()
                 || f.todo.is_some()
                 || clone_needing.contains(&key)
-                || !portable(f)
+                || !portable(tcx, f)
             {
                 continue;
             }
@@ -172,6 +174,7 @@ impl Workspace {
                 key.id.index.as_u32(),
                 Export {
                     name: qualify(&f.name),
+                    into_string: into_string_param(tcx, f),
                     generics: f.generics.clone(),
                     owned: f.owned.clone(),
                     copies: f.copies.clone(),
@@ -194,7 +197,7 @@ impl Workspace {
 
 // These conventions depend on the defining crate's local witnesses, loan
 // projections or helper types. Keep existing MIR fallback for those calls.
-fn portable(f: &Function<'_>) -> bool {
+fn portable<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> bool {
     f.loan_projection.is_none()
         && f.output_constructor.is_none()
         && f.cell_setter.is_none()
@@ -204,14 +207,15 @@ fn portable(f: &Function<'_>) -> bool {
         && f.fmt_param.is_none()
         && f.effects.needs.is_empty()
         && f.callables.is_empty()
-        && f.traits.is_empty()
         && f.streams.is_empty()
         && f.readers.is_empty()
         && f.text_queries.is_empty()
         && f.projections.is_empty()
-        && f.generics
-            .iter()
-            .all(|g| !g.contains(':') || g.ends_with(": Copy"))
+        && (into_string_param(tcx, f).is_some()
+            || f.traits.is_empty()
+                && f.generics
+                    .iter()
+                    .all(|g| !g.contains(':') || g.ends_with(": Copy")))
         && f.params
             .iter()
             .map(|(_, ty)| ty)
@@ -221,4 +225,21 @@ fn portable(f: &Function<'_>) -> bool {
                     .iter()
                     .any(|helper| ty.contains(helper))
             })
+}
+
+// Only the defining crate declares this trait. Keep the parameter index
+// so a consumer can check the actual Rust substitution before linking.
+pub(super) fn into_string_param<'tcx>(tcx: TyCtxt<'tcx>, f: &Function<'tcx>) -> Option<u32> {
+    let ([(owner, index)], [generic]) = (f.traits.as_slice(), f.generics.as_slice()) else {
+        return None;
+    };
+    if !tcx.is_diagnostic_item(rustc_span::sym::Into, *owner)
+        || !crate::types::encodes_trait_type_parameters(tcx, *owner)
+    {
+        return None;
+    }
+    let name = crate::types::trait_name(tcx, *owner);
+    generic
+        .ends_with(&format!(": {name}<str>"))
+        .then_some(*index)
 }

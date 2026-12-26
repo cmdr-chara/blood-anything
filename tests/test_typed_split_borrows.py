@@ -14,6 +14,14 @@ TOOLCHAIN = re.search(
 CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 
 SOURCE = r'''
+pub fn pieces<'a>(s: &'a str, sep: &str) -> Vec<&'a str> {
+    s.split(sep).collect()
+}
+pub fn reordered<'a>(mut s: &'a str, sep: &str) -> (usize, Vec<&'a str>) {
+    let mut calls = 0;
+    let fields = ({ calls += 1; s }).split({ calls *= 3; s = "abc"; sep });
+    (calls + s.len(), fields.collect())
+}
 pub fn direct(s: &str, sep: char) -> Vec<&str> {
     s.split(sep).collect::<Vec<&str>>()
 }
@@ -75,6 +83,15 @@ fn main() {
         let q = format!("\"{}\"", s.escape_unicode());
         let c = sep as u32;
         println!("test \"fields {i}\" {{");
+        for (j, pattern) in ["", "界", "é中", ",,", "🐈", "\0"].into_iter().enumerate() {
+            let p = format!("\"{}\"", pattern.escape_unicode());
+            println!("    let p{j} = pieces({q}, {p})");
+            check(&format!("p{j}"), pieces(s, pattern));
+            let (count, expected) = reordered(s, pattern);
+            println!("    let (c{j}, r{j}) = reordered({q}, {p})");
+            println!("    assert c{j} == {count}");
+            check(&format!("r{j}"), expected);
+        }
         for (name, values) in [("direct", direct(s, sep)), ("stored", stored(s, sep)),
                                ("cleaned", cleaned(s, sep))] {
             println!("    let {name}Result = {name}({q}, {c})");

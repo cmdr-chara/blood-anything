@@ -548,6 +548,15 @@ const RFIND_CHARS: &str = "fn baRfindChars(s: str, set: [u32]) -> Option<u64> {
     .None
 }";
 
+const SPLIT_OWNED: &str = "fn baSplitOwned(s: str, by: str) -> Vec<str> {
+    let fields: Vec<str> = []
+    let parts = baSplit(s, by)
+    for part in parts {
+        fields.push(move part[0..].clone())
+    }
+    fields
+}";
+
 const SPLIT: &str = "fn baSplit(s: str, by: str) -> Vec<view str> {
     let parts: Vec<view str> = []
     if by.len() == 0 {
@@ -574,6 +583,13 @@ const SPLIT: &str = "fn baSplit(s: str, by: str) -> Vec<view str> {
 
 // Blood accepts UTF-8 text as a read-only byte slice. Its high bit is set
 // exactly on the bytes belonging to non-ASCII scalars.
+const LOSSY_TEXT: &str = "fn baLossyText(bytes: [u8]) -> BaCowStr {
+    match (try std.text.from_utf8_slice(bytes)) {
+        .Ok(text) => BaCowStr.Borrowed { field0: text.clone() },
+        .Err(_) => BaCowStr.Owned { field0: std.text.from_utf8_lossy(bytes) },
+    }
+}";
+
 const IS_ASCII: &str = "fn baIsAscii(bytes: [u8]) -> bool {
     for b in bytes {
         if b > 127 { return false }
@@ -793,8 +809,10 @@ fn fixed(name: &str) -> &'static [&'static str] {
     source[start..end]
 }"],
         "baSplit" => &[SPLIT],
+        "baSplitOwned" => &[SPLIT, SPLIT_OWNED],
         "baAsciiCase" => &[ASCII_CASE],
         "baIsAscii" => &[IS_ASCII],
+        "baLossyText" => &[LOSSY_TEXT],
         "baEqAsciiBytes" => &[EQ_ASCII_BYTES],
         "baUtf16" => &[UTF16],
         "baReadUtf16" => &[UTF16_CURSOR],

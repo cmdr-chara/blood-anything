@@ -977,6 +977,34 @@ impl<'tcx> Lower<'_, 'tcx> {
         false
     }
 
+    // String and &str both become Blood str. Only direct borrowed arguments
+    // can be cloned here: moving a container may invalidate other shared data.
+    fn string_substitution(
+        &self,
+        actual: Ty<'tcx>,
+        declared: &[Ty<'tcx>],
+        index: u32,
+        borrowed_text: &mut Vec<u32>,
+    ) -> Result<(), String> {
+        if crate::types::shared_str(actual) {
+            if declared.iter().any(|input| {
+                !matches!(input.kind(), ty::Param(_))
+                    && input.walk().filter_map(|part| part.as_type()).any(|ty| {
+                        matches!(ty.kind(), ty::Param(p) if p.index == index)
+                    })
+            }) {
+                return Err("standard trait witness".into());
+            }
+            borrowed_text.push(index);
+        } else if !actual
+            .ty_adt_def()
+            .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String))
+        {
+            return Err("standard trait witness".into());
+        }
+        Ok(())
+    }
+
     fn into_string_bound(&self, target: DefId, owner: DefId, index: u32) -> bool {
         let tcx = self.tcx;
         let mut found = false;
@@ -1715,6 +1743,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // External trait bounds need a witness for the concrete argument.
         let mut borrowed_text = Vec::new();
+        if let Some(index) = function.imported_into_string {
+            let owner = self.tcx.get_diagnostic_item(sym::Into).ok_or("Into trait")?;
+            let actual = instantiation
+                .and_then(|args| args.get(index as usize))
+                .and_then(|arg| arg.as_type())
+                .ok_or("missing Into<String> substitution")?;
+            if !self.into_string_bound(key.id, owner, index) {
+                return Err("unproven Into<String> bound".into());
+            }
+            self.string_substitution(actual, declared, index, &mut borrowed_text)?;
+        }
         if key.args.is_none()
             && let Some(instantiation) = instantiation
         {
@@ -1737,25 +1776,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.tcx.is_diagnostic_item(sym::Into, owner)
                         && self.into_string_bound(key.id, owner, index)
                     {
-                        if matches!(actual.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
-                        {
-                            // Clone only direct &str substitutions. Moving an
-                            // enclosing value can invalidate other shared data.
-                            if declared.iter().any(|input| {
-                                !matches!(input.kind(), ty::Param(_))
-                                    && input.walk().filter_map(|part| part.as_type()).any(|ty| {
-                                        matches!(ty.kind(), ty::Param(p) if p.index == index)
-                                    })
-                            }) {
-                                return Err("standard trait witness".into());
-                            }
-                            borrowed_text.push(index);
-                        } else if !actual
-                            .ty_adt_def()
-                            .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String))
-                        {
-                            return Err("standard trait witness".into());
-                        }
+                        self.string_substitution(actual, declared, index, &mut borrowed_text)?;
                         self.program.into_string.set(true);
                         continue;
                     }
@@ -3155,6 +3176,32 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let capacity = self.expr(&args[0])?;
                 return Ok(format!("{container}.with_capacity({capacity})"));
             }
+        }
+        // Preserve the observable Cow variant, including valid input that
+        // already contains a literal replacement character.
+        if !id.is_local()
+            && tcx.def_kind(id) == DefKind::AssocFn
+            && tcx.item_name(id).as_str() == "from_utf8_lossy"
+            && tcx.trait_of_assoc(id).is_none()
+            && let Some(owner) = tcx.impl_of_assoc(id)
+            && tcx.type_of(owner).skip_binder().ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+            && let [bytes] = args
+            && crate::types::cow_str(tcx, self.check.expr_ty(e))
+        {
+            let source = self.check.expr_ty(bytes).peel_refs();
+            let value = self.expr(bytes)?;
+            let slice = match source.kind() {
+                ty::Slice(_) => value,
+                ty::Array(..) => format!("({value})[..]"),
+                ty::Adt(def, _) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                    format!("({value})[..]")
+                }
+                _ => return Err("custom UTF-8 byte source".into()),
+            };
+            self.ty(self.check.expr_ty(e))?;
+            self.helper("baLossyText");
+            return Ok(format!("baLossyText({slice})"));
         }
         // io::Error constructors build the structural pair directly. The
         // Display text of a custom error is exactly its payload's text, so
@@ -9133,7 +9180,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let [callback] = args
         {
             let output = self.check.expr_ty(e);
-            if !self.plain_then_output(output) {
+            // A String returned by the closure is already owned. Keep its
+            // construction in the true arm, including any fallible indexing.
+            let owned_string = matches!(output.kind(), ty::Adt(option, params)
+                if tcx.is_lang_item(option.did(), LangItem::Option)
+                    && params.type_at(0).ty_adt_def().is_some_and(|def|
+                        tcx.is_lang_item(def.did(), LangItem::String)));
+            if !owned_string && !self.plain_then_output(output) {
                 return Err("then payload".into());
             }
             let test = self.unique_local(format!("baTest{}", e.hir_id.local_id.as_u32()));
