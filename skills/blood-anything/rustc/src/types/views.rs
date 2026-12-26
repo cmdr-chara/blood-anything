@@ -472,8 +472,10 @@ impl<'tcx> Types<'tcx> {
                     if carries_loan(sig.output()) {
                         return Err("borrowed result from shared projection".into());
                     }
+                    let independent_rc = rc.is_some() && independent_loan(sig.inputs(), index);
                     for (i, input) in sig.inputs().iter().enumerate() {
                         if i != index
+                            && !independent_rc
                             && let ty::Ref(_, inner, hir::Mutability::Mut) = *input.kind()
                             && carries_loan(inner)
                         {
@@ -491,6 +493,21 @@ impl<'tcx> Types<'tcx> {
             self.signature_type(inner)
         }
     }
+}
+
+// A fresh late-bound &Rc<Concrete> loan can be as short as this call.
+// It cannot be stored in an independently borrowed receiver, even if that
+// receiver has lifetimes. Inspect the original signature before erasure.
+fn independent_loan(inputs: &[Ty<'_>], index: usize) -> bool {
+    let ty::Ref(region, handle, _) = *inputs[index].kind() else {
+        return false;
+    };
+    matches!(region.kind(), ty::ReBound(..))
+        && !handle.has_non_region_param()
+        && !handle.walk().any(|arg| arg.as_region().is_some())
+        && inputs.iter().enumerate().all(|(i, input)| {
+            i == index || !input.walk().any(|arg| arg.as_region() == Some(region))
+        })
 }
 
 fn getter_tail<'tcx>(body: &'tcx hir::Body<'tcx>) -> Option<(hir::HirId, &'tcx hir::Expr<'tcx>)> {

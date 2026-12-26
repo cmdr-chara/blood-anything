@@ -108,6 +108,47 @@ fn dropped(a: &Rc<Guard>) -> u32 { a.0.get() }
         self.assertIn("borrowed result", todos["escape"])
         self.assertIn("borrowed writeback", todos["store"])
 
+    def test_independent_receiver_lifetime(self):
+        code = SOURCE + """
+struct Converter<'a> {
+    source: &'a Entry<u32>,
+    total: u32,
+}
+impl Converter<'_> {
+    fn record(&mut self, obj: &Rc<Entry<u32>>) -> u32 {
+        self.total = self.total.wrapping_add(obj.count);
+        self.total.wrapping_add(self.source.step)
+    }
+}
+fn linked<'a, 'b>(obj: &'a Rc<Pair>, dst: &mut Option<&'b u32>) where 'a: 'b {
+    *dst = Some(&obj.x);
+}
+fn permanent(obj: &'static Rc<Pair>, dst: &mut Option<&'static u32>) {
+    *dst = Some(&obj.y);
+}
+"""
+        todos = self.translate(code)
+        self.assertIn("borrowed writeback", todos["linked"])
+        self.assertIn("borrowed writeback", todos["permanent"])
+        self.compare(code, r'''
+fn main() {
+    let drops = Rc::new(Cell::new(0));
+    let make = |count, step| Rc::new(Entry {
+        count, step, guard: Guard(drops.clone()), flags: vec![],
+    });
+    let src = make(10, 3);
+    let mut converter = Converter { source: &src, total: u32::MAX };
+    let result = converter.record(&make(5, 0));
+    assert_eq!(drops.get(), 1);
+    println!("namespace baport\ntest \"short Rc loan\" {{");
+    println!("    let src = EntryView<u32> {{ count: 10, step: 3 }}");
+    println!("    let c = ConverterView {{ source: src, total: {} }}", u32::MAX);
+    println!("    let obj = EntryView<u32> {{ count: 5, step: 0 }}");
+    println!("    assert Converter_____record(mut c, obj) == {result}");
+    println!("    assert c.total == {}\n}}", converter.total);
+}
+''')
+
     def test_reborrow_and_forward_across_methods(self):
         code = SOURCE + """
 use std::ops::Deref;
