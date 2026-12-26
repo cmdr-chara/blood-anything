@@ -6160,6 +6160,62 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ]))
     }
 
+    // Both plain and primitive compound assignments evaluate the RHS before
+    // the place. Hold it across the loan call, then project from the same
+    // single-element view used for a method receiver.
+    fn loan_field_assignment(
+        &mut self,
+        place: &'tcx Expr<'tcx>,
+        op: &str,
+        value: &'tcx Expr<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let E::Field(mut base, _) = place.kind else {
+            return Ok(None);
+        };
+        loop {
+            if self.check.expr_adjustments(base).iter().any(|adj| {
+                !matches!(adj.kind, Adjust::Deref(DerefAdjustKind::Builtin))
+            }) {
+                return Ok(None);
+            }
+            match base.kind {
+                E::Field(parent, _) => base = parent,
+                _ => break,
+            }
+        }
+        let ty = self.check.expr_ty(place);
+        if !matches!(base.kind, E::Call(..) | E::MethodCall(..))
+            || ty.has_non_region_param()
+            || self.program.types.borrowed(ty)
+            || !self.program.types.is_copy(ty)
+            || (op != "=" && !ty.is_numeric())
+        {
+            return Ok(None);
+        }
+        let Some((name, extraction, writeback, direct)) = self.mutable_loan_receiver(base, &[])?
+        else {
+            return Ok(None);
+        };
+        let rhs = self.unique_local(format!("baAssigned{}", place.hir_id.local_id.as_u32()));
+        let input = match op {
+            "<<=" | ">>=" => self.shift_count(ty, value)?,
+            _ => self.value(value)?,
+        };
+        let mut lines = vec![
+            format!("let {rhs}: {} = {input}", self.ty(ty)?),
+            format!("let {name} = {extraction}"),
+        ];
+        if !writeback.is_empty() {
+            lines.push(format!("defer {writeback}"));
+        }
+        let target = direct.unwrap_or_else(|| format!("{name}[0]"));
+        self.loan_receivers.insert(base.hir_id, target);
+        let lhs = self.expr(place);
+        self.loan_receivers.remove(&base.hir_id);
+        lines.push(format!("{} {op} {rhs}", lhs?));
+        Ok(Some(block(&lines)))
+    }
+
     fn computed_mutable_slice_index(
         &mut self,
         place: &'tcx Expr<'tcx>,
@@ -8705,6 +8761,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
+                if let Some(code) = self.loan_field_assignment(x, "=", y)? {
+                    return Ok(code);
+                }
                 let chunk_target = {
                     let mut cursor = x;
                     while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
@@ -8910,6 +8969,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         return Err("compound 128-bit assignment".into());
                     };
                     return Ok(format!("{lhs} = {value}"));
+                }
+                if let Some(code) = self.loan_field_assignment(x, op, y)? {
+                    return Ok(code);
                 }
                 let computed = self.computed_mutable_slice_index(x)?;
                 let lhs = if computed.is_some() {

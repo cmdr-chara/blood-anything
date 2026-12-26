@@ -8,11 +8,6 @@ use rustc_middle::mir::ConstValue;
 use rustc_middle::mir::interpret::{AllocId, Allocation, GlobalAlloc, alloc_range};
 use rustc_middle::ty::consts::ConstExt;
 
-fn text_table(ty: Ty<'_>) -> bool {
-    matches!(*ty.kind(), ty::Ref(_, inner, hir::Mutability::Not)
-        if matches!(*inner.kind(), ty::Slice(element) if crate::types::shared_str(element)))
-}
-
 // Trait discovery and lowering must agree even when a bound is used
 // exclusively inside the initializer, e.g. Wrapper::<T>::LIMIT.
 pub(crate) enum ConstantExpr<'tcx> {
@@ -256,7 +251,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty = self.check.expr_ty(expr);
         let instantiated = (matches!(ty.kind(), ty::Adt(..) | ty::Tuple(..) | ty::Array(..))
             || crate::types::shared_str(ty)
-            || text_table(ty))
+            || self.table_element(ty).is_some())
             && args.types().next().is_some()
             && args.consts().next().is_none();
         if !ty.is_primitive() && !instantiated {
@@ -332,6 +327,19 @@ impl<'tcx> Lower<'_, 'tcx> {
         ))
     }
 
+    fn table_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Ref(_, inner, hir::Mutability::Not) = *ty.kind() else {
+            return None;
+        };
+        let ty::Slice(element) = *inner.kind() else {
+            return None;
+        };
+        let unit_enum = matches!(element.kind(), ty::Adt(def, _) if def.is_enum()
+            && def.variants().iter().all(|variant| variant.fields.is_empty())
+            && self.program.types.is_copy(element));
+        (element.is_primitive() || crate::types::shared_str(element) || unit_enum).then_some(element)
+    }
+
     pub(super) fn render_constant(&self, ty: Ty<'tcx>, value: ConstValue) -> Code {
         let env = ty::TypingEnv::fully_monomorphized();
         let ty = self
@@ -367,16 +375,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         if crate::types::shared_str(ty) {
             return self.text_literal(value);
         }
-        if text_table(ty) {
-            let (alloc_id, start, count) = self.text_slice(value)?;
+        if let Some(element) = self.table_element(ty) {
+            let (alloc_id, start, count) = self.constant_slice(value)?;
+            if count == 0 {
+                // A view of a block-local empty array cannot escape the block.
+                return Ok(format!("Vec<{}>.new()", self.ty(element)?));
+            }
+            if !crate::types::shared_str(element) {
+                // Let rustc project elements at the slice offset. In particular
+                // an enum tag need not be the ordinal of its variant.
+                let array = Ty::new_array(self.tcx, element, count);
+                let storage = ConstValue::Indirect { alloc_id, offset: start };
+                return self.constant_value(array, storage, remaining);
+            }
             let count = usize::try_from(count).map_err(|_| "constant array too large")?;
             *remaining = remaining
                 .checked_sub(count)
                 .ok_or("constant array too large")?;
-            if count == 0 {
-                // A view of a block-local empty array cannot escape the block.
-                return Ok("Vec<str>.new()".into());
-            }
             let stride = self.tcx.data_layout.pointer_size() * 2;
             let mut entries = Vec::with_capacity(count);
             for index in 0..count {
@@ -447,10 +462,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    // A projected &str or &[&str] stores a wide pointer at the field offset.
-    // Follow exactly one reference, preserving the offset of subslices. The
-    // length counts bytes for str and wide pointers for the outer slice.
-    fn text_slice(&self, value: ConstValue) -> Result<(AllocId, Size, u64), String> {
+    // Follow exactly one wide pointer, preserving the offset of subslices.
+    // The metadata counts elements (bytes for str).
+    fn constant_slice(&self, value: ConstValue) -> Result<(AllocId, Size, u64), String> {
         let (alloc_id, offset) = match value {
             ConstValue::Slice { alloc_id, meta } => return Ok((alloc_id, Size::ZERO, meta)),
             ConstValue::Indirect { alloc_id, offset } => (alloc_id, offset),
@@ -482,7 +496,7 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 
     fn text_literal(&self, value: ConstValue) -> Code {
-        let (id, start, len) = self.text_slice(value)?;
+        let (id, start, len) = self.constant_slice(value)?;
         if len == 0 {
             return string_literal("");
         }

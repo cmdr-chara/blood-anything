@@ -56,6 +56,7 @@ edition = "2024"
 
 [dependencies]
 pz-characters = { path = "$pz_crates/pz-characters" }
+pz-core = { path = "$pz_crates/pz-core" }
 pz-engine = { path = "$pz_crates/pz-engine" }
 pz-inventory = { path = "$pz_crates/pz-inventory" }
 pz-kahlua = { path = "$pz_crates/pz-kahlua" }

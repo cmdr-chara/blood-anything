@@ -4194,6 +4194,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return self.expr(x);
             }
+            if args.is_empty()
+                && tcx.crate_name(id.krate).as_str() == "alloc"
+                && tcx.trait_of_assoc(id).is_none()
+                && self.integer_heap(self.check.expr_ty(e))
+            {
+                return Ok(format!("{} {{ data: [] }}", self.ty(self.check.expr_ty(e))?));
+            }
             if tcx.is_diagnostic_item(sym::Vec, def.did()) && args.is_empty() {
                 return Ok("[]".into());
             }
@@ -4877,6 +4884,82 @@ impl<'tcx> Lower<'_, 'tcx> {
     fn truncate_vec(&mut self, n: u32, place: &str, keep: &str) -> String {
         let gone = self.unique_local(format!("baGone{n}"));
         format!("while {place}.len() > {keep} {{ let {gone}: bool = (try {place}.pop()).is_ok() }}")
+    }
+
+    // The external type emitted for alloc's BinaryHeap retains its data
+    // vector. Integer ordering has no callbacks and equal keys are identical.
+    fn integer_heap(&self, ty: Ty<'tcx>) -> bool {
+        matches!(ty.kind(), ty::Adt(def, args)
+            if !def.did().is_local()
+                && self.tcx.crate_name(def.did().krate).as_str() == "alloc"
+                && self.tcx.def_path_str(def.did()) == "std::collections::BinaryHeap"
+                && self.program.types.global_allocator(args)
+                && args.type_at(0).is_integral()
+                && !wide_int(args.type_at(0)))
+    }
+
+    fn heap_method(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        let mut lines = Vec::new();
+        let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+            return Err("heap requires a stable place".into());
+        };
+        let data = format!("{place}.data");
+        let n = e.hir_id.local_id.as_u32();
+        let at = self.unique_local(format!("baHeapAt{n}"));
+        match (name, args) {
+            ("len", []) => lines.push(format!("{data}.len()")),
+            ("is_empty", []) => lines.push(format!("{data}.len() == 0")),
+            ("clear", []) => lines.push(self.truncate_vec(n, &data, "0u64")),
+            ("peek", []) => {
+                let ty = self.ty(self.check.expr_ty(e))?;
+                lines.push(format!("if {data}.len() == 0 {{ {ty}.None }} else {{ {ty}.Some({data}[0]) }}"));
+            }
+            ("push", [item]) => {
+                let value = self.unique_local(format!("baHeapValue{n}"));
+                let parent = self.unique_local(format!("baHeapParent{n}"));
+                let ty = self.ty(self.check.expr_ty_adjusted(item))?;
+                lines.push(format!("let {value}: {ty} = {}", self.expr(item)?));
+                lines.push(format!("let {at} = {data}.len()"));
+                lines.push(format!("{data}.push({value})"));
+                let sift = block(&[
+                    format!("let {parent} = ({at} - 1u64) / 2u64"),
+                    format!("if {data}[{parent}] >= {value} {{ break }}"),
+                    format!("{data}.swap({parent}, {at})"),
+                    format!("{at} = {parent}"),
+                ]);
+                lines.push(format!("while {at} > 0 {sift}"));
+            }
+            ("pop", []) => {
+                let output = self.ty(self.check.expr_ty(e))?;
+                let top = self.unique_local(format!("baHeapTop{n}"));
+                let child = self.unique_local(format!("baHeapChild{n}"));
+                let len = self.unique_local(format!("baHeapRemaining{n}"));
+                let sift = block(&[
+                    format!("let {child} = {at} * 2u64 + 1u64"),
+                    format!("if {child} + 1u64 < {len} && {data}[{child}] <= {data}[{child} + 1u64] {{ {child} += 1u64 }}"),
+                    format!("if {data}[{at}] >= {data}[{child}] {{ break }}"),
+                    format!("{data}.swap({at}, {child})"),
+                    format!("{at} = {child}"),
+                ]);
+                let pop = block(&[
+                    format!("let {len} = {data}.len() - 1u64"),
+                    format!("if {len} > 0 {{ {data}.swap(0u64, {len}) }}"),
+                    format!("let {top} = {}", Self::pop_nonempty(&data)),
+                    format!("let {at} = 0u64"),
+                    format!("while {at} < {len} / 2u64 {sift}"),
+                    format!("{output}.Some({top})"),
+                ]);
+                lines.push(format!("if {data}.len() == 0 {{ {output}.None }} else {pop}"));
+            }
+            _ => return Err(format!("unsupported heap operation {name}")),
+        }
+        Ok(block(&lines))
     }
 
     // Rust drops an unused Drain at the semicolon. Compact the suffix in
@@ -6900,7 +6983,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         tail.hir_id == e.hir_id
     }
 
-    fn mutable_loan_receiver(
+    pub(super) fn mutable_loan_receiver(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
@@ -8955,6 +9038,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.snapshot_unwrap_receiver(e),
             );
         }
+        if tcx.crate_name(id.krate).as_str() == "alloc"
+            && tcx.trait_of_assoc(id).is_none()
+            && self.integer_heap(ty)
+        {
+            return self.heap_method(e, receiver, name, args);
+        }
         // VecDeque and LinkedList are emulated on Blood's Vec, so they share
         // the vector paths. The emulated front operations cost O(n).
         let deque = is(rustc_span::Symbol::intern("VecDeque"))
@@ -10285,7 +10374,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             })());
         }
         let blood = match (name, args.len()) {
-            ("min" | "max", 1) | ("round" | "ceil" | "trunc", 0) => name,
+            ("min" | "max", 1) | ("round" | "round_ties_even" | "ceil" | "trunc", 0) => name,
             ("powf", 1) => "pow",
             ("mul_add", 2) => "fma",
             ("rem_euclid", 1) | ("clamp", 2) => "",

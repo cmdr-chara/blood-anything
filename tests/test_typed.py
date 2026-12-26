@@ -208,6 +208,43 @@ test "phantom parameters remain distinct from stored data" {
 """)
         subprocess.run(["blood", "test", "--engine", "native"], cwd=output, check=True)
 
+    def test_integer_heap(self):
+        source = self.root / "heap.rs"
+        source.write_text("""
+use std::collections::BinaryHeap;
+struct Queue { heap: BinaryHeap<i64> }
+impl Queue {
+    fn next(&mut self) -> Option<i64> {
+        let value = self.heap.pop()?;
+        while self.heap.peek() == Some(&value) { self.heap.pop(); }
+        Some(value)
+    }
+}
+pub fn priorities(a: i64, b: i64) -> i64 {
+    let mut q = Queue { heap: BinaryHeap::new() };
+    let mut calls = 0i64;
+    q.heap.push({ calls += 1; a });
+    q.heap.push(b);
+    q.heap.push(a);
+    q.heap.push(-1);
+    q.heap.push(0);
+    q.heap.push(b);
+    q.heap.push(3);
+    let mut out = calls ^ (q.heap.len() as i64);
+    while let Some(v) = q.next() {
+        out = out.rotate_left(7) ^ v;
+    }
+    q.heap.push(b);
+    q.heap.clear();
+    if q.heap.is_empty() && q.next().is_none() { out } else { 0 }
+}
+pub fn custom(q: &mut BinaryHeap<std::cmp::Reverse<u32>>) { q.pop(); }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertCountEqual(report["verified_symbols"], ["priorities"], items)
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertTrue(items["custom"]["todo"])
+
     def test_indexed_mutable_loans(self):
         source = self.root / "indexed.rs"
         source.write_text("""
@@ -236,6 +273,15 @@ impl Store {
     }
     pub fn at(&mut self, i: usize) -> &mut Entry { &mut self.entries[i] }
     pub fn change_at(&mut self, i: usize, v: i32) { self.at(i).put(v); }
+    fn touch(&mut self, fail: bool) -> Result<i32, i32> {
+        self.at(0).value = 12;
+        if fail { return Err(1); }
+        return Ok({ self.at(0).value += 2; self.entries[0].value });
+    }
+    fn propagate(&mut self, fail: bool) -> Result<(), i32> {
+        self.at(1).value = self.touch(fail)?;
+        Ok(())
+    }
 }
 
 pub fn exercise(v: i32) -> i32 {
@@ -259,7 +305,16 @@ pub fn exercise(v: i32) -> i32 {
         None => return 2,
     }
     s.change_at(0, 9);
-    s.entries[1].value ^ s.entries[0].value ^ s.other[0].value
+    let mut index: usize;
+    s.at({ let i = index; index += 1; i }).value = { index = 1; v };
+    if index != 2 || s.entries[1].value != v || s.entries[0].value != 9 { return 3; }
+    s.at({ index -= 1; index }).value ^= { index = 1; 7 };
+    if index != 0 || s.entries[0].value != 14 { return 4; }
+    s.required("c").value = s.entries[0].value;
+    if s.other[0].value != 14 { return 5; }
+    if s.propagate(true).is_ok() || s.entries[0].value != 12 || s.entries[1].value != v { return 6; }
+    if s.propagate(false).is_err() || s.entries[0].value != 14 || s.entries[1].value != 14 { return 7; }
+    v
 }
 fn two<'a>(x: &'a mut Vec<Entry>, y: &'a mut Vec<Entry>, n: usize) -> &'a mut Entry {
     if n == 0 { return &mut x[n]; }
@@ -3846,12 +3901,19 @@ pub fn add(a: u128, b: u128) -> u128 { a + b }
 pub fn sub(a: u128, b: u128) -> u128 { a - b }
 pub fn mul(a: u128, b: u128) -> u128 { a * b }
 pub fn signed(a: i128, b: i128) -> i128 { a * b }
+pub fn widened(a: i64, b: i64) -> i64 {
+    let mut k = 1i64;
+    let p = ({ k += 1; a } as i128) * ({ k *= 3; b } as i128);
+    ((p >> 64) as i64) ^ (p as i64) ^ k ^ ((p < 0) as i64)
+}
+pub fn too_large(a: u64, b: u64) -> i128 { (a as i128) * (b as i128) }
 """)
         port = self.root / "port"
         report, items = self.translate(source, port, "--verify", "--edges")
-        self.assertCountEqual(report["verified_symbols"], ["product", "order"])
-        self.assertEqual(report["verified_samples"], 64)
+        self.assertCountEqual(report["verified_symbols"], ["product", "order", "widened"])
+        self.assertEqual(report["verified_samples"], 96)
         self.assertIn("128-bit", items["signed"]["todo"])
+        self.assertIn("128-bit", items["too_large"]["todo"])
         (port / "arithmetic_test.blood").write_text("""namespace baport
 test "carry, borrow and cross products" {
     let ones = 18446744073709551615u64
@@ -5905,6 +5967,34 @@ pub fn bound() -> u8 { match BOUND { Bound::Included(v) => v[0], _ => 0 } }
         report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
         self.assertEqual(report["blocked"], 0)
         self.assertCountEqual(report["verified_symbols"], ["rows", "niche", "wide", "stored", "bound"])
+
+    def test_constant_scalar_and_enum_slices(self):
+        source = self.root / "tables.rs"
+        source.write_text("""
+#[derive(Clone, Copy)]
+#[repr(i16)]
+enum Kind { Low = -7, High = 501, Mid = 6 }
+impl Kind {
+    const TABLE: &'static [Self] = &[Self::High, Self::Low, Self::Mid, Self::High];
+}
+static WEIGHTS: &[i32] = &[-33, 12, -5];
+static EMPTY: &[Kind] = &[];
+const TAIL: &[Kind] = Kind::TABLE.split_at(1).1;
+pub fn score(x: u32) -> i32 {
+    let mut calls = 0;
+    let i = { calls += 1; (x % 3) as usize };
+    let code = TAIL[i] as i32;
+    code * WEIGHTS[i] + Kind::TABLE[i] as i32 + calls + EMPTY.len() as i32
+}
+#[derive(Clone, Copy)]
+enum Unit { Only }
+const LARGE: &[Unit] = &[Unit::Only; 100001];
+pub fn excessive() -> usize { LARGE.len() }
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["verified_symbols"], ["score"], items)
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertEqual(items["excessive"]["todo"], "constant array too large")
 
     def test_unsupported_aggregate_constants_remain_todo(self):
         source = self.root / "unsupported.rs"

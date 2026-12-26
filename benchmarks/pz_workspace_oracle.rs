@@ -726,11 +726,74 @@ test "sprite setter preserves receiver state" {
     tests
 }
 
+fn debug_categories() -> String {
+    use pz_core::debug::DebugType;
+
+    let mut tests = String::from("namespace ba_pz_core\ntest \"debug category lookup\" {\n");
+    let mut check = |call: String, expected: Option<DebugType>| {
+        let ordinal = expected.map_or(DebugType::COUNT, DebugType::ordinal);
+        writeln!(
+            tests,
+            "    assert (match {call} {{ .Some(t) => debug__DebugType_ordinal(t), .None => {}u64 }}) == {ordinal}u64",
+            DebugType::COUNT
+        ).unwrap();
+    };
+    for i in 0..=DebugType::COUNT {
+        let value = DebugType::from_ordinal(i);
+        check(format!("debug__DebugType_from_ordinal({i})"), value);
+        let name = value.map_or("unknown", DebugType::name);
+        check(format!("debug__DebugType_value_of({name:?})"), DebugType::value_of(name));
+        if let Some(t) = value {
+            check(format!("debug__DebugType_or_with(DebugType.{name})"), t.or_with());
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
+// Both clippers consume the largest coordinate and discard its duplicates.
+// Generate the expected sequence independently using the Rust standard heap.
+fn scanlines(namespace: &str, constructor: &str, prefix: &str, operation: &str) -> String {
+    let mut tests = format!(
+        "namespace {namespace}\ntest \"descending scan coordinates\" {{\n    let c = {constructor}\n"
+    );
+    let mut heap = std::collections::BinaryHeap::new();
+    for round in 0..3 {
+        for i in 0..48 {
+            let y = (i * 31 + round * 11) % 23 - 11;
+            heap.push(y);
+            writeln!(tests, "    {prefix}_insert_{operation}(mut c, {y})").unwrap();
+        }
+        for _ in 0..if round == 2 { 25 } else { 7 } {
+            let expected = if let Some(y) = heap.pop() {
+                while heap.peek() == Some(&y) {
+                    heap.pop();
+                }
+                format!("Option<i64>.Some({y})")
+            } else {
+                "Option<i64>.None".to_owned()
+            };
+            writeln!(tests, "    assert {prefix}_pop_{operation}(mut c) == {expected}").unwrap();
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    std::fs::write(output.join("categories_test.blood"), debug_categories())?;
+    std::fs::write(
+        output.join("scanline_test.blood"),
+        scanlines("ba_pz_clipper", "engine__Clipper64_new()", "engine__Clipper64", "scanline"),
+    )?;
+    std::fs::write(
+        output.join("scanbeam_test.blood"),
+        scanlines("ba_pz_clipper6", "clipper__engine__Clipper_new(0)", "clipper__engine__Clipper", "scanbeam"),
+    )?;
     let inventory_types = std::fs::read_to_string(output.join("pz_inventory/mod.blood"))?;
     std::fs::write(
         output.join("inventory_test.blood"),

@@ -102,6 +102,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                     format!("({x}.0 {op} {y}.0, {x}.1 {op} {y}.1)"),
                 ]))
             }
+            // Two signed operands widened from at most 64 bits have a
+            // product in [-2^126, 2^126]. Its low 128 bits are the exact
+            // two's-complement result even with overflow checks enabled.
+            E::Binary(op, lhs, rhs)
+                if op.node.as_str() == "*"
+                    && dest == self.tcx.types.i128
+                    && self.check.type_dependent_def_id(expr.hir_id).is_none()
+                    && [lhs, rhs].iter().all(|operand| {
+                        matches!(operand.kind, E::Cast(source, _)
+                            if self.check.expr_ty(operand) == dest
+                                && self.check.expr_ty(source).is_signed()
+                                && !wide_int(self.check.expr_ty(source)))
+                    }) =>
+            {
+                self.wide_arithmetic(lhs, rhs, "*", Overflow::Wrap)
+            }
             E::Binary(op, lhs, rhs)
                 if matches!(op.node.as_str(), "+" | "-" | "*")
                     && matches!(dest.kind(), ty::Uint(ty::UintTy::U128))
