@@ -897,7 +897,7 @@ pub fn same(a: &Arc<str>, b: &Arc<str>) -> bool { Arc::ptr_eq(a, b) }
 """)
         port = self.root / "port"
         _, functions = self.translate(source, port)
-        rejected = {"nested", "advance", "unique", "same"}
+        rejected = {"nested", "unique", "same"}
         for name, function in functions.items():
             self.assertEqual(bool(function["todo"]), name in rejected, name)
         # Expected values come from running the same Rust source.
@@ -912,6 +912,7 @@ test "text and ranges" {
     trim(mut r, 2)
     assert r == (0, 7)
     assert sum((1, 5)) == 110 && sum((5, 1)) == 0
+    assert advance((2, 8)) == 4 && advance((5, 2)) == 2
     assert trimmed("\\u{a0}\\u{b}x y\\u{3000}") == "x y" && trimmed("\\u{200b}x") == "\\u{200b}x"
     assert pair("-12:+7") == .Some(-1193) && pair("1:2:3").is_none()
     assert pair("1:256").is_none() && pair("1").is_none() && pair(":1").is_none()

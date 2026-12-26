@@ -7880,7 +7880,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if tcx.trait_of_assoc(id).is_some_and(|tr| {
             tcx.is_lang_item(tr, LangItem::Iterator)
-                || (name == "rfind"
+                || (matches!(name, "rfind" | "next_back" | "nth_back")
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "DoubleEndedIterator")
         }) {
