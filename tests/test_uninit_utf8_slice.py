@@ -279,7 +279,7 @@ class UninitUtf8Slice(unittest.TestCase):
             self.assertIn("unchecked range bounds trap", output)
 
 
-def buffer_fixture(trait_public=False, impls=None, extra="", reuse=False):
+def buffer_fixture(trait_public=False, impls=None, extra="", reuse=False, reexport=False, storage=8):
     if impls is None:
         impls = [("u8", "u8", "[std::mem::MaybeUninit<u8>; 3]")]
     if trait_public:
@@ -313,11 +313,13 @@ impl Integer for {implementor} {{}}
         0
     }
 ''' if reuse else ""
+    exported = "pub use private::Sealed;\n" if reexport and not trait_public else ""
     return f'''
 use std::mem::MaybeUninit;
 {trait}
+{exported}
 pub trait Integer: {sealed} {{}}
-pub struct Buffer {{ bytes: [MaybeUninit<u8>; 8] }}
+pub struct Buffer {{ bytes: [MaybeUninit<u8>; {storage}] }}
 impl Buffer {{
     pub fn format<I: Integer>(&mut self, i: I) -> &str {{
         let p = self.bytes.as_mut_ptr().cast::<I::Buffer>();
@@ -349,6 +351,8 @@ class BufferCastProofLimits(unittest.TestCase):
     def test_private_trait_layout_proof_and_limits(self):
         cases = [
             ("public trait", buffer_fixture(trait_public=True)),
+            ("public reexport", buffer_fixture(reexport=True)),
+            ("too small storage", buffer_fixture().replace("; 8]", "; 2]")),
             ("wrong initialized element", buffer_fixture(impls=[("u8", "u8", "[u8; 3]")])),
             ("homonymous local element", buffer_fixture(
                 extra="mod fake { pub struct MaybeUninit<T>(pub T); }\n#[derive(Clone, Copy)] pub struct LocalCopy;",
@@ -381,7 +385,7 @@ impl<T: Copy> Integer for Wrap<T> {}
         functions, blood = self.translate(buffer_fixture(impls=[
             ("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]"),
             ("usize", "usize", "[std::mem::MaybeUninit<u8>; 20]"),
-        ]))
+        ], storage=64))
         self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
         self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
 
@@ -389,7 +393,7 @@ impl<T: Copy> Integer for Wrap<T> {}
         functions, blood = self.translate(buffer_fixture(impls=[
             ("u128", "u128", "[std::mem::MaybeUninit<u8>; 39]"),
             ("i128", "i128", "[std::mem::MaybeUninit<u8>; 39]"),
-        ]))
+        ], storage=64))
         self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
         self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 39]> for (u64, u64)", blood)
 
@@ -422,7 +426,7 @@ impl Integer for usize {}
 """
         functions, blood = self.translate(buffer_fixture(
             impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
-            extra=forwarding,
+            extra=forwarding, storage=64,
         ))
         self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
         self.assertIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
@@ -441,7 +445,7 @@ impl Integer for usize {}
 """
         _, blood = self.translate(buffer_fixture(
             impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
-            extra=wrong_target,
+            extra=wrong_target, storage=64,
         ))
         self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
 
@@ -456,9 +460,88 @@ impl Integer for usize {}
 """
         _, blood = self.translate(buffer_fixture(
             impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
-            extra=effectful,
+            extra=effectful, storage=64,
         ))
         self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
+
+    def test_overloaded_derefmut_base_stays_blocked(self):
+        source = buffer_fixture(extra='''
+use std::ops::{Deref, DerefMut};
+pub struct Inner { bytes: [MaybeUninit<u8>; 8] }
+pub struct Outer { inner: Inner, count: u32 }
+impl Deref for Outer { type Target = Inner; fn deref(&self) -> &Inner { &self.inner } }
+impl DerefMut for Outer { fn deref_mut(&mut self) -> &mut Inner { self.count += 1; &mut self.inner } }
+pub struct Buffer2 { outer: Outer }
+impl Buffer2 {
+    pub fn format<I: Integer>(&mut self, i: I) -> &str {
+        let p = self.outer.bytes.as_mut_ptr().cast::<I::Buffer>();
+        i.write(unsafe { &mut *p })
+    }
+}
+''')
+        functions, _ = self.translate(source)
+        self.assertIsNotNone(functions["Buffer2_format"]["todo"], functions["Buffer2_format"])
+
+    def test_gat_and_reassigned_reference_stay_blocked(self):
+        gat = '''
+use std::mem::MaybeUninit;
+mod private {
+    pub trait Sealed: Copy {
+        type Buffer<const N: usize>: 'static;
+        fn write(self, buf: &mut Self::Buffer<3>) -> &str;
+    }
+}
+pub trait Integer: private::Sealed {}
+pub struct Buffer { bytes: [MaybeUninit<u8>; 8] }
+impl Buffer {
+    pub fn format<I: Integer>(&mut self, i: I) -> &str {
+        let p = self.bytes.as_mut_ptr().cast::<<I as private::Sealed>::Buffer<3>>();
+        i.write(unsafe { &mut *p })
+    }
+}
+impl private::Sealed for u8 {
+    type Buffer<const N: usize> = [MaybeUninit<u8>; 3];
+    fn write(self, _buf: &mut Self::Buffer<3>) -> &str { "" }
+}
+impl Integer for u8 {}
+'''
+        functions, _ = self.translate(gat)
+        self.assertIsNotNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+
+        lifetime_gat = gat.replace("type Buffer<const N: usize>: 'static", "type Buffer<'a>: 'static")
+        lifetime_gat = lifetime_gat.replace("Self::Buffer<3>", "Self::Buffer<'static>")
+        lifetime_gat = lifetime_gat.replace("private::Sealed>::Buffer<3>", "private::Sealed>::Buffer<'static>")
+        lifetime_gat = lifetime_gat.replace("type Buffer<const N: usize> =", "type Buffer<'a> =")
+        lifetime_gat = lifetime_gat.replace("fn write(self, buf: &mut Self::Buffer<'static>) -> &str", "fn write(self, buf: &'static mut Self::Buffer<'static>) -> &'static str")
+        lifetime_gat = lifetime_gat.replace("fn write(self, _buf: &mut Self::Buffer<'static>) -> &str", "fn write(self, _buf: &'static mut Self::Buffer<'static>) -> &'static str")
+        functions, _ = self.translate(lifetime_gat)
+        self.assertIsNotNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+
+        reassigned = '''
+use std::mem::MaybeUninit;
+use private::Sealed;
+mod private {
+    pub trait Sealed: Copy {
+        type Buffer: 'static;
+        fn write(self, buf: &mut Self::Buffer) -> &str;
+    }
+}
+impl private::Sealed for u8 {
+    type Buffer = [MaybeUninit<u8>; 3];
+    fn write(self, _buf: &mut Self::Buffer) -> &str { "" }
+}
+pub fn probe() -> u32 {
+    let mut a = [MaybeUninit::new(0u8); 8];
+    let mut b = [MaybeUninit::new(0u8); 8];
+    let mut x = &mut a;
+    let ptr = x.as_mut_ptr().cast::<<u8 as private::Sealed>::Buffer>();
+    x = &mut b;
+    1u8.write(unsafe { &mut *ptr });
+    0
+}
+'''
+        functions, _ = self.translate(reassigned)
+        self.assertIsNotNone(functions["probe"]["todo"], functions["probe"])
 
     def test_reused_raw_pointer_stays_blocked(self):
         functions, _ = self.translate(buffer_fixture(reuse=True))
@@ -558,6 +641,20 @@ def pinned_buffer_format_positive():
     lines.extend(format_case("fmt16", 5, "u16", "u16", 65535))
     lines.extend(format_case("fmt32", 10, "u32", "u32", 4294967295))
     lines.extend(format_case("fmt64", 20, "u64", "u64", 18446744073709551615))
+    lines.extend(format_case("fmts8", 4, "i8", "i8", -128))
+    lines.extend(format_case("fmts16", 6, "i16", "i16", -32768))
+    lines.extend(format_case("fmts32", 11, "i32", "i32", -2147483648))
+    lines.extend(format_case("fmts64", 20, "i64", "i64", -9223372036854775808))
+    lines.extend([
+        "    let reusei8 = Buffer { bytes: [Option<u8>.Some(88u8); 40] }",
+        "    assert Buffer_format<[Option<u8>; 4], i8>(mut reusei8, -12i8) == \"-12\"",
+        "    assert Buffer_format<[Option<u8>; 4], i8>(mut reusei8, 7i8) == \"7\"",
+        f"    assert reusei8.bytes[0] == {byte(88)}",
+        f"    assert reusei8.bytes[1] == {byte(ord('-'))}",
+        f"    assert reusei8.bytes[2] == {byte(ord('1'))}",
+        f"    assert reusei8.bytes[3] == {byte(ord('7'))}",
+        f"    assert reusei8.bytes[4] == {byte(88)}",
+    ])
     lines.append("}")
     return "\n".join(lines) + "\n"
 

@@ -980,6 +980,13 @@ impl<'tcx> Types<'tcx> {
             if implementor.has_non_region_param() {
                 return None;
             }
+            // A GAT needs its own lifetime/type/const arguments in the
+            // projection. Instantiating it with only the implementor is both
+            // unsound and can trip rustc's argument invariant; closed-world
+            // byte buffers must be ordinary associated types.
+            if !tcx.generics_of(assoc).own_params.is_empty() {
+                return None;
+            }
             let projection = Ty::new_projection(tcx, ty::IsRigid::No, assoc, [implementor]);
             let target = tcx
                 .try_normalize_erasing_regions(

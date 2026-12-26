@@ -4,7 +4,7 @@ use crate::types::{
     projection_name, projection_owner_name, result_parts, trait_name, type_param_name, wide_int,
 };
 use hir::{
-    PatKind,
+    Expr, ExprKind, PatKind,
     def::{DefKind, Res},
     def_id::DefId,
 };
@@ -5136,7 +5136,14 @@ pub(crate) fn implemented_type<'tcx>(
     implementor: Ty<'tcx>,
     item: DefId,
 ) -> Option<Ty<'tcx>> {
-    if tcx.generics_of(item).count() != 1 || implementor.has_non_region_param() {
+    // Projection args must be exactly the implementor alone. A GAT carries
+    // additional lifetime/type/const arguments; even when rustc accepts the
+    // count check, constructing the projection without those arguments can
+    // ICE. Ordinary associated types have no own parameters.
+    if !tcx.generics_of(item).own_params.is_empty()
+        || tcx.generics_of(item).count() != 1
+        || implementor.has_non_region_param()
+    {
         return None;
     }
     let projection = Ty::new_projection(tcx, ty::IsRigid::No, item, [implementor]);

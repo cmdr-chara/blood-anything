@@ -1,7 +1,8 @@
 use super::{ByteBufferCast, Lower, block};
 use crate::types::{array_len, ident};
 use hir::{Expr, ExprKind as E, Mutability, UnOp};
-use rustc_middle::ty::{self, Ty, TyCtxt, TypeckResults};
+use rustc_middle::ty::adjustment::{Adjust, DerefAdjustKind, PointerCoercion};
+use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::def_id::DefId;
 
 #[derive(Clone, Copy)]
@@ -155,9 +156,51 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     // overloaded dereferences, indexing and method calls are rejected because
     // their effects would move from pointer construction to the later use.
     fn byte_buffer_place(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        // Only compiler dereferences, the method receiver borrow and array
+        // unsizing are effect-free. An overloaded DerefMut can run arbitrary
+        // code and can also select a different referent when reevaluated.
+        if !self.check.expr_adjustments(expr).iter().all(|adjustment| {
+            matches!(
+                adjustment.kind,
+                Adjust::Deref(DerefAdjustKind::Builtin)
+                    | Adjust::Borrow(_)
+                    | Adjust::Pointer(PointerCoercion::Unsize)
+            )
+        }) {
+            return false;
+        }
         match expr.kind {
-            E::Path(_) => true,
+            E::Path(ref path) => {
+                let hir::def::Res::Local(key) = self.check.qpath_res(path, expr.hir_id) else {
+                    return false;
+                };
+                // Owned locals can be moved or dropped after the raw pointer
+                // is constructed while the pointee allocation remains valid
+                // (notably Vec). Reevaluating the Rust local would no longer
+                // prove the same base, so this limited proof accepts only an
+                // immutable reference parameter root such as `self`. Fields
+                // below that referent stay in the same allocation; reference
+                // fields themselves are rejected above because they can be
+                // reseated. Other roots remain conservative TODOs.
+                if !self.check.expr_ty(expr).is_ref() {
+                    return false;
+                }
+                let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+                body.params.iter().any(|param| {
+                    param.pat.hir_id == key
+                        && matches!(
+                            param.pat.kind,
+                            hir::PatKind::Binding(hir::BindingMode::NONE, ..)
+                        )
+                })
+            }
             E::Field(base, _) => {
+                // A reference stored in a field can likewise be reseated.
+                // Plain owned fields remain at the same storage even if their
+                // contents are overwritten.
+                if self.check.expr_ty(expr).is_ref() {
+                    return false;
+                }
                 let owner = self.check.expr_ty(base).peel_refs();
                 matches!(owner.kind(), ty::Adt(def, _) if def.is_struct())
                     && self.byte_buffer_place(base)
@@ -196,7 +239,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return None;
         };
         let owner = self.tcx.parent(assoc);
-        self.program.types.byte_assoc_array_impls(owner, assoc)?;
+        let rows = self.program.types.byte_assoc_array_impls(owner, assoc)?;
 
         let cast_input = Self::strip_transparent_trivial(cast_input);
         let E::MethodCall(_, source, [], _) = cast_input.kind else {
@@ -221,6 +264,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return None;
         };
         if *adjusted_element != *element || !self.byte_buffer_place(source) {
+            return None;
+        }
+        // The cast is valid only when the storage backing the pointer is at
+        // least as large as every closed-world associated buffer. Array
+        // unsizing erases that extent from the adjusted receiver type, so use
+        // the unadjusted place type. Dynamically sized slices are sound Rust
+        // uses only under a separate runtime/unsafe proof and remain TODO.
+        let ty::Array(_, storage_len) = self.check.expr_ty(source).kind() else {
+            return None;
+        };
+        let Some(storage_width) = array_len(self.tcx, *storage_len) else {
+            return None;
+        };
+        if rows.iter().any(|(_, _, width)| *width > storage_width) {
             return None;
         }
         Some(ByteBufferCast {
