@@ -5,10 +5,15 @@ use pz_kahlua::TableRef;
 use pz_kahlua::java_io::JavaWrite;
 use pz_kahlua::table::TableAccessError;
 use pz_kahlua::table_save::{Flavor, TableSaveWriter};
+use pz_kahlua::{Value, table::RetiredTableValues};
+use pz_lua_api::bind_java_util::JavaMap;
+use pz_lua_api::chat::{ChatBase, ChatKind, ChatTab};
+use pz_lua_api::global_objects::{GlobalObjectSystem, GridBounds, Side, init_lookup, reset_lookup};
 use pz_lua_api::hud::host::HudCamera;
 use pz_world_render::SharedCameraFrame;
 use std::fmt::Write;
 use std::path::Path;
+use std::{cell::Cell, rc::Rc};
 
 fn identity() -> String {
     let a = TableRef::new();
@@ -191,6 +196,149 @@ fn writers() -> String {
     tests
 }
 
+fn chat_states(tests: &mut String) {
+    let chat = ChatBase::new_single_player(ChatKind::General);
+    let alias = Rc::clone(&chat);
+    let mut check = |chat: &ChatBase, state: &str, count: usize, present: bool| {
+        writeln!(tests, r#"test "chat {state}" {{
+    let view = ChatBaseView {{ kind: .General, title_id: "", chat_type: .General, custom_tag: "", settings: .None, chat_tab: .Some({present}), messages: .Some({count}u64) }}
+    assert chat__base__ChatBase_message_count(view) == {}u64
+    assert chat__base__ChatBase_has_chat_tab(view) == {}
+}}"#, chat.message_count(), chat.has_chat_tab()).unwrap();
+    };
+    check(&chat, "new", 0, false);
+    alias.set_chat_tab(Some(Rc::new(ChatTab::new(3, "general"))));
+    check(&chat, "attach", 0, true);
+    alias.show_message_text(Some("uno"), Some("A")).unwrap();
+    check(&chat, "message", 1, true);
+    alias.set_chat_tab(Some(Rc::new(ChatTab::new(4, "other"))));
+    assert_eq!(chat.get_tab_id().unwrap(), 4);
+    check(&chat, "replace_tab", 1, true);
+    alias.set_chat_tab(None);
+    check(&chat, "detach", 1, false);
+    alias.show_message_text(Some("due"), Some("B")).unwrap();
+    check(&chat, "message_without_tab", 2, false);
+
+    let radio = ChatBase::new_single_player(ChatKind::Radio);
+    radio.show_message_text(Some("radio"), Some("C")).unwrap();
+    check(&radio, "radio message", 0, false);
+}
+
+fn check_map(tests: &mut String, map: &JavaMap, state: &str, expected: usize) {
+    writeln!(tests, r#"test "map {state}" {{
+    let view = JavaMapView {{ class: "", linked: false, initial: 0u64, transient_snapshot: false, entries: .Some({expected}u64) }}
+    assert bind_java_util__JavaMap_len(view) == {}u64
+    assert bind_java_util__JavaMap_is_empty(view) == {}
+}}"#, map.len(), map.is_empty()).unwrap();
+}
+
+fn map_states(tests: &mut String) {
+    let map = JavaMap::hash_map();
+    let key = Value::str("caffè");
+    check_map(tests, &map, "new", 0);
+    map.put(key.clone(), Value::Num(1.0));
+    check_map(tests, &map, "insert", 1);
+    let previous = map.put(Value::str("caffè"), Value::Num(2.0));
+    assert!(matches!(previous, Value::Num(1.0)));
+    check_map(tests, &map, "replace", 1);
+    map.put(Value::Num(7.0), Value::Nil);
+    check_map(tests, &map, "nil_value", 2);
+    assert!(map.remove(&Value::str("missing")).is_none());
+    check_map(tests, &map, "missing", 2);
+    assert!(matches!(map.remove(&key), Some(Value::Num(2.0))));
+    check_map(tests, &map, "remove", 1);
+    assert!(matches!(map.remove(&Value::Num(7.0)), Some(Value::Nil)));
+    check_map(tests, &map, "last_removed", 0);
+
+    // Only ordered() should call the owner. len() and is_empty() read the mirror.
+    let reads = Rc::new(Cell::new(0usize));
+    let calls = Rc::clone(&reads);
+    let live = JavaMap::live(
+        move || {
+            calls.set(calls.get() + 1);
+            vec![(Value::str("live"), Value::Num(9.0))]
+        },
+        None,
+    );
+    check_map(tests, &live, "live_initial", 0);
+    assert_eq!(reads.get(), 0);
+    assert_eq!(live.ordered().len(), 1);
+    check_map(tests, &live, "live_refreshed", 1);
+    assert_eq!(reads.get(), 1);
+    let transient = live.with_transient_snapshots();
+    assert_eq!(transient.ordered().len(), 1);
+    check_map(tests, &transient, "live_scope_dropped", 0);
+    assert_eq!(reads.get(), 2);
+}
+
+fn object_states(tests: &mut String) {
+    init_lookup(GridBounds {
+        min_x: 0,
+        min_y: 0,
+        width: 1,
+        height: 1,
+    });
+    let system = GlobalObjectSystem::new(Side::Server, "oracle").unwrap();
+    let alias = system.rc();
+    let mut check = |state: &str, expected: usize| {
+        let count = system.object_count();
+        assert_eq!(count, expected, "{state}");
+        assert!(system.object_by_index(expected as i32).is_none());
+        if expected > 0 {
+            assert!(system.object_by_index(expected as i32 - 1).is_some());
+        }
+        writeln!(tests, r#"test "objects {state}" {{
+    let view = GlobalObjectSystemView {{ side: .Server, name: "oracle", objects: .Some({expected}u64) }}
+    assert global_objects__GlobalObjectSystem_object_count(view) == {count}u64
+}}"#).unwrap();
+    };
+    check("new", 0);
+    let first = alias.new_object(1, 2, 0).unwrap();
+    check("insert", 1);
+    assert!(alias.new_object(1, 2, 0).is_err());
+    check("duplicate_rejected", 1);
+    alias.new_object(1, 2, 1).unwrap();
+    check("other_z", 2);
+    alias.remove_object(&first).unwrap();
+    check("remove", 1);
+    assert!(alias.remove_object(&first).is_err());
+    check("second_removal_rejected", 1);
+    alias.reset();
+    check("reset", 0);
+    reset_lookup();
+}
+
+fn retired_states() -> String {
+    let mut tests = String::from("namespace ba_pz_kahlua\n");
+    let mut check = |values: &RetiredTableValues, state: &str, expected: usize| {
+        writeln!(
+            tests,
+            r#"test "retired {state}" {{
+    let view = RetiredTableValuesView {{ values: {expected}u64 }}
+    assert table__RetiredTableValues_len(view) == {}u64
+    assert table__RetiredTableValues_is_empty(view) == {}
+}}"#,
+            values.len(),
+            values.is_empty()
+        )
+        .unwrap();
+    };
+    let mut values = RetiredTableValues::new();
+    check(&values, "new", 0);
+    values.push(Value::Nil);
+    check(&values, "nil", 1);
+    let mut donor = RetiredTableValues::new();
+    donor.push(Value::str("x"));
+    donor.push(Value::str("x"));
+    check(&donor, "donor_duplicates", 2);
+    values.append(&mut donor);
+    check(&values, "appended", 3);
+    check(&donor, "drained", 0);
+    values.append(&mut donor);
+    check(&values, "append_empty", 3);
+    tests
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
@@ -207,6 +355,12 @@ fn main() -> std::io::Result<()> {
         })
         .expect("TableAccessError failure wrapper");
     std::fs::write(output.join("table_sizes_test.blood"), table_sizes(wrapper))?;
+    let mut summaries = String::from("namespace ba_pz_lua_api\n");
+    chat_states(&mut summaries);
+    map_states(&mut summaries);
+    object_states(&mut summaries);
+    std::fs::write(output.join("summaries_test.blood"), summaries)?;
+    std::fs::write(output.join("retired_test.blood"), retired_states())?;
     std::fs::write(output.join("presets_test.blood"), presets())?;
     std::fs::write(output.join("wire_test.blood"), writers())?;
     std::fs::write(output.join("hud_test.blood"), camera())

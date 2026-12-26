@@ -45,6 +45,44 @@ struct Fake(Vec<i32>);
 impl Fake { fn len(&self) -> usize { panic!("effect") } }
 struct Mixed { first: Vec<i32>, other: Fake }
 fn impostor(s: &Rc<RefCell<Mixed>>) -> usize { s.borrow().other.len() }
+
+struct Slots {
+    tag: u32,
+    items: RefCell<Vec<Rc<i32>>>,
+    current: RefCell<Option<Rc<i32>>>,
+}
+impl Slots {
+    fn len(&self) -> usize { self.items.borrow().len() }
+    fn empty(&self) -> bool { self.len() == 0 }
+    fn absent(&self) -> bool { self.current.borrow().is_none() }
+    fn has(&self) -> bool { self.current.borrow().is_some() }
+    fn get(&self) -> Option<Rc<i32>> { self.current.borrow().clone() }
+    fn altered(&self) -> usize { self.items.borrow_mut().len() }
+}
+struct Retired { values: Vec<Rc<i32>> }
+impl Retired {
+    fn count(&self) -> usize { self.values.len() }
+    fn empty(&self) -> bool { self.values.is_empty() }
+}
+struct State { number: i32, hidden: Rc<i32> }
+struct Group<T> {
+    tag: T,
+    left: Rc<RefCell<State>>,
+    right: RefCell<State>,
+    proxy: Proxy,
+}
+struct Proxy(RefCell<State>);
+impl std::ops::Deref for Proxy {
+    type Target = RefCell<State>;
+    fn deref(&self) -> &Self::Target { panic!("effect") }
+}
+impl<T> Group<T> {
+    fn left(&self) -> i32 { self.left.borrow().number }
+    fn right(&self) -> i32 { self.right.borrow().number }
+    fn proxy(&self) -> i32 { self.proxy.borrow().number }
+    fn effect(&self) -> i32 { println!("effect"); self.left.borrow().number }
+    fn hidden(&self) -> Rc<i32> { self.left.borrow().hidden.clone() }
+}
 """
 
 ORACLE = r"""
@@ -52,6 +90,13 @@ fn main() {
     let shared = Rc::new(RefCell::new(Bag { entries: Vec::new() }));
     let alias = Handle(shared.clone());
     println!("namespace baport");
+    let slots = Slots { tag: 1, items: RefCell::default(), current: RefCell::default() };
+    let state = |number| RefCell::new(State { number, hidden: Rc::new(1) });
+    let group = Group { tag: 0, left: Rc::new(state(7)), right: state(29), proxy: Proxy(state(51)) };
+    println!("test \"separate shared and inline state\" {{");
+    println!("    let group = GroupView<i32> {{ tag: 0, proxy: ProxyView {{ field0: .None }}, left: .Some(StateView {{ number: 7 }}), right: .Some(StateView {{ number: 29 }}) }}");
+    println!("    assert Group_T__left<i32>(group) == {}", group.left());
+    println!("    assert Group_T__right<i32>(group) == {}\n}}", group.right());
     for n in 0..16 {
         shared.borrow_mut().entries.resize(n, 4);
         let guard = shared.borrow();
@@ -64,6 +109,24 @@ fn main() {
         println!("    assert value == {}u64", alias.checked().unwrap());
         println!("    let empty = Handle_checked_empty(snapshot) catch {{ _ => {{ assert false }} }}");
         println!("    assert empty == {}\n}}", alias.checked_empty().unwrap());
+
+        let retired = Retired { values: vec![Rc::new(7); n] };
+        println!("test \"independent fields {n}\" {{");
+        println!("    let retired = RetiredView {{ values: {n}u64 }}");
+        println!("    assert Retired_count(retired) == {}u64", retired.count());
+        println!("    assert Retired_empty(retired) == {}", retired.empty());
+        let mut items = slots.items.borrow_mut();
+        items.clone_from(&retired.values);
+        *slots.current.borrow_mut() = items.first().cloned();
+        let present = slots.current.try_borrow().unwrap().is_some();
+        println!("    let a = SlotsView {{ tag: 1u32, items: .None, current: .Some({present}) }}");
+        println!("    assert Slots_has(a) == {}", slots.has());
+        println!("    assert Slots_absent(a) == {}", slots.absent());
+        drop(items);
+        let _changing = slots.current.borrow_mut();
+        println!("    let b = SlotsView {{ tag: 1u32, items: .Some({n}u64), current: .None }}");
+        println!("    assert Slots_len(b) == {}u64", slots.len());
+        println!("    assert Slots_empty(b) == {}\n}}", slots.empty());
     }
     let _writer = shared.borrow_mut();
     assert_eq!(alias.checked(), Err(Issue::Locked));
@@ -87,7 +150,8 @@ class CollectionReads(unittest.TestCase):
             for name in ("count", "Handle_empty", "Handle_checked", "Handle_checked_empty"):
                 self.assertIsNone(todos[name], name)
             for name in ("Handle_side_effect", "Handle_effectful_ctor", "ambiguous", "impostor",
-                         "forward_counter", "forward_checked"):
+                         "forward_counter", "forward_checked", "Slots_get", "Slots_altered",
+                         "Group_T__proxy", "Group_T__effect", "Group_T__hidden"):
                 self.assertIsNotNone(todos[name], name)
             source.write_text(SOURCE + ORACLE)
             exe = root / ("oracle.exe" if sys.platform == "win32" else "oracle")

@@ -4,6 +4,8 @@
 
 mod rc_cell;
 mod rc_collection;
+mod summaries;
+use summaries::Projection;
 
 use super::{Code, Types, ident, type_param_name};
 use crate::LangItem;
@@ -30,6 +32,7 @@ pub struct View {
     // Available only to a checked Copy read. Never expose the RefCell
     // itself as a projected place or pass a guard across a call boundary.
     cells: HashMap<Symbol, DefId>,
+    summaries: HashSet<Symbol>,
 }
 
 // Crate numbers are local to a rustc invocation. Resolve nested field types
@@ -91,6 +94,7 @@ impl View {
             declaration: String::new(),
             fields,
             cells: HashMap::new(),
+            summaries: HashSet::new(),
         }
     }
 }
@@ -107,6 +111,7 @@ impl<'tcx> Types<'tcx> {
     pub fn prepare_views(
         &mut self,
         pruned: Vec<(DefId, String)>,
+        functions: &[DefId],
         mut unique: impl FnMut(String) -> String,
     ) {
         let mut pending = HashMap::new();
@@ -149,12 +154,25 @@ impl<'tcx> Types<'tcx> {
                 }
             }
         }
+        let summaries: HashMap<_, _> = functions
+            .iter()
+            .filter_map(|id| {
+                let body = self.tcx.hir_maybe_body_owned_by(id.as_local()?)?;
+                let read = self.summary_getter(body)?;
+                Some((read.field, read.projection))
+            })
+            .collect();
         for (id, _) in pruned {
-            self.prepare_view(id, &mut pending);
+            self.prepare_view(id, &mut pending, &summaries);
         }
     }
 
-    fn prepare_view(&mut self, id: DefId, pending: &mut HashMap<DefId, String>) {
+    fn prepare_view(
+        &mut self,
+        id: DefId,
+        pending: &mut HashMap<DefId, String>,
+        requested: &HashMap<DefId, Projection>,
+    ) {
         let Some(name) = pending.remove(&id) else {
             return;
         };
@@ -206,7 +224,7 @@ impl<'tcx> Types<'tcx> {
             };
             let nested = projected.ty_adt_def().map(|d| d.did());
             if let Some(child) = nested {
-                self.prepare_view(child, pending);
+                self.prepare_view(child, pending, requested);
             }
             let nested = nested.filter(|child| {
                 if optional.is_some() {
@@ -270,7 +288,7 @@ impl<'tcx> Types<'tcx> {
                     && inner.did().is_local()
                     && !self.names.contains_key(&inner.did())
                 {
-                    self.prepare_view(inner.did(), pending);
+                    self.prepare_view(inner.did(), pending, requested);
                     if let Some(state) = self.views.get(&inner.did())
                         && !state.fields.is_empty()
                     {
@@ -285,7 +303,35 @@ impl<'tcx> Types<'tcx> {
                 }
             }
         }
-        if (!partial || fields.is_empty()) && cells.is_empty() {
+        // A summary is usable only by its checked getter. Exposing it as an
+        // ordinary field would allow reading a length as the collection.
+        let mut summaries = HashSet::new();
+        if cells.is_empty() && !self.names.contains_key(&id) {
+            for field in tcx.adt_def(id).all_fields() {
+                if fields.contains_key(&field.name) {
+                    continue;
+                }
+                let ty = match requested.get(&field.did) {
+                    Some(Projection::Length) => "u64".to_owned(),
+                    Some(Projection::BorrowedLength) => "Option<u64>".to_owned(),
+                    Some(Projection::Presence) => "Option<bool>".to_owned(),
+                    Some(Projection::Member(child, _)) if has_direct_field => {
+                        self.prepare_view(*child, pending, requested);
+                        let Some(state) = self.views.get(child) else {
+                            continue;
+                        };
+                        if state.fields.is_empty() {
+                            continue;
+                        }
+                        format!("Option<{}>", state.name)
+                    }
+                    _ => continue,
+                };
+                rendered.push(format!("{}: {ty}", ident(field.name)));
+                summaries.insert(field.name);
+            }
+        }
+        if (!partial || fields.is_empty()) && cells.is_empty() && summaries.is_empty() {
             return;
         }
         // A type argument used only behind an omitted field can itself be
@@ -310,6 +356,7 @@ impl<'tcx> Types<'tcx> {
                 declaration,
                 fields,
                 cells,
+                summaries,
             },
         );
     }
@@ -815,6 +862,9 @@ impl<'tcx> Types<'tcx> {
             return self.signature_type(ty);
         }
         let pat = body.params[index].pat;
+        if self.field_summary(body).is_some() {
+            return self.view_type(root, inner);
+        }
         if view.is_some_and(|v| !v.cells.is_empty()) && self.cell_read(body).is_some() {
             return self.view_type(root, inner);
         }

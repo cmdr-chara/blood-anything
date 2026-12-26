@@ -3088,6 +3088,8 @@ impl<'tcx> Program<'tcx> {
         } else if let Some(read) = self.types.rc_collection(body) {
             let function = &self.functions[&key];
             read.render(&function.params[0].0, function.error.as_deref())
+        } else if let Some(read) = self.types.field_summary(body) {
+            Ok(read.render(&self.functions[&key].params[0].0))
         } else if self.functions[&key]
             .loan_projection
             .as_ref()
@@ -3913,7 +3915,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             definitions.push(text);
         }
     }
-    types.prepare_views(pruned_structs, |name| unique_name(name, &mut used));
+    types.prepare_views(pruned_structs, &ids, |name| unique_name(name, &mut used));
     let mut errors = BTreeMap::new();
     let needed_trait_map = needed_trait_uses(tcx, &ids, &types.all_trait_impls);
     let empty_traits = TraitUses::default();

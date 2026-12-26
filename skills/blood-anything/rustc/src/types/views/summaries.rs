@@ -1,0 +1,179 @@
+//! Project lengths, presence flags or scalar fields of an otherwise hidden field.
+//! Each RefCell carries its own borrow outcome in the host view.
+use super::{DefId, E, Symbol, Types, getter_tail, ident, local_path};
+use rustc_middle::ty;
+use rustc_span::sym;
+
+#[derive(Clone, Copy)]
+pub(super) enum Projection {
+    Length,
+    BorrowedLength,
+    Presence,
+    Member(DefId, Symbol),
+}
+
+pub struct FieldSummary {
+    owner: DefId,
+    pub(super) field: DefId,
+    name: Symbol,
+    pub(super) projection: Projection,
+    inverted: bool,
+}
+
+impl FieldSummary {
+    pub fn render(&self, input: &str) -> String {
+        let field = format!("{input}.{}", ident(self.name));
+        let value = match self.projection {
+            Projection::Length => field,
+            projection => {
+                let result = match projection {
+                    Projection::Member(_, member) => format!("v.{}", ident(member)),
+                    _ => "v".to_owned(),
+                };
+                format!("(match {field} {{ .Some(v) => {result}, .None => {{ assert false }} }})")
+            }
+        };
+        let result = match (self.inverted, self.projection) {
+            (false, _) => value,
+            (true, Projection::Presence) => format!("!{value}"),
+            (true, _) => format!("{value} == 0u64"),
+        };
+        format!("{{\n    {result}\n}}")
+    }
+}
+
+impl<'tcx> Types<'tcx> {
+    pub fn field_summary(&self, body: &'tcx hir::Body<'tcx>) -> Option<FieldSummary> {
+        let read = self.summary_getter(body)?;
+        if let Projection::Member(id, member) = read.projection
+            && self.views.get(&id)?.fields.get(&member) != Some(&None)
+        {
+            return None;
+        }
+        self.views
+            .get(&read.owner)?
+            .summaries
+            .contains(&read.name)
+            .then_some(read)
+    }
+
+    pub(super) fn summary_getter(&self, body: &'tcx hir::Body<'tcx>) -> Option<FieldSummary> {
+        let (binding, tail) = getter_tail(body)?;
+        let tcx = self.tcx;
+        let check = tcx.typeck_body(body.id());
+        let (receiver, member, inverted) = match tail.kind {
+            E::Field(guard, name)
+                if check.expr_ty(tail).is_primitive()
+                    && check.expr_adjustments(tail).is_empty() =>
+            {
+                (guard, Some(name.name), false)
+            }
+            E::MethodCall(_, receiver, [], _) => {
+                let method = check.type_dependent_def_id(tail.hir_id)?;
+                match tcx.item_name(method).as_str() {
+                    "len" | "is_some" => (receiver, None, false),
+                    "is_empty" | "is_none" => (receiver, None, true),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        let (place, borrowed) = match receiver.kind {
+            E::Field(..) => (receiver, false),
+            E::MethodCall(_, place, [], _) => {
+                let borrow = check.type_dependent_def_id(receiver.hir_id)?;
+                if tcx.item_name(borrow).as_str() != "borrow"
+                    || tcx.trait_of_assoc(borrow).is_some()
+                    || !tcx.is_diagnostic_item(
+                        sym::RefCell,
+                        tcx.type_of(tcx.impl_of_assoc(borrow)?)
+                            .instantiate_identity()
+                            .skip_normalization()
+                            .ty_adt_def()?
+                            .did(),
+                    )
+                {
+                    return None;
+                }
+                (place, true)
+            }
+            _ => return None,
+        };
+        let E::Field(base, name) = place.kind else {
+            return None;
+        };
+        let ty::Ref(_, owner, hir::Mutability::Not) = *check.expr_ty(base).kind() else {
+            return None;
+        };
+        let def = owner.ty_adt_def()?;
+        if !local_path(base, binding)
+            || check.expr_ty_adjusted(base) != owner
+            || !def.is_struct()
+            || !def.did().is_local()
+        {
+            return None;
+        }
+        let field = def.non_enum_variant().fields[check.field_index(place.hir_id)].did;
+        let mut payload = check.expr_ty(place);
+        // A view is shared by all instantiations of the owner. Never infer
+        // the representation of a type parameter from a specialized impl.
+        if tcx
+            .type_of(field)
+            .instantiate_identity()
+            .skip_normalization()
+            != payload
+        {
+            return None;
+        }
+        if borrowed {
+            let cell_ty = self.rc_target(payload).unwrap_or(payload);
+            if cell_ty != payload && def.non_enum_variant().fields.len() == 1 {
+                // Single-field Rc wrappers use the identity or payload ABI.
+                return None;
+            }
+            let ty::Adt(cell, args) = *cell_ty.kind() else {
+                return None;
+            };
+            if !tcx.is_diagnostic_item(sym::RefCell, cell.did()) {
+                return None;
+            }
+            payload = args.type_at(0);
+        }
+        let projection = if let Some(member) = member {
+            let ty::Adt(state, args) = *payload.kind() else {
+                return None;
+            };
+            if !borrowed
+                || check.expr_ty_adjusted(receiver) != payload
+                || !state.is_struct()
+                || !args.is_empty()
+                || !state.did().is_local()
+                || state.has_dtor(tcx)
+                || self.names.contains_key(&state.did())
+            {
+                return None;
+            }
+            Projection::Member(state.did(), member)
+        } else {
+            let method = check.type_dependent_def_id(tail.hir_id)?;
+            if borrowed && self.is_option_method(method) && self.option_payload(payload).is_some() {
+                Projection::Presence
+            } else if self.collection_method(payload, method) {
+                if borrowed {
+                    Projection::BorrowedLength
+                } else {
+                    Projection::Length
+                }
+            } else {
+                return None;
+            }
+        };
+        Some(FieldSummary {
+            owner: def.did(),
+            field,
+            name: name.name,
+            projection,
+            inverted,
+        })
+    }
+}

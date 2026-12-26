@@ -48,6 +48,19 @@ impl<'tcx> Types<'tcx> {
                 ))
     }
 
+    pub(super) fn collection_method(&self, collection: Ty<'tcx>, method: super::DefId) -> bool {
+        let tcx = self.tcx;
+        tcx.trait_of_assoc(method).is_none()
+            && self.counted_collection(collection)
+            && tcx.impl_of_assoc(method).is_some_and(|id| {
+                tcx.type_of(id)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .ty_adt_def()
+                    == collection.ty_adt_def()
+            })
+    }
+
     pub fn rc_collection(&self, body: &'tcx hir::Body<'tcx>) -> Option<CollectionRead> {
         let (binding, tail) = getter_tail(body)?;
         let tcx = self.tcx;
@@ -84,15 +97,7 @@ impl<'tcx> Types<'tcx> {
         let collection = check.expr_ty(field);
         // Resolve the inherent operation on the actual field. A Deref or
         // extension trait with a similarly named method may run user code.
-        if tcx.trait_of_assoc(method).is_some()
-            || !self.counted_collection(collection)
-            || tcx
-                .type_of(tcx.impl_of_assoc(method)?)
-                .instantiate_identity()
-                .skip_normalization()
-                .ty_adt_def()
-                != collection.ty_adt_def()
-        {
+        if !self.collection_method(collection, method) {
             return None;
         }
         let (payload, conflict) = if let Some(error) = error {
