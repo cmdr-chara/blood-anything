@@ -14,12 +14,14 @@ CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 TOOLCHAIN = re.search(
     r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
 )[1]
-IMAGEPROC = Path(os.environ.get("BA_IMAGEPROC_CHECKOUT", "/home/ubuntu/repos/clones/imageproc"))
+IMAGEPROC_ENV = os.environ.get("BA_IMAGEPROC_CHECKOUT")
+IMAGEPROC = Path(IMAGEPROC_ENV) if IMAGEPROC_ENV else None
 
 
 def installed():
     return (
-        IMAGEPROC.exists()
+        IMAGEPROC is not None
+        and IMAGEPROC.exists()
         and shutil.which("rustup")
         and shutil.which("blood")
         and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
@@ -32,6 +34,7 @@ class ImageprocMirOracle(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             port = root / "port"
+            self.assertIsNotNone(IMAGEPROC)
             result = subprocess.run(
                 [*CLI, IMAGEPROC / "Cargo.toml", port],
                 capture_output=True,
@@ -51,7 +54,7 @@ class ImageprocMirOracle(unittest.TestCase):
                 self.assertIsNone(items[name]["todo"], name)
 
             shutil.copy(ROOT / "benchmarks/imageproc_mir_oracle.blood", port / "mir_oracle.blood")
-            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1", BLOOD_CC="clang-19")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             check = subprocess.run(
                 ["blood", "--db", str(root / "check-db"), "check", "--json", "--all-errors"],
                 cwd=port,

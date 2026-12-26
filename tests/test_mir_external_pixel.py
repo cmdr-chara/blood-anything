@@ -140,6 +140,37 @@ fn main() {
 }
 '''
 
+NEG_DEP = r"""
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static HITS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn effect_or_value<T: Copy>(flag: bool, value: T) -> T {
+    if !flag {
+        HITS.fetch_add(1, Ordering::SeqCst);
+        panic!("effectful panic payload {:?}", flag);
+    }
+    value
+}
+
+pub fn loop_or_value<T: Copy>(flag: bool, value: T) -> T {
+    if flag {
+        loop {}
+    }
+    value
+}
+"""
+
+NEG_APP = r"""
+pub fn effectcall(flag: bool) -> u8 {
+    dep::effect_or_value::<u8>(flag, 9)
+}
+
+pub fn loopcall(flag: bool) -> u8 {
+    dep::loop_or_value::<u8>(flag, 9)
+}
+"""
+
 POSITIVE_WITNESSES = r'''
 impl BaTrait_dep_Pix<u8> for Band {
     fn CHANNELS() -> u8 { 1u8 }
@@ -202,7 +233,6 @@ class MirExternalPixel(unittest.TestCase):
             (port / "port.blood").write_text(positive)
             env = os.environ.copy()
             env["BLOOD_NO_VERDICT_CACHE"] = "1"
-            env.setdefault("BLOOD_CC", "clang-19")
             result = subprocess.run(
                 ["blood", "test", "--engine", "native", "--db", str(root / "blood-db")],
                 cwd=port, env=env, capture_output=True, text=True, timeout=600,
@@ -225,6 +255,30 @@ class MirExternalPixel(unittest.TestCase):
                 )
                 self.assertNotEqual(trapped.returncode, 0, name)
                 self.assertIn("blood trap:", trapped.stdout + trapped.stderr, name)
+
+    def test_divergence_scan_keeps_effects_and_loops(self):
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            for name in ("dep", "app"):
+                (root / name / "src").mkdir(parents=True)
+                (root / name / "Cargo.toml").write_text(MANIFEST.format(name))
+            with (root / "app/Cargo.toml").open("a") as manifest:
+                manifest.write('[dependencies]\ndep = { path = "../dep" }\n')
+            (root / "dep/src/lib.rs").write_text(NEG_DEP)
+            (root / "app/src/lib.rs").write_text(NEG_APP)
+            port = root / "port"
+            subprocess.run(
+                ["python3", "skills/blood-anything/scripts/ba.py", "translate",
+                 str(root / "app/Cargo.toml"), str(port), "--rustc"],
+                cwd=ROOT, check=True, capture_output=True, timeout=600,
+            )
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in report["functions"]}
+            self.assertIsNotNone(functions["effectcall"]["todo"])
+            if functions["loopcall"]["todo"] is None:
+                blood = (port / "port.blood").read_text()
+                self.assertNotIn("assert false", blood)
+                self.assertIn("while baMbb", blood)
 
 
 if __name__ == "__main__":

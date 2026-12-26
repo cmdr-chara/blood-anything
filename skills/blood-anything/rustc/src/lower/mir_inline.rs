@@ -2122,52 +2122,189 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         Ok(format!("{{ (baScalar: u32) -> bool => {} }}", test.text))
     }
 
-    // Whether control entering this block can never reach a normal Return.
-    // Such a path is a panic/abort path in the supported subset; its payload
-    // construction is unobservable once the panic itself becomes a Blood trap.
+    // A value construction with no externally visible effect when a panic
+    // branch is erased to a trap. Calls are not inert unless their MIR is
+    // recursively proven to be inert as well.
+    fn inert_rvalue(&self, rvalue: &mir::Rvalue<'tcx>) -> bool {
+        match rvalue {
+            mir::Rvalue::Use(..)
+            | mir::Rvalue::Repeat(..)
+            | mir::Rvalue::Ref(..)
+            | mir::Rvalue::RawPtr(..)
+            | mir::Rvalue::Cast(..)
+            | mir::Rvalue::BinaryOp(..)
+            | mir::Rvalue::UnaryOp(..)
+            | mir::Rvalue::Discriminant(..)
+            | mir::Rvalue::Aggregate(..)
+            | mir::Rvalue::CopyForDeref(..)
+            | mir::Rvalue::WrapUnsafeBinder(..)
+            | mir::Rvalue::Reborrow(..) => true,
+            mir::Rvalue::ThreadLocalRef(_) => false,
+        }
+    }
+
+    fn inert_statement(&self, statement: &mir::Statement<'tcx>) -> bool {
+        match &statement.kind {
+            mir::StatementKind::StorageLive(_) | mir::StatementKind::StorageDead(_) => true,
+            mir::StatementKind::Assign(assign) => {
+                let (dest, rvalue) = &**assign;
+                dest.projection.is_empty() && self.inert_rvalue(rvalue)
+            }
+            mir::StatementKind::Nop | mir::StatementKind::FakeRead(_) => true,
+            _ => false,
+        }
+    }
+
+    fn mir_has_loop(body: &mir::Body<'tcx>) -> bool {
+        fn visit(
+            body: &mir::Body<'_>,
+            block: mir::BasicBlock,
+            state: &mut HashMap<mir::BasicBlock, u8>,
+        ) -> bool {
+            match state.get(&block).copied().unwrap_or(0) {
+                1 => return true,
+                2 => return false,
+                _ => {}
+            }
+            state.insert(block, 1);
+            for target in body.basic_blocks[block].terminator().successors() {
+                if visit(body, target, state) {
+                    return true;
+                }
+            }
+            state.insert(block, 2);
+            false
+        }
+
+        let mut state = HashMap::new();
+        body.basic_blocks
+            .indices()
+            .any(|block| state.get(&block).copied().unwrap_or(0) == 0 && visit(body, block, &mut state))
+    }
+
+    fn terminal_panic_entry(&self, id: DefId, args: ty::GenericArgsRef<'tcx>) -> bool {
+        let raw_sig = self.tcx().fn_sig(id).instantiate(self.tcx(), args);
+        let sig = self
+            .tcx()
+            .instantiate_bound_regions_with_erased(raw_sig.skip_normalization());
+        let panic_entry = [
+            rustc_span::sym::panic_fmt,
+            rustc_span::sym::panic_impl,
+            rustc_span::sym::panic_display,
+            rustc_span::sym::panic_bounds_check,
+            rustc_span::sym::panic_nounwind,
+            rustc_span::sym::panic_cannot_unwind,
+            rustc_span::sym::panic_misaligned_pointer_dereference,
+            rustc_span::sym::panic_null_pointer_dereference,
+            rustc_span::sym::panic_null_reference_constructed,
+        ]
+        .iter()
+        .any(|sym| self.tcx().is_diagnostic_item(*sym, id));
+        let lang_entry = self.tcx().is_lang_item(id, LangItem::PanicFmt)
+            || self.tcx().is_lang_item(id, LangItem::ConstPanicFmt);
+        (panic_entry || lang_entry) && sig.output().is_never()
+    }
+
+    fn inert_call_for_divergence(&self, func_ty: Ty<'tcx>, depth: usize) -> bool {
+        if depth >= 5 {
+            return false;
+        }
+        let ty::FnDef(id, _) = *func_ty.kind() else {
+            return false;
+        };
+        if self.tcx().intrinsic(id).is_some() || !self.tcx().is_mir_available(id) {
+            return false;
+        }
+        let body = self.tcx().optimized_mir(id);
+        if Self::mir_has_loop(body) {
+            return false;
+        }
+        body.basic_blocks.iter().all(|data| {
+            data.statements.iter().all(|statement| self.inert_statement(statement))
+                && match &data.terminator().kind {
+                    mir::TerminatorKind::Call { func, target, .. } => {
+                        let func_ty = func.ty(&body.local_decls, self.tcx());
+                        if target.is_none() {
+                            let ty::FnDef(id, args) = *func_ty.kind() else {
+                                return false;
+                            };
+                            self.terminal_panic_entry(id, args.skip_binder())
+                        } else {
+                            self.inert_call_for_divergence(func_ty, depth + 1)
+                        }
+                    }
+                    mir::TerminatorKind::Drop { place, .. } => {
+                        let ty = place.ty(&body.local_decls, self.tcx()).ty;
+                        let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
+                        !ty.needs_drop(self.tcx(), typing_env)
+                    }
+                    mir::TerminatorKind::Goto { .. }
+                    | mir::TerminatorKind::SwitchInt { .. }
+                    | mir::TerminatorKind::Assert { .. }
+                    | mir::TerminatorKind::Return
+                    | mir::TerminatorKind::Unreachable
+                    | mir::TerminatorKind::FalseEdge { .. }
+                    | mir::TerminatorKind::FalseUnwind { .. }
+                    | mir::TerminatorKind::UnwindResume
+                    | mir::TerminatorKind::UnwindTerminate(_) => true,
+                    _ => false,
+                }
+        })
+    }
+
+    // Whether control entering this block can never reach a normal Return,
+    // using only inert data construction before the divergence. A loop is not
+    // a panic: it is nontermination and must not become a trap. Likewise a
+    // never-returning user function may have arbitrary effects and is not a
+    // compiler panic entry point.
     fn must_diverge(
         &self,
         start: mir::BasicBlock,
         visited: &mut HashSet<mir::BasicBlock>,
     ) -> bool {
         if !visited.insert(start) {
-            // A loop with no observed normal exit on this path diverges. The
-            // bounded caller still treats the path as non-returning rather
-            // than manufacturing a value.
-            return true;
+            return false;
         }
-        let result = match &self.body.basic_blocks[start].terminator().kind {
-            mir::TerminatorKind::Return => false,
-            mir::TerminatorKind::Unreachable
-            | mir::TerminatorKind::UnwindResume
-            | mir::TerminatorKind::UnwindTerminate(_) => true,
-            mir::TerminatorKind::Goto { target }
-            | mir::TerminatorKind::Drop { target, .. }
-            | mir::TerminatorKind::Assert { target, .. }
-            | mir::TerminatorKind::FalseEdge { real_target: target, .. }
-            | mir::TerminatorKind::FalseUnwind { real_target: target, .. } => {
-                self.must_diverge(*target, visited)
-            }
-            mir::TerminatorKind::SwitchInt { targets, .. } => targets
-                .all_targets()
-                .iter()
-                .all(|target| self.must_diverge(*target, &mut visited.clone())),
-            mir::TerminatorKind::Call { func, target, .. } => match target {
-                Some(target) => self.must_diverge(*target, visited),
-                None => {
-                    let func_ty = self.instantiate(func.ty(&self.body.local_decls, self.tcx()));
-                    let ty::FnDef(id, args) = *func_ty.kind() else {
-                        return false;
-                    };
-                    let sig = self.tcx().fn_sig(id).instantiate(self.tcx(), args.skip_binder());
-                    let sig = self
-                        .tcx()
-                        .instantiate_bound_regions_with_erased(sig.skip_normalization());
-                    sig.output().is_never()
+        let data = &self.body.basic_blocks[start];
+        let result = data.statements.iter().all(|statement| self.inert_statement(statement))
+            && match &data.terminator().kind {
+                mir::TerminatorKind::Return => false,
+                mir::TerminatorKind::Unreachable
+                | mir::TerminatorKind::UnwindResume
+                | mir::TerminatorKind::UnwindTerminate(_) => true,
+                mir::TerminatorKind::Goto { target }
+                | mir::TerminatorKind::Assert { target, .. }
+                | mir::TerminatorKind::FalseEdge { real_target: target, .. }
+                | mir::TerminatorKind::FalseUnwind { real_target: target, .. } => {
+                    self.must_diverge(*target, visited)
                 }
-            },
-            _ => false,
-        };
+                mir::TerminatorKind::Drop { place, target, .. } => {
+                    let ty = place.ty(&self.body.local_decls, self.tcx()).ty;
+                    let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
+                    !ty.needs_drop(self.tcx(), typing_env) && self.must_diverge(*target, visited)
+                }
+                mir::TerminatorKind::SwitchInt { targets, .. } => targets
+                    .all_targets()
+                    .iter()
+                    .all(|target| self.must_diverge(*target, &mut visited.clone())),
+                mir::TerminatorKind::Call { func, target, .. } => {
+                    let func_ty = self.instantiate(func.ty(&self.body.local_decls, self.tcx()));
+                    match target {
+                        Some(target) => {
+                            self.inert_call_for_divergence(func_ty, 0)
+                                && self.must_diverge(*target, visited)
+                        }
+                        None => {
+                            let ty::FnDef(id, args) = *func_ty.kind() else {
+                                visited.remove(&start);
+                                return false;
+                            };
+                            self.terminal_panic_entry(id, args.skip_binder())
+                        }
+                    }
+                }
+                _ => false,
+            };
         visited.remove(&start);
         result
     }
@@ -2323,6 +2460,17 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     return Err("mir indirect call".into());
                 };
                 let nested_args = nested_args.skip_binder();
+                if target.is_none() {
+                    if !self.terminal_panic_entry(id, nested_args) {
+                        return Err("mir diverging dependency call".into());
+                    }
+                    // MIR call operands are place reads or constants, so no
+                    // effect is hidden by not materializing the panic payload.
+                    // Every earlier call or write in the panic branch has
+                    // already been evaluated or rejected above.
+                    path.remove(&start);
+                    return Ok(self.diverging(self.instantiate(self.local_ty(destination.local))));
+                }
                 if self.fmt_tail {
                     let mut inputs = Vec::new();
                     for operand in args.iter() {
@@ -2435,7 +2583,27 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         shape: MirShape::FormattedText,
                     }
                 } else if target.is_none() {
-                    return Err("mir diverging dependency call".into());
+                    let raw_sig = self.tcx().fn_sig(id).instantiate(self.tcx(), nested_args);
+                    let sig = self
+                        .tcx()
+                        .instantiate_bound_regions_with_erased(raw_sig.skip_normalization());
+                    let panic_entry = [
+                        rustc_span::sym::panic_fmt,
+                        rustc_span::sym::panic_display,
+                        rustc_span::sym::panic_bounds_check,
+                        rustc_span::sym::panic_nounwind,
+                        rustc_span::sym::panic_cannot_unwind,
+                        rustc_span::sym::panic_misaligned_pointer_dereference,
+                        rustc_span::sym::panic_null_pointer_dereference,
+                        rustc_span::sym::panic_null_reference_constructed,
+                    ]
+                    .iter()
+                    .any(|sym| self.tcx().is_diagnostic_item(*sym, id));
+                    if !(panic_entry && sig.output().is_never()) {
+                        return Err("mir diverging dependency call".into());
+                    }
+                    path.remove(&start);
+                    return Ok(self.diverging(self.instantiate(self.local_ty(destination.local))));
                 } else if self.tcx().crate_name(id.krate).as_str() == "core"
                     && self.tcx().def_path_str(id).contains("fmt::rt::Argument")
                     && self.tcx().item_name(id).as_str() == "new_display"
