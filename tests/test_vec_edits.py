@@ -225,6 +225,54 @@ test "a larger length never grows the vector" {
 """)
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_split_off(self):
+        port, _ = self.translate("""
+pub struct CellData { pub bytes: Vec<u32> }
+pub struct Page { pub cells: Vec<CellData> }
+pub fn split<T>(v: &mut Vec<T>, n: usize) -> Vec<T> { Vec::split_off(v, n) }
+pub fn pages(seed: u32) -> u32 {
+    let mut pages = vec![Page { cells: vec![
+        CellData { bytes: vec![3] }, CellData { bytes: vec![4] },
+        CellData { bytes: vec![5] }, CellData { bytes: vec![6] }] }];
+    let mut order = 0u32;
+    let mut tail = pages[{ order += 2; 0 }].cells.split_off({
+        order *= 3;
+        (seed % 5) as usize
+    });
+    let mut score = order * 10 + pages[0].cells.len() as u32;
+    for p in &pages[0].cells { score = score * 10 + p.bytes[0]; }
+    score = score * 10 + tail.len() as u32;
+    for p in &tail { score = score * 10 + p.bytes[0]; }
+    tail.push(CellData { bytes: vec![9] });
+    score * 10 + tail.len() as u32
+}
+pub fn halves(n: u32) -> u32 {
+    let mut values = vec![n, 2, 3, 4, 5];
+    let mut rest = values.split_off(values.len() / 2);
+    let last = split(&mut rest, 1);
+    values[0].wrapping_add(rest[0] * 100 + last[0] * 10 + last[1])
+}
+""", "pages", "halves")
+        (port / "split.blood").write_text("""namespace baport
+test "move text without reversing the tail" {
+    let v: Vec<str> = ["a", "b", "c"]
+    let tail = split<str>(mut v, 1)
+    assert v.len() == 1 && v[0] == "a"
+    assert tail.len() == 2 && tail[0] == "b" && tail[1] == "c"
+    let empty = split<str>(mut v, 1)
+    assert empty.is_empty() && v.len() == 1
+}
+test "past the end" {
+    let v: Vec<str> = ["a"]
+    let ignored = split<str>(mut v, 2)
+}
+test "empty vector past the end" {
+    let v: Vec<str> = []
+    let ignored = split<str>(mut v, 1)
+}
+""")
+        self.check_bounds(port)
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
@@ -237,6 +285,7 @@ pub fn cell(v: &mut Vec<std::cell::Cell<u32>>) { v.remove(0); }
 pub fn append_views<'a>(dst: &mut Vec<&'a u32>, src: &mut Vec<&'a u32>) {
     dst.append(src);
 }
+pub fn split_views(v: &mut Vec<&u32>) { v.split_off(0); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
@@ -244,6 +293,7 @@ pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(
         self.assertIn("Guard", todos["drop_truncate"])
         self.assertIn("append requires owned data", todos["append_views"])
         self.assertIn("vector edit", todos["borrowed"])
+        self.assertIn("split_off of borrowed elements", todos["split_views"])
         self.assertIn("vector edit", todos["cell"])
         self.assertIn("VecDeque", todos["deque"])
 
