@@ -5923,7 +5923,20 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                     ));
                                     continue;
                                 }
-                                return Err("borrowed place alias".into());
+                                // An explicit borrow pins this field until the
+                                // last use, even on a mutable owner. Copying a
+                                // reference out of a field does not pin it.
+                                if !shared
+                                    || !matches!(
+                                        init.kind,
+                                        E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _)
+                                    )
+                                    || !matches!(place.kind, E::Field(..))
+                                    || !self.local_field_place(place)
+                                    || self.check.expr_ty(place).is_ref()
+                                {
+                                    return Err("borrowed place alias".into());
+                                }
                             }
                             lines.extend(checks);
                         }
