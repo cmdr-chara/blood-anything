@@ -4038,13 +4038,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     fn local_equality(
         &self,
         method: DefId,
-        mut operand: Ty<'tcx>,
+        mut left: Ty<'tcx>,
+        mut right: Ty<'tcx>,
         unequal: bool,
     ) -> Option<(Key<'tcx>, bool)> {
         let tcx = self.tcx;
         let env = ty::TypingEnv::post_analysis(tcx, self.id);
         loop {
-            let args = tcx.mk_args(&[operand.into(), operand.into()]);
+            let args = tcx.mk_args(&[left.into(), right.into()]);
             let instance = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
             let target = instance.def_id();
             if target.is_local() {
@@ -4063,13 +4064,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 return Some((self.call_key(target, types).ok()?, true));
             }
-            let ty::Ref(_, inner, hir::Mutability::Not) = *operand.kind() else {
+            let (ty::Ref(_, lhs, hir::Mutability::Not), ty::Ref(_, rhs, hir::Mutability::Not)) =
+                (*left.kind(), *right.kind())
+            else {
                 return None;
             };
             if target.krate != method.krate || tcx.impl_of_assoc(target).is_none() {
                 return None;
             }
-            operand = inner;
+            left = lhs;
+            right = rhs;
         }
     }
 
@@ -7263,8 +7267,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     let rhs = self.expr(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
+                // A local RHS permits Rust impls even for primitive receivers,
+                // e.g. Mul<Vector> for f64. Dispatch to the selected impl.
+                let right = self.check.expr_ty(y);
                 if let Some(id) = self.check.type_dependent_def_id(e.hir_id)
-                    && !left.peel_refs().is_primitive()
+                    && (!left.peel_refs().is_primitive() || right.peel_refs().is_adt())
                     && !both_textual
                     && !ordered
                 {
@@ -7289,9 +7296,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                     let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
                     if !target.is_local() {
-                        if equality
+                        if matches!(op.node.as_str(), "==" | "!=")
                             && let Some((key, negate)) =
-                                self.local_equality(id, left, op.node.as_str() == "!=")
+                                self.local_equality(id, left, right, op.node.as_str() == "!=")
                         {
                             let call = self.invoke(key, &[x, y], None)?;
                             return Ok(if negate { format!("!({call})") } else { call });
