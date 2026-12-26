@@ -42,6 +42,16 @@ pub fn header(a: Option<&[u8; 4]>) -> bool { a == Some(b"WAVE") }
 pub fn slice(a: Option<&[u8]>, b: Option<&[u8]>) -> bool { a == b }
 """
 
+MATRIX = """
+#[derive(Clone, Copy, PartialEq)]
+pub struct Matrix { pub m: [[f32; 2]; 2] }
+pub fn compare(x: f32) -> u32 {
+    let a = Matrix { m: [[1.0, 0.0], [x, 1.0]] };
+    let b = Matrix { m: [[1.0, -0.0], [0.0, 1.0]] };
+    (a == b) as u32 + 2 * (a != b) as u32 + 4 * (a == a) as u32
+}
+"""
+
 NEGATIVE = """
 #[derive(Clone, Copy)]
 pub struct Key(pub i32);
@@ -50,6 +60,9 @@ impl PartialEq for Key {
 }
 pub fn nested(a: Vec<(i32, Key)>, b: Vec<(i32, Key)>) -> bool { a == b }
 pub fn unknown<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool { a == b }
+#[derive(Clone, Copy, PartialEq)]
+pub struct Keys { pub data: [[Key; 2]; 2] }
+pub fn custom_array(a: Keys, b: Keys) -> bool { a == b }
 """
 
 BLOOD = """
@@ -101,9 +114,19 @@ class CompositeOps(unittest.TestCase):
     def test_builtin_equality(self):
         self.verify(BUILTINS, ["bytes", "chars", "opt", "multi", "opt_tuple"], BLOOD)
 
+    def test_matrix_equality(self):
+        self.verify(MATRIX, ["compare"], """
+test "derived matrix equality" {
+    assert compare(-0.0) == 5
+    assert compare(0.5) == 6
+    assert compare(f32.from_bits(2143289345)) == 2
+}
+""")
+
     def test_unsupported_equality(self):
         report = self.translate(NEGATIVE)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertIn("<Keys as std::cmp::PartialEq>::eq", todos["custom_array"])
         for name in ("nested", "unknown"):
             with self.subTest(name=name):
                 self.assertIn("overloaded binary operation", todos[name])
