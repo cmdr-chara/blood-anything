@@ -309,3 +309,48 @@ pub fn baseline(n: u32) -> u32 { n }
         for name in ["custom", "other", "effect", "nested"]:
             self.assertEqual(items[name]["todo"], "borrowed Option callback", name)
         self.assertIsNotNone(items["escaped"]["todo"])
+
+    def test_empty_slice_fallback(self):
+        source = self.root / "fallback.rs"
+        source.write_text("""
+fn tail<T: Copy>(a: &[T], start: usize) -> usize {
+    a.get(start..).unwrap_or(&[]).len()
+}
+pub fn rest(n: u32) -> u32 {
+    let a = [1u8, 3, 5];
+    tail(&a, (n & 7) as usize) as u32
+}
+pub fn ordered(n: u32) -> u32 {
+    let a = [42u32, 41, 43];
+    let mut count = 0;
+    let s = a.get({count += 1; (n & 7) as usize}..).unwrap_or(&[]);
+    count * 100 + if s.is_empty() { 5 } else { s[0] }
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["rest", "ordered"])
+        self.assertEqual(report["verified_samples"], 64)
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "generic empty slice fallback" {
+    let a: [u16; 3] = [1u16, 2u16, 3u16]
+    assert tail(a, 1) == 2
+    assert tail(a, 3) == 0
+    assert tail(a, 4) == 0
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_empty_slice_cannot_escape(self):
+        source = self.root / "escape.rs"
+        source.write_text("""
+fn escape(a: &[u32]) -> &[u32] { a.get(3..).unwrap_or(&[]) }
+fn store<'a>(a: &'a [u32], out: &mut &'a [u32]) { *out = a.get(3..).unwrap_or(&[]); }
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["blocked"], 2)
+        for name in ["escape", "store"]:
+            self.assertIsNotNone(items[name]["todo"], name)
