@@ -3120,6 +3120,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .into_iter()
             .map(|field| fields[field].clone())
             .collect();
+        // Argument::from_usize checks dynamic counts before formatting starts.
+        for (ctor, (_, value, _)) in ctors.iter().zip(&bound) {
+            if *ctor == FmtCtor::Usize {
+                lines.push(format!("assert {value} <= 65535u64"));
+            }
+        }
         for token in tokens {
             match token {
                 FmtToken::Lit(piece) => {
@@ -3211,7 +3217,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             // Rust prints binary/octal/hex of a signed integer as the digits
             // of its two's complement bit pattern, without any sign: exactly
             // the unsigned widening of the same-width bit cast.
-            if spec.is_some() {
+            if spec.is_some_and(|spec| !spec.zero_pad || spec.sign_plus) {
                 return Err("fmt radix spec".into());
             }
             let conv = match ty.kind() {
@@ -3231,9 +3237,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 _ => return Err("fmt radix type".into()),
             };
             self.program.types.fmt_radix_used.set(true);
-            lines.push(format!(
-                "baFmtRadix(mut {buf}, {conv}, {radix}u64, {upper})"
-            ));
+            if let Some(spec) = spec {
+                let width = self.fmt_width(spec, ctors, bound)?;
+                let digits = self.unique_local(format!("baFmtDigits{}", arg.hir_id.local_id.as_u32()));
+                lines.push(format!("let {digits} = \"\".clone()"));
+                lines.push(format!("baFmtRadix(mut {digits}, {conv}, {radix}u64, {upper})"));
+                // Radix digits are ASCII. Width is a minimum, even for negative
+                // integers whose full two's complement pattern must be printed.
+                lines.push(format!(
+                    "if {width} > {digits}.len() {{ std.text.push_pad_start(mut {buf}, {digits}, {width}, std.text.Char(48u32)) }} else {{ {buf}.push({digits}) }}"
+                ));
+            } else {
+                lines.push(format!("baFmtRadix(mut {buf}, {conv}, {radix}u64, {upper})"));
+            }
             return Ok(());
         }
         let debug = ctor == FmtCtor::Debug;
