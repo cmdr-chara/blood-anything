@@ -13,4 +13,8 @@ Both recordings were resampled to 48 kHz, mixed in stereo, peak limited and enco
 
 ## Design
 
-The closing artwork comes from the Blood Anything repository. The animation uses [Cinetic by Leonxlnx](https://github.com/Leonxlnx/cinetic/tree/3f7836b6b7b49f09c4b9768d8930b1ca8004164b) under the MIT license. [Instrument Sans](https://github.com/google/fonts/tree/main/ofl/instrumentsans) and [IBM Plex Mono](https://github.com/google/fonts/tree/main/ofl/ibmplexmono) are licensed under the SIL Open Font License 1.1.
+The film adapts the typography, red stamps, terminal and benchmark graphics of [Blood v2](https://blood-lang.org/?v=2). The opening and closing shots use a halftone version of the heart from the Blood Anything repository.
+
+[OpenMono](https://blood-lang.org/fonts/OpenMono-OFL.txt) and [Anton](https://blood-lang.org/fonts/anton-OFL.txt) are licensed under the SIL Open Font License 1.1. The film uses OpenMono Kinky for code and prose, Brand for stamps, Cond for headings and Anton for the wordmark. The editable project includes TrueType conversions of the site's web fonts and both licenses.
+
+The animation uses [Cinetic by Leonxlnx](https://github.com/Leonxlnx/cinetic/tree/3f7836b6b7b49f09c4b9768d8930b1ca8004164b) under the MIT license.

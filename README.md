@@ -7,7 +7,7 @@
     <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/translate-mobile.png">
     <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/translate.png">
     <source media="(max-width: 640px)" srcset="docs/assets/translate-mobile.gif">
-    <img src="docs/assets/translate.gif" width="100%" alt="Watch the 30-second demo of Rust and generated Blood returning the same results for square.">
+    <img src="docs/assets/translate.gif" width="100%" alt="Watch the 30-second demo. Rust and Blood agree on square(-7). Changing multiplication to addition in Blood makes square(1) return 2 instead of 1.">
   </picture>
 </a>
 
