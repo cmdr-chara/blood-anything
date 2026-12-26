@@ -568,6 +568,31 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             ));
         }
         if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && let Some(width) = self.lower.scalar_width(*inner)
+        {
+            let mir::ConstValue::Scalar(scalar) = value else {
+                return Err(format!("mir indirect scalar reference {ty}"));
+            };
+            let (provenance, offset) = scalar
+                .to_pointer(&self.tcx())
+                .into_pointer_or_addr()
+                .map_err(|_| format!("mir scalar reference pointer {ty}"))?
+                .prov_and_relative_offset();
+            let GlobalAlloc::Memory(memory) = self.tcx().global_alloc(provenance.alloc_id()) else {
+                return Err(format!("mir scalar reference allocation {ty}"));
+            };
+            let width = (width / 8) as usize;
+            let start = offset.bytes_usize();
+            let bytes = memory
+                .inner()
+                .inspect_with_uninit_and_ptr_outside_interpreter(start..start + width);
+            let mut value = self.scalar_const_value(*inner, self.lower.decode(bytes))?;
+            // Shared references are erased to their pointee representation;
+            // reading the immutable constant therefore is the reference value.
+            value.ty = ty;
+            return Ok(value);
+        }
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
             && let ty::Array(element, count) = inner.kind()
             && *element == self.tcx().types.u8
             && let Some(len) = count.try_to_target_usize(self.tcx())
@@ -1921,6 +1946,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         })
                     }
                     mir::CastKind::PtrToPtr | mir::CastKind::Transmute
+                        if matches!(operand.ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
+                            && matches!(target.kind(), ty::Ref(_, inner, hir::Mutability::Not)
+                                if matches!(inner.kind(), ty::Slice(element) if *element == self.tcx().types.u8)) =>
+                    {
+                        // `str` and `[u8]` have different erasures, but a shared
+                        // str-to-bytes view is exactly the immutable UTF-8 byte
+                        // sequence. Blood's checked conversion preserves those
+                        // bytes without exposing pointer bits.
+                        Ok(self.value(
+                            format!("{{ let x: [u8] = {}; x }}", operand.text),
+                            target,
+                        ))
+                    }
+                    mir::CastKind::PtrToPtr | mir::CastKind::Transmute
                         if crate::types::nonzero_primitive(self.tcx(), operand.ty)
                             == Some(target) =>
                     {
@@ -2161,39 +2200,62 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Ok(None);
         }
         let receiver = self.normalize_ty(inputs[0].ty.peel_refs());
-        let ty::Slice(element) = receiver.kind() else {
-            return Ok(None);
+        let element = match receiver.kind() {
+            ty::Slice(element) => Some(*element),
+            // Blood str slicing implements the same byte-range and UTF-8
+            // boundary checks as Rust str indexing.
+            _ if receiver.is_str() => None,
+            _ => return Ok(None),
         };
         let index_ty = self.normalize_ty(inputs[1].ty.peel_refs());
         let ty::Adt(def, index_args) = index_ty.kind() else {
             return Ok(None);
         };
         let variant = def.non_enum_variant();
-        let is_range = variant.fields.len() == 2
-            && variant
+        let field_ty = |index: usize| {
+            variant
                 .fields
-                .get(rustc_abi::FieldIdx::from_usize(0))
-                .is_some_and(|field| field.name.as_str() == "start")
-            && variant
-                .fields
-                .get(rustc_abi::FieldIdx::from_usize(1))
-                .is_some_and(|field| field.name.as_str() == "end")
-            && self.tcx().is_lang_item(def.did(), LangItem::Range)
-            && variant.fields.iter().all(|field| {
-                self.instantiate_ty(field.ty(self.tcx(), index_args).skip_norm_wip()) == self.tcx().types.usize
-            });
-        if !is_range {
+                .get(rustc_abi::FieldIdx::from_usize(index))
+                .map(|field| self.instantiate_ty(field.ty(self.tcx(), index_args).skip_norm_wip()))
+        };
+        let usize = self.tcx().types.usize;
+        let range_kind = if self.tcx().is_lang_item(def.did(), LangItem::Range)
+            && variant.fields.len() == 2
+            && field_ty(0) == Some(usize)
+            && field_ty(1) == Some(usize)
+        {
+            Some("range")
+        } else if self.tcx().is_lang_item(def.did(), LangItem::RangeTo)
+            && variant.fields.len() == 1
+            && field_ty(0) == Some(usize)
+        {
+            Some("to")
+        } else if self.tcx().is_lang_item(def.did(), LangItem::RangeFrom)
+            && variant.fields.len() == 1
+            && field_ty(0) == Some(usize)
+        {
+            Some("from")
+        } else {
+            None
+        };
+        let Some(range_kind) = range_kind else {
             return Ok(None);
-        }
+        };
         let _ = element;
         let _ = index_ty;
         let slice = format!("baMirSlice{seed}");
         let bounds = format!("baMirRange{seed}");
+        let (lower, upper) = match range_kind {
+            "range" => (format!("{bounds}.0"), format!("{bounds}.1")),
+            "to" => ("0u64".into(), format!("{bounds}.end")),
+            "from" => (format!("{bounds}.start"), format!("{slice}.len()")),
+            _ => unreachable!(),
+        };
         let text = format!(
             "{{ let {slice} = {}
 let {bounds} = {}
-assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
-{slice}[{bounds}.0..{bounds}.1] }}",
+assert {lower} <= {upper} && {upper} <= {slice}.len()
+{slice}[{lower}..{upper}] }}",
             inputs[0].text, inputs[1].text
         );
         Ok(Some(MirValue {
@@ -4885,7 +4947,9 @@ else "
             return false;
         };
         match method {
-            "next" | "size_hint" | "count" => self.tcx().is_lang_item(owner, LangItem::Iterator),
+            "next" | "size_hint" | "count" | "position" => {
+                self.tcx().is_lang_item(owner, LangItem::Iterator)
+            }
             "next_back" => {
                 self.tcx().crate_name(owner.krate).as_str() == "core"
                     && self.tcx().item_name(owner).as_str() == "DoubleEndedIterator"
@@ -5157,6 +5221,83 @@ if {old} < ({place}).1 {{
                 ty: dest_ty,
                 shape: MirShape::Plain,
             });
+        }
+        if crate_is_std
+            && method_name == "position"
+            && inputs.len() == 2
+            && self.standard_iterator_terminal(id, method_name)
+        {
+            let receiver_ty = inputs[0].ty.peel_refs();
+            if let Some(element) = self.lower.program.types.slice_iter_element(receiver_ty)
+                && let MirShape::Closure(closure_id, closure_args, captures) = inputs[1].shape.clone()
+            {
+                if !matches!(inputs[0].ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                    return Err("machine immutable slice iterator position".into());
+                }
+                let Some(item_def) = self.tcx().get_diagnostic_item(rustc_span::sym::IteratorItem) else {
+                    return Err("machine slice iterator position item".into());
+                };
+                let Some(item_ty) = crate::program::implemented_type(self.tcx(), receiver_ty, item_def) else {
+                    return Err("machine slice iterator position item type".into());
+                };
+                let ty::Adt(_, option_args) = dest_ty.kind() else {
+                    return Err("machine slice iterator position output".into());
+                };
+                if !dest_ty
+                    .ty_adt_def()
+                    .is_some_and(|def| self.tcx().is_lang_item(def.did(), LangItem::Option))
+                    || option_args.type_at(0) != self.tcx().types.usize
+                {
+                    return Err("machine slice iterator position output type".into());
+                }
+                let base = inputs[0].text.clone();
+                let start = format!("({base}).1.0");
+                let end = format!("({base}).1.1");
+                let item_name = format!("baMaPositionItem{}", self.depth);
+                let accepted = format!("baMaPositionAccepted{}", self.depth);
+                let index = format!("baMaPositionIndex{}", self.depth);
+                let output = format!("baMaPositionOutput{}", self.depth);
+                let read = format!("({base}).0[{start}]");
+                let read = if self.lower.program.types.is_copy(element) {
+                    read
+                } else {
+                    format!("({read}).clone()")
+                };
+                let item = MirValue {
+                    text: item_name.clone(),
+                    ty: item_ty,
+                    shape: MirShape::Plain,
+                };
+                let applied =
+                    self.eval_closure_call(closure_id, closure_args, captures, vec![item])?;
+                let rendered_item = self.machine_local_type(item_ty)?;
+                let rendered_output = self.lower.ty(dest_ty)?;
+                // This is the exact slice::Iter override in the pinned core
+                // library: next advances before the predicate runs, the result
+                // is the zero-based number of items consumed in this call, and
+                // failure to find leaves the receiver exhausted.
+                let text = format!(
+                    "{{ let {index}: u64 = 0u64
+let {output}: {rendered_output} = {rendered_output}.None
+loop {{
+    if {start} >= {end} {{ break }}
+    let {item_name}: {rendered_item} = {read}
+    {start} += 1
+    let {accepted}: bool = {applied}
+    if {accepted} {{
+        {output} = {rendered_output}.Some({index})
+        break
+    }}
+    {index} += 1
+}}
+{output} }}"
+                );
+                return Ok(MirValue {
+                    text,
+                    ty: dest_ty,
+                    shape: MirShape::Plain,
+                });
+            }
         }
         if crate_is_std && inputs.len() == 1 {
             if self
@@ -5719,6 +5860,13 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             let mut declarations = Vec::new();
             for (index, input) in inputs.into_iter().enumerate().skip(1) {
                 let local = mir::Local::from_usize(index + 1);
+                if let MirShape::Closure(id, closure_args, captures) = input.shape {
+                    nested
+                        .closures
+                        .borrow_mut()
+                        .insert(local, (id, closure_args, captures));
+                    continue;
+                }
                 let name = format!("baMa{}x{}", nested.depth, local.as_usize());
                 let rendered = nested.machine_local_type(input.ty)?;
                 let input_text = nested.machine_duplicated_text(&input)?;
