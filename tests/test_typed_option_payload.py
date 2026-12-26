@@ -406,3 +406,86 @@ pub fn baseline(n: u32) -> u32 { n }
         report, items = self.translate(source, self.root / "port")
         for name in ["cell", "guard", "shared", "atomic"]:
             self.assertIsNotNone(items[name]["todo"], name)
+
+    def test_split_first_shared_slice(self):
+        source = self.root / "parts.rs"
+        source.write_text("""
+use std::io;
+fn read(data: &[u8], failures: &mut u32) -> io::Result<u32> {
+    let (&b, rest) = data.split_first().ok_or_else(|| {
+        *failures += 1;
+        io::Error::other("short")
+    })?;
+    Ok(b as u32 + rest.len() as u32 * 100)
+}
+fn first<T: Copy>(data: &[T], default: T) -> T {
+    match data.split_first() { Some((v, _)) => *v, None => default }
+}
+pub fn parse(n: u32) -> u32 {
+    let bytes = [11u8, 21, 31];
+    let mut failures = 0u32;
+    let result = read(&bytes[(n & 3) as usize..], &mut failures);
+    let output = match result { Ok(v) => v, Err(_) => 900 };
+    output + failures * 1000
+}
+pub fn ordered(n: u32) -> u32 {
+    let a = [4u32, 5, 70000];
+    let mut calls = 0u32;
+    let pair = ({ calls += 1; &a[(n & 3) as usize..] }).split_first();
+    let v = match pair {
+        Some((head, rest)) => *head + first(rest, 92),
+        None => 700,
+    };
+    calls * 100000 + v + a[0]
+}
+pub fn single(n: u32) -> u32 {
+    let a = [n, 2, 3];
+    let count = a.split_first().is_some() as u32;
+    count + a[1]
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["parse", "ordered", "single"])
+        self.assertEqual(report["verified_samples"], 96)
+        for file in ["port.blood", "module.blood"]:
+            self.assertNotIn("assert false", (port / file).read_text())
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "first and empty tail" {
+    let a: [u16; 2] = [722u16, 1u16]
+    assert first(a, 42u16) == 722
+    assert first(a[1..], 42u16) == 1
+    assert first(a[2..], 42u16) == 42
+    assert parse(2) == 31
+    assert parse(3) == 1900
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_split_first_rejects_escaping_and_observable_borrows(self):
+        source = self.root / "parts_reject.rs"
+        source.write_text("""
+use std::cell::Cell;
+struct Guard(u32);
+impl Drop for Guard { fn drop(&mut self) { println!("dropped"); } }
+fn cells(a: &[Cell<u32>]) -> bool { a.split_first().is_some() }
+fn drops(a: &[Guard]) -> bool { a.split_first().is_some() }
+fn escape(a: &[u8]) -> Option<(&u8, &[u8])> { a.split_first() }
+fn cursor(data: &mut &[u8]) -> Option<u8> {
+    let (&b, rest) = data.split_first()?;
+    *data = rest;
+    Some(b)
+}
+fn mutate(a: &mut [u8]) -> bool { a.split_first_mut().is_some() }
+fn identity(a: &[u8]) -> bool {
+    match a.split_first() { Some((v, _)) => std::ptr::eq(v, &a[0]), None => false }
+}
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        _, items = self.translate(source, self.root / "port")
+        for name in ["escape", "cursor"]:
+            self.assertEqual(items[name]["todo"], "escaping split_first view")
+        for name in ["cells", "drops", "mutate", "identity"]:
+            self.assertIsNotNone(items[name]["todo"], name)
