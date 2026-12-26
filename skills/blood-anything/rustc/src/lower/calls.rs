@@ -8927,6 +8927,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("array map result".into());
         };
         let len = crate::types::array_len(self.tcx, len).ok_or("array map length")?;
+        if matches!(self.check.expr_ty(callback).kind(), ty::FnDef(..))
+            && !matches!(callback.kind, E::Path(_))
+        {
+            // Even an empty array evaluates the callback expression.
+            return Err("effectful array callback".into());
+        }
         if len > 16 || !self.plain_copy_data(element) || self.program.types.borrowed(output) {
             return Err("array map element".into());
         }
@@ -8942,7 +8948,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             let item = self.unique_local(format!("baItem{suffix}_{i}"));
             let result = self.unique_local(format!("baMapped{suffix}_{i}"));
             let mut body = vec![format!("let {item}: {mapped} = {source}[{i}]")];
-            let value = self.closure(callback, &[item.as_str()], &mut body)?;
+            let value = self.iterator_callback(callback, &[item.as_str()], &mut body)?;
             body.push(value);
             lines.push(format!(
                 "let {result}: {} = {}",

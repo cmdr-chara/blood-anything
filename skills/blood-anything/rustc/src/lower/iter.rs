@@ -122,7 +122,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn iterator_callback(
+    pub(super) fn iterator_callback(
         &mut self,
         expr: &'tcx Expr<'tcx>,
         names: &[&str],
@@ -145,13 +145,49 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("({item}).{test}()"));
         }
         let tcx = self.tcx;
+        let name = tcx.item_name(id);
+        if let [left, right] = names
+            && matches!(name.as_str(), "min" | "max")
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_diagnostic_item(sym::Ord, tr))
+        {
+            // Only the concrete primitive implementation has this ordering.
+            let ty = args.skip_binder().type_at(0);
+            if ty.is_integral() && !wide_int(ty) {
+                let op = if name.as_str() == "min" { "<" } else { ">" };
+                return Ok(format!(
+                    "if {left} {op} {right} {{ {left} }} else {{ {right} }}"
+                ));
+            }
+        }
+        if matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
+            && tcx.trait_of_assoc(id).is_none()
+            && let Some(imp) = tcx.impl_of_assoc(id)
+            && matches!(
+                tcx.type_of(imp).skip_binder().kind(),
+                ty::Float(ty::FloatTy::F32 | ty::FloatTy::F64)
+            )
+        {
+            match (name.as_str(), names) {
+                ("floor" | "to_bits", [item]) => return Ok(format!("({item}).{name}()")),
+                // Keep the numeric operand on NaN and select the right
+                // operand on ties, including opposite signed zeroes.
+                ("min" | "max", [a, b]) => {
+                    let op = if name.as_str() == "min" { "<" } else { ">" };
+                    return Ok(format!(
+                        "if {b} != {b} || {a} {op} {b} {{ {a} }} else {{ {b} }}"
+                    ));
+                }
+                _ => {}
+            }
+        }
         if let [item] = names
             && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc")
             && tcx.trait_of_assoc(id).is_none()
             && let Some(imp) = tcx.impl_of_assoc(id)
         {
             let owner = tcx.type_of(imp).skip_binder();
-            let name = tcx.item_name(id);
             if matches!(name.as_str(), "len" | "is_empty")
                 && (owner.is_slice()
                     || owner.ty_adt_def().is_some_and(|def| {

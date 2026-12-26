@@ -61,6 +61,64 @@ pub fn numeric(n: u32) -> u32 {
         self.assertCountEqual(report["verified_symbols"], ["blank", "ascii", "numeric"])
         self.assertEqual(report["verified_samples"], 120)
 
+    def test_numeric_functions(self):
+        report = self.translate(r"""
+pub fn levels(n: i32, limit: u32) -> i32 {
+    let xs = [n, -7, 12];
+    let mut calls = 0;
+    let lo = xs.iter().take((limit % 4) as usize).map(|&v| v)
+        .fold({ calls += 1; 100 }, i32::min);
+    let hi = xs.into_iter().take((limit % 4) as usize).fold(-100, i32::max);
+    lo ^ hi ^ calls
+}
+pub fn span(a: f32, b: f32) -> u32 {
+    let xs = [a, b];
+    let lo = xs.iter().map(|&v| v).fold(f32::INFINITY, f32::min);
+    let hi = xs.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    lo.to_bits().wrapping_mul(37) ^ hi.to_bits()
+}
+pub fn floor(a: f32) -> u32 {
+    let mut calls = 0;
+    let points = { calls += 1; [a, -0.0, -1.5] }.map(f32::floor).map(f32::to_bits);
+    calls ^ points[0] ^ points[1] ^ points[2]
+}
+pub fn wide(x: f64) -> u64 {
+    let xs = [x, -1.5, 1.0];
+    xs.into_iter().map(f64::floor).fold(f64::NEG_INFINITY, f64::max).to_bits()
+}
+pub fn edge(n: u32) -> u32 {
+    let a = if n % 2 == 0 { -0.0f32 } else { 0.0f32 };
+    let b = if n % 3 == 0 { f32::NAN } else { -a };
+    let lo = [b].into_iter().fold(a, f32::min);
+    let hi = [a].into_iter().fold(b, f32::max);
+    if n % 5 == 0 { lo.to_bits() } else { hi.to_bits() }
+}
+""", "--verify", "--edges", "--count", "80")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 400)
+
+    def test_reject_numeric_lookalikes(self):
+        report = self.translate(r"""
+#[derive(PartialEq, Eq, PartialOrd)]
+struct Other(u32);
+impl Ord for Other {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering { self.0.cmp(&other.0) }
+    fn max(self, _: Self) -> Self { self }
+}
+pub fn custom(n: u32) -> u32 {
+    [Other(n)].into_iter().fold(Other(7), Other::max).0
+}
+pub fn effects(n: f32) -> u32 {
+    let mut count = 0;
+    let xs: [f32; 0] = [];
+    let _values = xs.map({ count += 1; f32::floor });
+    count
+}
+""")
+        items = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(items["custom"]["todo"], "iterator callback is not a closure")
+        self.assertEqual(items["effects"]["todo"], "effectful array callback")
+
     def test_lengths_and_emptiness(self):
         report = self.translate(r"""
 pub fn code_units(n: u32) -> u32 {
