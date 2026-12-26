@@ -5938,6 +5938,11 @@ fn regexset_patterns() {
             for (index, pattern) in actual.iter().enumerate() {
                 println!("    assert {prefix}(set)[{index}] == {pattern:?}");
             }
+            let debug_prefix = concat!("regexset__", $kind, "__RegexSet_fmt_debug");
+            println!(
+                "    assert {debug_prefix}(set) == {:?}",
+                format!("{:?}", set)
+            );
             println!("}}");
         }};
     }
