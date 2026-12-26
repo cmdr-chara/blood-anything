@@ -224,6 +224,11 @@ class ReborrowWitnessTest(unittest.TestCase):
         data = json.load(open(os.path.join(out, "translation.json")))
         names = {f["name"] for f in data["functions"] if not f.get("todo")}
         self.assertIn("Decoder_R__read_header", names)
+        self.assertIn("fill_array", names)
+        self.assertIn("fill_slice", names)
+        port = Path(out, "port.blood").read_text()
+        for name in ("fill_custom", "fill_prefix"):
+            self.assertRegex(port, rf"// TODO {name} .*trait operation receiver")
         test = """namespace baport
 
 pub struct Feed { bytes: [u8; 4], pos: u64 }
@@ -242,6 +247,17 @@ impl BaTrait_std_io_Read for Feed {
         std.Result<(), BaIoError>.Ok(())
     }
 }
+test "full slices write into the original array and caller slice" {
+    let f = Feed { bytes: [7, 8, 9, 10], pos: 0 }
+    let a = try fill_array<Feed>(mut f)
+    assert match a { .Ok(v) => v == 8, .Err(_) => false }
+    let buf: [u8; 2] = [0, 0]
+    let b = try fill_slice<Feed>(mut f, mut buf)
+    assert match b { .Ok(_) => true, .Err(_) => false }
+    assert buf[0] == 9 && buf[1] == 10 && f.pos == 4
+    let c = try fill_array<Feed>(mut f)
+    assert match c { .Ok(_) => false, .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof }
+}
 test "reborrow read_exact fills place and short read fails" {
     let d = Decoder { reader: Feed { bytes: [7, 8, 9, 10], pos: 0 } }
     let rv = (try Decoder_R__read_header<Feed>(mut d))
@@ -256,14 +272,32 @@ test "reborrow read_exact fills place and short read fails" {
         pkg = os.path.join(out, "package.blood")
         if not os.path.exists(pkg):
             open(pkg, "w").write("package\n")
-        r = subprocess.run(["blood", "test"], cwd=out, capture_output=True)
+        r = subprocess.run(
+            ["blood", "test", "--db", os.path.join(root, "db")],
+            cwd=out, capture_output=True,
+        )
         output = r.stdout + r.stderr
-        self.assertIn(b"passed=1", output, output[-400:])
+        self.assertIn(b"passed=2", output, output[-400:])
         self.assertIn(b"failed=0", output, output[-400:])
         self.assertIn(b"refused=0", output, output[-400:])
 
 
 RECV_RUST = '''use std::io::{self, Read};
+pub fn fill_array<R: Read>(r: &mut R) -> io::Result<u8> {
+    let mut buf = [0u8; 2];
+    r.read_exact(&mut buf[..])?;
+    Ok(buf[1])
+}
+pub fn fill_slice<R: Read>(r: &mut R, buf: &mut [u8]) -> io::Result<()> {
+    r.read_exact(&mut buf[..])
+}
+pub fn fill_custom<R: Read, B>(r: &mut R, buf: &mut B) -> io::Result<()>
+where B: std::ops::IndexMut<std::ops::RangeFull, Output = [u8]> {
+    r.read_exact(&mut buf[..])
+}
+pub fn fill_prefix<R: Read>(r: &mut R, buf: &mut [u8], n: usize) -> io::Result<()> {
+    r.read_exact(&mut buf[..n])
+}
 pub struct Decoder<R: Read> { reader: R }
 impl<R: Read> Decoder<R> {
     pub fn read_header(&mut self) -> io::Result<u32> {

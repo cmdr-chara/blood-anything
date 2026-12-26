@@ -1333,7 +1333,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 peeled = inner;
             }
-            let place = matches!(peeled.kind, E::Path(_) | E::Field(..));
+            let place = match peeled.kind {
+                E::Path(_) | E::Field(..) => true,
+                // A full slice of a local array or slice lowers directly to
+                // a writable view. Custom indexing and computed bounds may
+                // instead produce a temporary.
+                E::Index(base, range, _) if self.range_full(range) => {
+                    matches!(base.kind, E::Path(hir::QPath::Resolved(_, path)) if matches!(path.res, Res::Local(_)))
+                        && matches!(
+                            self.check.expr_ty(base).peel_refs().kind(),
+                            ty::Array(..) | ty::Slice(_)
+                        )
+                        && matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_slice())
+                }
+                _ => false,
+            };
             let mut value = lowered[index].clone().unwrap();
             let self_input = implementor_is_contextual_self
                 && implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
