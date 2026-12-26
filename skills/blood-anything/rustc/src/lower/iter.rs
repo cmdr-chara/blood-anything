@@ -4993,6 +4993,72 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         }
         if let E::MethodCall(zip, left, [right], _) = source.kind
             && zip.ident.name.as_str() == "zip"
+            && [source, left].iter().all(|x| {
+                self.check
+                    .type_dependent_def_id(x.hir_id)
+                    .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
+            })
+            && let PatKind::Tuple([first, second], dots) = field.pat.kind
+            && dots.as_opt_usize().is_none()
+        {
+            // Exactly one side may be a mutable slice iterator. Whether it is
+            // written as iter_mut() or as the mutable slice itself, Rust has
+            // already proven its elements disjoint; lower them as direct
+            // places instead of materializing the iterator.
+            let mutable_place = |expr: &'tcx Expr<'tcx>| {
+                if let E::MethodCall(iter, place, [], _) = expr.kind
+                    && iter.ident.name.as_str() == "iter_mut"
+                    && self
+                        .check
+                        .type_dependent_def_id(expr.hir_id)
+                        .is_some_and(|id| self.tcx.crate_name(id.krate).as_str() == "core")
+                {
+                    return Some(place);
+                }
+                if let ty::Ref(_, inner, hir::Mutability::Mut) = self.check.expr_ty(expr).kind()
+                    && matches!(inner.kind(), ty::Array(..) | ty::Slice(..))
+                {
+                    return Some(expr);
+                }
+                None
+            };
+            let left_mutable = mutable_place(left);
+            let right_mutable = mutable_place(right);
+            if left_mutable.is_some() != right_mutable.is_some() {
+                let mutable_left = left_mutable.is_some();
+                let place_expr = left_mutable.or(right_mutable).unwrap();
+                let mutable_pat = if mutable_left { first } else { second };
+                let other_pat = if mutable_left { second } else { first };
+                let other = if mutable_left { right } else { left };
+                if let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = mutable_pat.kind
+                    && matches!(
+                        self.check.instantiate(self.check.node_type(mutable_pat.hir_id)).kind(),
+                        ty::Ref(_, _, hir::Mutability::Mut)
+                    )
+                {
+                    let mut place_setup = Vec::new();
+                    if let Some(place) = self.exclusive_place(place_expr, &mut place_setup)?
+                        && place_setup.is_empty()
+                    {
+                        let (other_source, indexable) =
+                            self.pipeline(other, true, &mut setup, &mut steps, &mut item)?;
+                        self.seal_positions(&other_source, &mut steps);
+                        if !indexable || !steps.is_empty() {
+                            return Err("zip iterable".into());
+                        }
+                        self.bindings.insert(key, format!("{place}[{binder}]"));
+                        self.bind_pattern(other_pat, &format!("{other_source}[{binder}]"), &mut steps)?;
+                        steps.push(self.expr(some.body)?);
+                        let len = self.unique_local(format!("baZipLen{}", source.hir_id.local_id.as_u32()));
+                        setup.push(format!("let {len} = if {place}.len() < {other_source}.len() {{ {place}.len() }} else {{ {other_source}.len() }}"));
+                        setup.push(format!("for {binder} in 0..{len} {}", block(&steps)));
+                        return Ok(block(&setup));
+                    }
+                }
+            }
+        }
+        if let E::MethodCall(zip, left, [right], _) = source.kind
+            && zip.ident.name.as_str() == "zip"
             && let E::MethodCall(iter, place, [], _) = left.kind
             && iter.ident.name.as_str() == "iter_mut"
             && [source, left].iter().all(|x| {
