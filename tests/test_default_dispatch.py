@@ -76,6 +76,21 @@ where T::Raw: Convert<T::Word>, T::Word: Into<u32> {
 """
 
 
+TEXT = """
+pub struct Message(pub String);
+pub fn make(x: impl Into<String>) -> Message { Message(x.into()) }
+pub fn forward<T: Into<String>>(x: T) -> Message { make(x) }
+pub fn borrowed(x: &str) -> Message { forward(x) }
+pub fn owned(x: String) -> Message { make(x) }
+pub fn repeated(x: &str) -> u64 {
+    let a = make(x);
+    let b = make(x);
+    (a.0.len() + b.0.len() + x.len()) as u64
+}
+pub fn formatted(x: u32) -> Message { make(format!("error {}", x)) }
+"""
+
+
 @unittest.skipUnless(
     shutil.which("blood") and shutil.which("rustup")
     and TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True),
@@ -182,3 +197,57 @@ test "private dispatch {bits}" {{
                 code = self.translate(root, source)
                 self.assertNotIn("fn classify<", code)
                 self.assertNotIn("baDispatch_classify", code)
+
+    def test_string_witness(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = self.translate(root, TEXT)
+            self.assertEqual(code.count("impl BaTrait_std_convert_Into<str> for str"), 1)
+            (root / "oracle.rs").write_text(TEXT + """
+fn main() {
+    for text in ["", "error", "Città 中"] {
+        println!("{}", make(text).0);
+        println!("{}", borrowed(text).0);
+        println!("{}", owned(text.to_owned()).0);
+        println!("{}", repeated(text));
+        println!("{}", formatted(repeated(text) as u32).0);
+    }
+}
+""")
+            self.command("rustc", "+" + TOOLCHAIN, "oracle.rs", cwd=root)
+            expected = self.command(root / "oracle", cwd=root).splitlines()
+            checks = "namespace baport\n"
+            for i, text in enumerate(["", "error", "Città 中"]):
+                direct, borrowed, owned, length, formatted = expected[5*i:5*i+5]
+                checks += f"""
+test "text {i}" {{
+    assert make<str>(move "{text}".clone()).field0 == "{direct}"
+    assert forward<str>(move "{text}".clone()).field0 == "{borrowed}"
+    assert borrowed("{text}").field0 == "{borrowed}"
+    assert owned(move "{text}".clone()).field0 == "{owned}"
+    assert repeated("{text}") == {length}u64
+    assert formatted({length}u32).field0 == "{formatted}"
+}}
+"""
+            (root / "port/text_test.blood").write_text(checks)
+            self.assertIn("passed=3", self.command("blood", "test", cwd=root / "port"))
+
+    def test_distinct_into_targets(self):
+        source = """
+pub struct Target(pub u32);
+impl From<&str> for Target {
+    fn from(x: &str) -> Self { Self(x.len() as u32) }
+}
+pub fn other<T: Into<Target>>(x: T) -> Target { x.into() }
+pub fn alternative(x: &str) -> Target { other(x) }
+pub fn dual<T: Into<String> + Into<Target>>(x: T) -> Target { x.into() }
+pub fn both(x: &str) -> Target { dual(x) }
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = self.translate(root, source)
+            self.assertNotIn("impl BaTrait_std_convert_Into<str> for str", code)
+            report = json.loads((root / "port/translation.json").read_text())
+            reasons = {item["name"]: item["todo"] for item in report["functions"]}
+            for name in ("alternative", "both"):
+                self.assertEqual(reasons[name], "standard trait witness")

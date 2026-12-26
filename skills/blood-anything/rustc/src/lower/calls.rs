@@ -679,6 +679,35 @@ impl<'tcx> Lower<'_, 'tcx> {
         false
     }
 
+    fn into_string_bound(&self, target: DefId, owner: DefId, index: u32) -> bool {
+        let tcx = self.tcx;
+        let mut found = false;
+        for clause in tcx.param_env(target).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else {
+                continue;
+            };
+            let bound = bound.skip_binder();
+            if bound.def_id() != owner
+                || !matches!(bound.self_ty().kind(), ty::Param(param) if param.index == index)
+            {
+                continue;
+            }
+            if !bound
+                .trait_ref
+                .args
+                .type_at(1)
+                .ty_adt_def()
+                .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+            {
+                return false;
+            }
+            found = true;
+        }
+        // The alternative trait shape requires a distinct operation for
+        // each destination. Identity alone cannot implement those methods.
+        found && crate::types::encodes_trait_type_parameters(tcx, owner)
+    }
+
     fn caller_param_has_trait(&self, index: u32, tr: DefId) -> bool {
         self.tcx.param_env(self.id).caller_bounds().any(|clause| {
             let Some(bound) = clause.as_trait_clause() else {
@@ -1164,9 +1193,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
         }
-        // Only impls translated from this crate become Blood impls. A standard
-        // trait on a standard type has no witness to pass, nor has a derived
-        // Clone, whose body is never a translated function.
+        // External trait bounds need a witness for the concrete argument.
+        let mut borrowed_text = Vec::new();
         if key.args.is_none()
             && let Some(instantiation) = instantiation
         {
@@ -1183,6 +1211,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .ty_adt_def()
                     .is_some_and(|def| def.did().is_local());
                 if !owner.is_local() && (!local || self.tcx.is_lang_item(owner, LangItem::Clone)) {
+                    // Both String and &str map to Blood str. Only accept the
+                    // exact standard target: a different Into destination may
+                    // select a user conversion even on the same source type.
+                    if self.tcx.is_diagnostic_item(sym::Into, owner)
+                        && self.into_string_bound(key.id, owner, index)
+                    {
+                        if matches!(actual.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
+                        {
+                            // Clone only direct &str substitutions. Moving an
+                            // enclosing value can invalidate other shared data.
+                            if declared.iter().any(|input| {
+                                !matches!(input.kind(), ty::Param(_))
+                                    && input.walk().filter_map(|part| part.as_type()).any(|ty| {
+                                        matches!(ty.kind(), ty::Param(p) if p.index == index)
+                                    })
+                            }) {
+                                return Err("standard trait witness".into());
+                            }
+                            borrowed_text.push(index);
+                        } else if !actual
+                            .ty_adt_def()
+                            .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String))
+                        {
+                            return Err("standard trait witness".into());
+                        }
+                        self.program.into_string.set(true);
+                        continue;
+                    }
                     // Vec<T>, [T; N] and [T] implement Deref with the exact
                     // standard semantics, so the impl can be synthesized for
                     // the concrete type instead of rejecting the body.
@@ -1342,6 +1398,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             if function.effects.mutable.contains(&index) {
                 value = format!("mut {value}");
+            } else if function.owned.contains(&index)
+                && matches!(declared.get(index).map(|ty| ty.kind()), Some(ty::Param(param))
+                    if borrowed_text.contains(&param.index))
+            {
+                // A Rust shared reference stays usable after Into consumes it.
+                value = format!("move ({value}).clone()");
             } else if function.owned.contains(&index)
                 && !matches!(arg.kind, E::Index(..))
                 && !matches!(arg.kind, E::Closure(_))

@@ -2559,6 +2559,7 @@ pub struct Program<'tcx> {
     pub types: Types<'tcx>,
     pub functions: HashMap<Key<'tcx>, Function<'tcx>>,
     pub global_names: HashSet<String>,
+    pub into_string: std::cell::Cell<bool>,
     // Concrete standard implementors (Vec/array/slice) that need a synthesized
     // Deref impl because a generic body is instantiated on them:
     // (trait, implementor, target, body).
@@ -3583,6 +3584,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     let mut program = Program {
         types,
         functions,
+        into_string: std::cell::Cell::new(false),
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         global_names: used,
@@ -4501,6 +4503,16 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             && let Some(implementation) = fuse_clone_implementation(&operations)
         {
             definitions.push(implementation);
+        }
+        if tcx.is_diagnostic_item(rustc_span::sym::Into, id) && program.into_string.get() {
+            // The caller has already copied any borrowed source. String's
+            // identity conversion can now return the owned text directly.
+            let method = if operations.is_empty() {
+                ""
+            } else {
+                "fn into_T(move arg0: str) -> str { arg0 }"
+            };
+            definitions.push(format!("impl {name}<str> for str {{\n    {method}\n}}"));
         }
         // Synthesized Deref impls for the standard containers, needed when a
         // generic body using the Deref witness is instantiated on a concrete
