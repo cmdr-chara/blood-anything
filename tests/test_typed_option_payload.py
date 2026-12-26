@@ -1,4 +1,5 @@
 import json
+import os
 from pathlib import Path
 import re
 import shutil
@@ -234,6 +235,78 @@ test "generic ok_or_else" {
 }
 """)
         subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_move_only_ok_or_else_payloads(self):
+        source = self.root / "move_only.rs"
+        source.write_text("""
+pub struct Value(pub Vec<u8>);
+pub struct Error(pub Vec<u8>);
+pub struct DropError(pub Vec<u8>);
+impl Drop for DropError {
+    fn drop(&mut self) { std::io::Write::write_all(&mut std::io::stderr(), b"drop").ok(); }
+}
+
+fn convert<T>(item: Option<T>, code: u8) -> Result<T, Error> {
+    item.ok_or_else(|| Error(vec![code]))
+}
+
+pub fn direct(n: u32) -> u32 {
+    let item = if n & 1 == 0 { Some(Value(vec![n as u8, 2])) } else { None };
+    match convert(item, 9) {
+        Ok(v) => v.0.len() as u32,
+        Err(e) => e.0.len() as u32 + 100,
+    }
+}
+pub fn eager_allowed(item: Option<u32>, error: Error) -> Result<u32, Error> {
+    item.ok_or(error)
+}
+pub fn eager_drop_blocked(item: Option<u32>, error: DropError) -> Result<u32, DropError> {
+    item.ok_or(error)
+}
+pub fn lazy_effect(n: u32) -> u32 {
+    let mut log = 1u32;
+    let item = if n & 1 == 0 { Some(Value(vec![7])) } else { None };
+    let result = ({ log += 1; item }).ok_or_else(|| {
+        log *= 3;
+        Error(vec![9, log as u8])
+    });
+    let value = match result {
+        Ok(v) => v.0[0] as u32,
+        Err(e) => e.0.len() as u32,
+    };
+    log * 100 + value
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertIsNone(items["direct"]["todo"])
+        self.assertIsNone(items["lazy_effect"]["todo"])
+        self.assertIsNone(items["eager_allowed"]["todo"])
+        self.assertIsNotNone(items["eager_drop_blocked"]["todo"])
+        self.assertCountEqual(report["verified_symbols"], ["direct", "lazy_effect"])
+        with (port / "module.blood").open("a") as module:
+            module.write("""
+test "generic move-only ok_or_else" {
+    let good: Option<u16> = .Some(900u16)
+    let bad: Option<u16> = .None
+    assert convert(good, 3u8)? == 900
+    let correct = match (try convert(bad, 4u8)) {
+        .Ok(_) => false,
+        .Err(e) => e.value.field0.len() == 1 && e.value.field0[0] == 4u8
+    }
+    assert correct
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+        env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+        native = subprocess.run(
+            ["blood", "test", "generic move-only ok_or_else", "--engine", "native", "--db", self.root / "move-only.db", "--json"],
+            cwd=port, env=env, capture_output=True, text=True,
+        )
+        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+        native_data = json.loads(native.stdout)
+        self.assertEqual(native_data["executed"], 1)
+        self.assertEqual(native_data["passed"], 1)
 
     def test_reject_opaque_errors_and_mutable_payloads(self):
         source = self.root / "invalid_io.rs"

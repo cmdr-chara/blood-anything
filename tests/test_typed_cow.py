@@ -153,6 +153,63 @@ fn main() {
         subprocess.run(["blood", "test", "--engine", "native", "--db", self.root / "test.db"],
                        cwd=output, check=True)
 
+    def test_lossy_utf16(self):
+        source = self.root / "units.rs"
+        source.write_text("""
+pub fn decode(v: &[u16]) -> String { String::from_utf16_lossy(v) }
+pub fn vector(v: &Vec<u16>) -> String { String::from_utf16_lossy(v) }
+pub fn once(n: &mut usize) -> String {
+    String::from_utf16_lossy({ *n += 1; &[0xd800, 0xd801, 0xdc00] })
+}
+struct Units;
+impl std::ops::Deref for Units {
+    type Target = [u16];
+    fn deref(&self) -> &[u16] { panic!("custom conversion") }
+}
+fn indirect(v: &Units) -> String { String::from_utf16_lossy(v) }
+""")
+        output = self.root / "port"
+        report, items = self.translate(source, output)
+        self.assertEqual(report["blocked"], 1)
+        self.assertTrue(items["indirect"]["todo"])
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + r"""
+fn main() {
+    println!("namespace baport");
+    let cases = [
+        vec![], vec![0, 97, 0xfffd, 0xffff], vec![0xd800], vec![0xdc00],
+        vec![0xd7ff, 0xd800, 0xdc00, 0xdbff, 0xdfff, 0xe000],
+        vec![0xd800, 0xd801, 0xdc01, 0xdc02], vec![0xd800, 65, 0xdfff],
+        vec![0xdfff, 0xdbff], vec![0x1234, 0xd83d, 0xde00, 0x1234],
+    ];
+    for (i, units) in cases.iter().enumerate() {
+        let text = decode(units);
+        let expected = text.escape_unicode();
+        println!("test \"lossy UTF-16 {i}\" {{");
+        println!("    let input: Vec<u16> = {units:?}");
+        println!("    assert decode(input[..]) == \"{expected}\"");
+        println!("    assert vector(input) == \"{expected}\"");
+        println!("}}");
+    }
+    let mut hits = 0;
+    println!("test \"one evaluation\" {{");
+    println!("    let hits: u64 = 0");
+    println!("    assert once(mut hits) == \"{}\"", once(&mut hits).escape_unicode());
+    println!("    assert hits == {hits}");
+    println!("}}");
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", "--edition", "2024", oracle, "-o", binary],
+                       check=True)
+        (output / "units_test.blood").write_bytes(subprocess.check_output([binary]))
+        subprocess.run(["blood", "check", "--db", self.root / "check.db"], cwd=output, check=True)
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "test.db"],
+            cwd=output, text=True,
+        )
+        self.assertIn("picked=10 executed=10 passed=10 failed=0 skipped=0 refused=0", result)
+
     def test_observable_cow_variant_translates(self):
         source = self.root / "cow_negative.rs"
         source.write_text("""

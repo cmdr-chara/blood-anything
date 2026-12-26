@@ -295,6 +295,63 @@ const PARSE_UNSIGNED: &str = "fn baParseUnsigned(s: str, max: u64) -> Option<u64
     .Some(value)
 }";
 
+// Base 2^32 limbs keep each decimal multiply and carry within u64.
+const PARSE_WIDE: &str = "fn baParseWide(s: str, signed: bool) -> Option<(u64, u64)> {
+    let bytes: [u8] = s
+    let at: u64 = 0
+    let negative: bool = false
+    if bytes.len() > 0 && (bytes[0] == 43 || (signed && bytes[0] == 45)) {
+        negative = bytes[0] == 45
+        at = 1
+    }
+    if at == bytes.len() {
+        return .None
+    }
+    let l0: u64 = 0
+    let l1: u64 = 0
+    let l2: u64 = 0
+    let l3: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] < 48 || bytes[at] > 57 {
+            return .None
+        }
+        let carry: u64 = (bytes[at] - 48).to_u64()
+        let cur0: u64 = l0 * 10 + carry
+        l0 = cur0 & 4294967295u64
+        carry = cur0 >> 32
+        let cur1: u64 = l1 * 10 + carry
+        l1 = cur1 & 4294967295u64
+        carry = cur1 >> 32
+        let cur2: u64 = l2 * 10 + carry
+        l2 = cur2 & 4294967295u64
+        carry = cur2 >> 32
+        let cur3: u64 = l3 * 10 + carry
+        l3 = cur3 & 4294967295u64
+        carry = cur3 >> 32
+        if carry != 0 {
+            return .None
+        }
+        at += 1
+    }
+    let low: u64 = l0 | (l1 << 32)
+    let high: u64 = l2 | (l3 << 32)
+    if negative {
+        if high > 9223372036854775808u64 || (high == 9223372036854775808u64 && low != 0) {
+            return .None
+        }
+        let out_low: u64 = 0u64.wrapping_sub(low)
+        let out_high: u64 = 0u64.wrapping_sub(high)
+        if low != 0 {
+            out_high = out_high.wrapping_sub(1)
+        }
+        return .Some((out_low, out_high))
+    }
+    if signed && high > 9223372036854775807u64 {
+        return .None
+    }
+    .Some((low, high))
+}";
+
 const PARSE_RADIX_SIGNED: &str =
     "fn baParseRadixSigned(s: str, radix: i64, max: i64) -> Option<i64> {
     let bytes: [u8] = s
@@ -721,6 +778,30 @@ const UTF16: &str = "fn baUtf16(s: str) -> Vec<u16> {
     units
 }";
 
+// A high surrogate consumes the next code unit only if it forms a pair.
+// An unpaired unit yields exactly one replacement character.
+const LOSSY_UTF16: &str = r#"fn baLossyUtf16(units: [u16]) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    while at < units.len() {
+        let first = units[at].to_u32()
+        at += 1
+        let scalar = first
+        if first >= 0xd800 && first <= 0xdfff {
+            scalar = 0xfffd
+            if first < 0xdc00 && at < units.len() {
+                let second = units[at].to_u32()
+                if second >= 0xdc00 && second <= 0xdfff {
+                    scalar = 0x10000 + (first - 0xd800) * 1024 + (second - 0xdc00)
+                    at += 1
+                }
+            }
+        }
+        std.text.push_char(mut out, std.text.Char(scalar))
+    }
+    out
+}"#;
+
 const UTF16_CURSOR: &str = "fn baReadUtf16(units: [u16], mut at: u64) -> Option<u16> {
     if at == units.len() { return .None }
     let unit: u16 = units[at]
@@ -963,6 +1044,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baUtf8ErrorInfo" => &[UTF8_ERROR_INFO],
         "baEqAsciiBytes" => &[EQ_ASCII_BYTES],
         "baUtf16" => &[UTF16],
+        "baLossyUtf16" => &[LOSSY_UTF16],
         "baReadUtf16" => &[UTF16_CURSOR],
         "baReadText" => &[READ_TEXT],
         "baStableOrder" => &[STABLE_ORDER],
@@ -982,6 +1064,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baFmtExp" => &[FMT_EXP],
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
+        "baParseWide" => &[PARSE_WIDE],
         "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
         "baParseRadixUnsigned" => &[RADIX_DIGIT, PARSE_RADIX_UNSIGNED],
         _ => unreachable!("unknown helper {name}"),

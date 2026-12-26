@@ -4728,6 +4728,40 @@ fn imageproc_borrow_snapshots() {
     println!("}}");
 }
 
+fn image_dimensions() {
+    use typed_external::dimensions_original::{Encoder, check_for_overflow};
+
+    println!("test \"bitmap dimension errors\" {{");
+    for (w, h, channels) in [(2, 3, 4), (0, 1, 4), (-1, 2, 1), (2, 2, usize::MAX)] {
+        let call = format!("try check_for_overflow({w}i32, {h}i32, {channels}u64)");
+        match check_for_overflow(w, h, channels) {
+            Ok(()) => println!("    assert match ({call}) {{ .Ok(_) => true, _ => false }}"),
+            Err(image::ImageError::Unsupported(err)) => {
+                let image::error::UnsupportedErrorKind::GenericFeature(reason) = err.kind() else {
+                    panic!("unexpected bitmap error")
+                };
+                println!("    assert match ({call}) {{ .Err(e) => match e.value {{ .Unsupported {{ field0: u }} => match u.kind {{ .GenericFeature {{ field0: s }} => s == {reason:?}, _ => false }}, _ => false }}, _ => false }}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    println!("}}");
+    println!("test \"gif dimension errors\" {{");
+    println!("    let g = GifEncoderView<u8> {{ w: .None, speed: 1, repeat: .None }}");
+    for (w, h) in [(0, 0), (65535, 65534), (65536, 8), (1, u32::MAX)] {
+        let call = format!("try codecs__gif__GifEncoder_W__gif_dimensions<u8>(g, {w}, {h})");
+        match Encoder.gif_dimensions(w, h) {
+            Ok((x, y)) => println!("    assert match ({call}) {{ .Ok(p) => p.0 == {x} && p.1 == {y}, _ => false }}"),
+            Err(image::ImageError::Parameter(err)) => {
+                assert!(matches!(err.kind(), image::error::ParameterErrorKind::DimensionMismatch));
+                println!("    assert match ({call}) {{ .Err(e) => match e.value {{ .Parameter {{ field0: p }} => p.kind is .DimensionMismatch, _ => false }}, _ => false }}");
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    println!("}}");
+}
+
 fn image_private_borrow_snapshots() {
     println!("test \"HDR iterator byte view constructors\" {{");
     for (case, input) in [&b""[..], &b"abcabc"[..], &[0u8, 255, 255, 255, 9][..]]
@@ -8057,6 +8091,7 @@ fn main() {
             typed_fmt::debug_image();
             colors();
             pixel_borrows();
+            image_dimensions();
             image_private_borrow_snapshots();
             pnm_optional_snapshots();
             pnm_reference_snapshots();

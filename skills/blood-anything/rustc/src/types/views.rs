@@ -5,6 +5,7 @@
 mod cell_getter;
 mod enums;
 mod payload;
+mod optional_rc;
 mod rc_cell;
 mod rc_collection;
 mod summaries;
@@ -187,11 +188,13 @@ impl<'tcx> Types<'tcx> {
         for id in functions {
             if let Some(local) = id.as_local()
                 && let Some(body) = self.tcx.hir_maybe_body_owned_by(local)
-                && let Some(read) = self.payload_getter(body)
             {
-                payloads.entry(read.field)
-                    .or_default()
-                    .insert(read.name.to_string(), read.ty);
+                self.collect_rc_members(body, &mut payloads);
+                if let Some(read) = self.payload_getter(body) {
+                    payloads.entry(read.field)
+                        .or_default()
+                        .insert(read.name.to_string(), read.ty);
+                }
             }
         }
         // A complete record can contain an opaque RefCell. Its value
@@ -400,9 +403,6 @@ impl<'tcx> Types<'tcx> {
         let mut summaries = HashSet::new();
         if cells.is_empty() {
             for field in tcx.adt_def(id).all_fields() {
-                if fields.contains_key(&field.name) {
-                    continue;
-                }
                 if !self.names.contains_key(&id)
                     && let Some(slots) = payloads.get(&field.did)
                 {
@@ -410,6 +410,9 @@ impl<'tcx> Types<'tcx> {
                         rendered.push(format!("{name}: {ty}"));
                         summaries.insert(Symbol::intern(name));
                     }
+                }
+                if fields.contains_key(&field.name) {
+                    continue;
                 }
                 let ty = match requested.get(&field.did) {
                     Some(Projection::Length | Projection::Tag) if !self.names.contains_key(&id) => "u64".to_owned(),
@@ -1369,11 +1372,14 @@ impl<'tcx> Uses<'_, 'tcx> {
                         {
                             return Ok(());
                         }
-                        let Some(nested) = nested else {
-                            return Err(format!("only presence is available for {field}"));
-                        };
                         let Some((_, hir::Node::Expr(read))) = parents.next() else {
                             break;
+                        };
+                        if self.types.optional_rc_member(check, read).is_some() {
+                            return Ok(());
+                        }
+                        let Some(nested) = nested else {
+                            return Err(format!("only presence is available for {field}"));
                         };
                         if self
                             .types

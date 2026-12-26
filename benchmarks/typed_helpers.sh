@@ -78,7 +78,8 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo '}'
   echo '}'
   echo 'pub mod reader_original {'
-  echo 'use image::{ImageFormat, Limits};'
+  echo 'use image::{ImageFormat, Limits, ImageError, ImageResult};'
+  echo 'use image::error::{ImageFormatHint, UnsupportedError, UnsupportedErrorKind};'
   echo 'use std::ffi::OsString;'
   sed -n '19,28p' "$src/image/src/io/image_reader_type.rs"
   sed -n '30,34p' "$src/image/src/io/image_reader_type.rs" | sed 's/^enum Format/pub enum Format/'
@@ -90,6 +91,16 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo '}'
   echo 'impl<R> ImageReaderOptions<R> {'
   sed -n '138,169p' "$src/image/src/io/image_reader_type.rs"
+  sed -n '344,351p' "$src/image/src/io/image_reader_type.rs" | sed 's/    fn require_format/    pub fn require_format/'
+  echo '}'
+  echo '}'
+  echo 'pub mod dimensions_original {'
+  echo 'use image::{ImageFormat, ImageError, ImageResult};'
+  echo 'use image::error::{ParameterError, ParameterErrorKind, UnsupportedError, UnsupportedErrorKind};'
+  sed -n '742,766p' "$src/image/src/codecs/bmp/decoder.rs" | sed 's/^fn check_for_overflow/pub fn check_for_overflow/'
+  echo 'pub struct Encoder;'
+  echo 'impl Encoder {'
+  sed -n '592,605p' "$src/image/src/codecs/gif.rs" | sed 's/    fn gif_dimensions/    pub fn gif_dimensions/'
   echo '}'
   echo '}'
 } > "$probe/src/external_image.rs"

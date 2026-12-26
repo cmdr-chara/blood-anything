@@ -456,10 +456,11 @@ fn reader_options() {
         },
         spec_compliance: MirrorSpec::Lenient,
     };
+    assert!(matches!(mirror.require_format(), Err(image::ImageError::Unsupported(_))));
     mirror.set_format(image::ImageFormat::Png);
     assert!(matches!(
-        mirror.format,
-        Some(MirrorFormat::BuiltIn(image::ImageFormat::Png))
+        mirror.require_format(),
+        Ok(MirrorFormat::BuiltIn(image::ImageFormat::Png))
     ));
     mirror.clear_format();
     assert!(mirror.format.is_none());
@@ -481,9 +482,12 @@ fn reader_options() {
     );
     println!("        spec_compliance: SpecCompliance.Lenient");
     println!("    }}");
+    let require = "try io__image_reader_type__ImageReaderOptions_R__require_format<CopyReader>(mut o)";
+    println!("    assert match ({require}) {{ .Err(e) => e.value is .Unsupported, _ => false }}");
     println!(
         "    io__image_reader_type__ImageReaderOptions_R__set_format<CopyReader>(mut o, ImageFormat.Png)"
     );
+    println!("    assert match ({require}) {{ .Ok(f) => match f {{ .BuiltIn {{ field0: kind }} => kind is .Png, _ => false }}, _ => false }}");
     println!(
         "    assert match o.format {{ .Some(f) => match f {{ .BuiltIn {{ field0: format }} => format is .Png, _ => false }}, .None => false }}"
     );

@@ -249,7 +249,15 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 Ok(value)
             }
             mir::Operand::Constant(constant) => self.eval_constant(constant),
-            mir::Operand::RuntimeChecks(_) => Err("mir runtime checks".into()),
+            mir::Operand::RuntimeChecks(checks) => {
+                // The checks flag itself is observable via the ub_checks intrinsic.
+                let enabled = checks.value(self.tcx().sess);
+                Ok(MirValue {
+                    text: enabled.to_string(),
+                    ty: self.tcx().types.bool,
+                    shape: MirShape::ScalarConst(u128::from(enabled)),
+                })
+            }
         }
     }
 

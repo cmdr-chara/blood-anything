@@ -3119,6 +3119,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("indirect call".into());
         };
         let tcx = self.tcx;
+        // ub_checks is a compilation-time intrinsic. Its value must be the
+        // value of this rustc session because user code can observe it.
+        if tcx.is_intrinsic(id, sym::ub_checks) && args.is_empty() {
+            return Ok(rustc_middle::mir::RuntimeChecks::UbChecks.value(tcx.sess).to_string());
+        }
         // A direct import is identified by its linker symbol, C calling
         // convention and entire signature. A local Rust function with the
         // same spelling, or an alias of another symbol, is unrelated.
@@ -3275,27 +3280,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         // already contains a literal replacement character.
         if !id.is_local()
             && tcx.def_kind(id) == DefKind::AssocFn
-            && tcx.item_name(id).as_str() == "from_utf8_lossy"
+            && matches!(tcx.item_name(id).as_str(), "from_utf8_lossy" | "from_utf16_lossy")
             && tcx.trait_of_assoc(id).is_none()
             && let Some(owner) = tcx.impl_of_assoc(id)
             && tcx.type_of(owner).skip_binder().ty_adt_def()
                 .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
-            && let [bytes] = args
-            && crate::types::cow_str(tcx, self.check.expr_ty(e))
+            && let [units] = args
         {
-            let source = self.check.expr_ty(bytes).peel_refs();
-            let value = self.expr(bytes)?;
+            let helper = if tcx.item_name(id).as_str() == "from_utf16_lossy" {
+                "baLossyUtf16"
+            } else if crate::types::cow_str(tcx, self.check.expr_ty(e)) {
+                self.ty(self.check.expr_ty(e))?;
+                "baLossyText"
+            } else {
+                return Err("unsupported lossy text output".into());
+            };
+            let source = self.check.expr_ty(units).peel_refs();
+            let value = self.expr(units)?;
             let slice = match source.kind() {
                 ty::Slice(_) => value,
                 ty::Array(..) => format!("({value})[..]"),
                 ty::Adt(def, _) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
                     format!("({value})[..]")
                 }
-                _ => return Err("custom UTF-8 byte source".into()),
+                _ => return Err("custom Unicode source".into()),
             };
-            self.ty(self.check.expr_ty(e))?;
-            self.helper("baLossyText");
-            return Ok(format!("baLossyText({slice})"));
+            self.helper(helper);
+            return Ok(format!("{helper}({slice})"));
         }
         // io::Error constructors build the structural pair directly. The
         // Display text of a custom error is exactly its payload's text, so
@@ -5045,8 +5056,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
             && self.tcx.item_name(id).as_str() == "from_str"
         {
-            let exact_trait = |tr| {
-                matches!(
+            let exact_trait = |tr: DefId| {
+                !tr.is_local() && self.tcx.crate_name(tr.krate).as_str() == "core" && matches!(
                     self.tcx.def_path_str(tr).as_str(),
                     "core::str::FromStr" | "core::str::traits::FromStr" | "std::str::FromStr"
                 )
@@ -5078,7 +5089,12 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.helper(helper);
             return Ok(Some(format!("{helper}({})", self.expr(text)?)));
         }
-        if !number.is_integral() || wide_int(number) {
+        if wide_int(number) {
+            self.helper("baParseWide");
+            let signed = number.is_signed();
+            return Ok(Some(format!("baParseWide({}, {signed})", self.expr(text)?)));
+        }
+        if !number.is_integral() {
             return Ok(None);
         }
         let signed = number.is_signed();
@@ -7528,6 +7544,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
         let function = &self.program.functions[&self.key];
+        if let Some(read) = self.program.types.optional_rc_member(self.check.raw, e) {
+            let slot = format!("{}.{}", self.expr(read.base)?, read.name);
+            return Ok(if read.predicate {
+                format!("(match {slot} {{ .Some(flag) => flag, .None => false }})")
+            } else {
+                slot
+            });
+        }
         if let Some(&index) = function.virtual_calls.get(&e.hir_id) {
             return self.bound_callback(index, args);
         }
@@ -9416,7 +9440,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.crate_name(id.krate).as_str() == "core"
         {
             let output = self.check.expr_ty(e);
-            let representable = |t: Ty<'tcx>| {
+            let movable = |t: Ty<'tcx>| {
+                self.program.types.cloneable_data(t)
+                    || (!self.program.types.borrowed(t) && self.ty(t).is_ok())
+            };
+            let droppable = |t: Ty<'tcx>| {
                 self.program.types.cloneable_data(t) || t.is_primitive() || t.is_str()
             };
             let inner = match ty.kind() {
@@ -9426,10 +9454,31 @@ impl<'tcx> Lower<'_, 'tcx> {
             let Some((ok_out, err_out)) = result_parts(tcx, output) else {
                 return Err("ok_or output".into());
             };
-            if !representable(inner)
-                || !representable(ok_out)
-                || (!representable(err_out)
-                    && !self.option_io_error(err_out, arg, name == "ok_or_else"))
+            // The Ok payload is moved into the result (or absent on None), so
+            // it does not need a cloneable snapshot. A lazy error is likewise
+            // constructed only when it is returned. An eager ok_or error is
+            // evaluated even in the Some arm, where dropping it must stay
+            // unobservable; keep that case restricted to inert data.
+            let lazy_independent = name == "ok_or_else"
+                && match self.check.expr_ty(arg).kind() {
+                    ty::FnDef(..) => true,
+                    ty::Closure(closure, _) if closure.is_local() => tcx
+                        .closure_captures(closure.expect_local())
+                        .iter()
+                        .all(|capture| {
+                            capture.is_by_ref()
+                                || self.program.types.cloneable_data(capture.place.ty())
+                        }),
+                    _ => false,
+                };
+            let error_ok = if lazy_independent {
+                movable(err_out)
+            } else {
+                droppable(err_out)
+            };
+            if !movable(inner)
+                || !movable(ok_out)
+                || (!error_ok && !self.option_io_error(err_out, arg, name == "ok_or_else"))
             {
                 return Err("non-cloneable or borrowed ok_or".into());
             }
