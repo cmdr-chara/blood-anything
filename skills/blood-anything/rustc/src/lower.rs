@@ -4070,7 +4070,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 format!("({left}).1 == ({right}).1"),
             ]);
         }
-        if ty.is_numeric() || ty.is_bool() || ty.is_char() {
+        if ty.is_numeric()
+            || ty.is_bool()
+            || ty.is_char()
+            || ty.is_array() && self.native_equality(ty)
+        {
             return Ok(vec![format!("{left} == {right}")]);
         }
         if let ty::Tuple(fields) = ty.kind() {
