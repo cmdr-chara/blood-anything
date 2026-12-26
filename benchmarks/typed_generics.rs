@@ -2202,7 +2202,10 @@ fn wide_fibonacci() {
             &format!("logarithmic_fibonacci({n})"),
             logarithmic_fibonacci(n),
         );
-        check_words(&format!("matrix_fibonacci({n})"), matrix_fibonacci(n));
+        // matrix_fibonacci also computes F(n + 1), which overflows at n = 186.
+        if n < 186 {
+            check_words(&format!("matrix_fibonacci({n})"), matrix_fibonacci(n));
+        }
         // These four functions also compute F(n + 1), which overflows at n = 186.
         if n < 186 {
             check_words(&format!("fibonacci({n})"), fibonacci(n));
@@ -2435,8 +2438,41 @@ fn integer_formats_and_powers() {
     println!("}}");
 }
 
+fn wide_math_cases() {
+    use the_algorithms_rust::dynamic_programming::nth_fibonacci_number_modulo_m;
+    use the_algorithms_rust::math::{sylvester, trial_division};
+
+    println!("test \"wide Sylvester and Fibonacci modulo\" {{");
+    for n in 1..=8 {
+        check_words(&format!("sylvester({n})"), sylvester(n) as u128);
+    }
+    for (n, m) in [(0, 2), (1, 3), (10, 7), (100, 11), (-15, 5), (123456, 97)] {
+        check_words(
+            &format!("nth_fibonacci_number_modulo_m({n}, {m})"),
+            nth_fibonacci_number_modulo_m(n, m) as u128,
+        );
+    }
+    println!("}}");
+    for number in [0, 1, 9, -9, 10, 33, 2003, 100001, -100001] {
+        let expected = trial_division(number);
+        println!("test \"trial division {number}\" {{");
+        println!("    let factors = trial_division({})", words(number as u128));
+        println!("    assert factors.len() == {}u64", expected.len());
+        for (index, factor) in expected.iter().enumerate() {
+            let bits = *factor as u128;
+            println!(
+                "    assert factors[{index}].0 == {}u64 && factors[{index}].1 == {}u64",
+                bits as u64,
+                bits >> 64
+            );
+        }
+        println!("}}");
+    }
+}
+
 fn algorithms() {
     integer_formats_and_powers();
+    wide_math_cases();
     generic_slice_clones();
     println!("test \"local tuple step\" {{");
     for x in (-16..=16).filter(|&x| x != 0) {

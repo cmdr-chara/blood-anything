@@ -8463,8 +8463,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     | E::Match(..)
                     | E::Index(..)
                     | E::Path(..)
+                    | E::Lit(..)
                     | E::Cast(..)
-                    | E::Unary(UnOp::Deref, ..)
+                    | E::Unary(UnOp::Deref | UnOp::Neg, ..)
                     | E::DropTemps(..)
                     | E::AddrOf(..)
                     | E::Use(..)
@@ -8534,6 +8535,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Lit(ref lit) if ty.is_floating_point() => {
                 Ok(format!("{}{}", literal(lit)?, self.ty(ty)?))
             }
+            E::Lit(ref lit) if wide_int(ty) => self.wide_value(e),
             E::Lit(ref lit) => {
                 let code = literal(lit)?;
                 // Byte strings are &'static [u8; N] in Rust. Where typeck
@@ -9093,7 +9095,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let operand = self.check.expr_ty(y);
                 let op = op.node.as_str();
                 let shift = matches!(op, "<<=" | ">>=");
-                let standard_reference_compound = self
+                let standard_reference_compound = matches!(x.kind, E::Path(ref path)
+                    if matches!(self.check.qpath_res(path, x.hir_id), Res::Local(_)))
+                    && self
                     .check
                     .type_dependent_def_id(e.hir_id)
                     .is_some_and(|id| {
@@ -9150,7 +9154,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     } else if matches!(op, "&=" | "|=" | "^=") {
                         self.wide_bitwise_assign(x, y, &op[..1])?
                     } else if matches!(op, "+=" | "-=" | "*=")
-                        && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
+                        && wide_int(place)
                     {
                         let overflow = if self.tcx.sess.overflow_checks() {
                             wide::Overflow::Trap
@@ -9159,9 +9163,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         };
                         self.wide_arithmetic_assign(x, y, &op[..1], overflow)?
                     } else if matches!(op, "/=" | "%=")
-                        && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
+                        && wide_int(place)
                     {
-                        self.wide_unsigned_divrem_assign(x, y, &op[..1])?
+                        if place.is_signed() {
+                            self.wide_signed_divrem_assign(x, y, &op[..1])?
+                        } else {
+                            self.wide_unsigned_divrem_assign(x, y, &op[..1])?
+                        }
                     } else {
                         return Err("compound 128-bit assignment".into());
                     };

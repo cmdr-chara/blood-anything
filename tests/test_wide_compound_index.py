@@ -77,6 +77,10 @@ pub fn direct_compound(a: u128, b: u128) -> u128 {
 pub fn signed_compound(a: i128, b: i128) -> i128 {
     let mut out = a;
     out += b;
+    out *= 3;
+    out -= 7;
+    out /= 5;
+    out %= 1000000007;
     out
 }
 """)
@@ -94,13 +98,20 @@ pub fn signed_compound(a: i128, b: i128) -> i128 {
             self.assertIsNone(items["matrix_multiply"]["todo"])
             self.assertIsNone(items["matrix_power"]["todo"])
             self.assertIsNone(items["direct_compound"]["todo"])
-            self.assertIsNotNone(items["signed_compound"]["todo"])
+            self.assertIsNone(items["signed_compound"]["todo"])
 
             cases = [
                 (0, 0),
                 (1 << 80, (1 << 65) + 3),
                 ((1 << 64) - 1, (1 << 64) - 1),
                 (123456789, 987654321),
+            ]
+            signed_cases = [
+                (0, 0),
+                (1 << 80, -((1 << 65) + 3)),
+                (-(1 << 70), (1 << 40) - 9),
+                (123456789, -987654321),
+                (-123456789, 987654321),
             ]
             oracle = root / "compound_oracle.rs"
             oracle.write_text("""fn direct_compound(a: u128, b: u128) -> u128 {
@@ -118,14 +129,23 @@ fn main() {
                 ["rustup", "run", TOOLCHAIN, "rustc", oracle, "-O", "-o", binary],
                 check=True,
             )
-            expected_rows = [int(row) for row in subprocess.check_output([binary], text=True).splitlines()]
+            all_rows = [int(row) for row in subprocess.check_output([binary], text=True).splitlines()]
+            expected_rows = all_rows[:len(cases)]
+            signed_expected_rows = all_rows[len(cases):]
             lines = ['test "direct u128 compound assignment" {']
             mask = (1 << 64) - 1
+
+            def pair(value):
+                value %= 1 << 128
+                return f"({value & mask}u64, {value >> 64}u64)"
+
             for (a, b), expected in zip(cases, expected_rows):
-                left = f"({a & mask}u64, {a >> 64}u64)"
-                right = f"({b & mask}u64, {b >> 64}u64)"
                 lines.append(
-                    f"    assert baport.direct_compound({left}, {right}) == ({expected & mask}u64, {expected >> 64}u64)"
+                    f"    assert baport.direct_compound({pair(a)}, {pair(b)}) == {pair(expected)}"
+                )
+            for (a, b), expected in zip(signed_cases, signed_expected_rows):
+                lines.append(
+                    f"    assert baport.signed_compound({pair(a)}, {pair(b)}) == {pair(expected)}"
                 )
             lines.append("}")
             test = port / "wide_compound_test.blood"
