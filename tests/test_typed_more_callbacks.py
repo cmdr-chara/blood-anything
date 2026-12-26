@@ -107,6 +107,57 @@ pub fn errors(xs: &[u32]) -> usize { xs.iter().map(fail).count() }
         for name in ["cells", "write", "escape", "errors"]:
             self.assertEqual(items[name]["todo"], "unsupported function callback", name)
 
+    def test_variant_predicates(self):
+        report = self.translate(r"""
+pub fn slots(n: u32) -> u32 {
+    let xs = [Some(n), None, Some(9), None];
+    let mut seen = 0;
+    let gap = xs.iter().map(|v| { seen += 1; v }).position(Option::is_none).unwrap_or(9);
+    let last = xs.iter().rposition(Option::is_some).unwrap_or(9);
+    let mask: Vec<bool> = xs.iter().take((n % 5) as usize).map(Option::is_some).collect();
+    let mut out = seen + gap as u32 * 11 + last as u32 * 17;
+    for b in mask { out = out * 2 + b as u32; }
+    out + xs.into_iter().filter(Option::is_some).count() as u32
+}
+pub fn outcomes(n: u32) -> u32 {
+    let xs: [Result<u32, u32>; 3] = [Ok(n), Err(9), Ok(4)];
+    let mut calls = 0;
+    let ok = xs.iter().map(|x| { calls += 1; x }).all(Result::is_ok);
+    let failed = xs.iter().take((n % 4) as usize).any(Result::is_err);
+    let kept = xs.into_iter().filter(Result::is_ok).count();
+    calls + 10 * ok as u32 + 20 * failed as u32 + 100 * kept as u32
+}
+struct Custom { n: u32 }
+impl Custom {
+    fn is_ok(&self) -> bool { self.n == 3 }
+}
+pub fn retained(n: u32) -> u32 {
+    let xs = vec![Some("猫".to_owned()), None, Some("x".to_owned())];
+    let count = xs.iter().take((n % 4) as usize).any(Option::is_none);
+    let index = xs.iter().position(Option::is_some).unwrap_or(8);
+    let scores = [Custom { n }, Custom { n: 5 }];
+    let hit = scores.iter().any(Custom::is_ok);
+    count as u32 + index as u32 + 4 * hit as u32 + xs.len() as u32
+}
+""", "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 120)
+
+    def test_variant_predicate_effects(self):
+        report = self.translate(r"""
+pub fn effect(xs: &[Option<u32>]) -> bool {
+    let mut calls = 0;
+    let ok = xs.iter().all({ calls += 1; Option::is_some });
+    ok && calls == 1
+}
+pub fn dynamic(xs: &[Result<u32, u32>], f: fn(&Result<u32, u32>) -> bool) -> bool {
+    xs.iter().any(f)
+}
+""")
+        items = {f["name"]: f for f in report["functions"]}
+        for name in ["effect", "dynamic"]:
+            self.assertEqual(items[name]["todo"], "iterator callback is not a closure", name)
+
     def test_sibling_function_items(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
