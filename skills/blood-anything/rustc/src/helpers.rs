@@ -1110,6 +1110,35 @@ const DEBUG_TEXT: &str = r#"fn baFmtDebugText(s: str, string: bool) -> str {
     out
 }"#;
 
+
+// `char::escape_debug` has no surrounding quotes and escapes both quote
+// characters, unlike the Debug representation of a char.
+const DEBUG_SCALAR: &str = r#"fn baCharEscapeDebug(c: u32) -> str {
+    let out: str = ""
+    if c == 0 {
+        out.push("\\0")
+    } else if c == 9 {
+        out.push("\\t")
+    } else if c == 10 {
+        out.push("\\n")
+    } else if c == 13 {
+        out.push("\\r")
+    } else if c == 92 {
+        out.push("\\\\")
+    } else if c == 34 {
+        out.push("\\\"")
+    } else if c == 39 {
+        out.push("\\'")
+    } else if baCharDebugPrintable(c) {
+        std.text.push_char(mut out, std.text.Char(c))
+    } else {
+        out.push("\\u{")
+        baFmtDebugHex(mut out, c.to_u64())
+        out.push("}")
+    }
+    out
+}"#;
+
 // Unicode properties come from the pinned toolchain's own tables.
 pub fn char_predicate(name: &str) -> Option<(&'static str, fn(char) -> bool)> {
     Some(match name {
@@ -1164,6 +1193,13 @@ pub fn sources(name: &str) -> Vec<String> {
             char_table("baCharDebugPrintable", debug_printable),
             DEBUG_HEX.to_string(),
             DEBUG_TEXT.to_string(),
+        ];
+    }
+    if name == "baCharEscapeDebug" {
+        return vec![
+            char_table("baCharDebugPrintable", debug_printable),
+            DEBUG_HEX.to_string(),
+            DEBUG_SCALAR.to_string(),
         ];
     }
     for predicate in [
