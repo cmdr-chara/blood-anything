@@ -2361,6 +2361,12 @@ impl<'tcx> Types<'tcx> {
                 }
                 Err(format!("unsupported type {ty}"))
             }
+            // Captureless closures are zero-sized values. Their behavior is
+            // not part of the value: every supported call must resolve the
+            // rustc closure type statically, so the runtime representation is unit.
+            ty::Closure(_, args) if args.as_closure().upvar_tys().is_empty() => {
+                Ok("()".into())
+            }
             // Non-capturing function pointers map to blood `fn` values: shared
             // reference parameters become owned snapshot copies, which matches
             // the read-only use a non-capturing callee can make of them.

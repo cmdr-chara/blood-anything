@@ -52,17 +52,20 @@ fn scalar(ty: Ty<'_>) -> bool {
 enum CellAccess<'tcx> {
     Read,
     Write(&'tcx Expr<'tcx>),
-    Replace(&'tcx Expr<'tcx>),
+    // Cell::take on Option replaces the value with None.
+    Replace(Option<&'tcx Expr<'tcx>>),
     Present(bool),
 }
 
-enum GuardOp {
+enum GuardOp<'tcx> {
     Clear,
     Len,
     Empty,
     Reset,
     Some,
     None,
+    Push(Ty<'tcx>, &'tcx Expr<'tcx>),
+    Take(Ty<'tcx>),
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
@@ -108,21 +111,32 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             // One provider per LocalKey. Keep the guard alive across the
             // operation, including drops that can re-enter the key.
+            let collection = "fn len() -> u64;\n    fn clear();";
             let (kind, methods) = match operation {
                 GuardOp::Clear | GuardOp::Len | GuardOp::Empty =>
-                    ("Collection", "fn len() -> u64;\n    fn clear();"),
+                    ("Collection", collection.to_owned()),
                 GuardOp::Reset | GuardOp::Some | GuardOp::None =>
-                    ("Option", "fn present() -> bool;\n    fn reset();"),
+                    ("Option", "fn present() -> bool;\n    fn reset();".to_owned()),
+                GuardOp::Push(element, _) | GuardOp::Take(element) => {
+                    let item = self.ty(element)?;
+                    ("Collection", format!(
+                        "{collection}\n    fn push(value: {item});\n    fn take() -> Vec<{item}>;"
+                    ))
+                }
             };
             let service = format!("BaThread{kind}{}", key.index.as_u32());
             if self.unique_local(service.clone()) != service {
                 return Err("thread-local service name collision".into());
             }
-            self.program.types.witness_declarations.borrow_mut()
-                .entry(service.clone())
-                .or_insert_with(|| format!(
-                    "pub service {service} {{\n    {methods}\n}}"
-                ));
+            // The same key can be cleared by one function and drained by
+            // another. Keep the richer interface regardless of visit order.
+            let declaration = format!("pub service {service} {{\n    {methods}\n}}");
+            let entry = &self.program.types.witness_declarations;
+            if matches!(operation, GuardOp::Push(..) | GuardOp::Take(_)) {
+                entry.borrow_mut().insert(service.clone(), declaration);
+            } else {
+                entry.borrow_mut().entry(service.clone()).or_insert(declaration);
+            }
             self.effects.needs.insert(service.clone());
             return Ok(Some(match operation {
                 GuardOp::Clear => format!("{service}.clear()"),
@@ -131,6 +145,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 GuardOp::Reset => format!("{service}.reset()"),
                 GuardOp::Some => format!("{service}.present()"),
                 GuardOp::None => format!("(!{service}.present())"),
+                GuardOp::Push(_, value) => format!("{service}.push({})", self.expr(value)?),
+                GuardOp::Take(_) => format!("{service}.take()"),
             }));
         }
         if tcx.item_name(method).as_str() == "with"
@@ -152,7 +168,10 @@ impl<'tcx> Lower<'_, 'tcx> {
                 CellAccess::Replace(value) => {
                     // The key is thread-local and Copy payloads cannot run
                     // drop glue. No user code may run between get and set.
-                    let next = self.expr(value)?;
+                    let next = match value {
+                        Some(value) => self.expr(value)?,
+                        None => ".None".to_owned(),
+                    };
                     let old = self.unique_local("baPreviousCell".into());
                     block(&[
                         format!("let {old}: {ty} = {service}.get()"),
@@ -223,20 +242,30 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // A service may pass complete owned copies, never a pointer or a view
     // into the current thread. Keep the aggregate fields scalar as well.
-    fn cell_payload(&self, ty: Ty<'tcx>) -> bool {
-        let plain = |value: Ty<'tcx>| scalar(value) || value.is_floating_point();
+    // A Copy bound alone admits references. Only descend through value
+    // containers, leaving pointer-backed payloads with the host.
+    fn cell_value(&self, ty: Ty<'tcx>) -> bool {
         match *ty.kind() {
-            ty::Tuple(fields) => !fields.is_empty() && fields.iter().all(plain),
+            ty::Tuple(fields) => !fields.is_empty() && fields.iter().all(|t| self.cell_value(t)),
             ty::Adt(def, args) if self.tcx.is_lang_item(def.did(), crate::LangItem::Option) => {
-                plain(args.type_at(0))
+                self.cell_value(args.type_at(0))
             }
+            ty::Adt(def, args) if def.is_enum() && args.is_empty() => {
+                def.variants().iter().all(|v| v.fields.is_empty()) && self.program.types.is_copy(ty)
+            }
+            _ => scalar(ty) || ty.is_floating_point(),
+        }
+    }
+
+    fn cell_payload(&self, ty: Ty<'tcx>) -> bool {
+        match *ty.kind() {
             ty::Adt(def, args) if def.is_struct() && args.is_empty() => {
                 let fields = &def.non_enum_variant().fields;
                 !fields.is_empty()
                     && self.program.types.is_copy(ty)
-                    && fields.iter().all(|field| plain(field.ty(self.tcx, args).skip_normalization()))
+                    && fields.iter().all(|field| self.cell_value(field.ty(self.tcx, args).skip_normalization()))
             }
-            _ => plain(ty),
+            _ => self.cell_value(ty),
         }
     }
 
@@ -321,12 +350,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         match (tcx.item_name(method).as_str(), operands) {
             ("get", []) => Some((inner, read)),
+            ("take", []) if matches!(read, CellAccess::Read)
+                && inner.ty_adt_def().is_some_and(|d| tcx.is_lang_item(d.did(), crate::LangItem::Option)) =>
+            {
+                Some((inner, CellAccess::Replace(None)))
+            }
             (name @ ("set" | "replace"), [value])
                 if matches!(read, CellAccess::Read)
                     && self.check.expr_ty(value) == inner && self.cell_input(value) =>
             {
                 let access = if name == "replace" {
-                    CellAccess::Replace(value)
+                    CellAccess::Replace(Some(value))
                 } else {
                     CellAccess::Write(value)
                 };
@@ -342,13 +376,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         &self,
         cell: Ty<'tcx>,
         callback: &'tcx Expr<'tcx>,
-    ) -> Option<GuardOp> {
+    ) -> Option<GuardOp<'tcx>> {
         let tcx = self.tcx;
         let ty::Adt(def, params) = *cell.kind() else { return None };
         if !tcx.is_diagnostic_item(sym::RefCell, def.did()) {
             return None;
         }
-        let payload = params.type_at(0).ty_adt_def()?;
+        let ty::Adt(payload, args) = *params.type_at(0).kind() else { return None };
+        let vector = tcx.is_diagnostic_item(sym::Vec, payload.did())
+            && self.program.types.global_allocator(args)
+            && (self.cell_payload(args.type_at(0))
+                || args.type_at(0).ty_adt_def().is_some_and(|d|
+                    tcx.is_lang_item(d.did(), crate::LangItem::String)));
         let optional = tcx.is_lang_item(payload.did(), crate::LangItem::Option);
         if !optional && ![sym::Vec, sym::HashMap, sym::HashSet, sym::BTreeMap]
             .iter().any(|&item| tcx.is_diagnostic_item(item, payload.did()))
@@ -363,6 +402,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let guard = match body.value.kind {
             E::MethodCall(_, guard, [], _) => guard,
+            E::MethodCall(_, guard, [value], _) if vector
+                && self.check.expr_ty(value) == args.type_at(0)
+                && self.cell_payload(args.type_at(0))
+                && self.cell_input(value) => guard,
+            // Erase only a direct function path. Evaluating a block that
+            // returns the same function item could have side effects.
+            E::Call(function, [place]) if vector
+                && let E::Path(ref path) = function.kind
+                && let Res::Def(DefKind::Fn, id) = self.check.qpath_res(path, function.hir_id)
+                && id.krate == def.did().krate
+                && matches!(tcx.def_path_str(id).as_str(), "core::mem::take" | "std::mem::take")
+                && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, target) = place.kind
+                && let E::Unary(UnOp::Deref, guard) = target.kind
+                && self.check.expr_ty(target) == params.type_at(0) => guard,
             E::Assign(place, value, _) if optional
                 && let E::Unary(UnOp::Deref, guard) = place.kind
                 && let E::Path(ref path) = value.kind
@@ -383,10 +436,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .then(|| tcx.item_name(method))
         };
         let access = inherent(guard, def)?;
+        if matches!(body.value.kind, E::Call(..)) {
+            return (access.as_str() == "borrow_mut").then_some(GuardOp::Take(args.type_at(0)));
+        }
         if matches!(body.value.kind, E::Assign(..)) {
             return (access.as_str() == "borrow_mut").then_some(GuardOp::Reset);
         }
         let method = inherent(body.value, payload)?;
+        if let E::MethodCall(_, _, [value], _) = body.value.kind {
+            return (access.as_str() == "borrow_mut" && method.as_str() == "push")
+                .then_some(GuardOp::Push(args.type_at(0), value));
+        }
         match (access.as_str(), method.as_str(), optional) {
             ("borrow_mut", "clear", false) => Some(GuardOp::Clear),
             ("borrow", "len", false) => Some(GuardOp::Len),

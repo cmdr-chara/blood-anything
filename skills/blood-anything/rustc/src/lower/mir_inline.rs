@@ -97,6 +97,14 @@ struct MirInline<'a, 'b, 'tcx> {
     fmt_tail: bool,
 }
 
+fn mir_tuple_text(parts: &[String]) -> String {
+    if parts.len() == 1 {
+        format!("(BaTuple1 {{ field0: {} }})", parts[0])
+    } else {
+        format!("({})", parts.join(", "))
+    }
+}
+
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     fn tcx(&self) -> TyCtxt<'tcx> {
         self.lower.tcx
@@ -1106,6 +1114,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             format!("({}).{}", value.text, field.as_usize())
                         } else {
                             match value.ty.kind() {
+                                ty::Tuple(fields) if fields.len() == 1 => {
+                                    format!("({}).field0", value.text)
+                                }
                                 ty::Tuple(_) => format!("({}).{}", value.text, field.as_usize()),
                                 ty::Adt(def, _) => {
                                     let variant = def.non_enum_variant();
@@ -1807,7 +1818,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         for value in &values {
                             parts.push(self.machine_duplicated_text(&value)?);
                         }
-                        let text = format!("({})", parts.join(", "));
+                        let text = mir_tuple_text(&parts);
                         Ok(MirValue {
                             text,
                             ty: dest_ty,
@@ -3240,11 +3251,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             for elem in elems.iter() {
                 parts.push(self.machine_zero(elem)?);
             }
-            return Ok(if parts.len() == 1 {
-                format!("({},)", parts[0])
-            } else {
-                format!("({})", parts.join(", "))
-            });
+            return Ok(mir_tuple_text(&parts));
         }
         if self.lower.program.types.shared_handle_slice(ty) {
             return Ok("[]".into());
@@ -3999,11 +4006,16 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 }) {
                                     return Err("machine fnmut opaque mutable tuple".into());
                                 }
+                                let unary = fields.len() == 1;
                                 fields
                                     .iter()
                                     .enumerate()
                                     .map(|(index, field)| MirValue {
-                                        text: format!("({}).{}", tuple.text, index),
+                                        text: if unary {
+                                            format!("({}).field0", tuple.text)
+                                        } else {
+                                            format!("({}).{}", tuple.text, index)
+                                        },
                                         ty: field,
                                         shape: MirShape::Plain,
                                     })
@@ -4278,6 +4290,20 @@ else "
         ty::GenericArgsRef<'tcx>,
         Vec<MirValue<'tcx>>,
     )> {
+        if let mir::Operand::Move(_) | mir::Operand::Copy(_) = operand {
+            let mut operand_ty = self.place_ty_of(operand);
+            for _ in 0..8 {
+                match operand_ty.kind() {
+                    ty::Ref(_, inner, _) => operand_ty = *inner,
+                    ty::Closure(closure_id, closure_args)
+                        if closure_args.as_closure().upvar_tys().is_empty() =>
+                    {
+                        return Some((*closure_id, *closure_args, Vec::new()));
+                    }
+                    _ => break,
+                }
+            }
+        }
         match operand {
             mir::Operand::Move(place) | mir::Operand::Copy(place) => {
                 if !place.projection.is_empty() {
@@ -4545,6 +4571,68 @@ else "
         })
     }
 
+    // Exact `next` step of a materialized integer `Range`. The Range type is
+    // a rustc lang item and its state is the half-open `(start, end)`
+    // representation used throughout this translator. This avoids entering the
+    // unsafe Step fast path while preserving the observable emptiness and
+    // advancement semantics for every defined input.
+    fn machine_range_next(
+        &mut self,
+        method: rustc_span::def_id::DefId,
+        inputs: &[MirValue<'tcx>],
+        dest_ty: Ty<'tcx>,
+    ) -> Result<Option<MirValue<'tcx>>, String> {
+        let is_next = self
+            .tcx()
+            .opt_associated_item(method)
+            .and_then(|item| item.trait_item_def_id())
+            .is_some_and(|item| self.tcx().is_lang_item(item, LangItem::IteratorNext));
+        if !is_next || inputs.len() != 1 {
+            return Ok(None);
+        }
+        let receiver_ty = inputs[0].ty.peel_refs();
+        if !self.lower.program.types.integer_range(receiver_ty) {
+            return Ok(None);
+        }
+        if !matches!(inputs[0].shape, MirShape::MutablePlace) {
+            return Err("machine range next receiver is not a stable place".into());
+        }
+        let ty::Adt(_, range_args) = receiver_ty.kind() else {
+            return Err("machine range next shape".into());
+        };
+        let item_ty = range_args.type_at(0);
+        let Some(option_def) = dest_ty.ty_adt_def() else {
+            return Err("machine range next output".into());
+        };
+        if !self.tcx().is_lang_item(option_def.did(), LangItem::Option) {
+            return Err("machine range next output type".into());
+        }
+        let ty::Adt(_, option_args) = dest_ty.kind() else {
+            return Err("machine range next option".into());
+        };
+        if option_args.type_at(0) != item_ty {
+            return Err("machine range next item type".into());
+        }
+        let place = inputs[0].text.clone();
+        let bound = self.lower.ty(item_ty)?;
+        let output = self.lower.ty(dest_ty)?;
+        let old = format!("baRangeNext{}x{}", self.depth, inputs.len());
+        let text = format!(
+            "{{ let {old}: {bound} = ({place}).0
+if {old} < ({place}).1 {{
+({place}).0 += 1
+{output}.Some({old})
+}} else {{
+{output}.None
+}} }}"
+        );
+        Ok(Some(MirValue {
+            text,
+            ty: dest_ty,
+            shape: MirShape::Plain,
+        }))
+    }
+
     fn machine_call(
         &mut self,
         id: rustc_span::def_id::DefId,
@@ -4557,6 +4645,33 @@ else "
             .any(|input| Self::shape_has_box_address(&input.shape))
         {
             return Err("machine observable box address call".into());
+        }
+        if inputs.len() == 1
+            && self
+                .tcx()
+                .is_diagnostic_item(rustc_span::Symbol::intern("option_unwrap"), id)
+        {
+            let Some(option_def) = inputs[0].ty.peel_refs().ty_adt_def() else {
+                return Err("machine option unwrap receiver".into());
+            };
+            if !self.tcx().is_lang_item(option_def.did(), LangItem::Option) {
+                return Err("machine option unwrap receiver type".into());
+            }
+            let ty::Adt(_, option_args) = inputs[0].ty.peel_refs().kind() else {
+                return Err("machine option unwrap shape".into());
+            };
+            if option_args.type_at(0) != dest_ty || !self.machine_erased_copy(dest_ty, 0) {
+                return Err("machine option unwrap payload".into());
+            }
+            let payload = format!("baMunwrap{}", self.depth);
+            return Ok(MirValue {
+                text: format!(
+                    "match {} {{ .Some({payload}) => {payload}, .None => {{ assert false }} }}",
+                    inputs[0].text
+                ),
+                ty: dest_ty,
+                shape: MirShape::Plain,
+            });
         }
         if let Some(value) = self.transparent_handle_deref(id, nested_args, &inputs, dest_ty) {
             return Ok(value);
@@ -5086,8 +5201,18 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             return Ok(operation);
         }
         let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
+        if let Some(next) = self.machine_range_next(resolved, &inputs, dest_ty)? {
+            return Ok(next);
+        }
+        // Local helpers can cross this boundary by value only. A reference
+        // or a destructor requires the caller's normal alias and drop tracking.
         if resolved.is_local()
-            || !matches!(self.tcx().def_kind(resolved),
+            && (!inputs.iter().all(|arg| arg.ty.is_numeric() || arg.ty.is_bool() || arg.ty.is_char())
+                || !self.machine_erased_copy(dest_ty, 0))
+        {
+            return Err("machine local call with non-scalar inputs or non-copy result".into());
+        }
+        if !matches!(self.tcx().def_kind(resolved),
                 hir::def::DefKind::Fn | hir::def::DefKind::AssocFn | hir::def::DefKind::Ctor(..))
             || !self.tcx().is_mir_available(resolved)
             || self
@@ -5454,6 +5579,32 @@ impl<'tcx> Lower<'_, 'tcx> {
                 (adjusted, None)
             })
             .collect();
+        let closure_inputs: Vec<Option<(rustc_span::def_id::DefId, ty::GenericArgsRef<'tcx>)>> =
+            hir_args
+                .iter()
+                .map(|arg| {
+                    if !matches!(arg.kind, E::Closure(_)) {
+                        return None;
+                    }
+                    let unadjusted = self.check.expr_ty(arg);
+                    // Only an uncoerced closure value can use the zero-sized
+                    // closure representation. A coercion to `fn` or `dyn Fn`
+                    // erases the statically resolvable closure identity.
+                    if unadjusted != self.check.expr_ty_adjusted(arg)
+                        || !self.check.expr_adjustments(arg).is_empty()
+                    {
+                        return None;
+                    }
+                    let ty::Closure(id, closure_args) = unadjusted.kind() else {
+                        return None;
+                    };
+                    closure_args
+                        .as_closure()
+                        .upvar_tys()
+                        .is_empty()
+                        .then_some((*id, *closure_args))
+                })
+                .collect();
         let input_types: Vec<_> = recovered_inputs.iter().map(|(input, _)| *input).collect();
         let mutable_input_count = input_types
             .iter()
@@ -5525,13 +5676,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             } else {
                 (
                     name.clone(),
-                    recovered_inputs[index]
-                        .1
-                        .map(|(object, implementor)| MirShape::DynConcrete {
-                            object,
-                            implementor,
-                        })
-                        .unwrap_or(MirShape::Plain),
+                    if let Some((closure_id, closure_args)) = closure_inputs[index] {
+                        MirShape::Closure(closure_id, closure_args, Vec::new())
+                    } else {
+                        recovered_inputs[index]
+                            .1
+                            .map(|(object, implementor)| MirShape::DynConcrete {
+                                object,
+                                implementor,
+                            })
+                            .unwrap_or(MirShape::Plain)
+                    },
                 )
             };
             env.insert(
@@ -5622,7 +5777,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 lines.extend(setup.iter().cloned());
                 continue;
             }
-            let value = self.expr(arg)?;
+            let value = if closure_inputs[index].is_some() {
+                "()".into()
+            } else {
+                self.expr(arg)?
+            };
             // A borrowed input cannot bind a composite expression directly:
             // the owner inside the block would die at the block end. Rust
             // keeps the temporary in the caller frame, so bind it first and

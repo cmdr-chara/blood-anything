@@ -2263,6 +2263,12 @@ fn wide_fibonacci() {
         classical_fibonacci, fibonacci, logarithmic_fibonacci, matrix_fibonacci,
         memoized_fibonacci, recursive_fibonacci,
     };
+    println!("test \"integer partitions with wide indexed updates\" {{");
+    for n in [1, 2, 5, 7, 100, 500] {
+        let expected = the_algorithms_rust::dynamic_programming::partition(n);
+        check_words(&format!("partition({n})"), expected);
+    }
+    println!("}}");
     for n in 0..=186 {
         if n % 10 == 0 {
             println!("test \"Fibonacci from {n}\" {{");
@@ -4435,6 +4441,17 @@ fn log_kvs_forwarding() {
 }
 
 fn levels() {
+    println!("test \"level iterator initial ranges\" {{");
+    for (constructor, range) in [
+        ("Level_iter", log::Level::iter().map(|level| level as usize).collect::<Vec<_>>()),
+        ("LevelFilter_iter", log::LevelFilter::iter().map(|level| level as usize).collect()),
+    ] {
+        let start = range[0];
+        let end = start + range.len();
+        assert!(range.into_iter().eq(start..end));
+        println!("    assert {constructor}().iter == ({start}u64, {end}u64)");
+    }
+    println!("}}");
     for (i, (constructor, builder)) in [
         ("Metadata__a__builder", log::Metadata::builder()),
         ("MetadataBuilder__a__new", log::MetadataBuilder::new()),

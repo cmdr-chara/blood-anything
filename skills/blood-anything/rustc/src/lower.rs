@@ -253,6 +253,7 @@ pub struct Lower<'a, 'tcx> {
     pattern_guards: RefCell<Vec<String>>,
     or_pattern_depth: std::cell::Cell<u32>,
     bindings: HashMap<hir::HirId, String>,
+    expr_substitutions: HashMap<hir::HirId, String>,
     local_names: RefCell<LocalNames>,
     origins: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
@@ -571,6 +572,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             },
             effects: program.functions[&key].effects.clone(),
             bindings,
+            expr_substitutions: HashMap::new(),
             local_names: RefCell::new(local_names),
             origins,
             aliases: HashMap::new(),
@@ -6461,6 +6463,43 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         ]))
     }
 
+    // An indexed write to a boxed array evaluates the RHS, then the index.
+    // Both can mutate the array, so only read the snapshot after both finish.
+    fn box_array_write(&mut self, place: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
+        let E::Index(base, index, _) = place.kind else {
+            return Err("mutable Box dereference".into());
+        };
+        let element = self.check.expr_ty(place);
+        if !self.local_field_place(base)
+            || !self.box_copy_adjustment(base)
+            || !self.snapshot_index(base, index, element)
+            || wide_int(element)
+            || matches!(base.kind, E::Field(parent, _) if self.box_write_place(parent))
+            || !(element.is_numeric() || element.is_bool() || element.is_char())
+        {
+            return Err("mutable Box dereference".into());
+        }
+        let previous = std::mem::replace(&mut self.suppress_box_copy, true);
+        let mut setup = Vec::new();
+        let target = self.exclusive_place(base, &mut setup);
+        self.suppress_box_copy = previous;
+        let target = target?.ok_or("mutable Box place")?;
+        if !setup.is_empty() {
+            return Err("computed mutable Box place".into());
+        }
+        let n = place.hir_id.local_id.as_u32();
+        let rhs = self.unique_local(format!("baBoxRhs{n}"));
+        let at = self.unique_local(format!("baBoxIndex{n}"));
+        let array = self.unique_local(format!("baBoxArray{n}"));
+        Ok(block(&[
+            format!("let {rhs}: {} = {}", self.ty(element)?, self.value(value)?),
+            format!("let {at}: u64 = {}", self.expr(index)?),
+            format!("let {array} = {target}.get()"),
+            format!("{array}[{at}] = {rhs}"),
+            format!("{target}.set(move {array})"),
+        ]))
+    }
+
     // Both plain and primitive compound assignments evaluate the RHS before
     // the place. Hold it across the loan call, then project from the same
     // single-element view used for a method receiver.
@@ -8321,9 +8360,35 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         self.check.expr_ty(index) == self.tcx.types.usize
             && match self.check.expr_ty(base).peel_refs().kind() {
                 ty::Slice(_) | ty::Array(..) => true,
+                // Box<[T]> uses the built-in slice index through Box's
+                // dereference. The type renderer stores this slice as Vec<T>.
+                ty::Adt(def, args) if def.is_box() => {
+                    self.program.types.global_allocator(args) && args.type_at(0).is_slice()
+                }
                 ty::Adt(def, _) => self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()),
                 _ => false,
             }
+    }
+
+    // A shared slice snapshot and a copied Box<[T; N]> both support
+    // indexed reads. Neither proves a writable place.
+    fn snapshot_index(&self, base: &Expr<'tcx>, index: &Expr<'tcx>, result: Ty<'tcx>) -> bool {
+        if self.check.expr_ty(index) != self.tcx.types.usize {
+            return false;
+        }
+        let types = &self.program.types;
+        let container = self.check.expr_ty(base).peel_refs();
+        let element = if let Some(element) = types.shared_handle_slice_element(container) {
+            element
+        } else if let Some(inner) = types.boxed_value(container)
+            && let ty::Array(element, _) = *inner.kind()
+            && self.box_copy_adjustment(base)
+        {
+            element
+        } else {
+            return false;
+        };
+        element == result && types.is_copy(element)
     }
 
     pub(super) fn byte_text_view(
@@ -8494,6 +8559,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
     }
 
     pub fn expr(&mut self, e: &'tcx Expr<'tcx>) -> Code {
+        if let Some(code) = self.expr_substitutions.get(&e.hir_id) {
+            return Ok(code.clone());
+        }
         if self.indexed_loan_arms.remove(&e.hir_id) {
             return self.return_value(e);
         }
@@ -9165,6 +9233,9 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 Err("borrowed place alias".into())
             }
             E::Assign(x, y, _) if wide_int(self.check.expr_ty(x)) => {
+                if matches!(x.kind, E::Index(..)) {
+                    return self.wide_assign_indexed(x, y);
+                }
                 Ok(format!("{} = {}", self.wide_place(x)?, self.wide_value(y)?))
             }
             E::Assign(x, y, _) => {
@@ -9244,7 +9315,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     if self.box_replacement_target(x).is_some() {
                         return self.box_replacement(x, y);
                     }
-                    return Err("mutable Box dereference".into());
+                    return self.box_array_write(x, y);
                 }
                 if self.payload_stores.contains_key(&x.hir_id)
                     && let E::Index(base, index, _) = x.kind
@@ -9396,31 +9467,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     return Err("overloaded compound assignment".into());
                 }
                 if wide_int(place) {
+                    if matches!(x.kind, E::Index(..)) {
+                        return self.wide_compound_indexed(x, y, op);
+                    }
                     let lhs = self.wide_place(x)?;
-                    let value = if shift {
-                        let current = self.wide_value(x)?;
-                        let count = self.shift_count(place, y)?;
-                        self.wide_shift_ordered(x, current, count, &op[..2], true)?
-                    } else if matches!(op, "&=" | "|=" | "^=") {
-                        self.wide_bitwise_assign(x, y, &op[..1])?
-                    } else if matches!(op, "+=" | "-=" | "*=")
-                        && wide_int(place)
-                    {
-                        let overflow = if self.tcx.sess.overflow_checks() {
-                            wide::Overflow::Trap
-                        } else {
-                            wide::Overflow::Wrap
-                        };
-                        self.wide_arithmetic(x, y, &op[..1], overflow, true)?
-                    } else if matches!(op, "/=" | "%=") && wide_int(place) {
-                        if place.is_signed() {
-                            self.wide_signed_divrem(x, y, &op[..1], true)?
-                        } else {
-                            self.wide_unsigned_divrem(x, y, &op[..1], true)?
-                        }
-                    } else {
-                        return Err("compound 128-bit assignment".into());
-                    };
+                    let value = self.wide_compound_value(x, y, op)?;
                     return Ok(format!("{lhs} = {value}"));
                 }
                 if let Some(code) = self.loan_field_assignment(x, op, y)? {
@@ -9962,7 +10013,20 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         ),
                     ]));
                 }
-                if !self.range_full(index) && !self.builtin_index(x, index) {
+                let snapshot = self.snapshot_index(x, index, ty);
+                // Rust evaluates the place before the index but reads the element
+                // afterwards. An index can replace the box or change its contents.
+                if snapshot && container.is_box() && !self.repeatable_index(index) {
+                    if !self.local_field_place(x) {
+                        return Err("computed boxed array read".into());
+                    }
+                    let at = self.unique_local(format!("baBoxIndex{}", e.hir_id.local_id.as_u32()));
+                    return Ok(block(&[
+                        format!("let {at}: u64 = {}", self.expr(index)?),
+                        format!("{}[{at}]", self.slice_operand(x)?),
+                    ]));
+                }
+                if !self.range_full(index) && !self.builtin_index(x, index) && !snapshot {
                     let Some(id) = self.check.type_dependent_def_id(e.hir_id) else {
                         return Err("overloaded index".into());
                     };

@@ -1723,6 +1723,319 @@ fn cell_service<'a>(module: &'a str, signature: &str) -> &'a str {
         .expect("thread-local cell service")
 }
 
+fn queue_layer(name: &str, service: &str, item: &str) -> String {
+    format!(r#"layer {name}: {service} {{
+    let state: std.sync.Mutex<Vec<{item}>> = std.sync.Mutex.new<Vec<{item}>>([])
+    fn len() -> u64 {{ state.with(|mut items| items.len()) }}
+    fn clear() {{ state.with(|mut items| items.clear()) }}
+    fn push(value: {item}) {{ state.with(|mut items| items.push(value.clone())) }}
+    fn take() -> Vec<{item}> {{ state.with(|mut items| std.mem.replace(mut items, [])) }}
+}}
+"#)
+}
+
+fn render_queue(module: &str) -> String {
+    use pz_lua_api::bind_fbo_anim_debug::{
+        queue_render_chunk_invalidation, take_render_chunk_invalidations,
+    };
+    let service = cell_service(module, "pub fn queue_render_chunk_invalidation(");
+    assert_eq!(service, cell_service(module, "pub fn take_render_chunk_invalidations("));
+    let mut tests = String::from("namespace ba_pz_lua_api\n");
+    tests.push_str(&queue_layer("Chunks", service, "(i32, i32, i32, u64)"));
+    tests.push_str("test \"drain queued render invalidations\" {\n    provide { Chunks } {\n");
+    for (batch, inputs) in [
+        vec![], vec![(i32::MIN, i32::MAX, -1, u64::MAX), (0, 1, 2, 0)],
+        vec![], vec![(7, -8, 9, 1 << 63)],
+    ].into_iter().enumerate() {
+        for (x, y, z, flags) in inputs {
+            queue_render_chunk_invalidation(x, y, z, flags);
+            writeln!(tests, "        queue_render_chunk_invalidation({x}i32, {y}i32, {z}i32, {flags}u64)").unwrap();
+        }
+        let queue = take_render_chunk_invalidations();
+        writeln!(tests, "        let batch{batch} = take_render_chunk_invalidations()").unwrap();
+        writeln!(tests, "        assert batch{batch}.len() == {}u64", queue.len()).unwrap();
+        for (i, (x, y, z, flags)) in queue.into_iter().enumerate() {
+            writeln!(tests, "        assert batch{batch}[{i}] == ({x}i32, {y}i32, {z}i32, {flags}u64)").unwrap();
+        }
+    }
+    tests.push_str("    }\n}\n");
+    tests
+}
+
+fn spawn_queue(module: &str) -> String {
+    use pz_kahlua::{TableRef, Thread, stdlib};
+    use pz_lua_api::bind_world::{lua_world::take_spawn_origins, register};
+
+    let mut thread = Thread::new(TableRef::new());
+    stdlib::install(&mut thread, None).unwrap();
+    register(&mut thread);
+    let fs = Rc::new(std::cell::RefCell::new(pz_fs::GameFs::new(".")));
+    pz_lua_api::bind_world::lua_world::register(&mut thread, fs);
+    let source = "getWorld():registerSpawnOrigin(1, 2, 3, 4, nil)";
+    let script = stdlib::load_string(source, Some("origins"), thread.globals().clone()).unwrap();
+    thread.call(&script, &[]).unwrap();
+    let origins = take_spawn_origins();
+    assert_eq!(origins.len(), 1);
+    assert!(take_spawn_origins().is_empty());
+    let service = cell_service(module, "pub fn take_spawn_origins(");
+    let layer = queue_layer("Origins", service, "(i32, i32, i32, i32)");
+    format!(r#"namespace ba_pz_lua_api
+{layer}
+test "drain registered spawn origins" {{
+    provide {{ Origins }} {{
+        {service}.push((1, 2, 3, 4))
+        assert take_spawn_origins() == {origins:?}
+        assert take_spawn_origins().len() == 0u64
+    }}
+}}
+"#)
+}
+
+fn lot_intensity() -> String {
+    use pz_world::map_files::LotHeader;
+    let mut header = LotHeader::new(0, 0);
+    let mut data = [0u8; 1024];
+    for (index, intensity) in [(0, 255), (31, 1), (32, 128), (1023, 77)] {
+        header.set_zombie_intensity(index, intensity);
+        data[index] = intensity;
+    }
+    let mut test = format!(r#"namespace ba_pz_world
+test "boxed lot intensity at row boundaries" {{
+    let data: [u8; 1024] = {data:?}
+    let header = LotHeader {{
+        cell_x: 0, cell_y: 0, width: 0, height: 0, min_level: 0, max_level: 0,
+        version: 0, fixed2x: false, tiles_used: [], zombie_intensity: std.Box.new(data),
+        map_files: 0, file_name: "", absolute_file_path: Ext_std__path__PathBuf {{ encoded: [] }},
+        adjacent_cells: [false, false, false, false, false, false, false, false]
+    }}
+"#);
+    for index in [0, 1, 31, 32, 1022, 1023] {
+        writeln!(test, "    assert map_files__LotHeader_get_zombie_intensity(header, {index}u64) == {}u8", header.get_zombie_intensity(index)).unwrap();
+    }
+    test.push_str("}\n");
+    test
+}
+
+fn population_rng() -> String {
+    use pz_popman::native::rand::{Mt19937, NativeRand};
+
+    let mut mt = Mt19937::new(5489);
+    let mut test = String::from(r#"namespace ba_pz_popman
+test "boxed generator state across wraps" {
+    let mt = native__rand__Mt19937_new(5489)
+    let draws: u64 = 0
+    let value: u32 = 0
+"#);
+    let mut draws = 0;
+    for end in [1, 623, 624, 625, 10_000] {
+        let mut value = 0;
+        while draws < end {
+            value = mt.next_u32();
+            draws += 1;
+        }
+        writeln!(test, "    while draws < {end}u64 {{").unwrap();
+        test.push_str("        value = native__rand__Mt19937_next_u32(mut mt)\n        draws += 1\n    }\n");
+        writeln!(test, "    assert value == {value}u32").unwrap();
+        let (state, pos) = mt.raw();
+        writeln!(test, "    let raw{end} = native__rand__Mt19937_raw(mt)").unwrap();
+        writeln!(test, "    assert raw{end}.1 == {pos}u64").unwrap();
+        for i in [0, 396, 397, 623] {
+            writeln!(test, "    assert raw{end}.0[{i}] == {}u32", state[i]).unwrap();
+        }
+    }
+    test.push_str("    let rng = native__rand__NativeRand_new(0)\n");
+    let mut rng = NativeRand::new(0);
+    for max in [-1, 0, 1, 7, i32::MAX] {
+        let expected = rng.next(max);
+        writeln!(test, "    assert native__rand__NativeRand_next(mut rng, {max}i32) == {expected}i32").unwrap();
+    }
+    for (a, b) in [(7, -3), (0, 0), (i32::MIN, i32::MAX)] {
+        let expected = rng.next_range(a, b);
+        writeln!(test, "    assert native__rand__NativeRand_next_range(mut rng, {a}i32, {b}i32) == {expected}i32").unwrap();
+    }
+    for (a, b) in [(-0.0f32, 0.0f32), (7.25, -9.5), (-0.5, 3.75)] {
+        let expected = rng.next_float(a, b).to_bits();
+        writeln!(test, "    assert native__rand__NativeRand_next_float(mut rng, f32.from_bits({}u32), f32.from_bits({}u32)).to_bits() == {expected}u32", a.to_bits(), b.to_bits()).unwrap();
+    }
+    test.push_str("}\n");
+    test
+}
+
+fn layered_noise() -> String {
+    use pz_erosion::noise::Noise2D;
+
+    let perm: Vec<i32> = (0..256).rev().collect();
+    let mut noise = Noise2D::new(perm.clone().into());
+    noise.add_layer(0, 1.0, 1.0);
+    // Seed zero repeats the permutation twice in the layer's lookup table.
+    let table = perm.repeat(2);
+    let mut test = format!(r#"namespace ba_pz_erosion
+test "shared permutation and boxed noise table" {{
+    let table: [i32; 512] = {table:?}
+    let layer0 = Layer {{ freq: 1.0f32, amp: 1.0f32, p: std.Box.new(table) }}
+    let noise = Noise2D {{ perm: {perm:?}, layers: [layer0] }}
+"#);
+    for (x, y) in [(0.0f32, -0.0f32), (0.25, 0.5), (-1.75, 4.25), (254.75, 255.25), (510.0, -255.0)] {
+        let expected = noise.layered_noise(x, y).to_bits();
+        writeln!(test, "    assert noise__Noise2D_layered_noise(noise, f32.from_bits({}u32), f32.from_bits({}u32)).to_bits() == {expected}u32", x.to_bits(), y.to_bits()).unwrap();
+    }
+    test.push_str("}\n");
+    test
+}
+
+fn depth_pixels() -> String {
+    use pz_render::{TextureManager, image::ImageData, tile_depth::texture::TilesetDepthTexture};
+
+    let mut sheet = TilesetDepthTexture::new(Path::new("."), "walls", 1, 1, false);
+    let mut textures = TextureManager::new();
+    let (width, height) = (sheet.tile_width(), sheet.tile_height());
+    let mut rgba = vec![0u8; (width * height * 4) as usize];
+    let samples = [(0, 0, 0), (1, 0, 127), (0, 1, 128), (width - 1, height - 1, 255)];
+    let mut test = format!(r#"namespace ba_pz_render
+test "depth pixels before and after upload" {{
+    let pixels: Vec<f32> = []
+    while pixels.len() < {}u64 {{ pixels.push(-1.0f32) }}
+"#, width * height);
+    for (x, y, blue) in samples {
+        let index = (x + y * width) as usize;
+        rgba[4 * index + 2] = blue;
+        rgba[4 * index + 3] = 255;
+        writeln!(test, "    pixels[{index}u64] = f32.from_bits({}u32)", (blue as f32 / 255.0).to_bits()).unwrap();
+    }
+    let image = ImageData::from_pixels(width, height, rgba);
+    for (name, keep, data) in [("kept", true, ".Some(pixels)"), ("released", false, ".None")] {
+        sheet.load_image(&image, &mut textures, keep);
+        let tile = sheet.tile(0).unwrap();
+        assert_eq!(tile.pixels().is_some(), keep);
+        writeln!(test, r#"    let {name} = TileDepthTexture {{ tileset: "walls", index: 0, columns: 1, width: {width}, height: {height}, name: "walls_0", pixels: {data}, empty: false, texture: .None, plane: .None }}"#).unwrap();
+        for (x, y, _) in samples.into_iter().chain([(1, 1, 0)]) {
+            writeln!(test, "    assert tile_depth__texture__TileDepthTexture_pixel({name}, {x}, {y}).to_bits() == {}u32", tile.pixel(x, y).to_bits()).unwrap();
+        }
+    }
+    test.push_str("}\n");
+    test
+}
+
+fn splash_queue(module: &str) -> String {
+    use pz_kahlua::{Thread, stdlib};
+    use pz_lua_api::bind_world::{drain_water_splashes, register, set_cell, square_value};
+    use pz_world::{IsoCell, IsoChunk, IsoGridSquare};
+
+    let mut cell = IsoCell::default();
+    let mut chunk = IsoChunk::new(12, 25);
+    chunk.set_square(4, 0, 0, Some(IsoGridSquare::new(100, 200, 0).into()));
+    cell.chunks.insert((12, 25), chunk);
+    set_cell(Some(cell));
+    let mut thread = Thread::new(TableRef::new());
+    stdlib::install(&mut thread, None).unwrap();
+    register(&mut thread);
+    thread.globals().set_str("sq", square_value(100, 200, 0));
+    let source = "sq:startWaterSplash(true, 0.25, -0.5) sq:startWaterSplash(false)";
+    let script = stdlib::load_string(source, Some("splash"), thread.globals().clone()).unwrap();
+    thread.call(&script, &[]).unwrap();
+    let requests = drain_water_splashes();
+    set_cell(None);
+    assert_eq!(requests.len(), 2);
+    assert!(drain_water_splashes().is_empty());
+
+    let key = cell_service(module, "pub fn drain_water_splashes(");
+    assert_eq!(key, cell_service(module, "pub fn reset_water_splashes("));
+    let layer = queue_layer("Splashes", key, "WaterSplashRequest");
+    let mut tests = format!(r#"namespace ba_pz_lua_api
+{layer}
+test "drain water splash records" {{
+    provide {{ Splashes }} {{
+        {key}.push(WaterSplashRequest {{ x: 100, y: 200, z: 0, big: true, offset: .Some((0.25f32, -0.5f32)) }})
+        {key}.push(WaterSplashRequest {{ x: 100, y: 200, z: 0, big: false, offset: .None }})
+        let events = drain_water_splashes()
+        assert events.len() == 2u64
+        assert drain_water_splashes().len() == 0u64
+"#);
+    for (i, event) in requests.iter().enumerate() {
+        writeln!(tests, "        assert events[{i}].x == {} && events[{i}].y == {} && events[{i}].z == {}", event.x, event.y, event.z).unwrap();
+        writeln!(tests, "        assert events[{i}].big == {}", event.big).unwrap();
+        let check = match event.offset {
+            Some((x, y)) => format!(".Some(p) => p.0.to_bits() == {}u32 && p.1.to_bits() == {}u32, .None => false", x.to_bits(), y.to_bits()),
+            None => ".Some(_) => false, .None => true".to_owned(),
+        };
+        writeln!(tests, "        assert match events[{i}].offset {{ {check} }}").unwrap();
+    }
+    tests.push_str("    }\n}\n");
+    tests
+}
+
+fn forced_state(module: &str) -> String {
+    use pz_kahlua::{Thread, stdlib};
+    use pz_lua_api::bind_game_window::{ForcedState, register, take_forced_state};
+
+    let mut thread = Thread::new(TableRef::new());
+    stdlib::install(&mut thread, None).unwrap();
+    register(&mut thread, None, Path::new("Zomboid"));
+    let key = cell_service(module, "pub fn take_forced_state(");
+    let mut tests = format!(r#"namespace ba_pz_lua_api
+layer PendingState: {key} {{
+    let slot: std.sync.Mutex<Option<Option<ForcedState>>> = std.sync.Mutex.new<Option<Option<ForcedState>>>(.None)
+    fn get() -> Option<Option<ForcedState>> {{ slot.with(|mut value| value.clone()) }}
+    fn set(next: Option<Option<ForcedState>>) {{ slot.with(|mut value| {{ value = next }}) }}
+}}
+test "distinguish missing, cleared and queued next states" {{
+    provide {{ PendingState }} {{
+"#);
+    for change in [None, Some("LoadingQueueState.new()"), None, Some("nil"), None] {
+        if let Some(arg) = change {
+            let source = format!("forceChangeState({arg})");
+            let script = stdlib::load_string(&source, Some("state"), thread.globals().clone()).unwrap();
+            thread.call(&script, &[]).unwrap();
+            let value = if arg == "nil" { ".None" } else { ".Some(.LoadingQueue)" };
+            writeln!(tests, "        {key}.set(.Some({value}))").unwrap();
+        }
+        let expected = match take_forced_state() {
+            None => 0,
+            Some(None) => 1,
+            Some(Some(ForcedState::LoadingQueue)) => 2,
+        };
+        writeln!(tests, "        assert (match take_forced_state() {{ .None => 0i32, .Some(state) => match state {{ .None => 1i32, .Some(_) => 2i32 }} }}) == {expected}i32").unwrap();
+    }
+    tests.push_str("    }\n}\n");
+    tests
+}
+
+fn vehicle_queues(lua: &str, physics: &str) -> String {
+    use pz_kahlua::{TableRef, Thread};
+    use pz_vehicles::{lua, physics::{Bullet, JniError, take_exceptions}};
+
+    let errors = cell_service(lua, "pub fn take_errors(");
+    let exceptions = cell_service(physics, "pub fn take_exceptions(");
+    assert_ne!(errors, exceptions);
+    let mut tests = String::from("namespace ba_pz_vehicles\n");
+    tests.push_str(&queue_layer("Messages", errors, "str"));
+    tests.push_str(&queue_layer("Exceptions", exceptions, "str"));
+    tests.push_str("test \"independent vehicle error queues\" {\n    provide { Messages, Exceptions } {\n");
+    let mut thread = Thread::new(TableRef::new());
+    lua::with_thread(&mut thread, || {
+        assert!(lua::function_object("missing").is_none());
+        assert!(lua::function_object("雪").is_none());
+    });
+    Bullet::call::<()>(|_| Err(JniError::Runtime("test")));
+    for (key, method, first, second) in [
+        (errors, "take_errors", lua::take_errors(), lua::take_errors()),
+        (exceptions, "take_exceptions", take_exceptions(), take_exceptions()),
+    ] {
+        assert!(!first.is_empty() && second.is_empty());
+        for text in &first {
+            writeln!(tests, "        {key}.push(\"{}\")", text.escape_unicode()).unwrap();
+        }
+        writeln!(tests, "        let {method}_values = {method}()").unwrap();
+        writeln!(tests, "        assert {method}_values.len() == {}u64", first.len()).unwrap();
+        for (i, text) in first.iter().enumerate() {
+            writeln!(tests, "        assert {method}_values[{i}] == \"{}\"", text.escape_unicode()).unwrap();
+        }
+        writeln!(tests, "        assert {method}().len() == 0u64").unwrap();
+    }
+    tests.push_str("    }\n}\n");
+    tests
+}
+
 fn basement_registry(module: &str) -> String {
     use pz_kahlua::{TableRef, Thread, stdlib};
     use pz_lua_api::bind_basements::{before_on_load_map_zones, per_map, register};
@@ -2872,7 +3185,21 @@ fn main() -> std::io::Result<()> {
     let players = std::fs::read_to_string(output.join("pz_lua_api/bind_players/mod.blood"))?;
     let window = std::fs::read_to_string(output.join("pz_lua_api/bind_game_window/mod.blood"))?;
     std::fs::write(output.join("save_requests_test.blood"), save_requests(&window))?;
+    std::fs::write(output.join("forced_state_test.blood"), forced_state(&window))?;
     std::fs::write(output.join("player_count_test.blood"), player_count(&players))?;
+    let render = std::fs::read_to_string(output.join("pz_lua_api/bind_fbo_anim_debug/mod.blood"))?;
+    std::fs::write(output.join("render_queue_test.blood"), render_queue(&render))?;
+    std::fs::write(output.join("depth_pixels_test.blood"), depth_pixels())?;
+    std::fs::write(output.join("lot_intensity_test.blood"), lot_intensity())?;
+    std::fs::write(output.join("layered_noise_test.blood"), layered_noise())?;
+    std::fs::write(output.join("population_rng_test.blood"), population_rng())?;
+    let spawn = std::fs::read_to_string(output.join("pz_lua_api/bind_world/lua_world/mod.blood"))?;
+    std::fs::write(output.join("spawn_queue_test.blood"), spawn_queue(&spawn))?;
+    let world = std::fs::read_to_string(output.join("pz_lua_api/bind_world/mod.blood"))?;
+    std::fs::write(output.join("splash_queue_test.blood"), splash_queue(&world))?;
+    let lua = std::fs::read_to_string(output.join("pz_vehicles/lua/mod.blood"))?;
+    let physics = std::fs::read_to_string(output.join("pz_vehicles/physics/mod.blood"))?;
+    std::fs::write(output.join("vehicle_queues_test.blood"), vehicle_queues(&lua, &physics))?;
     let maps = std::fs::read_to_string(output.join("pz_lua_api/bind_basements/mod.blood"))?;
     std::fs::write(output.join("registry_test.blood"), basement_registry(&maps))?;
     let visited = std::fs::read_to_string(output.join("pz_lua_api/worldmap/visited/mod.blood"))?;
