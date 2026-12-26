@@ -559,7 +559,30 @@ fn geometry() {
     println!("}}");
 }
 
+fn ipv4_addresses() {
+    use the_algorithms_rust::conversions::{Ipv4Error, ipv4_to_decimal};
+
+    println!("test \"IPv4 octets and parse errors\" {{");
+    for address in [
+        "", "1.2.3", "1.2.3.4.5", ".1.2.3", "1..2.3", "1.2.3.",
+        "0.0.0.0", "255.255.255.255", "127.0.0.1", "001.+2.003.4",
+        "0.0.0.256", "4294967295.2.3.4", "4294967296.2.3.4",
+        "é.2.3.4", "-1.2.3.4", "1. 2.3.4", "256.x.1.2", "x.256.1.2",
+    ] {
+        let arm = match ipv4_to_decimal(address) {
+            Ok(value) => format!(".Ok(n) => n == {value}u32"),
+            Err(Ipv4Error::InvalidOctet(value)) => format!(
+                ".Err(e) => match e.value {{ .InvalidOctet {{ field0: n }} => n == {value}u32, _ => false }}"
+            ),
+            Err(error) => format!(".Err(e) => e.value is .{error:?}"),
+        };
+        println!("    assert match (try ipv4_to_decimal({address:?})) {{ {arm}, _ => false }}");
+    }
+    println!("}}");
+}
+
 pub fn compare() {
+    ipv4_addresses();
     geometry();
     println!("test \"LZ77 search buffers\" {{");
     let prefix = "compression__lz77__LZ77Compressor_";

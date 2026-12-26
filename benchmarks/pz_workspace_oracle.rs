@@ -780,7 +780,10 @@ fn view_record(types: &str, name: &str, inputs: &[(&str, String)]) -> String {
                     format!("[{}]", vec![view_record(types, element, &[]); 4].join(", "))
                 }
                 "[f32; 4]" => "[0.0f32, 0.0f32, 0.0f32, 0.0f32]".into(),
+                "[bool; 4]" => "[false, false, false, false]".into(),
                 "ba_pz_entity.RuntimeComponentsView" => format!("{ty} {{ entries: 0u64 }}"),
+                _ if ty.starts_with("Map<") => "Map.new()".into(),
+                _ if ty.starts_with("Set<") => "Set.new()".into(),
                 _ if ty.starts_with("Option<") => ".None".into(),
                 _ if ty.starts_with("Vec<") => "[]".into(),
                 _ => view_record(types, ty, &[]),
@@ -3657,6 +3660,33 @@ fn numeric_methods(output: &Path) -> std::io::Result<()> {
     std::fs::write(output.join("bounded_random_test.blood"), tests)
 }
 
+fn cached_revision(output: &Path) -> std::io::Result<()> {
+    let types = std::fs::read_to_string(output.join("pz_core/mod.blood"))?;
+    let state = view_record(&types, "CoreView", &[]);
+    let mut tests = String::from("namespace ba_pz_core\n");
+    for first in ["git_sha", "git_revision"] {
+        let mut core = pz_core::core::Core::new();
+        writeln!(tests, "test \"cache {first} first\" {{\n    let core = {state}").unwrap();
+        let mut sha = false;
+        let mut revision = false;
+        for method in [first, first, "git_revision", "git_sha"] {
+            let (field, expected) = if method == "git_sha" {
+                sha = true;
+                ("git_sha", core.get_git_sha())
+            } else {
+                revision = true;
+                ("git_revision_string", core.get_git_revision())
+            };
+            writeln!(tests, "    assert core__Core_get_{method}(mut core) == {expected:?}").unwrap();
+            writeln!(tests, "    assert match core.{field} {{ .Some(text) => text == {expected:?}, .None => false }}").unwrap();
+            writeln!(tests, "    assert core.git_sha.is_some() == {sha}").unwrap();
+            writeln!(tests, "    assert core.git_revision_string.is_some() == {revision}").unwrap();
+        }
+        tests.push_str("}\n");
+    }
+    std::fs::write(output.join("cached_revision_test.blood"), tests)
+}
+
 fn optional_vectors(output: &Path) -> std::io::Result<()> {
     use pz_scripts::objects::entity::components::crafting::CraftRecipe;
     use pz_scripts::objects::recipes::{Fixing, Recipe};
@@ -3854,6 +3884,7 @@ fn main() -> std::io::Result<()> {
     let output = Path::new(&output);
     numeric_methods(output)?;
     optional_vectors(output)?;
+    cached_revision(output)?;
     indexed_loans(output)?;
     std::fs::write(output.join("xml_prolog_test.blood"), xml_probe::prologs())?;
     let (paths, lua_strings) = paths_and_lua_strings();

@@ -33,6 +33,90 @@ class StdBatch3(unittest.TestCase):
         report = json.loads((output / "translation.json").read_text())
         return report, {item["name"]: item for item in report["functions"]}
 
+    def test_question_mark_on_number_with_unit_error(self):
+        source = self.root / "parse.rs"
+        source.write_text("""
+use std::num::ParseIntError;
+pub enum Failure { Invalid, Range }
+impl From<ParseIntError> for Failure {
+    fn from(_: ParseIntError) -> Self { Self::Invalid }
+}
+pub fn parse_pair(text: &str, visits: &mut u64) -> Result<u64, Failure> {
+    let n = { *visits += 1; text }.parse::<i16>()?;
+    *visits += 10;
+    if n < 0 { return Err(Failure::Range); }
+    Ok(n as u64)
+}
+pub fn compare(seed: u64) -> u64 {
+    let text = match seed % 6 {
+        0 => "32767", 1 => "-32768", 2 => "32768", 3 => "?", 4 => "+7", _ => "",
+    };
+    let mut visits = 0;
+    let result = match parse_pair(text, &mut visits) {
+        Ok(n) => n, Err(e) => match e { Failure::Invalid => 70, Failure::Range => 80 },
+    };
+    result * 100 + visits
+}
+pub enum Other { Empty, Invalid }
+impl From<ParseIntError> for Other {
+    fn from(error: ParseIntError) -> Self {
+        match error.kind() {
+            std::num::IntErrorKind::Empty => Self::Empty,
+            _ => Self::Invalid,
+        }
+    }
+}
+pub fn inspect(text: &str) -> Result<u32, Other> {
+    let value = text.parse::<u32>()?;
+    Ok(value)
+}
+pub enum Effect { Failed }
+impl From<ParseIntError> for Effect {
+    fn from(_: ParseIntError) -> Self {
+        println!("failed");
+        Self::Failed
+    }
+}
+pub fn print_on_error(text: &str) -> Result<u32, Effect> {
+    let value = text.parse::<u32>()?;
+    Ok(value)
+}
+""")
+        report, functions = self.translate(source, self.root / "parse", "--verify", "--edges", "--count", "256")
+        self.assertEqual(report["verified_symbols"], ["compare"])
+        self.assertEqual(report["verified_samples"], 256)
+        for name in ["inspect", "print_on_error"]:
+            self.assertTrue(functions[name]["todo"])
+
+    def test_clone_lazily_initialized_string(self):
+        source = self.root / "cached.rs"
+        source.write_text("""
+pub struct Cache { pub value: Option<String> }
+pub fn read(cache: &mut Cache) -> String {
+    cache.value.get_or_insert_with(|| "東京".to_string()).clone()
+}
+pub fn skip(cache: &mut Cache) -> String {
+    cache.value.get_or_insert_with(|| "x"[..2].to_string()).clone()
+}
+pub fn captured(cache: &mut Cache, value: String) -> String {
+    cache.value.get_or_insert_with(|| value).clone()
+}
+pub fn check(seed: u64) -> u64 {
+    let mut cache = Cache { value: None };
+    if seed % 2 == 0 { cache.value = Some("café".to_string()); }
+    let mut first = read(&mut cache);
+    first.push('!');
+    let second = skip(&mut cache);
+    if cache.value.unwrap() != second { return 0; }
+    (first.len() * 100 + second.len()) as u64
+}
+""")
+        output = self.root / "cached"
+        report, functions = self.translate(source, output, "--verify", "--edges", "--count", "128")
+        self.assertTrue(functions["captured"]["todo"])
+        self.assertEqual(report["verified_symbols"], ["check"])
+        self.assertEqual(report["verified_samples"], 128)
+
     def test_push_into_optional_vector(self):
         source = self.root / "optional_vec.rs"
         source.write_text("""

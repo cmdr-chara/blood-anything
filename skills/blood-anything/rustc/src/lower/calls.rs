@@ -8485,6 +8485,30 @@ pub(super) fn scan_error_conversion<'tcx>(
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // A parse helper preserves success and the number but erases the error
+    // payload. Only inline a From body which unconditionally returns a unit
+    // variant. A binding pattern can read the input or have drop effects.
+    fn constant_error_variant(&self, key: Key<'tcx>, target: Ty<'tcx>) -> Option<String> {
+        let local = key.id.as_local()?;
+        let body = self.tcx.hir_body_owned_by(local);
+        let [param] = body.params else { return None };
+        if !matches!(param.pat.kind, PatKind::Wild) {
+            return None;
+        }
+        let expr = strip_trivial_hir(body.value);
+        let E::Path(ref path) = expr.kind else { return None };
+        let Res::Def(DefKind::Ctor(..), ctor) = self.tcx.typeck(local).qpath_res(path, expr.hir_id) else {
+            return None;
+        };
+        let def = target.ty_adt_def()?;
+        let variant = self.tcx.parent(ctor);
+        if !def.is_enum() || self.tcx.parent(variant) != def.did() {
+            return None;
+        }
+        let variant = def.variant_with_id(variant);
+        variant.fields.is_empty().then(|| ident(variant.name))
+    }
+
     pub(super) fn error_conversion(
         &mut self,
         value: &'tcx Expr<'tcx>,
@@ -8498,10 +8522,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             .error
             .clone()
             .ok_or("conversion outside Result function")?;
-        let captured = self.capture_result(value)?;
         let suffix = value.hir_id.local_id.as_u32();
         let cap = self.unique_local(format!("baCvCap{suffix}"));
         let payload = self.unique_local(format!("baCvOk{suffix}"));
+        if !self.in_closure
+            && !source.needs_drop(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+            && let Some(variant) = self.constant_error_variant(key, target)
+            && let Some(parsed) = self.parse_number(value)?
+        {
+            let error = self.ty(target)?;
+            return Ok(Some(block(&[
+                format!("let {cap} = {parsed}"),
+                format!("match {cap} {{ .Some({payload}) => {payload}, .None => fail {wrapper} {{ value: {error}.{variant} }} }}"),
+            ])));
+        }
+        let captured = self.capture_result(value)?;
         let failed = self.unique_local(format!("baCvErr{suffix}"));
         self.calls.push(crate::program::Call {
             target: key,
@@ -10480,6 +10515,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Clone))
             && self.check.expr_ty(receiver).peel_refs() == ty
         {
+            if ty.ty_adt_def().is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String))
+                && self.check.expr_ty(e) == ty
+                && let Some((slot, init)) = self.optional_initializer(receiver)
+                && self.program.types.option_payload(self.check.expr_ty(slot).peel_refs()) == Some(ty)
+                && self.local_field_place(slot)
+                && matches!(init.kind, E::Closure(c) if tcx.closure_captures(c.def_id).is_empty())
+            {
+                // Run the entire initializer only for None, then clone the stored string.
+                let place = self.expr(slot)?;
+                let mut lines = Vec::new();
+                let value = self.closure(init, &[], &mut lines)?;
+                lines.push(format!("{place} = Option<str>.Some({value})"));
+                let payload = self.unique_local(format!("baCached{}", e.hir_id.local_id.as_u32()));
+                return Ok(block(&[
+                    format!("if !{place}.is_some() {}", block(&lines)),
+                    format!("match {place} {{ .Some({payload}) => {payload}.clone(), .None => {{ assert false }} }}"),
+                ]));
+            }
             let env = ty::TypingEnv::post_analysis(tcx, self.id);
             if let ty::Adt(def, params) = ty.kind()
                 && tcx.is_diagnostic_item(sym::Vec, def.did())
@@ -11514,10 +11567,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
             && let [item] = args
-            && let E::MethodCall(_, slot, [init], _) = receiver.kind
-            && let Some(get) = self.check.type_dependent_def_id(receiver.hir_id)
-            && self.is_option_method(get)
-            && tcx.item_name(get).as_str() == "get_or_insert_with"
+            && let Some((slot, init)) = self.optional_initializer(receiver)
         {
             return self.optional_vec_push(slot, init, item);
         }
@@ -12910,6 +12960,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => return None,
         };
         Some(self.float_operation(e, ty, receiver, name, blood, args))
+    }
+
+    fn optional_initializer(
+        &self,
+        receiver: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let E::MethodCall(_, slot, [init], _) = receiver.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(receiver.hir_id)?;
+        (self.is_option_method(method) && self.tcx.item_name(method).as_str() == "get_or_insert_with")
+            .then_some((slot, init))
     }
 
     fn optional_vec_push(
