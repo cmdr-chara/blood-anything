@@ -4,10 +4,10 @@ This animation shows the Rust and Blood code from the bundled math demo. Its res
 
 ## Recordings
 
-All sound comes from two recordings dedicated to the public domain under [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/).
+All sound comes from two live recordings.
 
-- **Piano** — Kimiko Ishizaka plays J. S. Bach’s Goldberg Variations, BWV 988, Variation 5, from the Open Goldberg Variations project (2012). The edit uses 63.08–93.08 seconds of the recording, with gain automation and fades. [Recording and license](https://commons.wikimedia.org/wiki/File:Kimiko_Ishizaka_-_J.S._Bach-_-Open-_Goldberg_Variations,_BWV_988_(Piano)_-_06_Variatio_5_a_1_ovvero_2_Clav.mp3)
-- **Keystrokes** — Anonimski recorded an IBM Model M2 keyboard on 17 May 2014. Short excerpts are trimmed, faded, panned and repeated in sync with the edit. [Recording and license](https://commons.wikimedia.org/wiki/File:IBM_M2_sound.ogg)
+- **Pipe organ** — Ashtar Moïra recorded the Toccata and Fugue in D minor, BWV 565, attributed to J. S. Bach, on a Tamburini organ in 2006. The edit uses the first 31.53 seconds with two crossfades, gain automation and a final fade. [Original recording](https://commons.wikimedia.org/wiki/File:Toccata_et_Fugue_BWV565.ogg) · [Public Domain Mark 1.0](https://creativecommons.org/publicdomain/mark/1.0/)
+- **Keystrokes** — Anonimski recorded an IBM Model M2 keyboard on 17 May 2014. Short excerpts are trimmed, faded, panned and repeated in sync with the edit. [Original recording](https://commons.wikimedia.org/wiki/File:IBM_M2_sound.ogg) · [CC0 1.0](https://creativecommons.org/publicdomain/zero/1.0/)
 
 Both recordings were resampled to 48 kHz, mixed in stereo, peak limited and encoded as AAC.
 
