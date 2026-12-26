@@ -161,6 +161,43 @@ pub fn refs(xs: &[&u32]) -> usize { xs.chunks(1).map(<[&u32]>::to_vec).count() }
         for name in ["custom", "refs"]:
             self.assertEqual(items[name]["todo"], "unsupported slice clone callback", name)
 
+    def test_named_positions(self):
+        report = self.translate(r"""
+fn odd(x: &u32) -> bool { x % 2 == 1 }
+pub fn offsets(n: u32) -> u32 {
+    let mut seen = 0;
+    let xs = [n, 2, 3, 8, n % 5];
+    let first = xs.iter().take((n % 6) as usize)
+        .map(|v| { seen += 1; v }).position(odd).unwrap_or(9);
+    let last = { seen += 10; xs }.iter().rposition(odd).unwrap_or(9);
+    seen + 100 * first as u32 + 1000 * last as u32
+}
+pub fn whitespace(n: u32) -> u32 {
+    let s = if n % 2 == 0 { "猫a\u{2003}x" } else { "猫a" };
+    s.chars().position(char::is_whitespace).unwrap_or(7) as u32
+}
+""", "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 80)
+
+    def test_reject_positions(self):
+        report = self.translate(r"""
+fn odd(x: &u32) -> bool { x % 2 == 1 }
+pub fn effect(xs: &[u32]) -> usize {
+    let mut calls = 0;
+    let index = xs.iter().position({ calls += 1; odd });
+    index.unwrap_or(0) + calls
+}
+pub fn reversed(xs: &[u32]) -> usize {
+    let mut calls = 0;
+    let index = xs.iter().map(|x| { calls += 1; x }).rposition(odd);
+    index.unwrap_or(0) + calls
+}
+""")
+        items = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(items["effect"]["todo"], "iterator callback is not a closure")
+        self.assertEqual(items["reversed"]["todo"], "position predicate")
+
     def test_find_map(self):
         report = self.translate(r"""
 fn first_odd(x: &u32) -> Option<u32> {
