@@ -26,6 +26,21 @@ fn differs<T>(a: &Named<T>, b: &Slot<T>) -> bool { !Rc::ptr_eq(&(*a).owner, &*b)
 fn either(a: &Slot<u32>, b: &Handle, c: &Handle) -> bool {
     Rc::ptr_eq(a, &b.0) || Rc::ptr_eq(a, &c.0)
 }
+fn forwarded<T>(a: &Slot<T>, b: &Slot<T>) -> bool { !direct(&*b, a) }
+impl<T> Named<T> {
+    fn different(&self, b: &Self) -> bool { forwarded(&self.owner, &b.owner) }
+}
+fn chain<T>(a: &Named<T>, b: &Named<T>) -> bool { a.different(b) }
+fn route(a: &Handle, b: &Handle, c: &Handle) -> bool {
+    a.same(b) && !Handle::same(&*a, c) && either(&b.0, c, a)
+}
+fn counted(count: &mut u32, a: &Slot<u32>, b: &Slot<u32>) -> bool {
+    *count += 1;
+    direct(a, b)
+}
+fn short(a: &Handle, b: &Handle, count: &mut u32) -> bool {
+    a.same(b) && counted(count, &b.0, &a.0)
+}
 """
 
 ORACLE = r'''
@@ -38,6 +53,14 @@ fn compare(stage: &str, a: &Handle, alias: &Handle, other: &Handle) {
     println!("    let other = BaOpaqueRcIdentity {{ token: {} }}", u64::MAX);
     let named = Named { owner: a.0.clone() };
     for (name, b) in [("a", a), ("alias", alias), ("other", other)] {
+        let second = Named { owner: b.0.clone() };
+        println!("    assert forwarded<u32>(a, {name}) == {}", forwarded(&a.0, &b.0));
+        println!("    assert chain<u32>(a, {name}) == {}", chain(&named, &second));
+        println!("    assert route(a, {name}, other) == {}", route(a, b, other));
+        let mut count = 0;
+        println!("    let hits_{name}: u32 = 0");
+        println!("    assert short(a, {name}, mut hits_{name}) == {}", short(a, b, &mut count));
+        println!("    assert hits_{name} == {count}");
         println!("    assert direct<u32>(a, {name}) == {}", direct(&a.0, &b.0));
         println!("    assert Handle_same(a, {name}) == {}", a.same(b));
         println!("    assert Handle_label({name}) == {:?}", b.label());
@@ -118,6 +141,28 @@ fn captured(a: &Handle) -> bool {
     let read = || a.0.try_borrow().is_ok();
     Rc::ptr_eq(&a.0, &a.0) && read()
 }
+struct State { value: u32 }
+fn snapshot(s: &Slot<State>) -> u32 { s.borrow().value }
+fn to_snapshot(s: &Slot<State>) -> u32 { snapshot(s) }
+fn mixed(s: &Slot<State>, other: &Slot<State>) -> bool {
+    direct(s, other) && snapshot(s) > 0
+}
+fn bad_argument(s: &Slot<u32>) -> bool { direct(s, &s.clone()) }
+fn bad_callee(a: &Handle) -> bool { read(a) }
+fn effectful_arg(a: &Handle, n: &mut u32) -> bool {
+    a.same({ *n += 1; a })
+}
+fn coercion(a: &Coerced) -> bool { direct(a, &a.0) }
+fn redirected(a: &Redirect, b: &Named<u32>) -> bool { a.different(b) }
+fn redirected_field(a: &Redirect) -> bool { direct(&a.owner, &a.0) }
+impl AsRef<Slot<u32>> for Handle {
+    fn as_ref(&self) -> &Slot<u32> { panic!() }
+}
+fn converted(a: &Handle) -> bool { direct(a.as_ref(), &a.0) }
+fn computed(a: &Handle, n: &mut u32) -> bool { ({ *n += 1; Handle::same })(a, a) }
+fn closure(a: &Handle, n: Option<u32>) -> Option<bool> { n.map(|_| a.same(a)) }
+fn ignore<T>(_input: &T) -> bool { true }
+fn erased(a: &Handle) -> bool { ignore(a) }
 """
 
 
@@ -137,7 +182,10 @@ class RcIdentity(unittest.TestCase):
 
     def test_borrowed_identity(self):
         todos = self.translate()
-        for name in ("Handle_same", "Handle_label", "direct", "differs", "either"):
+        for name in (
+            "Handle_same", "Handle_label", "direct", "differs", "either",
+            "forwarded", "chain", "route", "short", "counted",
+        ):
             self.assertIsNone(todos[name], name)
         oracle = self.root / "oracle.rs"
         oracle.write_text(SOURCE + ORACLE)
@@ -148,9 +196,12 @@ class RcIdentity(unittest.TestCase):
 
     def test_reject_other_uses_and_effectful_projections(self):
         todos = self.translate(REJECTED)
+        self.assertIsNone(todos["snapshot"])
         for name in (
             "address", "count", "clone_handle", "read", "write", "leak", "take", "mutable",
             "indirect", "effect", "implicit", "explicit", "through_method", "through_call", "impostor",
             "shadow", "coerce", "captured",
+            "to_snapshot", "mixed", "bad_argument", "bad_callee", "effectful_arg",
+            "coercion", "redirected", "redirected_field", "converted", "computed", "closure", "erased",
         ):
             self.assertTrue(todos[name], name)

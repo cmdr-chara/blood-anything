@@ -523,10 +523,12 @@ impl<'tcx> Types<'tcx> {
         check: &ty::TypeckResults<'tcx>,
         arg: &'tcx hir::Expr<'tcx>,
     ) -> Option<hir::HirId> {
-        let ty::Ref(_, rc, hir::Mutability::Not) = *check.expr_ty(arg).kind() else {
-            return None;
-        };
-        if !self.rc_cell(rc)
+        let ty = check.expr_ty(arg);
+        if !self.rc_identity_input(ty)
+            || self.tcx.erase_and_anonymize_regions(ty)
+                != self
+                    .tcx
+                    .erase_and_anonymize_regions(check.expr_ty_adjusted(arg))
             || check.expr_adjustments(arg).iter().any(|a| {
                 !matches!(
                     a.kind,
@@ -568,6 +570,65 @@ impl<'tcx> Types<'tcx> {
             && matches!(self.tcx.parent_hir_node(binding), hir::Node::Param(_))
             && self.tcx.hir_enclosing_body_owner(binding) == binding.owner.def_id)
             .then_some(binding)
+    }
+
+    // During signature collection the callee's Blood parameters may not be
+    // available yet. Admit a single argument at a time, and check the emitted
+    // parameter again at invocation. Never skip the other arguments' uses.
+    pub fn rc_identity_forward(
+        &self,
+        check: &ty::TypeckResults<'tcx>,
+        arg: &'tcx hir::Expr<'tcx>,
+    ) -> Option<(DefId, usize, hir::HirId)> {
+        if !matches!(arg.kind, E::Path(_) | E::AddrOf(..)) {
+            return None;
+        }
+        let tcx = self.tcx;
+        let hir::Node::Expr(call) = tcx.parent_hir_node(arg.hir_id) else {
+            return None;
+        };
+        let (id, index) = match call.kind {
+            E::Call(fun, args) => {
+                let E::Path(ref path) = fun.kind else {
+                    return None;
+                };
+                let Res::Def(DefKind::Fn | DefKind::AssocFn, id) =
+                    check.qpath_res(path, fun.hir_id)
+                else {
+                    return None;
+                };
+                (id, args.iter().position(|a| a.hir_id == arg.hir_id)?)
+            }
+            E::MethodCall(_, receiver, args, _) => (
+                check.type_dependent_def_id(call.hir_id)?,
+                std::iter::once(receiver)
+                    .chain(args)
+                    .position(|a| a.hir_id == arg.hir_id)?,
+            ),
+            _ => return None,
+        };
+        let local = id.as_local()?;
+        if tcx.trait_of_assoc(id).is_some() {
+            return None;
+        }
+        let input = *tcx
+            .fn_sig(id)
+            .instantiate_identity()
+            .skip_binder()
+            .inputs()
+            .get(index)?;
+        if !self.rc_identity_input(input) {
+            return None;
+        }
+        let binding = self.rc_identity_binding(check, arg)?;
+        if tcx.hir_enclosing_body_owner(arg.hir_id) != binding.owner.def_id
+            || self
+                .rc_cell_read(tcx.hir_maybe_body_owned_by(local)?)
+                .is_some()
+        {
+            return None;
+        }
+        Some((id, index, binding))
     }
 
     pub fn rc_ptr_eq(
@@ -855,6 +916,13 @@ struct IdentityUses<'a, 'tcx> {
 impl<'tcx> Visitor<'tcx> for IdentityUses<'_, 'tcx> {
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
         if self.invalid || self.types.rc_ptr_eq(self.check, expr).is_some() {
+            return;
+        }
+        if self
+            .types
+            .rc_identity_forward(self.check, expr)
+            .is_some_and(|(_, _, binding)| binding == self.binding)
+        {
             return;
         }
         if local_path(expr, self.binding) {
