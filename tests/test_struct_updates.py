@@ -90,6 +90,9 @@ pub fn both(t: &mut u32) -> Pair {
 pub fn one(t: &mut u32) -> Pair {
     Pair { x: step(t, 1), ..({ step(t, 2); make })(t) }
 }
+pub fn nested(t: &mut u32) -> Pair {
+    Pair { x: step(t, 1), ..Pair { y: step(t, 2), x: step(t, 3) } }
+}
 pub fn stop(t: &mut u32, quit: bool) -> Pair {
     Pair {
         x: { let n = step(t, 1); if quit { return Pair::default() } n },
@@ -102,13 +105,14 @@ pub fn stop(t: &mut u32, quit: bool) -> Pair {
             self.assertIsNone(todos[name], name)
         self.compare(code, r'''
 fn main() {
-    for (i, call) in ["both(mut t)", "one(mut t)", "stop(mut t, true)", "stop(mut t, false)"]
+    for (i, call) in ["both(mut t)", "one(mut t)", "stop(mut t, true)", "stop(mut t, false)", "nested(mut t)"]
         .into_iter().enumerate()
     {
         let mut t = 0;
         let p = match i {
             0 => both(&mut t),
             1 => one(&mut t),
+            4 => nested(&mut t),
             _ => stop(&mut t, i == 2),
         };
         println!("test \"order {i}\" {{");
@@ -161,6 +165,60 @@ fn main() {
         }
     }
     println!("}}");
+}
+''')
+
+    def test_existing_places(self):
+        code = """
+#[derive(Clone, Copy)]
+pub struct Params<T: Copy> { timer: u32, data: T }
+pub fn renew<T: Copy>(base: &Params<T>, timer: u32) -> Params<T> {
+    Params { timer, ..*base }
+}
+pub fn later(mut base: Params<u32>) -> Params<u32> {
+    Params { timer: { base.data = base.data.wrapping_add(1); base.timer }, ..base }
+}
+pub fn via(p: &Params<u32>) -> u32 { renew(p, 5).data }
+pub struct Bag { name: String, count: u32, xy: [u32; 2] }
+pub struct Holder { bag: Bag }
+pub fn change(h: &Holder) -> Bag {
+    Bag { name: "new".to_string(), ..h.bag }
+}
+pub fn partial(p: Bag) -> Bag { Bag { count: 7, ..p } }
+pub fn index(p: &[Params<u32>], i: usize) -> Params<u32> {
+    Params { timer: 1, data: 2, ..p[i] }
+}
+struct Wrapper(Params<u32>);
+impl std::ops::Deref for Wrapper {
+    type Target = Params<u32>;
+    fn deref(&self) -> &Self::Target { panic!() }
+}
+fn custom(w: &Wrapper) -> Params<u32> { Params { timer: 7, ..**w } }
+"""
+        todos = self.translate(code)
+        for name in ("renew", "later", "via", "change"):
+            self.assertIsNone(todos[name], name)
+        for name in ("partial", "index", "custom"):
+            self.assertTrue(todos[name], name)
+        self.compare(code, r'''
+fn main() {
+    for (i, data) in [42, u32::MAX].into_iter().enumerate() {
+        let p = Params { timer: 3, data };
+        let r = renew(&p, 9);
+        let q = later(p);
+        let h = Holder { bag: Bag { name: "old".to_string(), count: data, xy: [17, 5] } };
+        let b = change(&h);
+        println!("test \"copied fields {i}\" {{");
+        println!("    let p = Params<u32> {{ timer: 3, data: {data} }}");
+        println!("    let r = renew<u32>(p, 9)\n    let q = later(p)");
+        println!("    assert r.data == {}\n    assert r.timer == {}", r.data, r.timer);
+        println!("    assert q.data == {}\n    assert q.timer == {}", q.data, q.timer);
+        println!("    assert via(p) == {}\n    assert p.timer == {}", via(&p), p.timer);
+        println!("    let h = Holder {{ bag: Bag {{ name: \"old\", count: {data}, xy: [17, 5] }} }}");
+        println!("    let b = change(h)");
+        println!("    assert b.count == {}\n    assert b.xy[0] == {}", b.count, b.xy[0]);
+        println!("    assert b.name == \"{}\"\n    assert h.bag.name == \"{}\"\n}}", b.name, h.bag.name);
+    }
 }
 ''')
 
