@@ -695,13 +695,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         while let E::DropTemps(inner) = value.kind {
             value = inner;
         }
-        if self
-            .check
-            .expr_ty(value)
-            .ty_adt_def()
-            .is_some_and(|def| def.has_dtor(self.tcx))
-        {
+        let ty = self.check.expr_ty(value);
+        if ty.ty_adt_def().is_some_and(|def| def.has_dtor(self.tcx)) {
             return false;
+        }
+        // format_args!("") is the empty formatting template: it references no
+        // value and its only observable output is empty text. rustc marks the
+        // type with the format_arguments lang item; use that identity rather
+        // than a crate or path name.
+        if let ty::Adt(def, _) = ty.kind()
+            && self
+                .tcx
+                .is_lang_item(def.did(), crate::LangItem::FormatArguments)
+            && let Some((tokens, ctors, _)) = self.fmt_parse_write(value)
+        {
+            return ctors.is_empty()
+                && tokens
+                    .iter()
+                    .all(|token| matches!(token, FmtToken::Lit(text) if text.is_empty()));
         }
         let variant_len = |ctor: DefId| {
             let parent = self.tcx.parent(ctor);
@@ -3000,6 +3011,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         None
     }
 
+    fn inherent_lang_method(
+        tcx: TyCtxt<'tcx>,
+        id: DefId,
+        owner_lang: crate::LangItem,
+        names: &[&str],
+    ) -> bool {
+        if !names.contains(&tcx.item_name(id).as_str()) {
+            return false;
+        }
+        let Some(imp) = tcx.impl_of_assoc(id) else {
+            return false;
+        };
+        let self_ty = tcx
+            .type_of(imp)
+            .instantiate_identity()
+            .skip_normalization();
+        matches!(
+            self_ty.kind(),
+            ty::Adt(def, _) if tcx.is_lang_item(def.did(), owner_lang)
+        )
+    }
+
     fn fmt_escape(text: &str) -> String {
         let mut out = String::new();
         for c in text.chars() {
@@ -3035,10 +3068,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if let E::Call(fun, [arg]) = e.kind
             && matches!(fun.kind, E::Path(_))
             && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
-            && self.tcx.crate_name(id.krate).as_str() == "core"
-            && matches!(
-                self.tcx.item_name(id).as_str(),
-                "from_str" | "from_str_nonconst"
+            && Self::inherent_lang_method(
+                self.tcx,
+                id,
+                crate::LangItem::FormatArguments,
+                &["from_str", "from_str_nonconst"],
             )
             && let E::Lit(lit) = arg.kind
             && let LitKind::Str(text, _) = lit.node
@@ -3106,8 +3140,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                     E::Call(fun, args) => {
                         if let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() {
-                            let path = self.tcx.def_path_str(id);
-                            if path.contains("fmt::Arguments") && path.ends_with("::new") {
+                            if Lower::inherent_lang_method(
+                                self.tcx,
+                                id,
+                                crate::LangItem::FormatArguments,
+                                &["new"],
+                            ) {
                                 // The template is the direct first argument;
                                 // nested expansions carry their own and are
                                 // never reached here.
@@ -3125,9 +3163,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 }
                                 return;
                             }
-                            if self.tcx.crate_name(id.krate).as_str() == "core"
-                                && path.contains("fmt::rt::Argument")
-                            {
+                            if Lower::inherent_lang_method(
+                                self.tcx,
+                                id,
+                                crate::LangItem::FormatArgument,
+                                &[
+                                    "new_display",
+                                    "new_debug",
+                                    "from_usize",
+                                    "new_binary",
+                                    "new_octal",
+                                    "new_lower_hex",
+                                    "new_upper_hex",
+                                    "new_lower_exp",
+                                    "new_upper_exp",
+                                ],
+                            ) {
                                 let name = self.tcx.item_name(id);
                                 let ctor = match name.as_str() {
                                     "new_display" => FmtCtor::Display,
