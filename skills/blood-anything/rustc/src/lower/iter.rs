@@ -1183,6 +1183,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             // is infinite. Evaluate value and count once, in method-call order,
             // then iterate that many copies of the immutable scalar value.
             if op.as_str() == "take"
+                && self
+                    .tcx
+                    .trait_of_assoc(id)
+                    .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
                 && let [count] = args
                 && let E::Call(fun, [value]) = recv.kind
                 && let ty::FnDef(repeat_id, _) = *self.check.expr_ty(fun).kind()

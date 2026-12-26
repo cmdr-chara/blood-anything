@@ -275,6 +275,16 @@ pub fn repeated_infinite_owned(value: RepeatOwned) -> usize {
 pub fn repeated_infinite_cell(value: std::cell::Cell<u32>) -> usize {
     std::iter::repeat(value).take(3).count()
 }
+pub struct Repeat(pub u32);
+pub fn repeat(value: u32) -> Repeat { Repeat(value) }
+impl Repeat {
+    pub fn take(self, count: usize) -> Vec<u32> { vec![self.0.wrapping_add(count as u32)] }
+}
+pub fn custom_repeat_take(n: u32) -> u32 {
+    let mut calls = 0u32;
+    let out: u32 = repeat({ calls += 1; n }).take({ calls *= 2; 3 }).into_iter().sum();
+    out ^ calls
+}
 pub fn optional(n: u32) -> u32 {
     let mut item = if n % 2 == 0 { Some(n) } else { None };
     let mut xs = vec![7u32];
@@ -302,9 +312,9 @@ pub fn offsets(n: u32) -> u32 {
             report = json.loads((port / "translation.json").read_text())
             self.assertCountEqual(
                 report["verified_symbols"],
-                ["wrapped", "chunks", "repeated", "repeated_infinite", "repeated_infinite_literal", "optional", "offsets"],
+                ["wrapped", "chunks", "repeated", "repeated_infinite", "repeated_infinite_literal", "custom_repeat_take", "optional", "offsets"],
             )
-            self.assertEqual(report["verified_samples"], 280)
+            self.assertEqual(report["verified_samples"], 320)
             functions = {item["name"]: item for item in report["functions"]}
             for name in ["repeated_infinite_wide", "repeated_infinite_owned", "repeated_infinite_cell"]:
                 self.assertTrue(functions[name]["todo"], name)
