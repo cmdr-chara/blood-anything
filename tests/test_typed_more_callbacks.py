@@ -61,6 +61,52 @@ pub fn numeric(n: u32) -> u32 {
         self.assertCountEqual(report["verified_symbols"], ["blank", "ascii", "numeric"])
         self.assertEqual(report["verified_samples"], 120)
 
+    def test_named_read_only_callbacks(self):
+        report = self.translate(r"""
+struct Part { n: u32 }
+struct CopyOfPart { text: String, n: u32 }
+impl Part {
+    fn has_injury(&self) -> bool { self.n == 7 }
+    fn make_copy(&self) -> CopyOfPart {
+        CopyOfPart { text: "雪".to_owned(), n: self.n.wrapping_add(3) }
+    }
+}
+fn score(p: &CopyOfPart) -> u32 { p.n ^ p.text.len() as u32 }
+fn add(acc: u32, p: &Part) -> u32 { acc.wrapping_mul(31).wrapping_add(p.n) }
+pub fn inspect(n: u32) -> u32 {
+    let xs = vec![Part { n }, Part { n: 7 }, Part { n: 3 }];
+    let mut seen = 0;
+    let hit = xs.iter().take((n % 4) as usize).map(|x| { seen += 1; x }).any(Part::has_injury);
+    let ys: Vec<CopyOfPart> = xs.iter().map(Part::make_copy).collect();
+    let hash = ys.iter().map(score).fold(0u32, |a, v| a.wrapping_mul(11) ^ v);
+    hash ^ xs.iter().fold(5, add) ^ seen ^ ((hit as u32) << 8)
+}
+fn nonzero(n: &u32) -> bool { *n != 0 }
+pub fn selected(n: u32) -> u32 {
+    let mut calls = 0;
+    let n = { calls += 1; [n, 0, 1] }.into_iter().filter(nonzero).count();
+    calls + n as u32
+}
+""", "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 80)
+
+    def test_reject_mutable_and_escaping_items(self):
+        report = self.translate(r"""
+use std::cell::Cell;
+fn bump(x: &Cell<u32>) -> u32 { x.replace(7) }
+pub fn cells(xs: &[Cell<u32>]) -> usize { xs.iter().map(bump).count() }
+fn update(x: &mut u32) { *x = 1; }
+pub fn write(xs: &mut [u32]) { xs.iter_mut().for_each(update); }
+fn borrow(x: &u32) -> &u32 { x }
+pub fn escape(xs: &[u32]) -> usize { xs.iter().map(borrow).count() }
+fn fail(x: &u32) -> Result<u32, u32> { Err(*x) }
+pub fn errors(xs: &[u32]) -> usize { xs.iter().map(fail).count() }
+""")
+        items = {f["name"]: f for f in report["functions"]}
+        for name in ["cells", "write", "escape", "errors"]:
+            self.assertEqual(items[name]["todo"], "unsupported function callback", name)
+
     def test_reject_dynamic_or_effectful_items(self):
         report = self.translate(r"""
 pub fn dynamic(s: &str, f: fn(char) -> bool) -> bool { s.chars().all(f) }
