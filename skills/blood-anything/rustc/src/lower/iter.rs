@@ -433,7 +433,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         copy.then_some(TextCallback::Copy)
     }
 
-    fn callback(
+    pub(super) fn callback(
         &mut self,
         id: DefId,
         args: ty::GenericArgsRef<'tcx>,
