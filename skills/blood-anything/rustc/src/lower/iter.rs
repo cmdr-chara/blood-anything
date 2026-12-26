@@ -1690,7 +1690,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                             }
                             _ => return Err("filter_map callback".into()),
                         };
-                        if !self.plain_copy_data(found) || self.program.types.borrowed(found) {
+                        // A successful callback produces a fresh Option. Move
+                        // out its payload only for concrete structural data
+                        // without loans, interior mutation or user Drop.
+                        let plain = self.plain_copy_data(found);
+                        if self.program.types.borrowed(found)
+                            || (!plain
+                                && (found.has_non_region_param()
+                                    || found.walk().any(|arg| arg.as_region().is_some())
+                                    || !self.program.types.cloneable_data(found)))
+                        {
                             return Err("filter_map item".into());
                         }
                         let kept =
@@ -1700,7 +1709,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         let ty = self.ty(found)?;
                         steps.push(format!("let {kept}Option: {ty} = {result}"));
                         steps.push(format!(
-                            "let {kept} = match {kept}Option {{ .Some({some}) => {some}, .None => continue }}"
+                            "let {kept} = match move {kept}Option {{ .Some({some}) => {some}, .None => continue }}"
                         ));
                         *item = kept;
                     }
@@ -2316,6 +2325,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok((source, false));
         }
         Err(format!("iterator source {ty}"))
+    }
+
+    // These adapters can discard a value, but never replace it with a
+    // borrow from the source. The surviving payload can move into collect.
+    fn filter_map_output(&self, mut recv: &Expr<'tcx>) -> bool {
+        while let E::MethodCall(segment, inner, _, _) = recv.kind {
+            let name = segment.ident.name;
+            if !self.iterator_method(recv, name.as_str()) {
+                return false;
+            }
+            match name.as_str() {
+                "filter_map" => return true,
+                "take" | "skip" | "filter" | "take_while" | "skip_while" => recv = inner,
+                _ => return false,
+            }
+        }
+        false
     }
 
     fn iterator_method(&self, expr: &Expr<'tcx>, name: &str) -> bool {
@@ -3119,7 +3145,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if refers {
                         return Err("collect element".into());
-                    } else if fresh {
+                    } else if fresh || self.filter_map_output(recv) {
                         ("[]".into(), format!("{acc}.push(move {item})"))
                     } else if element.has_non_region_param() {
                         return Err("collect element".into());
