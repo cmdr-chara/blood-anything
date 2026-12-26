@@ -8378,22 +8378,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("std.text.from_scalar({value})"));
             }
             if ty.is_integral() && !wide_int(ty) {
-                let n = e.hir_id.local_id.as_u32();
-                let out = self.unique_local(format!("baToString{n}"));
-                let signed = matches!(ty.kind(), ty::Int(_));
-                let target = if signed { "i64" } else { "u64" };
-                let source = self.ty(ty)?;
-                let scalar = if source == target {
-                    value
-                } else {
-                    format!("({value}).to_{target}()")
-                };
-                let push = if signed { "push_i64" } else { "push_u64" };
-                return Ok(block(&[
-                    format!("let {out}: str = \"\""),
-                    format!("std.text.{push}(mut {out}, {scalar})"),
-                    out,
-                ]));
+                return self.integer_text(ty, value, e.hir_id.local_id.as_u32());
             }
         }
         if text
@@ -8559,6 +8544,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             .collect::<Result<Vec<_>, _>>()?
             .join(", ");
         Ok(format!("{recv}.{name}({values})"))
+    }
+
+    pub(super) fn integer_text(&mut self, ty: Ty<'tcx>, value: String, n: u32) -> Code {
+        let out = self.unique_local(format!("baToString{n}"));
+        let signed = matches!(ty.kind(), ty::Int(_));
+        let target = if signed { "i64" } else { "u64" };
+        let source = self.ty(ty)?;
+        let scalar = if source == target {
+            value
+        } else {
+            format!("({value}).to_{target}()")
+        };
+        let push = if signed { "push_i64" } else { "push_u64" };
+        Ok(block(&[
+            format!("let {out}: str = \"\""),
+            format!("std.text.{push}(mut {out}, {scalar})"),
+            out,
+        ]))
     }
 
     fn float_midpoint(
