@@ -534,12 +534,47 @@ pub fn libm() {
     println!("}}");
 
     fn status_bits(status: libm::support::Status) -> u8 {
-        if status == libm::support::Status::INEXACT {
-            32
-        } else {
-            0
+        use libm::support::Status;
+        match status {
+            Status::OK => 0,
+            Status::UNDERFLOW => 16,
+            Status::INEXACT => 32,
+            other => panic!("unexpected rounding status {other:?}"),
         }
     }
+
+    // Public fmaf uses the wide algorithm and discards the status.
+    macro_rules! check_fma_round {
+        ($ty:ident) => {{
+            let ty = stringify!($ty);
+            let tiny = $ty::from_bits(16);
+            let eps = $ty::EPSILON;
+            let cases = [
+                (1.5, 2.0, -0.5),
+                (1.0 + eps, 1.0 - eps, -1.0),
+                (-tiny, tiny, 0.0),
+                (1.0, 1.0, $ty::INFINITY),
+                (tiny, tiny, $ty::from_bits($ty::MIN_POSITIVE.to_bits() - 8)),
+                (tiny, tiny, -$ty::MIN_POSITIVE),
+            ];
+            println!("test \"generic fma_round {ty}\" {{");
+            for (index, (x, y, z)) in cases.into_iter().enumerate() {
+                let result = crate::libm_private::fma_original::fma_round::<$ty>(
+                    x, y, z, libm::support::Round::Nearest,
+                );
+                println!(
+                    "    let r{index} = fma_round<{ty}>({ty}.from_bits({}), {ty}.from_bits({}), {ty}.from_bits({}), Round.Nearest)",
+                    x.to_bits(), y.to_bits(), z.to_bits()
+                );
+                println!("    assert r{index}.val.to_bits() == {}", result.val.to_bits());
+                println!("    assert r{index}.status.field0 == {}u8", status_bits(result.status));
+            }
+            println!("}}");
+        }};
+    }
+    check_fma_round!(f32);
+    check_fma_round!(f64);
+
     println!("test \"generic rounding status instances\" {{");
     for (index, &bits) in narrow.iter().step_by(8).enumerate() {
         if index != 0 {
