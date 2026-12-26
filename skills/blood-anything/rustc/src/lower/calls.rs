@@ -4134,6 +4134,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && matches!(
                 tcx.def_path_str(id).as_str(),
+                "std::string::String::with_capacity" | "alloc::string::String::with_capacity"
+            )
+            && matches!(self.check.expr_ty(e).kind(), ty::Adt(def, _)
+                if tcx.is_lang_item(def.did(), LangItem::String))
+        {
+            // Text capacity is not part of Blood's string representation and
+            // capacity() is not translated. Evaluate the request exactly once;
+            // the observable contents start empty.
+            let suffix = e.hir_id.local_id.as_u32();
+            let capacity = self.unique_local(format!("baStringCapacity{suffix}"));
+            return Ok(block(&[
+                format!("let {capacity}: u64 = {}", self.expr(count)?),
+                "\"\"".into(),
+            ]));
+        }
+        if let [count] = args
+            && !id.is_local()
+            && tcx.crate_name(id.krate).as_str() == "alloc"
+            && matches!(
+                tcx.def_path_str(id).as_str(),
                 "std::vec::Vec::<T>::with_capacity" | "alloc::vec::Vec::<T>::with_capacity"
             )
             && let ty::Adt(def, types) = self.check.expr_ty(e).kind()
@@ -4939,6 +4959,41 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!("let {local}: BaIoErrorKind = {kind}"),
             format!("BaIoError {{ kind: {local}, message: baIoErrorKindMessage({local}) }}"),
         ])
+    }
+
+    // std::str::from_utf8(bytes) collapses to an Option in positions where
+    // the error payload is either dropped or proven unread. The malformed
+    // case is still observable as failure, unlike the replacement text of
+    // from_utf8_lossy.
+    fn utf8_text(&mut self, call: &'tcx Expr<'tcx>) -> Result<Option<String>, String> {
+        let E::Call(fun, [bytes]) = call.kind else {
+            return Ok(None);
+        };
+        let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind() else {
+            return Ok(None);
+        };
+        if id.is_local()
+            || !matches!(
+                self.tcx.def_path_str(id).as_str(),
+                "core::str::from_utf8" | "std::str::from_utf8"
+            )
+        {
+            return Ok(None);
+        }
+        let Some((payload, _)) = result_parts(self.tcx, self.check.expr_ty(call)) else {
+            return Ok(None);
+        };
+        if !payload.peel_refs().is_str() {
+            return Ok(None);
+        }
+        let input = self.check.expr_ty(bytes).peel_refs();
+        if !matches!(input.kind(), ty::Slice(element) if *element == self.tcx.types.u8) {
+            return Ok(None);
+        }
+        let input = self.expr(bytes)?;
+        Ok(Some(format!(
+            "match (try std.text.from_utf8_slice({input})) {{ .Ok(baUtf8Text) => Option<str>.Some(baUtf8Text), .Err(_) => Option<str>.None }}"
+        )))
     }
 
     // u64::from_str_radix(text, radix) and kin collapse to the same Option
@@ -7012,7 +7067,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         // fail channel. The conversion still runs only on the failure path,
         // so the shapes coincide exactly when the conversion never reads the
         // unobservable parse error payload.
-        if let Some(parsed) = self.parse_number(receiver)?.or(self.parse_radix(receiver)?) {
+        if let Some(parsed) = self
+            .parse_number(receiver)?
+            .or(self.parse_radix(receiver)?)
+            .or(self.utf8_text(receiver)?)
+        {
             if let ty::FnDef(..) = *self.check.expr_ty(conversion).kind() {
                 return Err("map_err parse fn-path payload".into());
             }
@@ -8941,7 +9000,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("not a Result".into());
                 };
                 let expect_message = name == "expect" && !matches!(args[0].kind, E::Lit(_));
-                if !expect_message && let Some(parsed) = self.parse_number(receiver)? {
+                if !expect_message
+                    && let Some(parsed) = self
+                        .parse_number(receiver)?
+                        .or(self.parse_radix(receiver)?)
+                        .or(self.utf8_text(receiver)?)
+                {
                     return self.unwrap_option(payload, &parsed);
                 }
                 let captured = self.capture_result(receiver)?;
@@ -9045,7 +9109,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "unwrap_or"
             && let [default] = args
             && result_parts(tcx, ty).is_some()
-            && let Some(parsed) = self.parse_number(receiver)?.or(self.parse_radix(receiver)?)
+            && let Some(parsed) = self
+                .parse_number(receiver)?
+                .or(self.parse_radix(receiver)?)
+                .or(self.utf8_text(receiver)?)
         {
             return Ok(format!("({parsed}).unwrap_or({})", self.expr(default)?));
         }
