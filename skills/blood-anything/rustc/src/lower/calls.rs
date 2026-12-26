@@ -1410,6 +1410,169 @@ impl<'tcx> Lower<'_, 'tcx> {
             .ok_or_else(|| "missing Rc identity".into())
     }
 
+    // A wrapper taking T by value may be called with &U. Reuse its body
+    // under a read convention only for a single shared method dispatch.
+    // Unit constructor arguments are independent of the substitution.
+    fn shared_dispatch(
+        &self,
+        key: Key<'tcx>,
+        site: ty::GenericArgsRef<'tcx>,
+        inner: Ty<'tcx>,
+    ) -> Option<()> {
+        let tcx = self.tcx;
+        let ty::Param(param) = inner.kind() else {
+            return None;
+        };
+        let local = key.id.as_local()?;
+        let body = tcx.hir_body_owned_by(local);
+        let [input] = body.params else { return None };
+        let PatKind::Binding(hir::BindingMode::NONE, binding, _, None) = input.pat.kind else {
+            return None;
+        };
+        let E::Block(block, None) = body.value.kind else {
+            return None;
+        };
+        let call = block.expr?;
+        let E::MethodCall(_, receiver, args, _) = call.kind else {
+            return None;
+        };
+        let check = tcx.typeck(local);
+        if !block.stmts.is_empty()
+            || !matches!(receiver.kind, E::Path(ref path) if check.qpath_res(path, receiver.hir_id) == Res::Local(binding))
+            || !matches!(check.expr_ty(receiver).kind(), ty::Param(p) if p.index == 0)
+            || !matches!(check.expr_ty_adjusted(receiver).kind(), ty::Ref(_, t, hir::Mutability::Not) if *t == check.expr_ty(receiver))
+            || args.iter().any(|arg| {
+                !matches!(arg.kind, E::Path(ref path)
+                if matches!(check.qpath_res(path, arg.hir_id), Res::Def(DefKind::Ctor(..), _))
+                && !check.expr_ty(arg).has_non_region_param())
+            })
+            || check.expr_ty(call).has_non_region_param()
+            || check.expr_ty(call) != check.expr_ty_adjusted(call)
+        {
+            return None;
+        }
+        let method = check.type_dependent_def_id(call.hir_id)?;
+        let owner = tcx.trait_of_assoc(method)?;
+        let method_site = check.node_args(call.hir_id);
+        if tcx.generics_of(owner).count() != 1
+            || method_site.type_at(0) != check.expr_ty(receiver)
+            || method_site
+                .iter()
+                .skip(1)
+                .any(|arg| arg.has_non_region_param())
+            || !self.caller_param_has_trait(param.index, owner)
+            || !self.program.functions[&self.key]
+                .traits
+                .contains(&(owner, param.index))
+        {
+            return None;
+        }
+        let subst = ty::EarlyBinder::bind(tcx, method_site)
+            .instantiate(tcx, site)
+            .skip_normalization();
+        let (implementation, bindings) = self.resolved(method, subst);
+        if implementation == method || !tcx.is_mir_available(implementation) {
+            return None;
+        }
+        let expected =
+            tcx.mk_args_from_iter(std::iter::once(inner.into()).chain(subst.iter().skip(1)));
+        self.transparent_reference_impl(
+            tcx.optimized_mir(implementation),
+            bindings,
+            method,
+            expected,
+        )
+    }
+
+    // Prove the selected &U implementation calls the same operation on U
+    // once with the original arguments and returns its result unchanged.
+    // Track provenance through temporary copies instead of assuming MIR slots.
+    fn transparent_reference_impl(
+        &self,
+        body: &rustc_middle::mir::Body<'tcx>,
+        bindings: ty::GenericArgsRef<'tcx>,
+        method: DefId,
+        expected: ty::GenericArgsRef<'tcx>,
+    ) -> Option<()> {
+        use rustc_middle::mir::{self, Operand, Rvalue, StatementKind, TerminatorKind};
+        let mut sources: HashMap<_, _> = body
+            .args_iter()
+            .enumerate()
+            .map(|(i, local)| (local, (i, false)))
+            .collect();
+        let source = |operand: &Operand<'tcx>, sources: &HashMap<mir::Local, (usize, bool)>| {
+            let (Operand::Copy(place) | Operand::Move(place)) = operand else {
+                return None;
+            };
+            let origin = *sources.get(&place.local)?;
+            match (origin, place.projection.as_ref()) {
+                (_, []) => Some(origin),
+                ((0, false), [mir::ProjectionElem::Deref]) => Some((0, true)),
+                _ => None,
+            }
+        };
+        let mut block = mir::START_BLOCK;
+        let mut seen = HashSet::new();
+        let mut called = false;
+        while seen.insert(block) {
+            let data = &body.basic_blocks[block];
+            for statement in &data.statements {
+                match &statement.kind {
+                    StatementKind::StorageLive(_)
+                    | StatementKind::StorageDead(_)
+                    | StatementKind::Nop => {}
+                    StatementKind::Assign(assign) => {
+                        let (place, Rvalue::Use(input, _)) = &**assign else {
+                            return None;
+                        };
+                        let origin = source(input, &sources)?;
+                        sources.insert(place.as_local()?, origin);
+                    }
+                    _ => return None,
+                }
+            }
+            match &data.terminator().kind {
+                TerminatorKind::Goto { target } => block = *target,
+                TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    target: Some(target),
+                    unwind: mir::UnwindAction::Continue,
+                    ..
+                } if !called && args.len() == body.arg_count => {
+                    let ty = func.ty(&body.local_decls, self.tcx);
+                    let ty::FnDef(id, params) = *ty.kind() else {
+                        return None;
+                    };
+                    let actual = ty::EarlyBinder::bind(self.tcx, params.skip_binder())
+                        .instantiate(self.tcx, bindings)
+                        .skip_normalization();
+                    if id != method
+                        || actual != expected
+                        || args
+                            .iter()
+                            .enumerate()
+                            .any(|(i, arg)| source(&arg.node, &sources) != Some((i, i == 0)))
+                    {
+                        return None;
+                    }
+                    sources.insert(destination.as_local()?, (body.arg_count, false));
+                    called = true;
+                    block = *target;
+                }
+                TerminatorKind::Return
+                    if called
+                        && sources.get(&mir::RETURN_PLACE) == Some(&(body.arg_count, false)) =>
+                {
+                    return Some(());
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
     pub(super) fn invoke(
         &mut self,
         key: Key<'tcx>,
@@ -1657,6 +1820,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             .then(|| self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder());
         let mut setup = Vec::new();
         let mut values = Vec::new();
+        let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
             // The same Rust input may lower to a snapshot or an identity.
             // Forward only the original token to its exact local parameter.
@@ -1794,6 +1958,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && matches!(self.check.expr_ty_adjusted(arg).kind(), ty::Ref(_, inner, hir::Mutability::Not)
                         if inner.has_non_region_param() && !self.program.types.is_copy(*inner))
                 {
+                    let name = format!("baRead_{}", function.name);
+                    if key.args.is_none()
+                        && args.len() == 1
+                        && payload.is_none()
+                        && bound_args.is_none()
+                        && let Some(site) = instantiation
+                        && site.len() == 1
+                        && site[0].as_type() == Some(expected)
+                        && let ty::Ref(_, inner, hir::Mutability::Not) = *expected.kind()
+                        && self.unique_local(name.clone()) == name
+                        && self.shared_dispatch(key, site, inner).is_some()
+                    {
+                        function.read_dispatch.set(true);
+                        read_name = Some(name);
+                        values.push(value);
+                        continue;
+                    }
                     self.fatal = true;
                     return Err("generic argument that moves".into());
                 }
@@ -1825,7 +2006,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             handles_error: false,
             origins: args.iter().map(|x| self.origin(x)).collect(),
         });
-        let name = &function.name;
+        let name = read_name.as_ref().unwrap_or(&function.name);
         let mut generic_suffix = String::new();
         if key.args.is_none()
             && !function.generics.is_empty()
@@ -9914,6 +10095,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // A Copy generic read through a Blood view still needs an
                 // owned element for the vector to keep.
                 format!("({}).clone()", self.expr(item)?)
+            } else if matches!(item.kind, E::Match(..))
+                && let ty = self.check.expr_ty(item)
+                && matches!(ty.kind(), ty::Adt(..))
+                && !ty.has_non_region_param()
+                && !self.program.types.borrowed(ty)
+                && !self.program.types.is_copy(ty)
+            {
+                // A by-value match produces an owned temporary. Blood otherwise
+                // treats the arm binding as a view when passed straight to push.
+                format!("move {}", self.value(item)?)
             } else {
                 self.value(item)?
             };
