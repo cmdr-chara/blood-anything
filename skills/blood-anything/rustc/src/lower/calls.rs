@@ -7808,6 +7808,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(code);
         }
+        if matches!(name, "fold" | "rfold" | "any" | "all")
+            && let Some(result) = self.projected_reduction(e, id, receiver, name, args)
+        {
+            return result;
+        }
         if name == "for_each"
             && tcx
                 .trait_of_assoc(id)

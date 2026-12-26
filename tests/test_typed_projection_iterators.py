@@ -23,6 +23,90 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class TypedProjectionIterators(unittest.TestCase):
+    def test_generic_reductions_use_iterator_witnesses(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "reductions.rs"
+            source.write_text(r"""
+pub fn digits<I: Iterator, B, F: FnMut(B, I::Item) -> B>(it: I, init: B, f: F) -> B {
+    it.fold(init, f)
+}
+pub fn reverse<I: DoubleEndedIterator, B, F: FnMut(B, I::Item) -> B>(it: I, init: B, f: F) -> B {
+    it.rfold(init, f)
+}
+pub fn check<I: IntoIterator, F: FnMut(I::Item) -> bool>(it: I, f: F) -> bool {
+    it.into_iter().all(f)
+}
+pub fn exists<I: IntoIterator, F: FnMut(I::Item) -> bool>(it: I, f: F) -> bool {
+    it.into_iter().any(f)
+}
+pub fn from_iter<I: IntoIterator, B, F: FnMut(B, I::Item) -> B>(it: I, init: B, f: F) -> B {
+    it.into_iter().fold(init, f)
+}
+pub trait Other {
+    fn fold<B, F: FnMut(B, i32) -> B>(self, init: B, f: F) -> B;
+}
+pub fn unrelated<I: Other, B, F: FnMut(B, i32) -> B>(it: I, init: B, f: F) -> B {
+    it.fold(init, f)
+}
+pub fn indirect<I: Iterator, F: FnMut(&I::Item) -> bool>(mut it: I, mut f: F) -> bool {
+    it.all(|item| f(&item))
+}
+pub fn remaining<I: Iterator, F: FnMut(I::Item) -> bool>(mut it: I, f: F) -> Option<I::Item> {
+    it.any(f);
+    it.next()
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True, capture_output=True)
+            report = json.loads((port / "translation.json").read_text())
+            blocked = {item["name"] for item in report["functions"] if item["todo"]}
+            self.assertEqual(blocked, {"unrelated", "indirect"})
+            with (port / "port.blood").open("a") as output:
+                output.write(r"""
+pub struct RangeProbe { lo: i32, hi: i32 }
+impl BaTrait_std_iter_Iterator<i32> for RangeProbe {
+    fn next(mut arg0: Self) -> Option<i32> {
+        if arg0.lo >= arg0.hi { return .None }
+        let x = arg0.lo
+        arg0.lo += 1
+        .Some(x)
+    }
+}
+impl BaTrait_std_iter_IntoIterator<i32, RangeProbe> for RangeProbe {
+    fn into_iter(move arg0: Self) -> RangeProbe { arg0 }
+}
+impl BaTrait_std_iter_DoubleEndedIterator<i32> for RangeProbe {
+    fn next_back(mut arg0: Self) -> Option<i32> {
+        if arg0.lo >= arg0.hi { return .None }
+        arg0.hi -= 1
+        .Some(arg0.hi)
+    }
+}
+fn append_digit(move a: i32, move b: i32) -> i32 { a * 10 + b }
+fn first_two(move b: i32) -> bool { assert b < 4; b < 3 }
+fn third(move b: i32) -> bool { assert b < 4; b == 3 }
+fn probe(lo: i32) -> RangeProbe { RangeProbe { lo: lo, hi: 5 } }
+test "generic reductions and short circuit" {
+    assert remaining<i32, RangeProbe>(move probe(1), third) == Option<i32>.Some(4)
+    assert digits<i32, RangeProbe, i32>(move probe(1), move 7, append_digit) == 71234
+    assert reverse<i32, RangeProbe, i32>(move probe(1), move 7, append_digit) == 74321
+    assert from_iter<i32, RangeProbe, RangeProbe, i32>(move probe(5), move 7, append_digit) == 7
+    assert !check<i32, RangeProbe, RangeProbe>(move probe(1), first_two)
+    assert exists<i32, RangeProbe, RangeProbe>(move probe(1), third)
+    assert check<i32, RangeProbe, RangeProbe>(move probe(5), first_two)
+    assert !exists<i32, RangeProbe, RangeProbe>(move probe(5), third)
+}
+""")
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "store"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("executed=1", result.stdout + result.stderr)
+
     def test_projection_operations_hidden_fields_and_clone_witnesses_differentially(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

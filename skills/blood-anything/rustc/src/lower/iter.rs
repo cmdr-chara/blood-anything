@@ -11,6 +11,136 @@ enum TextCallback {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // Both Iterator parameters and IntoIter projections carry an item witness.
+    // Drive that witness directly so the accumulator and callback remain
+    // generic in the caller instead of escaping into a trait declaration.
+    pub(super) fn projected_reduction(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        method: DefId,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Option<Code> {
+        let tcx = self.tcx;
+        let owner = tcx.trait_of_assoc(method)?;
+        let step = if tcx.is_lang_item(owner, crate::LangItem::Iterator) {
+            "next"
+        } else if name == "rfold"
+            && tcx.crate_name(owner.krate).as_str() == "core"
+            && tcx.item_name(owner).as_str() == "DoubleEndedIterator"
+        {
+            "next_back"
+        } else {
+            return None;
+        };
+        let input_ty = self.check.expr_ty(receiver);
+        let projected = step == "next"
+            && self.projected_receiver(input_ty)
+            && matches!(receiver.kind, E::MethodCall(_, _, [], _))
+            && tcx.is_lang_item(
+                self.check.type_dependent_def_id(receiver.hir_id)?,
+                crate::LangItem::IntoIterIntoIter,
+            );
+        if !projected
+            && (!matches!(input_ty.kind(), ty::Param(_))
+                || self.bound_trait(method, input_ty).is_none()
+                || !matches!(receiver.kind, E::Path(_) | E::Field(..)))
+        {
+            return None;
+        }
+        let folding = matches!(name, "fold" | "rfold");
+        let callback = args.last()?;
+        let ty::Param(param) = self.check.expr_ty(callback).kind() else {
+            return None;
+        };
+        if !matches!(callback.kind, E::Path(_)) {
+            return None;
+        }
+        let moves = &self.program.functions[&self.key]
+            .callables
+            .get(&param.index)?
+            .moves;
+        let next = tcx
+            .associated_items(owner)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == step)?
+            .def_id;
+        let n = e.hir_id.local_id.as_u32();
+        let input = self.unique_local(format!("baInput{n}"));
+        let item = self.unique_local(format!("baItem{n}"));
+        let acc = self.unique_local(format!("baAcc{n}"));
+        let operand = |value: &str, owned: bool| {
+            if owned {
+                format!("move {value}")
+            } else {
+                value.to_string()
+            }
+        };
+        let arguments = match moves.as_slice() {
+            [move_acc, move_item] if folding => format!(
+                "{}, {}",
+                operand(&acc, *move_acc),
+                operand(&item, *move_item)
+            ),
+            [move_item] if !folding => operand(&item, *move_item),
+            _ => return None,
+        };
+        self.register_iterator_step(owner, next, step);
+        Some((|| {
+            let witness = crate::types::trait_name(tcx, owner);
+            let mut lines = Vec::new();
+            let input = if folding || projected {
+                lines.push(format!("let {input} = {}", self.value(receiver)?));
+                input
+            } else {
+                self.exclusive_place(receiver, &mut lines)?
+                    .ok_or("iterator receiver")?
+            };
+            let init = match name {
+                "fold" | "rfold" => self.value(&args[0])?,
+                "all" => "true".into(),
+                _ => "false".into(),
+            };
+            lines.push(format!(
+                "let {acc}: {} = {init}",
+                self.ty(self.check.expr_ty(e))?
+            ));
+            let call = format!("{}({arguments})", self.expr(callback)?);
+            let update = match name {
+                "all" => format!("if !{call} {{ {acc} = false; break }}"),
+                "any" => format!("if {call} {{ {acc} = true; break }}"),
+                _ => format!("{acc} = {call}"),
+            };
+            lines.push(format!(
+                "loop {{
+    match move {witness}.{step}(mut {input}) {{
+        .Some({item}) => {{ {update} }},
+        .None => break
+    }}
+}}"
+            ));
+            lines.push(acc);
+            Ok(block(&lines))
+        })())
+    }
+
+    fn register_iterator_step(&mut self, owner: DefId, next: DefId, step: &str) {
+        self.operations.push(Operation {
+            owner,
+            method: next,
+            name: step.into(),
+            declaration: format!("fn {step}(mut arg0: Self) -> Option<Self_Item>"),
+            result: "Option<Self_Item>".into(),
+            arg_count: 1,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            concrete_witness: false,
+        });
+    }
+
     // Text that keeps its storage while views into it are alive. A `&str`
     // local can be pointed elsewhere during the loop; Blood stores it by value.
     fn steady_text(&self, e: &'tcx Expr<'tcx>) -> bool {
@@ -2427,19 +2557,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let current = self.unique_local(format!("baCurrent{n}"));
         let item = self.unique_local(format!("baElement{n}"));
         let witness = crate::types::trait_name(tcx, owner);
-        self.operations.push(Operation {
-            owner,
-            method: next,
-            name: "next".into(),
-            declaration: "fn next(mut arg0: Self) -> Option<Self_Item>".into(),
-            result: "Option<Self_Item>".into(),
-            arg_count: 1,
-            fallible: false,
-            error_value: false,
-            constant: false,
-            projection: None,
-            concrete_witness: false,
-        });
+        self.register_iterator_step(owner, next, "next");
         setup.push(format!("let {count}: u64 = {}", self.expr(limit)?));
         setup.push(format!(
             "while {count} > 0 {{

@@ -246,9 +246,18 @@ fn callable<'tcx>(
         .map(|ty| !ty.is_ref() && !types.is_copy(ty.peel_refs()))
         .collect();
     let callable_type = |ty: ty::Ty<'tcx>| {
-        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
-            && let ty::Alias(_, alias) = inner.kind()
+        // An owned iterator item uses the same projected type as the
+        // witness. Its calling convention above still consumes the item.
+        let inner = match ty.kind() {
+            ty::Ref(_, inner, hir::Mutability::Not) => *inner,
+            _ => ty,
+        };
+        if let ty::Alias(_, alias) = inner.kind()
             && let ty::AliasTyKind::Projection { def_id } = alias.kind
+            && (ty.is_ref()
+                || tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
+                || (tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
+                    && tcx.item_name(def_id).as_str() == "Item"))
             && let ty::Param(owner) = alias.args.type_at(0).kind()
         {
             return Ok(projection_name(
