@@ -1202,27 +1202,33 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     };
                     let is_option = self.tcx().is_lang_item(def.did(), LangItem::Option);
                     let is_result = crate::types::result_parts(self.tcx(), value.ty).is_some();
-                    if !is_option && !is_result {
-                        return Err("mir enum payload projection".into());
-                    }
-                    if field.as_usize() != 0 {
+                    let variant_def = def.variant(variant);
+                    if field.as_usize() >= variant_def.fields.len() {
                         return Err("mir enum payload field".into());
                     }
-                    let variant_def = def.variant(variant);
-                    let expected = if is_option { "Some" } else { variant_def.name.as_str() };
-                    if variant_def.name.as_str() != expected {
+                    if is_option && variant_def.name.as_str() != "Some" {
                         return Err("mir enum payload variant".into());
                     }
                     let binder = self.lower.unique_local(format!(
                         "baMirPayload{}",
                         field.as_usize()
                     ));
-                    let some = format!(".{expected}({binder})");
+                    let variant_name = ident(variant_def.name);
+                    let some = if is_option || is_result {
+                        format!(".{variant_name}({binder})")
+                    } else {
+                        format!(
+                            ".{variant_name} {{ {}: {binder} }}",
+                            ident(variant_def.fields[field].name)
+                        )
+                    };
                     let none = if is_option {
                         ".None".to_owned()
-                    } else {
-                        let other = if expected == "Ok" { "Err" } else { "Ok" };
+                    } else if is_result {
+                        let other = if variant_name == "Ok" { "Err" } else { "Ok" };
                         format!(".{other}(_)")
+                    } else {
+                        "_".to_owned()
                     };
                     let subject = self.machine_duplicated_text(&value)?;
                     return Ok(self.value(
