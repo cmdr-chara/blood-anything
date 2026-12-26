@@ -5572,6 +5572,28 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                                 || mode == hir::BindingMode::MUT && !self.local_reassigned(b, key))
                             && self.check.expr_ty(init) == ty
                         {
+                            // A direct borrow extends a fresh struct's lifetime to
+                            // the enclosing block. Give it one storage location,
+                            // even when constructing it has side effects.
+                            if mode == hir::BindingMode::NONE
+                                && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, value) =
+                                    init.kind
+                                && matches!(value.kind, E::Call(..) | E::Struct(..))
+                                && let inner = self.check.expr_ty(value)
+                                && inner.ty_adt_def().is_some_and(|def| def.is_struct())
+                                && !inner.has_non_region_param()
+                                && !inner.needs_drop(
+                                    self.tcx,
+                                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                                )
+                                && crate::types::loan_wrapper_inner(self.tcx, inner).is_none()
+                            {
+                                let name = self.local_name(key);
+                                let local_ty = self.program.types.signature_type(inner)?;
+                                let value = self.direct_value(value)?;
+                                lines.push(format!("let {name}: {local_ty} = {value}"));
+                                continue;
+                            }
                             let mut range_lines = Vec::new();
                             if let Some((base, start, end)) =
                                 self.subslice_dest(init, &mut range_lines)?
