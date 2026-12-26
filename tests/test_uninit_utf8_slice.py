@@ -286,6 +286,63 @@ test "pinned initialized conversion" {
 }
 '''
 
+def pinned_unsigned_positive():
+    def case(function, suffix, value, width):
+        name = f"b_{function}_{value}"
+        expected = str(value)
+        offset = width - len(expected)
+        initial = ", ".join(["Option<u8>.Some(88u8)"] * width)
+        lines = [
+            f"    let {name} = [{initial}]",
+            f"    assert {function}({value}{suffix}, mut {name}) == \"{expected}\"",
+        ]
+        for index in range(width):
+            byte = 88 if index < offset else ord(expected[index - offset])
+            lines.append(f"    assert {name}[{index}] == Option<u8>.Some({byte}u8)")
+        return lines
+
+    def encoded_lines(variable, call, width, offset):
+        initial = ", ".join(["Option<u8>.Some(88u8)"] * width)
+        digits = "0000000123456789"
+        lines = [
+            f"    let {variable} = [{initial}]",
+            f"    {call}(mut {variable}, 123456789u64)",
+        ]
+        for index in range(width):
+            byte = 88 if index < offset else ord(digits[index - offset])
+            lines.append(f"    assert {variable}[{index}] == Option<u8>.Some({byte}u8)")
+        return lines
+
+    lines = [
+        "struct Off2 {}",
+        "impl BaConst_usize for Off2 { fn value() -> u64 { 2 } }",
+        'test "pinned unsigned writes preserve bytes and offsets" {',
+    ]
+    for function, suffix, value, width in [
+        ("u8_write", "u8", 7, 3),
+        ("u8_write", "u8", 255, 3),
+        ("u16_write", "u16", 42, 5),
+        ("u16_write", "u16", 65535, 5),
+        ("u32_write", "u32", 100000, 10),
+        ("u64_write", "u64", 18446744073709551615, 20),
+    ]:
+        lines.extend(case(function, suffix, value, width))
+    lines.extend(encoded_lines("enc_generic", "enc_16lsd<Off2>", 18, 2))
+    lines.extend(encoded_lines("enc_specialized", "enc_16lsd__7", 23, 7))
+
+    width = 39
+    value = "123456789"
+    offset = width - len(value)
+    initial = ", ".join(["Option<u8>.Some(88u8)"] * width)
+    lines.append(f"    let b_u128 = [{initial}]")
+    lines.append(f"    assert u128_write(({value}u64, 0u64), mut b_u128) == \"{value}\"")
+    for index in range(width):
+        byte = 88 if index < offset else ord(value[index - offset])
+        lines.append(f"    assert b_u128[{index}] == Option<u8>.Some({byte}u8)")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
 PINNED_NEGATIVE = r'''
 test "pinned uninitialized traps" {
     let text = slice_buffer_to_str([Option<u8>.Some(104u8), Option<u8>.None], 0u64)
@@ -318,8 +375,11 @@ class PinnedItoaSliceBuffer(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             functions = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(functions["slice_buffer_to_str"]["todo"], functions["slice_buffer_to_str"])
+            for name in ["u8_write", "u16_write", "u32_write", "u64_write", "u128_write"]:
+                self.assertIsNone(functions[name]["todo"], functions[name])
             with open(port / "port.blood", "a") as file:
                 file.write(PINNED_POSITIVE)
+                file.write(pinned_unsigned_positive())
             env, check, check_report = run_blood(port, root)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
             self.assertEqual(check_report.get("diagnostics"), [], check_report)
@@ -328,7 +388,7 @@ class PinnedItoaSliceBuffer(unittest.TestCase):
                 cwd=port, env=env, capture_output=True, text=True, timeout=600,
             )
             output = result.stdout + result.stderr
-            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output, output[-2500:])
+            self.assertIn("executed=2 passed=2 failed=0 skipped=0 refused=0", output, output[-2500:])
 
             negative = root / "negative-port"
             shutil.copytree(port, negative)
@@ -339,7 +399,7 @@ class PinnedItoaSliceBuffer(unittest.TestCase):
                 cwd=negative, env=env, capture_output=True, text=True, timeout=600,
             )
             output = result.stdout + result.stderr
-            self.assertIn("executed=4 passed=1 failed=3 skipped=0 refused=0", output, output[-2500:])
+            self.assertIn("executed=5 passed=2 failed=3 skipped=0 refused=0", output, output[-2500:])
             self.assertIn("assertion_failed", output)
             self.assertIn("bounds_check", output)
 
