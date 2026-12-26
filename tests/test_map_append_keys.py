@@ -145,6 +145,65 @@ impl Eq for DropKey {}
 impl PartialOrd for DropKey { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
 impl Ord for DropKey { fn cmp(&self, other: &Self) -> Ordering { self.sort.cmp(&other.sort) } }
 pub fn append_drop_key(left: &mut BTreeMap<DropKey, u64>, right: &mut BTreeMap<DropKey, u64>) { left.append(right); }
+#[derive(Clone)]
+pub struct InnerOrd { sort: u64 }
+impl PartialEq for InnerOrd { fn eq(&self, other: &Self) -> bool { self.sort == other.sort } }
+impl Eq for InnerOrd {}
+impl PartialOrd for InnerOrd {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        std::hint::black_box(());
+        Some(self.cmp(other))
+    }
+}
+impl Ord for InnerOrd { fn cmp(&self, other: &Self) -> Ordering { self.sort.cmp(&other.sort) } }
+#[derive(Clone)]
+pub struct UsesInner { inner: InnerOrd }
+impl PartialEq for UsesInner { fn eq(&self, other: &Self) -> bool { self.inner == other.inner } }
+impl Eq for UsesInner {}
+impl PartialOrd for UsesInner { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for UsesInner {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.inner < other.inner { Ordering::Less } else if self.inner == other.inner { Ordering::Equal } else { Ordering::Greater }
+    }
+}
+pub fn append_overloaded_inner(left: &mut BTreeMap<UsesInner, u64>, right: &mut BTreeMap<UsesInner, u64>) { left.append(right); }
+#[derive(Clone)]
+pub struct EffectKey { sort: u64 }
+impl PartialEq for EffectKey { fn eq(&self, other: &Self) -> bool { self.sort == other.sort } }
+impl Eq for EffectKey {}
+impl PartialOrd for EffectKey { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for EffectKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let mut scratch = self.sort;
+        { scratch = other.sort; }
+        scratch.cmp(&other.sort)
+    }
+}
+pub fn append_effect_block(left: &mut BTreeMap<EffectKey, u64>, right: &mut BTreeMap<EffectKey, u64>) { left.append(right); }
+#[derive(Clone)]
+pub struct ArithKey { sort: u64 }
+impl PartialEq for ArithKey { fn eq(&self, other: &Self) -> bool { self.sort == other.sort } }
+impl Eq for ArithKey {}
+impl PartialOrd for ArithKey { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for ArithKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.sort.wrapping_add(1) < other.sort.wrapping_add(1) { Ordering::Less } else if self.sort == other.sort { Ordering::Equal } else { Ordering::Greater }
+    }
+}
+pub fn append_arithmetic(left: &mut BTreeMap<ArithKey, u64>, right: &mut BTreeMap<ArithKey, u64>) { left.append(right); }
+#[derive(Clone)]
+pub struct LoopKey { sort: u64 }
+impl PartialEq for LoopKey { fn eq(&self, other: &Self) -> bool { self.sort == other.sort } }
+impl Eq for LoopKey {}
+impl PartialOrd for LoopKey { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for LoopKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        loop {
+            break self.sort.cmp(&other.sort);
+        }
+    }
+}
+pub fn append_loop(left: &mut BTreeMap<LoopKey, u64>, right: &mut BTreeMap<LoopKey, u64>) { left.append(right); }
 pub fn append_generic<K: Ord + Clone, V: Clone>(left: &mut BTreeMap<K, V>, right: &mut BTreeMap<K, V>) -> u64 {
     left.append(right);
     left.len() as u64
@@ -157,6 +216,10 @@ pub fn append_generic<K: Ord + Clone, V: Clone>(left: &mut BTreeMap<K, V>, right
             self.assertEqual(items["append_no_clone"]["todo"], "map append requires inert Clone and no Drop")
             self.assertEqual(items["append_panic_key"]["todo"], "map append key Ord::cmp effects")
             self.assertEqual(items["append_drop_key"]["todo"], "unsupported item DropKey")
+            self.assertEqual(items["append_overloaded_inner"]["todo"], "map append key Ord::cmp effects")
+            self.assertEqual(items["append_effect_block"]["todo"], "map append key Ord::cmp effects")
+            self.assertEqual(items["append_arithmetic"]["todo"], "map append key Ord::cmp effects")
+            self.assertEqual(items["append_loop"]["todo"], "map append key Ord::cmp effects")
             self.assertEqual(items["append_generic"]["todo"], "map append requires inert Clone and no Drop")
 
 

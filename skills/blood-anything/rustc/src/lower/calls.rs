@@ -12029,9 +12029,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                             self.pure = false;
                         }
                     }
-                    E::Binary(op, ..) if !op.node.is_comparison() => self.pure = false,
+                    E::Binary(op, ..) => {
+                        // Even comparison operators can be overloaded user
+                        // code. Only builtin comparisons are known pure and total.
+                        if !op.node.is_comparison()
+                            || self.check.type_dependent_def_id(expr.hir_id).is_some()
+                        {
+                            self.pure = false;
+                        }
+                    }
                     E::Unary(hir::UnOp::Neg, _) => self.pure = false,
-                    E::Index(..) | E::AssignOp(..) => self.pure = false,
+                    E::Index(..) | E::Assign(..) | E::AssignOp(..) | E::Loop(..) => {
+                        self.pure = false;
+                    }
                     _ => {}
                 }
                 hir::intravisit::walk_expr(self, expr);
