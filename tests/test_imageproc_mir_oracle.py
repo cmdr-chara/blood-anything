@@ -30,7 +30,7 @@ def installed():
 
 @unittest.skipUnless(installed(), "requires Blood, pinned rustc and the pinned imageproc checkout")
 class ImageprocMirOracle(unittest.TestCase):
-    def test_six_mir_pixel_bodies_have_native_oracles(self):
+    def test_verified_mir_pixel_bodies_have_native_oracles(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             port = root / "port"
@@ -48,10 +48,13 @@ class ImageprocMirOracle(unittest.TestCase):
                 "inside",
                 "sum_image_pixels",
                 "image__Luma_T__data",
-                "image__Rgb_T__data",
-                "image__Rgba_T__data",
             ]:
                 self.assertIsNone(items[name]["todo"], name)
+            # Rgb and Rgba need the private Enlargeable bound through their
+            # Pixel impl. The caller only assumes Rgb<T>: Pixel, so using the
+            # impl without proving that bound would be circular.
+            for name in ["image__Rgb_T__data", "image__Rgba_T__data"]:
+                self.assertEqual(items[name]["todo"], "method image::Pixel::channels", name)
 
             shutil.copy(ROOT / "benchmarks/imageproc_mir_oracle.blood", port / "mir_oracle.blood")
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

@@ -60,8 +60,6 @@ fn luma_image(width: u32, height: u32, move data: Vec<u32>) -> Ext_image__ImageB
 
 test "image mir array data" {
     assert image__Luma_T__data<(), u32>(Ext_image__Luma<u32> { field0: [9] }) == [9]
-    assert image__Rgb_T__data<u32>(Ext_image__Rgb<u32> { field0: [1, 2, 3] }) == [1, 2, 3]
-    assert image__Rgba_T__data<u32>(Ext_image__Rgba<u32> { field0: [1, 2, 3, 4] }) == [1, 2, 3, 4]
 }
 
 test "image mir pixels and integral sums" {

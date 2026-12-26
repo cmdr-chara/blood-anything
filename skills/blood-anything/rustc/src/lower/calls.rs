@@ -831,8 +831,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !infcx.predicate_must_hold_modulo_regions(&obligation) {
             return None;
         }
+        let actual_trait = ty::TraitRef::from_assoc(self.tcx, tr, args);
+        let param_env = self.tcx.param_env(self.id);
         let mut found = Vec::new();
         for imp in self.tcx.all_impls(tr) {
+            if self.tcx.impl_polarity(imp) != ty::ImplPolarity::Positive
+                || !self.tcx.defaultness(imp).is_final()
+            {
+                continue;
+            }
             let imp_trait = self.tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization();
             let imp_generics = self.tcx.generics_of(imp);
             if imp_generics
@@ -843,24 +850,51 @@ impl<'tcx> Lower<'_, 'tcx> {
                 continue;
             }
             let mut map = HashMap::new();
-            if Self::match_impl_type(imp_trait.self_ty(), actual, &mut map) {
-                found.push((imp, map));
+            if !Self::match_impl_type(imp_trait.self_ty(), actual, &mut map) {
+                continue;
             }
+            let imp_count = self.tcx.generics_of(imp).count();
+            let mut instantiation = Vec::new();
+            let mut complete = true;
+            for index in 0..imp_count as u32 {
+                let Some(ty) = map.get(&index) else {
+                    complete = false;
+                    break;
+                };
+                instantiation.push((*ty).into());
+            }
+            if !complete {
+                continue;
+            }
+            let impl_args = self.tcx.mk_args(&instantiation);
+            let instantiated_trait = self.tcx.impl_trait_ref(imp).instantiate(self.tcx, impl_args);
+            if instantiated_trait.skip_normalization() != actual_trait {
+                continue;
+            }
+            let clauses = self.tcx.clauses_of(imp).instantiate(self.tcx, impl_args);
+            if clauses.into_iter().any(|(clause, _)| {
+                let obligation = Obligation::new(
+                    self.tcx,
+                    ObligationCause::dummy(),
+                    param_env,
+                    clause.skip_normalization(),
+                );
+                let holds = infcx.predicate_must_hold_modulo_regions(&obligation);
+                !holds
+            }) {
+                continue;
+            }
+            found.push((imp, impl_args));
         }
         if found.len() != 1 {
             return None;
         }
-        let (imp, map) = found.pop()?;
+        let (imp, impl_args) = found.pop()?;
         let target = *self.tcx.impl_item_implementor_ids(imp).get(&id)?;
-        let imp_count = self.tcx.generics_of(imp).count();
-        if self.tcx.generics_of(target).count() != imp_count {
+        if self.tcx.generics_of(target).count() != self.tcx.generics_of(imp).count() {
             return None;
         }
-        let mut instantiation = Vec::new();
-        for index in 0..imp_count as u32 {
-            instantiation.push((*map.get(&index)?).into());
-        }
-        Some((target, self.tcx.mk_args(&instantiation)))
+        Some((target, impl_args))
     }
 
     pub(super) fn resolved(
