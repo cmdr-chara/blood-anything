@@ -275,16 +275,7 @@ fn proven_shared_view_input<'tcx>(
     Some(*source)
 }
 
-fn checked_unsafe_callee(tcx: TyCtxt<'_>, id: DefId) -> bool {
-    if matches!(
-        tcx.def_path_str(id).as_str(),
-        "core::str::from_utf8_unchecked"
-            | "std::str::from_utf8_unchecked"
-            | "core::hint::unreachable_unchecked"
-            | "std::hint::unreachable_unchecked"
-    ) {
-        return true;
-    }
+fn inherent_slice_get_unchecked(tcx: TyCtxt<'_>, id: DefId) -> bool {
     if tcx.item_name(id).as_str() != "get_unchecked" {
         return false;
     }
@@ -299,11 +290,12 @@ fn checked_unsafe_callee(tcx: TyCtxt<'_>, id: DefId) -> bool {
             .is_slice()
 }
 
-// An unsafe function may be translated only when every operation that relies
-// on its unsafe contract is one whose lowering performs the missing runtime
-// proof (or is already a sound refinement). The scan is deliberately smaller
-// than Rust's unsafe grammar: unknown unsafe operations keep the function a
-// TODO instead of weakening the proof.
+// Admission of an unsafe function is intentionally narrower than the safe
+// operation lowering: the body must contain the validated conversion from a
+// shared [MaybeUninit<u8>] view to str, and every unsafe operation in it must
+// be part of the small checked vocabulary used by that conversion. This keeps
+// merely-pure unsafe functions, unchecked unreachable, indirect callees and
+// unrelated raw-pointer casts conservative.
 fn validated_unsafe_function(tcx: TyCtxt<'_>, id: DefId) -> bool {
     let Some(local) = id.as_local() else {
         return false;
@@ -314,38 +306,56 @@ fn validated_unsafe_function(tcx: TyCtxt<'_>, id: DefId) -> bool {
         tcx: TyCtxt<'tcx>,
         check: &'a TypeckResults<'tcx>,
         valid: bool,
+        conversion: bool,
+        conversion_casts: HashSet<hir::HirId>,
     }
     impl<'a, 'tcx> intravisit::Visitor<'tcx> for Scan<'a, 'tcx> {
         fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
             if !self.valid {
                 return;
             }
-            let callee = match expr.kind {
-                ExprKind::Call(fun, _) => match self.check.expr_ty(fun).kind() {
-                    ty::FnDef(id, _) => {
-                        if self.tcx.fn_sig(*id).skip_binder().safety().is_unsafe() {
-                            Some(*id)
-                        } else {
-                            None
-                        }
-                    }
-                    ty::FnPtr(_, header) if header.safety().is_unsafe() => {
-                        self.valid = false;
-                        None
-                    }
-                    _ => None,
-                },
-                ExprKind::MethodCall(..) => self
-                    .check
-                    .type_dependent_def_id(expr.hir_id)
-                    .filter(|id| self.tcx.fn_sig(*id).skip_binder().safety().is_unsafe()),
-                _ => None,
-            };
-            if let Some(id) = callee
-                && !checked_unsafe_callee(self.tcx, id)
-            {
+            if matches!(expr.kind, ExprKind::Closure(_)) {
                 self.valid = false;
                 return;
+            }
+            match expr.kind {
+                ExprKind::Call(fun, args) => {
+                    let ty::FnDef(callee, _) = self.check.expr_ty(fun).kind() else {
+                        self.valid = false;
+                        return;
+                    };
+                    if self.tcx.fn_sig(*callee).skip_binder().safety().is_unsafe() {
+                        if crate::types::str_from_utf8_unchecked(self.tcx, *callee) {
+                            let conversion = match args {
+                                [bytes] => crate::lower::uninit_byte_slice_reborrow_parts(
+                                    self.tcx,
+                                    self.check,
+                                    bytes,
+                                ),
+                                _ => None,
+                            };
+                            let Some((_, casts)) = conversion else {
+                                self.valid = false;
+                                return;
+                            };
+                            self.conversion = true;
+                            self.conversion_casts.extend(casts);
+                        } else {
+                            self.valid = false;
+                            return;
+                        }
+                    }
+                }
+                ExprKind::MethodCall(..) => {
+                    if let Some(callee) = self.check.type_dependent_def_id(expr.hir_id)
+                        && self.tcx.fn_sig(callee).skip_binder().safety().is_unsafe()
+                        && !inherent_slice_get_unchecked(self.tcx, callee)
+                    {
+                        self.valid = false;
+                        return;
+                    }
+                }
+                _ => {}
             }
             match expr.kind {
                 ExprKind::Unary(UnOp::Deref, operand)
@@ -359,6 +369,12 @@ fn validated_unsafe_function(tcx: TyCtxt<'_>, id: DefId) -> bool {
                 {
                     self.valid = false;
                     return;
+                }
+                ExprKind::Cast(_, _) => {
+                    if !self.conversion_casts.contains(&expr.hir_id) {
+                        self.valid = false;
+                        return;
+                    }
                 }
                 ExprKind::Field(base, _)
                     if self
@@ -394,9 +410,11 @@ fn validated_unsafe_function(tcx: TyCtxt<'_>, id: DefId) -> bool {
         tcx,
         check,
         valid: true,
+        conversion: false,
+        conversion_casts: HashSet::new(),
     };
     intravisit::Visitor::visit_expr(&mut scan, body.value);
-    scan.valid
+    scan.valid && scan.conversion
 }
 
 // Both the signature and the body need the same concrete Rust types, including

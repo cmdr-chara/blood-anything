@@ -16,6 +16,21 @@ edition = "2021"
 [workspace]
 '''
 
+FAKE_CORE_MANIFEST = '''[package]
+name = "core"
+version = "0.1.0"
+edition = "2021"
+'''
+
+FAKE_CORE_LIB = r'''
+pub mod str {
+    pub unsafe fn from_utf8_unchecked(_: &[u8]) -> &str { "fake" }
+}
+pub mod hint {
+    pub unsafe fn unreachable_unchecked() -> ! { loop {} }
+}
+'''
+
 LIB = r'''
 use std::mem::MaybeUninit;
 use std::str;
@@ -50,6 +65,41 @@ pub unsafe fn mutable_unchecked_read(buf: &mut [u8], index: usize) -> u8 {
 pub fn unchecked_len<T>(buf: &[T], offset: usize) -> usize {
     let written = unsafe { buf.get_unchecked(offset..) };
     written.len()
+}
+
+pub unsafe fn pure_unsafe() -> u8 {
+    1
+}
+
+pub unsafe fn closure_conversion(buf: &[MaybeUninit<u8>], offset: usize) -> &str {
+    let written = unsafe { buf.get_unchecked(offset..) };
+    let copy = |byte: u8| byte;
+    let _ = copy(1);
+    unsafe { str::from_utf8_unchecked(&*(written as *const [MaybeUninit<u8>] as *const [u8])) }
+}
+
+fn unchecked_fn() -> unsafe fn(&[u8]) -> &str {
+    str::from_utf8_unchecked
+}
+
+pub unsafe fn returned_callee(buf: &[MaybeUninit<u8>], offset: usize) -> &str {
+    let written = unsafe { buf.get_unchecked(offset..) };
+    unsafe { unchecked_fn()(&*(written as *const [MaybeUninit<u8>] as *const [u8])) }
+}
+
+pub unsafe fn foreign_cast(buf: &[MaybeUninit<u8>], offset: usize) -> &str {
+    let written = unsafe { buf.get_unchecked(offset..) };
+    let _foreign = &written[0] as *const MaybeUninit<u8>;
+    unsafe { str::from_utf8_unchecked(&*(written as *const [MaybeUninit<u8>] as *const [u8])) }
+}
+
+pub unsafe fn homonymous_conversion(buf: &[MaybeUninit<u8>], offset: usize) -> &str {
+    let written = unsafe { buf.get_unchecked(offset..) };
+    unsafe { core::str::from_utf8_unchecked(&*(written as *const [MaybeUninit<u8>] as *const [u8])) }
+}
+
+pub unsafe fn unreachable_only() -> ! {
+    unsafe { core::hint::unreachable_unchecked() }
 }
 '''
 
@@ -164,7 +214,14 @@ class UninitUtf8Slice(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "src").mkdir()
-            (root / "Cargo.toml").write_text(MANIFEST)
+            manifest = MANIFEST.replace(
+                "[workspace]",
+                '[dependencies]\ncore = { path = "fakecore" }\n\n[workspace]',
+            )
+            (root / "Cargo.toml").write_text(manifest)
+            (root / "fakecore/src").mkdir(parents=True)
+            (root / "fakecore/Cargo.toml").write_text(FAKE_CORE_MANIFEST)
+            (root / "fakecore/src/lib.rs").write_text(FAKE_CORE_LIB)
             (root / "src/lib.rs").write_text(LIB)
             (root / "src/main.rs").write_text(MAIN)
             port = root / "port"
@@ -176,9 +233,18 @@ class UninitUtf8Slice(unittest.TestCase):
             functions = {item["name"]: item for item in report["functions"]}
             for name in ["slice_tail", "slice_whole", "checked_tail", "unchecked_len"]:
                 self.assertIsNone(functions[name]["todo"], functions[name])
-            self.assertEqual(functions["raw_read"]["todo"], "unsafe or variadic function")
-            self.assertEqual(functions["write_unchecked"]["todo"], "unsafe or variadic function")
-            self.assertEqual(functions["mutable_unchecked_read"]["todo"], "unsafe or variadic function")
+            for name in [
+                "raw_read",
+                "write_unchecked",
+                "mutable_unchecked_read",
+                "pure_unsafe",
+                "closure_conversion",
+                "returned_callee",
+                "foreign_cast",
+                "homonymous_conversion",
+                "unreachable_only",
+            ]:
+                self.assertEqual(functions[name]["todo"], "unsafe or variadic function", name)
 
             oracle = subprocess.run(
                 ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"],

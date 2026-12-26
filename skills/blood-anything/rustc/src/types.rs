@@ -842,6 +842,10 @@ pub fn dynamic(ty: Ty<'_>) -> Option<DefId> {
     None
 }
 
+pub(crate) fn str_from_utf8_unchecked(tcx: TyCtxt<'_>, id: rustc_span::def_id::DefId) -> bool {
+    tcx.is_diagnostic_item(sym::str_from_utf8_unchecked, id)
+}
+
 fn tcx_is_cell(tcx: TyCtxt<'_>, id: rustc_span::def_id::DefId) -> bool {
     tcx.is_diagnostic_item(sym::Cell, id)
         || tcx.is_diagnostic_item(sym::RefCell, id)

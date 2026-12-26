@@ -12,7 +12,9 @@ mod traits;
 mod transparent;
 mod wide;
 
-pub(crate) use transparent::uninit_byte_slice_cast_source;
+pub(crate) use transparent::{
+    uninit_byte_slice_cast_source, uninit_byte_slice_reborrow_parts,
+};
 mod wide_division;
 
 use crate::program::{Call, Effects, Key, Program, normalized_signature};

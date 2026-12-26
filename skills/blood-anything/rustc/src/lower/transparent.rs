@@ -75,11 +75,12 @@ fn raw_slice_element<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
 // represents initialization explicitly as Option<u8>, so the memory view
 // itself cannot be borrowed; callers lower it as a checked byte copy.  Only a
 // shared original slice and a chain of shared raw-slice casts are accepted.
-pub(crate) fn uninit_byte_slice_cast_source<'tcx>(
+pub(crate) fn uninit_byte_slice_cast_parts<'tcx>(
     tcx: TyCtxt<'tcx>,
     check: &TypeckResults<'tcx>,
     mut cursor: &'tcx Expr<'tcx>,
-) -> Option<&'tcx Expr<'tcx>> {
+) -> Option<(&'tcx Expr<'tcx>, Vec<hir::HirId>)> {
+    let mut casts = Vec::new();
     let mut changed = false;
     loop {
         while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
@@ -88,6 +89,7 @@ pub(crate) fn uninit_byte_slice_cast_source<'tcx>(
         let E::Cast(inner, _) = cursor.kind else {
             break;
         };
+        casts.push(cursor.hir_id);
         let output = raw_slice_element(check.expr_ty(cursor))?;
         let input = raw_slice_element(check.expr_ty(inner));
         if input.is_none() {
@@ -119,14 +121,22 @@ pub(crate) fn uninit_byte_slice_cast_source<'tcx>(
     let ty::Slice(element) = pointee.kind() else {
         return None;
     };
-    maybe_uninit_u8(tcx, *element).then_some(cursor)
+    maybe_uninit_u8(tcx, *element).then_some((cursor, casts))
 }
 
-pub(crate) fn uninit_byte_slice_reborrow<'tcx>(
+pub(crate) fn uninit_byte_slice_cast_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    cursor: &'tcx Expr<'tcx>,
+) -> Option<&'tcx Expr<'tcx>> {
+    uninit_byte_slice_cast_parts(tcx, check, cursor).map(|(source, _)| source)
+}
+
+pub(crate) fn uninit_byte_slice_reborrow_parts<'tcx>(
     tcx: TyCtxt<'tcx>,
     check: &TypeckResults<'tcx>,
     expr: &'tcx Expr<'tcx>,
-) -> Option<&'tcx Expr<'tcx>> {
+) -> Option<(&'tcx Expr<'tcx>, Vec<hir::HirId>)> {
     let ty::Ref(_, result_pointee, Mutability::Not) = check.expr_ty(expr).kind() else {
         return None;
     };
@@ -139,7 +149,15 @@ pub(crate) fn uninit_byte_slice_reborrow<'tcx>(
     let E::Unary(UnOp::Deref, cursor) = deref.kind else {
         return None;
     };
-    uninit_byte_slice_cast_source(tcx, check, cursor)
+    uninit_byte_slice_cast_parts(tcx, check, cursor)
+}
+
+pub(crate) fn uninit_byte_slice_reborrow<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+) -> Option<&'tcx Expr<'tcx>> {
+    uninit_byte_slice_reborrow_parts(tcx, check, expr).map(|(source, _)| source)
 }
 
 impl<'a, 'tcx> Lower<'a, 'tcx> {

@@ -4517,10 +4517,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let [bytes] = args
             && !id.is_local()
-            && matches!(
-                tcx.def_path_str(id).as_str(),
-                "core::str::from_utf8_unchecked" | "std::str::from_utf8_unchecked"
-            )
+            && crate::types::str_from_utf8_unchecked(tcx, id)
         {
             let input_ty = self.check.expr_ty(bytes).peel_refs();
             if !matches!(input_ty.kind(), ty::Slice(element) if *element == tcx.types.u8) {
