@@ -1080,6 +1080,19 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     {
                         self.uses.insert((clone, param.index));
                     }
+                    let slice_contains_method = !method.is_local()
+                        && self.tcx.item_name(method).as_str() == "contains"
+                        && self.tcx.trait_of_assoc(method).is_none()
+                        && self.tcx.impl_of_assoc(method).is_some_and(|imp| {
+                            self.tcx.type_of(imp).skip_binder().is_slice()
+                        });
+                    if slice_contains_method
+                        && let Some(element) = sequence_element
+                        && let ty::Param(param) = element.kind()
+                        && let Some(partial_eq) = self.tcx.lang_items().get(crate::LangItem::PartialEq)
+                    {
+                        self.uses.insert((partial_eq, param.index));
+                    }
                     self.forward_edges(method, self.check.node_args(expr.hir_id), false);
                 }
             }
@@ -3512,7 +3525,7 @@ fn private_float_candidate(tcx: TyCtxt<'_>, owner: DefId) -> bool {
 impl<'tcx> Program<'tcx> {
     // Specialization and emission must agree on the concrete witnesses.
     // In particular, usize/u64 and isize/i64 can collide after erasure.
-    fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
+    pub(crate) fn witness_impls(&self, tr: DefId) -> Vec<(DefId, Ty<'tcx>, String)> {
         let tcx = self.types.tcx;
         let mut rows = Vec::new();
         let mut counts = HashMap::<_, usize>::new();

@@ -607,6 +607,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{helper}({parts}, {separator})"))
     }
 
+    fn partial_eq_contains_loop(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        value: &'tcx Expr<'tcx>,
+        elem: Ty<'tcx>,
+        witness: &str,
+    ) -> Code {
+        let n = e.hir_id.local_id.as_u32();
+        let [haystack, needle, item, found] = ["Values", "Needle", "Item", "Found"]
+            .map(|name| self.unique_local(format!("baContains{name}{n}")));
+        let ty = self.ty(elem)?;
+        Ok(block(&[
+            format!("let {haystack}: [{ty}] = {}", self.expr(receiver)?),
+            format!("let {needle}: {ty} = {}", self.expr(value)?),
+            format!("let {found} = false"),
+            format!(
+                "for {item} in {haystack} {{ if {witness}.eq({item}, {needle}) {{ {found} = true; break }} }}"
+            ),
+            found,
+        ]))
+    }
+
     fn slice_contains(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -627,6 +650,108 @@ impl<'tcx> Lower<'_, 'tcx> {
             let needle = self.expr(value)?;
             let copy = if vector { "" } else { ".to_vec()" };
             return Ok(format!("{recv}{copy}.contains({needle})"));
+        }
+
+        // A generic Copy element cannot be copied out of the view into a
+        // temporary, but it does not need to be: PartialEq::eq takes both
+        // operands by shared reference. Register the real rustc-resolved
+        // witness operation and compare each item in slice order, so manual
+        // implementations observe the same calls and early exit as Rust.
+        if let ty::Param(param) = elem.kind() {
+            let unsupported = "contains of a non-scalar element";
+            let copy_bound = self.tcx.lang_items().copy_trait().is_some_and(|copy| {
+                self.tcx.param_env(self.id).caller_bounds().any(|clause| {
+                    let Some(bound) = clause.as_trait_clause() else {
+                        return false;
+                    };
+                    let tr = bound.skip_binder();
+                    tr.def_id() == copy
+                        && matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                })
+            });
+            if !copy_bound || !self.program.types.is_copy(elem) {
+                return Err(unsupported.into());
+            }
+            let Some(owner) = self.tcx.lang_items().get(crate::LangItem::PartialEq) else {
+                return Err(unsupported.into());
+            };
+            let exact_bound = self.tcx.param_env(self.id).caller_bounds().any(|clause| {
+                let Some(bound) = clause.as_trait_clause() else {
+                    return false;
+                };
+                let tr = bound.skip_binder();
+                tr.def_id() == owner
+                    && matches!(tr.self_ty().kind(), ty::Param(p) if p.index == param.index)
+                    && tr.trait_ref.args.type_at(1).peel_refs() == elem.peel_refs()
+            });
+            if !exact_bound {
+                return Err(unsupported.into());
+            }
+            let Some(method) = self
+                .tcx
+                .associated_items(owner)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == "eq")
+                .map(|item| item.def_id)
+            else {
+                return Err(unsupported.into());
+            };
+            self.operations.push(Operation {
+                owner,
+                method,
+                name: "eq".into(),
+                declaration: "fn eq(arg0: Self, arg1: Self) -> bool".into(),
+                result: "bool".into(),
+                arg_count: 2,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: None,
+                method_types: Vec::new(),
+                concrete_witness: false,
+            });
+            let witness = crate::types::trait_name(self.tcx, owner);
+            return self.partial_eq_contains_loop(e, receiver, value, elem, &witness);
+        }
+
+        // A concrete manual PartialEq implementation is user code: never
+        // replace it with field equality. When the closed-world witness is
+        // unambiguous, dispatch to it with the same item/needle order.
+        if !elem.has_non_region_param()
+            && self.program.types.is_copy(elem)
+            && let Some(owner) = self.tcx.lang_items().get(crate::LangItem::PartialEq)
+            && self
+                .program
+                .witness_impls(owner)
+                .iter()
+                .any(|(_, implementor, _)| *implementor == elem)
+        {
+            let Some(method) = self
+                .tcx
+                .associated_items(owner)
+                .in_definition_order()
+                .find(|item| item.name().as_str() == "eq")
+                .map(|item| item.def_id)
+            else {
+                return Err("contains of a non-scalar element".into());
+            };
+            self.operations.push(Operation {
+                owner,
+                method,
+                name: "eq".into(),
+                declaration: "fn eq(arg0: Self, arg1: Self) -> bool".into(),
+                result: "bool".into(),
+                arg_count: 2,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: None,
+                method_types: Vec::new(),
+                concrete_witness: true,
+            });
+            self.concrete_witnesses.push((owner, elem));
+            let witness = crate::types::trait_name(self.tcx, owner);
+            return self.partial_eq_contains_loop(e, receiver, value, elem, &witness);
         }
 
         // Local types do not automatically implement Blood Eq. Compare
