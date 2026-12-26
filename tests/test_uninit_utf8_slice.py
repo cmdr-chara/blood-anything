@@ -696,15 +696,27 @@ def pinned_format_specializations(checkout, root):
     types = [prefix + suffix for prefix in ("u", "i")
              for suffix in ("8", "16", "32", "64", "size", "128")]
     with (source / "lib.rs").open("a") as lib:
+        lib.write("\npub fn outer<I: Integer>(b: &mut Buffer, x: I) -> &str { b.format(x) }\n")
         for ty in types:
             lib.write(f"\npub fn real_{ty}(b: &mut Buffer, x: {ty}) -> &str {{ b.format(x) }}\n")
+            lib.write(f"pub fn nested_{ty}(b: &mut Buffer, x: {ty}) -> &str {{ outer(b, x) }}\n")
     rustc = ["rustup", "run", TOOLCHAIN, "rustc", "--edition=2021"]
     subprocess.run([*rustc, "--crate-name", "sample", "--crate-type=rlib", source / "lib.rs",
                     "-o", root / "libsample.rlib"], check=True)
+
+    def inputs(ty):
+        # Identical bits must select different writers even through outer<I>.
+        if ty == "u128":
+            return ["u128::MAX", "1u128 << 127", "7", "0"]
+        if ty == "i128":
+            return ["i128::MIN", "-1", "7", "i128::MAX"]
+        if ty.startswith("i"):
+            return [f"{ty}::MIN", "7", f"{ty}::MAX"]
+        return [f"{ty}::MAX", "7", "0"]
+
     calls = []
     for ty in types:
-        extreme = "MIN" if ty.startswith("i") else "MAX"
-        for value in [f"{ty}::{extreme}", "7", f"{ty}::MAX" if ty.startswith("i") else "0"]:
+        for value in inputs(ty):
             calls.append(f'println!("{{}}", sample::real_{ty}(&mut buf, {value}));')
     oracle = root / "oracle.rs"
     oracle.write_text("fn main() { let mut buf = sample::Buffer::new();\n"
@@ -714,16 +726,17 @@ def pinned_format_specializations(checkout, root):
     results = iter(subprocess.check_output([root / "oracle"], text=True).splitlines())
     lines = []
     for ty in types:
-        texts = [next(results) for _ in range(3)]
+        texts = [next(results) for _ in inputs(ty)]
         width = len(texts[0])
         bits = struct.calcsize("P") * 8 if ty.endswith("size") else int(ty[1:])
         blood_ty = f"{ty[0]}{bits}"
         lines.append(f'test "format {ty}" {{')
-        names = [f"real_{ty}", f"Buffer_format__{ty}"]
+        names = [f"real_{ty}", f"Buffer_format__{ty}", f"nested_{ty}", f"outer__{ty}"]
         # The two-word representation erases signedness. Only specialized
         # calls can dispatch on Rust's original 128-bit type.
         if bits != 128:
-            names.append(f"Buffer_format<[Option<u8>; {width}], {blood_ty}>")
+            for generic in ("Buffer_format", "outer"):
+                names.append(f"{generic}<[Option<u8>; {width}], {blood_ty}>")
         for index in range(len(names)):
             lines.append(f"    let buf{index} = Buffer_new()")
         expected = [None] * 40
