@@ -127,3 +127,101 @@ pub fn baseline(n: u32) -> u32 { n }
         for name in ["cell", "mutable", "nested", "interior", "slice"]:
             self.assertEqual(items[name]["todo"], "non-Copy or borrowed Option payload", name)
         self.assertIsNotNone(items["identity"]["todo"])
+
+    def test_io_errors(self):
+        source = self.root / "io.rs"
+        source.write_text("""
+use std::io;
+enum Failure { Io(io::Error), Missing(String), Invalid(&'static str) }
+fn eof() -> io::Error { io::Error::new(io::ErrorKind::UnexpectedEof, "end") }
+fn checked(n: u32) -> Result<u32, Failure> {
+    let source = if n & 1 == 0 { Some(n & 31) } else { None };
+    source.ok_or_else(|| Failure::Missing(String::from("missing")))
+}
+fn data(n: u32) -> io::Result<u32> {
+    let bytes = [11u8, 23u8];
+    let value = *bytes.get((n & 3) as usize).ok_or_else(eof)?;
+    Ok(value as u32)
+}
+pub fn eager(n: u32) -> u32 {
+    let mut log = 1u32;
+    let option = if n & 1 == 0 { Some(n & 31) } else { None };
+    let result = ({ log += 1; option }).ok_or({ log *= 3; Failure::Invalid("bad") });
+    let value = match result { Ok(v) => v, Err(e) => match e { Failure::Invalid(m) => m.len() as u32, _ => 99 } };
+    log * 100 + value
+}
+pub fn lazy(n: u32) -> u32 {
+    let mut log = 1u32;
+    let option = if n & 1 == 0 { Some(17) } else { None };
+    let result = ({ log += 1; option }).ok_or_else(|| {
+        log *= 3;
+        Failure::Missing(String::from("four"))
+    });
+    let value = match result { Ok(v) => v, Err(e) => match e { Failure::Missing(m) => m.len() as u32, _ => 99 } };
+    log * 100 + value
+}
+pub fn wrapped(n: u32) -> u32 {
+    match checked(n) { Ok(v) => v, Err(e) => match e { Failure::Missing(s) => s.len() as u32, _ => 99 } }
+}
+pub fn bytes(n: u32) -> u32 {
+    match data(n) { Ok(v) => v, Err(e) => if e.kind() == io::ErrorKind::UnexpectedEof { 70 } else { 80 } }
+}
+pub fn kind(n: u32) -> u32 {
+    let o = if n & 1 == 0 { Some(2) } else { None };
+    let r = o.ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "bad"));
+    match r { Ok(v) => v, Err(e) => if e.kind() == io::ErrorKind::InvalidData { 70 } else { 80 } }
+}
+pub fn eager_kind(n: u32) -> u32 {
+    let o = if n & 1 == 0 { Some(72) } else { None };
+    match o.ok_or(io::Error::other("bad")) { Ok(v) => v, Err(e) => if e.kind() == io::ErrorKind::Other { 70 } else { 80 } }
+}
+fn required<T: Copy>(item: Option<T>) -> io::Result<T> {
+    item.ok_or_else(eof)
+}
+pub fn generic(n: u32) -> u32 {
+    let option = if n & 1 == 0 { Some(n & 15) } else { None };
+    match required(option) { Ok(v) => v, Err(_) => 70000 }
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual({name: f["todo"] for name, f in items.items() if f["todo"]}, {})
+        symbols = ["eager", "lazy", "wrapped", "bytes", "kind", "eager_kind", "generic"]
+        self.assertCountEqual(report["verified_symbols"], symbols)
+        self.assertEqual(report["verified_samples"], 32 * len(symbols))
+        for path in port.glob("*.blood"):
+            if path.is_file():
+                self.assertNotIn("assert false", path.read_text())
+        with (port / "module.blood").open("a") as module:
+            module.write("""
+test "generic ok_or_else" {
+    let good: Option<u16> = .Some(900u16)
+    let bad: Option<u16> = .None
+    assert required(good)? == 900
+    let missing = match (try required(bad)) {
+        .Ok(_) => false,
+        .Err(e) => e.value.kind == BaIoErrorKind.UnexpectedEof
+    }
+    assert missing
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_reject_opaque_errors_and_mutable_payloads(self):
+        source = self.root / "invalid_io.rs"
+        source.write_text("""
+use std::io;
+enum Failure { Io(io::Error), Invalid(&'static str) }
+fn eager_input(o: Option<u32>, e: io::Error) -> io::Result<u32> { o.ok_or(e) }
+fn eager_enum(o: Option<u32>, e: io::Error) -> Result<u32, Failure> { o.ok_or(Failure::Io(e)) }
+fn eager_unknown(o: Option<u32>, e: Failure) -> Result<u32, Failure> { o.ok_or(e) }
+fn moved(o: Option<u32>, e: io::Error) -> io::Result<u32> { o.ok_or_else(move || e) }
+fn borrowed(o: Option<&mut u32>) -> io::Result<&mut u32> { o.ok_or_else(|| io::Error::other("bad")) }
+fn custom(o: Option<u32>, e: io::Error) -> io::Result<u32> { o.ok_or(io::Error::other(e)) }
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["blocked"], 6)
+        for name in ["eager_input", "eager_enum", "eager_unknown", "moved", "borrowed"]:
+            self.assertEqual(items[name]["todo"], "non-cloneable or borrowed ok_or", name)
+        self.assertEqual(items["custom"]["todo"], "non-text io error payload")
