@@ -28,6 +28,9 @@ enum MirShape<'tcx> {
         dereferenceable: bool,
     },
     ScalarConst(u128),
+    // Inclusive unsigned integer bounds proven from bitwise operations.
+    // This is only machine-local reasoning metadata; rendering still uses text.
+    ScalarRange { min: u128, max: u128 },
     Tuple(Vec<MirValue<'tcx>>),
     // A runtime enum value after a MIR downcast. The variant is statically
     // known at that projection even though the payload is not a structural
@@ -190,6 +193,184 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     fn scalar_const(shape: &MirShape<'tcx>) -> Option<u128> {
         match shape {
             MirShape::ScalarConst(bits) => Some(*bits),
+            _ => None,
+        }
+    }
+
+    fn scalar_range(shape: &MirShape<'tcx>) -> Option<(u128, u128)> {
+        match shape {
+            MirShape::ScalarConst(bits) => Some((*bits, *bits)),
+            MirShape::ScalarRange { min, max } => Some((*min, *max)),
+            _ => None,
+        }
+    }
+
+    fn copy_scalar_shape(shape: &MirShape<'tcx>) -> MirShape<'tcx> {
+        match shape {
+            MirShape::ScalarConst(bits) => MirShape::ScalarConst(*bits),
+            MirShape::ScalarRange { min, max } => MirShape::ScalarRange {
+                min: *min,
+                max: *max,
+            },
+            _ => MirShape::Plain,
+        }
+    }
+
+    // Path-independent unsigned range of a machine operand. A local is used
+    // only when it is an immutable input or has exactly one whole write which
+    // dominates the use; mutable borrows/raw pointers invalidate the proof.
+    fn abstract_operand_range(
+        &mut self,
+        operand: &mir::Operand<'tcx>,
+        use_bb: mir::BasicBlock,
+        initial_env: &HashMap<mir::Local, MirValue<'tcx>>,
+        depth: usize,
+    ) -> Option<(u128, u128)> {
+        let operand_ty = self.instantiate_ty(operand.ty(&self.body.local_decls, self.tcx()));
+        if !matches!(operand_ty.kind(), ty::Uint(_) | ty::Bool) {
+            return None;
+        }
+        match operand {
+            mir::Operand::Copy(place) | mir::Operand::Move(place) => {
+                if place.projection.is_empty() {
+                    self.abstract_local_range(place.local, use_bb, initial_env, depth)
+                } else {
+                    None
+                }
+            }
+            mir::Operand::Constant(constant) => self
+                .eval_constant(constant)
+                .ok()
+                .and_then(|value| Self::scalar_range(&value.shape)),
+            mir::Operand::RuntimeChecks(checks) => {
+                let value = u128::from(checks.value(self.tcx().sess));
+                Some((value, value))
+            }
+        }
+    }
+
+    fn abstract_local_range(
+        &mut self,
+        local: mir::Local,
+        use_bb: mir::BasicBlock,
+        initial_env: &HashMap<mir::Local, MirValue<'tcx>>,
+        depth: usize,
+    ) -> Option<(u128, u128)> {
+        if depth == 0 {
+            return None;
+        }
+        let is_parameter = local.as_usize() != 0 && local.as_usize() <= self.body.arg_count;
+        if is_parameter
+            && self.assignments(local) == 1
+            && let Some(value) = initial_env.get(&local)
+        {
+            return Self::scalar_range(&value.shape);
+        }
+        let mut write = None;
+        let mut writes = 0usize;
+        for (bb, data) in self.body.basic_blocks.iter_enumerated() {
+            for statement in &data.statements {
+                let mir::StatementKind::Assign(assign) = &statement.kind else {
+                    continue;
+                };
+                let (dest, rvalue) = &**assign;
+                if dest.local == local {
+                    if !dest.projection.is_empty() {
+                        return None;
+                    }
+                    writes += 1;
+                    write = Some((bb, rvalue));
+                }
+                match rvalue {
+                    mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
+                        if place.local == local =>
+                    {
+                        return None
+                    }
+                    mir::Rvalue::RawPtr(_, place) if place.local == local => return None,
+                    _ => (),
+                }
+            }
+            if let mir::TerminatorKind::Call { destination, .. } = &data.terminator().kind
+                && destination.local == local
+            {
+                return None;
+            }
+        }
+        if writes != 1 {
+            return None;
+        }
+        let (write_bb, rvalue) = write?;
+        let dominators = self.body.basic_blocks.dominators();
+        if !dominators.is_reachable(write_bb)
+            || !dominators.is_reachable(use_bb)
+            || !dominators.dominates(write_bb, use_bb)
+        {
+            return None;
+        }
+        self.abstract_rvalue_range(rvalue, write_bb, initial_env, depth - 1)
+    }
+
+    fn abstract_rvalue_range(
+        &mut self,
+        rvalue: &mir::Rvalue<'tcx>,
+        use_bb: mir::BasicBlock,
+        initial_env: &HashMap<mir::Local, MirValue<'tcx>>,
+        depth: usize,
+    ) -> Option<(u128, u128)> {
+        if depth == 0 {
+            return None;
+        }
+        match rvalue {
+            mir::Rvalue::Use(operand, _) => {
+                self.abstract_operand_range(operand, use_bb, initial_env, depth - 1)
+            }
+            mir::Rvalue::BinaryOp(op, operands) => {
+                let left = self.abstract_operand_range(
+                    &operands.0,
+                    use_bb,
+                    initial_env,
+                    depth - 1,
+                )?;
+                let right = self.abstract_operand_range(
+                    &operands.1,
+                    use_bb,
+                    initial_env,
+                    depth - 1,
+                )?;
+                let constant = |value: bool| {
+                    let bits = u128::from(value);
+                    Some((bits, bits))
+                };
+                match op {
+                    mir::BinOp::BitAnd => Some((0, left.1.min(right.1))),
+                    mir::BinOp::Lt if left.1 < right.0 => constant(true),
+                    mir::BinOp::Lt if left.0 >= right.1 => constant(false),
+                    mir::BinOp::Le if left.1 <= right.0 => constant(true),
+                    mir::BinOp::Le if left.0 > right.1 => constant(false),
+                    mir::BinOp::Gt if left.0 > right.1 => constant(true),
+                    mir::BinOp::Gt if left.1 <= right.0 => constant(false),
+                    mir::BinOp::Ge if left.0 >= right.1 => constant(true),
+                    mir::BinOp::Ge if left.1 < right.0 => constant(false),
+                    mir::BinOp::Eq if left.1 < right.0 || right.1 < left.0 => constant(false),
+                    mir::BinOp::Ne if left.1 < right.0 || right.1 < left.0 => constant(true),
+                    mir::BinOp::Eq | mir::BinOp::Ne
+                        if left.0 == left.1 && right.0 == right.1 =>
+                    {
+                        constant((left.0 == right.0) == matches!(op, mir::BinOp::Eq))
+                    }
+                    _ => None,
+                }
+            }
+            mir::Rvalue::UnaryOp(mir::UnOp::Not, operand) => {
+                let value = self.abstract_operand_range(operand, use_bb, initial_env, depth - 1)?;
+                if value.0 == value.1 && value.0 <= 1 {
+                    let bits = 1 - value.0;
+                    Some((bits, bits))
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -906,7 +1087,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     | MirShape::FormatTemplate(_)
                     | MirShape::FormattedText => Err("mir format projection".into()),
                     MirShape::DynConcrete { .. } => Err("mir trait object projection".into()),
-                    MirShape::ScalarConst(_) | MirShape::Plain | MirShape::MutablePlace => {
+                    MirShape::ScalarConst(_)
+                    | MirShape::ScalarRange { .. }
+                    | MirShape::Plain
+                    | MirShape::MutablePlace => {
                         let access = if self.lower.program.types.integer_range(value.ty) {
                             format!("({}).{}", value.text, field.as_usize())
                         } else {
@@ -1230,6 +1414,54 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         return self.scalar_const_value(left.ty, bits);
                     }
                 }
+                let integer_ranges = left.ty == right.ty
+                    && matches!(left.ty.kind(), ty::Uint(_))
+                    && self.lower.scalar_width(left.ty).is_some_and(|width| width < 128)
+                    && matches!(
+                        (
+                            Self::scalar_range(&left.shape),
+                            Self::scalar_range(&right.shape),
+                        ),
+                        (Some(_), Some(_))
+                    );
+                if integer_ranges {
+                    let (left_range, right_range) = (
+                        Self::scalar_range(&left.shape).unwrap(),
+                        Self::scalar_range(&right.shape).unwrap(),
+                    );
+                    let comparison = match op {
+                        mir::BinOp::Lt if left_range.1 < right_range.0 => Some(true),
+                        mir::BinOp::Lt if left_range.0 >= right_range.1 => Some(false),
+                        mir::BinOp::Le if left_range.1 <= right_range.0 => Some(true),
+                        mir::BinOp::Le if left_range.0 > right_range.1 => Some(false),
+                        mir::BinOp::Gt if left_range.0 > right_range.1 => Some(true),
+                        mir::BinOp::Gt if left_range.1 <= right_range.0 => Some(false),
+                        mir::BinOp::Ge if left_range.0 >= right_range.1 => Some(true),
+                        mir::BinOp::Ge if left_range.1 < right_range.0 => Some(false),
+                        mir::BinOp::Eq if left_range.1 < right_range.0 || right_range.1 < left_range.0 => Some(false),
+                        mir::BinOp::Ne if left_range.1 < right_range.0 || right_range.1 < left_range.0 => Some(true),
+                        _ => None,
+                    };
+                    if let Some(bits) = comparison {
+                        return self.scalar_const_value(dest_ty, u128::from(bits));
+                    }
+                }
+                let bitand_range = if integer_ranges && matches!(op, mir::BinOp::BitAnd) {
+                    let (left_range, right_range) = (
+                        Self::scalar_range(&left.shape).unwrap(),
+                        Self::scalar_range(&right.shape).unwrap(),
+                    );
+                    // For nonnegative bitvectors, clearing bits can never
+                    // increase a value. In particular x & C is bounded by C
+                    // even when x itself is unknown.
+                    Some((0, left_range.1.min(right_range.1)))
+                } else if matches!(op, mir::BinOp::BitAnd) && matches!(left.ty.kind(), ty::Uint(_)) {
+                    let const_bound = Self::scalar_const(&left.shape)
+                        .or_else(|| Self::scalar_const(&right.shape));
+                    const_bound.map(|bound| (0, bound))
+                } else {
+                    None
+                };
                 if matches!(
                     op,
                     mir::BinOp::AddWithOverflow
@@ -1335,10 +1567,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         return Err("mir effectful integer operator".into());
                     }
                 }
-                Ok(self.value(
+                let mut result = self.value(
                     format!("({} {operator} {})", left.text, right.text),
                     dest_ty,
-                ))
+                );
+                if let Some((min, max)) = bitand_range {
+                    result.shape = MirShape::ScalarRange { min, max };
+                }
+                Ok(result)
             }
             mir::Rvalue::UnaryOp(mir::UnOp::PtrMetadata, operand) => {
                 // Slice/str metadata is exactly the length in Blood.
@@ -2687,7 +2923,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 MirValue {
                     text: name,
                     ty: input.ty,
-                    shape: MirShape::Plain,
+                    shape: Self::copy_scalar_shape(&input.shape),
                 },
             );
         }
@@ -2768,14 +3004,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         let mut reachable = HashSet::from([mir::BasicBlock::ZERO]);
         let mut worklist = vec![mir::BasicBlock::ZERO];
         while let Some(bb) = worklist.pop() {
-            let terminator = self.body.basic_blocks[bb].terminator();
+            let body = self.body;
+            let terminator = body.basic_blocks[bb].terminator();
             let edges: Vec<mir::BasicBlock> = match &terminator.kind {
                 mir::TerminatorKind::SwitchInt { discr, targets } => {
                     let check_value = match discr {
                         mir::Operand::RuntimeChecks(checks) => {
                             Some(u128::from(checks.value(self.tcx().sess)))
                         }
-                        _ => None,
+                        _ => self
+                            .abstract_operand_range(discr, bb, &env, 12)
+                            .and_then(|(min, max)| (min == max).then_some(min)),
                     };
                     if let Some(value) = check_value {
                         targets.successors_for_value(value).collect()
@@ -2801,42 +3040,43 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 continue;
             }
             let mut lines = Vec::new();
-            let core_diverging_call = match &data.terminator().kind {
+            let proven_diverging_trap = match &data.terminator().kind {
                 mir::TerminatorKind::Call { func, target: None, .. } => {
                     let func_ty = self.instantiate(func.ty(&self.body.local_decls, self.tcx()));
-                    if let ty::FnDef(id, nested_args) = *func_ty.kind() {
-                        let output = self
-                            .tcx()
-                            .fn_sig(id)
-                            .instantiate(self.tcx(), nested_args.skip_binder())
-                            .skip_binder()
-                            .output();
-                        self.tcx().crate_name(id.krate).as_str() == "core"
-                            && output.is_never()
-                            && self.tcx().codegen_fn_attrs(id).flags.contains(
-                                rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::NEVER_UNWIND,
-                            )
+                    if let ty::FnDef(id, _) = *func_ty.kind() {
+                        use crate::LangItem;
+                        let panic_lang = [
+                            LangItem::Panic,
+                            LangItem::PanicNounwind,
+                            LangItem::PanicFmt,
+                            LangItem::PanicDisplay,
+                            LangItem::PanicBoundsCheck,
+                            LangItem::PanicMisalignedPointerDereference,
+                            LangItem::PanicCannotUnwind,
+                            LangItem::PanicInCleanup,
+                            LangItem::PanicAddOverflow,
+                            LangItem::PanicSubOverflow,
+                            LangItem::PanicMulOverflow,
+                            LangItem::PanicDivOverflow,
+                            LangItem::PanicRemOverflow,
+                            LangItem::PanicNegOverflow,
+                            LangItem::PanicShrOverflow,
+                            LangItem::PanicShlOverflow,
+                            LangItem::PanicDivZero,
+                            LangItem::PanicRemZero,
+                            LangItem::PanicNullPointerDereference,
+                            LangItem::PanicNullReferenceConstructed,
+                            LangItem::PanicInvalidEnumConstruction,
+                        ]
+                        .iter()
+                        .any(|item| self.tcx().is_lang_item(id, *item));
+                        panic_lang || self.tcx().is_intrinsic(id, rustc_span::sym::abort)
                     } else {
                         false
                     }
                 }
                 _ => false,
             };
-            if core_diverging_call {
-                // MIR statements are pure assignments: effectful operations are
-                // calls and therefore live in terminators. Core's never-returning
-                // nounwind entry points are panic/abort primitives, so trapping is
-                // their only observable behavior even when a panic message uses a
-                // representation Blood does not support.
-                let arm = format!(
-                    "if baMbb == {}u32 {{
-assert false
-}}",
-                    bb.as_u32()
-                );
-                arms.push(arm);
-                continue;
-            }
             for statement in &data.statements {
                 match &statement.kind {
                     mir::StatementKind::StorageLive(_) | mir::StatementKind::StorageDead(_) => (),
@@ -2990,7 +3230,7 @@ assert false
                                 if let Some(slot) = env.get_mut(&dest.local) {
                                     slot.shape = value.shape.clone();
                                 }
-                            } else if matches!(value.shape, MirShape::ScalarConst(_))
+                            } else if matches!(value.shape, MirShape::ScalarConst(_) | MirShape::ScalarRange { .. })
                                 && self.assignments(dest.local) == 1
                             {
                                 if let Some(slot) = env.get_mut(&dest.local) {
@@ -3070,7 +3310,25 @@ assert false
                     ..
                 } => {
                     let Some(next) = target else {
-                        return Err("machine diverging call".into());
+                        if !proven_diverging_trap {
+                            return Err("machine diverging call".into());
+                        }
+                        // Keep the preceding statements: their assignments may
+                        // perform the observable effects of this block. Only the
+                        // final operation is replaced by a trap, and only when
+                        // rustc identifies it as a panic entrypoint or abort
+                        // intrinsic through a lang item/intrinsic query.
+                        lines.push("assert false".into());
+                        let arm = format!(
+                            "if baMbb == {}u32 {{
+{}
+}}",
+                            bb.as_u32(),
+                            lines.join("
+")
+                        );
+                        arms.push(arm);
+                        continue;
                     };
                     let func_ty = self.instantiate(func.ty(&self.body.local_decls, self.tcx()));
                     let ty::FnDef(id, nested_args) = *func_ty.kind() else {
@@ -3329,7 +3587,7 @@ assert false
                         lines.push(format!("{target_text} = {}", value.text));
                     } else if env.contains_key(&destination.local) {
                         let token = Self::shape_has_box_address(&value.shape);
-                        let scalar = matches!(value.shape, MirShape::ScalarConst(_));
+                        let scalar = matches!(value.shape, MirShape::ScalarConst(_) | MirShape::ScalarRange { .. });
                         if token && self.assignments(destination.local) != 1 {
                             return Err("machine reassigned box address".into());
                         }
