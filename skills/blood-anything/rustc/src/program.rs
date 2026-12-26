@@ -4,7 +4,7 @@ use crate::types::{
     projection_name, projection_owner_name, result_parts, trait_name, type_param_name, wide_int,
 };
 use hir::{
-    PatKind,
+    Expr, ExprKind, PatKind, UnOp, intravisit,
     def::{DefKind, Res},
     def_id::DefId,
 };
@@ -273,6 +273,130 @@ fn proven_shared_view_input<'tcx>(
         }
     }
     Some(*source)
+}
+
+fn checked_unsafe_callee(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    if matches!(
+        tcx.def_path_str(id).as_str(),
+        "core::str::from_utf8_unchecked"
+            | "std::str::from_utf8_unchecked"
+            | "core::hint::unreachable_unchecked"
+            | "std::hint::unreachable_unchecked"
+    ) {
+        return true;
+    }
+    if tcx.item_name(id).as_str() != "get_unchecked" {
+        return false;
+    }
+    let Some(imp) = tcx.impl_of_assoc(id) else {
+        return false;
+    };
+    tcx.impl_opt_trait_ref(imp).is_none()
+        && tcx
+            .type_of(imp)
+            .instantiate_identity()
+            .skip_normalization()
+            .is_slice()
+}
+
+// An unsafe function may be translated only when every operation that relies
+// on its unsafe contract is one whose lowering performs the missing runtime
+// proof (or is already a sound refinement). The scan is deliberately smaller
+// than Rust's unsafe grammar: unknown unsafe operations keep the function a
+// TODO instead of weakening the proof.
+fn validated_unsafe_function(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    let Some(local) = id.as_local() else {
+        return false;
+    };
+    let body = tcx.hir_body_owned_by(local);
+    let check = tcx.typeck(local);
+    struct Scan<'a, 'tcx> {
+        tcx: TyCtxt<'tcx>,
+        check: &'a TypeckResults<'tcx>,
+        valid: bool,
+    }
+    impl<'a, 'tcx> intravisit::Visitor<'tcx> for Scan<'a, 'tcx> {
+        fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+            if !self.valid {
+                return;
+            }
+            let callee = match expr.kind {
+                ExprKind::Call(fun, _) => match self.check.expr_ty(fun).kind() {
+                    ty::FnDef(id, _) => {
+                        if self.tcx.fn_sig(*id).skip_binder().safety().is_unsafe() {
+                            Some(*id)
+                        } else {
+                            None
+                        }
+                    }
+                    ty::FnPtr(_, header) if header.safety().is_unsafe() => {
+                        self.valid = false;
+                        None
+                    }
+                    _ => None,
+                },
+                ExprKind::MethodCall(..) => self
+                    .check
+                    .type_dependent_def_id(expr.hir_id)
+                    .filter(|id| self.tcx.fn_sig(*id).skip_binder().safety().is_unsafe()),
+                _ => None,
+            };
+            if let Some(id) = callee
+                && !checked_unsafe_callee(self.tcx, id)
+            {
+                self.valid = false;
+                return;
+            }
+            match expr.kind {
+                ExprKind::Unary(UnOp::Deref, operand)
+                    if matches!(self.check.expr_ty(operand).kind(), ty::RawPtr(..))
+                        && crate::lower::uninit_byte_slice_cast_source(
+                            self.tcx,
+                            self.check,
+                            operand,
+                        )
+                        .is_none() =>
+                {
+                    self.valid = false;
+                    return;
+                }
+                ExprKind::Field(base, _)
+                    if self
+                        .check
+                        .expr_ty(base)
+                        .peel_refs()
+                        .ty_adt_def()
+                        .is_some_and(|def| def.is_union()) =>
+                {
+                    self.valid = false;
+                    return;
+                }
+                ExprKind::Path(ref path) => {
+                    let id = match self.check.qpath_res(path, expr.hir_id) {
+                        Res::Def(DefKind::Static { .. }, id) => Some(id),
+                        _ => None,
+                    };
+                    if id.is_some_and(|id| self.tcx.is_mutable_static(id)) {
+                        self.valid = false;
+                        return;
+                    }
+                }
+                ExprKind::InlineAsm(_) => {
+                    self.valid = false;
+                    return;
+                }
+                _ => {}
+            }
+            intravisit::walk_expr(self, expr);
+        }
+    }
+    let mut scan = Scan {
+        tcx,
+        check,
+        valid: true,
+    };
+    intravisit::Visitor::visit_expr(&mut scan, body.value);
+    scan.valid
 }
 
 // Both the signature and the body need the same concrete Rust types, including
@@ -2241,7 +2365,9 @@ impl<'tcx> Function<'tcx> {
             Some(ty::TypingEnv::post_analysis(tcx, id))
         });
         let sig = normalized_signature(tcx, key)?;
-        if sig.safety().is_unsafe() || sig.c_variadic() {
+        if sig.c_variadic()
+            || (sig.safety().is_unsafe() && !validated_unsafe_function(tcx, id))
+        {
             return Err("unsafe or variadic function".into());
         }
         let body = tcx.hir_body_owned_by(id.expect_local());

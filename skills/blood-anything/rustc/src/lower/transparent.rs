@@ -1,7 +1,7 @@
 use super::{Lower, block};
 use crate::types::{array_len, ident};
-use hir::{Expr, ExprKind as E};
-use rustc_middle::ty::{self, Ty, TyCtxt};
+use hir::{Expr, ExprKind as E, Mutability, UnOp};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypeckResults};
 
 #[derive(Clone, Copy)]
 pub(super) struct TransparentArray<'tcx> {
@@ -46,6 +46,100 @@ pub(super) fn transparent_array<'tcx>(
         field: field.name,
         width,
     })
+}
+
+fn maybe_uninit_u8<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> bool {
+    matches!(
+        ty.kind(),
+        ty::Adt(def, args)
+            if tcx.is_lang_item(def.did(), crate::LangItem::MaybeUninit)
+                && args.type_at(0) == tcx.types.u8
+    )
+}
+
+fn raw_slice_element<'tcx>(ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+    let ty::RawPtr(pointee, mutability) = ty.kind() else {
+        return None;
+    };
+    if mutability.is_mut() {
+        return None;
+    }
+    let ty::Slice(element) = pointee.kind() else {
+        return None;
+    };
+    Some(*element)
+}
+
+// `&*(uninit as *const [MaybeUninit<u8>] as *const [u8])` is the
+// layout-preserving slice reinterpretation guaranteed by MaybeUninit.  Blood
+// represents initialization explicitly as Option<u8>, so the memory view
+// itself cannot be borrowed; callers lower it as a checked byte copy.  Only a
+// shared original slice and a chain of shared raw-slice casts are accepted.
+pub(crate) fn uninit_byte_slice_cast_source<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    mut cursor: &'tcx Expr<'tcx>,
+) -> Option<&'tcx Expr<'tcx>> {
+    let mut changed = false;
+    loop {
+        while let E::DropTemps(inner) | E::Use(inner, _) = cursor.kind {
+            cursor = inner;
+        }
+        let E::Cast(inner, _) = cursor.kind else {
+            break;
+        };
+        let output = raw_slice_element(check.expr_ty(cursor))?;
+        let input = raw_slice_element(check.expr_ty(inner));
+        if input.is_none() {
+            // The first cast may come directly from a shared slice reference.
+            if !matches!(
+                check.expr_ty(inner).kind(),
+                ty::Ref(_, pointee, Mutability::Not)
+                    if matches!(pointee.kind(), ty::Slice(_))
+            ) {
+                return None;
+            }
+        } else if input == Some(output) {
+            // A same-type raw-pointer cast carries no additional meaning.
+        } else if input.is_some_and(|input| maybe_uninit_u8(tcx, input))
+            && output == tcx.types.u8
+        {
+            changed = true;
+        } else {
+            return None;
+        }
+        cursor = inner;
+    }
+    if !changed {
+        return None;
+    }
+    let ty::Ref(_, pointee, Mutability::Not) = check.expr_ty(cursor).kind() else {
+        return None;
+    };
+    let ty::Slice(element) = pointee.kind() else {
+        return None;
+    };
+    maybe_uninit_u8(tcx, *element).then_some(cursor)
+}
+
+pub(crate) fn uninit_byte_slice_reborrow<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    check: &TypeckResults<'tcx>,
+    expr: &'tcx Expr<'tcx>,
+) -> Option<&'tcx Expr<'tcx>> {
+    let ty::Ref(_, result_pointee, Mutability::Not) = check.expr_ty(expr).kind() else {
+        return None;
+    };
+    if !matches!(result_pointee.kind(), ty::Slice(element) if *element == tcx.types.u8) {
+        return None;
+    }
+    let E::AddrOf(hir::BorrowKind::Ref, Mutability::Not, deref) = expr.kind else {
+        return None;
+    };
+    let E::Unary(UnOp::Deref, cursor) = deref.kind else {
+        return None;
+    };
+    uninit_byte_slice_cast_source(tcx, check, cursor)
 }
 
 impl<'a, 'tcx> Lower<'a, 'tcx> {

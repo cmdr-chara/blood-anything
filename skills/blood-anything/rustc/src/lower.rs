@@ -11,6 +11,8 @@ mod thread_local;
 mod traits;
 mod transparent;
 mod wide;
+
+pub(crate) use transparent::uninit_byte_slice_cast_source;
 mod wide_division;
 
 use crate::program::{Call, Effects, Key, Program, normalized_signature};
@@ -8892,6 +8894,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             && !self.boxed_vec_join_receiver(e)
         {
             return Err("overloaded slice dereference".into());
+        }
+        if let Some((table, index)) = self.unchecked_slice_range(e) {
+            let source = self.expr(table)?;
+            return self.slice_range_expr(table, index, source);
         }
         if let Some((table, index)) = self.checked_slice_read(e) {
             let source = self.expr(table)?;

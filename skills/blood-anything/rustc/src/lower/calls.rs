@@ -709,6 +709,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some((table, index))
     }
 
+    pub(super) fn unchecked_slice_range(
+        &self,
+        expr: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let E::MethodCall(_, table, [index], _) = expr.kind else {
+            return None;
+        };
+        let id = self.check.type_dependent_def_id(expr.hir_id)?;
+        if !self.inherent_slice_method(id, &["get_unchecked"])
+            || self.check.expr_ty(index) == self.tcx.types.usize
+        {
+            return None;
+        }
+        let adjusted = self.check.expr_ty_adjusted(table);
+        if matches!(adjusted.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            || !matches!(table.kind, E::Path(_))
+        {
+            return None;
+        }
+        Some((table, index))
+    }
+
     pub(super) fn checked_slice_read(
         &self,
         e: &'tcx Expr<'tcx>,
@@ -4508,6 +4530,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             // trap if the contract is violated; valid inputs are exact.
             let suffix = e.hir_id.local_id.as_u32();
             let input = self.unique_local(format!("baUtf8Unchecked{suffix}"));
+            if let Some(uninit) = super::transparent::uninit_byte_slice_reborrow(
+                self.tcx,
+                self.check.raw,
+                bytes,
+            ) {
+                let copied = self.unique_local(format!("baUtf8Bytes{suffix}"));
+                let at = self.unique_local(format!("baUtf8At{suffix}"));
+                let byte = self.unique_local(format!("baUtf8Byte{suffix}"));
+                return Ok(block(&[
+                    format!("let {input}: [Option<u8>] = {}", self.expr(uninit)?),
+                    format!("let {copied}: Vec<u8> = []"),
+                    format!(
+                        "for {at} in 0u64..{input}.len() {{ match {input}[{at}] {{ .Some({byte}) => {copied}.push({byte}), .None => {{ assert false }} }} }}"
+                    ),
+                    format!(
+                        "match (try std.text.from_utf8_slice({copied}[..])) {{ .Ok(baUtf8Text) => baUtf8Text, .Err(_) => {{ assert false }} }}"
+                    ),
+                ]));
+            }
             return Ok(block(&[
                 format!("let {input}: [u8] = {}", self.expr(bytes)?),
                 format!(
