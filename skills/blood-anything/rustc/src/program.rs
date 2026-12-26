@@ -3981,6 +3981,16 @@ impl<'tcx> Program<'tcx> {
                         trait_substitutions,
                     )
                     .is_some()
+                    || synthesized_iterator_size_hint(
+                        tcx,
+                        operation,
+                        imp,
+                        implementor,
+                        associated,
+                        arguments,
+                        trait_substitutions,
+                    )
+                    .is_some()
                 {
                     continue;
                 }
@@ -4672,6 +4682,54 @@ fn synthesized_iterator_try_fold<'tcx>(
         continue_variant,
         break_match,
         final_wrap
+    ))
+}
+
+fn synthesized_iterator_size_hint<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    operation: &Operation<'tcx>,
+    imp: DefId,
+    implementor: &str,
+    associated: &[DefId],
+    arguments: &[String],
+    trait_substitutions: &[(String, String)],
+) -> Option<String> {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        || tcx.item_name(operation.method).as_str() != "size_hint"
+        || tcx
+            .impl_item_implementor_ids(imp)
+            .contains_key(&operation.method)
+    {
+        return None;
+    }
+    let inputs = operation_input_parts_named(&operation.declaration)?;
+    if inputs.len() != operation.arg_count || inputs.len() != 1 {
+        return None;
+    }
+    let input = concrete_operation_type(
+        &inputs[0].2,
+        tcx,
+        associated,
+        arguments,
+        trait_substitutions,
+        implementor,
+    );
+    let result = concrete_operation_type(
+        &operation.result,
+        tcx,
+        associated,
+        arguments,
+        trait_substitutions,
+        implementor,
+    );
+    if result != "(u64, Option<u64>)" {
+        return None;
+    }
+    // The pinned default is exactly (0, None): it neither inspects nor
+    // consumes the receiver, so no properties of the implementor are needed.
+    Some(format!(
+        "fn {}(arg0: {input}) -> (u64, Option<u64>) {{ (0u64, Option<u64>.None) }}",
+        operation.name
     ))
 }
 
@@ -7042,6 +7100,18 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if let Some(method) = synthesized_iterator_reduction(
                     tcx,
                     &program,
+                    operation,
+                    imp,
+                    &implementor,
+                    &associated,
+                    &arguments,
+                    &trait_substitutions,
+                ) {
+                    methods.push(method);
+                    continue;
+                }
+                if let Some(method) = synthesized_iterator_size_hint(
+                    tcx,
                     operation,
                     imp,
                     &implementor,
