@@ -6359,6 +6359,121 @@ fn regex_cow_snapshots() {
         println!("    assert match alloc__vec__Vec_u8__no_expansion(mut vv) {{ .Some(c) => baCowBytesRead((c).clone()).len() == 2, .None => false }}");
         println!("}}");
     }
+
+    // The transparent standard implementors all reuse the same target view:
+    // slices/Vec for bytes and str/String for text. The oracle checks the
+    // real regex trait methods, while the printed Blood calls exercise the
+    // concrete translated bodies directly.
+    {
+        let mut replacement: &[u8] = b"ab";
+        let got = BytesReplacer::no_expansion(&mut replacement).expect("slice expansion");
+        assert_eq!(&*got, b"ab");
+        println!("test \"regex bytes shared slice no_expansion\" {{");
+        println!("    let value: Vec<u8> = [97u8, 98u8]");
+        println!("    assert match __a__u8__no_expansion(mut value[..]) {{ .Some(c) => baCowBytesRead((c).clone()).len() == 2 && baCowBytesRead((c).clone())[0] == 97u8 && baCowBytesRead((c).clone())[1] == 98u8, .None => false }}");
+        println!("}}");
+    }
+    {
+        let owner = vec![97u8, 98];
+        let mut replacement = &owner;
+        let got = BytesReplacer::no_expansion(&mut replacement).expect("shared Vec expansion");
+        assert_eq!(&*got, b"ab");
+        println!("test \"regex bytes shared Vec no_expansion\" {{");
+        println!("    let value: Vec<u8> = [97u8, 98u8]");
+        println!("    assert match __a_alloc__vec__Vec_u8__no_expansion(mut value) {{ .Some(c) => baCowBytesRead((c).clone()).len() == 2 && baCowBytesRead((c).clone())[0] == 97u8, .None => false }}");
+        println!("}}");
+    }
+    {
+        let mut replacement: &[u8] = b"$x";
+        assert!(BytesReplacer::no_expansion(&mut replacement).is_none());
+        println!("test \"regex bytes slice dollar no_expansion\" {{");
+        println!("    let value: Vec<u8> = [36u8, 120u8]");
+        println!("    assert match __a__u8__no_expansion(mut value[..]) {{ .Some(_) => false, .None => true }}");
+        println!("}}");
+    }
+    {
+        let mut replacement: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Owned(vec![120u8, 121u8]);
+        let got = BytesReplacer::no_expansion(&mut replacement).expect("owned Cow bytes expansion");
+        assert_eq!(&*got, b"xy");
+        println!("test \"regex bytes owned Cow no_expansion\" {{");
+        println!("    let value = BaCowBytes.Owned {{ field0: [120u8, 121u8] }}");
+        println!("    assert match alloc__borrow__Cow__a___u8___no_expansion(mut value) {{ .Some(c) => baCowBytesRead((c).clone()).len() == 2 && baCowBytesRead((c).clone())[1] == 121u8, .None => false }}");
+        println!("}}");
+    }
+    {
+        let owner: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Borrowed(b"xy");
+        let mut replacement = &owner;
+        let got = BytesReplacer::no_expansion(&mut replacement).expect("shared Cow bytes expansion");
+        assert_eq!(&*got, b"xy");
+        println!("test \"regex bytes shared Cow no_expansion\" {{");
+        println!("    let value = BaCowBytes.Borrowed {{ field0: [120u8, 121u8] }}");
+        println!("    assert match __a_alloc__borrow__Cow__a___u8___no_expansion(mut value) {{ .Some(c) => baCowBytesRead((c).clone()).len() == 2 && baCowBytesRead((c).clone())[0] == 120u8, .None => false }}");
+        println!("}}");
+    }
+    {
+        let owner: std::borrow::Cow<'_, [u8]> = std::borrow::Cow::Borrowed(b"$x");
+        let mut replacement = &owner;
+        assert!(BytesReplacer::no_expansion(&mut replacement).is_none());
+        println!("test \"regex bytes Cow dollar no_expansion\" {{");
+        println!("    let value = BaCowBytes.Borrowed {{ field0: [36u8, 120u8] }}");
+        println!("    assert match __a_alloc__borrow__Cow__a___u8___no_expansion(mut value) {{ .Some(_) => false, .None => true }}");
+        println!("}}");
+    }
+    {
+        let mut replacement = "ab";
+        let got = StringReplacer::no_expansion(&mut replacement).expect("str expansion");
+        assert_eq!(&*got, "ab");
+        println!("test \"regex string shared str no_expansion\" {{");
+        println!("    let value = \"ab\".clone()");
+        println!("    assert match __a_str_no_expansion(mut value) {{ .Some(c) => baCowStrRead((c).clone()) == \"ab\", .None => false }}");
+        println!("}}");
+    }
+    {
+        let owner = "ab".to_owned();
+        let mut replacement = &owner;
+        let got = StringReplacer::no_expansion(&mut replacement).expect("shared String expansion");
+        assert_eq!(&*got, "ab");
+        println!("test \"regex string shared String no_expansion\" {{");
+        println!("    let value = \"ab\".clone()");
+        println!("    assert match __a_alloc__string__String_no_expansion(mut value) {{ .Some(c) => baCowStrRead((c).clone()) == \"ab\", .None => false }}");
+        println!("}}");
+    }
+    {
+        let mut replacement = "ab".to_owned();
+        let got = StringReplacer::no_expansion(&mut replacement).expect("owned String expansion");
+        assert_eq!(&*got, "ab");
+        println!("test \"regex string owned String no_expansion\" {{");
+        println!("    let value = \"ab\".clone()");
+        println!("    assert match alloc__string__String_no_expansion(mut value) {{ .Some(c) => baCowStrRead((c).clone()) == \"ab\", .None => false }}");
+        println!("}}");
+    }
+    {
+        let mut replacement = "$x";
+        assert!(StringReplacer::no_expansion(&mut replacement).is_none());
+        println!("test \"regex string dollar no_expansion\" {{");
+        println!("    let value = \"$$x\".clone()");
+        println!("    assert match __a_str_no_expansion(mut value) {{ .Some(_) => false, .None => true }}");
+        println!("}}");
+    }
+    {
+        let mut replacement: std::borrow::Cow<'_, str> = std::borrow::Cow::Owned("xy".to_owned());
+        let got = StringReplacer::no_expansion(&mut replacement).expect("owned Cow str expansion");
+        assert_eq!(&*got, "xy");
+        println!("test \"regex string owned Cow no_expansion\" {{");
+        println!("    let value = BaCowStr.Owned {{ field0: \"xy\" }}");
+        println!("    assert match alloc__borrow__Cow__a__str__no_expansion(mut value) {{ .Some(c) => baCowStrRead((c).clone()) == \"xy\", .None => false }}");
+        println!("}}");
+    }
+    {
+        let owner: std::borrow::Cow<'_, str> = std::borrow::Cow::Borrowed("xy");
+        let mut replacement = &owner;
+        let got = StringReplacer::no_expansion(&mut replacement).expect("shared Cow str expansion");
+        assert_eq!(&*got, "xy");
+        println!("test \"regex string shared Cow no_expansion\" {{");
+        println!("    let value = BaCowStr.Borrowed {{ field0: \"xy\" }}");
+        println!("    assert match __a_alloc__borrow__Cow__a__str__no_expansion(mut value) {{ .Some(c) => baCowStrRead((c).clone()) == \"xy\", .None => false }}");
+        println!("}}");
+    }
 }
 
 
