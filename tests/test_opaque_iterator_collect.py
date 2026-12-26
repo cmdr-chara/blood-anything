@@ -97,26 +97,14 @@ class OpaqueIteratorCollect(unittest.TestCase):
             generated = (port / "port.blood").read_text()
             self.assertIn("while true", generated)
             self.assertIn("into_iter_next<I>(mut baOpaqueIterator", generated)
+            self.assertIn("impl BaTrait_std_iter_IntoIterator<Token, Stream> for Source", generated)
+            self.assertIn("impl BaTrait_std_iter_IntoIterator<u64, NumStream> for NumSource", generated)
+            self.assertIn("impl BaTrait_std_convert_Into<Out> for Token", generated)
+            self.assertIn("impl BaTrait_std_iter_IntoIterator<u64, NumStream> for NumStream", generated)
             self.assertIn("BaTrait_std_convert_Into.into_T(move baItem", generated)
             self.assertNotIn("for baItem", generated)
 
             (port / "generic_test.blood").write_text(r"""namespace baport
-
-impl BaTrait_std_convert_Into<Out> for Token {
-    fn into_T(move arg0: Token) -> Out { Out_from(move arg0) }
-}
-impl BaTrait_std_iter_IntoIterator<Token, Stream> for Source {
-    fn into_iter(move arg0: Source) -> Stream { Source_into_iter(move arg0) }
-    fn into_iter_next(mut arg0: Stream) -> Option<Token> { Stream_next(mut arg0) }
-}
-impl BaTrait_std_iter_IntoIterator<u64, NumStream> for NumSource {
-    fn into_iter(move arg0: NumSource) -> NumStream { NumSource_into_iter(move arg0) }
-    fn into_iter_next(mut arg0: NumStream) -> Option<u64> { NumStream_next(mut arg0) }
-}
-impl BaTrait_std_iter_IntoIterator<u64, NumStream> for NumStream {
-    fn into_iter(move arg0: NumStream) -> NumStream { arg0 }
-    fn into_iter_next(mut arg0: NumStream) -> Option<u64> { NumStream_next(mut arg0) }
-}
 
 test "opaque iterator collect direct generic calls" {
     let out = collect_map<Token, Stream, Source>(Source { start: 2u64, end: 5u64 })
@@ -211,14 +199,13 @@ fn main() {
             item = {item["name"]: item for item in report["functions"]}["value__Value_from_iter"]
             self.assertIsNone(item["todo"])
             generated = (port / "port.blood").read_text()
+            self.assertIn("impl BaTrait_core_convert_Into<Value> for bool", generated)
+            self.assertNotIn("impl BaTrait_core_convert_Into<Value> for str", generated)
             (port / "from_iter_test.blood").write_text(r"""namespace baport
 
 struct OpaqueTokenStream { index: u64 }
 struct OpaqueTokenSource { start: u64 }
 
-impl BaTrait_core_convert_Into<Value> for bool {
-    fn into_T(move arg0: bool) -> Value { value__Value_from_13(arg0) }
-}
 impl BaTrait_core_iter_Iterator<bool> for OpaqueTokenStream {
     fn next(mut arg0: Self) -> Option<bool> {
         arg0.index += 1

@@ -88,10 +88,6 @@ pub fn sum_owned(values: Vec<u64>, limit: u64) -> u64 {
 
             (port / "direct_test.blood").write_text("""namespace baport
 
-impl BaTrait_std_convert_Into<Out> for str {
-    fn into_T(move arg0: str) -> Out { Out_from(move arg0) }
-}
-
 fn expect_text(move value: Out, expected: str) {
     match move value {
         .Text { field0: text } => assert text == expected,
