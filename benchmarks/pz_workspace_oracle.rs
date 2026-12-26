@@ -1488,6 +1488,42 @@ fn cell_service<'a>(module: &'a str, signature: &str) -> &'a str {
         .expect("thread-local cell service")
 }
 
+fn basement_registry(module: &str) -> String {
+    use pz_kahlua::{TableRef, Thread, stdlib};
+    use pz_lua_api::bind_basements::{before_on_load_map_zones, per_map, register};
+
+    let mut thread = Thread::new(TableRef::new());
+    stdlib::install(&mut thread, None).unwrap();
+    register(&mut thread);
+    let source = r#"
+        local api = Basements.getAPIv1()
+        api:addSpawnLocations("West", {})
+        api:addSpawnLocations("East", {})
+    "#;
+    let script = stdlib::load_string(source, Some("registry"), thread.globals().clone()).unwrap();
+    thread.call(&script, &[]).unwrap();
+    let initial = per_map().len();
+    assert_eq!(initial, 2);
+    let service = cell_service(module, "pub fn before_on_load_map_zones(");
+    let mut tests = format!(r#"namespace ba_pz_lua_api
+layer BasementMaps: {service} {{
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>({initial})
+    fn len() -> u64 {{ count.load(.Acquire) }}
+    fn clear() {{ count.store(0, .Release) }}
+}}
+test "clear registered basement maps twice" {{
+    provide {{ BasementMaps }} {{
+        assert {service}.len() == {initial}u64
+"#);
+    for _ in 0..2 {
+        before_on_load_map_zones();
+        writeln!(tests, "        before_on_load_map_zones()").unwrap();
+        writeln!(tests, "        assert {service}.len() == {}u64", per_map().len()).unwrap();
+    }
+    tests.push_str("    }\n}\n");
+    tests
+}
+
 fn player_count(module: &str) -> String {
     use pz_lua_api::bind_players::{num_players, set_num_players};
     let service = cell_service(module, "pub fn num_players(");
@@ -1665,6 +1701,55 @@ fn floor_items() -> String {
     tests
 }
 
+fn shared_skeleton() -> String {
+    use pz_bullet::bt::linear_math::Transform;
+    use pz_bullet::pz::ragdoll_skeleton::{Skeleton, SkeletonPose};
+    use std::sync::Arc;
+
+    let mut bind = Transform::IDENTITY;
+    bind.origin.x = -2.5;
+    let skeleton = Arc::new(Skeleton {
+        bind: vec![bind],
+        inverse_absolute: Vec::new(),
+        num_bones: 1,
+        bones: Vec::new(),
+    });
+    let mut pose = SkeletonPose::new(skeleton.clone());
+    let other = SkeletonPose::new(skeleton.clone());
+    assert!(Arc::ptr_eq(&pose.skeleton, &other.skeleton));
+    let mut tests = String::from(r#"namespace ba_pz_bullet
+test "independent poses sharing an immutable skeleton" {
+    let x = bt__linear_math__Vec3_new(1.0, 0.0, 0.0)
+    let y = bt__linear_math__Vec3_new(0.0, 1.0, 0.0)
+    let z = bt__linear_math__Vec3_new(0.0, 0.0, 1.0)
+    let bind = Transform { basis: Mat3 { el: [x, y, z] }, origin: bt__linear_math__Vec3_new(-2.5, 0.0, 0.0) }
+    let skeleton = Skeleton { bind: [bind], inverse_absolute: [], num_bones: 1, bones: [] }
+    let pose = pz__ragdoll_skeleton__SkeletonPose_new(skeleton.clone())
+    let other = pz__ragdoll_skeleton__SkeletonPose_new(skeleton)
+"#);
+    writeln!(tests, "    assert pz__ragdoll_skeleton__SkeletonPose_num_bones(pose) == {}", pose.num_bones()).unwrap();
+    pose.pose[0].origin.x = 4.0;
+    tests.push_str("    pose.pose[0].origin.x = 4.0\n");
+    for reset in [false, true] {
+        if reset {
+            pose.reset_bone_transforms();
+            tests.push_str("    pz__ragdoll_skeleton__SkeletonPose_reset_bone_transforms(mut pose)\n");
+        }
+        pose.update_bone_pose_relative(0);
+        tests.push_str("    pz__ragdoll_skeleton__SkeletonPose_update_bone_pose_relative(mut pose, 0)\n");
+        for (field, expected) in [
+            ("pose.relative", pose.relative[0]),
+            ("pose.pose", pose.pose[0]),
+            ("other.pose", other.pose[0]),
+            ("other.skeleton.bind", skeleton.bind[0]),
+        ] {
+            writeln!(tests, "    assert {field}[0].origin.x.to_bits() == {}u64", expected.origin.x.to_bits()).unwrap();
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn native_math() -> String {
     use pz_bullet::bt::linear_math::{
         bt_acos, bt_asin, bt_atan2, bt_cos, bt_fmod, bt_normalize_angle, bt_pow, bt_sin, bt_sincos,
@@ -1728,6 +1813,7 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("pool_test.blood"), pool_reads())?;
     std::fs::write(output.join("rigid_test.blood"), rigid_body())?;
     std::fs::write(output.join("math_test.blood"), native_math())?;
+    std::fs::write(output.join("skeleton_test.blood"), shared_skeleton())?;
     let (vm, api) = runtime_errors();
     std::fs::write(output.join("vm_errors_test.blood"), vm)?;
     std::fs::write(output.join("api_errors_test.blood"), api)?;
@@ -1739,6 +1825,8 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("transition_test.blood"), transition_clock(&misc))?;
     let players = std::fs::read_to_string(output.join("pz_lua_api/bind_players/mod.blood"))?;
     std::fs::write(output.join("player_count_test.blood"), player_count(&players))?;
+    let maps = std::fs::read_to_string(output.join("pz_lua_api/bind_basements/mod.blood"))?;
+    std::fs::write(output.join("registry_test.blood"), basement_registry(&maps))?;
     std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
     std::fs::write(output.join("constructors_test.blood"), value_constructors())?;
     std::fs::write(output.join("square_test.blood"), square_value())?;

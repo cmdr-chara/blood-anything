@@ -86,6 +86,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if tcx.item_name(method).as_str() == "with"
             && let [callback] = operands
+            && let Some(operation) = self.collection_operation(args.type_at(0), callback)
+        {
+            // One provider per LocalKey. Keep the guard alive across the
+            // collection operation, including any reentrant element drops.
+            let service = format!("BaThreadCollection{}", key.index.as_u32());
+            if self.unique_local(service.clone()) != service {
+                return Err("thread-local service name collision".into());
+            }
+            self.program.types.witness_declarations.borrow_mut()
+                .entry(service.clone())
+                .or_insert_with(|| format!(
+                    "pub service {service} {{\n    fn len() -> u64;\n    fn clear();\n}}"
+                ));
+            self.effects.needs.insert(service.clone());
+            return Ok(Some(match operation {
+                "clear" => format!("{service}.clear()"),
+                "len" => format!("{service}.len()"),
+                _ => format!("({service}.len() == 0u64)"),
+            }));
+        }
+        if tcx.item_name(method).as_str() == "with"
+            && let [callback] = operands
             && let Some((service, ty, input)) = self.cell_access(args.type_at(0), callback)
                 .map(|(ty, input)| (format!("BaThreadCell{}", key.index.as_u32()), ty, input))
                 .or_else(|| self.borrowed_field(key, args.type_at(0), callback))
@@ -235,6 +257,54 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 Some((inner, Some(value)))
             }
+            _ => None,
+        }
+    }
+
+    // Only accept the inherent standard operations on the exact RefCell
+    // payload. A wrapper's Deref or a trait of the same name can run code.
+    fn collection_operation(
+        &self,
+        cell: Ty<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Option<&'static str> {
+        let tcx = self.tcx;
+        let ty::Adt(def, params) = *cell.kind() else { return None };
+        if !tcx.is_diagnostic_item(sym::RefCell, def.did()) {
+            return None;
+        }
+        let collection = params.type_at(0).ty_adt_def()?;
+        if ![sym::Vec, sym::HashMap, sym::HashSet, sym::BTreeMap]
+            .iter().any(|&item| tcx.is_diagnostic_item(item, collection.did()))
+        {
+            return None;
+        }
+        let E::Closure(closure) = callback.kind else { return None };
+        let body = tcx.hir_body(closure.body);
+        let [param] = body.params else { return None };
+        let PatKind::Binding(hir::BindingMode::NONE, handle, _, None) = param.pat.kind else {
+            return None;
+        };
+        let E::MethodCall(_, guard, [], _) = body.value.kind else { return None };
+        let E::MethodCall(_, receiver, [], _) = guard.kind else { return None };
+        let E::Path(ref path) = receiver.kind else { return None };
+        if self.check.qpath_res(path, receiver.hir_id) != Res::Local(handle) {
+            return None;
+        }
+        let inherent = |expr: &Expr<'tcx>, expected| {
+            let method = self.check.type_dependent_def_id(expr.hir_id)?;
+            let owner = tcx.impl_of_assoc(method)?;
+            (tcx.trait_of_assoc(method).is_none()
+                && tcx.type_of(owner).skip_binder().ty_adt_def()? == expected)
+                .then(|| tcx.item_name(method))
+        };
+        match (
+            inherent(guard, def)?.as_str(),
+            inherent(body.value, collection)?.as_str(),
+        ) {
+            ("borrow_mut", "clear") => Some("clear"),
+            ("borrow", "len") => Some("len"),
+            ("borrow", "is_empty") => Some("is_empty"),
             _ => None,
         }
     }

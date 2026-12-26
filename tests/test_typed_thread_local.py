@@ -329,6 +329,73 @@ test "separate Copy cells" {
                                           self.root / "native"], cwd=self.port, text=True)
         self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
 
+    def test_collection_guards(self):
+        source = r'''
+use std::cell::RefCell;
+use std::collections::HashMap;
+struct Wrapped(Vec<i32>);
+impl Wrapped {
+    fn clear(&mut self) { self.0.push(1); }
+}
+thread_local! {
+    static MAP: RefCell<HashMap<i32, i32>> = RefCell::new(HashMap::from([(4, 1), (5, 2)]));
+    static LIST: RefCell<Vec<i32>> = RefCell::new(vec![8]);
+    static CUSTOM: RefCell<Wrapped> = RefCell::new(Wrapped(vec![]));
+}
+pub fn entries() -> usize { MAP.with(|m| m.borrow().len()) }
+pub fn empty() -> bool { LIST.with(|v| v.borrow().is_empty()) }
+pub fn reset_map() { MAP.with(|m| m.borrow_mut().clear()); }
+pub fn reset_list() { LIST.with(|v| v.borrow_mut().clear()); }
+pub fn custom() { CUSTOM.with(|v| v.borrow_mut().clear()); }
+pub fn exclusive() -> usize { MAP.with(|v| v.borrow_mut().len()) }
+'''
+        report = self.translate(source)
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertTrue({"custom", "exclusive"} <= blocked)
+        code = (self.port / "port.blood").read_text()
+        def key(name):
+            return re.search(rf"fn {name}\(.*?needs \{{ (BaThreadCollection\d+) \}}", code)[1]
+        self.assertEqual(key("entries"), key("reset_map"))
+        self.assertEqual(key("empty"), key("reset_list"))
+        self.assertNotEqual(key("entries"), key("empty"))
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for op in ["", "reset_map()", "reset_map()", "reset_list()"] {
+        match op {
+            "reset_map()" => reset_map(),
+            "reset_list()" => reset_list(),
+            _ => {}
+        }
+        println!("        {op}");
+        println!("        assert entries() == {}u64", entries());
+        println!("        assert empty() == {}", empty());
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        layers = "namespace baport\n"
+        for name, getter, size in [("Table", "entries", 2), ("List", "empty", 1)]:
+            layers += f'''
+layer {name}: {key(getter)} {{
+    let count: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>({size})
+    fn len() -> u64 {{ count.load(.Acquire) }}
+    fn clear() {{ count.store(0, .Release) }}
+}}
+'''
+        (self.port / "guard_test.blood").write_text(layers + '''
+test "clear the selected thread-local collection" {
+    provide { Table, List } {
+''' + checks + "    }\n}\n")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db", self.root / "check"],
+                       cwd=self.port, check=True)
+        result = subprocess.check_output(["blood", "test", "--engine", "native", "--db",
+                                          self.root / "native"], cwd=self.port, text=True)
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
     def test_reject_mutation_observation_and_indirection(self):
         report = self.translate(r'''
 use std::cell::Cell;
