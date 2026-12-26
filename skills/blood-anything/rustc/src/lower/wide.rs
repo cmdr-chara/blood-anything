@@ -164,7 +164,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if let Some(id) = self.check.type_dependent_def_id(expr.hir_id)
                     && (self.resolve(id, expr.hir_id).is_local()
                         || self.integer_impl(id).is_some_and(wide_int)
-                        || self.primitive_conversion(id, arg, dest)) =>
+                        || self.primitive_conversion(id, arg, dest)
+                        || (matches!(self.tcx.item_name(id).as_str(), "unwrap" | "expect")
+                            && self.tcx.trait_of_assoc(id).is_none()
+                            && matches!(
+                                self.check.expr_ty(arg).kind(),
+                                ty::Adt(def, option_args)
+                                    if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                                        && option_args.type_at(0) == dest
+                            ))) =>
             {
                 self.method(expr, arg, args)
             }
@@ -384,6 +392,29 @@ while {index} < 128 {{
         let ty = self.check.expr_ty(receiver);
         if !wide_int(ty) {
             return Err("borrowed 128-bit receiver".into());
+        }
+        if matches!(name, "to_be_bytes" | "to_le_bytes" | "to_ne_bytes") && args.is_empty() {
+            let value = self.wide_value(receiver)?;
+            let x = self.unique_local(format!("baWideBytes{}", receiver.hir_id.local_id.as_u32()));
+            let big = self.big_endian_bytes(name);
+            let mut bytes = Vec::new();
+            for index in 0..16 {
+                let high = if big { index < 8 } else { index >= 8 };
+                let byte = if big {
+                    if high { index } else { index - 8 }
+                } else if high {
+                    15 - index
+                } else {
+                    7 - index
+                };
+                let shift = (7 - byte) * 8;
+                let word = if high { format!("{x}.1") } else { format!("{x}.0") };
+                bytes.push(format!("(({word} >> {shift}u64) & 255u64).to_u8()"));
+            }
+            return Ok(block(&[
+                format!("let {x}: (u64, u64) = {value}"),
+                format!("[{}]", bytes.join(", ")),
+            ]));
         }
         if let [rhs] = args
             && self.check.expr_ty(rhs) == ty
