@@ -206,3 +206,48 @@ pub fn borrowed(n: u32) -> u32 {
 pub fn bytes(v: &[&[u8]]) -> Vec<u8> { v[0..=1].concat() }
 """, ["bounds", "borrowed"])
         self.assertIn("join element", todos["bytes"])
+
+    def test_stored_string_views(self):
+        todos = self.verify(r"""
+fn radio(parts: &[String]) -> String {
+    let suffix = &parts[1..];
+    suffix.concat()
+}
+pub fn reused(n: u32) -> u32 {
+    let mut parts = vec![n.to_string(), "λ".to_string(), "".to_owned(), "猫".to_owned()];
+    let mut i = n % 5;
+    let tail: &[String] = &parts[{ i += 1; (i % 5) as usize }..];
+    i *= 3;
+    let a = tail.join(&{ i += 7; i.to_string() });
+    let b = <[String]>::concat(tail);
+    parts.push(a);
+    let moved = parts;
+    hash(&radio(&moved)) ^ hash(&b) ^ i
+}
+pub fn subrange(n: u32) -> u32 {
+    let parts = [n.to_string(), "🌙".to_owned(), "ß".to_owned()];
+    let view = &parts[..][..=(n % 3) as usize];
+    let x = <[String]>::join(view, "河");
+    let view = &parts[1..];
+    hash(&x) ^ hash(&view.concat()) ^ hash(&parts[0])
+}
+pub fn escape(parts: &[String]) -> &[String] {
+    let v = &parts[1..];
+    let _x = v.join("-");
+    v
+}
+pub fn captured(parts: &[String]) -> String {
+    let v = &parts[1..];
+    let f = || v.len();
+    let x = v.concat();
+    x + &f().to_string()
+}
+pub fn reassigned(parts: &[String]) -> String {
+    let mut v = &parts[1..];
+    let x = v.concat();
+    v = parts;
+    x + &v.concat()
+}
+""", ["reused", "subrange"])
+        for name in ("escape", "captured", "reassigned"):
+            self.assertIn("non-Copy slice element", todos[name])
