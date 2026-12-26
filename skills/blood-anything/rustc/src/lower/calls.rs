@@ -3740,6 +3740,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let Some(code) = self.spin_hint_call(id, args)? {
             return Ok(code);
         }
+        if self.spin_hint_function(id, args) {
+            return Ok("BaAtomicHint.spin_loop()".into());
+        }
         // A direct import is identified by its linker symbol, C calling
         // convention and entire signature. A local Rust function with the
         // same spelling, or an alias of another symbol, is unrelated.
@@ -8993,7 +8996,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(code);
         }
-        if let Some(code) = self.atomic_call(id, receiver, args)? {
+        if let Some(code) = self.atomic_call(id, receiver, args, e.hir_id)? {
             return Ok(code);
         }
         if !self.char_cursors.is_empty()

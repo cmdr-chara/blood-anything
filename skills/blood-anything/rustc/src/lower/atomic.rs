@@ -90,6 +90,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         method: DefId,
         receiver: &'tcx Expr<'tcx>,
         operands: &'tcx [Expr<'tcx>],
+        site: hir::HirId,
     ) -> Result<Option<String>, String> {
         let Some((_, args)) = self.atomic_adt(self.check.expr_ty(receiver)) else {
             return Ok(None);
@@ -112,6 +113,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.tcx.def_path_str(key)
             ));
         self.effects.needs.insert(service.clone());
+        if operation == "compare_exchange" {
+            self.std_results.insert(site);
+        }
         let code = match (operation, operands) {
             ("load", [order]) => format!("{service}.load({})", self.expr(order)?),
             ("store", [value, order]) => format!(
@@ -141,6 +145,97 @@ impl<'tcx> Lower<'_, 'tcx> {
     }
 }
 
+fn foreign_spin_hint(tcx: TyCtxt<'_>, id: DefId) -> bool {
+    if !tcx.is_foreign_item(id) {
+        return false;
+    }
+    let attrs = tcx.codegen_fn_attrs(id);
+    let symbol = attrs.symbol_name.unwrap_or_else(|| tcx.item_name(id));
+    if !matches!(
+        symbol.as_str(),
+        "llvm.x86.sse2.pause" | "llvm.aarch64.isb"
+    ) {
+        return false;
+    }
+    let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+    sig.abi() == rustc_abi::ExternAbi::LlvmIntrinsic
+        && sig.inputs().is_empty()
+        && sig.output().is_unit()
+        && !sig.c_variadic()
+}
+
+fn mir_spin_block<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    body: &'tcx rustc_middle::mir::Body<'tcx>,
+    at: rustc_middle::mir::BasicBlock,
+    depth: usize,
+    path: &mut HashSet<rustc_middle::mir::BasicBlock>,
+) -> bool {
+    if !path.insert(at) {
+        return false;
+    }
+    let data = &body[at];
+    // No assignments, storage annotations, drops or deinitialization may be
+    // present: the only admissible effect in the whole chain is the hint.
+    if !data.statements.is_empty() {
+        path.remove(&at);
+        return false;
+    }
+    let ok = match &data.terminator().kind {
+        rustc_middle::mir::TerminatorKind::Return => true,
+        rustc_middle::mir::TerminatorKind::Goto { target } => {
+            mir_spin_block(tcx, body, *target, depth, path)
+        }
+        rustc_middle::mir::TerminatorKind::Call {
+            func,
+            args,
+            target: Some(target),
+            ..
+        } if args.is_empty() => {
+            let func_ty = func.ty(&body.local_decls, tcx);
+            let valid = if let ty::FnDef(callee, _) = *func_ty.kind() {
+                foreign_spin_hint(tcx, callee)
+                    || (depth > 0 && mir_spin_hint_function(tcx, callee, depth - 1))
+            } else {
+                false
+            };
+            valid && mir_spin_block(tcx, body, *target, depth, path)
+        }
+        _ => false,
+    };
+    path.remove(&at);
+    ok
+}
+
+fn mir_spin_hint_function(tcx: TyCtxt<'_>, id: DefId, depth: usize) -> bool {
+    if depth == 0 || !tcx.is_mir_available(id) || tcx.is_foreign_item(id) {
+        return false;
+    }
+    if tcx.generics_of(id).count() != 0 {
+        return false;
+    }
+    let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
+    if sig.safety().is_unsafe()
+        || sig.c_variadic()
+        || !sig.inputs().is_empty()
+        || !sig.output().is_unit()
+    {
+        return false;
+    }
+    let body = tcx.optimized_mir(id);
+    if body.arg_count != 0 || !body.return_ty().is_unit() {
+        return false;
+    }
+    mir_spin_block(
+        tcx,
+        body,
+        rustc_middle::mir::START_BLOCK,
+        depth,
+        &mut HashSet::new(),
+    )
+}
+
+
 impl<'tcx> Lower<'_, 'tcx> {
     // rustc's own backends classify these LLVM symbols as spin-loop hints
     // (the Cranelift backend emits no instruction). Keep the hint observable
@@ -154,12 +249,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !operands.is_empty() || !self.tcx.is_foreign_item(id) {
             return Ok(None);
         }
-        let attrs = self.tcx.codegen_fn_attrs(id);
-        let symbol = attrs.symbol_name.unwrap_or_else(|| self.tcx.item_name(id));
-        if !matches!(
-            symbol.as_str(),
-            "llvm.x86.sse2.pause" | "llvm.aarch64.isb"
-        ) {
+        if !foreign_spin_hint(self.tcx, id) {
             return Ok(None);
         }
         let sig = self.tcx.fn_sig(id).instantiate_identity().skip_binder();
@@ -179,5 +269,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             });
         self.effects.needs.insert(service.into());
         Ok(Some("BaAtomicHint.spin_loop()".into()))
+    }
+
+    pub(super) fn spin_hint_function(&mut self, id: DefId, operands: &'tcx [Expr<'tcx>]) -> bool {
+        if !operands.is_empty() || !mir_spin_hint_function(self.tcx, id, 8) {
+            return false;
+        }
+        let service = "BaAtomicHint";
+        self.program.types.witness_declarations.borrow_mut()
+            .entry(service.into())
+            .or_insert_with(|| {
+                "// Host spin-loop or processor-relaxation hint\npub service BaAtomicHint {\n    fn spin_loop();\n}"
+                    .into()
+            });
+        self.effects.needs.insert(service.into());
+        true
     }
 }
