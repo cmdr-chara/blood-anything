@@ -2703,7 +2703,9 @@ impl<'tcx> Types<'tcx> {
                 !fields.is_empty() && fields.iter().all(|field| self.primitive_hash_data(field))
             }
             ty::Adt(def, _) => {
-                self.tcx.is_lang_item(def.did(), crate::LangItem::String) || self.shared_text(ty)
+                self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                    || self.shared_text(ty)
+                    || self.derived_hash_key(ty)
             }
             _ => false,
         }

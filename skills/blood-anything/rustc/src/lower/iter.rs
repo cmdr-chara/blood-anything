@@ -962,18 +962,31 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Only the standard collection iteration methods have the direct vector
     // order modeled here. A same-named local trait method remains user code.
     fn standard_collection_iter_method(&self, id: DefId, op: &str) -> bool {
-        if id.is_local()
-            || !matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc" | "core")
-        {
+        if id.is_local() {
             return false;
         }
         if op == "into_iter" {
             return self
                 .tcx
-                .trait_of_assoc(id)
-                .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::IntoIterator, tr));
+                .is_lang_item(id, crate::LangItem::IntoIterIntoIter);
         }
-        matches!(op, "iter" | "iter_mut") && self.tcx.trait_of_assoc(id).is_none()
+        if !matches!(op, "iter" | "iter_mut") || self.tcx.trait_of_assoc(id).is_some() {
+            return false;
+        }
+        let Some(imp) = self.tcx.impl_of_assoc(id) else {
+            return false;
+        };
+        let owner = self.tcx.type_of(imp).skip_binder();
+        owner.is_slice()
+            || owner.ty_adt_def().is_some_and(|def| {
+                self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    || self
+                        .tcx
+                        .is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                    || self
+                        .tcx
+                        .is_diagnostic_item(rustc_span::Symbol::intern("LinkedList"), def.did())
+            })
     }
 
     fn order_local_source(&self, mut x: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {

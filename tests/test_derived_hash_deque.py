@@ -168,6 +168,71 @@ pub fn sneaky_probe(n: i32) -> i32 {
     out as i32
 }
 
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Inner(u32);
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct Outer { inner: Inner, tag: u32 }
+fn nested_keys(n: u32) -> u32 {
+    let mut visited = HashSet::new();
+    visited.insert(Outer { inner: Inner(1), tag: 2 });
+    visited.insert(Outer { inner: Inner(1), tag: 2 });
+    visited.insert(Outer { inner: Inner(n % 5), tag: 3 });
+    (visited.len() as u32) * 100
+        + visited.contains(&Outer { inner: Inner(1), tag: 2 }) as u32 * 10
+        + visited.contains(&Outer { inner: Inner(1), tag: 3 }) as u32
+}
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub struct TextKey { text: String, tag: u32 }
+fn text_keys(n: u32) -> u32 {
+    let mut visited = HashSet::new();
+    visited.insert(TextKey { text: "ab".to_string(), tag: 1 });
+    visited.insert(TextKey { text: "ab".to_string(), tag: 1 });
+    visited.insert(TextKey { text: format!("x{}", n), tag: 2 });
+    (visited.len() as u32) * 100
+        + visited.contains(&TextKey { text: "ab".to_string(), tag: 1 }) as u32 * 10
+        + visited.contains(&TextKey { text: "ab".to_string(), tag: 2 }) as u32
+}
+
+pub struct Other(u32);
+#[derive(Copy, Clone, PartialEq, Eq, Hash)]
+pub struct RhsKey(u32);
+impl PartialEq<Other> for RhsKey {
+    fn eq(&self, other: &Other) -> bool { self.0 == other.0 }
+}
+fn rhs_keys(n: u32) -> u32 {
+    let mut visited = HashSet::new();
+    visited.insert(RhsKey(n % 4));
+    visited.insert(RhsKey(3));
+    (visited.len() as u32) * 10 + visited.contains(&RhsKey(3)) as u32
+}
+
+fn collision_pressure(n: u32) -> u32 {
+    let mut visited = HashSet::new();
+    let mut out = 0u32;
+    for value in 0..40u32 {
+        let key = Outer { inner: Inner(value + n % 3), tag: value % 5 };
+        out = out.wrapping_mul(2).wrapping_add(visited.insert(key) as u32);
+    }
+    let duplicate = !visited.insert(Outer { inner: Inner(n % 3), tag: 0 });
+    (out % 1000) + (visited.len() as u32) * 1_000 + duplicate as u32 * 100_000
+}
+
+
+pub fn nested_probe(n: i32) -> i32 {
+    nested_keys(n as u32) as i32
+}
+pub fn text_probe(n: i32) -> i32 {
+    text_keys(n as u32) as i32
+}
+pub fn rhs_probe(n: i32) -> i32 {
+    rhs_keys(n as u32) as i32
+}
+pub fn collision_probe(n: i32) -> i32 {
+    collision_pressure(n as u32) as i32
+}
+
 pub fn insert_probe(n: i32) -> i32 {
     insert_effects(n as u32) as i32
 }
@@ -196,9 +261,12 @@ pub fn search_probe(n: i32) -> i32 {
             self.assertEqual(functions["fake_derived_probe"]["todo"], "blocked by fake_derived_key")
             self.assertCountEqual(
                 report["verified_symbols"],
-                ["insert_probe", "reverse_probe", "search_probe", "sneaky_probe"],
+                [
+                    "insert_probe", "reverse_probe", "search_probe", "sneaky_probe",
+                    "nested_probe", "text_probe", "rhs_probe", "collision_probe",
+                ],
             )
-            self.assertEqual(report["verified_samples"], 128)
+            self.assertEqual(report["verified_samples"], 256)
             module = (port / "module.blood").read_text()
             self.assertIn("@derive(Copy, Eq, Hash)\npub struct Node", module)
             self.assertNotIn("@derive(Copy, Eq, Hash)\npub struct ManualHash", module)
