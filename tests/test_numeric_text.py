@@ -49,3 +49,30 @@ test "first UTF-8 byte position and empty character sets" {
     assert signed("2-") && !signed("21")
 }
 """, ["predicate", "other"])
+
+    def test_matches_count(self):
+        self.translate(r"""
+pub fn count(s: &str, by: &str) -> usize { s.matches(by).count() }
+pub fn dots(s: &str) -> usize { Iterator::count(str::matches(s, '.')) }
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 5 { 0 => "", 1 => "aaaaa", 2 => "é.é.é", 3 => "𐀀𐀀", _ => ".\0." };
+    let by = match x % 3 { 0 => "", 1 => "aa", _ => "é." };
+    let c = if x % 2 == 0 { '.' } else { '𐀀' };
+    let mut calls = 0;
+    let n = s.matches({ calls += 1; [c, c, 'é'] }).count();
+    (count(s, by) + dots(s) * 16 + s.matches(c).count() * 256
+        + n * 4096 + calls * 65536) as u64
+}
+pub fn callback(s: &str) -> usize { s.matches(|c| c == 'x').count() }
+pub fn consumed(s: &str) -> usize {
+    let mut iter = s.matches('.');
+    iter.next();
+    iter.count()
+}
+""", """
+test "non-overlapping matches and empty pattern boundaries" {
+    assert count("aaa", "aa") == 1 && count("", "") == 1
+    assert count("a雪𐀀", "") == 4 && count("a", "aa") == 0
+    assert dots(".1.2.") == 3
+}
+""", ["callback", "consumed"])

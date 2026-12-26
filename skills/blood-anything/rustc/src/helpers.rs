@@ -396,6 +396,20 @@ const STRIP_SUFFIX_CHARS: &str = "fn baStripSuffixChars(s: str, set: [u32]) -> O
     if baCharIn(set, std.text.scalar_at(s, at)) { .Some((s[0..at]).clone()) } else { .None }
 }";
 
+// Rust matches the empty string at every UTF-8 boundary, including the end.
+// Blood's text.count returns zero for that pattern.
+const COUNT_MATCHES: &str = "fn baCountMatches(s: str, by: str) -> u64 {
+    if by.len() == 0 { std.text.char_count(s) + 1 } else { std.text.count(s, by) }
+}";
+
+const COUNT_MATCHES_CHARS: &str = "fn baCountMatchesChars(s: str, set: [u32]) -> u64 {
+    let n: u64 = 0
+    for c in s.chars() {
+        if baCharIn(set, c) { n += 1 }
+    }
+    n
+}";
+
 const FIND_CHARS: &str = "fn baFindChars(s: str, set: [u32]) -> Option<u64> {
     let at: u64 = 0
     for c in s.chars() {
@@ -623,6 +637,8 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baStripSuffix" => &[STRIP_SUFFIX],
         "baStripSuffixChars" => &[CHAR_IN, STRIP_SUFFIX_CHARS],
         "baFindChars" => &[CHAR_IN, CHAR_WIDTH, FIND_CHARS],
+        "baCountMatches" => &[COUNT_MATCHES],
+        "baCountMatchesChars" => &[CHAR_IN, COUNT_MATCHES_CHARS],
         "baRfindChars" => &[CHAR_IN, RFIND_CHARS],
         "baCharWidth" => &[CHAR_WIDTH],
         "baCharFromU32" => &[CHAR_FROM_U32],

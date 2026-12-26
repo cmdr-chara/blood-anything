@@ -435,6 +435,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if matches!(pat.kind(), ty::Array(c, _) | ty::Slice(c) if c.is_char()) {
             let helper = match method {
                 "find" | "contains" => "baFindChars",
+                "matches" => "baCountMatchesChars",
                 "rfind" => "baRfindChars",
                 "strip_suffix" => "baStripSuffixChars",
                 _ => return Err(format!("{method} pattern")),
@@ -462,6 +463,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         match method {
             "find" | "rfind" => Ok(format!("(try std.text.{method}({input}, {by})).ok()")),
             "contains" => Ok(format!("({input}).contains({by})")),
+            "matches" => {
+                self.helper("baCountMatches");
+                Ok(format!("baCountMatches({input}, {by})"))
+            }
             "strip_suffix" => {
                 self.helper("baStripSuffix");
                 Ok(format!("baStripSuffix({input}, {by})"))
@@ -587,6 +592,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let n = e.hir_id.local_id.as_u32();
         let method = tcx.item_name(source);
+        // Only fuse a fresh str::Matches with Iterator::count. A stored
+        // iterator could have been partially consumed.
+        if op == "count"
+            && self.str_method(source, "matches")
+            && let [pattern] = split_args
+        {
+            return self.search_text("matches", receiver, pattern).map(Some);
+        }
         let Some(pieces) = self.split_parts(receiver, method.as_str(), split_args)? else {
             return Ok(None);
         };
