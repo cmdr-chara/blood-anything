@@ -2211,6 +2211,29 @@ impl<'tcx> Types<'tcx> {
             .and_then(|inner| self.slice_iter_element(inner))
     }
 
+    // `<[T]>::iter` is the only constructor of the standard shared slice
+    // iterator snapshot. A user or std method merely returning the same type
+    // is not enough: the receiver impl itself must be the inherent slice impl.
+    pub fn standard_slice_iter_constructor(
+        &self,
+        id: rustc_span::def_id::DefId,
+        dest_ty: Ty<'tcx>,
+    ) -> bool {
+        if !matches!(
+            self.tcx.crate_name(id.krate).as_str(),
+            "alloc" | "core" | "std"
+        ) || self.tcx.item_name(id).as_str() != "iter"
+            || self.tcx.trait_of_assoc(id).is_some()
+            || self.slice_iter_element(dest_ty).is_none()
+        {
+            return false;
+        }
+        self.tcx
+            .impl_of_assoc(id)
+            .map(|impl_id| self.tcx.type_of(impl_id).skip_binder())
+            .is_some_and(|self_ty| matches!(self_ty.kind(), ty::Slice(_)))
+    }
+
     pub fn integer_range(&self, ty: Ty<'tcx>) -> bool {
         matches!(ty.kind(), ty::Adt(def, args)
             if self.tcx.is_lang_item(def.did(), crate::LangItem::Range)

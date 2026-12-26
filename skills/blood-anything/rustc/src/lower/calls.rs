@@ -7833,7 +7833,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
         if args.is_empty()
-            && name == "iter"
+            && self
+                .program
+                .types
+                .standard_slice_iter_constructor(id, self.check.expr_ty(e))
             && let Some(code) = self.slice_iter_snapshot(e, receiver)?
         {
             return Ok(code);
