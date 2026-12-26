@@ -187,3 +187,40 @@ pub fn state(x: &WithCell) -> &WithCell { x }
 """)
         self.assertEqual(report["blocked"], 2)
         self.assertEqual({f["todo"] for f in report["functions"]}, {"escaping borrow"})
+
+    def test_indexed_vector_views(self):
+        self.differential(r"""
+struct Node { contacts: Vec<usize> }
+struct Graph { nodes: Vec<Node> }
+impl Graph {
+    fn contacts(&self, i: usize) -> Option<&[usize]> {
+        self.nodes.get(i).map(|n| n.contacts.as_slice())
+    }
+}
+fn row(rows: &[Vec<u8>], i: usize) -> Option<&[u8]> {
+    rows.get(i).map(Vec::as_slice)
+}
+pub fn probe(x: u32) -> u64 {
+    let graph = Graph { nodes: vec![Node { contacts: vec![8, 7] }, Node { contacts: vec![] }] };
+    let i = x as usize % 3;
+    let n = match graph.contacts(i) {
+        Some(s) if !s.is_empty() => s[1] as u64,
+        Some(_) => 10,
+        None => 20,
+    };
+    let rows = vec![vec![1u8], vec![2, 3]];
+    let size = match row(&rows, i) { Some(s) => s.len(), None => 0 };
+    n + size as u64 * 1000
+}
+""")
+
+    def test_indexed_views_reject_unproven_owner(self):
+        report = self.translate(r"""
+pub fn capture<'a>(a: &'a [Vec<u8>], b: &'a Vec<u8>) -> Option<&'a [u8]> {
+    a.get(0).map(|_| b.as_slice())
+}
+pub fn effects(a: &[Vec<u8>]) -> Option<&[u8]> {
+    a.get(0).map(|v| { assert!(!v.is_empty()); v.as_slice() })
+}
+""")
+        self.assertEqual(report["blocked"], 2)

@@ -4752,6 +4752,70 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    fn vec_slice_method(&self, id: DefId) -> bool {
+        self.tcx.def_kind(id) == DefKind::AssocFn
+            && self.tcx.item_name(id).as_str() == "as_slice"
+            && self.tcx.trait_of_assoc(id).is_none()
+            && self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                self.tcx
+                    .type_of(imp)
+                    .skip_binder()
+                    .ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+            })
+    }
+
+    // Keep the view rooted in the original element. Matching a cloned
+    // Option<Node> and slicing a Vec field would borrow the arm's local.
+    fn indexed_vec_slice(
+        &mut self,
+        arg: &'tcx Expr<'tcx>,
+        item: String,
+    ) -> Result<Option<String>, String> {
+        if let E::Path(_) = arg.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(arg).kind()
+            && self.vec_slice_method(id)
+        {
+            return Ok(Some(format!("{item}[..]")));
+        }
+        let E::Closure(closure) = arg.kind else {
+            return Ok(None);
+        };
+        let body = self.tcx.hir_body(closure.body);
+        if let [param] = body.params
+            && let PatKind::Binding(_, key, _, None) = param.pat.kind
+            && let E::MethodCall(_, place, [], _) = body.value.kind
+            && let Some(id) = self.check.type_dependent_def_id(body.value.hir_id)
+            && self.vec_slice_method(id)
+            && self
+                .check
+                .expr_ty(place)
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+        {
+            let mut root = place;
+            while let E::Field(base, _) = root.kind {
+                use ty::adjustment::{Adjust, DerefAdjustKind};
+                if self.check.expr_adjustments(base).iter().any(|adjustment| {
+                    !matches!(adjustment.kind, Adjust::Deref(DerefAdjustKind::Builtin))
+                }) {
+                    return Ok(None);
+                }
+                root = base;
+            }
+            if let E::Path(ref path) = root.kind
+                && self.check.qpath_res(path, root.hir_id) == Res::Local(key)
+            {
+                self.bindings.insert(key, item);
+                let projection = self.expr(place);
+                self.bindings.remove(&key);
+                return Ok(Some(format!("{}[..]", projection?)));
+            }
+        }
+        Ok(None)
+    }
+
     fn option_method(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -4762,6 +4826,29 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let ty = self.check.expr_ty(receiver).peel_refs();
         let output = self.check.expr_ty(e);
+        if name == "map"
+            && self.result_exits.contains(&e.hir_id)
+            && let Some((target, index)) = self.slice_get(receiver)
+            && self.program.types.snapshot_output(output)
+            && self.program.types.snapshot_output(ty)
+            && let Some(id) = self.check.type_dependent_def_id(receiver.hir_id)
+            && self.inherent_slice_method(id, &["get"])
+        {
+            let n = e.hir_id.local_id.as_u32();
+            let source = self.unique_local(format!("baSource{n}"));
+            let at = self.unique_local(format!("baAt{n}"));
+            if let Some(view) = self.indexed_vec_slice(arg, format!("{source}[{at}]"))? {
+                let source_ty = self.ty(self.check.expr_ty_adjusted(target))?;
+                let option = self.ty(output)?;
+                return Ok(block(&[
+                    format!("let {source}: {source_ty} = {}", self.expr(target)?),
+                    format!("let {at}: u64 = {}", self.expr(index)?),
+                    format!(
+                        "if {at} < {source}.len() {{ {option}.Some({view}) }} else {{ {option}.None }}"
+                    ),
+                ]));
+            }
+        }
         // Index the element in place, so its type never needs a copy.
         if matches!(name, "map" | "and_then" | "is_some_and" | "is_none_or")
             && let Some((target, index)) = self.slice_get(receiver)
