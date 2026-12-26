@@ -4153,6 +4153,77 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn loan_source(
+        &self,
+        extraction: &'tcx Expr<'tcx>,
+    ) -> Option<(crate::program::LoanProjection<'tcx>, &'tcx Expr<'tcx>)> {
+        let (id, args) = match extraction.kind {
+            E::MethodCall(..) => (
+                self.check.type_dependent_def_id(extraction.hir_id)?,
+                self.check.node_args(extraction.hir_id),
+            ),
+            E::Call(fun, _) => {
+                let ty::FnDef(id, args) = *self.check.expr_ty(fun).kind() else {
+                    return None;
+                };
+                (id, args.skip_binder())
+            }
+            _ => return None,
+        };
+        let (target, types) = self.resolved(id, args);
+        if !target.is_local() {
+            return None;
+        }
+        let key = self.call_key(target, types).ok()?;
+        let loan = self.program.functions.get(&key)?.loan_projection.clone()?;
+        let owner = match extraction.kind {
+            E::MethodCall(_, receiver, _, _) if loan.input == 0 => receiver,
+            E::Call(_, args) => args.get(loan.input)?,
+            _ => return None,
+        };
+        Some((loan, owner))
+    }
+
+    // Indexed loans are live one-element views. Bind the call once and
+    // write through element zero, including in returns and before a fail.
+    fn indexed_loan_alias(
+        &mut self,
+        init: &'tcx Expr<'tcx>,
+        key: hir::HirId,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let Some((loan, owner)) = self.loan_source(init) else {
+            return Ok(false);
+        };
+        if !matches!(loan.kind, crate::program::LoanProjectionKind::Indexed(_)) {
+            return Ok(false);
+        }
+        let owner = match owner.kind {
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) => place,
+            _ => owner,
+        };
+        let ty::Adt(def, args) = self.check.expr_ty(owner).peel_refs().kind() else {
+            return Ok(false);
+        };
+        if !self.tcx.is_diagnostic_item(sym::Vec, def.did())
+            || args.type_at(0) != self.check.expr_ty(init).peel_refs()
+            || !self.local_field_place(owner)
+        {
+            return Ok(false);
+        }
+        let root = self.place_root(owner).ok_or("mutable loan owner place")?;
+        self.loan_claimed = true;
+        let view = self.expr(init)?;
+        if std::mem::take(&mut self.loan_claimed) {
+            return Err("unresolved mutable loan call".into());
+        }
+        let name = self.local_name(key);
+        lines.push(format!("let {name} = {view}"));
+        self.bindings.insert(key, format!("{name}[0]"));
+        self.aliases.insert(key, root);
+        Ok(true)
+    }
+
     fn mutable_loan_match(
         &mut self,
         head: &'tcx Expr<'tcx>,
@@ -4169,34 +4240,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         while let E::DropTemps(inner) | E::Use(inner, _) = extraction.kind {
             extraction = inner;
         }
-        let found = (|| match extraction.kind {
-            E::MethodCall(_, owner, _, _) => {
-                let id = self.check.type_dependent_def_id(extraction.hir_id)?;
-                let generic_args = self.check.node_args(extraction.hir_id);
-                let (target, types) = self.resolved(id, generic_args);
-                if !target.is_local() {
-                    return None;
-                }
-                let key = self.call_key(target, types).ok()?;
-                let loan = self.program.functions.get(&key)?.loan_projection.clone()?;
-                (loan.input == 0).then_some((loan, owner))
-            }
-            E::Call(fun, call_args) => {
-                let ty::FnDef(id, generic_args) = *self.check.expr_ty(fun).kind() else {
-                    return None;
-                };
-                let (target, types) = self.resolved(id, generic_args.skip_binder());
-                if !target.is_local() {
-                    return None;
-                }
-                let key = self.call_key(target, types).ok()?;
-                let loan = self.program.functions.get(&key)?.loan_projection.clone()?;
-                let owner = call_args.get(loan.input)?;
-                Some((loan, owner))
-            }
-            _ => None,
-        })();
-        let Some((loan, owner)) = found else {
+        let Some((loan, owner)) = self.loan_source(extraction) else {
             return Ok(None);
         };
         self.loan_claimed = true;
@@ -6533,7 +6577,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             && self.check.expr_ty(init) == ty
                         {
                             if mode == hir::BindingMode::NONE
-                                && self.try_slice_alias(init, key, &mut lines)?
+                                && (self.try_slice_alias(init, key, &mut lines)?
+                                    || self.indexed_loan_alias(init, key, &mut lines)?)
                             {
                                 continue;
                             }

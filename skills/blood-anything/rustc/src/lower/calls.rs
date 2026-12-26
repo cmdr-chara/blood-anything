@@ -6520,34 +6520,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             extraction = inner;
             unwrapped = true;
         }
-        let found = (|| match extraction.kind {
-            E::MethodCall(_, owner, _, _) => {
-                let id = self.check.type_dependent_def_id(extraction.hir_id)?;
-                let generic_args = self.check.node_args(extraction.hir_id);
-                let (target, types) = self.resolved(id, generic_args);
-                if !target.is_local() {
-                    return None;
-                }
-                let key = self.call_key(target, types).ok()?;
-                let loan = self.program.functions.get(&key)?.loan_projection.clone()?;
-                (loan.input == 0).then_some((loan, owner))
-            }
-            E::Call(fun, call_args) => {
-                let ty::FnDef(id, generic_args) = *self.check.expr_ty(fun).kind() else {
-                    return None;
-                };
-                let (target, types) = self.resolved(id, generic_args.skip_binder());
-                if !target.is_local() {
-                    return None;
-                }
-                let key = self.call_key(target, types).ok()?;
-                let loan = self.program.functions.get(&key)?.loan_projection.clone()?;
-                let owner = call_args.get(loan.input)?;
-                Some((loan, owner))
-            }
-            _ => None,
-        })();
-        let Some((loan, owner)) = found else {
+        let Some((loan, owner)) = self.loan_source(extraction) else {
             return Ok(None);
         };
         if let Some(root) = self.place_root(owner) {
