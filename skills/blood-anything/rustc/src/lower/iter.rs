@@ -957,7 +957,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || ty.is_slice()
                 || ty
                     .ty_adt_def()
-                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+                || matches!(ty.kind(), ty::Adt(def, params)
+                    if (self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                        || self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("LinkedList"), def.did()))
+                        && self.plain_copy_data(params.type_at(0))))
                 && !matches!(
                     self.check.expr_ty_adjusted(recv).kind(),
                     ty::Ref(_, _, hir::Mutability::Mut)
@@ -1593,7 +1597,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     || matches!(ty.kind(), ty::Adt(def, args) if def.is_box() && matches!(args.type_at(0).kind(), ty::Slice(_)))
                     || ty
                         .ty_adt_def()
-                        .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+                        .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+                    || matches!(ty.kind(), ty::Adt(def, params)
+                        if (self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                            || self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("LinkedList"), def.did()))
+                            && self.plain_copy_data(params.type_at(0))))
             {
                 let mode = if matches!(
                     self.check.expr_ty_adjusted(recv).kind(),
