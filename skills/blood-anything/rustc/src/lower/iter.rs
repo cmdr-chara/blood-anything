@@ -143,6 +143,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         names: &[&str],
         setup: &mut Vec<String>,
     ) -> Code {
+        let mut forwarded = expr;
+        while let E::Use(inner, _) | E::DropTemps(inner) | E::AddrOf(_, _, inner) = forwarded.kind {
+            forwarded = inner;
+        }
+        if let ty::Param(param) = self.check.expr_ty(expr).peel_refs().kind()
+            && matches!(forwarded.kind, E::Path(_))
+            && self.program.functions[&self.key]
+                .callables
+                .contains_key(&param.index)
+        {
+            let moves = self.program.functions[&self.key].callables[&param.index]
+                .moves
+                .clone();
+            let rendered: Vec<_> = names
+                .iter()
+                .enumerate()
+                .map(|(index, name)| {
+                    if moves.get(index) == Some(&true) {
+                        format!("move {name}")
+                    } else {
+                        (*name).into()
+                    }
+                })
+                .collect();
+            return Ok(format!(
+                "{}({})",
+                self.expr(forwarded)?,
+                rendered.join(", ")
+            ));
+        }
         let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind() else {
             return self.closure(expr, names, setup);
         };
@@ -2968,6 +2998,75 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
+        if let ("fold", [init, f]) = (name, args) {
+            let by_ref = matches!(recv.kind, E::MethodCall(..))
+                && self
+                    .check
+                    .type_dependent_def_id(recv.hir_id)
+                    .and_then(|id| self.tcx.trait_of_assoc(id))
+                    .is_some_and(|tr| self.tcx.is_lang_item(tr, crate::LangItem::Iterator))
+                && matches!(recv.kind, E::MethodCall(segment, _, [], _) if segment.ident.name.as_str() == "by_ref");
+            let base = if by_ref && let E::MethodCall(_, receiver, [], _) = recv.kind {
+                Some(receiver)
+            } else if let E::AddrOf(_, hir::Mutability::Mut, inner) = recv.kind {
+                Some(inner)
+            } else {
+                None
+            };
+            if let Some(base) = base
+                && let ty::Ref(_, inner_ty, hir::Mutability::Mut) = self.check.expr_ty(recv).kind()
+                && self.check.expr_ty(base).peel_refs() == *inner_ty
+                && !matches!(inner_ty.kind(), ty::Param(_) | ty::Alias(..))
+                && matches!(
+                    base.kind,
+                    E::Path(_) | E::Field(..) | E::Index(..) | E::Unary(UnOp::Deref, _)
+                )
+                && let Some(iterator) = self.tcx.lang_items().iterator_trait()
+            {
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                if super::traits::iterator_try_fold_overridden(
+                    self.tcx, env, iterator, *inner_ty,
+                ) {
+                    return Err("borrowed iterator try_fold override".into());
+                }
+                let Some(next_method) = self
+                    .tcx
+                    .associated_items(iterator)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "next")
+                    .map(|item| item.def_id)
+                else {
+                    return Err("iterator next operation".into());
+                };
+                let site = self.tcx.mk_args(&[(*inner_ty).into()]);
+                let next = self.call_operation_with_site(
+                    e,
+                    iterator,
+                    next_method,
+                    &[base],
+                    false,
+                    Some(site),
+                )?;
+                let result_ty = self.ty(self.check.expr_ty(e))?;
+                let initial = self.expr(init)?;
+                let mut captures = Vec::new();
+                let update = self.iterator_callback(f, &[&acc, &item], &mut captures)?;
+                setup.push(format!("let {acc}: {result_ty} = {initial}"));
+                setup.extend(captures);
+                let step = self.unique_local(format!("baBorrowedStep{n}"));
+                setup.push(format!(
+                    "loop {}",
+                    block(&[
+                        format!("let {step} = {next}"),
+                        format!(
+                            "match {step} {{ .Some({item}) => {{ {acc} = {update} }}, .None => break }}"
+                        ),
+                    ])
+                ));
+                setup.push(acc);
+                return Ok(block(&setup));
+            }
+        }
         if let ("collect", []) = (name, args)
             && self
                 .check
@@ -4439,6 +4538,31 @@ impl<'tcx> Lower<'_, 'tcx> {
             // itself is not one of the directly representable sources.
             let local_into_iterator = source_ty != iterator_ty
                 && matches!(iterator_ty.kind(), ty::Adt(def, _) if def.did().is_local());
+            let reborrowed_param_iterator = source_ty == iterator_ty
+                && matches!(source.kind, E::Path(_))
+                && matches!(
+                    source_ty.kind(),
+                    ty::Ref(_, inner, hir::Mutability::Mut) if matches!(inner.kind(), ty::Param(_))
+                );
+            if reborrowed_param_iterator {
+                // Rust iterates `&mut I` through the standard forwarding impl.
+                // A mutable iterator parameter is already represented as the
+                // in-out implementor in Blood, so bind the loop state directly
+                // instead of copying or consuming the reference.
+                let value = self.expr(source)?;
+                self.bindings.insert(iter_key, value);
+                let next = self.expr(scrutinee)?;
+                let mut loop_steps = Vec::new();
+                self.bind_pattern(field.pat, &item, &mut loop_steps)?;
+                let body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
+                loop_steps.push(body);
+                let iteration = format!(
+                    "match {next} {{ .Some({binder}) => {}, .None => break }}",
+                    block(&loop_steps)
+                );
+                setup.push(format!("while true {}", block(&[iteration])));
+                return Ok(block(&setup));
+            }
             if generic_into || local_iterator || local_into_iterator {
                 let suffix = head.hir_id.local_id.as_u32();
                 let iterator = self.unique_local(format!("baIterator{suffix}"));
