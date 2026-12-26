@@ -5911,7 +5911,7 @@ fn record_snapshots() {
         println!("test \"borrowed record {i}\" {{");
         println!("    let meta = Metadata {{ level: .Warn, target: \"é\" }}");
         println!(
-            "    let r = RecordView {{ metadata: meta, module_path: {module}, file: {file}, line: .{line:?} }}"
+            "    let r = Record {{ metadata: meta, args: BaFmtArguments {{ text: \"\", literal: Option<str>.Some(\"\") }}, module_path: {module}, file: {file}, line: .{line:?} }}"
         );
         println!("    NopLogger_log(NopLogger {{}}, r)");
         println!(
@@ -5923,6 +5923,8 @@ fn record_snapshots() {
             record.level()
         );
         println!("    assert Record__a__target(r) == {:?}", record.target());
+        println!("    assert (Record__a__args(r).literal) == Option<str>.Some(\"\")");
+        println!("    assert (Record__a__args(r).text) == \"\"");
         println!(
             "    assert Record__a__line(r) == Option<u32>.{:?}",
             record.line()

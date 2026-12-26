@@ -12835,6 +12835,29 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Require the compiler's built-in derive expansion for each user type.
     // A partial view can hide fields, so even a hidden field must be safe to
     // clone without invoking user code.
+    // The rustc-internal TrivialClone marker is the authoritative leaf proof
+    // for primitives, references, raw pointers and library types whose Clone is
+    // documented by the compiler to be copying.
+    fn trivial_clone_proven(&self, value: Ty<'tcx>) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let tcx = self.tcx;
+        let Some(tr) = tcx.lang_items().trivial_clone_trait() else {
+            return false;
+        };
+        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let obligation = Obligation::new(
+            tcx,
+            ObligationCause::dummy(),
+            tcx.param_env(self.id),
+            ty::TraitRef::new(tcx, tr, [value]),
+        );
+        infcx.predicate_must_hold_modulo_regions(&obligation)
+    }
+
     fn partial_view_clone_exact(
         &self,
         value: Ty<'tcx>,
@@ -12844,6 +12867,9 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> bool {
         if depth > 64 {
             return false;
+        }
+        if self.trivial_clone_proven(value) {
+            return true;
         }
         if !seen.insert(value) {
             return true;

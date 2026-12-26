@@ -720,13 +720,48 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     .iter()
                     .all(|token| matches!(token, FmtToken::Lit(text) if text.is_empty()));
         }
+        let variant_len = |ctor: DefId| {
+            let parent = self.tcx.parent(ctor);
+            match self.tcx.def_kind(parent) {
+                DefKind::Variant => Some(
+                    self.tcx
+                        .adt_def(self.tcx.parent(parent))
+                        .variant_with_id(parent)
+                        .fields
+                        .len(),
+                ),
+                DefKind::Struct => Some(self.tcx.adt_def(parent).non_enum_variant().fields.len()),
+                _ => None,
+            }
+        };
         match value.kind {
-            E::Tup(items) => items.iter().all(|item| self.representation_empty_expr(item)),
-            E::Call(fun, args) if let E::Path(ref path) = fun.kind
-                && let Res::Def(DefKind::Ctor(..), ctor) = self.check.qpath_res(path, fun.hir_id)
-                && self.tcx.def_kind(self.tcx.parent(ctor)) == DefKind::Struct =>
-            {
+            E::Path(ref path) => {
+                let Res::Def(DefKind::Ctor(..), ctor) =
+                    self.check.qpath_res(path, value.hir_id)
+                else {
+                    return false;
+                };
+                variant_len(ctor) == Some(0)
+            }
+            E::Call(fun, args) => {
+                // The callee itself must be a direct constructor path. A
+                // block or other expression in function position may have
+                // effects even when its type is the constructor's FnDef.
+                let E::Path(ref path) = fun.kind else {
+                    return false;
+                };
+                let Res::Def(DefKind::Ctor(..), ctor) =
+                    self.check.qpath_res(path, fun.hir_id)
+                else {
+                    return false;
+                };
+                if variant_len(ctor) != Some(args.len()) {
+                    return false;
+                }
                 args.iter().all(|arg| self.representation_empty_expr(arg))
+            }
+            E::Tup(items) => {
+                items.iter().all(|item| self.representation_empty_expr(item))
             }
             _ => false,
         }

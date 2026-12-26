@@ -282,5 +282,104 @@ pub fn dynp(x: u32) -> usize { fmtdep::dynamic_pieces(x) }
             self.assertEqual(json.loads(checked.stdout)["diagnostics"], [])
 
 
+
+    def test_repeated_observable_display_effects_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dep = root / "fmtdep"
+            main = root / "fmtmain"
+            (dep / "src").mkdir(parents=True)
+            (main / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text('''[package]
+name="fmtdep"
+version="0.1.0"
+edition="2021"
+[lib]
+path="src/lib.rs"
+''')
+            (dep / "src/lib.rs").write_text('''use std::cell::Cell;
+use std::fmt;
+
+pub struct Pieces { pub count: usize }
+impl fmt::Write for Pieces {
+    fn write_str(&mut self, _s: &str) -> fmt::Result {
+        self.count += 1;
+        Ok(())
+    }
+}
+
+pub struct Twice;
+impl fmt::Display for Twice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("one")?;
+        f.write_str("two")
+    }
+}
+pub fn twice_pieces() -> usize {
+    let mut w = Pieces { count: 0 };
+    use std::fmt::Write as _;
+    let _ = write!(w, "{}", Twice);
+    w.count
+}
+
+pub struct Flip { pub hits: Cell<usize> }
+impl fmt::Display for Flip {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let hit = self.hits.get();
+        self.hits.set(hit + 1);
+        f.write_str(if hit == 0 { "first" } else { "later" })
+    }
+}
+pub fn lazy_flip_twice() -> (usize, String, String) {
+    let flip = Flip { hits: Cell::new(0) };
+    let args = format_args!("{}", flip);
+    let first = args.to_string();
+    let second = args.to_string();
+    (flip.hits.get(), first, second)
+}
+''')
+            (main / "Cargo.toml").write_text('''[package]
+name="fmtmain"
+version="0.1.0"
+edition="2021"
+[dependencies]
+fmtdep={path="../fmtdep"}
+[lib]
+path="src/lib.rs"
+''')
+            (main / "src/lib.rs").write_text('''pub fn pieces() -> usize { fmtdep::twice_pieces() }
+pub fn lazy() -> (usize, String, String) { fmtdep::lazy_flip_twice() }
+''')
+            (main / "src/main.rs").write_text('''fn main() {
+    println!("pieces={}", fmtmain::pieces());
+    let (hits, first, second) = fmtmain::lazy();
+    println!("lazy={hits},{first},{second}");
+}
+''')
+            oracle = subprocess.run(
+                ["cargo", "+" + TOOLCHAIN, "run", "--offline", "--quiet", "--manifest-path", main / "Cargo.toml"],
+                check=True,
+                capture_output=True,
+                text=True,
+            ).stdout
+            self.assertEqual(oracle, "pieces=2\nlazy=2,first,later\n")
+
+            port = root / "port"
+            subprocess.run([*CLI, main / "Cargo.toml", port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNotNone(items["pieces"]["todo"])
+            self.assertIsNotNone(items["lazy"]["todo"])
+            checked = subprocess.run(
+                ["blood", "check", "--json", "--all-errors", "--db", root / "check.db"],
+                cwd=port,
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertTrue(json.loads(checked.stdout)["ok"])
+            self.assertEqual(json.loads(checked.stdout)["diagnostics"], [])
+
+
 if __name__ == "__main__":
     unittest.main()
