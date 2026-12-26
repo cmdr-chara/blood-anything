@@ -1,3 +1,5 @@
+mod cells;
+
 use super::*;
 use crate::LangItem;
 use crate::types::{projection_name, trait_name};
@@ -1593,7 +1595,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 },
             );
         }
-        self.eval_machine_seeded(env, declarations)
+        self.eval_machine_seeded(env, declarations, None)
     }
 
     // The machine loop over a pre-seeded environment. Closure evaluation uses
@@ -1603,6 +1605,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         &mut self,
         mut env: HashMap<mir::Local, MirValue<'tcx>>,
         mut declarations: Vec<String>,
+        cells: Option<&cells::Cells<'tcx>>,
     ) -> Result<String, String> {
         if self.body.basic_blocks.len() > 220 {
             return Err("machine expansion limit".into());
@@ -1645,6 +1648,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         let result_name = format!("baMa{}x{}", self.depth, mir::RETURN_PLACE.as_usize());
         let mut arms = Vec::new();
         for (bb, data) in self.body.basic_blocks.iter_enumerated() {
+            if cells.is_some() && data.is_cleanup {
+                // A failed borrow traps, so unwinding paths are unreachable.
+                continue;
+            }
             let mut lines = Vec::new();
             for statement in &data.statements {
                 match &statement.kind {
@@ -1652,6 +1659,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     mir::StatementKind::Nop | mir::StatementKind::FakeRead(_) => (),
                     mir::StatementKind::Assign(assign) => {
                         let (dest, rvalue) = &**assign;
+                        if let Some(cells) = cells
+                            && cells.assign(self, &env, *dest, rvalue, &mut lines)?
+                        {
+                            continue;
+                        }
                         // A mutable borrow is not a value: record the alias so
                         // mutation methods through it write the real place.
                         if let mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place) = rvalue
@@ -1776,11 +1788,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 }
                 mir::TerminatorKind::Drop { place, target, .. } => {
                     let ty = self.place_ty(*place);
-                    if self.machine_user_drop(ty, 0) {
+                    if let Some(cells) = cells {
+                        cells.release(ty, cells.slot(*place)?, &mut lines)?;
+                    } else if self.machine_user_drop(ty, 0) {
                         return Err("machine observable drop".into());
                     }
-                    // Deallocation is not observable in Blood: a drop without
-                    // a user Drop impl is a no-op.
+                    // Ordinary deallocation without user drop glue is unobservable.
                     lines.push(format!("baMbb = {}u32", target.as_u32()));
                 }
                 mir::TerminatorKind::Call {
@@ -1798,6 +1811,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         return Err("machine indirect call".into());
                     };
                     let nested_args = nested_args.skip_binder();
+                    if let Some(cells) = cells {
+                        let mut values = Vec::new();
+                        for arg in args {
+                            values.push(cells.operand(self, &arg.node, &env)?);
+                        }
+                        cells.call(self, id, nested_args, &values, *destination, &mut lines)?;
+                        lines.push(format!("baMbb = {}u32", next.as_u32()));
+                        arms.push(format!(
+                            "if baMbb == {}u32 {{\n{}\n}}",
+                            bb.as_u32(),
+                            lines.join("\n")
+                        ));
+                        continue;
+                    }
                     // Mutation methods of the standard containers through a
                     // recorded alias write the original place in Blood, which
                     // is exactly the Rust write-through semantics.
@@ -2082,7 +2109,7 @@ else "
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: true,
         };
-        nested.eval_machine_seeded(env, declarations)
+        nested.eval_machine_seeded(env, declarations, None)
     }
 
     // A call inside the machine: std operations already translated by the HIR

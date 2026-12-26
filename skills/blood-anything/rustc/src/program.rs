@@ -3117,6 +3117,15 @@ impl<'tcx> Program<'tcx> {
         {
             code = Err(blocked.clone());
         }
+        // A local graph of shared cells needs the compiler's precise drop
+        // edges. Discard any effects collected by the failed HIR attempt.
+        if code.is_err() && !lower.fatal && lower.request.is_none() && lower.has_local_cells() {
+            let mut fallback = Lower::new(self, key);
+            if let Ok(machine) = fallback.local_cells() {
+                code = Ok(machine);
+                lower = fallback;
+            }
+        }
         self.types.nested_constants.replace(previous_nested);
         self.types.typing_env.replace(previous_env);
         if (dispatch_only || matches!(&code, Err(reason) if reason == "generic trait operation"))
