@@ -22,6 +22,8 @@ struct Handle(Shared<i32>);
 enum Issue { Locked, Missing }
 
 fn count<T>(input: &Shared<T>) -> usize { input.borrow().entries.len() }
+fn forward_counter(input: &Shared<i32>) -> usize { count(input) }
+fn forward_checked(handle: &Handle) -> Result<usize, Issue> { handle.checked() }
 impl Handle {
     fn empty(&self) -> bool { self.0.borrow().entries.is_empty() }
     fn inspect(&self) -> Result<Ref<'_, Bag<i32>>, Issue> {
@@ -84,7 +86,8 @@ class CollectionReads(unittest.TestCase):
             todos = {f["name"]: f["todo"] for f in report["functions"]}
             for name in ("count", "Handle_empty", "Handle_checked", "Handle_checked_empty"):
                 self.assertIsNone(todos[name], name)
-            for name in ("Handle_side_effect", "Handle_effectful_ctor", "ambiguous", "impostor"):
+            for name in ("Handle_side_effect", "Handle_effectful_ctor", "ambiguous", "impostor",
+                         "forward_counter", "forward_checked"):
                 self.assertIsNotNone(todos[name], name)
             source.write_text(SOURCE + ORACLE)
             exe = root / ("oracle.exe" if sys.platform == "win32" else "oracle")

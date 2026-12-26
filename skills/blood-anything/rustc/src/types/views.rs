@@ -622,10 +622,10 @@ impl<'tcx> Types<'tcx> {
             return None;
         }
         let binding = self.rc_identity_binding(check, arg)?;
+        let body = tcx.hir_maybe_body_owned_by(local)?;
         if tcx.hir_enclosing_body_owner(arg.hir_id) != binding.owner.def_id
-            || self
-                .rc_cell_read(tcx.hir_maybe_body_owned_by(local)?)
-                .is_some()
+            || self.rc_cell_read(body).is_some()
+            || self.rc_collection(body).is_some()
         {
             return None;
         }
