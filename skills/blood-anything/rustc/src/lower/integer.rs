@@ -298,6 +298,51 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    pub(super) fn big_endian_bytes(&self, name: &str) -> bool {
+        name.ends_with("_be_bytes")
+            || (name.ends_with("_ne_bytes") && self.tcx.data_layout.endian == rustc_abi::Endian::Big)
+    }
+
+    pub(super) fn encode_bytes(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        number: Ty<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        name: &str,
+    ) -> Code {
+        if self.check.expr_ty(receiver).peel_refs() != number {
+            return Err("overloaded byte conversion receiver".into());
+        }
+        let width = self.scalar_width(number).ok_or("unsupported byte width")?;
+        let unsigned = format!("u{width}");
+        let bits = self.unique_local(format!("baByteBits{}", e.hir_id.local_id.as_u32()));
+        // Snapshot the typed value before extracting bits, including NaN payloads.
+        let held = self.unique_local(format!("baNumber{}", e.hir_id.local_id.as_u32()));
+        let conversion = if number.is_floating_point() {
+            format!("{held}.to_bits()")
+        } else if number.is_signed() {
+            format!("{held}.to_{unsigned}()")
+        } else {
+            held.clone()
+        };
+        let big_endian = self.big_endian_bytes(name);
+        let bytes: Vec<String> = (0..width / 8)
+            .map(|i| {
+                let shift = if big_endian { width - 8 - 8 * i } else { 8 * i };
+                if width == 8 {
+                    bits.clone()
+                } else {
+                    format!("(({bits} >> {shift}) & 255{unsigned}).to_u8()")
+                }
+            })
+            .collect();
+        Ok(block(&[
+            format!("let {held}: {} = {}", self.ty(number)?, self.expr(receiver)?),
+            format!("let {bits}: {unsigned} = {conversion}"),
+            format!("[{}]", bytes.join(", ")),
+        ]))
+    }
+
     pub(super) fn integer(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -313,6 +358,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let name = name.as_str();
         if wide_int(integer) {
             return self.wide_method(receiver, name, args);
+        }
+        if matches!(name, "to_be_bytes" | "to_le_bytes" | "to_ne_bytes") && args.is_empty() {
+            return self.encode_bytes(e, integer, receiver, name);
         }
         let ty = self.ty(integer)?;
         let width = integer.int_size_and_signed(self.tcx).0.bits();
@@ -347,35 +395,6 @@ impl<'tcx> Lower<'_, 'tcx> {
             String::new()
         };
         let result = match (name, args) {
-            ("to_be_bytes" | "to_le_bytes" | "to_ne_bytes", []) => {
-                // The byte order of to_ne_bytes is the target's. Blood
-                // compiles to little-endian machines, matching the Rust
-                // targets this translation is verified against.
-                let bits = self.unique_local(format!("baByteBits{suffix}"));
-                let conversion = if integer.is_signed() {
-                    format!("{x}.to_{unsigned}()")
-                } else {
-                    x.clone()
-                };
-                lines.push(format!("let {bits}: {unsigned} = {conversion}"));
-                let count = (width / 8) as usize;
-                let big_endian = name == "to_be_bytes";
-                let bytes: Vec<String> = (0..count)
-                    .map(|i| {
-                        let shift = if big_endian {
-                            width as usize - 8 - 8 * i
-                        } else {
-                            8 * i
-                        };
-                        if width == 8 {
-                            bits.clone()
-                        } else {
-                            format!("(({bits} >> {shift}) & 255{unsigned}).to_u8()")
-                        }
-                    })
-                    .collect();
-                format!("[{}]", bytes.join(", "))
-            }
             ("swap_bytes", []) if integer.is_signed() => {
                 format!("{x}.to_{unsigned}().swap_bytes().to_{ty}()")
             }

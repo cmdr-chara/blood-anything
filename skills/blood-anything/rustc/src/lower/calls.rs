@@ -3643,9 +3643,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("({}).clone()", self.expr(arg)?));
         }
         // u32::from_be_bytes and friends combine the array bytes in order.
-        // The ne spelling follows the little-endian target, as with
-        // to_ne_bytes. A short or long array cannot exist in Rust's type
-        // system, so no length check is needed: the type is exactly [u8; N].
+        // The inherent method fixes the input type to exactly [u8; N].
         if let [arg] = args
             && !id.is_local()
             && matches!(
@@ -3654,18 +3652,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             )
             && let Some(imp) = tcx.impl_of_assoc(id)
             && matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: false })
-            && let integer = tcx.type_of(imp).instantiate_identity().skip_normalization()
-            && integer.is_integral()
-            && !wide_int(integer)
+            && let number = tcx.type_of(imp).instantiate_identity().skip_normalization()
+            && (number.is_integral() || number.is_floating_point())
+            && !wide_int(number)
         {
-            let width = integer.int_size_and_signed(tcx).0.bits() as usize;
+            let width = self.scalar_width(number).ok_or("unsupported byte width")?;
             let count = width / 8;
             let unsigned = format!("u{width}");
-            let ty = self.ty(integer)?;
+            let ty = self.ty(number)?;
             let suffix = e.hir_id.local_id.as_u32();
             let held = self.unique_local(format!("baFromBytes{suffix}"));
             let array_ty = format!("[u8; {count}]");
-            let big_endian = tcx.item_name(id).as_str() == "from_be_bytes";
+            let big_endian = self.big_endian_bytes(tcx.item_name(id).as_str());
             let mut parts = Vec::new();
             for i in 0..count {
                 let shift = if big_endian { width - 8 - 8 * i } else { 8 * i };
@@ -3681,7 +3679,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
             }
             let combined = parts.join(" | ");
-            let value = if integer.is_signed() {
+            let value = if number.is_floating_point() {
+                format!("{ty}.from_bits({combined})")
+            } else if number.is_signed() {
                 format!("({combined}).to_{ty}()")
             } else if width == 8 {
                 combined
@@ -3859,6 +3859,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                         self.ty(float)?,
                         self.expr(arg)?
                     ));
+                }
+                (name @ ("to_be_bytes" | "to_le_bytes" | "to_ne_bytes"), []) => {
+                    return self.encode_bytes(e, float, arg, name);
                 }
                 ("to_bits", []) => return Ok(format!("({}).to_bits()", self.expr(arg)?)),
                 (name @ ("is_sign_negative" | "is_sign_positive"), []) => {
@@ -9902,6 +9905,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         name: &str,
         args: &'tcx [Expr<'tcx>],
     ) -> Option<Code> {
+        if matches!(name, "to_be_bytes" | "to_le_bytes" | "to_ne_bytes") && args.is_empty() {
+            return Some(self.encode_bytes(e, ty, receiver, name));
+        }
         // Mirrors core::num::f64::midpoint exactly: the branch on the
         // overflow-safe halves is part of the definition, so the bits match
         // for every input including infinities and NaN.

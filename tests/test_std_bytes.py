@@ -61,6 +61,20 @@ pub fn signed_bytes(seed: u64) -> u64 {
     let back = i32::from_be_bytes(b);
     (back.wrapping_sub(x)) as u64
 }
+pub fn float_bytes(seed: u64) -> u64 {
+    let x = f32::from_bits(seed as u32);
+    let a = f32::from_le_bytes(x.to_be_bytes()).to_bits();
+    let b = f32::from_be_bytes(f32::to_le_bytes(x)).to_bits();
+    let c = f32::from_ne_bytes(x.to_ne_bytes()).to_bits();
+    ((a as u64) << 32) | (b ^ c) as u64
+}
+pub fn double_bytes(seed: u64) -> u64 {
+    let x = f64::from_bits(seed);
+    let a = f64::from_be_bytes(x.to_le_bytes()).to_bits();
+    let b = f64::from_le_bytes(f64::to_be_bytes(x)).to_bits();
+    let c = f64::from_ne_bytes(x.to_ne_bytes()).to_bits();
+    a.wrapping_add(b).wrapping_add(c)
+}
 pub fn extend_check(seed: u64) -> u64 {
     let n = (seed % 5) as u32;
     let mut v = vec![1u32, 2];
@@ -126,6 +140,7 @@ pub fn enum_iter_mut(seed: u64) -> u64 {
             sorted(report["verified_symbols"]),
             sorted([
                 "to_be", "from_be", "signed_bytes", "extend_check", "extend_text",
+                "float_bytes", "double_bytes",
                 "try_into_check", "untyped_literal_fill", "chunks_loop", "enum_iter_mut",
             ]),
         )
