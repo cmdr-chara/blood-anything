@@ -7891,6 +7891,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.result_method(e, receiver, name, args);
         }
         let option = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::Option));
+        // Blood infers [] as a zero-length array at an unwrap_or call.
+        // Use the typed slice default and its existing escape checks.
+        if name == "unwrap_or"
+            && self.is_option_method(id)
+            && crate::types::shared_slice(self.check.expr_ty(e))
+            && let [fallback] = args
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, array) = fallback.kind
+            && matches!(array.kind, E::Array([]))
+        {
+            return self.option_default(e, receiver, self.check.expr_ty(e));
+        }
         // Stripping a prefix or suffix returns owned text in Blood, so unwrap_or also
         // needs an owned fallback even when Rust reuses the original &str.
         if name == "unwrap_or"
