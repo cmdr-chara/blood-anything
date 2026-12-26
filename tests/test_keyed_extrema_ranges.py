@@ -319,3 +319,127 @@ fn main() {
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("executed=1", result.stdout + result.stderr)
+
+    def test_lt_cmp_order_and_ord_min_max_overrides(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "ordering_dispatch.rs"
+            source.write_text(r"""
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CmpKey(u64);
+impl PartialOrd for CmpKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for CmpKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        if self.0 == 7 && other.0 == 3 {
+            panic!("cmp new-before-best")
+        }
+        self.0.cmp(&other.0)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct LtKey(u64);
+impl PartialOrd for LtKey {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+    fn lt(&self, other: &Self) -> bool {
+        if self.0 == 7 && other.0 == 3 {
+            panic!("lt new-before-best")
+        }
+        self.0 < other.0
+    }
+}
+impl Ord for LtKey {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&other.0)
+    }
+    fn min(self, _other: Self) -> Self {
+        panic!("Ord::min is not the iterator comparison")
+    }
+    fn max(self, _other: Self) -> Self {
+        panic!("Ord::max is not the iterator comparison")
+    }
+}
+
+fn cmp_key(xs: &[u64]) -> u64 {
+    xs.iter().max_by_key(|&&value| CmpKey(value)).copied().unwrap_or(0)
+}
+fn lt_key_max(xs: &[u64]) -> u64 {
+    xs.iter().max_by_key(|&&value| LtKey(value)).copied().unwrap_or(0)
+}
+fn lt_key_min(xs: &[u64]) -> u64 {
+    xs.iter().min_by_key(|&&value| LtKey(value)).copied().unwrap_or(0)
+}
+fn cmp_panic_case() -> u64 {
+    cmp_key(&[3, 7])
+}
+fn lt_panic_case() -> u64 {
+    lt_key_max(&[3, 7])
+}
+pub fn cmp_positive(n: i32) -> i32 {
+    cmp_key(&[7, 3]) as i32 + n % 2
+}
+pub fn lt_positive(n: i32) -> i32 {
+    (lt_key_max(&[7, 3]) * 10 + lt_key_min(&[7, 3])) as i32 + n % 2
+}
+pub fn tie_probe(n: i32) -> i32 {
+    let high = 2 + (n as u64 % 2);
+    let xs = [1, high, high, 1];
+    let max_index = xs.iter().enumerate().max_by_key(|&(_, &value)| LtKey(value)).map(|(index, _)| index as u64).unwrap_or(9);
+    let min_index = xs.iter().enumerate().min_by_key(|&(_, &value)| LtKey(value)).map(|(index, _)| index as u64).unwrap_or(9);
+    (max_index * 10 + min_index) as i32
+}
+""")
+            port = root / "port"
+            subprocess.run(
+                [*CLI, source, port, "--verify", "--edges"],
+                check=True,
+                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19"},
+            )
+            report = json.loads((port / "translation.json").read_text())
+            self.assertEqual(report["blocked"], 0)
+            self.assertCountEqual(report["verified_symbols"], ["cmp_positive", "lt_positive", "tie_probe"])
+            self.assertEqual(report["verified_samples"], 96)
+
+            rust_negative = root / "negative.rs"
+            rust_negative.write_text(
+                f'''include!("{source}");
+fn main() {{
+    match std::env::args().nth(1).as_deref() {{
+        Some("cmp") => {{ let _ = cmp_panic_case(); }}
+        _ => {{ let _ = lt_panic_case(); }}
+    }}
+}}
+'''
+            )
+            negative_binary = root / "negative-rust"
+            subprocess.run(
+                ["rustup", "run", TOOLCHAIN, "rustc", rust_negative, "-o", negative_binary],
+                check=True,
+                capture_output=True,
+            )
+            with (port / "port.blood").open("a") as output:
+                output.write(r'''
+test "cmp ordering panic" { let ignored = cmp_panic_case() }
+test "lt ordering panic" { let ignored = lt_panic_case() }
+''')
+            for mode in ["cmp", "lt"]:
+                rust = subprocess.run([negative_binary, mode], capture_output=True)
+                self.assertNotEqual(rust.returncode, 0, f"Rust accepted {mode}")
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", root / "ordering-db"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env={**os.environ, "BLOOD_CC": "/usr/bin/clang-19", "BLOOD_NO_VERDICT_CACHE": "1"},
+            )
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            output = result.stdout + result.stderr
+            self.assertIn("blood trap", output)
+            self.assertIn("cmp_panic_case", output)
+            self.assertIn("lt_panic_case", output)

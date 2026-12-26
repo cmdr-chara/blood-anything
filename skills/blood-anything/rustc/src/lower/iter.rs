@@ -914,6 +914,51 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(combined)
     }
 
+    // Resolve the concrete local implementation rustc selected for a small
+    // trait method. A trait-default method stays external and returns None so
+    // the caller can reproduce its documented forwarding explicitly.
+    fn local_trait_method(
+        &mut self,
+        tr: DefId,
+        method_name: &str,
+        self_ty: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some(method) = self
+            .tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == method_name)
+        else {
+            return Err("iterator key".into());
+        };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let instance = ty::Instance::try_resolve(
+            self.tcx,
+            env,
+            method.def_id,
+            self.tcx.mk_args(&[self_ty.into()]),
+        )
+        .ok()
+        .flatten()
+        .ok_or("iterator key")?;
+        if !instance.def_id().is_local() {
+            return Ok(None);
+        }
+        let key = Key::original(instance.def_id());
+        let Some(function) = self.program.functions.get(&key) else {
+            return Err("iterator key".into());
+        };
+        if function.todo.is_some() {
+            return Err("iterator key".into());
+        }
+        self.calls.push(crate::program::Call {
+            target: key,
+            handles_error: false,
+            origins: vec![None],
+        });
+        Ok(Some(function.name.clone()))
+    }
+
     // Only the standard collection iteration methods have the direct vector
     // order modeled here. A same-named local trait method remains user code.
     fn standard_collection_iter_method(&self, id: DefId, op: &str) -> bool {
@@ -3548,48 +3593,35 @@ impl<'tcx> Lower<'_, 'tcx> {
                         || key_ty.is_char();
                     let copy_param = matches!(key_ty.kind(), ty::Param(_))
                         && self.plain_copy_data(key_ty);
-                    let mut concrete_cmp = None;
+                    let mut concrete_less = None;
                     if !primitive && !copy_param {
                         if !self.plain_copy_data(key_ty) || !self.program.types.is_copy(key_ty) {
                             return Err("iterator key".into());
                         }
-                        let Some(ord) = self.tcx.get_diagnostic_item(rustc_span::sym::Ord) else {
-                            return Err("iterator key".into());
-                        };
-                        let Some(cmp) = self
-                            .tcx
-                            .associated_items(ord)
-                            .in_definition_order()
-                            .find(|item| item.name().as_str() == "cmp")
+                        let Some(partial_ord) =
+                            self.tcx.get_diagnostic_item(rustc_span::sym::PartialOrd)
                         else {
                             return Err("iterator key".into());
                         };
-                        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
-                        let instance = ty::Instance::try_resolve(
-                            self.tcx,
-                            env,
-                            cmp.def_id,
-                            self.tcx.mk_args(&[key_ty.into()]),
-                        )
-                        .ok()
-                        .flatten()
-                        .ok_or("iterator key")?;
-                        if !instance.def_id().is_local() {
-                            return Err("iterator key".into());
-                        }
-                        let cmp_key = Key::original(instance.def_id());
-                        let Some(function) = self.program.functions.get(&cmp_key) else {
-                            return Err("iterator key".into());
+                        // Iterator min/max are implemented through
+                        // `KeyAndValue`: both operations test `new < best`.
+                        // Thus `lt` is the observable method, not `cmp` or an
+                        // overridden `Ord::min`/`max` on the key type.
+                        let test = if let Some(lt) =
+                            self.local_trait_method(partial_ord, "lt", key_ty)?
+                        {
+                            format!("{lt}({{item}}, {{best}})")
+                        } else {
+                            let Some(partial_cmp) =
+                                self.local_trait_method(partial_ord, "partial_cmp", key_ty)?
+                            else {
+                                return Err("iterator key".into());
+                            };
+                            format!(
+                                "match {partial_cmp}({{item}}, {{best}}) {{ .Some(baKeyOrdering) => match baKeyOrdering {{ .Less => true, _ => false }}, .None => false }}"
+                            )
                         };
-                        if function.todo.is_some() {
-                            return Err("iterator key".into());
-                        }
-                        self.calls.push(crate::program::Call {
-                            target: cmp_key,
-                            handles_error: false,
-                            origins: vec![None],
-                        });
-                        concrete_cmp = Some(function.name.clone());
+                        concrete_less = Some(test);
                     }
                     let best_key = self.unique_local(format!("baBestKey{n}"));
                     let item_key = self.unique_local(format!("baItemKey{n}"));
@@ -3611,13 +3643,13 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
     .Some({item}) }}"
                     );
                     let cached = cached_key;
-                    let replace_test = if let Some(cmp) = concrete_cmp {
-                        let arms = if name == "min_by_key" {
-                            ".Less => true, .Equal => false, .Greater => false"
+                    let replace_test = if let Some(test) = concrete_less {
+                        let less = test.replace("{item}", &item_key).replace("{best}", &cached);
+                        if name == "min_by_key" {
+                            less
                         } else {
-                            ".Less => false, .Equal => true, .Greater => true"
-                        };
-                        format!("match {cmp}({item_key}, {cached}) {{ {arms} }}")
+                            format!("!({less})")
+                        }
                     } else if name == "min_by_key" {
                         format!("{item_key} < {cached}")
                     } else {
