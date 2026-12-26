@@ -9002,8 +9002,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "ExactSizeIterator")
         }) {
-            let (iterator_target, iterator_types) =
-                self.resolved(id, self.check.node_args(e.hir_id));
+            let raw_iterator_args = self.check.node_args(e.hir_id);
+            let mut replaced_receiver = false;
+            let iterator_args = tcx.mk_args_from_iter(raw_iterator_args.iter().map(|arg| {
+                if replaced_receiver {
+                    return arg;
+                }
+                let Some(arg_ty) = arg.as_type() else {
+                    return arg;
+                };
+                let revealed = crate::types::reveal_local_opaque(tcx, arg_ty);
+                if revealed == arg_ty {
+                    return arg;
+                }
+                replaced_receiver = true;
+                revealed.into()
+            }));
+            let (iterator_target, iterator_types) = self.resolved(id, iterator_args);
             if !iterator_target.is_local() {
                 let reduced = self.reduce(e, receiver, name, args);
                 if reduced.is_ok() {

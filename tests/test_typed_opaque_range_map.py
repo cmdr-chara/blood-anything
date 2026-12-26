@@ -151,6 +151,56 @@ pub fn filter_probe() -> usize {
     out
 }
 
+
+pub fn first_plus_one() -> Option<i32> {
+    plus_one().next()
+}
+pub fn interleaved_closures() -> i32 {
+    let mut a = plus_one();
+    let mut b = plus_two();
+    let mut out = 0;
+    if let Some(x) = a.next() { out = out * 10 + x; }
+    if let Some(x) = b.next() { out = out * 10 + x; }
+    if let Some(x) = a.next() { out = out * 10 + x; }
+    if let Some(x) = b.next() { out = out * 10 + x; }
+    out
+}
+fn explode_on_two(x: i32) -> i32 {
+    if x == 2 { panic!("two") }
+    x + 10
+}
+pub fn panic_numbers() -> impl Iterator<Item = i32> {
+    (1..4).map(|i| explode_on_two(i))
+}
+pub fn panic_first() -> Option<i32> {
+    panic_numbers().next()
+}
+pub fn panic_second() -> Option<i32> {
+    let mut it = panic_numbers();
+    let _ = it.next();
+    it.next()
+}
+pub fn generic_first<T: Iterator<Item = i32>>(mut it: T) -> Option<i32> {
+    it.next()
+}
+pub fn generic_first_plus_one() -> Option<i32> {
+    generic_first(plus_one())
+}
+fn local_ref_input(x: &i32) -> i32 { *x }
+pub fn reject_ref_input() -> impl Iterator<Item = i32> {
+    (1..3).map(|i| local_ref_input(&i))
+}
+pub fn use_reject_ref_input() -> Option<i32> {
+    reject_ref_input().next()
+}
+fn local_drop_output(x: i32) -> String { x.to_string() }
+pub fn reject_drop_output() -> impl Iterator<Item = String> {
+    (1..3).map(|i| local_drop_output(i))
+}
+pub fn use_reject_drop_output() -> Option<String> {
+    reject_drop_output().next()
+}
+
 pub fn wide_numbers() -> impl Iterator<Item = u128> {
     (1u128..3u128).map(|i| i)
 }
@@ -202,6 +252,10 @@ fn main() {
     assert_eq!(break_calls, 6);
     assert_eq!(level_probe(), 12345);
     assert_eq!(filter_probe(), 1012345);
+    assert_eq!(first_plus_one(), Some(2));
+    assert_eq!(interleaved_closures(), 2334);
+    assert_eq!(panic_first(), Some(11));
+    assert!(std::panic::catch_unwind(|| panic_second()).is_err());
 }
 '''
 
@@ -251,6 +305,12 @@ class TypedOpaqueRangeMap(unittest.TestCase):
                 "ProbeFilter_iter",
                 "level_probe",
                 "filter_probe",
+                "first_plus_one",
+                "interleaved_closures",
+                "explode_on_two",
+                "panic_numbers",
+                "panic_first",
+                "panic_second",
             }
             for name in positive:
                 self.assertIsNone(items[name]["todo"], name)
@@ -260,6 +320,10 @@ class TypedOpaqueRangeMap(unittest.TestCase):
                 "capturing_sum",
                 "capture_mut",
                 "indirect",
+                "generic_first",
+                "generic_first_plus_one",
+                "use_reject_ref_input",
+                "use_reject_drop_output",
             }:
                 self.assertIsNotNone(items[name]["todo"], name)
             blood = (port / "port.blood").read_text()
@@ -303,6 +367,12 @@ test "distinct closures early break and local unwrap match rust" {
     assert level_probe() == 12345u64
     assert filter_probe() == 1012345u64
 }
+
+test "terminal next keeps closure identity and panic effects" {
+    assert first_plus_one() == Option<i32>.Some(2)
+    assert interleaved_closures() == 2334
+    assert panic_first() == Option<i32>.Some(11)
+}
 ''')
             db = root / "native" / "native.db"
             db.parent.mkdir()
@@ -315,7 +385,33 @@ test "distinct closures early break and local unwrap match rust" {
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("executed=2 passed=2", result.stdout + result.stderr)
+            self.assertIn("executed=3 passed=3", result.stdout + result.stderr)
+
+            (port / "panic.blood").write_text('''namespace baport
+
+test "panic inside closure traps" {
+    assert panic_second() == Option<i32>.None
+}
+''')
+            panic_db = root / "panic-native" / "panic.db"
+            panic_db.parent.mkdir()
+            trapped = subprocess.run(
+                [
+                    "blood",
+                    "test",
+                    "panic inside closure traps",
+                    "--engine",
+                    "native",
+                    "--db",
+                    str(panic_db),
+                ],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(trapped.returncode, 0, trapped.stdout + trapped.stderr)
+            self.assertIn("blood trap:", trapped.stdout + trapped.stderr)
 
 
     def test_closure_coercions_are_not_zero_sized_machine_values(self):

@@ -5201,6 +5201,21 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             return Ok(operation);
         }
         let (resolved, resolved_args) = self.lower.resolved(id, nested_args);
+        if resolved.is_local() {
+            // Local MIR is not an external stable interface. Nested machine
+            // evaluation may duplicate or discard temporaries while arranging
+            // control flow, so only scalar inputs and a freely copyable result
+            // are admitted through this compatibility path.
+            let scalar_inputs = inputs.iter().all(|input| {
+                matches!(
+                    input.ty.kind(),
+                    ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_)
+                )
+            });
+            if !scalar_inputs || !self.lower.program.types.is_copy(dest_ty) {
+                return Err("machine local call value".into());
+            }
+        }
         if let Some(next) = self.machine_range_next(resolved, &inputs, dest_ty)? {
             return Ok(next);
         }
@@ -5434,8 +5449,30 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let mut lines = Vec::new();
-        let Some(receiver_place) = self.exclusive_place(hir_args[0], &mut lines)? else {
-            return Ok(None);
+        let receiver_ty = crate::types::reveal_local_opaque(
+            self.tcx,
+            self.check.expr_ty(hir_args[0]),
+        );
+        let temporary_receiver = !receiver_ty.is_ref()
+            && !hir_args[0].is_syntactic_place_expr()
+            && !receiver_ty.needs_drop(
+                self.tcx,
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+            );
+        let receiver_place = if temporary_receiver {
+            // An owned non-place temporary cannot be observed after the call.
+            // It can therefore be materialized as a mutable machine slot; the
+            // needs_drop check above excludes an end-of-scope Drop effect.
+            let temporary = format!("baMaTemp{}", site.hir_id.local_id.as_u32());
+            let rendered = self.ty(receiver_ty)?;
+            let value = self.expr(hir_args[0])?;
+            lines.push(format!("let {temporary}: {rendered} = {value}"));
+            temporary
+        } else {
+            let Some(place) = self.exclusive_place(hir_args[0], &mut lines)? else {
+                return Ok(None);
+            };
+            place
         };
         let mut machine = MirInline {
             lower: self,

@@ -131,6 +131,33 @@ fn into_iterator_item_projection<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Optio
     ))
 }
 
+// Inside the crate that defines an opaque type, rustc knows exactly one
+// hidden type. Reveal that identity for type representation and trait
+// resolution; non-local opaque types stay rigid because their hidden type is
+// not part of the compiling crate.
+pub fn reveal_local_opaque<'tcx>(tcx: TyCtxt<'tcx>, mut ty: Ty<'tcx>) -> Ty<'tcx> {
+    for _ in 0..16 {
+        let ty::Alias(_, alias) = ty.kind() else {
+            break;
+        };
+        let ty::AliasTyKind::Opaque { def_id } = alias.kind else {
+            break;
+        };
+        if !def_id.is_local() {
+            break;
+        }
+        let hidden = tcx
+            .type_of(def_id)
+            .instantiate(tcx, alias.args)
+            .skip_normalization();
+        if hidden == ty {
+            break;
+        }
+        ty = hidden;
+    }
+    ty
+}
+
 pub fn shared_str(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
 }
@@ -2113,6 +2140,10 @@ impl<'tcx> Types<'tcx> {
                 let forwarded = Ty::new_projection(tcx, ty::IsRigid::No, projection_item, [inner]);
                 return self.blood(forwarded);
             }
+        }
+        let revealed = reveal_local_opaque(tcx, ty);
+        if revealed != ty {
+            return self.blood(revealed);
         }
         if let Some(normal) = self.normalized_alias(ty) {
             return self.blood(normal);
