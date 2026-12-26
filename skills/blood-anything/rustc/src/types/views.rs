@@ -164,7 +164,12 @@ impl<'tcx> Types<'tcx> {
                 .type_of(field.did)
                 .instantiate_identity()
                 .skip_normalization();
-            if ty.has_aliases() {
+            // An array length may still name a const at this point. Use
+            // the same rustc evaluation as the full declaration.
+            if ty.has_aliases()
+                && !matches!(*ty.kind(), ty::Array(element, len)
+                    if !element.has_aliases() && super::array_len(tcx, len).is_some())
+            {
                 continue;
             }
             let optional = self.option_payload(ty);

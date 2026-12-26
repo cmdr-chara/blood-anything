@@ -11,13 +11,20 @@ from test_typed import CLI, TOOLCHAIN, installed
 SOURCE = """
 #![allow(dead_code)]
 use std::{cell::RefCell, rc::Rc};
+const CHANNELS: usize = 2;
 pub struct Mesh {
     vertices: Vec<[f32; 3]>, faces: Vec<u32>, materials: Vec<i32>,
+    uvs: [Vec<[f32; 2]>; CHANNELS], names: [String; CHANNELS],
+    cells: [RefCell<u32>; CHANNELS],
     faces_start: RefCell<Vec<u32>>,
 }
 pub struct Geometry { id: u32, mesh: Option<Mesh>, handle: Rc<u32> }
 pub fn present(g: &Geometry) -> bool { g.mesh.is_some() }
 pub fn count(g: &Geometry) -> usize { g.mesh.as_ref().unwrap().faces.len() }
+pub fn channels(g: &Geometry) -> usize {
+    let m = g.mesh.as_ref().unwrap();
+    m.uvs[1].len() + m.names[1].len()
+}
 pub fn direct(m: &Mesh) -> usize { m.faces.len() }
 pub fn convert_mesh(g: &Geometry) -> u32 {
     if g.mesh.is_none() { return 0; }
@@ -56,7 +63,7 @@ class OptionalViews(unittest.TestCase):
 
     def test_only_frozen_fields(self):
         todos = self.translate(SOURCE)
-        for name in ("present", "count", "direct", "convert_mesh"):
+        for name in ("present", "count", "direct", "convert_mesh", "channels"):
             self.assertIsNone(todos[name], name)
         port = (self.port / "port.blood").read_text()
         self.assertIn("fn direct(m: Mesh)", port)
@@ -70,16 +77,20 @@ fn main() {
             vertices: if i == 1 { vec![] } else { vec![[1.0, 2.0, 3.0]] },
             faces: if i == 2 { vec![] } else { vec![7, 3] },
             materials: vec![2, 7],
+            uvs: [Vec::new(), vec![[1.0, 7.0]]],
+            names: [String::new(), "Δ".to_string()],
+            cells: Default::default(),
             faces_start: RefCell::new(vec![13]),
         });
         let g = Geometry { mesh, id: u32::MAX, handle: handle.clone() };
         let guard = g.mesh.as_ref().map(|m| m.faces_start.borrow_mut());
         println!("test \"optional mesh {i}\" {{");
         if let Some(m) = &g.mesh {
-            println!("    let m = MeshView {{ vertices: {:?}, faces: {:?}, materials: {:?} }}",
-                m.vertices, m.faces, m.materials);
+            println!("    let m = MeshView {{ vertices: {:?}, faces: {:?}, materials: {:?}, uvs: {:?}, names: {:?} }}",
+                m.vertices, m.faces, m.materials, m.uvs, m.names);
             println!("    let g = GeometryView {{ id: {}, mesh: .Some(move m) }}", g.id);
             println!("    assert count(g) == {}", count(&g));
+            println!("    assert channels(g) == {}", channels(&g));
         } else {
             println!("    let g = GeometryView {{ id: {}, mesh: .None }}", g.id);
         }
@@ -201,6 +212,7 @@ fn cache(g: &Geometry) -> usize {
     alias.faces_start.borrow().len()
 }
 fn cache_mut(g: &Geometry) { g.mesh.as_ref().unwrap().faces_start.borrow_mut().clear(); }
+fn cached(g: &Geometry) -> u32 { *g.mesh.as_ref().unwrap().cells[1].borrow() }
 fn mutate(g: &mut Geometry) { g.mesh.as_mut().unwrap().faces.push(2); }
 fn take(g: &mut Geometry) -> bool { g.mesh.take().is_some() }
 fn relay(g: &Geometry) -> usize { direct(g.mesh.as_ref().unwrap()) }
@@ -213,5 +225,5 @@ fn pattern(g: &Geometry) -> bool {
     if let Some(m) = &g.mesh { m.faces_start.borrow().is_empty() } else { true }
 }
 """)
-        for name in ("cache", "cache_mut", "mutate", "take", "relay", "handle", "leak", "export", "pattern"):
+        for name in ("cache", "cache_mut", "cached", "mutate", "take", "relay", "handle", "leak", "export", "pattern"):
             self.assertTrue(todos[name], name)
