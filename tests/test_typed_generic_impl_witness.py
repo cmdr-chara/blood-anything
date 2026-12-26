@@ -23,17 +23,22 @@ def installed():
 
 SOURCE = r'''
 pub struct Wrap<I> { it: I, extra: u32 }
-impl<I: Iterator> Iterator for Wrap<I> where I::Item: Ord {
+impl<I: Iterator> Iterator for Wrap<I> {
     type Item = I::Item;
     fn next(&mut self) -> Option<I::Item> { self.it.next() }
     fn size_hint(&self) -> (usize, Option<usize>) {
         let (lo, hi) = self.it.size_hint();
         (lo + self.extra as usize, hi.map(|x| x + self.extra as usize))
     }
-    // Deliberately observable override: it consumes only one item instead of
-    // folding the rest. This proves that witness dispatch selects the impl.
-    fn max(mut self) -> Option<I::Item> where Self: Sized { self.it.next() }
 }
+
+pub struct BadFoldWrap<I> { it: I }
+impl<I: Iterator> Iterator for BadFoldWrap<I> {
+    type Item = I::Item;
+    fn next(&mut self) -> Option<I::Item> { self.it.next() }
+    fn fold<B, F>(self, init: B, _f: F) -> B where F: FnMut(B, I::Item) -> B { init }
+}
+
 pub struct Stream { next: u32, stop: u32 }
 impl Iterator for Stream {
     type Item = u32;
@@ -49,8 +54,18 @@ pub fn use_it<I: Iterator<Item = u32>>(mut it: I) -> ((usize, Option<usize>), Op
     it.next();
     (hint, it.max())
 }
+pub fn count_use<I: Iterator<Item = u32>>(mut it: I) -> u64 {
+    it.next();
+    it.count() as u64
+}
 pub fn run() -> ((usize, Option<usize>), Option<u32>) {
     use_it(Wrap { it: Stream { next: 1, stop: 3 }, extra: 2 })
+}
+pub fn count_run() -> u64 {
+    count_use(Wrap { it: Stream { next: 1, stop: 3 }, extra: 2 })
+}
+pub fn bad_count_run() -> u64 {
+    count_use(BadFoldWrap { it: Stream { next: 1, stop: 3 } })
 }
 '''
 
@@ -59,13 +74,17 @@ fn main() {
     println!("{:?}", run());
     println!("{:?}", use_it(Wrap { it: Stream { next: 1, stop: 3 }, extra: 2 }));
     println!("{:?}", use_it(Wrap { it: Stream { next: 4, stop: 3 }, extra: 0 }));
+    println!("{:?}", count_run());
+    println!("{:?}", count_use(Wrap { it: Stream { next: 1, stop: 3 }, extra: 2 }));
 }
 '''
 
 EXPECTED_ORACLE = [
-    "((2, None), Some(2))",
-    "((2, None), Some(2))",
+    "((2, None), Some(3))",
+    "((2, None), Some(3))",
     "((0, None), None)",
+    "2",
+    "2",
 ]
 
 
@@ -96,23 +115,30 @@ class TypedGenericImplWitness(unittest.TestCase):
             for name in [
                 "<Wrap<I> as std::iter::Iterator>::next",
                 "<Wrap<I> as std::iter::Iterator>::size_hint",
-                "<Wrap<I> as std::iter::Iterator>::max",
                 "use_it",
+                "count_use",
                 "run",
+                "count_run",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
+
+            self.assertEqual(functions["bad_count_run"]["todo"], "concrete trait witness")
 
             blood = (port / "port.blood").read_text()
             self.assertIn("impl BaTrait_std_iter_Iterator<u32> for Wrap<Stream> {", blood)
             self.assertIn("Wrap_I__next<u32, Stream>(mut this)", blood)
             self.assertIn("Wrap_I__size_hint<u32, Stream>(this)", blood)
-            self.assertIn("Wrap_I__max<u32, Stream>(move this)", blood)
+            self.assertIn("fn max(move arg0: Wrap<Stream>) -> Option<u32>", blood)
+            self.assertIn("fn count(move arg0: Wrap<Stream>) -> u64", blood)
+            self.assertNotIn("impl BaTrait_std_iter_Iterator<u32> for BadFoldWrap<Stream>", blood)
             with (port / "port.blood").open("a") as output:
                 output.write(r'''
 test "generic implementor witness" {
-    assert run() == ((2, .None), .Some(2))
-    assert use_it<Wrap<Stream>>(move Wrap<Stream> { it: Stream { next: 1, stop: 3 }, extra: 2 }) == ((2, .None), .Some(2))
+    assert run() == ((2, .None), .Some(3))
+    assert use_it<Wrap<Stream>>(move Wrap<Stream> { it: Stream { next: 1, stop: 3 }, extra: 2 }) == ((2, .None), .Some(3))
     assert use_it<Wrap<Stream>>(move Wrap<Stream> { it: Stream { next: 4, stop: 3 }, extra: 0 }) == ((0, .None), .None)
+    assert count_run() == 2
+    assert count_use<Wrap<Stream>>(move Wrap<Stream> { it: Stream { next: 1, stop: 3 }, extra: 2 }) == 2
 }
 ''')
 

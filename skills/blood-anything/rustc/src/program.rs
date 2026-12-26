@@ -4701,6 +4701,29 @@ fn synthesized_iterator_try_fold<'tcx>(
     ))
 }
 
+fn instantiated_step_output<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    imp: DefId,
+    implementor_ty: Ty<'tcx>,
+    step: &Function<'tcx>,
+) -> Option<String> {
+    let substitutions = impl_type_substitutions(tcx, imp, implementor_ty);
+    if substitutions.is_empty() {
+        return Some(step.output.clone());
+    }
+    let mut replacements = Vec::new();
+    for (_, (name, actual)) in &substitutions {
+        replacements.push((name.clone(), program.types.blood(*actual).ok()?));
+    }
+    for (name, (_, owner_index, item)) in &step.projection_sources {
+        let (_, owner_ty) = substitutions.get(owner_index)?;
+        let implemented = implemented_type(tcx, *owner_ty, *item)?;
+        replacements.push((name.clone(), program.types.blood(implemented).ok()?));
+    }
+    Some(replace_type_tokens(&step.output, &replacements))
+}
+
 fn synthesized_iterator_reduction<'tcx>(
     tcx: TyCtxt<'tcx>,
     program: &Program<'tcx>,
@@ -4776,7 +4799,8 @@ fn synthesized_iterator_reduction<'tcx>(
         .iter()
         .position(|item| tcx.item_name(*item).as_str() == "Item")?;
     let item_ty = &arguments[item_index];
-    if step.output != format!("Option<{item_ty}>") {
+    let step_output = instantiated_step_output(tcx, program, imp, implementor_ty, step)?;
+    if step_output != format!("Option<{item_ty}>") {
         return None;
     }
     if terminal {
