@@ -9253,8 +9253,30 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
         !element.violation
     }
 
+    // Only a direct for-loop source qualifies. The loop lowering checks
+    // the iterator methods and audits the element's uses in the body.
+    fn array_loop(&mut self, iter: &'tcx Expr<'tcx>) -> bool {
+        let mut parents = self.tcx.hir_parent_iter(iter.hir_id).peekable();
+        let mut source = iter;
+        if let Some((_, hir::Node::Expr(adapter))) = parents.peek().copied()
+            && matches!(adapter.kind, E::MethodCall(_, recv, [_], _) if recv.hir_id == iter.hir_id)
+        {
+            parents.next();
+            source = adapter;
+        }
+        if let Some((_, hir::Node::Expr(head))) = parents.next()
+            && matches!(head.kind, E::Call(_, [arg]) if arg.hir_id == source.hir_id)
+            && let Some((_, hir::Node::Expr(branch))) = parents.next()
+            && matches!(branch.kind, E::Match(scrutinee, _, MatchSource::ForLoopDesugar) if scrutinee.hir_id == head.hir_id)
+        {
+            self.writes.push(source.hir_id);
+            return true;
+        }
+        false
+    }
+
     fn projection(&mut self, path: &'tcx Expr<'tcx>) -> bool {
-        let mut parents = self.tcx.hir_parent_iter(path.hir_id);
+        let mut parents = self.tcx.hir_parent_iter(path.hir_id).peekable();
         let Some((_, hir::Node::Expr(place))) = parents.next() else {
             return false;
         };
@@ -9317,6 +9339,17 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                 ("core", "get_mut" | "first_mut" | "last_mut") => self.element_writes(place),
                 _ => false,
             };
+        }
+        if let E::Field(..) = place.kind
+            && self.check.expr_ty_adjusted(path).peel_refs() == self.check.expr_ty(path).peel_refs()
+            && matches!(self.check.expr_ty(place).kind(), ty::Array(element, _) if element.is_primitive() && !wide_int(*element))
+            && let Some((_, hir::Node::Expr(iter))) = parents.peek().copied()
+            && let E::MethodCall(_, recv, [], _) = iter.kind
+            && recv.hir_id == place.hir_id
+            && let Some(method) = self.check.type_dependent_def_id(iter.hir_id)
+            && self.tcx.item_name(method).as_str() == "iter_mut"
+        {
+            return self.array_loop(iter);
         }
         if !matches!(place.kind, E::Field(..) | E::Unary(UnOp::Deref, _))
             || self.check.expr_ty_adjusted(path).peel_refs() != self.check.expr_ty(path).peel_refs()

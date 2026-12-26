@@ -2892,6 +2892,52 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
+        // A Blood mut iterator keeps the array borrowed, preventing an
+        // immediate clone of its enclosing payload. Index scalar fields
+        // directly so every store can commit before the next expression.
+        if let Some(store) = self.payload_stores.get(&source.hir_id).cloned() {
+            let (iter, limit) = match source.kind {
+                E::MethodCall(_, iter, [limit], _) if self.iterator_method(source, "take") => {
+                    (iter, Some(limit))
+                }
+                _ => (source, None),
+            };
+            let E::MethodCall(_, array, [], _) = iter.kind else {
+                return Err("payload iterator".into());
+            };
+            if !self
+                .check
+                .type_dependent_def_id(iter.hir_id)
+                .is_some_and(|method| self.inherent_slice_method(method, &["iter_mut"]))
+            {
+                return Err("payload iterator".into());
+            }
+            let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = field.pat.kind else {
+                return Err("payload iteration binding".into());
+            };
+            let mut scan = PayloadUses::new(self, key);
+            scan.visit_expr(some.body);
+            if scan.violation {
+                return Err("unsafe payload iteration alias".into());
+            }
+            for site in scan.writes {
+                self.payload_stores.insert(site, store.clone());
+            }
+            let array = self
+                .exclusive_place(array, &mut setup)?
+                .ok_or("payload array")?;
+            let len = self.unique_local(format!("baLength{}", head.hir_id.local_id.as_u32()));
+            setup.push(format!("let {len}: u64 = {array}.len()"));
+            if let Some(limit) = limit {
+                let count = self.unique_local(format!("baLimit{}", head.hir_id.local_id.as_u32()));
+                setup.push(format!("let {count}: u64 = {}", self.expr(limit)?));
+                setup.push(format!("if {count} < {len} {{ {len} = {count} }}"));
+            }
+            self.bindings.insert(key, format!("{array}[{binder}]"));
+            let body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
+            setup.push(format!("for {binder} in 0..{len} {body}"));
+            return Ok(block(&setup));
+        }
         // A mutable subslice alias iterates as an indexed write-through
         // scan of its owner. Blood does not accept a ranged slice itself as
         // a mutable iteration place.
