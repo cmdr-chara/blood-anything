@@ -23,6 +23,27 @@ class NumericText(unittest.TestCase):
             for command in ("check", "test"):
                 subprocess.run(["blood", command], cwd=port, check=True)
 
+    def test_unwrap_split(self):
+        self.translate(r"""
+pub fn lengths(s: &str) -> usize {
+    let (first, rest) = s.split_once('é').unwrap();
+    let (head, last) = s.rsplit_once('é').expect("separator");
+    first.len() + 16 * rest.len() + 256 * head.len() + 4096 * last.len()
+}
+pub fn probe(x: u32) -> u64 {
+    lengths(match x % 4 { 0 => "é", 1 => "éé", 2 => "雪é𐀀éq", _ => "xyzé" }) as u64
+}
+pub fn stored(p: Option<(&str, &str)>) -> usize { p.unwrap().0.len() }
+pub fn impure(s: &str, mut count: u32) -> usize {
+    s.split_once(|ch| { count += 1; ch == 'x' }).unwrap().1.len()
+}
+""", """
+test "split and move both UTF-8 halves" {
+    assert lengths("é") == 0
+    assert lengths("雪é𐀀éq") == 3 + 16 * 7 + 256 * 9 + 4096
+}
+""", ["stored", "impure"])
+
     def test_shortest_exponent(self):
         self.translate(r"""
 pub fn sci(x: f64) -> String { format!("{x:e}") }

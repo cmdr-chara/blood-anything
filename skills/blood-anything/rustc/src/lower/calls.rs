@@ -7932,7 +7932,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if name == "unwrap_or"
             && self.is_option_method(id)
             && let [fallback] = args
-            && self.is_text_strip(receiver)
+            && self.is_text_call(receiver, &["strip_prefix", "strip_suffix"])
         {
             let stripped = self.expr(receiver)?;
             let mut default = self.expr(fallback)?;
@@ -8198,6 +8198,17 @@ impl<'tcx> Lower<'_, 'tcx> {
                     .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::Option))
             })
             && matches!(args[0].kind, E::Lit(_));
+        // Both split helpers return a fresh Option with two owned strings.
+        // Only move out of this temporary, never a reusable borrowed tuple.
+        if option
+            && (literal_expect || self.is_option_unwrap(id))
+            && self.is_text_call(receiver, &["split_once", "rsplit_once"])
+        {
+            let recv = self.expr(receiver)?;
+            return Ok(format!(
+                "(match move {recv} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
+            ));
+        }
         if option && literal_expect {
             let recv = self.expr(receiver)?;
             return self.unwrap_option_call(self.check.expr_ty(e), &recv, false);
