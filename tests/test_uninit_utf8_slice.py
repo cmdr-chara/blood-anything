@@ -2,6 +2,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -178,19 +179,24 @@ fn main() {
 NEGATIVE = r'''
 test "uninitialized input traps" {
     let text = slice_tail([Option<u8>.Some(104u8), Option<u8>.None], 0u64)
+    assert text == "h"
 }
 test "invalid utf8 traps" {
     let text = slice_tail([Option<u8>.Some(255u8)], 0u64)
+    assert text == ""
 }
 test "unchecked range bounds trap" {
     let text = slice_tail([Option<u8>.Some(104u8)], 2u64)
+    assert text == "h"
 }
 '''
 
 
-def run_blood(port, root):
+def run_blood(port, root, extra_env=None):
     env = os.environ.copy()
     env["BLOOD_NO_VERDICT_CACHE"] = "1"
+    if extra_env:
+        env.update(extra_env)
     check = subprocess.run(
         ["blood", "check", "--json", "--all-errors", "--db", root / "check-db"],
         cwd=port, env=env, capture_output=True, text=True, timeout=600,
@@ -244,7 +250,8 @@ class UninitUtf8Slice(unittest.TestCase):
                 ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"],
                 cwd=root, check=True, capture_output=True, text=True, timeout=300,
             ).stdout
-            (port / "utf8_test.blood").write_text("namespace baport\n" + oracle)
+            blood = (port / "port.blood").read_text()
+            (port / "port.blood").write_text(blood + oracle)
 
             env, check, report = run_blood(port, root)
             self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
@@ -258,7 +265,7 @@ class UninitUtf8Slice(unittest.TestCase):
 
             negative = root / "negative-port"
             shutil.copytree(port, negative)
-            with open(negative / "utf8_test.blood", "a") as file:
+            with open(negative / "port.blood", "a") as file:
                 file.write(NEGATIVE)
             negative_db = root / "negative-db"
             result = subprocess.run(
@@ -322,6 +329,7 @@ impl Buffer {{
 {''.join(implementations)}
 '''
 
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
 class BufferCastProofLimits(unittest.TestCase):
     def translate(self, source):
         tmp = tempfile.TemporaryDirectory()
@@ -377,7 +385,281 @@ impl<T: Copy> Integer for Wrap<T> {}
         self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
         self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
 
+    def test_wide_signed_unsigned_witnesses_stay_unemitted(self):
+        functions, blood = self.translate(buffer_fixture(impls=[
+            ("u128", "u128", "[std::mem::MaybeUninit<u8>; 39]"),
+            ("i128", "i128", "[std::mem::MaybeUninit<u8>; 39]"),
+        ]))
+        self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+        self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 39]> for (u64, u64)", blood)
+
+    def test_duplicate_constant_values_must_match(self):
+        def limits(equal):
+            duplicate = 20 if equal else 21
+            return buffer_fixture(
+                impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
+                extra=f"""pub trait Limited {{ const LIMIT: usize; }}
+impl Limited for u64 {{ const LIMIT: usize = 20; }}
+impl Limited for usize {{ const LIMIT: usize = {duplicate}; }}
+pub fn limited<T: Limited>(value: T) -> usize {{
+    let _ = value;
+    T::LIMIT
+}}
+""",
+            )
+
+        _, blood = self.translate(limits(True))
+        self.assertIn("impl BaTrait_Limited for u64", blood)
+        _, blood = self.translate(limits(False))
+        self.assertNotIn("impl BaTrait_Limited for u64", blood)
+
+    def test_width_preserving_forwarder_allows_canonical_witness(self):
+        forwarding = """impl private::Sealed for usize {
+    type Buffer = <u64 as private::Sealed>::Buffer;
+    fn write(self, buf: &mut Self::Buffer) -> &str { (self as u64).write(buf) }
+}
+impl Integer for usize {}
+"""
+        functions, blood = self.translate(buffer_fixture(
+            impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
+            extra=forwarding,
+        ))
+        self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+        self.assertIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
+
+    def test_noncanonical_or_effectful_forwarders_stay_unemitted(self):
+        wrong_target = """impl private::Sealed for u32 {
+    type Buffer = [std::mem::MaybeUninit<u8>; 20];
+    fn write(self, _buf: &mut Self::Buffer) -> &str { "" }
+}
+impl Integer for u32 {}
+impl private::Sealed for usize {
+    type Buffer = [std::mem::MaybeUninit<u8>; 20];
+    fn write(self, buf: &mut Self::Buffer) -> &str { (self as u32).write(buf) }
+}
+impl Integer for usize {}
+"""
+        _, blood = self.translate(buffer_fixture(
+            impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
+            extra=wrong_target,
+        ))
+        self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
+
+        effectful = """impl private::Sealed for usize {
+    type Buffer = <u64 as private::Sealed>::Buffer;
+    fn write(self, buf: &mut Self::Buffer) -> &str {
+        let _effect = 0;
+        (self as u64).write(buf)
+    }
+}
+impl Integer for usize {}
+"""
+        _, blood = self.translate(buffer_fixture(
+            impls=[("u64", "u64", "[std::mem::MaybeUninit<u8>; 20]")],
+            extra=effectful,
+        ))
+        self.assertNotIn("impl BaTrait_private_Sealed<[Option<u8>; 20]> for u64", blood)
+
     def test_reused_raw_pointer_stays_blocked(self):
         functions, _ = self.translate(buffer_fixture(reuse=True))
         self.assertIsNotNone(functions["Buffer_reuse"]["todo"], functions["Buffer_reuse"])
 
+
+PINNED_POSITIVE = r'''
+test "pinned initialized conversion" {
+    assert slice_buffer_to_str([Option<u8>.Some(120u8), Option<u8>.Some(104u8), Option<u8>.Some(101u8), Option<u8>.Some(108u8), Option<u8>.Some(108u8), Option<u8>.Some(111u8)], 2u64) == "ello"
+    assert slice_buffer_to_str([Option<u8>.Some(104u8), Option<u8>.Some(195u8), Option<u8>.Some(169u8)], 0u64) == "h\u{e9}"
+    assert slice_buffer_to_str([Option<u8>.Some(97u8)], 1u64) == ""
+}
+'''
+
+def pinned_unsigned_positive():
+    def case(function, suffix, value, width):
+        name = f"b_{function}_{value}"
+        expected = str(value)
+        offset = width - len(expected)
+        initial = ", ".join(["Option<u8>.Some(88u8)"] * width)
+        lines = [
+            f"    let {name} = [{initial}]",
+            f"    assert {function}({value}{suffix}, mut {name}) == \"{expected}\"",
+        ]
+        for index in range(width):
+            byte = 88 if index < offset else ord(expected[index - offset])
+            lines.append(f"    assert {name}[{index}] == Option<u8>.Some({byte}u8)")
+        return lines
+
+    def encoded_lines(variable, call, width, offset):
+        initial = ", ".join(["Option<u8>.Some(88u8)"] * width)
+        digits = "0000000123456789"
+        lines = [
+            f"    let {variable} = [{initial}]",
+            f"    {call}(mut {variable}, 123456789u64)",
+        ]
+        for index in range(width):
+            byte = 88 if index < offset else ord(digits[index - offset])
+            lines.append(f"    assert {variable}[{index}] == Option<u8>.Some({byte}u8)")
+        return lines
+
+    lines = [
+        "struct Off2 {}",
+        "impl BaConst_usize for Off2 { fn value() -> u64 { 2 } }",
+        'test "pinned unsigned writes preserve bytes and offsets" {',
+    ]
+    for function, suffix, value, width in [
+        ("u8_write", "u8", 7, 3),
+        ("u8_write", "u8", 255, 3),
+        ("u16_write", "u16", 42, 5),
+        ("u16_write", "u16", 65535, 5),
+        ("u32_write", "u32", 100000, 10),
+        ("u64_write", "u64", 18446744073709551615, 20),
+        ("usize_write", "u64", 123456789, 20),
+    ]:
+        lines.extend(case(function, suffix, value, width))
+    lines.extend(encoded_lines("enc_generic", "enc_16lsd<Off2>", 18, 2))
+    lines.extend(encoded_lines("enc_specialized", "enc_16lsd__7", 23, 7))
+
+    width = 39
+    value = "123456789"
+    offset = width - len(value)
+    initial = ", ".join(["Option<u8>.Some(88u8)"] * width)
+    lines.append(f"    let b_u128 = [{initial}]")
+    lines.append(f"    assert u128_write(({value}u64, 0u64), mut b_u128) == \"{value}\"")
+    for index in range(width):
+        byte = 88 if index < offset else ord(value[index - offset])
+        lines.append(f"    assert b_u128[{index}] == Option<u8>.Some({byte}u8)")
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+def pinned_buffer_format_positive():
+    def byte(value):
+        return f"Option<u8>.Some({value}u8)"
+
+    def format_case(variable, assoc_width, blood_ty, suffix, value):
+        text = str(value)
+        offset = assoc_width - len(text)
+        lines = [
+            f"    let {variable} = Buffer {{ bytes: [Option<u8>.Some(88u8); 40] }}",
+            f"    assert Buffer_format<[Option<u8>; {assoc_width}], {blood_ty}>(mut {variable}, {value}{suffix}) == \"{text}\"",
+        ]
+        for index in range(40):
+            expected = 88
+            if index < assoc_width and index >= offset:
+                expected = ord(text[index - offset])
+            lines.append(f"    assert {variable}.bytes[{index}] == {byte(expected)}")
+        return lines
+
+    lines = ['test "pinned buffer format writes through byte views" {']
+    lines.extend(format_case("fmt8", 3, "u8", "u8", 255))
+    lines.append('    assert Buffer_format<[Option<u8>; 3], u8>(mut fmt8, 7u8) == "7"')
+    lines.append(f"    assert fmt8.bytes[0] == {byte(ord('2'))}")
+    lines.append(f"    assert fmt8.bytes[1] == {byte(ord('5'))}")
+    lines.append(f"    assert fmt8.bytes[2] == {byte(ord('7'))}")
+    lines.extend(format_case("fmt16", 5, "u16", "u16", 65535))
+    lines.extend(format_case("fmt32", 10, "u32", "u32", 4294967295))
+    lines.extend(format_case("fmt64", 20, "u64", "u64", 18446744073709551615))
+    lines.append("}")
+    return "\n".join(lines) + "\n"
+
+
+PINNED_NEGATIVE = r'''
+test "pinned uninitialized traps" {
+    let text = slice_buffer_to_str([Option<u8>.Some(104u8), Option<u8>.None], 0u64)
+    assert text == "h"
+}
+test "pinned invalid utf8 traps" {
+    let text = slice_buffer_to_str([Option<u8>.Some(255u8)], 0u64)
+    assert text == ""
+}
+test "pinned range bounds trap" {
+    let text = slice_buffer_to_str([Option<u8>.Some(104u8)], 2u64)
+    assert text == "h"
+}
+'''
+
+
+def pinned_rust_format_oracle(checkout, root):
+    oracle = root / "rust-oracle"
+    (oracle / "src").mkdir(parents=True)
+    (oracle / "Cargo.toml").write_text(f'''[package]
+name = "itoa-format-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+itoa = {{ path = "{checkout}" }}
+''')
+    (oracle / "src/main.rs").write_text(r'''fn main() {
+    let mut buffer = itoa::Buffer::new();
+    println!("u8={}", buffer.format(255u8));
+    println!("u16={}", buffer.format(65535u16));
+    println!("u32={}", buffer.format(4294967295u32));
+    println!("u64={}", buffer.format(18446744073709551615u64));
+    println!("usize={}", buffer.format(123456789usize));
+    println!("u128={}", buffer.format(123456789u128));
+}
+''')
+    output = subprocess.run(
+        ["rustup", "run", TOOLCHAIN, "cargo", "run", "--quiet"],
+        cwd=oracle, check=True, capture_output=True, text=True, timeout=300,
+    ).stdout.splitlines()
+    return dict(line.split("=", 1) for line in output)
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class PinnedItoaSliceBuffer(unittest.TestCase):
+    def test_pinned_slice_buffer_to_str(self):
+        checkout = Path(os.environ.get("ITOA_CHECKOUT", "/home/ubuntu/repos/clones/itoa"))
+        if not (checkout / "Cargo.toml").exists():
+            self.skipTest("pinned itoa checkout unavailable")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            port = root / "port"
+            subprocess.run(
+                [*CLI, checkout / "Cargo.toml", port],
+                check=True, capture_output=True, text=True, timeout=600,
+            )
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(functions["slice_buffer_to_str"]["todo"], functions["slice_buffer_to_str"])
+            self.assertIsNone(functions["Buffer_format"]["todo"], functions["Buffer_format"])
+            for name in ["u8_write", "u16_write", "u32_write", "u64_write", "u128_write", "usize_write"]:
+                self.assertIsNone(functions[name]["todo"], functions[name])
+            oracle = pinned_rust_format_oracle(checkout, root)
+            self.assertEqual(oracle, {
+                "u8": "255",
+                "u16": "65535",
+                "u32": "4294967295",
+                "u64": "18446744073709551615",
+                "usize": "123456789",
+                "u128": "123456789",
+            })
+            with open(port / "port.blood", "a") as file:
+                file.write(PINNED_POSITIVE)
+                file.write(pinned_unsigned_positive())
+                file.write(pinned_buffer_format_positive())
+            env, check, check_report = run_blood(port, root)
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(check_report.get("diagnostics"), [], check_report)
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", str(root / "test-db")],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            output = result.stdout + result.stderr
+            self.assertIn("executed=3 passed=3 failed=0 skipped=0 refused=0", output, output[-2500:])
+
+            negative = root / "negative-port"
+            shutil.copytree(port, negative)
+            with open(negative / "port.blood", "a") as file:
+                file.write(PINNED_NEGATIVE)
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", str(root / "negative-db")],
+                cwd=negative, env=env, capture_output=True, text=True, timeout=600,
+            )
+            output = result.stdout + result.stderr
+            self.assertIn("executed=6 passed=3 failed=3 skipped=0 refused=0", output, output[-2500:])
+            self.assertIn("assertion_failed", output)
+            self.assertIn("bounds_check", output)
+
+
+if __name__ == "__main__":
+    unittest.main()
