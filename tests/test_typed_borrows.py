@@ -998,6 +998,12 @@ fn mutq<'a>(w: &'a mut W) -> QM<'a> { QM { w } }
 fn cellq<'a>(w: &'a Cell<u32>) -> QC<'a> { QC { w } }
 fn copyq<'a>(w: &'a W) -> CopyQ<'a> { CopyQ { w } }
 pub fn run_q(n: i32) -> i32 { let w = W { x: vec![n, 2] }; useq(idq(makeq(&w))) ^ useqr(&makeq(&w)) ^ localq(&w) }
+pub fn read_copy(n: i32) -> i32 {
+    let w = W { x: vec![n, 2] };
+    let q = copyq(&w);
+    let other = q;
+    if other.w.x[1] == 2 { q.w.x[0] } else { 0 }
+}
 ''')
         report, items = self.translate(
             source,
@@ -1007,14 +1013,14 @@ pub fn run_q(n: i32) -> i32 { let w = W { x: vec![n, 2] }; useq(idq(makeq(&w))) 
             "--count",
             "4",
         )
-        self.assertEqual(report["verified_samples"], 4)
-        self.assertEqual(report["verified_symbols"], ["run_q"])
-        for name in ["makeq", "idq", "useq", "useqr", "localq"]:
+        self.assertEqual(report["verified_samples"], 8)
+        self.assertEqual(report["verified_symbols"], ["run_q", "read_copy"])
+        for name in ["makeq", "idq", "useq", "useqr", "localq", "copyq", "read_copy"]:
             self.assertIsNone(items[name]["todo"])
         self.assertEqual(items["mutq"]["todo"], "loan wrapper return")
         self.assertEqual(items["cellq"]["todo"], "unsupported item QC")
-        self.assertEqual(items["copyq"]["todo"], "unsupported item CopyQ")
         blood = (self.root / "port/port.blood").read_text()
         blood += (self.root / "port/module.blood").read_text()
         self.assertIn("pub struct Q { w: W }", blood)
+        self.assertIn("pub struct CopyQView { w: W }", blood)
         self.assertIn("w: (w).clone()", blood)
