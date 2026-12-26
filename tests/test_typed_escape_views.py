@@ -99,6 +99,55 @@ pub fn mutable(name: Option<&mut str>) -> &mut str { name.unwrap() }
 """)
         self.assertEqual(report["blocked"], 2)
 
+    def test_find_map_text(self):
+        self.differential(r"""
+struct Entry { key: String, value: String }
+impl Entry {
+    fn lookup(&self, key: &str) -> Option<&str> {
+        (self.key == key).then_some(self.value.as_str())
+    }
+}
+fn first<'a>(entries: &'a [Entry], key: &str) -> Option<&'a str> {
+    entries.iter().find_map(|entry| entry.lookup(key))
+}
+fn trimmed(entries: &[Entry]) -> Option<&str> {
+    entries.iter().find_map(|entry| {
+        let text = entry.value.trim();
+        (!text.is_empty()).then_some(text)
+    })
+}
+pub fn probe(x: u32) -> u32 {
+    let entries = vec![
+        Entry { key: String::from("a"), value: String::from(" ") },
+        Entry { key: String::from("b"), value: String::from(" é ") },
+        Entry { key: String::from("b"), value: String::from("late") },
+    ];
+    let key = match x % 3 { 0 => "a", 1 => "b", _ => "c" };
+    let name = first(&entries, key).unwrap_or("missing");
+    let mut calls = 0u32;
+    let part = entries.iter().find_map(|entry| {
+        calls += 1;
+        entry.lookup(key)
+    });
+    name.len() as u32 + calls * 100 + part.unwrap_or("").len() as u32 * 1000
+        + if trimmed(&entries) == Some("é") { 50000 } else { 0 }
+}
+""")
+
+    def test_find_map_unproven_views(self):
+        report = self.translate(r"""
+pub fn pieces(rows: &[Vec<u8>]) -> Option<&[u8]> {
+    rows.iter().find_map(|row| Some(row.as_slice()))
+}
+pub fn cells(values: &[std::cell::Cell<u32>]) -> Option<&std::cell::Cell<u32>> {
+    values.iter().find_map(|item| Some(item))
+}
+pub fn unordered(values: &std::collections::HashSet<String>) -> Option<&str> {
+    values.iter().find_map(|item| Some(item.as_str()))
+}
+""")
+        self.assertEqual(report["blocked"], 3)
+
     def test_checked_slice_ranges(self):
         self.differential(r"""
 pub fn tail<T: Copy>(s: &[T], at: usize) -> Option<&[T]> { s.get(at..) }
