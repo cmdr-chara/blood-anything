@@ -18,6 +18,45 @@ impl<'tcx> Types<'tcx> {
         let E::Field(guard, field) = tail.kind else {
             return None;
         };
+        let tcx = self.tcx;
+        let check = tcx.typeck_body(body.id());
+        let (receiver, payload) = self.rc_borrow(body, binding, guard, "borrow")?;
+        let state = payload.ty_adt_def()?;
+        let env = ty::TypingEnv::post_analysis(tcx, binding.owner.def_id);
+        let value = check.expr_ty(tail);
+        if check.expr_ty_adjusted(guard) != payload
+            || !state.is_struct()
+            || state.has_dtor(tcx)
+            || !tcx.type_is_copy_modulo_regions(env, value)
+            || value.walk().any(|arg| arg.as_region().is_some())
+            || !self.view_field(value, env)
+            || !check.expr_adjustments(tail).is_empty()
+        {
+            return None;
+        }
+        let id = state.did();
+        let snapshot = if self.names.contains_key(&id) && self.view_field(payload, env) {
+            self.signature_type(payload).ok()?
+        } else {
+            if self.views.get(&id)?.fields.get(&field.name) != Some(&None) {
+                return None;
+            }
+            self.view_type(id, payload).ok()?
+        };
+        Some(SnapshotRead {
+            receiver,
+            field: tail.hir_id,
+            input: format!("Option<{snapshot}>"),
+        })
+    }
+
+    pub(super) fn rc_borrow(
+        &self,
+        body: &'tcx hir::Body<'tcx>,
+        binding: hir::HirId,
+        guard: &'tcx hir::Expr<'tcx>,
+        method: &str,
+    ) -> Option<(&'tcx hir::Expr<'tcx>, ty::Ty<'tcx>)> {
         let E::MethodCall(_, handle, [], _) = guard.kind else {
             return None;
         };
@@ -59,7 +98,7 @@ impl<'tcx> Types<'tcx> {
         let implementation = tcx.impl_of_assoc(borrow)?;
         if !tcx.is_diagnostic_item(sym::RefCell, cell.did())
             || tcx.trait_of_assoc(borrow).is_some()
-            || tcx.item_name(borrow).as_str() != "borrow"
+            || tcx.item_name(borrow).as_str() != method
             || tcx
                 .type_of(implementation)
                 .instantiate_identity()
@@ -70,33 +109,6 @@ impl<'tcx> Types<'tcx> {
         {
             return None;
         }
-        let payload = args.type_at(0);
-        let state = payload.ty_adt_def()?;
-        let env = ty::TypingEnv::post_analysis(tcx, binding.owner.def_id);
-        let value = check.expr_ty(tail);
-        if check.expr_ty_adjusted(guard) != payload
-            || !state.is_struct()
-            || state.has_dtor(tcx)
-            || !tcx.type_is_copy_modulo_regions(env, value)
-            || value.walk().any(|arg| arg.as_region().is_some())
-            || !self.view_field(value, env)
-            || !check.expr_adjustments(tail).is_empty()
-        {
-            return None;
-        }
-        let id = state.did();
-        let snapshot = if self.names.contains_key(&id) && self.view_field(payload, env) {
-            self.signature_type(payload).ok()?
-        } else {
-            if self.views.get(&id)?.fields.get(&field.name) != Some(&None) {
-                return None;
-            }
-            self.view_type(id, payload).ok()?
-        };
-        Some(SnapshotRead {
-            receiver,
-            field: tail.hir_id,
-            input: format!("Option<{snapshot}>"),
-        })
+        Some((receiver, args.type_at(0)))
     }
 }

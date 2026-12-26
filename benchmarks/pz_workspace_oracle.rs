@@ -37,7 +37,7 @@ fn identity() -> String {
     test + "}\n"
 }
 
-fn table_sizes() -> String {
+fn table_sizes(error_wrapper: &str) -> String {
     let table = TableRef::new();
     let alias = table.clone();
     let mut tests = String::from("namespace ba_pz_kahlua\n");
@@ -69,7 +69,7 @@ fn table_sizes() -> String {
                     writeln!(
                         tests,
                         "    assert (try {{ table__TableRef_{method}(view)?; false }} \
-                         catch {{ TableAccessError.Borrowed => true, _ => false }})"
+                         catch {{ {error_wrapper} {{ value: .Borrowed }} => true, _ => false }})"
                     )
                     .unwrap();
                 }
@@ -197,7 +197,16 @@ fn main() -> std::io::Result<()> {
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
     std::fs::write(output.join("identity_test.blood"), identity())?;
-    std::fs::write(output.join("table_sizes_test.blood"), table_sizes())?;
+    // The driver numbers failure wrappers in discovery order.
+    let types = std::fs::read_to_string(output.join("pz_kahlua/mod.blood"))?;
+    let wrapper = types
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("pub struct ")?
+                .strip_suffix(" { value: TableAccessError }")
+        })
+        .expect("TableAccessError failure wrapper");
+    std::fs::write(output.join("table_sizes_test.blood"), table_sizes(wrapper))?;
     std::fs::write(output.join("presets_test.blood"), presets())?;
     std::fs::write(output.join("wire_test.blood"), writers())?;
     std::fs::write(output.join("hud_test.blood"), camera())

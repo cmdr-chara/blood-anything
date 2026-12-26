@@ -3,6 +3,7 @@
 //! require the complete Rust representation.
 
 mod rc_cell;
+mod rc_collection;
 
 use super::{Code, Types, ident, type_param_name};
 use crate::LangItem;
@@ -688,6 +689,9 @@ impl<'tcx> Types<'tcx> {
         let ty::Ref(_, inner, _) = *ty.kind() else {
             return self.signature_type(ty);
         };
+        if self.rc_collection(body).is_some() {
+            return Ok("Option<u64>".into());
+        }
         if let Some(read) = self.rc_cell_read(body) {
             let original = self.tcx.typeck_body(body.id()).expr_ty(read.receiver);
             if self.tcx.erase_and_anonymize_regions(original)

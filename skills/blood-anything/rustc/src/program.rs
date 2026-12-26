@@ -3085,6 +3085,9 @@ impl<'tcx> Program<'tcx> {
             Err(REPEATED_BOUND.into())
         } else if self.functions[&key].display_fmt {
             lower.fmt_root(body.value)
+        } else if let Some(read) = self.types.rc_collection(body) {
+            let function = &self.functions[&key];
+            read.render(&function.params[0].0, function.error.as_deref())
         } else if self.functions[&key]
             .loan_projection
             .as_ref()
