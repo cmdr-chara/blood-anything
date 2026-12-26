@@ -1,7 +1,7 @@
 use super::*;
 
 #[derive(PartialEq)]
-enum Overflow {
+pub(super) enum Overflow {
     Trap,
     Wrap,
     Flag,
@@ -49,6 +49,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let dest = self.check.expr_ty(expr);
         match expr.kind {
             E::Block(..) | E::If(..) | E::Match(..) => self.expr(expr),
+            E::Index(..) => self.expr(expr),
             E::Unary(UnOp::Deref, arg) if self.check.expr_ty(arg).is_ref() => self.expr(arg),
             E::DropTemps(inner) | E::AddrOf(_, _, inner) | E::Use(inner, _) => {
                 self.wide_value(inner)
@@ -171,7 +172,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn wide_unsigned_divrem(
+    pub(super) fn wide_unsigned_divrem(
         &mut self,
         lhs: &'tcx Expr<'tcx>,
         rhs: &'tcx Expr<'tcx>,
@@ -226,7 +227,7 @@ while {index} < 128 {{
         ]))
     }
 
-    fn wide_arithmetic(
+    pub(super) fn wide_arithmetic(
         &mut self,
         lhs: &'tcx Expr<'tcx>,
         rhs: &'tcx Expr<'tcx>,

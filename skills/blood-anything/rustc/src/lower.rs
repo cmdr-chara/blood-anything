@@ -8461,6 +8461,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 E::Block(..)
                     | E::If(..)
                     | E::Match(..)
+                    | E::Index(..)
+                    | E::Path(..)
                     | E::Cast(..)
                     | E::Unary(UnOp::Deref, ..)
                     | E::DropTemps(..)
@@ -9123,6 +9125,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         self.wide_shift_ordered(x, current, count, &op[..2], true)?
                     } else if matches!(op, "&=" | "|=" | "^=") {
                         self.wide_bitwise_assign(x, y, &op[..1])?
+                    } else if matches!(op, "+=" | "-=" | "*=")
+                        && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
+                    {
+                        let overflow = if self.tcx.sess.overflow_checks() {
+                            wide::Overflow::Trap
+                        } else {
+                            wide::Overflow::Wrap
+                        };
+                        self.wide_arithmetic(x, y, &op[..1], overflow)?
+                    } else if matches!(op, "/=" | "%=")
+                        && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
+                    {
+                        self.wide_unsigned_divrem(x, y, &op[..1])?
                     } else {
                         return Err("compound 128-bit assignment".into());
                     };
