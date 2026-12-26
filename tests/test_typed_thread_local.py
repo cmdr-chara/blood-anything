@@ -98,6 +98,132 @@ class ThreadLocal(unittest.TestCase):
         result = subprocess.check_output(["blood", "test"], cwd=self.port, text=True)
         self.assertIn("passed=5 failed=0 skipped=0 refused=0", result)
 
+    def test_cell_service(self):
+        source = r'''
+use std::cell::Cell;
+thread_local! {
+    static CURRENT: Cell<i64> = const { Cell::new(-5) };
+    static OTHER: Cell<i64> = Cell::new(1);
+}
+pub fn read() -> i64 { CURRENT.with(|c| c.get()) }
+pub fn fetch() -> i64 { CURRENT.with(Cell::get) }
+pub fn other() -> i64 { OTHER.with(Cell::get) }
+pub fn write(x: i64) { CURRENT.with(|c| c.set(x)) }
+pub fn update(x: i64) -> i64 { let old = read(); write(x); old }
+pub fn effect(hits: &mut i64) { CURRENT.with(|c| c.set({ *hits += 1; *hits })) }
+pub fn replace() -> i64 { CURRENT.with(|c| c.replace(4)) }
+'''
+        report = self.translate(source)
+        blocked = {item["name"] for item in report["functions"] if item["todo"]}
+        self.assertEqual(blocked, {"effect", "replace"})
+        port = (self.port / "port.blood").read_text()
+        service = re.search(r"fn read\(.*?needs \{ (BaThreadCell\d+) \}", port)[1]
+        self.assertEqual(len(set(re.findall(r"pub service (BaThreadCell\d+)", port))), 2)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for x in [5, -56, 0, i64::MAX] {
+        println!("        assert update({x}) == ({})", update(x));
+        println!("        assert fetch() == ({})", fetch());
+        println!("        assert read() == ({})", read());
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        (self.port / "cell_test.blood").write_text(r'''
+namespace baport
+
+layer Slot: CellService {
+    let state: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(-5)
+    fn get() -> i64 { state.load(std.sync.Ordering.Acquire) }
+    fn set(value: i64) { state.store(value, std.sync.Ordering.Release) }
+}
+test "shared access" {
+    provide { Slot } {
+CHECKS
+    }
+}
+'''.replace("CellService", service).replace("CHECKS", checks))
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
+    def test_optional_callback_and_borrow_scope(self):
+        report = self.translate(r'''
+use std::cell::RefCell;
+type Hook = Option<Box<dyn Fn(&str)>>;
+thread_local! {
+    static HOOK: RefCell<Hook> = const { RefCell::new(None) };
+    static OTHER: RefCell<Hook> = RefCell::new(None);
+}
+#[allow(non_snake_case)]
+pub fn emit(baInstalled: &str) {
+    HOOK.with(|h| {
+        if let Some(f) = h.borrow().as_ref() { f(baInstalled); }
+    });
+}
+pub fn wrapper(n: i32) -> i32 { if n < 0 { emit("negative"); return 0; } n }
+pub fn other(msg: &str) {
+    OTHER.with(|h| if let Some(f) = h.borrow().as_ref() { f(msg) });
+}
+pub fn extra(msg: &str) {
+    HOOK.with(|h| if let Some(f) = h.borrow().as_ref() { f(msg); f(msg); });
+}
+pub fn different(msg: &str) {
+    HOOK.with(|h| if let Some(f) = h.borrow().as_ref() { f({ emit(msg); msg }) });
+}
+pub fn writer(msg: &str) {
+    HOOK.with(|h| if let Some(f) = h.borrow_mut().as_ref() { f(msg) });
+}
+pub fn fallback(msg: &str) {
+    HOOK.with(|h| if let Some(f) = h.borrow().as_ref() { f(msg) } else { emit(msg) });
+}
+''')
+        translated = {x["name"] for x in report["functions"] if not x["todo"]}
+        self.assertEqual(translated, {"emit", "wrapper", "other"})
+        port = (self.port / "port.blood").read_text()
+        service = re.search(r"fn emit\(.*?needs \{ (BaThreadCallback\d+) \}", port)[1]
+        self.assertEqual(len(set(re.findall(r"pub service (BaThreadCallback\d+)", port))), 2)
+        (self.port / "callback_test.blood").write_text(r'''
+namespace baport
+service Inspect { fn verify(); }
+layer Trace: CallbackService, Inspect {
+    let seen: std.sync.Atomic<u64> = std.sync.Atomic.new<u64>(0u64)
+    fn borrow() -> bool {
+        let n = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        assert n == 0 || n == 2
+        n == 2
+    }
+    fn invoke(message: str) {
+        assert seen.fetch_add(1u64, std.sync.Ordering.AcqRel) == 3
+        assert message == "negative"
+    }
+    fn release() {
+        let n = seen.fetch_add(1u64, std.sync.Ordering.AcqRel)
+        assert n == 1 || n == 4
+    }
+    fn verify() { assert seen.load(std.sync.Ordering.Acquire) == 5 }
+}
+test "optional hook" {
+    provide { Trace } {
+        assert wrapper(3) == 3
+        emit("ignored")
+        assert wrapper(-1) == 0
+        Inspect.verify()
+    }
+}
+'''.replace("CallbackService", service))
+        result = subprocess.check_output(
+            ["blood", "test", "--engine", "native", "--db", self.root / "native.db"],
+            cwd=self.port, text=True,
+        )
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
     def test_reject_mutation_observation_and_indirection(self):
         report = self.translate(r'''
 use std::cell::Cell;

@@ -53,6 +53,27 @@ pub fn probe(x: u32) -> u32 {
 }
 """)
 
+    def test_conditional_owned_string(self):
+        self.differential(r"""
+fn prefix(keep: bool, s: &str, end: usize, hits: &mut u32) -> Option<String> {
+    keep.then(|| {
+        *hits += 1;
+        s[..end].to_string()
+    })
+}
+pub fn probe(x: u32) -> u32 {
+    let keep = x % 2 == 0;
+    let mut hits = 0;
+    let end = if keep { 2 } else { 1 };
+    let text = prefix(keep, "éABC", end, &mut hits);
+    match text {
+        Some(t) if t == "é" => hits * 10 + 1,
+        None => hits,
+        _ => 99,
+    }
+}
+""")
+
     def test_conditional_aliases(self):
         report = self.translate(r"""
 use std::cell::Cell;

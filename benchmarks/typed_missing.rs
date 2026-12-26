@@ -767,6 +767,12 @@ fn print_roulette_wheel_tests() {
 
 pub fn rust() {
     print_roulette_wheel_tests();
+    println!("test \"lossy UTF-8 at byte chunk boundaries\" {{");
+    for text in ["", "A", "AAAAA", "AAAABAAAAB", "AAAAéAAAA", "界界", "AAAA😀A"] {
+        let expected = the_algorithms_rust::ciphers::baconian_decode(text);
+        println!("    assert baconian_decode({text:?}) == {expected:?}");
+    }
+    println!("}}");
     use the_algorithms_rust::data_structures::{FenwickTree, RangeMinimumQuery};
     use the_algorithms_rust::graph::DinicMaxFlow;
     use the_algorithms_rust::searching::kth_smallest;
@@ -4299,27 +4305,25 @@ pub fn rust_deque_sort_bodies() {
     // negatives and the unordered NaN-adjacent inputs; the equality is exact
     // because the comparison chains are pure arithmetic on copies.
     println!("test \"stdmethods find median interquartile\" {{");
-    for (case, numbers) in [
+    for numbers in [
         vec![1.0f64, 2.0, 3.0, 4.0, 5.0],
         vec![4.0f64, 1.0, 3.0, 2.0],
         vec![2.0f64, 2.0, 2.0, 2.0],
         vec![-1.5f64, 0.0, 1.5, 1e308, -1e308],
         vec![7.0f64],
-    ]
-    .into_iter()
-    .enumerate()
-    {
+    ] {
         let lit = format!(
             "[{}]",
             numbers.iter().map(|v| blood_f64(*v)).collect::<Vec<_>>().join(", ")
         );
-        if let Ok(golden) = std::panic::catch_unwind(|| iqr_original::find_median(&numbers).to_bits()) {
-            println!("    assert find_median({lit}).to_bits() == {golden}u64");
-        }
-        if let Ok(golden) = std::panic::catch_unwind(|| iqr_original::interquartile_range(&numbers).to_bits()) {
+        let golden = iqr_original::find_median(&numbers).to_bits();
+        println!("    assert find_median({lit}).to_bits() == {golden}u64");
+        // A singleton has empty lower and upper halves. The Rust IQR
+        // implementation panics on their medians and has no numeric result.
+        if numbers.len() > 1 {
+            let golden = iqr_original::interquartile_range(&numbers).to_bits();
             println!("    assert interquartile_range({lit}).to_bits() == {golden}u64");
         }
-        let _ = case;
     }
     println!("}}");
 

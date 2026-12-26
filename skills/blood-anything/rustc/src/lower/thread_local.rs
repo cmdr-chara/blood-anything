@@ -48,9 +48,8 @@ fn scalar(ty: Ty<'_>) -> bool {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
-    // Only accept the pinned std thread_local! eager expansion. The macro
-    // puts the user's const initializer in a separate const item. Lazy
-    // initializers instead contain a function with observable first access.
+    // Constant folding requires the eager expansion. For service calls the
+    // provider accesses the real key, including any lazy initialization.
     pub(super) fn thread_local_call(
         &mut self,
         method: DefId,
@@ -81,9 +80,58 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(mac) = expansion.macro_def_id else {
             return Err("unknown thread-local key".into());
         };
-        if !mac.is_local()
-            && tcx.def_path_str(mac) == "std::thread::local_impl::thread_local_inner"
-            && let E::Block(block, _) = body.kind
+        if mac.is_local() || tcx.def_path_str(mac) != "std::thread::local_impl::thread_local_inner"
+        {
+            return Err("unproven thread-local initializer".into());
+        }
+        if tcx.item_name(method).as_str() == "with"
+            && let [callback] = operands
+            && let Some(access) = self.cell_access(args.type_at(0), callback)
+        {
+            let service = format!("BaThreadCell{}", key.index.as_u32());
+            if self.unique_local(service.clone()) != service {
+                return Err("thread-local service name collision".into());
+            }
+            let (ty, input) = access;
+            let ty = self.ty(ty)?;
+            let call = match input {
+                Some(value) => format!("{service}.set({})", self.expr(value)?),
+                None => format!("{service}.get()"),
+            };
+            self.program.types.witness_declarations.borrow_mut()
+                .entry(service.clone())
+                .or_insert_with(|| format!(
+                    "pub service {service} {{\n    fn get() -> {ty};\n    fn set(value: {ty});\n}}"
+                ));
+            self.effects.needs.insert(service);
+            return Ok(Some(call));
+        }
+        if tcx.item_name(method).as_str() == "with"
+            && let [callback] = operands
+            && let Some(message) = self.optional_callback(args.type_at(0), callback)
+        {
+            // The provider owns the real LocalKey, including lazy initialization
+            // and the current thread's borrow count. Hold the read guard across
+            // the invocation, including any reentrant calls.
+            let service = format!("BaThreadCallback{}", key.index.as_u32());
+            let value = self.expr(message)?;
+            let installed = self.unique_local("baInstalled".into());
+            if self.unique_local(service.clone()) != service {
+                return Err("thread-local service name collision".into());
+            }
+            self.program.types.witness_declarations.borrow_mut()
+                .entry(service.clone())
+                .or_insert_with(|| format!(
+                    "pub service {service} {{\n    fn borrow() -> bool;\n    fn invoke(message: str);\n    fn release();\n}}"
+                ));
+            self.effects.needs.insert(service.clone());
+            return Ok(Some(block(&[
+                format!("let {installed} = {service}.borrow()"),
+                format!("defer {service}.release()"),
+                format!("if {installed} {{ {service}.invoke({value}) }}"),
+            ])));
+        }
+        if let E::Block(block, _) = body.kind
             && let [stmt] = block.stmts
             && let StmtKind::Item(item) = stmt.kind
             && let init = item.owner_id.to_def_id()
@@ -99,6 +147,172 @@ impl<'tcx> Lower<'_, 'tcx> {
             .map(Some);
         }
         Err("unproven thread-local initializer".into())
+    }
+
+    // LocalKey::with enters the key before evaluating its callback. Moving
+    // the argument outside that boundary is safe only for a plain Copy read.
+    fn cell_access(
+        &self,
+        cell: Ty<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Option<(Ty<'tcx>, Option<&'tcx Expr<'tcx>>)> {
+        let tcx = self.tcx;
+        let ty::Adt(def, args) = *cell.kind() else {
+            return None;
+        };
+        if !tcx.is_diagnostic_item(sym::Cell, def.did()) {
+            return None;
+        }
+        let inner = args.type_at(0);
+        if !scalar(inner) && !inner.is_floating_point() {
+            return None;
+        }
+        let (method, operands) = match callback.kind {
+            E::Closure(closure) => {
+                let body = tcx.hir_body(closure.body);
+                let [param] = body.params else { return None };
+                let PatKind::Binding(hir::BindingMode::NONE, handle, _, None) = param.pat.kind
+                else {
+                    return None;
+                };
+                let E::MethodCall(_, receiver, operands, _) = body.value.kind else {
+                    return None;
+                };
+                let E::Path(ref path) = receiver.kind else {
+                    return None;
+                };
+                if self.check.qpath_res(path, receiver.hir_id) != Res::Local(handle) {
+                    return None;
+                }
+                (
+                    self.check.type_dependent_def_id(body.value.hir_id)?,
+                    operands,
+                )
+            }
+            E::Path(_) => {
+                let ty::FnDef(id, _) = *self.check.expr_ty(callback).kind() else {
+                    return None;
+                };
+                (id, &[][..])
+            }
+            _ => return None,
+        };
+        let owner = tcx.impl_of_assoc(method)?;
+        if tcx.trait_of_assoc(method).is_some()
+            || tcx.type_of(owner).skip_binder().ty_adt_def()? != def
+        {
+            return None;
+        }
+        match (tcx.item_name(method).as_str(), operands) {
+            ("get", []) => Some((inner, None)),
+            ("set", [value])
+                if self.check.expr_ty(value) == inner
+                    && matches!(value.kind, E::Path(ref path)
+                    if matches!(self.check.qpath_res(path, value.hir_id), Res::Local(_))) =>
+            {
+                Some((inner, Some(value)))
+            }
+            _ => None,
+        }
+    }
+
+    // LocalKey<RefCell<Option<Box<dyn Fn(&str)>>>>. The closure may only
+    // borrow that cell, inspect Some and invoke its payload on a local &str.
+    fn optional_callback(
+        &self,
+        cell: Ty<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Option<&'tcx Expr<'tcx>> {
+        fn single<'a>(expr: &'a Expr<'a>) -> Option<&'a Expr<'a>> {
+            let E::Block(block, None) = expr.kind else {
+                return Some(expr);
+            };
+            match (block.stmts, block.expr) {
+                ([], Some(value)) => Some(value),
+                ([stmt], None) => match stmt.kind {
+                    StmtKind::Semi(value) | StmtKind::Expr(value) => Some(value),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        let tcx = self.tcx;
+        let ty::Adt(def, params) = *cell.kind() else {
+            return None;
+        };
+        if !tcx.is_diagnostic_item(sym::RefCell, def.did()) {
+            return None;
+        }
+        let ty::Adt(option, args) = *params.type_at(0).kind() else {
+            return None;
+        };
+        if !tcx.is_lang_item(option.did(), crate::LangItem::Option) {
+            return None;
+        }
+        let boxed = args.type_at(0);
+        if !boxed.is_box()
+            || crate::types::dynamic(boxed.boxed_ty()?)? != tcx.lang_items().fn_trait()?
+        {
+            return None;
+        }
+        let E::Closure(closure) = callback.kind else {
+            return None;
+        };
+        let body = tcx.hir_body(closure.body);
+        let [param] = body.params else { return None };
+        let PatKind::Binding(hir::BindingMode::NONE, handle, _, None) = param.pat.kind else {
+            return None;
+        };
+        let E::If(cond, yes, None) = single(body.value)?.kind else {
+            return None;
+        };
+        let E::Let(binding) = cond.kind else {
+            return None;
+        };
+        let PatKind::TupleStruct(ref path, [inner], _) = binding.pat.kind else {
+            return None;
+        };
+        let Res::Def(DefKind::Ctor(..), ctor) = self.check.qpath_res(path, binding.pat.hir_id)
+        else {
+            return None;
+        };
+        if !tcx.is_lang_item(tcx.parent(ctor), crate::LangItem::OptionSome) {
+            return None;
+        }
+        let PatKind::Binding(hir::BindingMode::NONE, f, _, None) = inner.kind else {
+            return None;
+        };
+        let E::MethodCall(_, guard, [], _) = binding.init.kind else {
+            return None;
+        };
+        let E::MethodCall(_, base, [], _) = guard.kind else {
+            return None;
+        };
+        for (expr, owner, name) in [(binding.init, option, "as_ref"), (guard, def, "borrow")] {
+            let method = self.check.type_dependent_def_id(expr.hir_id)?;
+            let imp = tcx.impl_of_assoc(method)?;
+            if tcx.trait_of_assoc(method).is_some()
+                || tcx.item_name(method).as_str() != name
+                || tcx.type_of(imp).skip_binder().ty_adt_def()? != owner
+            {
+                return None;
+            }
+        }
+        let call = single(yes)?;
+        let E::Call(fun, [message]) = call.kind else {
+            return None;
+        };
+        let local = |expr: &Expr<'tcx>| match expr.kind {
+            E::Path(ref path) => self.check.qpath_res(path, expr.hir_id),
+            _ => Res::Err,
+        };
+        (local(base) == Res::Local(handle)
+            && local(fun) == Res::Local(f)
+            && matches!(local(message), Res::Local(_))
+            && crate::types::shared_str(self.check.expr_ty(message))
+            && self.check.expr_ty(call).is_unit()
+            && self.check.expr_ty_adjusted(message) == self.check.expr_ty(message))
+        .then_some(message)
     }
 
     // Permit only value computations. Even for immutable data the address
