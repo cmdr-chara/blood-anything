@@ -60,6 +60,21 @@ fn conflict(writer: bool) -> bool {
     *reader
 }
 
+fn invert_signed(x: i32) -> i32 {
+    let a = Rc::new(RefCell::new(x));
+    !*a.borrow()
+}
+
+fn invert_unsigned(x: u32) -> u32 {
+    let a = Rc::new(RefCell::new(x));
+    !*a.borrow()
+}
+
+fn logical_not(x: bool) -> bool {
+    let a = Rc::new(RefCell::new(x));
+    !*a.borrow()
+}
+
 fn retired(n: u32) -> bool {
     let a = Rc::new(RefCell::new(n));
     let w = Rc::downgrade(&a);
@@ -159,6 +174,7 @@ fn main() {
     println!("assert conflict(false) == {}", conflict(false));
     assert!(std::panic::catch_unwind(|| conflict(true)).is_err());
     for keep in [true, false] {
+        println!("assert logical_not({keep}) == {}", logical_not(keep));
         println!("assert counts({keep}) == {}u64", counts(keep));
         for i in 0..64u32 {
             println!("assert access({keep}, {i}) == {}i32", access(keep, i as i32));
@@ -168,6 +184,8 @@ fn main() {
         }
     }
     for n in 0..64 {
+        println!("assert invert_signed({n}) == {}i32", invert_signed(n));
+        println!("assert invert_unsigned({n}) == {}u32", invert_unsigned(n as u32));
         println!("assert wrapped({n}) == {}i32", wrapped(n));
     }
     for n in 0..32 {
@@ -189,7 +207,8 @@ class LocalCells(unittest.TestCase):
             subprocess.run([*CLI, source, port], check=True, stdout=subprocess.DEVNULL)
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"]}
-            for name in ("write_alias", "counts", "repeated", "wrapped", "conflict", "retired", "access"):
+            for name in ("write_alias", "counts", "repeated", "wrapped", "conflict",
+                         "retired", "access", "invert_signed", "invert_unsigned", "logical_not"):
                 self.assertIsNone(todos[name], name)
             for name in ("unsupported", "escaped", "ordinary_ref", "custom_clone"):
                 self.assertIsNotNone(todos[name], name)

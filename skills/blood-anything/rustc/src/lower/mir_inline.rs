@@ -742,6 +742,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     return Err("mir 128-bit operator".into());
                 }
                 let operator = match op {
+                    mir::UnOp::Not if operand.ty.is_integral() => "~",
                     mir::UnOp::Not => "!",
                     mir::UnOp::Neg => "-",
                     _ => return Err("mir unary operator".into()),
