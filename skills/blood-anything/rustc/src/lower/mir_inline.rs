@@ -282,11 +282,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
             mir::Operand::Constant(constant) => self.eval_constant(constant),
             mir::Operand::RuntimeChecks(checks) => {
-                // Optional UB checks are not part of the source semantics:
-                // violating the guarded precondition is already undefined or
-                // contractually invalid, while a passing check is effect-free.
-                let enabled = !matches!(checks, mir::RuntimeChecks::UbChecks)
-                    && checks.value(self.tcx().sess);
+                // Runtime-check operands are compilation constants. In
+                // particular, core::intrinsics::ub_checks() and cfg(ub_checks)
+                // are observable and must follow this rustc session exactly.
+                let enabled = checks.value(self.tcx().sess);
                 Ok(MirValue {
                     text: enabled.to_string(),
                     ty: self.tcx().types.bool,
@@ -2774,9 +2773,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 mir::TerminatorKind::SwitchInt { discr, targets } => {
                     let check_value = match discr {
                         mir::Operand::RuntimeChecks(checks) => {
-                            let enabled = !matches!(checks, mir::RuntimeChecks::UbChecks)
-                                && checks.value(self.tcx().sess);
-                            Some(u128::from(enabled))
+                            Some(u128::from(checks.value(self.tcx().sess)))
                         }
                         _ => None,
                     };
@@ -2804,6 +2801,42 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 continue;
             }
             let mut lines = Vec::new();
+            let core_diverging_call = match &data.terminator().kind {
+                mir::TerminatorKind::Call { func, target: None, .. } => {
+                    let func_ty = self.instantiate(func.ty(&self.body.local_decls, self.tcx()));
+                    if let ty::FnDef(id, nested_args) = *func_ty.kind() {
+                        let output = self
+                            .tcx()
+                            .fn_sig(id)
+                            .instantiate(self.tcx(), nested_args.skip_binder())
+                            .skip_binder()
+                            .output();
+                        self.tcx().crate_name(id.krate).as_str() == "core"
+                            && output.is_never()
+                            && self.tcx().codegen_fn_attrs(id).flags.contains(
+                                rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags::NEVER_UNWIND,
+                            )
+                    } else {
+                        false
+                    }
+                }
+                _ => false,
+            };
+            if core_diverging_call {
+                // MIR statements are pure assignments: effectful operations are
+                // calls and therefore live in terminators. Core's never-returning
+                // nounwind entry points are panic/abort primitives, so trapping is
+                // their only observable behavior even when a panic message uses a
+                // representation Blood does not support.
+                let arm = format!(
+                    "if baMbb == {}u32 {{
+assert false
+}}",
+                    bb.as_u32()
+                );
+                arms.push(arm);
+                continue;
+            }
             for statement in &data.statements {
                 match &statement.kind {
                     mir::StatementKind::StorageLive(_) | mir::StatementKind::StorageDead(_) => (),
