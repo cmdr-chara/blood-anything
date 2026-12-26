@@ -86,13 +86,13 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if tcx.item_name(method).as_str() == "with"
             && let [callback] = operands
-            && let Some(access) = self.cell_access(args.type_at(0), callback)
+            && let Some((service, ty, input)) = self.cell_access(args.type_at(0), callback)
+                .map(|(ty, input)| (format!("BaThreadCell{}", key.index.as_u32()), ty, input))
+                .or_else(|| self.borrowed_field(key, args.type_at(0), callback))
         {
-            let service = format!("BaThreadCell{}", key.index.as_u32());
             if self.unique_local(service.clone()) != service {
                 return Err("thread-local service name collision".into());
             }
-            let (ty, input) = access;
             let ty = self.ty(ty)?;
             let call = match input {
                 Some(value) => format!("{service}.set({})", self.expr(value)?),
@@ -237,6 +237,63 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             _ => None,
         }
+    }
+
+    // The provider accesses the real key with borrow() for get and
+    // borrow_mut() for set. Other fields, including non-Copy handles, never
+    // leave the cell. All fields of a key share Rust's dynamic borrow state.
+    fn borrowed_field(
+        &self,
+        key: DefId,
+        cell: Ty<'tcx>,
+        callback: &'tcx Expr<'tcx>,
+    ) -> Option<(String, Ty<'tcx>, Option<&'tcx Expr<'tcx>>)> {
+        let tcx = self.tcx;
+        let ty::Adt(def, params) = *cell.kind() else { return None };
+        if !tcx.is_diagnostic_item(sym::RefCell, def.did()) {
+            return None;
+        }
+        let inner = params.type_at(0);
+        let ty::Adt(record, args) = *inner.kind() else { return None };
+        if !record.is_struct() {
+            return None;
+        }
+        let E::Closure(closure) = callback.kind else { return None };
+        let body = tcx.hir_body(closure.body);
+        let [param] = body.params else { return None };
+        let PatKind::Binding(hir::BindingMode::NONE, handle, _, None) = param.pat.kind else {
+            return None;
+        };
+        let (field, input, expected) = match body.value.kind {
+            E::Assign(place, value, _) if self.cell_input(value) => {
+                (place, Some(value), "borrow_mut")
+            }
+            E::Field(..) => (body.value, None, "borrow"),
+            _ => return None,
+        };
+        let E::Field(base, ident) = field.kind else { return None };
+        let E::MethodCall(_, receiver, [], _) = base.kind else { return None };
+        let E::Path(ref path) = receiver.kind else { return None };
+        let method = self.check.type_dependent_def_id(base.hir_id)?;
+        let owner = tcx.impl_of_assoc(method)?;
+        if self.check.qpath_res(path, receiver.hir_id) != Res::Local(handle)
+            || tcx.trait_of_assoc(method).is_some()
+            || tcx.type_of(owner).skip_binder().ty_adt_def()? != def
+            || tcx.item_name(method).as_str() != expected
+            || self.check.expr_ty_adjusted(base) != inner
+        {
+            return None;
+        }
+        let (index, member) = record.non_enum_variant().fields.iter().enumerate()
+            .find(|(_, member)| member.name == ident.name)?;
+        let ty = member.ty(tcx, args).skip_normalization();
+        if !(scalar(ty) || ty.is_floating_point())
+            || input.is_some_and(|value| self.check.expr_ty(value) != ty)
+        {
+            return None;
+        }
+        let service = format!("BaThreadField{}At{index}", key.index.as_u32());
+        Some((service, ty, input))
     }
 
     // LocalKey<RefCell<Option<Box<dyn Fn(&str)>>>>. The closure may only

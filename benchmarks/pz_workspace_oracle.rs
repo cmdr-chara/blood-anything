@@ -1488,6 +1488,30 @@ fn cell_service<'a>(module: &'a str, signature: &str) -> &'a str {
         .expect("thread-local cell service")
 }
 
+fn player_count(module: &str) -> String {
+    use pz_lua_api::bind_players::{num_players, set_num_players};
+    let service = cell_service(module, "pub fn num_players(");
+    assert_eq!(service, cell_service(module, "pub fn set_num_players("));
+    let initial = num_players();
+    let mut tests = format!(r#"namespace ba_pz_lua_api
+layer PlayerCount: {service} {{
+    let count: std.sync.Atomic<i32> = std.sync.Atomic.new<i32>({initial})
+    fn get() -> i32 {{ count.load(std.sync.Ordering.Acquire) }}
+    fn set(value: i32) {{ count.store(value, std.sync.Ordering.Release) }}
+}}
+test "shared and exclusive borrows of the player count" {{
+    provide {{ PlayerCount }} {{
+        assert num_players() == {initial}
+"#);
+    for value in [0, 4, -1, 2, i32::MAX, initial] {
+        set_num_players(value);
+        writeln!(tests, "        set_num_players({value})").unwrap();
+        writeln!(tests, "        assert num_players() == {}", num_players()).unwrap();
+    }
+    tests.push_str("    }\n}\n");
+    tests
+}
+
 fn transition_clock(module: &str) -> String {
     use pz_lua_api::bind_misc::{UITransition, set_ui_transition_clock};
 
@@ -1667,6 +1691,8 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("clock_test.blood"), vehicle_clock(&env))?;
     let misc = std::fs::read_to_string(output.join("pz_lua_api/bind_misc/mod.blood"))?;
     std::fs::write(output.join("transition_test.blood"), transition_clock(&misc))?;
+    let players = std::fs::read_to_string(output.join("pz_lua_api/bind_players/mod.blood"))?;
+    std::fs::write(output.join("player_count_test.blood"), player_count(&players))?;
     std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
     std::fs::write(output.join("constructors_test.blood"), value_constructors())?;
     std::fs::write(output.join("square_test.blood"), square_value())?;

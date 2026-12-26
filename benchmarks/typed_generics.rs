@@ -2312,7 +2312,49 @@ fn mutable_owned_accumulator_results() {
     }
 }
 
+fn generic_slice_clones() {
+    use the_algorithms_rust::{general::heap_permute, sorting::gnome_sort};
+
+    #[derive(Debug)]
+    struct Stamp(i32);
+    impl Clone for Stamp {
+        fn clone(&self) -> Self {
+            Self(self.0 + 1)
+        }
+    }
+    println!("struct CloneStamp {{ n: i32 }}");
+    println!("impl BaTrait_std_clone_Clone for CloneStamp {{");
+    println!("    fn clone_op(arg0: CloneStamp) -> CloneStamp {{ CloneStamp {{ n: arg0.n + 1 }} }}");
+    println!("}}");
+    for (case, input) in [vec![], vec![4], vec![3, -2, 3], vec![2, 1, 4, 3]].iter().enumerate() {
+        let n = input.len();
+        let sorted = gnome_sort(input);
+        let stamps: Vec<_> = input.iter().copied().map(Stamp).collect();
+        let permutations = heap_permute(&stamps);
+        let values = input.iter().map(|x| format!("CloneStamp {{ n: {x} }}")).collect::<Vec<_>>();
+        println!("test \"generic slice clones {case}\" {{");
+        println!("    let numbers: Vec<i32> = {input:?}");
+        println!("    let sorted = gnome_sort<i32>(numbers)");
+        println!("    assert sorted.len() == {n}u64");
+        println!("    let source: Vec<CloneStamp> = [{}]", values.join(", "));
+        println!("    let rows = heap_permute<CloneStamp>(source)");
+        println!("    assert rows.len() == {}u64", permutations.len());
+        for (i, row) in permutations.iter().enumerate() {
+            println!("    assert rows[{i}].len() == {n}u64");
+            for (j, item) in row.iter().enumerate() {
+                println!("    assert rows[{i}][{j}].n == {}", item.0);
+            }
+        }
+        for (i, item) in sorted.iter().enumerate() {
+            println!("    assert sorted[{i}] == {item}");
+            println!("    assert source[{i}].n == {}", input[i]);
+        }
+        println!("}}");
+    }
+}
+
 fn algorithms() {
+    generic_slice_clones();
     println!("test \"local tuple step\" {{");
     for x in (-16..=16).filter(|&x| x != 0) {
         println!(

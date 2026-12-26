@@ -980,6 +980,24 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     }
                 }
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id) {
+                    let input = self.check.expr_ty(receiver).peel_refs();
+                    let output = self.check.expr_ty(expr);
+                    if !method.is_local()
+                        && self.tcx.crate_name(method.krate).as_str() == "alloc"
+                        && matches!(self.tcx.item_name(method).as_str(), "to_vec" | "to_owned")
+                        && let ty::Slice(element) = input.kind()
+                        && let ty::Param(param) = element.kind()
+                        && !self.tcx.type_is_copy_modulo_regions(
+                            ty::TypingEnv::post_analysis(self.tcx, self.owner),
+                            *element,
+                        )
+                        && output.ty_adt_def().is_some_and(|d| {
+                            self.tcx.is_diagnostic_item(rustc_span::sym::Vec, d.did())
+                        })
+                        && let Some(clone) = self.tcx.lang_items().clone_trait()
+                    {
+                        self.uses.insert((clone, param.index));
+                    }
                     self.forward_edges(method, self.check.node_args(expr.hir_id), false);
                 }
             }

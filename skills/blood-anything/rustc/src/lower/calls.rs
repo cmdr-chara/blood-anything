@@ -9560,6 +9560,28 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => return Err("custom to_vec receiver".into()),
             };
             if element.has_non_region_param() {
+                if let ty::Param(_) = element.kind()
+                    && ty.is_slice()
+                    && !tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(tcx, self.id),
+                        element,
+                    )
+                {
+                    let input = self.expr(receiver)?;
+                    let item = self.ty(element)?;
+                    let source = self.unique_local("baCloneSlice".into());
+                    let target = self.unique_local("baCloneItems".into());
+                    let index = self.unique_local("baCloneAt".into());
+                    // Clone can change the value. Read the receiver once and
+                    // invoke the type's operation once per element in order.
+                    let witness = self.clone_witness().ok_or("slice Clone witness")?;
+                    return Ok(block(&[
+                        format!("let {source}: [{item}] = {input}"),
+                        format!("let {target}: Vec<{item}> = []"),
+                        format!("for {index} in 0u64..{source}.len() {{ {target}.push({witness}.clone_op({source}[{index}])) }}"),
+                        target,
+                    ]));
+                }
                 let mut base = receiver;
                 loop {
                     match base.kind {

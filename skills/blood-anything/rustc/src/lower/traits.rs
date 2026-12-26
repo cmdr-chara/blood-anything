@@ -481,6 +481,26 @@ fn rebind_owner_projection_to_self<'tcx>(
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    pub(super) fn clone_witness(&mut self) -> Option<String> {
+        let owner = self.tcx.lang_items().clone_trait()?;
+        let method = self.tcx.lang_items().clone_fn()?;
+        self.operations.push(Operation {
+            owner,
+            method,
+            name: "clone_op".into(),
+            declaration: "fn clone_op(arg0: Self) -> Self".into(),
+            result: "Self".into(),
+            arg_count: 1,
+            fallible: false,
+            error_value: false,
+            constant: false,
+            projection: None,
+            method_types: Vec::new(),
+            concrete_witness: false,
+        });
+        Some(trait_name(self.tcx, owner))
+    }
+
     fn projection_operands(
         &self,
         owner: DefId,
@@ -934,31 +954,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             if !matches!(receiver.kind, E::Path(_) | E::Field(..)) {
                 return None;
             }
-            let (Some(clone_owner), Some(clone_method)) = (
-                self.tcx.lang_items().clone_trait(),
-                self.tcx.lang_items().clone_fn(),
-            ) else {
-                return None;
-            };
             let held = self.unique_local(format!("baCycleInput{}", e.hir_id.local_id.as_u32()));
             let original =
                 self.unique_local(format!("baCycleOriginal{}", e.hir_id.local_id.as_u32()));
             let input_rendered = self.ty(input).ok()?;
-            self.operations.push(Operation {
-                owner: clone_owner,
-                method: clone_method,
-                name: "clone_op".into(),
-                declaration: "fn clone_op(arg0: Self) -> Self".into(),
-                result: "Self".into(),
-                arg_count: 1,
-                fallible: false,
-                error_value: false,
-                constant: false,
-                projection: None,
-                method_types: Vec::new(),
-                concrete_witness: false,
-            });
-            let clone_trait = trait_name(self.tcx, clone_owner);
+            let clone_trait = self.clone_witness()?;
             return Some(Ok(format!(
                 "{{ let {held}: {input_rendered} = {value}; let {original} = {clone_trait}.clone_op({held}); {rendered} {{ orig: {original}, iter: move {held} }} }}"
             )));
@@ -1903,26 +1903,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && self.program.types.is_copy(site_ty)
             {
                 if matches!(site_ty.peel_refs().kind(), ty::Param(_) | ty::Alias(..))
-                    && let (Some(clone_owner), Some(clone_method)) = (
-                        self.tcx.lang_items().clone_trait(),
-                        self.tcx.lang_items().clone_fn(),
-                    )
+                    && let Some(clone_trait) = self.clone_witness()
                 {
-                    self.operations.push(Operation {
-                        owner: clone_owner,
-                        method: clone_method,
-                        name: "clone_op".into(),
-                        declaration: "fn clone_op(arg0: Self) -> Self".into(),
-                        result: "Self".into(),
-                        arg_count: 1,
-                        fallible: false,
-                        error_value: false,
-                        constant: false,
-                        projection: None,
-                        method_types: Vec::new(),
-                        concrete_witness: false,
-                    });
-                    let clone_trait = trait_name(self.tcx, clone_owner);
                     values.push(format!("move {clone_trait}.clone_op({value})"));
                 } else {
                     values.push(format!("move ({value}).clone()"));

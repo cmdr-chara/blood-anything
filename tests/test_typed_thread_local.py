@@ -98,6 +98,34 @@ class ThreadLocal(unittest.TestCase):
         result = subprocess.check_output(["blood", "test"], cwd=self.port, text=True)
         self.assertIn("passed=5 failed=0 skipped=0 refused=0", result)
 
+    def test_refcell_field_isolation(self):
+        report = self.translate(r'''
+use std::cell::RefCell;
+#[derive(Default)]
+pub struct State { x: i32, y: i32, name: String }
+thread_local! {
+    static A: RefCell<State> = RefCell::default();
+    static B: RefCell<State> = RefCell::default();
+}
+pub fn read() -> i32 { A.with(|c| c.borrow().x) }
+pub fn other() -> i32 { B.with(|c| c.borrow().x) }
+pub fn sibling() -> i32 { A.with(|c| c.borrow().y) }
+pub fn write(v: i32) { A.with(|c| c.borrow_mut().x = v) }
+pub fn exclusive() -> i32 { A.with(|c| c.borrow_mut().x) }
+pub fn effect(i: &mut i32) { A.with(|c| c.borrow_mut().x = { *i += 1; *i }) }
+pub fn captured(d: &RefCell<State>) -> i32 { A.with(|_| d.borrow().x) }
+pub fn owned(v: String) { A.with(|c| c.borrow_mut().name = v) }
+''')
+        blocked = {item["name"] for item in report["functions"] if item["todo"]}
+        self.assertEqual(
+            {name for name in blocked if not name.startswith("__rust_std_internal_init_fn")},
+            {"exclusive", "effect", "captured", "owned"},
+        )
+        code = (self.port / "port.blood").read_text()
+        services = dict(re.findall(r"fn (\w+)\(.*?needs \{ (BaThreadField\d+At\d+) \}", code))
+        self.assertEqual(services["read"], services["write"])
+        self.assertEqual(len({services[k] for k in ("read", "other", "sibling")}), 3)
+
     def test_cell_service(self):
         source = r'''
 use std::cell::Cell;
