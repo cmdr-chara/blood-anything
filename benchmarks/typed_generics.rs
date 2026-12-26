@@ -6408,6 +6408,13 @@ fn regex_capture_accessors() {
                 $kind,
                 len
             );
+            if !$bytes {
+                println!(
+                    "    assert regex__{}__Captures__h__fmt_debug(state) == {:?}",
+                    $kind,
+                    format!("{:?}", caps)
+                );
+            }
             println!("}}");
         }};
     }
