@@ -98,6 +98,21 @@ impl Fallible for Small {
     }
 }
 
+pub trait FallibleMut: Copy {
+    fn change(&mut self, x: i32) -> Result<i32, E>;
+    fn twice(&mut self, x: i32) -> Result<i32, E> {
+        let a = self.change(x)?;
+        let b = self.change(x.wrapping_add(1))?;
+        Ok(a.wrapping_add(b))
+    }
+}
+impl FallibleMut for Small {
+    fn change(&mut self, x: i32) -> Result<i32, E> {
+        self.0 = self.0.wrapping_add(10);
+        if x == -1 { Err(E(self.0)) } else { Ok(self.0.wrapping_add(x)) }
+    }
+}
+
 pub trait StaticFallible: Copy {
     fn read_static(dummy: Self, x: i32) -> Result<i32, E>;
     fn matched_static(dummy: Self, x: i32) -> Result<i32, E> {
@@ -137,12 +152,42 @@ pub fn useorder(n: i32) -> i32 { let mut s = n; Small(0, 0).ordered_args(&mut s)
 pub fn usefallible(n: i32) -> i32 {
     match Small(n, 0).plus_positive(2) { Ok(v) => v, Err(e) => e.0 }
 }
+pub fn indirect<T: FallibleMut>(mut value: T, x: i32) -> (i32, T) {
+    let first = match value.twice(x) { Ok(v) => v, Err(e) => e.0 };
+    (first, value)
+}
+pub fn usefalliblemut(n: i32, x: i32) -> (i32, i32) {
+    let (first, value) = indirect(Small(n, 0), x);
+    (first, value.0)
+}
 pub fn usestatic(n: i32) -> i32 {
     match <Small as StaticFallible>::matched_static(Small(0, 0), n) { Ok(v) => v, Err(e) => e.0 }
 }
 """)
         report, functions = self.translate(
             source, self.root / "port", "--verify", "--edges"
+        )
+        oracle_source = self.root / "oracle.rs"
+        oracle_source.write_text("""
+#[path = "traits.rs"]
+mod imp;
+fn main() {
+    for x in [0, -1, -2] {
+        println!("{:?}", imp::usefalliblemut(3, x));
+    }
+}
+""")
+        oracle_bin = self.root / "oracle-bin"
+        subprocess.run(
+            ["rustc", "+" + TOOLCHAIN, "--edition=2021", oracle_source, "-o", oracle_bin],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        oracle = subprocess.run([oracle_bin], check=True, capture_output=True, text=True)
+        self.assertEqual(
+            oracle.stdout.splitlines(),
+            ["(37, 23)", "(13, 13)", "(23, 23)"],
         )
         self.assertCountEqual(
             report["verified_symbols"],
@@ -170,6 +215,7 @@ pub fn usestatic(n: i32) -> i32 {
             "Bump::twice_bump",
             "Ordered::ordered_args",
             "Fallible::plus_positive",
+            "FallibleMut::twice",
             "StaticFallible::matched_static",
         ]:
             self.assertIsNone(functions[rust]["todo"], rust)
@@ -197,6 +243,19 @@ test "generic trait Self bodies" {
     assert match (try matched_static<Small>(Small { field0: 0, field1: 0 }, -1)) {
         .Ok(_) => 0, .Err(e) => e.value.field0
     } == 9
+    assert usefalliblemut(3, 0) == (37, 23)
+    assert usefalliblemut(3, -1) == (13, 13)
+    assert usefalliblemut(3, -2) == (23, 23)
+    let fm: Small = Small { field0: 3, field1: 0 }
+    assert twice<Small>(mut fm, 0)? == 37
+    assert fm.field0 == 23
+    let fmerr: Small = Small { field0: 3, field1: 0 }
+    assert match (try twice<Small>(mut fmerr, -2)) {
+        .Ok(_) => 0, .Err(e) => e.value.field0
+    } == 23
+    assert fmerr.field0 == 23
+    let direct = indirect<Small>(Small { field0: 3, field1: 0 }, 0)
+    assert direct.0 == 37 && direct.1.field0 == 23
 }
 """)
         result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)

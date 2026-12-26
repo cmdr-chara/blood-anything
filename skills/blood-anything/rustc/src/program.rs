@@ -3870,24 +3870,135 @@ impl<'tcx> Program<'tcx> {
         let Some((imp, implementor_ty)) = self.concrete_local_witness(owner, actual) else {
             return false;
         };
-        let mut seen = HashSet::new();
-        for operation in self
+        let tcx = self.types.tcx;
+        let is_iterator = tcx.lang_items().iterator_trait() == Some(owner);
+        let mut implementor_context = None;
+        if is_iterator {
+            let mut supported = true;
+            let imp_trait = tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            let mut trait_substitutions = Vec::new();
+            for formal in &tcx.generics_of(owner).own_params {
+                if !encodes_trait_type_parameters(tcx, owner)
+                    || !matches!(formal.kind, ty::GenericParamDefKind::Type { .. })
+                    || formal.name == rustc_span::kw::SelfUpper
+                {
+                    continue;
+                }
+                let Some(actual) = imp_trait
+                    .args
+                    .get(formal.index as usize)
+                    .and_then(|arg| arg.as_type())
+                else {
+                    supported = false;
+                    break;
+                };
+                let Ok(actual) = self.types.blood(actual) else {
+                    supported = false;
+                    break;
+                };
+                trait_substitutions.push((ident(formal.name), actual));
+            }
+            let associated = associated_types(tcx, owner);
+            let mut arguments = Vec::new();
+            if supported {
+                for &item in &associated {
+                    let Some(implemented) = implemented_type(tcx, implementor_ty, item) else {
+                        supported = false;
+                        break;
+                    };
+                    let Ok(implemented) = self.types.blood(implemented) else {
+                        supported = false;
+                        break;
+                    };
+                    arguments.push(implemented);
+                }
+            }
+            if supported
+                && let Ok(implementor) = self.types.blood(implementor_ty)
+            {
+                implementor_context = Some((implementor, associated, arguments, trait_substitutions));
+            }
+        }
+        let operations: BTreeMap<String, Operation<'_>> = self
             .functions
             .values()
+            .filter(|function| function.todo.is_none())
             .flat_map(|function| function.operations.iter())
             .filter(|operation| operation.owner == owner)
-        {
-            if !seen.insert((operation.method, operation.projection.map(|(item, _)| item))) {
+            .map(|operation| (operation.name.clone(), operation.clone()))
+            .collect();
+        let mut seen = HashSet::new();
+        for operation in operations.values() {
+            if !seen.insert(operation.name.clone()) {
                 continue;
             }
             let key = self.witness_key(operation, imp, implementor_ty);
-            if !self
+            if self
                 .functions
                 .get(&key)
                 .is_some_and(|target| target.supports_operation(operation))
             {
-                return false;
+                continue;
             }
+            if is_iterator
+                && let Some((implementor, associated, arguments, trait_substitutions)) =
+                    implementor_context.as_ref()
+            {
+                if let Some((assoc, _)) = operation.projection
+                    && let Some(dispatch_ty) = implemented_type(tcx, implementor_ty, assoc)
+                    && dispatch_ty.is_primitive()
+                    && primitive_operation(
+                        tcx.item_name(operation.method).as_str(),
+                        operation.arg_count,
+                    )
+                    .is_some()
+                    && operation_input_parts(&operation.declaration).is_some()
+                {
+                    continue;
+                }
+                if synthesized_iterator_try_fold(
+                    tcx,
+                    self,
+                    operation,
+                    imp,
+                    implementor,
+                    associated,
+                    arguments,
+                    trait_substitutions,
+                )
+                .is_some()
+                    || synthesized_iterator_reduction(
+                        tcx,
+                        self,
+                        operation,
+                        imp,
+                        implementor,
+                        associated,
+                        arguments,
+                        trait_substitutions,
+                    )
+                    .is_some()
+                {
+                    continue;
+                }
+                let implemented = tcx.impl_item_implementor_ids(imp);
+                let try_fold_overridden = tcx
+                    .associated_items(owner)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "try_fold")
+                    .is_some_and(|try_fold| implemented.contains_key(&try_fold.def_id));
+                if (iterator_reduction_trait_default(tcx, operation, &operations).is_some()
+                    || iterator_find_trait_default(tcx, operation, &operations).is_some())
+                    && !implemented.contains_key(&operation.method)
+                    && !try_fold_overridden
+                {
+                    continue;
+                }
+            }
+            return false;
         }
         true
     }
@@ -4371,6 +4482,144 @@ fn adapt_function_value(value: &str, operation_ty: &str, callee_ty: &str) -> Opt
         operation_result,
         value,
         arguments.join(", ")
+    ))
+}
+
+fn result_type_parts(ty: &str) -> Option<(&str, &str)> {
+    let inner = ty.strip_prefix("std.Result<")?.strip_suffix('>')?;
+    let mut depth = 0usize;
+    let mut split = None;
+    for (index, ch) in inner.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth = depth.checked_sub(1)?,
+            ',' if depth == 0 && split.is_none() => split = Some(index),
+            _ => {}
+        }
+    }
+    let index = split?;
+    let (ok, err) = inner.split_at(index);
+    Some((ok.trim(), err[1..].trim()))
+}
+
+// The pinned rustc Iterator::try_fold default is exactly a loop over next:
+// the callback error stops iteration before another next, while the final
+// output wraps the residual accumulator in the Try type.  Emit that loop for
+// the concrete Result instantiation after rustc resolution proves that the
+// implementor did not override try_fold.
+fn synthesized_iterator_try_fold<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    program: &Program<'tcx>,
+    operation: &Operation<'tcx>,
+    imp: DefId,
+    implementor: &str,
+    associated: &[DefId],
+    arguments: &[String],
+    trait_substitutions: &[(String, String)],
+) -> Option<String> {
+    if !tcx.is_lang_item(operation.owner, crate::LangItem::Iterator)
+        || tcx.item_name(operation.method).as_str() != "try_fold"
+    {
+        return None;
+    }
+    let implemented = tcx.impl_item_implementor_ids(imp);
+    if implemented.contains_key(&operation.method) {
+        return None;
+    }
+    let mut items = tcx.associated_items(operation.owner).in_definition_order();
+    let step_method = items.find(|item| item.name().as_str() == "next")?.def_id;
+    let step_impl = implemented.get(&step_method)?;
+    let step = program.functions.get(&Key::original(*step_impl))?;
+    if step.todo.is_some()
+        || !step.effects.needs.is_empty()
+        || !step.effects.fails.is_empty()
+        || step.params.len() != 1
+        || !step.effects.mutable.contains(&0)
+    {
+        return None;
+    }
+    let item_index = associated
+        .iter()
+        .position(|item| tcx.item_name(*item).as_str() == "Item")?;
+    let item_ty = &arguments[item_index];
+    if step.output != format!("Option<{item_ty}>") {
+        return None;
+    }
+    let inputs = operation_input_parts_named(&operation.declaration)?;
+    if inputs.len() != operation.arg_count || inputs.len() != 3 {
+        return None;
+    }
+    let concrete_inputs: Vec<(&'static str, String, String)> = inputs
+        .iter()
+        .map(|(mode, name, ty)| {
+            (
+                *mode,
+                name.clone(),
+                concrete_operation_type(
+                    ty,
+                    tcx,
+                    associated,
+                    arguments,
+                    trait_substitutions,
+                    implementor,
+                ),
+            )
+        })
+        .collect();
+    let result = concrete_operation_type(
+        &operation.result,
+        tcx,
+        associated,
+        arguments,
+        trait_substitutions,
+        implementor,
+    );
+    let (success, _) = result_type_parts(&result)?;
+    let accumulator_ty = &concrete_inputs[1].2;
+    if success != accumulator_ty {
+        return None;
+    }
+    let (callback_inputs, callback_result) = function_type_parts(&concrete_inputs[2].2)?;
+    if callback_result != result
+        || callback_inputs.len() != 2
+        || callback_inputs[0].1 != *accumulator_ty
+        || callback_inputs[1].1 != *item_ty
+    {
+        return None;
+    }
+    let params = concrete_inputs
+        .iter()
+        .map(|(mode, name, ty)| format!("{mode}{name}: {ty}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let acc_mode = callback_inputs[0].0;
+    let item_mode = callback_inputs[1].0;
+    let step_call = format!("move {}(mut arg0)", step.name);
+    Some(format!(
+        "fn {}({}) -> {} {{
+    let baAcc: {} = arg1
+    loop {{
+        match {} {{
+            .Some(baItem) => {{
+                match arg2({}baAcc, {}baItem) {{
+                    .Ok(baNextAcc) => {{ baAcc = baNextAcc }},
+                    .Err(baError) => return {}.Err(baError)
+                }}
+            }},
+            .None => break
+        }}
+    }}
+    {}.Ok(baAcc)
+}}",
+        operation.name,
+        params,
+        result,
+        accumulator_ty,
+        step_call,
+        acc_mode,
+        item_mode,
+        result,
+        result
     ))
 }
 
@@ -6672,6 +6921,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         supported = false;
                         break;
                     }
+                    continue;
+                }
+                if let Some(method) = synthesized_iterator_try_fold(
+                    tcx,
+                    &program,
+                    operation,
+                    imp,
+                    &implementor,
+                    &associated,
+                    &arguments,
+                    &trait_substitutions,
+                ) {
+                    methods.push(method);
                     continue;
                 }
                 if let Some(method) = synthesized_iterator_reduction(

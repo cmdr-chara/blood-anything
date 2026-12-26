@@ -2055,7 +2055,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         operation.owner == owner
                             && matches!(
                                 self.tcx.item_name(operation.method).as_str(),
-                                "all" | "any" | "find"
+                                "all" | "any" | "find" | "try_fold"
                             )
                     })
                 {
@@ -2065,6 +2065,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ) {
                         return Err("iterator try_fold witness".into());
                     }
+                    self.concrete_witnesses.push((owner, actual));
                 }
                 if !concrete_external {
                     continue;
