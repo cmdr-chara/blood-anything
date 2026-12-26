@@ -6700,6 +6700,87 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.tuple_constructor(id, output, item).map(Some)
     }
 
+    // A function-item `Into::into` callback is effect-free as a path. The
+    // reflexive conversion is identity; otherwise rustc coherence leaves at
+    // most one local `From` impl for the exact source/target pair, and that
+    // impl is the conversion selected for a direct call as well.
+    fn into_callback(
+        &mut self,
+        expr: &'tcx Expr<'tcx>,
+        item: &str,
+        source: Ty<'tcx>,
+        target: Ty<'tcx>,
+    ) -> Result<Option<String>, String> {
+        if !matches!(expr.kind, E::Path(_)) {
+            return Ok(None);
+        }
+        let ty::FnDef(id, _) = *self.check.expr_ty(expr).kind() else {
+            return Ok(None);
+        };
+        let tcx = self.tcx;
+        if tcx.item_name(id).as_str() != "into"
+            || tcx
+                .trait_of_assoc(id)
+                .is_none_or(|tr| !tcx.is_diagnostic_item(sym::Into, tr))
+        {
+            return Ok(None);
+        }
+        let source = tcx.erase_and_anonymize_regions(source);
+        let target = tcx.erase_and_anonymize_regions(target);
+        if source == target {
+            return Ok(Some(format!("move {item}")));
+        }
+        if source.has_non_region_param() || target.has_non_region_param() {
+            return Ok(None);
+        }
+        let Some(from_tr) = tcx.get_diagnostic_item(sym::From) else {
+            return Ok(None);
+        };
+        let mut matches = Vec::new();
+        for imp in tcx.all_impls(from_tr) {
+            let tref = tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            let pair: Vec<_> = tref.args.types().collect();
+            if tref.has_non_region_param() || pair.len() != 2 {
+                continue;
+            }
+            if tcx.erase_and_anonymize_regions(pair[0]) == target
+                && tcx.erase_and_anonymize_regions(pair[1]) == source
+            {
+                matches.push(imp);
+            }
+        }
+        if matches.len() != 1 {
+            return Ok(None);
+        }
+        let Some(method) = tcx
+            .associated_items(matches[0])
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "from")
+        else {
+            return Ok(None);
+        };
+        if !method.def_id.is_local()
+            || !self
+                .program
+                .functions
+                .contains_key(&Key::original(method.def_id))
+        {
+            return Ok(None);
+        }
+        let fname = self.program.functions[&Key::original(method.def_id)]
+            .name
+            .clone();
+        self.calls.push(crate::program::Call {
+            target: Key::original(method.def_id),
+            handles_error: false,
+            origins: vec![None],
+        });
+        Ok(Some(format!("{fname}({item})")))
+    }
+
     // Combinators over a Result kept as a value. The error payload moves
     // through unchanged for and_then/map (same E); every arm reconstructs
     // the output variant so no borrowing of the subject survives.
@@ -6739,6 +6820,12 @@ impl<'tcx> Lower<'_, 'tcx> {
                     return Err("Result combinator arity".into());
                 };
                 let body = if let Some(body) = self.constructor_callback(arg, &payload)? {
+                    Ok(body)
+                } else if name == "map"
+                    && let Some((input_ty, _)) = result_parts(self.tcx, ty)
+                    && let Some((mapped_ty, _)) = result_parts(self.tcx, output)
+                    && let Some(body) = self.into_callback(arg, &payload, input_ty, mapped_ty)?
+                {
                     Ok(body)
                 } else {
                     let previous_cr = self.closure_result_value;
