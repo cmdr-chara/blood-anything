@@ -3179,6 +3179,57 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn fmt_lower_hex_text(&mut self, ty: Ty<'tcx>, arg: &'tcx Expr<'tcx>, value: &str) -> Code {
+        // LowerHex has no diagnostic item. Find the core trait, then let
+        // rustc select its impl in the caller's generic environment.
+        let tcx = self.tcx;
+        let tr = tcx
+            .all_local_trait_impls(())
+            .keys()
+            .copied()
+            .find(|id| {
+                !id.is_local()
+                    && tcx.crate_name(id.krate).as_str() == "core"
+                    && matches!(
+                        tcx.def_path_str(*id).as_str(),
+                        "core::fmt::LowerHex" | "std::fmt::LowerHex"
+                    )
+            })
+            .ok_or("no local LowerHex")?;
+
+        let fmt = tcx
+            .associated_items(tr)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "fmt")
+            .ok_or("no LowerHex::fmt")?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let instance = ty::Instance::try_resolve(tcx, env, fmt.def_id, tcx.mk_args(&[ty.into()]))
+            .ok()
+            .flatten()
+            .filter(|instance| instance.def_id().is_local())
+            .ok_or("unresolved local LowerHex::fmt")?;
+        let key = self.call_key(instance.def_id(), instance.args)?;
+        if let Some(function) = self.program.functions.get(&key) {
+            if !function.effects.mutable.is_empty() {
+                return Err("fmt lower hex effect".into());
+            }
+            // The macro's HIR calls an Argument constructor, so it doesn't
+            // expose the selected formatter's own witness requirements.
+            for &(owner, index) in &function.traits {
+                if tcx.generics_of(owner).count() == 1
+                    && let Some(actual) =
+                        instance.args.get(index as usize).and_then(|a| a.as_type())
+                    && matches!(actual.kind(), ty::Param(_))
+                {
+                    self.propagated_refs
+                        .borrow_mut()
+                        .push(ty::TraitRef::new(tcx, owner, [actual]));
+                }
+            }
+        }
+        self.invoke_instantiated(key, &[arg], None, Some(instance.args), Some(&[value]))
+    }
+
     fn fmt_push_typed(
         &mut self,
         buf: &str,
@@ -3213,6 +3264,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             // the unsigned widening of the same-width bit cast.
             if spec.is_some() {
                 return Err("fmt radix spec".into());
+            }
+            if ctor == FmtCtor::LowerHex && matches!(ty.kind(), ty::Adt(..)) {
+                let text = self.fmt_lower_hex_text(ty, arg, &value)?;
+                lines.push(format!("{buf}.push({text})"));
+                return Ok(());
             }
             let conv = match ty.kind() {
                 ty::Uint(k) if !matches!(k, rustc_middle::ty::UintTy::U128) => {
