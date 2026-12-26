@@ -4131,6 +4131,37 @@ fn json_identity_constructor_oracles() {
     }
 }
 
+fn json_unit_constant_oracles() {
+    println!("test \"json shared default unit constant\" {{");
+    let default = <&serde_json::Value as Default>::default();
+    println!(
+        "    assert match _value__Value_default() {{ .Null => {}, _ => false }}",
+        default.is_null()
+    );
+    println!("}}");
+
+    println!("test \"json value from unit\" {{");
+    let converted = serde_json::Value::from(());
+    println!(
+        "    assert match value__Value_from_22(()) {{ .Null => {}, _ => false }}",
+        converted.is_null()
+    );
+    println!("}}");
+
+    println!("test \"json indexing missing unit static\" {{");
+    let array = serde_json::Value::Array(vec![serde_json::Value::Bool(true)]);
+    println!("    let index_arr = Value.Array {{ field0: [Value.Bool {{ field0: true }}] }}");
+    println!(
+        "    assert match value__Value_index<u64>(index_arr, 0) {{ .Bool {{ field0: b }} => b == {}, _ => false }}",
+        array[0].as_bool().unwrap()
+    );
+    println!(
+        "    assert match value__Value_index<u64>(index_arr, 4) {{ .Null => {}, _ => false }}",
+        array[4].is_null()
+    );
+    println!("}}");
+}
+
 fn json_reader_snapshots() {
     println!("test \"json slice reader immutable offsets\" {{");
     for (case, input) in [
@@ -7696,6 +7727,7 @@ fn main() {
             typed_witness::json_maps();
             json_cursors();
             json_identity_constructor_oracles();
+            json_unit_constant_oracles();
             typed_fmt::json();
             typed_fmt::debug_json();
             json_numbers();
