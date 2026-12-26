@@ -727,21 +727,47 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         impl<'tcx> intravisit::Visitor<'tcx> for Scan<'_, '_, 'tcx> {
             fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
-                let direct = match e.kind {
-                    E::Assign(place, ..) | E::AssignOp(_, place, _) => {
-                        let mut place = place;
-                        while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
-                            place = inner;
-                        }
-                        matches!(place.kind, E::Path(ref path)
-                        if matches!(
-                            self.lower.check.qpath_res(path, place.hir_id),
-                            Res::Local(id) if id == self.key
-                        ))
+                if self.found {
+                    return;
+                }
+                // walk_expr skips nested bodies. An inlined closure can
+                // rebind a captured reference just like the enclosing block.
+                if let E::Closure(closure) = e.kind {
+                    self.visit_expr(self.lower.tcx.hir_body(closure.body).value);
+                    return;
+                }
+                let target = match e.kind {
+                    E::Assign(place, ..) | E::AssignOp(_, place, _) => Some(place),
+                    // &mut r makes the reference slot writable, including
+                    // *(&mut r) = other. &mut *r only borrows the referent.
+                    E::AddrOf(_, hir::Mutability::Mut, place)
+                        if self.lower.check.expr_ty(place).is_ref() =>
+                    {
+                        Some(place)
                     }
-                    _ => false,
+                    // A method on &mut T may implicitly borrow the slot
+                    // as &mut &mut T, and replace it through its receiver.
+                    E::MethodCall(_, receiver, ..)
+                        if matches!(
+                            self.lower.check.expr_ty_adjusted(receiver).kind(),
+                            ty::Ref(_, inner, hir::Mutability::Mut) if inner.is_ref()
+                        ) =>
+                    {
+                        Some(receiver)
+                    }
+                    _ => None,
                 };
-                self.found |= direct;
+                if let Some(mut place) = target {
+                    while let E::DropTemps(inner) | E::Use(inner, _) = place.kind {
+                        place = inner;
+                    }
+                    if let E::Path(ref path) = place.kind
+                        && self.lower.check.qpath_res(path, place.hir_id) == Res::Local(self.key)
+                    {
+                        self.found = true;
+                        return;
+                    }
+                }
                 intravisit::walk_expr(self, e);
             }
         }
@@ -7454,6 +7480,19 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::Assign(x, ..) | E::AssignOp(_, x, _) if self.contains_partial_slice(x) => {
                 Err("assignment through partial slice".into())
+            }
+            // A mutable place has no separate reference slot in Blood.
+            // Replacing one through a double reference would overwrite the
+            // current referent. Slice views have actual rebindable storage.
+            E::Assign(x, ..)
+                if matches!(x.kind, E::Unary(UnOp::Deref, _))
+                    && matches!(
+                        self.check.expr_ty(x).kind(),
+                        ty::Ref(_, _, hir::Mutability::Mut)
+                    )
+                    && !crate::types::mutable_view(self.tcx, self.check.expr_ty(x)) =>
+            {
+                Err("mutable reference slot assignment".into())
             }
             E::Assign(x, y, _)
                 if self.contains_partial_slice(y)
