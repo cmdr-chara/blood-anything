@@ -115,6 +115,30 @@ pub fn odd(x: i32) -> u32 {
 pub fn refs(a:&Key, b:&Key) -> bool { a == b }
 """
 
+SCALAR_LEFT = """
+#[derive(Clone, Copy)]
+pub struct Vec3(pub f64, pub f64, pub f64);
+impl std::ops::Mul<f64> for Vec3 {
+    type Output = Self;
+    fn mul(self, s: f64) -> Self { Vec3(self.0 * s, self.1 * s, self.2 * s) }
+}
+impl std::ops::Mul<Vec3> for f64 {
+    type Output = Vec3;
+    fn mul(self, v: Vec3) -> Vec3 { v * self }
+}
+pub fn scale(x: f64) -> f64 { (x * Vec3(1.0, 2.0, -3.0)).2 }
+
+#[derive(Clone, Copy)]
+pub struct Digit(pub i32);
+impl PartialEq<Digit> for i32 {
+    fn eq(&self, b: &Digit) -> bool { *self % 10 == b.0 }
+}
+pub fn digit(x: i32) -> u32 {
+    (x == Digit(2)) as u32 + 2 * (x != Digit(2)) as u32
+        + 4 * (&x == &Digit(2)) as u32 + 8 * (&x != &Digit(2)) as u32
+}
+"""
+
 NEGATIVE = """
 #[derive(Clone, Copy)]
 pub struct Key(pub i32);
@@ -129,6 +153,11 @@ pub fn custom_array(a: Keys, b: Keys) -> bool { a == b }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Wrapper { Value(Key), Blank }
 pub fn custom_option(a: Option<Wrapper>, b: Option<Wrapper>) -> bool { a == b }
+impl std::ops::Add<Key> for u32 {
+    type Output = u32;
+    fn add(self, _key: Key) -> u32 { self ^ std::process::id() }
+}
+pub fn unsupported(x: u32) -> u32 { x + Key(1) }
 """
 
 BLOOD = """
@@ -219,10 +248,21 @@ test "dispatch eq and ne through shared references" {
 }
 """)
 
-    def test_unsupported_equality(self):
+    def test_scalar_left_operand(self):
+        self.verify(SCALAR_LEFT, ["scale", "digit"], """
+test "primitive receiver with a local RHS" {
+    assert scale(0.5) == -1.5
+    assert scale(0.0).to_bits() == 9223372036854775808
+    assert digit(12) == 5
+    assert digit(11) == 10
+}
+""")
+
+    def test_unsupported_operators(self):
         report = self.translate(NEGATIVE)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertIn("<Keys as std::cmp::PartialEq>::eq", todos["custom_array"])
+        self.assertTrue(todos["unsupported"])
         for name in ("nested", "unknown", "custom_option"):
             with self.subTest(name=name):
                 self.assertIn("overloaded binary operation", todos[name])
