@@ -370,6 +370,18 @@ const MATCH_CHARS: &str = "fn baMatchChars(s: str, set: [u32]) -> Vec<(u64, str)
     found
 }";
 
+const REPLACE_CHARS: &str = "fn baReplaceChars(s: str, set: [u32], to: str) -> str {
+    let out: str = \"\"
+    for c in s.chars() {
+        if baCharIn(set, c) {
+            std.text.push(mut out, to)
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}";
+
 const REPLACE: &str = "fn baReplace(s: str, from: str, to: str) -> str {
     let out: str = \"\"
     let at: u64 = 0
@@ -654,6 +666,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
     match name {
         "baOptionSlice" => &[OPTION_SLICE],
         "baReplace" => &[REPLACE],
+        "baReplaceChars" => &[CHAR_IN, REPLACE_CHARS],
         "baStripPrefix" => &[STRIP_PREFIX],
         "baStripPrefixChars" => &[CHAR_IN, CHAR_WIDTH, STRIP_PREFIX_CHARS],
         "baEdgeChar" => &[CHAR_IN, EDGE_CHAR],

@@ -2300,6 +2300,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if matches!(fun.kind, E::Path(_))
             && let [receiver, rest @ ..] = args
+            && let Some(value) = self.replace_text(id, receiver, rest)?
+        {
+            return Ok(value);
+        }
+        if matches!(fun.kind, E::Path(_))
+            && let [receiver, rest @ ..] = args
             && tcx.crate_name(id.krate).as_str() == "core"
             && tcx.trait_of_assoc(id).is_none()
             && tcx
@@ -7573,19 +7579,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         if inherent && let Some(value) = self.text_matches(name, receiver, args)? {
             return Ok(value);
         }
-        if text
-            && name == "replace"
-            && let [from, to] = args
-            && tcx.crate_name(id.krate).as_str() == "alloc"
-            && tcx.trait_of_assoc(id).is_none()
-            && let Some(from) = self.text_pattern(from)?
-        {
-            self.helper("baReplace");
-            return Ok(format!(
-                "baReplace({}, {from}, {})",
-                self.expr(receiver)?,
-                self.expr(to)?
-            ));
+        if text && let Some(value) = self.replace_text(id, receiver, args)? {
+            return Ok(value);
         }
         if text
             && args.is_empty()
