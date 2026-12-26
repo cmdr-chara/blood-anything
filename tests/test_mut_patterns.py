@@ -661,3 +661,77 @@ pub fn valid() -> i32 { 1 }
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertTrue(todos["effects"])
         self.assertEqual(todos["alias"], "unsafe Option::as_mut alias use")
+
+    def test_payload_iteration(self):
+        report = self.translate("""
+struct Control { axes: [i32; 3] }
+fn update(slots: &mut [Option<Control>], n: i32, runs: &mut i32) -> Result<(), i32> {
+    if let Some(c) = slots.get_mut(0).and_then(Option::as_mut) {
+        for v in c.axes.iter_mut().take({ *runs += 1; n.unsigned_abs() as usize }) {
+            *v += 1;
+            if n < 0 { return Err(2); }
+            if *v == 2 { continue; }
+            if n == 2 { return { *v = 8; Ok(()) }; }
+            if *v == 4 { break; }
+            *v = 7;
+        }
+    }
+    Ok(())
+}
+fn apply(slots: &mut [Option<Control>], n: i32, runs: &mut i32) -> Result<(), i32> {
+    update(slots, n, runs)?;
+    if let Some(c) = &mut slots[0] {
+        for v in c.axes.iter_mut() { *v += 1; }
+    }
+    Ok(())
+}
+pub fn scan(n: i32) -> i32 {
+    let mut controls = [Some(Control { axes: [1, 2, 3] })];
+    let mut runs = 0;
+    let result = match apply(&mut controls, n, &mut runs) { Ok(()) => 0, Err(e) => e };
+    let axes = match &controls[0] {
+        Some(c) => c.axes[0] * 100 + c.axes[1] * 10 + c.axes[2],
+        None => 0,
+    };
+    runs * 10000 + result * 1000 + axes
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["scan"])
+        self.assertEqual(report["verified_samples"], 128)
+        (self.port / "scan_test.blood").write_text("""namespace baport
+test "store on each iteration before a loop jump, return, or propagated error" {
+    assert scan(-1) == 12223 && scan(0) == 10234 && scan(1) == 10334
+    assert scan(2) == 10394 && scan(3) == 10385 && scan(99) == 10385
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_payload_iteration_rejections(self):
+        report = self.translate("""
+struct Control { axes: [i32; 3] }
+fn alias(slot: &mut Option<Control>) {
+    if let Some(c) = slot.as_mut() {
+        for v in c.axes.iter_mut() {
+            let alias = &mut *v;
+            *alias += 1;
+        }
+    }
+}
+fn saved(slot: &mut Option<Control>) {
+    if let Some(c) = slot.as_mut() {
+        let it = c.axes.iter_mut().take(1);
+        for v in it { *v += 1; }
+    }
+}
+fn indirect(slot: &mut Option<Control>) {
+    if let Some(c) = slot.as_mut() {
+        for v in c.axes.iter_mut().skip(1) { *v += 1; }
+    }
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertEqual(todos["alias"], "unsafe payload iteration alias")
+        self.assertEqual(todos["saved"], "unsafe Option::as_mut alias use")
+        self.assertEqual(todos["indirect"], "payload iterator")
