@@ -11,6 +11,19 @@ enum TextCallback {
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    fn repeatable_clone_element(&self, element_ty: Ty<'tcx>) -> bool {
+        if element_ty.is_primitive() && !wide_int(element_ty) {
+            return true;
+        }
+        if matches!(element_ty.kind(), ty::Param(_) | ty::Alias(..)) {
+            return false;
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        element_ty.is_freeze(self.tcx, env)
+            && self.program.types.snapshot_cloneable_data(element_ty)
+            && !self.handwritten_clone(element_ty)
+    }
+
     // Text that keeps its storage while views into it are alive. A `&str`
     // local can be pointed elsewhere during the loop; Blood stores it by value.
     fn steady_text(&self, e: &'tcx Expr<'tcx>) -> bool {
@@ -1158,7 +1171,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "core::iter::repeat_n" | "std::iter::repeat_n"
             )
             && let ty = self.check.expr_ty(value)
-            && (ty.is_numeric() || ty.is_char() || ty.is_bool())
+            && self.repeatable_clone_element(ty)
         {
             let n = x.hir_id.local_id.as_u32();
             let element = self.unique_local(format!("baRepeatValue{n}"));
@@ -1169,7 +1182,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 self.expr(value)?
             ));
             setup.push(format!("let {len}: u64 = {}", self.expr(count)?));
-            *item = element;
+            *item = if ty.is_primitive() && !wide_int(ty) {
+                element
+            } else {
+                format!("({element}).clone()")
+            };
             return Ok((format!("0..{len}"), false));
         }
         if let E::MethodCall(_, recv, args, _) = x.kind {
@@ -1198,7 +1215,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 )
             {
                 let element_ty = self.check.expr_ty(value);
-                if !element_ty.is_primitive() || wide_int(element_ty) {
+                let scalar = element_ty.is_primitive() && !wide_int(element_ty);
+                if !self.repeatable_clone_element(element_ty) {
                     return Err("repeat element".into());
                 }
                 let n = x.hir_id.local_id.as_u32();
@@ -1210,7 +1228,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     self.expr(value)?
                 ));
                 setup.push(format!("let {len}: u64 = {}", self.expr(count)?));
-                *item = element;
+                *item = if scalar {
+                    element
+                } else {
+                    format!("({element}).clone()")
+                };
                 return Ok((format!("0..{len}"), false));
             }
             if args.is_empty()
