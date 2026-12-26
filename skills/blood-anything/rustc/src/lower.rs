@@ -3481,7 +3481,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 self.fmt_debug_push_typed(buf, ty, value, lines)
             }
             ty::Tuple(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
+            ty::Slice(_) | ty::Array(..) if debug => self.fmt_debug_push_typed(buf, ty, value, lines),
             ty::Adt(..) if debug => {
+                if self.fmt_debug_sequence_element(ty).is_some() {
+                    return self.fmt_debug_push_typed(buf, ty, value, lines);
+                }
                 // Use the bound value: invoking Debug on the original
                 // expression would evaluate a constructor a second time.
                 let text = if Self::fmt_repeatable(arg) {
@@ -3699,6 +3703,55 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    fn fmt_debug_sequence_element(&self, ty: ty::Ty<'tcx>) -> Option<ty::Ty<'tcx>> {
+        match ty.kind() {
+            ty::Slice(element) | ty::Array(element, _) => Some(*element),
+            ty::Adt(def, args)
+                if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
+                    && self.program.types.global_allocator(args) =>
+            {
+                Some(args.type_at(0))
+            }
+            _ => None,
+        }
+    }
+
+    // Sequence Debug is a read-only scan. Blood has no borrowed element
+    // iterator for every representable element type, so clone each structural
+    // element out of the immutable sequence. That copy is unobservable for the
+    // same data types admitted by cloneable_data; handwritten Clone stays out.
+    fn fmt_debug_push_sequence(
+        &mut self,
+        buf: &str,
+        element: ty::Ty<'tcx>,
+        value: String,
+        lines: &mut Vec<String>,
+    ) -> Result<(), String> {
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        if !element.is_freeze(self.tcx, env)
+            || !self.program.types.cloneable_data(element)
+            || self.handwritten_clone(element)
+        {
+            return Err("fmt debug sequence element".into());
+        }
+        let at = self.unique_local("baFmtSeqAt".into());
+        let mut inner = Vec::new();
+        self.fmt_debug_push_typed(buf, element, format!("{value}[{at}].clone()"), &mut inner)?;
+        lines.push(format!(
+            "{{ let {at}: u64 = 0u64
+{buf}.push(\"[\")
+while {at} < {value}.len() {{
+if {at} != 0u64 {{ {buf}.push(\", \") }}
+{}
+{at} = {at} + 1u64
+}}
+{buf}.push(\"]\")
+}}",
+            inner.join("\n")
+        ));
+        Ok(())
+    }
+
     // Emit the Debug text of one value into the buffer. Integers and bool
     // are their Display text byte for byte; local types forward to their
     // translated Debug implementation. Strings, chars and floats escape or
@@ -3713,6 +3766,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // type is the concrete one, whose implementation the dynamic
         // dispatch selects anyway.
         let ty = self.check.expr_ty(arg).peel_refs();
+        if let Some(element) = self.fmt_debug_sequence_element(ty) {
+            let text = self.expr(arg)?;
+            let value = if Self::fmt_repeatable(arg) {
+                text
+            } else {
+                let bind = self.unique_local(format!("baFmtSeq{}", arg.hir_id.local_id.as_u32()));
+                lines.push(format!("let {bind} = {text}"));
+                bind
+            };
+            return self.fmt_debug_push_sequence(buf, element, value, lines);
+        }
         // Option and tuple values destructure into runtime bindings, so the
         // recursion below is type-driven; the other cases lower the operand
         // expression once and recurse the same way.
@@ -3817,6 +3881,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
     ) -> Result<(), String> {
         // Debug for every reference type forwards to its referent.
         let ty = ty.peel_refs();
+        if let Some(element) = self.fmt_debug_sequence_element(ty) {
+            return self.fmt_debug_push_sequence(buf, element, value, lines);
+        }
         if ty.is_bool() {
             lines.push(format!(
                 "if {value} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }}"
