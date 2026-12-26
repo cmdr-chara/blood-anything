@@ -4776,6 +4776,134 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         Ok(Some((loan, self.place_root(owner), owner_place, subject)))
     }
 
+    // Struct-variant match ergonomics can hand out several disjoint mutable
+    // field loans at once. Blood has no stored mutable loans, so bind a copy
+    // of every field and reconstruct the variant with a deferred store. The
+    // scan below rejects owner overlap and alias escapes; disjoint field
+    // copies therefore observe the same method calls and early-error state.
+    fn struct_variant_writeback(
+        &self,
+        head: &'tcx Expr<'tcx>,
+        arm: &'tcx hir::Arm<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Option<StructVariantWriteback<'tcx>> {
+        if arm.guard.is_some() || self.program.types.borrowed(output) {
+            return None;
+        }
+        if self
+            .program
+            .types
+            .mutable_view_output(normalized_signature(self.tcx, self.key).ok()?.output())
+        {
+            return None;
+        }
+        let PatKind::Struct(ref path, pattern_fields, _) = arm.pat.kind else {
+            return None;
+        };
+        let ctor = self.check.qpath_res(path, arm.pat.hir_id).opt_def_id()?;
+        let variant_did = if self.tcx.def_kind(ctor) == hir::def::DefKind::Variant {
+            ctor
+        } else {
+            self.tcx.parent(ctor)
+        };
+        if self.tcx.def_kind(variant_did) != hir::def::DefKind::Variant {
+            return None;
+        }
+        let place = match head.kind {
+            E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place) => place,
+            _ => head,
+        };
+        let mut root = place;
+        while let E::Field(base, _) = root.kind {
+            let ty = self.check.expr_ty(base).peel_refs();
+            let def = ty.ty_adt_def()?;
+            if self.check.expr_ty_adjusted(base).peel_refs() != ty
+                || !def.is_struct()
+                || !def.did().is_local()
+                || def.has_dtor(self.tcx)
+            {
+                return None;
+            }
+            root = base;
+        }
+        let E::Path(ref head_path) = root.kind else {
+            return None;
+        };
+        let Res::Local(scrut) = self.check.qpath_res(head_path, root.hir_id) else {
+            return None;
+        };
+        let scrut_ty = self.check.expr_ty(head);
+        let ty::Adt(adt, args) = scrut_ty.peel_refs().kind() else {
+            return None;
+        };
+        if !adt.did().is_local() || !adt.is_enum() || adt.has_dtor(self.tcx) {
+            return None;
+        }
+        let variant = adt
+            .variants()
+            .iter()
+            .find(|variant| variant.def_id == variant_did)?;
+        let mut bindings_by_name = HashMap::new();
+        for field in pattern_fields {
+            match field.pat.kind {
+                PatKind::Binding(_, key, _, None) => {
+                    bindings_by_name.insert(field.ident.name.as_str().to_owned(), key);
+                }
+                PatKind::Wild => {}
+                _ => return None,
+            }
+        }
+        let serial = arm.pat.hir_id.local_id.as_u32();
+        let mut fields = Vec::new();
+        let mut mutable_bindings = 0usize;
+        for (index, field) in variant.fields.iter().enumerate() {
+            let field_ty = self
+                .tcx
+                .type_of(field.did)
+                .instantiate(self.tcx, args)
+                .skip_normalization();
+            if !self.program.types.cloneable_data(field_ty) {
+                return None;
+            }
+            let key = bindings_by_name.get(field.name.as_str()).copied();
+            if let Some(key) = key {
+                if !matches!(
+                    self.check.instantiate(self.check.node_type(key)).kind(),
+                    ty::Ref(_, _, hir::Mutability::Mut)
+                ) {
+                    return None;
+                }
+                mutable_bindings += 1;
+                let mut scan = WritebackScan {
+                    check: &self.check,
+                    key,
+                    scrut,
+                    allowed: HashSet::new(),
+                    violation: false,
+                };
+                intravisit::Visitor::visit_expr(&mut scan, arm.body);
+                if scan.violation {
+                    return None;
+                }
+            }
+            fields.push(StructVariantField {
+                key,
+                name: ident(field.name),
+                source: self.unique_local(format!("baSwsrc{serial}_{index}")),
+                copy: self.unique_local(format!("baSwcopy{serial}_{index}")),
+            });
+        }
+        if mutable_bindings == 0 {
+            return None;
+        }
+        Some(StructVariantWriteback {
+            scrut,
+            place,
+            variant: ident(self.tcx.item_name(variant_did)),
+            fields,
+        })
+    }
+
     fn refmut_writeback(
         &self,
         head: &'tcx Expr<'tcx>,
@@ -11073,6 +11201,85 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                             continue;
                         }
                     }
+                    if let Some(writeback) =
+                        self.struct_variant_writeback(head, arm, self.check.expr_ty(e))
+                    {
+                        let outer = if matches!(writeback.place.kind, E::Path(_)) {
+                            self.bindings
+                                .get(&writeback.scrut)
+                                .cloned()
+                                .unwrap_or_else(|| self.local_name(writeback.scrut))
+                        } else {
+                            self.exclusive_place(writeback.place, &mut Vec::new())?
+                                .ok_or("unstable match owner")?
+                        };
+                        let saved: Vec<_> = writeback
+                            .fields
+                            .iter()
+                            .filter_map(|field| {
+                                field.key.map(|key| {
+                                    (key, self.bindings.insert(key, field.copy.clone()))
+                                })
+                            })
+                            .collect();
+                        let lowered = (|| {
+                            let enum_ty = self.ty(self.check.expr_ty(head).peel_refs())?;
+                            let mut lines = Vec::new();
+                            for field in &writeback.fields {
+                                lines.push(format!(
+                                    "let {} = ({}).clone()",
+                                    field.copy, field.source
+                                ));
+                            }
+                            let reconstruction = writeback
+                                .fields
+                                .iter()
+                                .map(|field| format!("{}: {}", field.name, field.copy))
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            lines.push(format!(
+                                "defer {outer} = {enum_ty}.{} {{ {reconstruction} }}",
+                                writeback.variant
+                            ));
+                            if let E::Block(arm_block, None) = arm.body.kind {
+                                lines.extend(self.statement_lines(arm_block)?);
+                                match arm_block.expr {
+                                    Some(tail) if self.check.expr_ty(tail).is_unit() => {
+                                        lines.push(self.expr(tail)?);
+                                    }
+                                    Some(tail) => lines.push(self.direct_value(tail)?),
+                                    None => {}
+                                }
+                            } else if self.check.expr_ty(arm.body).is_unit() {
+                                lines.push(self.expr(arm.body)?);
+                            } else {
+                                lines.push(self.direct_value(arm.body)?);
+                            }
+                            Ok::<_, String>(block(&lines))
+                        })();
+                        for (key, previous) in saved {
+                            match previous {
+                                Some(previous) => {
+                                    self.bindings.insert(key, previous);
+                                }
+                                None => {
+                                    self.bindings.remove(&key);
+                                }
+                            }
+                        }
+                        let body = lowered?;
+                        let pattern_fields = writeback
+                            .fields
+                            .iter()
+                            .map(|field| format!("{}: {}", field.name, field.source))
+                            .collect::<Vec<_>>()
+                            .join(", ");
+                        cases.push(format!(
+                            ".{} {{ {pattern_fields} }} => {body}",
+                            writeback.variant
+                        ));
+                        continue;
+                    }
                     if let Some(writeback) = self.refmut_writeback(head, arm) {
                         let serial = arm.pat.hir_id.local_id.as_u32();
                         let source = self.unique_local(format!("baWsrc{serial}"));
@@ -11297,6 +11504,20 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             )),
         }
     }
+}
+
+struct StructVariantField {
+    key: Option<hir::HirId>,
+    name: String,
+    source: String,
+    copy: String,
+}
+
+struct StructVariantWriteback<'tcx> {
+    scrut: hir::HirId,
+    place: &'tcx Expr<'tcx>,
+    variant: String,
+    fields: Vec<StructVariantField>,
 }
 
 struct Writeback<'tcx> {
