@@ -7756,6 +7756,38 @@ fn image_cow_snapshots() {
 }
 
 
+
+fn set_matches_debug() {
+    fn emit<Mask: Fn(usize) -> bool>(label: &str, len: usize, capacity: usize, matched: Mask, expected: String) {
+        let which = (0..capacity)
+            .map(|index| if matched(index) { "true" } else { "false" })
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!("test \"{label}\" {{");
+        println!(
+            "    assert regexset__bytes__SetMatches_fmt_debug(SetMatches {{ field0: Ext_regex_automata__PatternSet {{ len: {len}u64, which: [{which}] }} }}) == {expected:?}"
+        );
+        println!(
+            "    assert regexset__string__SetMatches_fmt_debug(SetMatches_2 {{ field0: Ext_regex_automata__PatternSet {{ len: {len}u64, which: [{which}] }} }}) == {expected:?}"
+        );
+        println!("}}\n");
+    }
+
+    let set = regex::RegexSet::new(["a", "b", "x+"]).unwrap();
+    for (name, haystack) in [("none", "ccc"), ("one", "a"), ("two", "ab"), ("repeat", "xxa")] {
+        let matches = set.matches(haystack);
+        let len = matches.iter().count();
+        let expected = format!("{matches:?}");
+        emit(
+            &format!("regexset derived debug {name}"),
+            len,
+            3,
+            |index| matches.matched(index),
+            expected,
+        );
+    }
+}
+
 fn operator_mir_algorithms() {
     use the_algorithms_rust::ciphers::{tea_decrypt, tea_encrypt};
     use the_algorithms_rust::conversions::int_to_roman;
@@ -7965,6 +7997,7 @@ fn main() {
             regex_matches();
             regex_debug_text();
             regex_set_matches();
+            set_matches_debug();
             regex_capture_names();
             regexset_patterns();
             regex_capture_accessors();
