@@ -1865,11 +1865,43 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut cases = Vec::new();
         let mut targets = Vec::new();
         for &imp in &self.program.types.implementations[&tr] {
-            let target = *self
-                .tcx
-                .impl_item_implementor_ids(imp)
-                .get(&method)
+            let tcx = self.tcx;
+            let target = if let Some(&id) = tcx.impl_item_implementor_ids(imp).get(&method) {
+                Key::original(id)
+            } else {
+                // The enum variant fixes Self. Resolve just this variant's
+                // inherited body, so nested calls see its concrete overrides.
+                if tcx.trait_of_assoc(method) != Some(tr)
+                    || !tcx.defaultness(method).has_value()
+                    || tcx.generics_of(method).count() != 1
+                    || !self.program.functions.contains_key(&Key::original(method))
+                    || !matches!(
+                        normalized_signature(tcx, Key::original(method))?.inputs()[0].kind(),
+                        ty::Ref(_, inner, _) if *inner == tcx.types.self_param
+                    )
+                {
+                    return Err("default trait method".into());
+                }
+                let site = tcx
+                    .impl_trait_ref(imp)
+                    .instantiate_identity()
+                    .skip_normalization()
+                    .args;
+                let instance = ty::Instance::try_resolve(
+                    tcx,
+                    ty::TypingEnv::fully_monomorphized(),
+                    method,
+                    site,
+                )
+                .ok()
+                .flatten()
+                .filter(|instance| instance.def_id() == method)
                 .ok_or("default trait method")?;
+                Key {
+                    id: method,
+                    args: Some(instance.args),
+                }
+            };
             targets.push((imp, target));
         }
         // Moving the enum requires restoring its payload on every branch,
@@ -1877,9 +1909,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mutable = targets.iter().any(|(_, target)| {
             self.program
                 .functions
-                .get(&Key::original(*target))
+                .get(target)
                 .is_some_and(|f| f.effects.mutable.contains(&0))
         });
+        let pure_argument = |arg: &&Expr<'tcx>| {
+            Self::pure_projection(arg)
+                || matches!(arg.kind, E::Call(fun, fields)
+                    if matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
+                        if matches!(self.tcx.def_kind(*id), DefKind::Ctor(..)))
+                        && fields.iter().all(Self::pure_projection))
+        };
+        if mutable
+            && targets.iter().any(|(_, target)| target.args.is_some())
+            && (!matches!(args[0].kind, E::Path(_)) || !args[1..].iter().all(pure_argument))
+        {
+            // A computed receiver could run twice on restore. An early
+            // return in an argument could skip restoration altogether.
+            return Err("mutable default dispatch expression".into());
+        }
         for (imp, target) in targets {
             let variant = self.ty(self
                 .tcx
@@ -1887,18 +1934,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .instantiate_identity()
                 .skip_normalization())?;
             let start = self.calls.len();
-            let mut call = self.invoke(Key::original(target), args, Some("baPayload"))?;
+            let mut call = self.invoke(target, args, Some("baPayload"))?;
             // Catch the selected method in each arm. Failures evaluating
             // the arguments still propagate to the enclosing function.
             if capture {
                 call = self.capture_invocation(start, call)?;
                 if call.starts_with("(try ") {
-                    let output = normalized_signature(self.tcx, Key::original(target))?.output();
+                    let output = normalized_signature(self.tcx, target)?.output();
                     let result_ty = self.ty(output)?;
                     call = self.normalize_capture(call, result_ty)?;
                 }
             }
-            let effects = &self.program.functions[&Key::original(target)].effects;
+            let effects = &self.program.functions[&target].effects;
             if mutable {
                 let restore = format!("{receiver} = {name}.As{variant}(move baPayload)");
                 let on_error = if effects.fails.is_empty() {
