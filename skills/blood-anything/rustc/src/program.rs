@@ -385,7 +385,6 @@ fn callable<'tcx>(
         .collect();
     // FnMut and FnOnce may carry mutable or consumed state. Their
     // projected returns require the dedicated forwarding path below.
-    let shared = kinds.contains(&ty::ClosureKind::Fn);
     let mutable_receiver = kinds.contains(&ty::ClosureKind::FnMut)
         && tcx.fn_sig(id).instantiate_identity().skip_normalization().skip_binder()
             .inputs().first().is_some_and(|ty| matches!(ty.kind(),
@@ -402,19 +401,33 @@ fn callable<'tcx>(
         };
         if let ty::Alias(_, alias) = inner.kind()
             && let ty::AliasTyKind::Projection { def_id } = alias.kind
-            && (shared
-                || mutable_receiver
-                || ty.is_ref()
-                || tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
-                || (tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
-                    && tcx.item_name(def_id).as_str() == "Item"))
             && let ty::Param(owner) = alias.args.type_at(0).kind()
         {
-            return Ok(projection_name(
-                tcx,
-                projection_owner_name(owner.name, owner.index),
-                def_id,
-            ));
+            let legacy = ty.is_ref()
+                || tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
+                || (tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
+                    && tcx.item_name(def_id).as_str() == "Item");
+            let exact_copy_projection_callback = tcx.trait_of_assoc(id).is_some_and(|owner| {
+                let sig = tcx.instantiate_bound_regions_with_erased(
+                    tcx.fn_sig(id).instantiate_identity().skip_normalization(),
+                );
+                crate::lower::callback_bounds(tcx, id, owner, sig.inputs())
+            });
+            // Shared Fn values can carry an arbitrary projection once the
+            // signature declares its witness. FnMut also needs proof that the
+            // callback object is forwarded without duplicating its state: either
+            // the copied-receiver shape with Copy inputs/result, or the exact
+            // same Copy projection throughout the callback signature.
+            let generalized = kinds.contains(&ty::ClosureKind::Fn)
+                || ((mutable_receiver || exact_copy_projection_callback)
+                    && kinds.contains(&ty::ClosureKind::FnMut));
+            if legacy || generalized {
+                return Ok(projection_name(
+                    tcx,
+                    projection_owner_name(owner.name, owner.index),
+                    def_id,
+                ));
+            }
         }
         types.blood(ty)
     };
@@ -425,7 +438,7 @@ fn callable<'tcx>(
             callable_type(*ty).map(|ty| if *consume { format!("move {ty}") } else { ty })
         })
         .collect::<Result<Vec<_>, _>>();
-    let output = if shared || mutable_receiver { callable_type(output) } else { types.blood(output) };
+    let output = callable_type(output);
     let (inputs, output) = match (inputs, output) {
         (Ok(inputs), Ok(output)) => (inputs.join(", "), output),
         (Err(error), _) | (_, Err(error)) => {
@@ -3765,8 +3778,7 @@ impl<'tcx> Program<'tcx> {
             || !op.owner.is_local()
             || (!free_function
                 && (tcx.trait_of_assoc(op.method) != Some(op.owner)
-                    || !tcx.defaultness(op.method).has_value()
-                    || !associated_types(tcx, op.owner).is_empty()))
+                    || !tcx.defaultness(op.method).has_value()))
         {
             return Vec::new();
         }

@@ -123,10 +123,10 @@ test "callback defaults {n}" {{
             (root / "port/callback_test.blood").write_text(checks)
             self.assertIn("passed=3", self.command("blood", "test", cwd=root / "port"))
 
-    def test_concrete_witness_and_override_survive(self):
+    def test_concrete_witness_override_and_default_dispatch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
-            code = self.translate(root, """
+            source = """
 pub trait Value: Copy {
     type Item: Copy;
     fn get(&self) -> i32;
@@ -143,16 +143,38 @@ impl Value for i32 {
     fn apply<F: FnMut(i32) -> i32>(&mut self, mut f: F) { *self = f(*self); }
     fn mapped<F: FnMut(i32) -> i32>(&self, mut f: F) -> Self { f(*self) + 100 }
 }
+impl Value for u8 {
+    type Item = u8;
+    fn get(&self) -> i32 { *self as i32 + 7 }
+    fn apply<F: FnMut(u8) -> u8>(&mut self, mut f: F) { *self = f(*self); }
+}
 pub fn read<T: Value>(x: T) -> i32 { x.get() }
 pub fn overridden(x: i32) -> i32 { x.mapped(|v| v + 5) }
-""")
+pub fn open_value<T: Value>(x: T) -> T { x.mapped(|v| v) }
+"""
+            code = self.translate(root, source)
             self.assertIn("impl BaTrait_Value<i32> for i32", code)
-            self.assertIn("TODO Value::mapped", code)
+            self.assertIn("impl BaTrait_Value<u8> for u8", code)
+            self.assertIn("fn mapped__move_Self_Item_____Self_Item", code)
+            self.assertIn("i32_mapped(this", code)
+            self.assertIn("mapped<u8, u8>(move this", code)
+            self.assertNotIn("TODO Value::mapped", code)
+
+            (root / "oracle.rs").write_text(source + """
+fn main() {
+    println!("{} {}", open_value(4i32), open_value(4u8));
+}
+""")
+            self.command("rustc", "+" + TOOLCHAIN, "oracle.rs", cwd=root)
+            expected = self.command(root / "oracle", cwd=root).split()
+            self.assertEqual(expected, ["104", "4"])
             (root / "port/override_test.blood").write_text("""
 namespace baport
-test "retained witness and concrete override" {
+test "retained witness override and default dispatch" {
     assert read<i32, i32>(move 4) == 11
     assert overridden(4) == 109
+    assert open_value<i32, i32>(move 4) == 104
+    assert open_value<u8, u8>(move 4) == 4u8
 }
 """)
             self.assertIn("passed=1", self.command("blood", "test", cwd=root / "port"))
@@ -183,6 +205,6 @@ pub trait Affine: Copy {
 """)
             report = json.loads((root / "port/translation.json").read_text())
             todos = {row["name"]: row["todo"] for row in report["functions"]}
-            self.assertTrue(todos["open"])
+            self.assertIsNone(todos["open"])
             self.assertEqual(todos["bounded"], "generic trait operation")
             self.assertEqual(todos["affine"], "generic trait operation")
