@@ -188,7 +188,7 @@ fn numeric_literal(expr: &Expr<'_>) -> bool {
 // associated types as trait parameters and declare only the operations used,
 // with the method arguments fixed by the call site.
 #[derive(Clone)]
-pub struct Operation {
+pub struct Operation<'tcx> {
     pub owner: DefId,
     pub method: DefId,
     pub name: String,
@@ -200,7 +200,8 @@ pub struct Operation {
     // concrete fail-channel payload instead of forwarding the wrapper.
     pub error_value: bool,
     pub constant: bool,
-    pub projection: Option<DefId>,
+    // The associated type and the Rust arguments of the projected operation.
+    pub projection: Option<(DefId, ty::GenericArgsRef<'tcx>)>,
     pub concrete_witness: bool,
 }
 
@@ -653,7 +654,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             fallible: false,
             error_value: false,
             constant: true,
-            projection,
+            projection: projection.map(|assoc| (assoc, args)),
             concrete_witness: false,
         });
         let owner = trait_name(tcx, owner);
@@ -1772,7 +1773,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             fallible: channel_error || error_value,
             error_value,
             constant: false,
-            projection,
+            projection: projection.map(|assoc| (assoc, site)),
             concrete_witness: implementor
                 .is_some_and(|implementor| !implementor.has_non_region_param()),
         };

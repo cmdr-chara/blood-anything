@@ -103,7 +103,7 @@ pub struct Function<'tcx> {
     pub streams: HashMap<u32, ty::Ty<'tcx>>,
     // std::io::Read parameters received as the bytes a bridge has read.
     pub readers: HashSet<u32>,
-    pub operations: Vec<Operation>,
+    pub operations: Vec<Operation<'tcx>>,
     pub output: String,
     pub loan_projection: Option<LoanProjection<'tcx>>,
     pub snapshot_text: bool,
@@ -3229,6 +3229,40 @@ fn constant_value<'tcx>(
     render_scalar(ty, bits, width, suffix)
 }
 
+// A projection can be an argument of the trait rather than its Self
+// type. Resolve the entire concrete trait reference, including the
+// direction of the conversion, and use only an existing translated body.
+fn projected_static_key<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    method: DefId,
+    assoc: DefId,
+    site: ty::GenericArgsRef<'tcx>,
+    projected: Ty<'tcx>,
+) -> Option<Key<'tcx>> {
+    let mut types = [site[0].as_type()?, site[1].as_type()?];
+    let index = match (types[0].is_primitive(), types[1].is_primitive()) {
+        (true, false) => 1,
+        (false, true) => 0,
+        _ => return None,
+    };
+    let ty::Alias(_, alias) = types[index].kind() else {
+        return None;
+    };
+    if !matches!(alias.kind, ty::AliasTyKind::Projection { def_id } if def_id == assoc)
+        || alias.args.len() != 1
+    {
+        return None;
+    }
+    types[index] = projected;
+    let args = tcx.mk_args(&[types[0].into(), types[1].into()]);
+    let env = ty::TypingEnv::fully_monomorphized();
+    let instance = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
+    Some(Key {
+        id: instance.def_id(),
+        args: (!instance.args.is_empty()).then_some(instance.args),
+    })
+}
+
 fn operator_impl<'tcx>(tcx: TyCtxt<'tcx>, tr: DefId, ty: ty::Ty<'tcx>) -> Option<DefId> {
     let candidates: Vec<_> = tcx
         .all_impls(tr)
@@ -4653,7 +4687,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if operation.constant {
                     let mut dispatch_ty = implementor_ty;
                     let mut dispatch_imp = imp;
-                    if let Some(assoc) = operation.projection {
+                    if let Some((assoc, _)) = operation.projection {
                         let Some(implemented) = implemented_type(tcx, implementor_ty, assoc) else {
                             supported = false;
                             break;
@@ -4699,7 +4733,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 let mut dispatch_ty = implementor_ty;
                 let mut dispatch_imp = imp;
-                if let Some(assoc) = operation.projection {
+                let mut resolved = None;
+                if let Some((assoc, site)) = operation.projection {
                     let Some(implemented) = implemented_type(tcx, implementor_ty, assoc) else {
                         supported = false;
                         break;
@@ -4713,13 +4748,26 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                         supported = false;
                         break;
                     };
-                    let Some(found) = operator_impl(tcx, method_trait, dispatch_ty) else {
+                    if method_trait.is_local()
+                        && site.len() == 2
+                        && tcx.generics_of(method_trait).count() == 2
+                        && !tcx.associated_item(operation.method).is_method()
+                    {
+                        resolved =
+                            projected_static_key(tcx, operation.method, assoc, site, dispatch_ty);
+                        if resolved.is_none() {
+                            supported = false;
+                            break;
+                        }
+                    } else if let Some(found) = operator_impl(tcx, method_trait, dispatch_ty) {
+                        dispatch_imp = found;
+                    } else {
                         supported = false;
                         break;
-                    };
-                    dispatch_imp = found;
+                    }
                 }
                 if operation.projection.is_some()
+                    && resolved.is_none()
                     && dispatch_ty.is_primitive()
                     && let Some(operator) = primitive_operation(
                         tcx.item_name(operation.method).as_str(),
@@ -4766,7 +4814,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     ));
                     continue;
                 }
-                let key = program.witness_key(operation, dispatch_imp, dispatch_ty);
+                let key = resolved
+                    .unwrap_or_else(|| program.witness_key(operation, dispatch_imp, dispatch_ty));
                 let Some(function) = program.functions.get(&key) else {
                     supported = false;
                     break;

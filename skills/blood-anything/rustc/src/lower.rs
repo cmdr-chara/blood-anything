@@ -220,7 +220,7 @@ pub struct Lower<'a, 'tcx> {
     check: Checked<'tcx>,
     pub effects: Effects,
     pub calls: Vec<Call<'tcx>>,
-    pub operations: Vec<Operation>,
+    pub operations: Vec<Operation<'tcx>>,
     pub request: Option<Key<'tcx>>,
     pub fatal: bool,
     pub storable: std::collections::BTreeSet<String>,

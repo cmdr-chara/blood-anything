@@ -989,7 +989,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             fallible: false,
             error_value: false,
             constant: false,
-            projection,
+            projection: projection.map(|assoc| (assoc, method_args)),
             concrete_witness: false,
         });
         let owner_name = trait_name(self.tcx(), owner);
