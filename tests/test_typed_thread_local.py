@@ -682,6 +682,78 @@ test "drain and reuse" {
         )
         self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
 
+    def test_text_set_guards(self):
+        source = r'''
+use std::cell::RefCell;
+use std::collections::HashSet;
+thread_local! { static NAMES: RefCell<HashSet<String>> = RefCell::default(); }
+pub fn clear_names() { NAMES.with(|s| s.borrow_mut().clear()); }
+pub fn add(text: &str) -> bool { NAMES.with(|s| s.borrow_mut().insert(text.to_string())) }
+pub fn remember(text: &str) {
+    if !text.is_empty() { NAMES.with(|s| s.borrow_mut().insert(text.to_string())); }
+}
+pub fn known(text: &str) -> bool { NAMES.with(|s| s.borrow().contains(text)) }
+pub fn count() -> usize { NAMES.with(|s| s.borrow().len()) }
+pub fn exclusive(text: &str) -> bool { NAMES.with(|s| s.borrow_mut().contains(text)) }
+pub fn reenter(text: &str) -> bool {
+    NAMES.with(|s| s.borrow().contains({ clear_names(); text }))
+}
+pub struct Other;
+impl Other { fn to_string(&self) -> String { clear_names(); String::new() } }
+pub fn custom(text: Other) -> bool { NAMES.with(|s| s.borrow_mut().insert(text.to_string())) }
+'''
+        report = self.translate(source)
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertTrue({"exclusive", "reenter", "custom"} <= blocked, blocked)
+        code = (self.port / "port.blood").read_text()
+        service = re.search(r"fn known\(.*?needs \{ (BaThreadCollection\d+) \}", code)[1]
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for text in ["", "水", "café", "水", "cafe", ""] {
+        println!("        assert known({text:?}) == {}", known(text));
+        remember(text);
+        println!("        remember({text:?})");
+        println!("        assert known({text:?}) == {}", known(text));
+        println!("        assert add({text:?}) == {}", add(text));
+        println!("        assert count() == {}u64", count());
+    }
+    clear_names();
+    println!("        clear_names()");
+    println!("        assert count() == {}u64", count());
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        (self.port / "names_test.blood").write_text('''namespace baport
+fn member(items: Vec<str>, value: str) -> bool {
+    for item in items { if item == value { return true } }
+    false
+}
+layer Names: ''' + service + ''' {
+    let state: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new<Vec<str>>([])
+    fn len() -> u64 { state.with(|mut items| items.len()) }
+    fn clear() { state.with(|mut items| items.clear()) }
+    fn contains(value: str) -> bool { state.with(|mut items| member(items, value)) }
+    fn insert(value: str) -> bool {
+        state.with(|mut items| {
+            let fresh = !member(items, value)
+            if fresh { items.push(value.clone()) }
+            fresh
+        })
+    }
+}
+test "text membership and duplicate insertion" {
+    provide { Names } {
+''' + checks + "    }\n}\n")
+        subprocess.run(["blood", "check", "--all-errors", "--db", self.root / "check"],
+                       cwd=self.port, check=True)
+        result = subprocess.check_output(["blood", "test", "--engine", "native", "--db",
+                                          self.root / "native"], cwd=self.port, text=True)
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
     def test_collection_guards(self):
         source = r'''
 use std::cell::RefCell;

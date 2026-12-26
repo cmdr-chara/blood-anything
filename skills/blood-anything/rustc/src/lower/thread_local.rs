@@ -68,6 +68,8 @@ enum GuardOp<'tcx> {
     None,
     Push(Ty<'tcx>, &'tcx Expr<'tcx>),
     Take(Ty<'tcx>),
+    ContainsText(&'tcx Expr<'tcx>),
+    InsertText(&'tcx Expr<'tcx>),
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
@@ -119,6 +121,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ("Collection", collection.to_owned()),
                 GuardOp::Reset | GuardOp::Some | GuardOp::None =>
                     ("Option", "fn present() -> bool;\n    fn reset();".to_owned()),
+                GuardOp::ContainsText(_) | GuardOp::InsertText(_) => ("Collection", format!(
+                    "{collection}\n    fn contains(value: str) -> bool;\n    fn insert(value: str) -> bool;"
+                )),
                 GuardOp::Push(element, _) | GuardOp::Take(element) => {
                     let item = self.ty(element)?;
                     ("Collection", format!(
@@ -134,7 +139,8 @@ impl<'tcx> Lower<'_, 'tcx> {
             // another. Keep the richer interface regardless of visit order.
             let declaration = format!("pub service {service} {{\n    {methods}\n}}");
             let entry = &self.program.types.witness_declarations;
-            if matches!(operation, GuardOp::Push(..) | GuardOp::Take(_)) {
+            if matches!(operation, GuardOp::Push(..) | GuardOp::Take(_)
+                | GuardOp::ContainsText(_) | GuardOp::InsertText(_)) {
                 entry.borrow_mut().insert(service.clone(), declaration);
             } else {
                 entry.borrow_mut().entry(service.clone()).or_insert(declaration);
@@ -149,6 +155,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 GuardOp::None => format!("(!{service}.present())"),
                 GuardOp::Push(_, value) => format!("{service}.push({})", self.expr(value)?),
                 GuardOp::Take(_) => format!("{service}.take()"),
+                GuardOp::ContainsText(value) => format!("{service}.contains({})", self.expr(value)?),
+                GuardOp::InsertText(value) => format!("{service}.insert({})", self.expr(value)?),
             }));
         }
         if tcx.item_name(method).as_str() == "with"
@@ -473,6 +481,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 || args.type_at(0).ty_adt_def().is_some_and(|d|
                     tcx.is_lang_item(d.did(), crate::LangItem::String)));
         let optional = tcx.is_lang_item(payload.did(), crate::LangItem::Option);
+        let text_set = tcx.is_diagnostic_item(sym::HashSet, payload.did())
+            && args.type_at(0).ty_adt_def().is_some_and(|d|
+                tcx.is_lang_item(d.did(), crate::LangItem::String));
         if !optional && ![sym::Vec, sym::HashMap, sym::HashSet, sym::BTreeMap]
             .iter().any(|&item| tcx.is_diagnostic_item(item, payload.did()))
         {
@@ -486,6 +497,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         };
         let guard = match body.value.kind {
             E::MethodCall(_, guard, [], _) => guard,
+            E::MethodCall(_, guard, [_], _) if text_set => guard,
             E::MethodCall(_, guard, [value], _) if vector
                 && self.check.expr_ty(value) == args.type_at(0)
                 && self.cell_payload(args.type_at(0))
@@ -528,6 +540,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let method = inherent(body.value, payload)?;
         if let E::MethodCall(_, _, [value], _) = body.value.kind {
+            if text_set {
+                // The provider borrows the real set before allocating the
+                // owned String or invoking its hasher. Only pass a bare &str.
+                let text = |expr: &'tcx Expr<'tcx>| {
+                    self.cell_input(expr) && matches!(*self.check.expr_ty(expr).kind(),
+                        ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
+                };
+                return match (access.as_str(), method.as_str()) {
+                    ("borrow", "contains") if text(value) => Some(GuardOp::ContainsText(value)),
+                    ("borrow_mut", "insert")
+                        if let E::MethodCall(_, input, [], _) = value.kind
+                        && text(input)
+                        && let Some(id) = self.check.type_dependent_def_id(value.hir_id)
+                        && !id.is_local()
+                        && matches!(tcx.def_path_str(id).as_str(),
+                            "std::string::ToString::to_string" | "alloc::string::ToString::to_string")
+                        => Some(GuardOp::InsertText(input)),
+                    _ => None,
+                };
+            }
             return (access.as_str() == "borrow_mut" && method.as_str() == "push")
                 .then_some(GuardOp::Push(args.type_at(0), value));
         }
