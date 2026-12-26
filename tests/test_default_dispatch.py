@@ -182,6 +182,57 @@ pub fn through(x: &dyn Child) -> u32 { x.value() }
             self.assertIn("default trait method", code)
             self.assertNotIn("fn through(", code)
 
+    def test_cast_event_payload(self):
+        source = """
+pub enum Event { Level(i32) }
+pub trait Sink {
+    fn set(&mut self, value: i32);
+    fn accept(&mut self, event: Event) {
+        match event { Event::Level(value) => self.set(value) }
+    }
+}
+pub struct Record(pub i32);
+impl Sink for Record { fn set(&mut self, value: i32) { self.0 = value; } }
+pub fn notify(sink: &mut dyn Sink, level: f32) {
+    sink.accept(Event::Level((level * 100.0) as i32));
+}
+pub fn skipped(sink: &mut dyn Sink, level: f32) {
+    sink.accept(Event::Level((if level < 0.0 { return; } else { level }) as i32));
+}
+"""
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            code = self.translate(root, source)
+            self.assertNotIn("fn skipped(", code)
+            self.assertIn("mutable default dispatch expression", code)
+            (root / "oracle.rs").write_text(source + """
+fn main() {
+    for level in [-0.125, 0.0, 1.75, f32::NAN, f32::INFINITY] {
+        let mut record = Record(1);
+        notify(&mut record, level);
+        println!("{} {}", level.to_bits(), record.0);
+    }
+}
+""")
+            self.command("rustc", "+" + TOOLCHAIN, "oracle.rs", cwd=root)
+            expected = self.command(root / "oracle", cwd=root)
+            checks = "namespace baport\n"
+            for line in expected.splitlines():
+                bits, value = line.split()
+                checks += f"""
+test "level {bits}" {{
+    let sink = DynSink.AsRecord(Record {{ field0: 1 }})
+    notify(mut sink, f32.from_bits({bits}u32))
+    let actual = match sink {{ .AsRecord(record) => record.field0 }}
+    assert actual == {value}
+    let direct = Record {{ field0: 0 }}
+    accept<Record>(mut direct, move Event.Level {{ field0: {value} }})
+    assert direct.field0 == {value}
+}}
+"""
+            (root / "port/event_test.blood").write_text(checks)
+            self.assertIn("passed=5", self.command("blood", "test", cwd=root / "port"))
+
     def test_private_float_dispatch(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

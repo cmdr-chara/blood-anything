@@ -2291,12 +2291,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .get(target)
                 .is_some_and(|f| f.effects.mutable.contains(&0))
         });
-        let pure_argument = |arg: &&Expr<'tcx>| {
+        // A numeric cast is evaluated once, inside the selected branch.
+        // Its operand must still be safe before the receiver is restored.
+        let pure_value = |arg: &Expr<'tcx>| {
             Self::pure_projection(arg)
+                || matches!(arg.kind, E::Cast(value, _)
+                    if self.check.expr_ty(arg).is_numeric()
+                        && self.check.expr_ty(value).is_numeric()
+                        && Self::pure_projection(value))
+        };
+        let pure_argument = |arg: &&Expr<'tcx>| {
+            pure_value(arg)
                 || matches!(arg.kind, E::Call(fun, fields)
                     if matches!(self.check.expr_ty(fun).kind(), ty::FnDef(id, _)
                         if matches!(self.tcx.def_kind(*id), DefKind::Ctor(..)))
-                        && fields.iter().all(Self::pure_projection))
+                        && fields.iter().all(pure_value))
         };
         if mutable
             && (owner != tr || targets.iter().any(|(_, target)| target.args.is_some()))
