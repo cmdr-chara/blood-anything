@@ -603,13 +603,28 @@ pub fn effect(xs: &[Option<u32>]) -> bool {
     let ok = xs.iter().all({ calls += 1; Option::is_some });
     ok && calls == 1
 }
-pub fn dynamic(xs: &[Result<u32, u32>], f: fn(&Result<u32, u32>) -> bool) -> bool {
-    xs.iter().any(f)
-}
 """)
         items = {f["name"]: f for f in report["functions"]}
-        for name in ["effect", "dynamic"]:
-            self.assertEqual(items[name]["todo"], "iterator callback is not a closure", name)
+        self.assertEqual(items["effect"]["todo"], "iterator callback is not a closure")
+
+    def test_function_pointer_predicates(self):
+        report = self.translate(r"""
+pub fn any_value(xs: &[Result<u32, u32>], f: fn(&Result<u32, u32>) -> bool) -> bool {
+    xs.iter().any(f)
+}
+pub fn all_chars(s: &str, f: fn(char) -> bool) -> bool { s.chars().all(f) }
+fn is_seven(x: &Result<u32, u32>) -> bool { *x == Ok(7) }
+fn is_x(c: char) -> bool { c == 'x' }
+pub fn check(n: u32) -> u32 {
+    let xs = [Err(7), Ok(n % 10), Ok(7)];
+    let s = match n % 3 { 0 => "", 1 => "xxx", _ => "x猫x" };
+    let a = any_value(&xs[..(n % 4) as usize], is_seven);
+    let b = all_chars(s, is_x);
+    a as u32 + 2 * b as u32
+}
+""", "--verify", "--edges", "--count", "50")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertIn("check", report["verified_symbols"])
 
     def test_sibling_function_items(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -670,9 +685,8 @@ fn main() {
             (port / "linked_test.blood").write_text(oracle)
             subprocess.run(["blood", "test"], cwd=port, check=True)
 
-    def test_reject_dynamic_or_effectful_items(self):
+    def test_reject_effectful_items(self):
         report = self.translate(r"""
-pub fn dynamic(s: &str, f: fn(char) -> bool) -> bool { s.chars().all(f) }
 fn is_whitespace(c: char) -> bool { c == 'x' }
 pub fn effects(s: &str) -> usize {
     let mut calls = 0;
@@ -686,7 +700,7 @@ pub fn effects_std(s: &str) -> usize {
 }
 """)
         items = {f["name"]: f for f in report["functions"]}
-        for name in ["dynamic", "effects", "effects_std"]:
+        for name in ["effects", "effects_std"]:
             self.assertEqual(items[name]["todo"], "iterator callback is not a closure", name)
 
 

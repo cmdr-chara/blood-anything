@@ -6289,6 +6289,13 @@ fn regex_builders() {
 
 
 fn regex_debug_text() {
+    println!("test \"escape metacharacters and preserve unicode\" {{");
+    for text in ["", "hello", "a+b? é", "\\.*+?()|[]{}^$#&-~", "行\n次", "λ\\λ"] {
+        let escaped = regex::escape(text);
+        let blood = |s: &str| format!("{s:?}").replace('$', "\\u{24}");
+        println!("    assert escape({}) == {}", blood(text), blood(&escaped));
+    }
+    println!("}}");
     // Regex/Match construction is oracle-backed by the real engine. The
     // private Key/Value renderers cannot be constructed directly in Rust, so
     // their expected fragments are parsed out of the real Captures Debug map.

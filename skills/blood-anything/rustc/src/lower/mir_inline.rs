@@ -3315,6 +3315,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             if self.tcx().is_lang_item(def.did(), crate::LangItem::String) {
                 return Ok("\"\"".into());
             }
+            if Some(def.did()) == self.str_chars_def() {
+                return Ok("(\"\", 0u64)".into());
+            }
             if self
                 .tcx()
                 .is_diagnostic_item(rustc_span::sym::Vec, def.did())
@@ -3414,6 +3417,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     }
 
     fn machine_local_type(&mut self, ty: Ty<'tcx>) -> Result<String, String> {
+        if let ty::Adt(def, _) = ty.kind()
+            && self.tcx().is_lang_item(def.did(), crate::LangItem::String)
+        {
+            return Ok("str".into());
+        }
+        if let ty::Adt(def, _) = ty.kind()
+            && Some(def.did()) == self.str_chars_def()
+        {
+            return Ok("(str, u64)".into());
+        }
+        if let ty::Adt(def, args) = ty.kind()
+            && self
+                .tcx()
+                .is_diagnostic_item(rustc_span::sym::Vec, def.did())
+            && self.lower.program.types.global_allocator(args)
+        {
+            let element = self.machine_local_type(args.type_at(0))?;
+            return Ok(format!("Vec<{element}>"));
+        }
         if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
             if inner.is_str() {
                 return Ok("str".into());
@@ -4006,6 +4028,45 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             lines.push(format!("baMbb = {}u32", next.as_u32()));
                             mutation_done = true;
                         }
+                        let string_edit = self.lower.inherent_string_method(id);
+                        if string_edit
+                            && args.len() == 2
+                            && matches!(self.tcx().item_name(id).as_str(), "reserve" | "reserve_exact")
+                        {
+                            let value = self.eval_operand(&args[1].node, &env)?;
+                            let max = (1u64
+                                << (self.tcx().data_layout.pointer_size().bits() - 1))
+                                - 1;
+                            lines.push(format!(
+                                "assert {} <= {max}u64 - {receiver}.len()",
+                                value.text
+                            ));
+                            lines.push(format!("baMbb = {}u32", next.as_u32()));
+                            mutation_done = true;
+                        }
+                        if string_edit
+                            && self.tcx().item_name(id).as_str() == "push"
+                            && args.len() == 2
+                            && self.instantiate_ty(args[1].node.ty(&self.body.local_decls, self.tcx())) == self.tcx().types.char
+                        {
+                            let value = self.eval_operand(&args[1].node, &env)?;
+                            lines.push(format!("std.text.push_scalar(mut {receiver}, {})", value.text));
+                            lines.push(format!("baMbb = {}u32", next.as_u32()));
+                            mutation_done = true;
+                        }
+                        if string_edit
+                            && self.tcx().item_name(id).as_str() == "push_str"
+                            && args.len() == 2
+                            && matches!(
+                                self.instantiate_ty(args[1].node.ty(&self.body.local_decls, self.tcx())).kind(),
+                                ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str()
+                            )
+                        {
+                            let value = self.eval_operand(&args[1].node, &env)?;
+                            lines.push(format!("std.text.push(mut {receiver}, {})", value.text));
+                            lines.push(format!("baMbb = {}u32", next.as_u32()));
+                            mutation_done = true;
+                        }
                     }
                     if mutation_done {
                         arms.push(format!(
@@ -4498,6 +4559,19 @@ else "
         nested.eval_machine_seeded(env, declarations, None)
     }
 
+    fn str_chars_def(&self) -> Option<rustc_span::def_id::DefId> {
+        let method = self
+            .tcx()
+            .get_diagnostic_item(rustc_span::Symbol::intern("str_chars"))?;
+        let sig = self
+            .tcx()
+            .fn_sig(method)
+            .instantiate_identity()
+            .skip_normalization()
+            .skip_binder();
+        Some(sig.output().ty_adt_def()?.did())
+    }
+
     // Constructors of the canonical shared slice iterator state. These are
     // pure enough for structured evaluation as well as machine evaluation.
     fn standard_slice_constructor(
@@ -4768,6 +4842,54 @@ if {old} < ({place}).1 {{
         );
         let method_symbol = self.tcx().item_name(id);
         let method_name = method_symbol.as_str();
+        if Some(id) == self.tcx().get_diagnostic_item(rustc_span::Symbol::intern("str_chars"))
+            && inputs.len() == 1
+            && matches!(inputs[0].ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
+        {
+            return Ok(MirValue {
+                text: format!("({}, 0u64)", inputs[0].text),
+                ty: dest_ty,
+                shape: MirShape::Plain,
+            });
+        }
+        if inputs.is_empty()
+            && method_name == "new"
+            && self.lower.inherent_string_method(id)
+        {
+            return Ok(MirValue {
+                text: "\"\"".into(),
+                ty: dest_ty,
+                shape: MirShape::Plain,
+            });
+        }
+        if inputs.len() == 1
+            && method_name == "next"
+            && self.standard_iterator_terminal(id, method_name)
+            && matches!(inputs[0].ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+            && inputs[0]
+                .ty
+                .peel_refs()
+                .ty_adt_def()
+                .is_some_and(|def| Some(def.did()) == self.str_chars_def())
+        {
+            if !matches!(inputs[0].shape, MirShape::MutablePlace) {
+                return Err("machine chars next receiver is not a stable place".into());
+            }
+            let output = self.lower.ty(dest_ty)?;
+            self.lower.helper("baCharWidth");
+            let base = inputs[0].text.clone();
+            let scalar = format!("baMaCharScalar{}", self.depth);
+            let text = format!(
+                "if ({base}).1 >= ({base}).0.len() {{ {output}.None }} else {{ let {scalar}: u32 = std.text.scalar_at(({base}).0, ({base}).1)
+        ({base}).1 += baCharWidth({scalar})
+        {output}.Some({scalar}) }}"
+            );
+            return Ok(MirValue {
+                text,
+                ty: dest_ty,
+                shape: MirShape::Plain,
+            });
+        }
         if crate_is_std && inputs.len() == 1 {
             if self
                 .lower

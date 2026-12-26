@@ -1295,6 +1295,96 @@ fn alarm_updates() -> String {
     tests
 }
 
+fn mover_requests() -> String {
+    use pz_pathfind::mover::{MoverClass, MoverId, MoverSnapshot};
+    use pz_pathfind::service::{FinderId, PathfindService};
+    let mut service = PathfindService::new(0, 0, 1, 1, false);
+    // Only request_map is read. Populate the rest of the public view with empty state.
+    let mut tests = String::from(r#"namespace ba_pz_pathfind
+
+fn empty_mover() -> PmMover {
+    PmMover {
+        kind: .Player, is_npc: false, can_crawl: false, crawling: false,
+        ignore_crawl_cost: false, can_thump: false, can_climb_fences: false,
+        can_climb_tall_fences: false, has_target: false, can_bend: false,
+        avoid_farming_plants: false, min_level: 0, max_level: 63,
+        allowed_chunk_levels: [], allowed_level_transitions: []
+    }
+}
+
+fn empty_adjustment() -> AdjustVisibilityGraphData {
+    AdjustVisibilityGraphData {
+        adjust: AdjustStartEndNodeData {
+            graph: .None, obstacle: .None, node: .None, new_edge: .None, is_node_new: false
+        },
+        adjusted: false, graph: .None, vg_node: .None
+    }
+}
+
+test "request map membership after replacement and cancellation" {
+    let host = PathfindServiceView {
+        world: WorldView {
+            is_server: false, min_x: 0, min_y: 0, width: 1, height: 1,
+            cells: [], chunks: Pool<Chunk> { items: [], free: [] },
+            squares: Pool<Square> { items: [], free: [] }, rebuild: false, modification_count: 0,
+            vis: VisState {
+                nodes: Pool<Node_2> { items: [], free: [] },
+                connections: Pool<Connection> { items: [], free: [] },
+                edges: Pool<Edge_2> { items: [], free: [] },
+                edge_rings: Pool<EdgeRing> { items: [], free: [] },
+                obstacles: Pool<Obstacle_2> { items: [], free: [] },
+                graphs_pool: Pool<VisibilityGraph> { items: [], free: [] },
+                vehicles_pool: Pool<Vehicle> { items: [], free: [] },
+                clusters_pool: Pool<VehicleCluster> { items: [], free: [] },
+                vehicle_map: [], vehicles: [], clusters: [], graphs: [],
+                clip: Clip { inner: ba_pz_clipper6.pz__PZClipper_new() }
+            },
+            square_to_node: [], vga: VgAStarView { nodes: [], square_map: Map.new(), goal: 0 },
+            request_mover: empty_mover(), flood_mover: empty_mover(),
+            hl: HighLevelStateView {
+                regions: Pool<HlChunkRegion> { items: [], free: [] },
+                transitions: Pool<HlLevelTransition> { items: [], free: [] },
+                nodes: [], unloaded_node: .None, goal: 0, goal_in_unloaded_area: false,
+                adjust_start: empty_adjustment(), adjust_goal: empty_adjustment(), visibility_graphs: []
+            },
+            lcc: LineClearCollide { pts: [] }
+        },
+        request_map: Map.new(), live: Map.new(), next_request: 0, vehicle_state: Map.new(), path_buffer: []
+    }
+"#);
+    let ids = [0, 7, u64::MAX];
+    for (step, (id, add)) in [(0, false), (7, true), (u64::MAX, true), (7, true),
+                              (0, true), (7, false), (0, false), (u64::MAX, false)]
+        .into_iter().enumerate()
+    {
+        if add {
+            let mover = MoverSnapshot {
+                id: MoverId(id), class: MoverClass::Player, is_npc: false, can_crawl: false,
+                crawling: false, ignore_crawl_cost: false, can_thump: false, can_climb_fences: false,
+                can_climb_tall_fences: false, avoid_farming_plants: false, has_target: false,
+                can_bend: false, queue: 1,
+            };
+            service.add_request(FinderId(0), mover, (0., 0., 0.), (1., 1., 0.), &[]);
+        } else {
+            service.cancel_request(MoverId(id));
+        }
+        let expected = service.movers_with_requests();
+        writeln!(tests, "    host.request_map = Map.new()").unwrap();
+        for key in ids {
+            if let Some(request) = service.request_for(MoverId(key)) {
+                writeln!(tests, "    let old{step}_{key} = host.request_map.insert(MoverId {{ field0: {key}u64 }}, RequestId {{ field0: {}u64 }})", request.0).unwrap();
+            }
+        }
+        writeln!(tests, "    let active{step} = service__PathfindService_movers_with_requests(host)").unwrap();
+        writeln!(tests, "    assert active{step}.len() == {}u64", expected.len()).unwrap();
+        for key in ids {
+            writeln!(tests, "    assert active{step}.contains(MoverId {{ field0: {key}u64 }}) == {}", expected.contains(&MoverId(key))).unwrap();
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn account_timestamps() -> String {
     use pz_network::{LocalDateTime, server::Account};
 
@@ -1316,8 +1406,16 @@ fn account_timestamps() -> String {
         writeln!(tests, "    let time{i} = Ext_jiff__civil__Time {{ inner: Ext_jiff__jiff_core__civil__Time {{ hour: {hour}, minute: {minute}, second: {second}, subsec_nanosecond: 0 }} }}").unwrap();
         writeln!(tests, "    let t{i} = LocalDateTime {{ field0: Ext_jiff__civil__DateTime {{ date: date{i}, time: time{i} }} }}").unwrap();
         writeln!(tests, "    assert datetime__LocalDateTime_format_db(t{i}) == {:?}", t.format_db()).unwrap();
+        writeln!(tests, "    assert datetime__LocalDateTime_to_java_string(t{i}) == {:?}", t.to_java_string()).unwrap();
         writeln!(tests, "    account.last_logon = Option<LocalDateTime>.Some(t{i})").unwrap();
         writeln!(tests, "    assert server__Account_last_logon_string(account) == Option<str>.Some({:?})", account.last_logon_string().unwrap()).unwrap();
+    }
+    for nanos in [1, 1_000, 340_000_000, 999_999_999] {
+        let timestamp = format!("2026-10-25T08:01:00.{nanos:09}");
+        let t = LocalDateTime(timestamp.parse().unwrap());
+        writeln!(tests, "    let fractional{nanos} = Ext_jiff__civil__Time {{ inner: Ext_jiff__jiff_core__civil__Time {{ hour: 8, minute: 1, second: 0, subsec_nanosecond: {nanos} }} }}").unwrap();
+        writeln!(tests, "    let d{nanos} = Ext_jiff__civil__Date {{ inner: Ext_jiff__jiff_core__civil__Date {{ year: 2026, month: 10, day: 25 }} }}").unwrap();
+        writeln!(tests, "    assert datetime__LocalDateTime_to_java_string(LocalDateTime {{ field0: Ext_jiff__civil__DateTime {{ date: d{nanos}, time: fractional{nanos} }} }}) == {:?}", t.to_java_string()).unwrap();
     }
     tests.push_str("}\n");
     tests
@@ -3542,6 +3640,7 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("erosion_names_test.blood"), erosion_names())?;
     std::fs::write(output.join("timestamps_test.blood"), log_timestamps())?;
     std::fs::write(output.join("accounts_test.blood"), account_timestamps())?;
+    std::fs::write(output.join("mover_requests_test.blood"), mover_requests())?;
     std::fs::write(output.join("alarms_test.blood"), alarm_updates())?;
     let core = std::fs::read_to_string(output.join("pz_core/mod.blood"))?;
     std::fs::write(output.join("config_log_test.blood"), config_log(&core))?;

@@ -241,6 +241,17 @@ impl<'tcx> Lower<'_, 'tcx> {
         Some(place)
     }
 
+    pub(super) fn inherent_string_method(&self, id: DefId) -> bool {
+        self.tcx.trait_of_assoc(id).is_none()
+            && self.tcx.impl_of_assoc(id).is_some_and(|imp| {
+                self.tcx
+                    .type_of(imp)
+                    .skip_binder()
+                    .ty_adt_def()
+                    .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String))
+            })
+    }
+
     pub(super) fn inherent_slice_method(&self, id: DefId, names: &[&str]) -> bool {
         !id.is_local()
             && self.tcx.crate_name(id.krate).as_str() == "core"
@@ -5816,7 +5827,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !self.range_full(range) {
             return Ok(None);
         }
-        if !self.owned_vector_element(element) {
+        // A full drain moves every element out exactly once. Unlike a
+        // partial drain/copying edit it does not need a cloneable or Copy
+        // element; it only must not smuggle a non-static reference into
+        // Blood's owned representation.
+        if self.program.types.borrowed(element) {
             return Err("Vec::drain requires owned data".into());
         }
         let place = self.vector_edit_place(receiver, lines)?;
@@ -10452,6 +10467,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(block(&lines));
         }
         if string
+            && matches!(name, "reserve" | "reserve_exact")
+            && self.inherent_string_method(id)
+            && let [additional] = args
+        {
+            // Text capacity is outside Blood's representation, just as for
+            // String::with_capacity. Reserve has no effect on contents; keep
+            // evaluation order and the capacity-overflow panic that does not
+            // depend on the unknown current capacity.
+            let mut lines = Vec::new();
+            let recv = self.expr(receiver)?;
+            let len = self.unique_local(format!("baReserveLen{}", receiver.hir_id.local_id.as_u32()));
+            let amount = self.unique_local(format!("baReserve{}", additional.hir_id.local_id.as_u32()));
+            lines.push(format!("let {len}: u64 = ({recv}).len()"));
+            lines.push(format!("let {amount}: u64 = {}", self.expr(additional)?));
+            let max = (1u64 << (tcx.data_layout.pointer_size().bits() - 1)) - 1;
+            lines.push(format!("assert {amount} <= {max}u64 - {len}"));
+            lines.push("()".into());
+            return Ok(block(&lines));
+        }
+        if string
             && matches!(
                 name,
                 "push" | "push_str" | "insert" | "insert_str" | "replace_range"
@@ -11975,13 +12010,138 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
-    // The pair vectors are sorted. Pop the larger key from the back, taking
-    // the right value on ties, then reverse once. Only inert scalar and text
-    // keys are supported because this changes the order of comparisons.
+    // A reverse merge can compare keys in a different order from Rust.
+    // Accept a local comparator only when every expression is total and
+    // effect-free. In particular a field read must not invoke Deref.
+    fn panic_free_key_cmp(&self, method: DefId, cmp: DefId) -> bool {
+        struct Scan<'a, 'tcx> {
+            check: &'a ty::TypeckResults<'tcx>,
+            cmp: DefId,
+            pure: bool,
+        }
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                let builtin = self.check.expr_adjustments(expr).iter().all(|adjustment| {
+                    matches!(adjustment.kind, Adjust::Deref(DerefAdjustKind::Builtin) | Adjust::Borrow(_))
+                });
+                let scalar = |operand: &Expr<'_>| {
+                    let ty = self.check.expr_ty(operand).peel_refs();
+                    ty.is_integral() || ty.is_bool() || ty.is_char() || ty.is_str()
+                };
+                self.pure &= builtin && match expr.kind {
+                    E::Lit(_) | E::Field(..) | E::DropTemps(_) | E::Use(..)
+                    | E::AddrOf(_, hir::Mutability::Not, _) | E::If(..) => true,
+                    E::Block(block, _) => block.stmts.is_empty(),
+                    E::Path(ref path) => matches!(
+                        self.check.qpath_res(path, expr.hir_id),
+                        Res::Local(_) | Res::Def(DefKind::Ctor(..), _)
+                    ),
+                    E::Binary(op, left, right) => op.node.is_comparison()
+                        && self.check.type_dependent_def_id(expr.hir_id).is_none()
+                        && scalar(left) && scalar(right),
+                    E::MethodCall(_, receiver, [other], _) => {
+                        self.check.type_dependent_def_id(expr.hir_id) == Some(self.cmp)
+                            && scalar(receiver) && scalar(other)
+                    }
+                    _ => false,
+                };
+                if self.pure {
+                    hir::intravisit::walk_expr(self, expr);
+                }
+            }
+        }
+        let Some(local) = method.as_local() else {
+            return false;
+        };
+        let mut scan = Scan { check: self.tcx.typeck(local), cmp, pure: true };
+        hir::intravisit::Visitor::visit_expr(&mut scan, self.tcx.hir_body_owned_by(local).value);
+        scan.pure
+    }
+
+    // Prove the comparison used for one ordered key. Scalar keys use their
+    // primitive ordering. Local custom Ord implementations are called exactly
+    // as rustc resolves them, but only when their translated body cannot
+    // mutate, panic or perform external effects: the backward merge may order
+    // those pure comparisons differently from std's private merge iterator.
+    fn ordered_key_comparison(
+        &mut self,
+        key: Ty<'tcx>,
+        left: &str,
+        right: &str,
+        operands: &[&'tcx Expr<'tcx>],
+        suffix: u32,
+    ) -> Result<(Vec<String>, String, String), String> {
+        if self.blood_ordered(key) {
+            return Ok((Vec::new(), format!("{left} > {right}"), format!("{left} == {right}")));
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let clone = self.tcx.lang_items().clone_fn().ok_or("missing Clone")?;
+        if !self.program.types.snapshot_cloneable_data(key)
+            || self.handwritten_clone(key)
+            || !matches!(ty::Instance::try_resolve(self.tcx, env, clone, self.tcx.mk_args(&[key.into()])), Ok(Some(_)))
+        {
+            return Err("map append requires an inert key snapshot".into());
+        }
+        let tcx = self.tcx;
+        let ord = tcx
+            .get_diagnostic_item(sym::Ord)
+            .ok_or("map append key Ord")?;
+        let cmp = tcx
+            .associated_items(ord)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "cmp")
+            .map(|item| item.def_id)
+            .ok_or("map append key Ord::cmp")?;
+        let args = tcx.mk_args(&[key.into()]);
+        let instance = ty::Instance::try_resolve(tcx, env, cmp, args)
+            .ok()
+            .flatten()
+            .ok_or("map append key Ord::cmp")?;
+        if !instance.def_id().is_local() {
+            return Err("map append key Ord::cmp".into());
+        }
+        let key_call = self.call_key(instance.def_id(), instance.args)?;
+        let Some(function) = self.program.functions.get(&key_call) else {
+            return Err("map append key Ord::cmp".into());
+        };
+        if function.todo.is_some()
+            || !self.panic_free_key_cmp(instance.def_id(), cmp)
+            || !function.effects.mutable.is_empty()
+            || !function.effects.fails.is_empty()
+            || !function.effects.needs.is_empty()
+        {
+            return Err("map append key Ord::cmp effects".into());
+        }
+        let lk = self.unique_local(format!("baAppendKeyL{suffix}"));
+        let rk = self.unique_local(format!("baAppendKeyR{suffix}"));
+        let order = self.unique_local(format!("baAppendOrder{suffix}"));
+        let key_ty = self.ty(key)?;
+        let left_arg = format!("({lk}).clone()");
+        let right_arg = format!("({rk}).clone()");
+        let call = self.invoke_instantiated(
+            key_call,
+            operands,
+            None,
+            None,
+            Some(&[&left_arg, &right_arg]),
+        )?;
+        let setup = vec![
+            format!("let {lk}: {key_ty} = ({left}).clone()"),
+            format!("let {rk}: {key_ty} = ({right}).clone()"),
+            format!("let {order} = {call}"),
+        ];
+        let greater = format!("match {order} {{ .Greater => true, _ => false }}");
+        let equal = format!("match {order} {{ .Equal => true, _ => false }}");
+        Ok((setup, greater, equal))
+    }
+
+    // Pop larger keys first and reverse once. On a tie keep the original
+    // key and the value from the appended map.
     fn append_map(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
         other: &'tcx Expr<'tcx>,
+        key: Ty<'tcx>,
         pair_ty: &str,
     ) -> Code {
         let other = match other.kind {
@@ -12002,29 +12162,54 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "let {target}: {pair_ty} = {}", Self::pop_nonempty(place)
             )
         };
-        let take_left = pop(&left, &pair);
-        let take_right = pop(&right, &pair);
-        let skip_left = pop(&left, &discard);
+        let (comparison_setup, greater, equal) = self.ordered_key_comparison(
+            key,
+            &format!("{left}[{li} - 1].0"),
+            &format!("{right}[{ri} - 1].0"),
+            &[receiver, other],
+            suffix,
+        )?;
+        let pop_left = block(&[
+            format!("{li} -= 1"),
+            pop(&left, &pair),
+            format!("{merged}.push(move {pair})"),
+        ]);
+        let pop_right = block(&[
+            format!("{ri} -= 1"),
+            pop(&right, &pair),
+            format!("{merged}.push(move {pair})"),
+        ]);
+        let greater_key = self.unique_local(format!("baAppendGreater{suffix}"));
+        let equal_key = self.unique_local(format!("baAppendEqual{suffix}"));
+        let duplicate_branch = block(&[
+            format!("{li} -= 1"),
+            pop(&left, &discard),
+            // Rust keeps the key already present in self and only the value
+            // from the appended map.
+            format!("{merged}.push((move {discard}.0, move {pair}.1))"),
+        ]);
+        let right_branch = block(&[
+            format!("{ri} -= 1"),
+            pop(&right, &pair),
+            format!("if {equal_key} {duplicate_branch}"),
+            format!("else {}", block(&[format!("{merged}.push(move {pair})")])),
+        ]);
+        let mut both = comparison_setup;
+        both.push(format!("let {greater_key}: bool = {greater}"));
+        both.push(format!("let {equal_key}: bool = {equal}"));
+        both.push(format!("if {greater_key} {pop_left}"));
+        both.push(format!("else {right_branch}"));
         Ok(block(&[
             format!("let {merged}: Vec<{pair_ty}> = []"),
             format!("let {li}: u64 = {left}.len()"),
             format!("let {ri}: u64 = {right}.len()"),
             format!(
-                "while {li} > 0 || {ri} > 0 {{
-    if {ri} == 0 || ({li} > 0 && {left}[{li} - 1].0 > {right}[{ri} - 1].0) {{
-        {li} -= 1
-        {take_left}
-        {merged}.push(move {pair})
-    }} else {{
-        {ri} -= 1
-        {take_right}
-        if {li} > 0 && {left}[{li} - 1].0 == {pair}.0 {{
-            {li} -= 1
-            {skip_left}
-        }}
-        {merged}.push(move {pair})
-    }}
-}}"
+                "while {li} > 0 || {ri} > 0 {}",
+                block(&[
+                    format!("if {li} > 0 && {ri} > 0 {}", block(&both)),
+                    format!("else if {li} > 0 {pop_left}"),
+                    format!("else {pop_right}"),
+                ])
             ),
             format!("let {rev}: u64 = 0"),
             format!(
@@ -12053,24 +12238,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("map edit receiver".into());
         };
         let (key, value) = (params.type_at(0), params.type_at(1));
-        let ordered = key.is_integral()
-            || key.is_bool()
-            || key.is_char()
-            || key.is_str()
-            || key
-                .ty_adt_def()
-                .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
-            || matches!(key.kind(), ty::Param(p)
-                if self.program.functions[&self.key].ordered.contains(&p.index));
-        if !matches!(root.kind, E::Path(_)) || !ordered || wide_int(key) {
-            return Err("map edit requires a direct receiver and an ordered scalar key".into());
-        }
         if name == "append" {
-            if map.has_param() || !self.program.types.snapshot_cloneable_data(value) {
+            if map.has_param() || wide_int(key) || !self.program.types.snapshot_cloneable_data(value) {
                 return Err("map append requires inert comparisons and drops".into());
             }
             let pair = format!("({}, {})", self.ty(key)?, self.ty(value)?);
-            return self.append_map(receiver, &args[0], &pair);
+            return self.append_map(receiver, &args[0], key, &pair);
+        }
+        if !matches!(root.kind, E::Path(_)) || !self.blood_ordered(key) || wide_int(key) {
+            return Err("map edit requires a direct receiver and an ordered scalar key".into());
         }
         // The standard Index impl takes a borrowed key. A downstream
         // impl with a local index type can have arbitrary behavior.

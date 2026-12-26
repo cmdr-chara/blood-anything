@@ -213,8 +213,14 @@ cp benchmarks/typed_external.rs "$probe/src/"
   echo 'pub mod stable_matching_original {'
   sed '/^#\[cfg(test)\]/,$d; s/^fn /pub fn /' "$src/Rust/src/greedy/stable_matching.rs"
   echo '}'
+  echo 'pub mod dfs_original {'
+  sed '/^#\[cfg(test)\]/,$d' "$src/Rust/src/graph/depth_first_search.rs"
+  echo '}'
+  echo 'pub mod lipogram_original {'
+  sed '/^#\[cfg(test)\]/,$d; s/^fn compute_missing/pub fn compute_missing/' "$src/Rust/src/string/lipogram.rs"
+  echo '}'
   echo 'pub mod hash_table_original {'
-  sed '/^#\[cfg(test)\]/,$d; s/^    elements:/    pub elements:/; s/^    count:/    pub count:/' "$src/Rust/src/data_structures/hash_table.rs"
+  sed '/^#\[cfg(test)\]/,$d; s/^    elements:/    pub elements:/; s/^    count:/    pub count:/; s/^    fn resize(/    pub fn resize(/' "$src/Rust/src/data_structures/hash_table.rs"
   echo '}'
   echo 'pub mod dinic_original {'
   sed '/^#\[cfg(test)\]/,$d; s/^    fn bfs/    pub fn bfs/; s/^    level:/    pub level:/' "$src/Rust/src/graph/dinic_maxflow.rs"

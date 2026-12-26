@@ -4905,7 +4905,55 @@ impl hash_table_original::Hashable for u32 {
     fn hash(&self) -> usize { *self as usize }
 }
 
+fn rust_collection_bodies() {
+    let edges = [(0u32, 1u32), (0, 2), (0, 1), (1, 0), (1, 3), (2, 4), (3, 3)];
+    let graph = dfs_original::Graph::new(
+        (0..6).map(dfs_original::Vertex::from).collect(),
+        edges.into_iter().map(dfs_original::Edge::from).collect(),
+    );
+    println!("test \"depth first search preserves traversal and neighbor order\" {{");
+    let vertices = (0..6).map(|v| format!("Vertex {{ field0: {v}u32 }}")).collect::<Vec<_>>().join(", ");
+    let links = edges.iter().map(|(a,b)| format!("Edge_2 {{ field0: {a}u32, field1: {b}u32 }}")).collect::<Vec<_>>().join(", ");
+    println!("    let graph = graph__depth_first_search__Graph_new([{vertices}], [{links}])");
+    for root in 0..6u32 {
+        let start = dfs_original::Vertex::from(root);
+        let vertex = format!("Vertex {{ field0: {root}u32 }}");
+        let neighbors = start.neighbors(&graph);
+        println!("    let ns{root} = graph__depth_first_search__Vertex_neighbors({vertex}, graph)");
+        println!("    assert ns{root}.len() == {}u64", neighbors.len());
+        for (i, neighbor) in neighbors.iter().enumerate() {
+            println!("    assert ns{root}[{i}].field0 == {}u32", neighbor.value());
+        }
+        for goal in 0..6u32 {
+            let call = format!("depth_first_search(graph, {vertex}, Vertex {{ field0: {goal}u32 }})");
+            match dfs_original::depth_first_search(&graph, start, goal.into()) {
+                Some(history) => {
+                    let checks = history.iter().enumerate()
+                        .map(|(i, v)| format!(" && h[{i}] == {v}u32"))
+                        .collect::<String>();
+                    println!("    assert match {call} {{ .Some(h) => h.len() == {}u64{checks}, .None => false }}", history.len());
+                }
+                None => println!("    assert {call} is .None"),
+            }
+        }
+    }
+    println!("}}");
+    println!("test \"missing letters and pangram categories\" {{");
+    for (i, text) in ["", "Aa! é", "abcdefghijklmnopqrstuvwxyz", "The quick brown fox jumps over the lazy dog", "ABCDefghijklmnopqrstuvwxyz", "abcabc"].into_iter().enumerate() {
+        let status = the_algorithms_rust::string::is_pangram(text);
+        let missing = lipogram_original::compute_missing(text);
+        println!("    assert is_pangram({text:?}) is .{status:?}");
+        println!("    let missing{i} = compute_missing({text:?})");
+        println!("    assert missing{i}.len() == {}u64", missing.len());
+        for letter in 'a'..='z' {
+            println!("    assert missing{i}.contains({}u32) == {}", letter as u32, missing.contains(&letter));
+        }
+    }
+    println!("}}");
+}
+
 pub fn rust_private_order_bodies() {
+    rust_collection_bodies();
     use self::{point_order_original as order, stable_matching_original as stable};
     use std::collections::{HashMap, VecDeque};
 
@@ -4951,9 +4999,12 @@ pub fn rust_private_order_bodies() {
     println!("    let table = data_structures__hash_table__HashTable_K__V__new<u32, i32>()");
     for (k, v) in [(1u32, 3), (3001, 4), (1, 5), (6001, -2)] {
         table.insert(k, v);
-        println!("    table.elements[1].push(({k}u32, {v}i32))");
+        println!("    data_structures__hash_table__HashTable_K__V__insert<u32, i32>(mut table, {k}u32, {v}i32)");
     }
-    println!("    table.count = {}u64", table.count);
+    println!("    assert table.count == {}u64", table.count);
+    table.resize();
+    println!("    data_structures__hash_table__HashTable_K__V__resize<u32, i32>(mut table)");
+    println!("    assert table.elements.len() == {}u64", table.elements.len());
     for key in [1, 3001, 6001, 9001, 0] {
         let call = format!("data_structures__hash_table__HashTable_K__V__search<u32, i32>(table, {key}u32)");
         if let Some(value) = table.search(key) {
@@ -4961,6 +5012,28 @@ pub fn rust_private_order_bodies() {
         } else {
             println!("    assert {call} is .None");
         }
+    }
+    println!("}}");
+    println!("test \"hash table grows at the load threshold and keeps duplicate order\" {{");
+    let mut table = hash_table_original::HashTable::new();
+    let threshold = table.elements.len() * 3 / 4;
+    println!("    let table = data_structures__hash_table__HashTable_K__V__new<u32, i32>()");
+    println!("    let i = 0u32");
+    println!("    while i < {threshold}u32 {{");
+    println!("        data_structures__hash_table__HashTable_K__V__insert<u32, i32>(mut table, i, i.to_i32())");
+    println!("        i += 1u32");
+    println!("    }}");
+    for i in 0..threshold as u32 {
+        table.insert(i, i as i32);
+    }
+    println!("    assert table.elements.len() == {}u64", table.elements.len());
+    table.insert(1, -1);
+    println!("    data_structures__hash_table__HashTable_K__V__insert<u32, i32>(mut table, 1u32, -1)");
+    println!("    assert table.elements.len() == {}u64", table.elements.len());
+    println!("    assert table.count == {}u64", table.count);
+    for key in [0, 1, threshold as u32 - 1] {
+        let value = table.search(key).unwrap();
+        println!("    assert match data_structures__hash_table__HashTable_K__V__search<u32, i32>(table, {key}u32) {{ .Some(v) => v == {value}, .None => false }}");
     }
     println!("}}");
     println!("test \"private dinic bfs\" {{");
