@@ -7036,6 +7036,41 @@ fn comparison_results() {
     }
 }
 
+fn text_encoding_oracles() {
+    use the_algorithms_rust::ciphers::{base32_decode, base32_encode, base85_decode};
+    use the_algorithms_rust::hashing::md5_hex;
+
+    println!("test \"base encodings and hex digest\" {{");
+    for (case, input) in [
+        b"".as_slice(),
+        b"Hello World!",
+        b"123456",
+        b"some long complex string",
+        &[0, 1, 2, 250, 255],
+    ]
+    .iter()
+    .enumerate()
+    {
+        let encoded = base32_encode(input);
+        println!("    let input{case}: Vec<u8> = {input:?}");
+        println!("    assert base32_encode(input{case}) == {encoded:?}");
+        let decoded = base32_decode(&encoded).expect("roundtrip");
+        println!("    let encoded{case}: Vec<u8> = {encoded:?}");
+        println!("    assert match (try base32_decode(encoded{case})) {{ .Ok(v) => v == {decoded:?}, .Err(_) => false }}");
+        println!("    assert md5_hex(input{case}) == {:?}", md5_hex(input));
+    }
+    for (case, input) in [b"".as_slice(), b"0etOA2#", b"@UX=h+?24"].iter().enumerate() {
+        println!("    let b85input{case}: Vec<u8> = {input:?}");
+        println!("    assert base85_decode(b85input{case}) == {:?}", base85_decode(input));
+    }
+    for (case, input) in [b"!".as_slice(), &[0xff, b'A']].iter().enumerate() {
+        let expected = base32_decode(input).expect_err("invalid input");
+        println!("    let bad{case}: Vec<u8> = {input:?}");
+        println!("    assert match (try base32_decode(bad{case})) {{ .Err(e) => e.value == {expected:?}, .Ok(_) => false }}");
+    }
+    println!("}}\n");
+}
+
 fn digests() {
     use the_algorithms_rust::hashing::{md5, sha224, sha256};
     println!("test \"complete digests\" {{");
@@ -7829,6 +7864,7 @@ fn main() {
         Some("Rust") => {
             typed_merged::rust();
             digests();
+            text_encoding_oracles();
             typed_external::rust();
             typed_missing::rust();
             typed_traits::rust_generic_counting_sort();
