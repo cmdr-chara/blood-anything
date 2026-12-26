@@ -4873,6 +4873,28 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // Rust may run a key or comparator a different number of times.
+    // A shared capture can still write to a Cell, including through a
+    // reference stored in the environment of another closure.
+    fn read_only_sort_capture(&self, capture: &ty::CapturedPlace<'tcx>) -> bool {
+        if !matches!(
+            capture.info.capture_kind,
+            ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)
+        ) {
+            return false;
+        }
+        let captured = capture.place.ty().peel_refs();
+        // The generic hash callback is lowered as a Blood function value.
+        // Its concrete captures are checked at the call site.
+        if let ty::Param(param) = captured.kind() {
+            return self.program.functions[&self.key]
+                .callables
+                .contains_key(&param.index);
+        }
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        captured.is_freeze(self.tcx, env) && !self.has_interior_borrow(captured)
+    }
+
     // Sort a permutation of precomputed keys, then apply it in place.
     fn sort_by_key(
         &mut self,
@@ -4883,12 +4905,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Closure(closure) = callback.kind else {
             return Err("sort key".into());
         };
-        let shared = |capture: &&ty::CapturedPlace<'tcx>| {
-            matches!(
-                capture.info.capture_kind,
-                ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)
-            )
-        };
         let element = match self.check.expr_ty(receiver).peel_refs().kind() {
             ty::Slice(element) | ty::Array(element, _) => *element,
             ty::Adt(_, args) => args.type_at(0),
@@ -4898,7 +4914,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             .tcx
             .closure_captures(closure.def_id)
             .iter()
-            .all(|c| shared(c))
+            .all(|c| self.read_only_sort_capture(c))
             || !self.program.types.cloneable_data(element)
         {
             return Err("sort key".into());
@@ -4951,9 +4967,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
-    // Slice `sort_by` with a comparator that cannot mutate or observe mutable
-    // state: every capture is a shared borrow, so the order and multiplicity
-    // of comparisons are unobservable. A stable bottom-up merge sort then
+    // For a read-only comparator a stable bottom-up merge sort
     // produces exactly Rust's result, because stability and the comparator
     // fully determine the output for any consistent total order. The merge
     // reads the original elements by index until the permutation is complete.
@@ -4972,20 +4986,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("sort comparator element".into());
         }
         if let E::Closure(closure) = callback.kind {
-            let shared = |capture: &&ty::CapturedPlace<'tcx>| {
-                matches!(
-                    capture.info.capture_kind,
-                    ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable)
-                ) && capture
-                    .place
-                    .ty()
-                    .is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
-            };
             if !self
                 .tcx
                 .closure_captures(closure.def_id)
                 .iter()
-                .all(|c| shared(c))
+                .all(|c| self.read_only_sort_capture(c))
             {
                 return Err("sort comparator captures".into());
             }

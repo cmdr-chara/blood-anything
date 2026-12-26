@@ -88,10 +88,34 @@ pub fn stateful_key(v: &mut [u32], n: &mut u32) {
 pub fn stateful_cmp(v: &mut [u32], n: &mut u32) {
     v.sort_by(|a, b| { *n += 1; a.cmp(b) });
 }
+pub fn cell_key(v: &mut [u32], n: &std::cell::Cell<u32>) {
+    v.sort_by_key(|x| { n.set(n.get() + 1); *x });
+}
+pub fn cell_cmp(v: &mut [u32], n: &std::cell::Cell<u32>) {
+    v.sort_by(|a, b| { n.set(n.get() + 1); a.cmp(b) });
+}
+pub fn local_cell_key(v: &mut [u32]) -> u32 {
+    let n = std::cell::Cell::new(0);
+    v.sort_by_key(|x| { n.set(n.get() + 1); *x });
+    n.get()
+}
+pub fn forwarded_key(v: &mut [u32], n: &std::cell::Cell<u32>) {
+    let key = |x: &u32| { n.set(n.get() + 1); *x };
+    v.sort_by_key(|x| key(x));
+}
+pub fn forwarded_cmp(v: &mut [u32], n: &std::cell::Cell<u32>) {
+    let cmp = |a: &u32, b: &u32| { n.set(n.get() + 1); a.cmp(b) };
+    v.sort_by(|a, b| cmp(a, b));
+}
 pub fn text_key(v: &mut [String]) { v.sort_by_key(|x| x.clone()); }
 """)
         self.assertEqual({f["rust"]: f["todo"] for f in report["functions"]}, {
             "stateful_key": "sort key",
             "stateful_cmp": "sort comparator captures",
+            "cell_key": "sort key",
+            "cell_cmp": "sort comparator captures",
+            "local_cell_key": "sort key",
+            "forwarded_key": "sort key",
+            "forwarded_cmp": "sort comparator captures",
             "text_key": "sort key",
         })

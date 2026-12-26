@@ -260,7 +260,7 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Blood stores a shared reference inside an aggregate as a value.
     // Mutating a Cell through this copy would silently lose the write.
-    fn has_interior_borrow(&self, ty: Ty<'tcx>) -> bool {
+    pub(super) fn has_interior_borrow(&self, ty: Ty<'tcx>) -> bool {
         let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
         ty.walk().filter_map(|arg| arg.as_type()).any(|part| {
             matches!(part.kind(), ty::Ref(_, inner, hir::Mutability::Not)
