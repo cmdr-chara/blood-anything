@@ -295,6 +295,100 @@ const PARSE_UNSIGNED: &str = "fn baParseUnsigned(s: str, max: u64) -> Option<u64
     .Some(value)
 }";
 
+const PARSE_U128: &str = "fn baParseU128(s: str) -> Option<(u64, u64)> {
+    let bytes: [u8] = s
+    let at: u64 = 0
+    if bytes.len() > 0 && bytes[0] == 43 {
+        at = 1
+    }
+    if at == bytes.len() {
+        return .None
+    }
+    let l0: u64 = 0
+    let l1: u64 = 0
+    let l2: u64 = 0
+    let l3: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] < 48 || bytes[at] > 57 {
+            return .None
+        }
+        let carry: u64 = (bytes[at] - 48).to_u64()
+        let cur0: u64 = l0 * 10 + carry
+        l0 = cur0 & 4294967295u64
+        carry = cur0 >> 32
+        let cur1: u64 = l1 * 10 + carry
+        l1 = cur1 & 4294967295u64
+        carry = cur1 >> 32
+        let cur2: u64 = l2 * 10 + carry
+        l2 = cur2 & 4294967295u64
+        carry = cur2 >> 32
+        let cur3: u64 = l3 * 10 + carry
+        l3 = cur3 & 4294967295u64
+        carry = cur3 >> 32
+        if carry != 0 {
+            return .None
+        }
+        at += 1
+    }
+    .Some((l0 | (l1 << 32), l2 | (l3 << 32)))
+}";
+
+const PARSE_I128: &str = "fn baParseI128(s: str) -> Option<(u64, u64)> {
+    let bytes: [u8] = s
+    let at: u64 = 0
+    let negative: bool = false
+    if bytes.len() > 0 && (bytes[0] == 43 || bytes[0] == 45) {
+        negative = bytes[0] == 45
+        at = 1
+    }
+    if at == bytes.len() {
+        return .None
+    }
+    let l0: u64 = 0
+    let l1: u64 = 0
+    let l2: u64 = 0
+    let l3: u64 = 0
+    while at < bytes.len() {
+        if bytes[at] < 48 || bytes[at] > 57 {
+            return .None
+        }
+        let carry: u64 = (bytes[at] - 48).to_u64()
+        let cur0: u64 = l0 * 10 + carry
+        l0 = cur0 & 4294967295u64
+        carry = cur0 >> 32
+        let cur1: u64 = l1 * 10 + carry
+        l1 = cur1 & 4294967295u64
+        carry = cur1 >> 32
+        let cur2: u64 = l2 * 10 + carry
+        l2 = cur2 & 4294967295u64
+        carry = cur2 >> 32
+        let cur3: u64 = l3 * 10 + carry
+        l3 = cur3 & 4294967295u64
+        carry = cur3 >> 32
+        if carry != 0 {
+            return .None
+        }
+        at += 1
+    }
+    let low: u64 = l0 | (l1 << 32)
+    let high: u64 = l2 | (l3 << 32)
+    if negative {
+        if high > 9223372036854775808u64 || (high == 9223372036854775808u64 && low != 0) {
+            return .None
+        }
+        let out_low: u64 = 0u64.wrapping_sub(low)
+        let out_high: u64 = 0u64.wrapping_sub(high)
+        if low != 0 {
+            out_high = out_high.wrapping_sub(1)
+        }
+        return .Some((out_low, out_high))
+    }
+    if high > 9223372036854775807u64 || (high == 9223372036854775807u64 && low > 18446744073709551615u64) {
+        return .None
+    }
+    .Some((low, high))
+}";
+
 const PARSE_RADIX_SIGNED: &str =
     "fn baParseRadixSigned(s: str, radix: i64, max: i64) -> Option<i64> {
     let bytes: [u8] = s
@@ -982,6 +1076,8 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baFmtExp" => &[FMT_EXP],
         "baParseF32" => &[PARSE_F32],
         "baParseUnsigned" => &[PARSE_UNSIGNED],
+        "baParseU128" => &[PARSE_U128],
+        "baParseI128" => &[PARSE_I128],
         "baParseRadixSigned" => &[RADIX_DIGIT, PARSE_RADIX_SIGNED],
         "baParseRadixUnsigned" => &[RADIX_DIGIT, PARSE_RADIX_UNSIGNED],
         _ => unreachable!("unknown helper {name}"),

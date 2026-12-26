@@ -5078,7 +5078,16 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.helper(helper);
             return Ok(Some(format!("{helper}({})", self.expr(text)?)));
         }
-        if !number.is_integral() || wide_int(number) {
+        if wide_int(number) {
+            let helper = if number.is_signed() {
+                "baParseI128"
+            } else {
+                "baParseU128"
+            };
+            self.helper(helper);
+            return Ok(Some(format!("{helper}({})", self.expr(text)?)));
+        }
+        if !number.is_integral() {
             return Ok(None);
         }
         let signed = number.is_signed();
