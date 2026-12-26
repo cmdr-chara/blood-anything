@@ -219,5 +219,185 @@ pub fn unused_output<P: Pixel, F: Fn(u8) -> P::Subpixel>(_f: F) -> u8 { 0 }
             )
 
 
+
+    def test_copy_capture_map2_pixelops_match_rust(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            patched = root / "patched-imageproc"
+            patched.mkdir()
+            shutil.copytree(IMAGEPROC / "src", patched / "src")
+            for name in ["Cargo.toml", "Cargo.lock", "README.md", "LICENSE"]:
+                source = IMAGEPROC / name
+                if source.exists():
+                    shutil.copy(source, patched / name)
+            geometry = patched / "src/geometric_transformations.rs"
+            geometry.write_text(
+                geometry.read_text().replace(
+                    "fn blend_bilinear<P>",
+                    "/// Test visibility for the private bilinear helper.\npub fn blend_bilinear<P>",
+                    1,
+                )
+            )
+
+            oracle = root / "oracle"
+            (oracle / "src").mkdir(parents=True)
+            (oracle / "Cargo.toml").write_text(
+                """[package]
+name = "imageproc-pixelops-oracle"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+imageproc = { path = "%s", default-features = false }
+image = { version = "0.25.8", default-features = false }
+"""
+                % patched.as_posix()
+            )
+            (oracle / "src/main.rs").write_text(
+                """use image::Rgb;
+use imageproc::geometric_transformations::blend_bilinear;
+use imageproc::pixelops::{interpolate, weighted_sum};
+
+fn main() {
+    let left = Rgb([10u8, 20, 30]);
+    let right = Rgb([100u8, 80, 60]);
+    println!("ws={:?}", weighted_sum(left, right, 0.7, 0.3).0);
+    println!("it={:?}", interpolate(left, right, 0.7).0);
+    let tl = Rgb([10u8, 20, 30]);
+    let tr = Rgb([100u8, 80, 60]);
+    let bl = Rgb([50u8, 60, 70]);
+    let br = Rgb([200u8, 150, 100]);
+    println!("bb={:?}", blend_bilinear(&tl, &tr, &bl, &br, 0.25, 0.75).0);
+}
+"""
+            )
+            run = subprocess.run(
+                ["cargo", "run", "--quiet"], cwd=oracle, capture_output=True, text=True
+            )
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            values = {}
+            for line in run.stdout.splitlines():
+                name, data = line.split("=", 1)
+                values[name] = data.strip()
+            self.assertEqual(set(values), {"ws", "it", "bb"})
+
+            port = root / "port"
+            result = subprocess.run(
+                [*CLI, IMAGEPROC / "Cargo.toml", port], capture_output=True, text=True
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            for name in ["weighted_sum", "interpolate", "blend_bilinear"]:
+                self.assertIsNone(items[name]["todo"], name)
+
+            blood = """
+namespace baport
+
+impl BaTrait_std_convert_Into<f32> for u8 {
+    fn into_T(move x: u8) -> f32 { x.to_f32() }
+}
+
+impl BaTrait_definitions_Clamp<f32> for u8 {
+    fn clamp_T(move x: f32) -> u8 {
+        if x < 255.0f32 {
+            if x > 0.0f32 { x.to_u8() } else { 0u8 }
+        } else {
+            255u8
+        }
+    }
+}
+
+impl BaTrait_std_clone_Clone for Ext_image__Rgb<u8> {
+    fn clone_op(p: Self) -> Self {
+        Ext_image__Rgb<u8> { field0: [p.field0[0], p.field0[1], p.field0[2]] }
+    }
+}
+
+impl BaTrait_image_Pixel<u8> for Ext_image__Rgb<u8> {
+    fn CHANNEL_COUNT() -> u8 { 3u8 }
+    fn from_slice(data: [u8]) -> Self {
+        Ext_image__Rgb<u8> { field0: [data[0], data[1], data[2]] }
+    }
+    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u8, move u8) -> u8) -> Self {
+        let a0: u8 = p.field0[0]
+        let a1: u8 = p.field0[1]
+        let a2: u8 = p.field0[2]
+        let b0: u8 = b.field0[0]
+        let b1: u8 = b.field0[1]
+        let b2: u8 = b.field0[2]
+        Ext_image__Rgb<u8> { field0: [f(move a0, move b0), f(move a1, move b1), f(move a2, move b2)] }
+    }
+    fn subpixel_clamp_f32(move x: f32) -> u8 { BaTrait_definitions_Clamp.clamp_T<u8>(move x) }
+    fn subpixel_into_f32(move x: u8) -> f32 { BaTrait_std_convert_Into.into_T<u8>(move x) }
+}
+
+test "weighted sum and interpolate direct generics" {
+    let left = Ext_image__Rgb<u8> { field0: [10, 20, 30] }
+    let right = Ext_image__Rgb<u8> { field0: [100, 80, 60] }
+    let ws = weighted_sum<u8, Ext_image__Rgb<u8>>(move left, move right, 0.7f32, 0.3f32)
+    assert ws.field0 == %(ws)s
+    let it = interpolate<u8, Ext_image__Rgb<u8>>(move left, move right, 0.7f32)
+    assert it.field0 == %(it)s
+}
+
+test "blend bilinear direct generic" {
+    let tl = Ext_image__Rgb<u8> { field0: [10, 20, 30] }
+    let tr = Ext_image__Rgb<u8> { field0: [100, 80, 60] }
+    let bl = Ext_image__Rgb<u8> { field0: [50, 60, 70] }
+    let br = Ext_image__Rgb<u8> { field0: [200, 150, 100] }
+    let bb = blend_bilinear<u8, Ext_image__Rgb<u8>>(tl, tr, bl, br, 0.25f32, 0.75f32)
+    assert bb.field0 == %(bb)s
+}
+""" % values
+            (port / "pixelops_oracle.blood").write_text(blood)
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            check = subprocess.run(
+                ["blood", "--db", str(root / "pixelops-check-db"), "check", "--json", "--all-errors"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            self.assertEqual(json.loads(check.stdout)["diagnostics"], [])
+            native = subprocess.run(
+                ["blood", "--db", str(root / "pixelops-test-db"), "test", "--engine", "native", "pixelops_oracle.blood"],
+                cwd=port,
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+            self.assertIn("executed=2 passed=2 failed=0", native.stdout + native.stderr)
+
+    def test_operation_closure_rejects_mutable_capture(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "probe.rs"
+            source.write_text(r'''
+pub trait Pairwise: Copy {
+    type Item: Copy;
+    fn apply2<F: FnMut(Self::Item, Self::Item) -> Self::Item>(&mut self, other: &Self, f: F);
+    fn map2<F: FnMut(Self::Item, Self::Item) -> Self::Item>(&self, other: &Self, f: F) -> Self {
+        let mut copy = *self;
+        copy.apply2(other, f);
+        copy
+    }
+}
+pub fn bad_mutable_capture<T: Pairwise>(x: T, y: T, mut scale: f32) -> T {
+    x.map2(&y, |a, _b| {
+        scale += 1.0;
+        a
+    })
+}
+''')
+            port = root / "port"
+            result = subprocess.run([*CLI, source, port], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertEqual(items["bad_mutable_capture"]["todo"], "generic trait operation")
+
 if __name__ == "__main__":
     unittest.main()

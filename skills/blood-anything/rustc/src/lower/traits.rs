@@ -1599,15 +1599,50 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             // A captureless closure has no object state whose FnMut effects
             // could be lost when it is represented as a Blood function value.
-            // Keep borrowed or non-Copy results conservative: the operation
-            // ABI cannot express their ownership or provenance.
-            matches!(ty.kind(), ty::Closure(_, closure_args)
-                if closure_args.as_closure().upvar_tys().is_empty()
-                    && {
-                        let output = closure_args.as_closure().sig().skip_binder().output();
-                        !self.program.types.borrowed(output)
-                            && self.program.types.is_copy(output.peel_refs())
-                    })
+            // Immutable data captures are also duplication-inert. Keep mutable
+            // captures and borrowed or non-Copy results conservative: the
+            // operation ABI cannot express their ownership or provenance.
+            let ty::Closure(def_id, closure_args) = ty.kind() else {
+                return false;
+            };
+            {
+                let output = closure_args.as_closure().sig().skip_binder().output();
+                if self.program.types.borrowed(output)
+                    || !self.program.types.is_copy(output.peel_refs())
+                {
+                    return false;
+                }
+            }
+            if closure_args.as_closure().upvar_tys().is_empty() {
+                return true;
+            }
+            let Some(local_def_id) = def_id.as_local() else {
+                return false;
+            };
+            args.iter().any(|arg| {
+                matches!(arg.kind, E::Closure(closure) if closure.def_id == local_def_id)
+            }) && tcx.closure_captures(local_def_id).iter().all(|capture| {
+                if !capture.place.projections.is_empty()
+                    || capture.place.base_ty.has_non_region_param()
+                {
+                    return false;
+                }
+                match capture.info.capture_kind {
+                    ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable) => {
+                        self.program.types.cloneable_data(capture.place.base_ty)
+                    }
+                    ty::UpvarCapture::ByValue => {
+                        tcx.type_is_copy_modulo_regions(
+                            ty::TypingEnv::post_analysis(tcx, self.id),
+                            capture.place.base_ty,
+                        ) && self
+                            .program
+                            .types
+                            .snapshot_cloneable_data(capture.place.base_ty)
+                    }
+                    _ => false,
+                }
+            })
         };
         if !forwarded
             && site
