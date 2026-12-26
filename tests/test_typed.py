@@ -5218,6 +5218,81 @@ test "outside string" { let ignored = insert(6) }
         self.assertIn("passed=1 failed=2", result.stdout + result.stderr)
         self.assertIn("utf8_boundary", result.stdout + result.stderr)
 
+    def test_string_replace_range(self):
+        source = self.root / "replace.rs"
+        source.write_text("""
+#![allow(dead_code)]
+fn splice(start: usize, end: usize, part: &str) -> String {
+    let mut s = "é水".to_string();
+    s.replace_range(start..end, part);
+    s
+}
+fn inclusive(end: usize) -> String {
+    let mut s = "é水".to_string();
+    s.replace_range(..=end, "");
+    s
+}
+fn change<T: Copy>(s: &mut String, value: T) -> T {
+    s.replace_range(2..=4, "β");
+    value
+}
+fn custom(s: &mut String, range: impl std::ops::RangeBounds<usize>) {
+    s.replace_range(range, "!");
+}
+fn before_check(stop: bool) -> u32 {
+    let mut s = String::new();
+    s.replace_range(1..3, { if stop { return 7; } "!" });
+    0
+}
+pub fn probe(n: u32) -> u32 {
+    let mut order = 0u32;
+    let mut v = vec!["é水!".to_string()];
+    v[{ order += 1; 0 }].replace_range(
+        { order = order * 10 + 2; 2 }..{ order = order * 10 + 3; 5 },
+        { order = order * 10 + 4; if n % 2 == 0 { "木" } else { "花" } },
+    );
+    let mut s = v.pop().unwrap();
+    let mut hash = order;
+    for ch in s.chars() { hash = hash * 3 + ch as u32; }
+    let value = change(&mut s, n);
+    let tail = 4..s.len();
+    s.replace_range(tail, "");
+    ({ hash += 1; String::replace_range })(&mut s, ..2, "x");
+    s.replace_range(s.len().., "!");
+    for ch in s.chars() { hash = hash * 3 + ch as u32; }
+    s.replace_range(.., "");
+    value ^ hash ^ s.len() as u32 ^ before_check(true)
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["verified_samples"], 32)
+        self.assertEqual(report["blocked"], 1)
+        self.assertTrue(items["custom"]["todo"])
+        (port / "replace_test.blood").write_text("""namespace baport
+test "edges" {
+    assert splice(0, 0, "a") == "aé水"
+    assert splice(5, 5, "!") == "é水!"
+    assert splice(0, 5, "") == ""
+    assert splice(2, 5, "😀") == "é😀"
+    assert inclusive(1) == "水"
+    let s: str = "é水"
+    let x: u64 = change<u64>(mut s, 9u64)
+    assert s == "éβ" && x == 9
+}
+test "inside start" { let ignored = splice(1, 2, "") }
+test "inside end" { let ignored = splice(0, 3, "") }
+test "reversed" { let ignored = splice(5, 2, "") }
+test "outside" { let ignored = splice(2, 6, "") }
+test "overflow" { let ignored = inclusive(18446744073709551615u64) }
+""")
+        result = subprocess.run(["blood", "test"], cwd=port, capture_output=True, text=True)
+        log = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("passed=1 failed=5", log)
+        self.assertEqual(log.count("blood trap: utf8_boundary"), 2)
+        self.assertEqual(log.count("blood trap: assertion_failed"), 3)
+
     def test_string_tables(self):
         source = self.root / "names.rs"
         source.write_text("""
