@@ -119,6 +119,51 @@ fn main() {
 }
 ''')
 
+    def test_defaults_of_nested_fields(self):
+        code = """
+#[derive(Copy, Clone)]
+struct Matrix { rows: [[u32; 2]; 2] }
+impl Default for Matrix {
+    fn default() -> Self { Self { rows: [[1, 0], [0, 1]] } }
+}
+#[derive(Default)]
+struct Node {
+    name: String,
+    transform: Matrix,
+    parent: Option<usize>,
+    children: Vec<usize>,
+    ids: std::collections::HashMap<String, u32>,
+}
+pub fn node(n: usize) -> Node {
+    Node { name: "root".to_string(), parent: Some(n), ..Default::default() }
+}
+pub fn replace() -> Node {
+    Node { transform: Matrix { rows: [[2, 3], [4, 5]] }, ..Node::default() }
+}
+"""
+        todos = self.translate(code)
+        for name in ("node", "replace"):
+            self.assertIsNone(todos[name], name)
+        self.compare(code, r'''
+fn main() {
+    let a = node(4);
+    let b = replace();
+    println!("test \"nested defaults\" {{");
+    println!("    let a = node(4)\n    let b = replace()");
+    println!("    assert a.name == \"{}\"", a.name);
+    println!("    assert a.parent.unwrap_or(0) == {}", a.parent.unwrap());
+    println!("    assert a.children.len() == {}", a.children.len());
+    println!("    assert a.ids.len() == {}", a.ids.len());
+    for i in 0..2 {
+        for j in 0..2 {
+            println!("    assert a.transform.rows[{i}][{j}] == {}", a.transform.rows[i][j]);
+            println!("    assert b.transform.rows[{i}][{j}] == {}", b.transform.rows[i][j]);
+        }
+    }
+    println!("}}");
+}
+''')
+
     def test_reject_unrepresented_effects(self):
         todos = self.translate("""
 #[derive(Default)]
@@ -130,9 +175,14 @@ fn dropped() -> Owned { Owned { n: 1, ..Default::default() } }
 struct Side { n: u32, other: u32 }
 impl Default for Side { fn default() -> Self { std::process::abort() } }
 fn custom() -> Side { Side { n: 5, other: 3, ..Default::default() } }
+#[derive(Default)]
+struct Wrapped { side: Side, pos: u32 }
+fn overwritten() -> Wrapped {
+    Wrapped { side: Side { n: 1, other: 7 }, ..Wrapped::default() }
+}
 struct Loan<'a> { n: u32, value: &'a mut u32 }
 fn loan(x: &mut u32) -> Loan<'_> { Loan { n: 0, value: x } }
 fn escapes(x: &mut u32) -> Loan<'_> { Loan { n: 1, ..loan(x) } }
 """)
-        for name in ("dropped", "custom", "escapes"):
+        for name in ("dropped", "custom", "overwritten", "escapes"):
             self.assertTrue(todos[name], name)

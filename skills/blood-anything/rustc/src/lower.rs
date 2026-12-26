@@ -687,7 +687,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             lines.push(format!("let {temp}: {} = {value}", self.ty(field_ty)?));
             writes.push(format!("{result}.{key} = {temp}"));
         }
-        lines.push(format!("let {result}: {name} = {}", self.value(base)?));
+        let initial = if let E::Call(fun, []) = base.kind
+            && let ty::FnDef(id, _) = *self.check.expr_ty(fun).kind()
+            && self.tcx.is_diagnostic_item(sym::default_fn, id)
+            && self.derived_struct_default(ty)
+        {
+            self.with_callee(fun, |lower| lower.update_default(ty, id))?
+        } else {
+            self.value(base)?
+        };
+        lines.push(format!("let {result}: {name} = {initial}"));
         lines.extend(writes);
         lines.push(format!("move {result}"));
         Ok(block(&lines))
@@ -1587,6 +1596,57 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(block(&lines))
     }
 
+    // Even fields overwritten by an update run their Default. Emit local
+    // implementations as ordinary checked calls, in declaration order.
+    fn update_default(&mut self, ty: Ty<'tcx>, method: DefId) -> Code {
+        let ty::Adt(def, args) = *ty.kind() else {
+            return Err("struct update default".into());
+        };
+        let mut setup = Vec::new();
+        let mut entries = Vec::new();
+        for field in def.all_fields() {
+            let inner = field.ty(self.tcx, args).skip_normalization();
+            let value = if let Some(value) = self.derived_default(inner) {
+                value
+            } else if self.program.types.hash_map(inner) {
+                "Map.new()".into()
+            } else if self.program.types.hash_set(inner) {
+                "Set.new()".into()
+            } else {
+                let (target, params) = self.resolved(method, self.tcx.mk_args(&[inner.into()]));
+                if !target.is_local() || !params.is_empty() {
+                    return Err(format!("unsupported field default {inner}"));
+                }
+                let call = self.invoke(Key::original(target), &[], None)?;
+                let temp = self.unique_local(format!("default_{}_{}", field.name, setup.len()));
+                setup.push(format!("let {temp}: {} = {call}", self.ty(inner)?));
+                temp
+            };
+            entries.push(format!("{}: {value}", ident(field.name)));
+        }
+        let name = self.constructor_ty(ty)?;
+        Ok(with_setup(
+            setup,
+            format!("{name} {{ {} }}", entries.join(", ")),
+        ))
+    }
+
+    fn derived_struct_default(&self, ty: Ty<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let Some(method) = tcx.get_diagnostic_item(sym::default_fn) else {
+            return false;
+        };
+        let (target, _) = self.resolved(method, tcx.mk_args(&[ty.into()]));
+        // The attribute alone is also legal on handwritten impls.
+        // Explicit field defaults override the field type's Default.
+        tcx.impl_of_assoc(target).is_some_and(|implementation| {
+            tcx.is_automatically_derived(implementation)
+                && tcx.def_span(implementation).in_derive_expansion()
+        }) && ty
+            .ty_adt_def()
+            .is_some_and(|def| def.all_fields().all(|f| f.value.is_none()))
+    }
+
     // A derived Default builds each field from its own Default.
     fn derived_default(&self, ty: Ty<'tcx>) -> Option<String> {
         match ty.kind() {
@@ -1610,18 +1670,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             ty::Adt(def, args) if def.is_struct() && def.did().is_local() => {
                 let tcx = self.tcx;
-                let method = tcx.get_diagnostic_item(rustc_span::sym::default_fn)?;
-                let env = ty::TypingEnv::post_analysis(tcx, self.id);
-                let instance =
-                    ty::Instance::try_resolve(tcx, env, method, tcx.mk_args(&[ty.into()]))
-                        .ok()??;
-                let implementation = tcx.impl_of_assoc(instance.def_id())?;
-                // The attribute alone is also legal on handwritten impls.
-                // Explicit field defaults override the field type's Default.
-                if !tcx.is_automatically_derived(implementation)
-                    || !tcx.def_span(implementation).in_derive_expansion()
-                    || def.all_fields().any(|field| field.value.is_some())
-                {
+                if !self.derived_struct_default(ty) {
                     return None;
                 }
                 let fields = def
