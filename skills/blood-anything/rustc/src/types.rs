@@ -1071,6 +1071,18 @@ impl<'tcx> Types<'tcx> {
     ) -> bool {
         match ty.kind() {
             ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => true,
+            // A function pointer carries no captured state. Its text input is
+            // borrowed at the call site, not stored inside the snapshot.
+            ty::FnPtr(sig, header) => {
+                let sig = sig.skip_binder();
+                !header.safety().is_unsafe()
+                    && !header.c_variadic()
+                    && sig.output().is_primitive()
+                    && sig
+                        .inputs()
+                        .iter()
+                        .all(|t| t.is_primitive() || shared_str(*t))
+            }
             ty::Tuple(fields) => fields
                 .iter()
                 .all(|field| self.cloneable_data_at(field, depth + 1, visiting, shared_cycle)),

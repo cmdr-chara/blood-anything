@@ -150,3 +150,40 @@ pub fn mixed<'a>(s: &'a str, c: &'a Cell<u32>) -> Result<(&'a str, &'a Cell<u32>
 """)
         self.assertEqual(report["blocked"], 2)
         self.assertEqual({f["todo"] for f in report["functions"]}, {"escaping borrow"})
+
+    def test_aggregate_with_text_function_pointer(self):
+        self.differential(r"""
+struct Table<V> {
+    buckets: Vec<Vec<usize>>,
+    entries: Vec<Option<(i32, String, V)>>,
+    hash: fn(&str) -> i32,
+}
+struct Store { values: Table<i32> }
+impl Store {
+    fn values(&self) -> &Table<i32> { &self.values }
+}
+fn count(s: &str) -> i32 { s.len() as i32 }
+fn negative(s: &str) -> i32 { -count(s) }
+fn make(x: i32, hash: fn(&str) -> i32) -> Store {
+    Store { values: Table {
+        buckets: vec![vec![0]], entries: vec![Some((0, "é".to_string(), x))], hash,
+    } }
+}
+pub fn probe(x: u32) -> i32 {
+    let store = if x % 2 == 0 { make(1, count) } else { make(2, negative) };
+    let table = store.values();
+    let text = "é".to_string();
+    let h = (table.hash)(&text);
+    h + table.entries.len() as i32 + store.values().buckets.len() as i32
+}
+""")
+
+    def test_reject_borrowed_callback_results_and_interior_mutation(self):
+        report = self.translate(r"""
+pub struct WithView { f: fn(&str) -> &str }
+pub struct WithCell { f: fn(&str) -> i32, state: std::cell::Cell<u32> }
+pub fn view(x: &WithView) -> &WithView { x }
+pub fn state(x: &WithCell) -> &WithCell { x }
+""")
+        self.assertEqual(report["blocked"], 2)
+        self.assertEqual({f["todo"] for f in report["functions"]}, {"escaping borrow"})
