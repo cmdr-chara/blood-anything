@@ -8345,6 +8345,30 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(crate::lower::block(&lines))
     }
 
+    // `TrivialClone` is rustc's internal unsafe proof that cloning is a
+    // bitwise copy. The standard library specializes slice filling on that
+    // exact proof; consulting trait selection here preserves the same
+    // distinction without relying on a crate or type name.
+    fn trivial_clone(&self, value: Ty<'tcx>) -> bool {
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let tcx = self.tcx;
+        let Some(trivial_clone) = tcx.lang_items().get(LangItem::TrivialClone) else {
+            return false;
+        };
+        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let obligation = Obligation::new(
+            tcx,
+            ObligationCause::dummy(),
+            tcx.param_env(self.id),
+            ty::TraitRef::new(tcx, trivial_clone, [ty::GenericArg::from(value)]),
+        );
+        infcx.predicate_must_hold_modulo_regions(&obligation)
+    }
+
     // The tail expression of the enclosing body block, with compiler
     // wrappers peeled: only there a Result value is the return value.
     pub(super) fn is_body_tail(&self, e: &'tcx Expr<'tcx>) -> bool {
@@ -12008,7 +12032,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 _ => return Err("fill receiver".into()),
             };
-            if !elem.is_numeric() && !elem.is_bool() && !elem.is_char() || wide_int(elem) {
+            let scalar = elem.is_numeric() && !wide_int(elem) || elem.is_bool() || elem.is_char();
+            if !scalar && !(self.trivial_clone(elem) && self.closed_copy(elem)) {
                 return Err("fill of a non-scalar element".into());
             }
             let mut lines = Vec::new();
