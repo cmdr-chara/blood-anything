@@ -11497,8 +11497,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 let old = self.unique_local(format!("baHashOld{n}"));
                 let kt = self.ty(key_ty)?;
                 let vt = self.ty(value_ty)?;
-                let key = self.expr(key)?;
-                let value = self.expr(value)?;
+                let key = self.direct_value(key)?;
+                let value = self.direct_value(value)?;
                 lines.extend([
                     format!("let {k}: {kt} = {key}"),
                     format!("let {v}: {vt} = {value}"),
