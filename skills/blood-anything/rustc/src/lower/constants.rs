@@ -348,7 +348,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let ty::Adt(def, _) = *ty.kind() else {
             return None;
         };
-        if !def.is_enum() {
+        if !def.is_enum() || def.has_dtor(self.tcx) {
             return None;
         }
         let parts = self

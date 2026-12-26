@@ -53,6 +53,16 @@ static PAYLOAD: Payload = Payload::N(4);
 pub fn payload_static(n: u32) -> u32 {
     match &PAYLOAD { Payload::Empty => n, Payload::N(x) => *x }
 }
+
+pub enum DropEnum { Empty }
+impl Drop for DropEnum {
+    fn drop(&mut self) {}
+}
+
+pub fn drop_const(n: u32) -> u32 {
+    const EMPTY: DropEnum = DropEnum::Empty;
+    match &EMPTY { DropEnum::Empty => n }
+}
 """)
             port = root / "port"
             subprocess.run([*CLI, source, port, "--verify"], check=True)
@@ -62,6 +72,7 @@ pub fn payload_static(n: u32) -> u32 {
             for name in ["static_null", "const_null", "unit_caller"]:
                 self.assertIsNone(items[name]["todo"], name)
             self.assertEqual(items["payload_static"]["todo"], "constant type Payload")
+            self.assertEqual(items["drop_const"]["todo"], "unsupported item DropEnum")
 
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             (port / "unit_constants_test.blood").write_text("""namespace baport
