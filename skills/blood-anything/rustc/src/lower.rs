@@ -7918,6 +7918,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(Some(block(&[format!("let {name}: [u8] = {value}"), name])))
     }
 
+    // Without a typed context Blood treats as_bytes() as str. Indexing
+    // must also allow offsets inside a multi-byte UTF-8 character.
+    fn slice_operand(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        match self.byte_text_view(expr)? {
+            Some(view) => Ok(view),
+            None => self.expr(expr),
+        }
+    }
+
     fn contains_partial_slice(&self, expr: &'tcx Expr<'tcx>) -> bool {
         match expr.kind {
             E::Index(base, index, _) => {
@@ -7963,7 +7972,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Err("non-Copy slice element".into());
         }
-        let source = self.expr(base)?;
+        let source = self.slice_operand(base)?;
         self.slice_range_expr(base, index, source)
     }
 
@@ -8442,8 +8451,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     .ty_adt_def()
                     .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::Option));
                 if equality && !optional && self.native_equality(left) {
-                    let lhs = self.expr(x)?;
-                    let rhs = self.expr(y)?;
+                    let lhs = self.slice_operand(x)?;
+                    let rhs = self.slice_operand(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
                 // Compare both operands exactly once and in source order.
@@ -8553,8 +8562,8 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     && scalar_elements(left)
                     && scalar_elements(self.check.expr_ty(y))
                 {
-                    let lhs = self.expr(x)?;
-                    let rhs = self.expr(y)?;
+                    let lhs = self.slice_operand(x)?;
+                    let rhs = self.slice_operand(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
                 }
                 // A local RHS permits Rust impls even for primitive receivers,
@@ -9226,11 +9235,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 Ok(format!("({}).clone()", self.expr(x)?))
             }
             E::Index(x, index, _) if self.range_full(index) && ty.peel_refs().is_slice() => {
-                Ok(format!("{}[..]", self.expr(x)?))
+                Ok(format!("{}[..]", self.slice_operand(x)?))
             }
             E::Index(x, index, _) if self.partial_range(index) => {
                 if let Some(range) = self.inline_range(index) {
-                    Ok(format!("{}[{}]", self.expr(x)?, range))
+                    Ok(format!("{}[{}]", self.slice_operand(x)?, range))
                 } else {
                     self.partial_slice(x, index)
                 }
@@ -9380,11 +9389,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         None,
                     );
                 }
-                let base = if let Some(view) = self.byte_text_view(x)? {
-                    view
-                } else {
-                    self.expr(x)?
-                };
+                let base = self.slice_operand(x)?;
                 let element = format!("{}[{}]", base, self.expr(index)?);
                 // A string read from a literal table must outlive the temporary array.
                 if ty.peel_refs().is_str()

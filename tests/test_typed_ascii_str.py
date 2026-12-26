@@ -35,6 +35,16 @@ pub fn effects(s: &str) -> usize {
 pub fn raw(b: &[u8]) -> bool { <[u8]>::is_ascii(b) }
 pub fn same(a: &[u8], b: &[u8]) -> bool { a.eq_ignore_ascii_case(b) }
 pub fn bytes(s: &str) -> bool { s.as_bytes().is_ascii() }
+pub fn scan(s: &str, pat: &str, from: usize) -> Option<usize> {
+    s.as_bytes()[from..].windows(pat.len()).position(|w| w == pat.as_bytes())
+}
+pub fn differs(pat: &str, bytes: &[u8]) -> bool { pat.as_bytes() != bytes }
+pub fn evaluated(s: &str, pat: &str) -> usize {
+    let mut n = 0;
+    let yes = { n += 1; s }.as_bytes() == { n *= 2; pat }.as_bytes();
+    if yes { n += 10; }
+    n
+}
 pub fn switched(mut b: &[u8]) -> bool { b.eq_ignore_ascii_case({ b = b"A"; b }) }
 '''
 
@@ -49,6 +59,14 @@ fn main() {
         println!("test \"ASCII {i}\" {{");
         println!("    assert ascii({x}) == {}", ascii(a));
         println!("    assert bytes({x}) == {}", bytes(a));
+        println!("    assert evaluated({x}, {y}) == {}", evaluated(a, b));
+        println!("    assert differs({x}, {y}) == {}", differs(a, b.as_bytes()));
+        if !b.is_empty() {
+            for start in 0..=a.len() {
+                let pos = scan(a, b, start).map_or(".None".to_string(), |i| format!(".Some({i})"));
+                println!("    assert scan({x}, {y}, {start}) == Option<u64>{pos}");
+            }
+        }
         println!("    assert guarded(.Some({x}), .Some({y})) == {}", guarded(Some(a), Some(b)));
         println!("    assert explicit({x}, {y}) == {}", explicit(a, b));
         println!("    assert owned({x}, {y}) == {}", owned(a.to_owned(), b.to_owned()));
