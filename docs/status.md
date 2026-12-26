@@ -59,6 +59,8 @@ pz-engine = { path = "$pz_crates/pz-engine" }
 pz-inventory = { path = "$pz_crates/pz-inventory" }
 pz-kahlua = { path = "$pz_crates/pz-kahlua" }
 pz-lua-api = { path = "$pz_crates/pz-lua-api" }
+pz-script-parser = { path = "$pz_crates/pz-script-parser" }
+pz-network = { path = "$pz_crates/pz-network" }
 pz-world-render = { path = "$pz_crates/pz-world-render" }
 EOF
 cargo +nightly-2026-10-01 run --manifest-path "$oracle_dir/Cargo.toml" -- pz-port

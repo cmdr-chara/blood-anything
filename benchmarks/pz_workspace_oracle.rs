@@ -339,11 +339,127 @@ fn retired_states() -> String {
     tests
 }
 
+fn script_scans() -> String {
+    use pz_script_parser::{java::index_of, parse_tokens};
+    let mut tests = String::from("namespace ba_pz_script_parser\n");
+    let quote = |s: &str| format!("\"{}\"", s.escape_unicode());
+    for (k, text) in [
+        "",
+        "e",
+        "é中𐐀",
+        "xabaaba",
+        "}{}{{",
+        "a\0b",
+        "abc{}def",
+        "☃éx𐐀a",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        writeln!(tests, "test \"byte offsets {k}\" {{").unwrap();
+        for pat in ["x", "b", "}", "{", "é", "𐐀", "aba", "\0", "ba", "𐐀a"] {
+            // Include offsets inside UTF-8 scalars as well as both out-of-range ends.
+            for start in -1..=text.len() as i64 + 1 {
+                writeln!(
+                    tests,
+                    "    assert index_of({}, {}, {start}) == {}",
+                    quote(text),
+                    quote(pat),
+                    index_of(text, pat, start)
+                )
+                .unwrap();
+            }
+        }
+        writeln!(tests, "}}").unwrap();
+    }
+    for (k, text) in [
+        "",
+        "  ",
+        "a",
+        "a { } ",
+        "module Base { item A { x = 1, } }\nmodule B { }\n trailing",
+        " é中 { a {}, } \0 x",
+        "a } b",
+        "\t{ }y {}\n",
+        "abc { def",
+        "}",
+        "x𐐀 { z = é, } m { n { p { } } }",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tokens = parse_tokens(text);
+        writeln!(tests, "test \"tokens {k}\" {{").unwrap();
+        writeln!(
+            tests,
+            "    let tokens: Vec<str> = parse_tokens({})",
+            quote(text)
+        )
+        .unwrap();
+        writeln!(tests, "    assert tokens.len() == {}u64", tokens.len()).unwrap();
+        for (i, token) in tokens.iter().enumerate() {
+            writeln!(tests, "    assert tokens[{i}] == {}", quote(token)).unwrap();
+        }
+        writeln!(tests, "}}").unwrap();
+    }
+    tests
+}
+
+fn float_packets() -> String {
+    use pz_network::buffer::{NetReader, NetWriter};
+    let mut tests = String::from("namespace ba_pz_network\n");
+    for (i, (a, b)) in [
+        (0, 0),
+        (0x80000000, 0x8000000000000000),
+        (1, 1),
+        (0x7f800000, 0xfff0000000000000),
+        (0x7fc12345, 0xfff8123456789abc),
+        (0xff800001, 0x7ff0000000000001),
+        (0x41234567, 0xc00123456789abcd),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut writer = NetWriter::new();
+        writer
+            .put_float(f32::from_bits(a))
+            .put_double(f64::from_bits(b));
+        let mut reader = NetReader::new(&writer.buf);
+        let x = reader.get_float().unwrap().to_bits();
+        let y = reader.get_double().unwrap().to_bits();
+        assert!(reader.get_float().is_err());
+        writeln!(
+            tests,
+            "test \"network floats {i}\" {{
+    let writer = buffer__NetWriter_new()
+    buffer__NetWriter_put_float(mut writer, f32.from_bits({a}u32))
+    buffer__NetWriter_put_double(mut writer, f64.from_bits({b}u64))
+    let bytes: [u8; 12] = {:?}
+    assert writer.buf.len() == 12u64
+    for j in 0u64..12u64 {{ assert writer.buf[j] == bytes[j] }}
+    let reader = buffer__NetReader__a__new(bytes[..])
+    let x = buffer__NetReader__a__get_float(mut reader) catch {{ _ => {{ assert false; 0.0f32 }} }}
+    let y = buffer__NetReader__a__get_double(mut reader) catch {{ _ => {{ assert false; 0.0f64 }} }}
+    assert x.to_bits() == {x}u32
+    assert y.to_bits() == {y}u64
+    assert (try buffer__NetReader__a__get_float(mut reader)).ok().is_none()
+    assert buffer__NetReader__a__remaining(reader) == {}u64
+}}",
+            writer.buf,
+            reader.remaining()
+        )
+        .unwrap();
+    }
+    tests
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    std::fs::write(output.join("scans_test.blood"), script_scans())?;
+    std::fs::write(output.join("floats_test.blood"), float_packets())?;
     std::fs::write(output.join("identity_test.blood"), identity())?;
     // The driver numbers failure wrappers in discovery order.
     let types = std::fs::read_to_string(output.join("pz_kahlua/mod.blood"))?;
