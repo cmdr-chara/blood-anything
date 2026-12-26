@@ -6,6 +6,10 @@ const OPTION_SLICE: &str =
     match source { .Some(items) => .Some(items[..]), .None => .None }
 }";
 
+// Remaining elements of a finite ordered cursor. Consumption uses Vec::remove
+// so ownership moves out instead of copying a generic element out of a view.
+const SEQ_CURSOR: &str = "pub struct BaSeqCursor<T> { items: Vec<T> }";
+
 // Blood's own trim stops at ASCII. Rust removes the Unicode White_Space set.
 const WHITESPACE: &str = "fn baWhitespace(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
@@ -768,6 +772,7 @@ pub fn sources(name: &str) -> Vec<String> {
 fn fixed(name: &str) -> &'static [&'static str] {
     match name {
         "baOptionSlice" => &[OPTION_SLICE],
+        "baSeqCursor" => &[SEQ_CURSOR],
         "baReplace" => &[REPLACE],
         "baReplaceChars" => &[CHAR_IN, REPLACE_CHARS],
         "baStripPrefix" => &[STRIP_PREFIX],

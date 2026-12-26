@@ -7424,6 +7424,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
+            return Ok(code);
+        }
+        if let Some(code) = self.sequence_cursor_method(e, receiver, args, id, name)? {
+            return Ok(code);
+        }
         if args.is_empty()
             && matches!(name, "is" | "is_some" | "is_none" | "copied")
             && let Some(code) = self.static_any(e, receiver, id, name)?
