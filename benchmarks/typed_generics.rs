@@ -6667,12 +6667,20 @@ fn byte_search() {
             "    assert error__Error_description(Error.Syntax {{ field0: {text:?} }}) == {:?}",
             err.description()
         );
+        println!(
+            "    assert error__Error_fmt_debug(Error.Syntax {{ field0: {text:?} }}) == {:?}",
+            format!("{:?}", err)
+        );
     }
     for limit in [0, 1024, usize::MAX] {
         let err = regex::Error::CompiledTooBig(limit);
         println!(
             "    assert error__Error_description(Error.CompiledTooBig {{ field0: {limit} }}) == {:?}",
             err.description()
+        );
+        println!(
+            "    assert error__Error_fmt_debug(Error.CompiledTooBig {{ field0: {limit} }}) == {:?}",
+            format!("{:?}", err)
         );
     }
     println!("}}");
