@@ -6260,7 +6260,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             base
         };
         // Reserve the prefixes used by generated declarations.
-        let base = if matches!(base.as_str(), "BaClock" | "BaDuration" | "BaDurationError" | "BaStdout" | "BaStderr")
+        let base = if matches!(base.as_str(), "BaClock" | "BaDuration" | "BaDurationError" | "BaStdout" | "BaStderr" | "BaPathMetadata")
             || ["BaError", "BaOpaque", "BaTrait_", "BaConst_", "BaMarker_", "BaVariant_"]
             .iter()
             .any(|prefix| base.starts_with(prefix))
@@ -6779,7 +6779,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let f = program.functions.get_mut(&key).unwrap();
         if f.name == "main" && f.todo.is_none()
             && f.effects.needs.iter().any(|service| matches!(
-                service.as_str(), "BaStdout" | "BaStderr" | "BaClock"
+                service.as_str(), "BaStdout" | "BaStderr" | "BaClock" | "BaPathMetadata"
             ))
         {
             f.name = unique_name("rust_main".into(), &mut program.global_names);

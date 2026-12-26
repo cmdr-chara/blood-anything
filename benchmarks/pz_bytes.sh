@@ -18,6 +18,10 @@ debug=$crates/pz-core/src/debug.rs
     echo '}'
 } > "$out/byte_readers.rs"
 audio=$crates/pz-audio/src
+{
+    sed -n '/^pub fn game_bank_dir(/,/^}/p' "$audio/lib.rs"
+    sed -n '/^pub(crate) fn tile_definition_dir(/,/^}/p' "$crates/pz-world/src/tiledef.rs"
+} > "$out/path_layouts.rs"
 sed '/^\/\/!/d' "$audio/riff.rs" > "$out/riff.rs"
 {
     echo 'mod fsb5 {'

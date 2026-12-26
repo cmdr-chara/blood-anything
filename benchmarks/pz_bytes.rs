@@ -9,7 +9,7 @@ mod riff {
     include!("riff.rs");
 }
 
-fn check_items<T: std::fmt::Debug>(tests: &mut String, name: &str, values: &[T]) {
+pub(super) fn check_items<T: std::fmt::Debug>(tests: &mut String, name: &str, values: &[T]) {
     writeln!(tests, "    assert {name}.len() == {}", values.len()).unwrap();
     for (i, value) in values.iter().enumerate() {
         writeln!(tests, "    assert {name}[{i}] == {value:?}").unwrap();

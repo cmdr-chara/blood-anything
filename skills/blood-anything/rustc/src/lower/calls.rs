@@ -293,11 +293,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         receiver: &'tcx Expr<'tcx>,
         args: &'tcx [Expr<'tcx>],
     ) -> Option<Code> {
-        // Both snapshots store platform bytes. Only the nominal type changes.
         if args.is_empty()
             && !id.is_local()
             && let Some(name) = self.tcx.opt_item_name(id)
-            && matches!(name.as_str(), "as_path" | "to_path_buf")
+            && matches!(name.as_str(), "new" | "as_path" | "to_path_buf" | "exists" | "is_dir" | "is_file")
             && self.tcx.trait_of_assoc(id).is_none()
             && let Some(owner) = self.tcx.impl_of_assoc(id)
             && let Some(def) = self.tcx.type_of(owner).skip_binder().ty_adt_def()
@@ -306,10 +305,24 @@ impl<'tcx> Lower<'_, 'tcx> {
                 _ => crate::types::is_std_path(self.tcx, def.did()),
             }
         {
+            if name.as_str() == "new" {
+                return Some(self.path_from_text(call, receiver));
+            }
             let source = self.check.expr_ty(receiver).peel_refs().ty_adt_def()?;
             if source != def && !crate::types::is_std_path_buf(self.tcx, source.did()) {
                 return Some(Err("custom Path coercion".into()));
             }
+            if matches!(name.as_str(), "exists" | "is_dir" | "is_file") {
+                self.program.types.witness_declarations.borrow_mut().insert(
+                    "BaPathMetadata".into(),
+                    "pub service BaPathMetadata {\n    fn exists(path: [u8]) -> bool;\n    fn is_dir(path: [u8]) -> bool;\n    fn is_file(path: [u8]) -> bool;\n}".into(),
+                );
+                self.effects.needs.insert("BaPathMetadata".into());
+                return Some(self.expr(receiver).map(|base| {
+                    format!("BaPathMetadata.{name}(({base}).encoded[..])")
+                }));
+            }
+            // Both snapshots store platform bytes. Only the nominal type changes.
             return Some((|| {
                 let dest = self.ty(self.check.expr_ty(call).peel_refs())?;
                 let base = self.expr(receiver)?;
@@ -353,6 +366,25 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Some(Err("join receiver".into()));
         }
         Some(self.join_text(receiver, sep))
+    }
+
+    // The standard AsRef<OsStr> for str and String preserves UTF-8 bytes.
+    fn path_from_text(&mut self, call: &Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
+        let source = self.check.expr_ty(value).peel_refs();
+        if !source.is_str() && !source.ty_adt_def().is_some_and(|d| {
+            self.tcx.is_lang_item(d.did(), LangItem::String)
+        }) {
+            return Err("custom OsStr conversion".into());
+        }
+        let dest = self.ty(self.check.expr_ty(call).peel_refs())?;
+        let text = self.expr(value)?;
+        let held = self.unique_local("baPathText".into());
+        let bytes = self.unique_local("baPathBytes".into());
+        Ok(block(&[
+            format!("let {held}: str = {text}"),
+            format!("let {bytes}: [u8] = {held}"),
+            format!("{dest} {{ encoded: {bytes}.to_vec() }}"),
+        ]))
     }
 
     // Unix Path::join is a byte operation. An absolute suffix replaces the
