@@ -3544,15 +3544,23 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(format!("{{ {buf}.push({write}) }}"));
             }
             // Debug quotes and escapes text, unlike Display.
-            if is_text
+            let debug_text = is_text
                 && !recv_ty.is_bool()
                 && tcx
                     .trait_of_assoc(id)
-                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr))
-            {
-                return Err("fmt debug text forward".into());
-            }
+                    .is_some_and(|tr| tcx.is_diagnostic_item(sym::Debug, tr));
             let value = self.expr(receiver)?;
+            if debug_text {
+                self.helper("baFmtDebugText");
+                let (text, string) = if matches!(recv_ty.kind(), ty::Char) {
+                    (format!("std.text.from_scalar({value})"), false)
+                } else {
+                    (value.clone(), true)
+                };
+                return Ok(format!(
+                    "{{ {buf}.push(baFmtDebugText({text}, {string})) }}"
+                ));
+            }
             if numeric {
                 let conv = self.fmt_int_conv(recv_ty, value)?;
                 let push = if matches!(recv_ty.kind(), ty::Int(..)) {

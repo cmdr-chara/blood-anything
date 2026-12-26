@@ -716,6 +716,57 @@ const STABLE_ORDER: &str =
     order
 }";
 
+
+// Rust Debug text uses the Unicode printable table of the pinned toolchain.
+// Quotes and the reverse solidus are printable scalar values even though the
+// debug escaper always writes them in escaped form.
+fn debug_printable(c: char) -> bool {
+    matches!(c, '\'' | '"' | '\\') || c.escape_debug().eq(std::iter::once(c))
+}
+
+const DEBUG_HEX: &str = "fn baFmtDebugHex(mut buf: str, v: u64) {
+    if v >= 16 {
+        baFmtDebugHex(mut buf, v / 16)
+    }
+    let d = v % 16
+    if d < 10 {
+        std.text.push_char(mut buf, std.text.Char((48 + d).to_u32()))
+    } else {
+        std.text.push_char(mut buf, std.text.Char((87 + d).to_u32()))
+    }
+}";
+
+// `string` selects the outer quote: Rust str Debug uses double quotes and
+// leaves single quotes unescaped, while char Debug does the opposite. All
+// non-printable scalar values use lowercase shortest-form hex inside \u{}.
+const DEBUG_TEXT: &str = r#"fn baFmtDebugText(s: str, string: bool) -> str {
+    let quote: str = if string { "\"" } else { "'" }
+    let out: str = quote.clone()
+    for c in s.chars() {
+        if c == 9 {
+            out.push("\\t")
+        } else if c == 10 {
+            out.push("\\n")
+        } else if c == 13 {
+            out.push("\\r")
+        } else if c == 92 {
+            out.push("\\\\")
+        } else if string && c == 34 {
+            out.push("\\\"")
+        } else if !string && c == 39 {
+            out.push("\\'")
+        } else if baCharDebugPrintable(c) {
+            std.text.push_char(mut out, std.text.Char(c))
+        } else {
+            out.push("\\u{")
+            baFmtDebugHex(mut out, c.to_u64())
+            out.push("}")
+        }
+    }
+    out.push(quote)
+    out
+}"#;
+
 // Unicode properties come from the pinned toolchain's own tables.
 pub fn char_predicate(name: &str) -> Option<(&'static str, fn(char) -> bool)> {
     Some(match name {
@@ -763,6 +814,13 @@ pub fn sources(name: &str) -> Vec<String> {
         "baJoinText" => return vec![join_text(name, "str", "parts[i]")],
         "baJoinCowText" => return vec![join_text(name, "BaCowStr", "baCowStrRead(parts[i])")],
         _ => {}
+    }
+    if name == "baFmtDebugText" {
+        return vec![
+            char_table("baCharDebugPrintable", debug_printable),
+            DEBUG_HEX.to_string(),
+            DEBUG_TEXT.to_string(),
+        ];
     }
     for predicate in [
         "is_alphabetic",

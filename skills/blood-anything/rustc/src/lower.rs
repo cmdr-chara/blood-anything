@@ -3404,11 +3404,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
         if debug {
             // Debug text for integers and bool is the Display text, byte for
-            // byte. Strings and chars quote and escape; floats differ.
+            // byte. Strings and chars quote and escape exactly; floats use a
+            // different shortest-roundtrip format and stay out.
             if ty.is_str()
                 || matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
-                || matches!(ty.kind(), ty::Char | ty::Float(..))
             {
+                self.helper("baFmtDebugText");
+                lines.push(format!("{buf}.push(baFmtDebugText({value}, true))"));
+                return Ok(());
+            }
+            if matches!(ty.kind(), ty::Char) {
+                self.helper("baFmtDebugText");
+                lines.push(format!(
+                    "{buf}.push(baFmtDebugText(std.text.from_scalar({value}), false))"
+                ));
+                return Ok(());
+            }
+            if matches!(ty.kind(), ty::Float(..)) {
                 return Err("fmt debug text".into());
             }
         }
@@ -3751,6 +3763,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ));
             return Ok(());
         }
+        if ty.is_str()
+            || matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        {
+            let text = self.expr(arg)?;
+            self.helper("baFmtDebugText");
+            lines.push(format!("{buf}.push(baFmtDebugText({text}, true))"));
+            return Ok(());
+        }
+        if matches!(ty.kind(), ty::Char) {
+            let text = self.expr(arg)?;
+            self.helper("baFmtDebugText");
+            lines.push(format!(
+                "{buf}.push(baFmtDebugText(std.text.from_scalar({text}), false))"
+            ));
+            return Ok(());
+        }
         match ty.kind() {
             ty::Uint(..) | ty::Int(..)
                 if !matches!(
@@ -3787,14 +3815,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         value: String,
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
+        // Debug for every reference type forwards to its referent.
+        let ty = ty.peel_refs();
         if ty.is_bool() {
             lines.push(format!(
                 "if {value} {{ {buf}.push(\"true\") }} else {{ {buf}.push(\"false\") }}"
             ));
             return Ok(());
         }
+        if ty.is_str()
+            || matches!(ty.kind(), ty::Adt(def, _) if self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        {
+            self.helper("baFmtDebugText");
+            lines.push(format!("{buf}.push(baFmtDebugText({value}, true))"));
+            return Ok(());
+        }
         if matches!(ty.kind(), ty::Char) {
-            return Err("fmt debug value".into());
+            self.helper("baFmtDebugText");
+            lines.push(format!(
+                "{buf}.push(baFmtDebugText(std.text.from_scalar({value}), false))"
+            ));
+            return Ok(());
         }
         match ty.kind() {
             ty::Uint(..) | ty::Int(..)
