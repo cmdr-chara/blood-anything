@@ -474,6 +474,54 @@ test "draining a vector twice" {
 """)
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_collect_partial_drain(self):
+        port, _ = self.translate("""
+pub struct Row { pub cells: Vec<u32> }
+pub fn extract(v: &mut Vec<u32>, a: usize, b: usize) -> Vec<u32> {
+    v.drain(a..b).collect()
+}
+pub fn ranged(seed: u32) -> u32 {
+    let mut rows = vec![Row { cells: vec![1, 2, 3, 4, 5, 6] }];
+    let mut order = 0u32;
+    let a = (seed % 7) as usize;
+    let b = a + ((seed / 7) as usize % (7 - a));
+    let removed: Vec<_> = rows[{ order += 1; 0 }].cells
+        .drain({ order *= 2; a }..{ order += 3; b }).collect();
+    let mut score = order * 10 + removed.len() as u32;
+    for x in &removed { score = score * 10 + *x; }
+    for x in &rows[0].cells { score = score * 10 + *x; }
+    score
+}
+pub fn ends(seed: u32) -> u32 {
+    let mut v = vec![1u32, 2, 3, 4, 5];
+    let head: Vec<_> = v.drain(..(seed % 3) as usize).collect();
+    let tail: Vec<_> = v.drain(2..).collect();
+    let mut score = v[0] * 10 + v[1];
+    for x in &tail { score = score * 10 + *x; }
+    for x in &head { score = score * 10 + *x; }
+    score
+}
+""", "ranged", "ends")
+        (port / "partial.blood").write_text("""namespace baport
+test "empty and interior drain" {
+    let v: Vec<u32> = [1, 2, 3, 4]
+    let empty = extract(mut v, 4, 4)
+    assert empty.is_empty() && v.len() == 4
+    let out = extract(mut v, 1, 3)
+    assert out.len() == 2 && out[0] == 2 && out[1] == 3
+    assert v.len() == 2 && v[0] == 1 && v[1] == 4
+}
+test "reversed range" {
+    let v: Vec<u32> = [1, 2]
+    let ignored = extract(mut v, 2, 1)
+}
+test "end past length" {
+    let v: Vec<u32> = [1, 2]
+    let ignored = extract(mut v, 0, 3)
+}
+""")
+        self.check_bounds(port)
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
@@ -485,6 +533,8 @@ pub fn cell(v: &mut Vec<std::cell::Cell<u32>>) { v.remove(0); }
 pub fn append_views<'a>(dst: &mut Vec<&'a u32>, src: &mut Vec<&'a u32>) {
     dst.append(src);
 }
+pub fn partial_owned(v: &mut Vec<String>) -> Vec<String> { v.drain(1..).collect() }
+pub fn partial_drop(v: &mut Vec<Guard>) { let _: Vec<_> = v.drain(1..).collect(); }
 pub fn drain_text(v: &mut Vec<char>) -> String { v.drain(..).collect() }
 pub fn collect_borrowed<'a>(v: &mut Vec<&'a u32>) -> Vec<&'a u32> { v.drain(..).collect() }
 pub fn alias_drain(v: &mut Vec<u32>) {
@@ -512,6 +562,8 @@ pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
+        self.assertIn("scalar elements", todos["partial_owned"])
+        self.assertIn("Guard", todos["partial_drop"])
         self.assertIn("iterator source", todos["drain_text"])
         self.assertIn("Vec::drain requires owned data", todos["collect_borrowed"])
         self.assertIn("by-value binding", todos["alias_drain"])
