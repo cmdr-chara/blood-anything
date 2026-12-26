@@ -4092,7 +4092,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             {
                 self.native_equality(args.type_at(0))
             }
-            ty::Adt(def, _) => self.tcx.is_lang_item(def.did(), crate::LangItem::String),
+            ty::Adt(def, _) => {
+                self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                    || self.program.types.shared_text(elem)
+            }
             _ => {
                 elem.is_numeric() && !wide_int(elem)
                     || elem.is_bool()
@@ -4100,6 +4103,54 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     || elem.is_str()
             }
         }
+    }
+
+    // Handle sequences at the operator boundary. Recursively expanding a
+    // Vec field here would never terminate for a tree with Vec<Self>.
+    fn structural_comparison(
+        &self,
+        left: &str,
+        ty: Ty<'tcx>,
+        right: &str,
+    ) -> Result<(String, String), String> {
+        let element = match ty.kind() {
+            ty::Slice(elem) | ty::Array(elem, _) => Some(*elem),
+            ty::Adt(def, args) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                Some(args.type_at(0))
+            }
+            _ => None,
+        };
+        let Some(elem) = element else {
+            let tests = self.structural_equality(left, ty, right)?;
+            let equal = if tests.is_empty() {
+                "true".into()
+            } else {
+                tests.join(" && ")
+            };
+            return Ok((self.ty(ty)?, equal));
+        };
+        // A slice view keeps both operands readable even if they alias.
+        let view = format!("[{}]", self.ty(elem)?);
+        let index = self.unique_local("baEqIndex".into());
+        let equal = self.unique_local("baEqSame".into());
+        let tests = self.structural_equality(
+            &format!("{left}[{index}]"),
+            elem,
+            &format!("{right}[{index}]"),
+        )?;
+        let length = format!("{left}.len() == {right}.len()");
+        if tests.is_empty() {
+            return Ok((view, length));
+        }
+        let compare = tests.join(" && ");
+        let result = block(&[
+            format!("let {equal} = {length}"),
+            format!(
+                "if {equal} {{ for {index} in 0u64..{left}.len() {{ if !({compare}) {{ {equal} = false; break }} }} }}"
+            ),
+            equal,
+        ]);
+        Ok((view, result))
     }
 
     fn structural_equality(
@@ -7183,17 +7234,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 // Compare both operands exactly once and in source order.
                 // Only use structural equality when every field supports it.
                 let comparison = left.peel_refs();
-                if equality && matches!(comparison.kind(), ty::Adt(..) | ty::Tuple(..)) {
+                if equality
+                    && matches!(
+                        comparison.kind(),
+                        ty::Adt(..) | ty::Tuple(..) | ty::Array(..) | ty::Slice(..)
+                    )
+                {
                     let n = e.hir_id.local_id.as_u32();
                     let a = self.unique_local(format!("baEqL{n}"));
                     let b = self.unique_local(format!("baEqR{n}"));
-                    if let Ok(tests) = self.structural_equality(&a, comparison, &b) {
-                        let tycode = self.ty(left)?;
-                        let joined = if tests.is_empty() {
-                            "true".to_owned()
-                        } else {
-                            tests.join(" && ")
-                        };
+                    if let Ok((tycode, joined)) = self.structural_comparison(&a, comparison, &b) {
                         let result = if op.node.as_str() == "==" {
                             joined
                         } else {
