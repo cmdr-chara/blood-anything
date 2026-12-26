@@ -8319,22 +8319,23 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             return Err("rotate of a non-place".into());
         }
-        // slice::reverse: in-place reversal. Blood only reverses Vec
-        // natively, so arrays and slices go through an ordered copy written
-        // back element by element, exactly like the subslice sort. Scalar
-        // elements copy bitwise; the receiver is a place, so no aliasing is
-        // possible while reversing.
         if name == "reverse" && args.is_empty() && self.inherent_slice_method(id, &["reverse"]) {
             let receiver_ty = self.check.expr_ty(receiver).peel_refs();
-            let elem = match receiver_ty.kind() {
-                ty::Slice(elem) => Some(*elem),
-                ty::Array(elem, _) => Some(*elem),
-                ty::Adt(def, params) if tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
-                    Some(params.type_at(0))
-                }
-                _ => None,
-            };
-            let Some(elem) = elem else {
+            let mut lines = Vec::new();
+            // Vec reverses in place without copying even non-Copy elements.
+            if receiver_ty
+                .ty_adt_def()
+                .is_some_and(|d| tcx.is_diagnostic_item(sym::Vec, d.did()))
+            {
+                let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
+                    return Err("reverse of a non-place".into());
+                };
+                lines.push(format!("{place}.reverse()"));
+                lines.push("()".into());
+                return Ok(block(&lines));
+            }
+            // Arrays and slices need an ordered copy and scalar writeback.
+            let (ty::Slice(elem) | ty::Array(elem, _)) = *receiver_ty.kind() else {
                 return Err("reverse of a non-slice".into());
             };
             let scalar = elem.is_numeric() && !wide_int(elem)
@@ -8344,21 +8345,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             if !scalar {
                 return Err("reverse of a non-scalar element".into());
             }
-            let mut lines = Vec::new();
             let suffix = e.hir_id.local_id.as_u32();
             let tmp = self.unique_local(format!("baRevTmp{suffix}"));
             let at = self.unique_local(format!("baRevAt{suffix}"));
-            if let ty::Adt(def, _) = receiver_ty.kind()
-                && tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did())
-            {
-                // Vec reverses natively in Blood — same in-place order.
-                let Some(place) = self.exclusive_place(receiver, &mut lines)? else {
-                    return Err("reverse of a non-place".into());
-                };
-                lines.push(format!("{place}.reverse()"));
-                lines.push("()".into());
-                return Ok(block(&lines));
-            }
             if let Some((base, start, end)) = self.subslice_dest(receiver, &mut lines)? {
                 lines.push(format!(
                     "let {tmp}: Vec<{}> = {base}[{start}..{end}].to_vec()",
