@@ -24,16 +24,47 @@ impl<P: Pix, Container: Clone> Clone for BadG<P, Container> {
         BadG { data: self.data.clone(), n: self.n, marker: core::marker::PhantomData }
     }
 }
+pub struct LoopG<P, Container> { pub data: Container, pub n: u32, pub marker: core::marker::PhantomData<P> }
+impl<P: Pix, Container: Clone> Clone for LoopG<P, Container> {
+    fn clone(&self) -> Self {
+        let _out: Self = LoopG { data: self.data.clone(), n: self.n, marker: core::marker::PhantomData };
+        loop {}
+    }
+}
+pub struct EffectZ;
+static ZCOUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+impl Clone for EffectZ {
+    fn clone(&self) -> Self {
+        ZCOUNT.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
+        EffectZ
+    }
+}
+pub struct ZG<P, Container> { pub data: Container, pub z: EffectZ, pub marker: core::marker::PhantomData<P> }
+impl<P: Pix, Container: Clone> Clone for ZG<P, Container> {
+    fn clone(&self) -> Self {
+        ZG { data: self.data.clone(), z: self.z.clone(), marker: core::marker::PhantomData }
+    }
+}
+pub struct DeadG<P, Container> { pub data: Container, pub n: u32, pub marker: core::marker::PhantomData<P> }
+impl<P: Pix, Container: Clone> Clone for DeadG<P, Container> {
+    fn clone(&self) -> Self {
+        let _dead = self.n / self.n;
+        DeadG { data: self.data.clone(), n: self.n, marker: core::marker::PhantomData }
+    }
+}
 '''
 
 APP = r'''
-use dep::{BadG, G, Pix};
+use dep::{BadG, DeadG, G, LoopG, Pix, ZG};
 #[derive(Clone, Copy)]
 pub struct Band;
 impl Pix for Band { type Subpixel = u8; }
 pub fn usegeneric<P: Pix>(x: &G<P, Vec<P::Subpixel>>) -> G<P, Vec<P::Subpixel>> { x.clone() }
 pub fn concrete(x: &G<Band, Vec<u8>>) -> G<Band, Vec<u8>> { usegeneric(x) }
 pub fn usebad<P: Pix>(x: &BadG<P, Vec<P::Subpixel>>) -> BadG<P, Vec<P::Subpixel>> { x.clone() }
+pub fn useloop<P: Pix>(x: &LoopG<P, Vec<P::Subpixel>>) -> LoopG<P, Vec<P::Subpixel>> { x.clone() }
+pub fn usez<P: Pix>(x: &ZG<P, Vec<P::Subpixel>>) -> ZG<P, Vec<P::Subpixel>> { x.clone() }
+pub fn usedead<P: Pix>(x: &DeadG<P, Vec<P::Subpixel>>) -> DeadG<P, Vec<P::Subpixel>> { x.clone() }
 '''
 
 MAIN = r'''
@@ -78,10 +109,12 @@ class CrossCrateStructuralClone(unittest.TestCase):
             functions = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(functions["usegeneric"]["todo"])
             self.assertIsNone(functions["concrete"]["todo"])
-            self.assertEqual(
-                functions["usebad"]["todo"],
-                "clone of a type with a handwritten Clone impl",
-            )
+            for name in ("usebad", "useloop", "usez", "usedead"):
+                self.assertEqual(
+                    functions[name]["todo"],
+                    "clone of a type with a handwritten Clone impl",
+                    name,
+                )
             blood = (port / "port.blood").read_text()
             self.assertIn("(x).clone()", blood)
 

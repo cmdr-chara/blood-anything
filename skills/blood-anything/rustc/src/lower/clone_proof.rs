@@ -126,6 +126,7 @@ pub(super) fn external_structural_clone_body<'tcx>(tcx: TyCtxt<'tcx>, owner: Def
     let proof = Proof { tcx, owner };
     let mut values = vec![Provenance::Unknown; body.local_decls.len()];
     let mut block = mir::BasicBlock::ZERO;
+    let mut returned = false;
     for _ in 0..body.basic_blocks.len() + 1 {
         let Some(data) = body.basic_blocks.get(block) else {
             return false;
@@ -140,14 +141,21 @@ pub(super) fn external_structural_clone_body<'tcx>(tcx: TyCtxt<'tcx>, owner: Def
                     if !dest.projection.is_empty() {
                         return false;
                     }
-                    values[dest.local.as_usize()] = proof.rvalue(rvalue, &values);
+                    let value = proof.rvalue(rvalue, &values);
+                    if value == Provenance::Unknown {
+                        return false;
+                    }
+                    values[dest.local.as_usize()] = value;
                 }
                 _ => return false,
             }
         }
         match &data.terminator().kind {
             mir::TerminatorKind::Goto { target } => block = *target,
-            mir::TerminatorKind::Return => break,
+            mir::TerminatorKind::Return => {
+                returned = true;
+                break;
+            }
             mir::TerminatorKind::Call {
                 func,
                 args,
@@ -176,6 +184,9 @@ pub(super) fn external_structural_clone_body<'tcx>(tcx: TyCtxt<'tcx>, owner: Def
             _ => return false,
         }
     }
+    if !returned {
+        return false;
+    }
     let Provenance::Aggregate(fields) = &values[mir::RETURN_PLACE.as_usize()] else {
         return false;
     };
@@ -195,7 +206,11 @@ pub(super) fn external_structural_clone_body<'tcx>(tcx: TyCtxt<'tcx>, owner: Def
                 .type_of(field.did)
                 .instantiate(tcx, args)
                 .skip_normalization();
-            if is_zero_sized(tcx, owner, field_ty) {
+            if is_zero_sized(tcx, owner, field_ty)
+                && matches!(fields.get(index), Some(Provenance::ZeroSized))
+                && (field_ty.is_unit()
+                    || matches!(field_ty.kind(), ty::Adt(def, _) if def.is_phantom_data()))
+            {
                 return true;
             }
             matches!(
