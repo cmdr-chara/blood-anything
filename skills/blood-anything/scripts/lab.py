@@ -8,7 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from ba import require, write
+from ba import package_manifest, require, write
 
 SKILL = Path(__file__).resolve().parents[1]
 PINS = {
@@ -72,7 +72,7 @@ def ui(a):
     a.output.mkdir()
     literals = ", ".join(json.dumps(item["text"], ensure_ascii=False) for item in labels)
     code = "namespace viewmodel\n\npub fn labels() -> Vec<str> {\n    [" + literals + "]\n}\n"
-    (a.output / "package.blood").write_text('Package { name: "viewmodel", version: "0.1.0" }\n')
+    (a.output / "package.blood").write_text(package_manifest("viewmodel"))
     (a.output / "labels.blood").write_text(code, encoding="utf-8")
     (a.output / "labels_tests.blood").write_text(
         'namespace viewmodel\n\ntest "inventory" { assert labels().len() == '

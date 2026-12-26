@@ -70,7 +70,7 @@ The bundled translator can run locally without an agent. This demo translates fo
   <img src="docs/assets/translate.gif" width="100%" alt="Rust and Blood implementations of square. Both produce the same result for 0, 1, -1, 2 and 7.">
 </picture>
 
-**You’ll need** Linux or macOS, Python 3.10+, Rust, [Blood](https://blood-lang.org/) and a native linker. Run this from the root of the [cloned repository](#install).
+**You’ll need** Linux or macOS, Python 3.10+, Rust, [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and a native linker. Generated packages pin this compiler version. Run this from the root of the [cloned repository](#install).
 
 ~~~sh
 python3 skills/blood-anything/scripts/ba.py translate \
@@ -135,13 +135,13 @@ The demo changes the second server’s answer on purpose. You’ll see `match` f
 
 ## Benchmarks
 
-Does switching to Blood make a function faster? In these tests, Blood was faster for `signum` and Rust was faster for the other two functions.
+With Blood 0.0.23, Blood was faster for `signum` and Rust was faster for `dynamic_lucas_number`. The `div5` timings differed by about 1%.
 
 | Batch of 20,000 | Rust | Blood via FFI |
 | :--- | ---: | ---: |
-| `signum` | 0.814 ns | 0.389 ns |
-| `dynamic_lucas_number` | 2.212 ns | 3.506 ns |
-| `div5` | 0.545 ns | 0.615 ns |
+| `signum` | 0.862 ns | 0.634 ns |
+| `dynamic_lucas_number` | 2.725 ns | 4.124 ns |
+| `div5` | 0.397 ns | 0.401 ns |
 
 Lower is faster. Each number is the median time per value over 11 runs on Linux x86-64. Rust called Blood once per batch of 20,000 values. Calling it once per value can cost much more.
 

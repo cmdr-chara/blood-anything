@@ -1650,6 +1650,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let streams = (!function.streams.is_empty() || !function.readers.is_empty())
             .then(|| self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder());
+        let mut setup = Vec::new();
         let mut values = Vec::new();
         for (index, &arg) in args.iter().enumerate() {
             // The same Rust input may lower to a snapshot or an identity.
@@ -1752,6 +1753,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                 value = self.trait_object(tr, Self::trait_receiver(actual)?, &value)?;
             }
             if function.effects.mutable.contains(&index) {
+                // Blood 0.0.23 requires a place for mut. A fresh receiver
+                // is evaluated first in Rust, including any early exit via ?.
+                // Existing places and loans must still receive writes directly.
+                if index == 0
+                    && payload.is_none()
+                    && bound_args.is_none()
+                    && !actual.is_ref()
+                    && crate::types::loan_wrapper_inner(self.tcx, actual).is_none()
+                    && self.temporary_match_subject(arg)
+                {
+                    let local =
+                        self.unique_local(format!("baReceiver{}", arg.hir_id.local_id.as_u32()));
+                    setup.push(format!("let {local}: {} = {value}", self.ty(actual)?));
+                    value = local;
+                }
                 value = format!("mut {value}");
             } else if function.owned.contains(&index)
                 && matches!(declared.get(index).map(|ty| ty.kind()), Some(ty::Param(param))
@@ -2037,7 +2053,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             "?"
         };
         let invocation = format!("{name}{generic_suffix}({}){suffix}", values.join(", "));
-        Ok(invocation)
+        Ok(with_setup(setup, invocation))
     }
 
     // A std Range value cannot be represented in Blood, but a slice such as

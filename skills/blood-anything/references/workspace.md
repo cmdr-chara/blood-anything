@@ -4,7 +4,7 @@ Set BA to the absolute path of scripts/ba.py. Use a Python 3.12 virtual environm
 
 ~~~sh
 python3 "$BA" doctor .
-python3 "$BA" lab compat . --version 0.0.19
+python3 "$BA" lab compat . --version 0.0.23
 python3 "$BA" workspace examples/workspace
 python3 "$BA" workspace examples/workspace --output ./verified-cache --jobs 2 --count 32 --bench
 ~~~

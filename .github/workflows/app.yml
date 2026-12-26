@@ -28,8 +28,8 @@ jobs:
           echo "/usr/lib/llvm-19/bin" >> "$GITHUB_PATH"
           python -m pip install -r skills/blood-anything/requirements-ast.txt
           cd "$RUNNER_TEMP"
-          curl -fsSL --retry 2 https://github.com/anomalyco/blood/releases/download/v0.0.19/blood-0.0.19-linux-x86_64.tar.gz -o blood.tgz
-          echo "1ed9c1a22f26a5de04901a0cd2ac4e5dc86fc74dc1151231d30cc01f88a1b9c8  blood.tgz" | sha256sum -c -
+          curl -fsSL --retry 2 https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz -o blood.tgz
+          echo "22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a  blood.tgz" | sha256sum -c -
           mkdir tools
           tar xzf blood.tgz -C tools
           echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
@@ -50,12 +50,9 @@ jobs:
           npm install --prefix examples/app --no-save --ignore-scripts --no-audit --no-fund react@18.3.1 react-dom@18.3.1 esbuild@0.25.12 playwright-core@1.56.1
           CHROME=$(which google-chrome) node examples/app/compare.cjs port/web/index.html
       - name: Compile desktop UI
-        working-directory: port/desktop
         run: |
-          blood pkg lock
-          blood check
-          blood build --release -o app
-          test -x app
+          python skills/blood-anything/scripts/ba.py app examples/app/Desk.jsx native --desktop
+          test -x native/desktop/app
   android:
     needs: generate
     if: always() && !cancelled() && needs.generate.outputs.preview == 'true'

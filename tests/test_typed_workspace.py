@@ -16,10 +16,12 @@ pub mod geom {
     pub struct Point { pub x: i32 }
     impl Point {
         pub fn inc(&mut self, v: i32) { self.x += v; }
+        pub fn add_read(&mut self, v: i32) -> i32 { self.inc(v); self.x }
         pub fn read(&self) -> i32 { self.x }
     }
     pub fn double(x: i32) -> i32 { x * 2 }
     pub fn mk(x: i32) -> Point { Point { x } }
+    pub fn try_mk(x: i32) -> Result<Point, u32> { Ok(mk(checked(x)?)) }
     pub fn checked(x: i32) -> Result<i32, u32> {
         if x < 0 { Err(5) } else { Ok(x) }
     }
@@ -48,7 +50,7 @@ pub fn answer(x: i32) -> i32 {
     double(p.read()) + ident(1)
 }
 pub fn point(x: i32) -> Point { Point { x } }
-pub fn called(x: i32) -> Result<i32, u32> { Ok(checked(x)? + 2) }
+pub fn called(x: i32) -> Result<i32, u32> { Ok(try_mk(x)?.add_read(2)) }
 pub fn wrong() -> usize { unhandled() }
 """
 
@@ -115,6 +117,7 @@ class WorkspaceTranslation(unittest.TestCase):
                 check=True, stdout=subprocess.DEVNULL,
             )
             report = json.loads((port / "translation.json").read_text())
+            self.assertIn('toolchain: "0.0.23"', (port / "package.blood").read_text())
             self.assertEqual(len(report["crates"]), 4)
             functions = {item["name"]: item for item in report["functions"]}
             self.assertEqual(functions["ba_low.mk"]["file"], "low/geom/mod.blood")

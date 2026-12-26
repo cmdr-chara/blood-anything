@@ -7,7 +7,7 @@ import re
 import shutil
 import subprocess
 
-from ba import require
+from ba import package_manifest, require
 
 
 def analyze_workspace(source, stage, rustup, config, env):
@@ -74,10 +74,8 @@ def write_package(pkg, files):
     pkg.mkdir(exist_ok=True)
     externs = r'fn \w+\([^)]*\) -> f(?:32|64) = "([^"]+)"'
     symbols = sorted(set(re.findall(externs, "\n".join(files.values()))))
-    manifest = 'Package {\n    name: "baport"\n    version: "0.1.0"\n'
-    if symbols:
-        manifest += "    ffi: Ffi { symbols: " + json.dumps(symbols) + " }\n"
-    (pkg / "package.blood").write_text(manifest + "}\n")
+    ffi = "    ffi: Ffi { symbols: " + json.dumps(symbols) + " }\n" if symbols else ""
+    (pkg / "package.blood").write_text(package_manifest("baport", ffi))
     for filename, text in files.items():
         path = pkg / filename
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -154,8 +152,10 @@ def check_workspace(pkg, groups, diagnostics):
         write_package(pkg, files)
         check = subprocess.run(
             ["blood", "check", "--json", "--all-errors", "--db", pkg.parent / "db"],
-            cwd=pkg, stdout=subprocess.PIPE, timeout=600,
+            cwd=pkg, capture_output=True, timeout=600,
         )
+        require(check.stdout.strip(), check.stderr.decode(errors="replace").strip()
+                or "blood check produced no JSON")
         report = json.loads(check.stdout)
         if check.returncode == 0 and report["ok"]:
             return

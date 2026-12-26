@@ -33,6 +33,18 @@ EXT = set(
 )
 
 
+BLOOD_VERSION = "0.0.23"
+
+
+def package_manifest(name, fields=""):
+    return f'''Package {{
+    name: "{name}"
+    version: "0.1.0"
+    toolchain: "{BLOOD_VERSION}"
+{fields}}}
+'''
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(message)
