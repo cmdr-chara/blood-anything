@@ -6033,6 +6033,13 @@ fn regex_subcapture_iterator_state() {
             let mut oracle = caps.iter();
             assert_eq!(oracle.size_hint(), (len, Some(len)));
             assert_eq!(oracle.count(), len);
+            let mut oracle_next = caps.iter();
+            let mut observed = Vec::new();
+            while let Some(group) = oracle_next.next() {
+                observed.push(group.map(|m| (m.start(), m.end())));
+            }
+            assert_eq!(observed.len(), len);
+            assert_eq!(oracle_next.next(), None);
             let raw = capture_state(len, &spans);
             let iter = iterator_state(len);
             let sub_prefix = concat!("regex__", $kind, "__SubCaptureMatches__c___h__");
@@ -6059,6 +6066,25 @@ fn regex_subcapture_iterator_state() {
                 sub_prefix, len, len
             );
             println!("    assert {}count(move made) == {}u64", sub_prefix, len);
+            println!("    let advancing = {} {{ haystack: {}, it: {} }}", $subcaptures, if $bytes { "input".to_owned() } else { format!("{:?}", $haystack) }, iter);
+            let match_type = if $bytes { "Match" } else { "Match_2" };
+            let method_prefix = concat!("regex__", $kind, "__Match__h__");
+            for item in observed.iter() {
+                let inner = match item {
+                    Some((start, end)) => format!(
+                        "match inner {{ .Some(m) => {method_prefix}start(m) == {start}u64 && {method_prefix}end(m) == {end}u64, .None => false }}"
+                    ),
+                    None => "match inner { .Some(_) => false, .None => true }".to_owned(),
+                };
+                println!(
+                    "    assert match {}next(mut advancing) {{ .Some(inner) => {inner}, .None => false }}",
+                    sub_prefix
+                );
+            }
+            println!(
+                "    assert match {}next(mut advancing) {{ .Some(_) => false, .None => true }}",
+                sub_prefix
+            );
             println!("}}");
         }};
     }
