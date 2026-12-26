@@ -4859,7 +4859,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         // A shared Rust reference may own an entire record in Blood. Read
         // Copy payloads without consuming the Option, and move a mixed
         // payload containing owned fields only when Rust also consumes it.
-        if self.program.types.borrowed(value) && self.exact_option_snapshot(value)? {
+        // A borrowed Box can be a method receiver without having a
+        // standalone snapshot type. Keep that borrowed path available.
+        if self.program.types.borrowed(value)
+            && matches!(self.exact_option_snapshot(value), Ok(true))
+        {
             return Ok(self.match_option_payload(value, receiver));
         }
         if !method_receiver {
@@ -9123,7 +9127,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // HashSet::insert answers bool: exact because Blood's Set
                 // insert already reports whether the element was new.
                 let recv = self.expr(receiver)?;
-                let key = self.expr(key)?;
+                let key = self.value(key)?;
                 return Ok(format!("{recv}.insert({key})"));
             }
             ("get", [key]) if is_map => {

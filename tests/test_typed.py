@@ -35,6 +35,35 @@ class TypedTranslation(unittest.TestCase):
         self.assertEqual(report["parser"], "rustc_driver")
         return report, {f["name"]: f for f in report["functions"]}
 
+    def test_consuming_set_key_and_borrowed_box_receiver(self):
+        source = self.root / "storage.rs"
+        source.write_text("""
+use std::collections::HashSet;
+
+fn seen<'a>(keys: &mut HashSet<&'a str>, key: &'a str) -> bool {
+    keys.insert(key) && keys.contains(key)
+}
+
+struct Node { next: Option<Box<Node>>, value: u32 }
+impl Node {
+    fn read(&self) -> u32 { self.value }
+    fn child(&self) -> u32 { self.next.as_ref().unwrap().read() }
+}
+
+pub fn probe(value: u32) -> u32 {
+    let mut keys = HashSet::new();
+    let root = Node { next: Some(Box::new(Node { next: None, value })), value: 0 };
+    if seen(&mut keys, "shared") && !seen(&mut keys, "shared") {
+        root.child()
+    } else {
+        0
+    }
+}
+""")
+        report, _ = self.translate(source, self.root / "port", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_samples"], 32)
+
     def test_array_from_fn_and_deferred_tuple_bindings(self):
         source = self.root / "array_init.rs"
         source.write_text("""
