@@ -2503,7 +2503,17 @@ impl<'tcx> Types<'tcx> {
                         .types()
                         .any(|arg| self.handwritten_clone_in_tree(arg, depth + 1, seen));
                 }
-                if let Some(clone_fn) = self.tcx.lang_items().clone_fn() {
+                // Projection arguments cannot be normalized in the empty
+                // post-analysis environment used here; rustc's instance
+                // resolution treats that as an internal error. A clone impl
+                // behind such an argument is not a demonstrably structural
+                // clone, so reject the snapshot conservatively instead of
+                // crashing the driver.
+                let unnormalized_projection = value.walk().any(|part| {
+                    part.as_type()
+                        .is_some_and(|part| matches!(part.kind(), ty::Alias(..)))
+                });
+                if !unnormalized_projection && let Some(clone_fn) = self.tcx.lang_items().clone_fn() {
                     let env = self
                         .typing_env
                         .borrow()

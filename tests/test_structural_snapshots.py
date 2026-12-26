@@ -59,6 +59,7 @@ impl Drop for Dropish {
     fn drop(&mut self) {}
 }
 pub struct PhantomReader<'a, T> { value: &'a u32, marker: std::marker::PhantomData<T> }
+pub struct ProjectedReader<'a, I: Iterator> { value: &'a u32, iter: std::vec::IntoIter<I::Item> }
 
 pub fn cell_root(input: &std::cell::Cell<u32>) -> Store<BadCell<'_>> {
     Store { reader: BadCell { value: input } }
@@ -74,6 +75,10 @@ pub fn cyclic_root<'a>(input: &'a Cycle<'a>) -> Store<CycleRef<'a>> {
 
 pub fn phantom_root(input: &u32) -> Store<PhantomReader<'_, Dropish>> {
     Store { reader: PhantomReader { value: input, marker: std::marker::PhantomData } }
+}
+
+pub fn projected_root<'a, I: Iterator>(input: &'a u32, iter: std::vec::IntoIter<I::Item>) -> Store<ProjectedReader<'a, I>> {
+    Store { reader: ProjectedReader { value: input, iter } }
 }
 
 pub fn mut_root(input: &mut u32) -> Store<Mut<'_>> {
@@ -93,6 +98,7 @@ pub fn mut_root(input: &mut u32) -> Store<Mut<'_>> {
             self.assertEqual(items["manual_root"]["todo"], "borrowed generic argument ManualRef<'_>")
             self.assertEqual(items["cyclic_root"]["todo"], "whole use of partial struct Cycle")
             self.assertEqual(items["phantom_root"]["todo"], "unsupported item Dropish")
+            self.assertEqual(items["projected_root"]["todo"], "borrowed generic argument ProjectedReader<'_, I>")
 
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
             (port / "structural_snapshot_test.blood").write_text("""namespace baport
