@@ -24,6 +24,17 @@ impl BaTrait_image_Pixel<u32> for Ext_image__Luma<u32> {
     fn from_slice(data: [u32]) -> Self {
         Ext_image__Luma<u32> { field0: [data[0]] }
     }
+    fn map2__move_Self_Subpixel__move_Self_Subpixel_____Self_Subpixel(p: Self, b: Self, f: (move u32, move u32) -> u32) -> Self {
+        Ext_image__Luma<u32> { field0: [f(move p.field0[0], move b.field0[0])] }
+    }
+    fn subpixel_clamp_f32(move x: f32) -> u32 {
+        if x < 4294967295.0f32 {
+            if x > 0.0f32 { x.to_u32() } else { 0u32 }
+        } else {
+            4294967295u32
+        }
+    }
+    fn subpixel_into_f32(move x: u32) -> f32 { x.to_f32() }
 }
 
 impl BaTrait_std_clone_Clone for Ext_image__Luma<u32> {
