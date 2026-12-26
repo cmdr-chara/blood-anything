@@ -9456,21 +9456,36 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     format!("{view}[{index}] {op} {rhs}")
                 } else if place.is_bool() {
                     // Only a local can be repeated without evaluating a place
-                    // twice. The RHS is already saved, so it always runs.
-                    if !matches!(x.kind, E::Path(_)) {
-                        return Err("compound boolean place".into());
+                    // twice. Indexed places are stabilized after the RHS below.
+                    if matches!(x.kind, E::Path(_)) {
+                        let logical = match op {
+                            "&=" => "&&",
+                            "|=" => "||",
+                            "^=" => "!=",
+                            _ => return Err("compound boolean operator".into()),
+                        };
+                        format!("{lhs} = {lhs} {logical} {rhs}")
+                    } else {
+                        String::new()
                     }
+                } else {
+                    format!("{lhs} {op} {rhs}")
+                };
+                let mut lines = vec![format!("let {rhs}: {source} = {value}")];
+                if place.is_bool() && !matches!(x.kind, E::Path(_)) && computed.is_none() {
                     let logical = match op {
                         "&=" => "&&",
                         "|=" => "||",
                         "^=" => "!=",
                         _ => return Err("compound boolean operator".into()),
                     };
-                    format!("{lhs} = {lhs} {logical} {rhs}")
-                } else {
-                    format!("{lhs} {op} {rhs}")
-                };
-                let mut lines = vec![format!("let {rhs}: {source} = {value}")];
+                    let stable = self
+                        .stable_wide_place(x, &mut lines)
+                        .map_err(|_| "compound boolean place")?;
+                    lines.push(format!("{stable} = {stable} {logical} {rhs}"));
+                    lines.extend(self.assignment_writebacks(x));
+                    return Ok(block(&lines));
+                }
                 if let Some((unit_view, unit_ty)) = self.mutable_unit_place(x)? {
                     let view =
                         self.unique_local(format!("baUnitAssign{}", e.hir_id.local_id.as_u32()));

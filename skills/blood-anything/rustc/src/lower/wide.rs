@@ -519,10 +519,11 @@ impl<'tcx> Lower<'_, 'tcx> {
 
     // Replace every index expression in a wide compound-assignment place by
     // a temporary evaluated after the RHS. Index expressions themselves may
-    // have effects, but the root must be an owned local/field chain: a
-    // reference or call receiver would have ownership and aliasing semantics
-    // that a repeated Blood place cannot represent exactly.
-    fn stable_wide_place(
+    // have effects, but the root must be an owned local/field chain or the
+    // direct mutable input represented by a `&mut` parameter. Other references
+    // and call receivers have ownership and aliasing semantics that a repeated
+    // Blood place cannot represent exactly.
+    pub(super) fn stable_wide_place(
         &mut self,
         place: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
@@ -530,14 +531,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         match place.kind {
             E::DropTemps(inner) | E::Use(inner, _) => self.stable_wide_place(inner, lines),
             E::Path(ref path)
-                if matches!(self.check.qpath_res(path, place.hir_id), Res::Local(_))
-                    && !self.check.expr_ty(place).is_ref() =>
+                if match self.check.qpath_res(path, place.hir_id) {
+                    Res::Local(id) => {
+                        let ty = self.check.expr_ty(place);
+                        !ty.is_ref()
+                            || (matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                                && self.origins.contains_key(&id))
+                    }
+                    _ => false,
+                } =>
             {
                 self.path(place, path)
             }
             E::Field(base, field)
                 if matches!(base.kind, E::Path(_) | E::Field(..))
-                    && !self.check.expr_ty(place).is_ref() =>
+                    && !self.check.expr_ty(place).is_ref()
+                    && !self.check.expr_adjustments(base).iter().any(|adjustment| {
+                        matches!(
+                            adjustment.kind,
+                            rustc_middle::ty::adjustment::Adjust::Deref(
+                                rustc_middle::ty::adjustment::DerefAdjustKind::Overloaded(_),
+                            )
+                        )
+                    }) =>
             {
                 let base_ty = self.check.expr_ty_adjusted(base);
                 let base = self.stable_wide_place(base, lines)?;
