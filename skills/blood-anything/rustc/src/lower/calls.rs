@@ -1198,6 +1198,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 .callables
                                 .contains_key(&param.index))
                 }
+                // Moving a Copy capture duplicates only the small value. In
+                // particular a captured shared reference copies the reference,
+                // not its referent, even though Blood erases the reference in
+                // the type text; rejecting every non-Copy referent would lose
+                // exactly this zero-cost capture.
+                ty::UpvarCapture::ByValue => self.tcx.type_is_copy_modulo_regions(
+                    ty::TypingEnv::post_analysis(self.tcx, self.id),
+                    capture.place.base_ty,
+                ),
                 _ => false,
             };
             if !supported {
