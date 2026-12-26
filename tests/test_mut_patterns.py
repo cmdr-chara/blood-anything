@@ -864,3 +864,56 @@ pub fn valid() -> i32 { 1 }
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertEqual(todos["both"], "stored mutable borrow")
         self.assertEqual(todos["interior"], "non-scalar tuple binding")
+
+    def test_indexed_vec_payload(self):
+        report = self.translate("""
+fn change(slots: &mut [Option<Vec<i32>>], calls: &mut i32, n: i32) -> Result<(), i32> {
+    for slot in slots.iter_mut() {
+        if let Some(arr) = slot {
+            arr[{ *calls = *calls * 10 + 2; 1 }] = { *calls = *calls * 10 + 1; 8 };
+            if n < 0 { return Err(4); }
+            if n == 0 { return { arr[0] = 7; Ok(()) }; }
+            arr[0] = 5;
+        }
+    }
+    Ok(())
+}
+fn run(slots: &mut [Option<Vec<i32>>], calls: &mut i32, n: i32) -> Result<(), i32> {
+    change(slots, calls, n)?;
+    *calls += 1;
+    Ok(())
+}
+pub fn verify(n: i32) -> i32 {
+    let mut slots = [None, Some(vec![1, 2])];
+    let mut calls = 0;
+    let outcome = match run(&mut slots, &mut calls, n) { Ok(()) => 0, Err(e) => e };
+    let pair = match &slots[1] { Some(v) => v[0] * 10 + v[1], None => 0 };
+    calls * 1000 + outcome * 100 + pair
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["verify"])
+        self.assertEqual(report["verified_samples"], 128)
+        (self.port / "indexed_test.blood").write_text("""namespace baport
+test "indexed mutation writes back before errors and returns in a mutable loop" {
+    assert verify(-1) == 12418 && verify(0) == 13078 && verify(1) == 13058
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_indexed_vec_payload_rejections(self):
+        report = self.translate("""
+fn reborrow(slot: &mut Option<Vec<i32>>) {
+    if let Some(v) = slot {
+        let item = &mut v[0];
+        *item = 1;
+    }
+}
+fn text(slot: &mut Option<Vec<String>>) {
+    if let Some(v) = slot { v[0] = String::new(); }
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        for name in ["reborrow", "text"]:
+            self.assertEqual(todos[name], "unsafe Option::as_mut alias use")

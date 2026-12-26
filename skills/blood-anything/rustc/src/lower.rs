@@ -9331,6 +9331,28 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
         false
     }
 
+    // A plain indexed assignment has one store, after both the value and
+    // the index have been evaluated. Reborrows and compound writes can
+    // invoke other operations and must be handled separately.
+    fn indexed_store(&mut self, access: &'tcx Expr<'tcx>) -> bool {
+        let E::Index(_, index, _) = access.kind else {
+            return false;
+        };
+        let element = self.check.expr_ty(access);
+        if !self.check.expr_ty(index).is_usize() || !element.is_primitive() || wide_int(element) {
+            return false;
+        }
+        let Some((_, hir::Node::Expr(write))) = self.tcx.hir_parent_iter(access.hir_id).next()
+        else {
+            return false;
+        };
+        if !matches!(write.kind, E::Assign(lhs, ..) if lhs.hir_id == access.hir_id) {
+            return false;
+        }
+        self.writes.push(access.hir_id);
+        true
+    }
+
     fn projection(&mut self, path: &'tcx Expr<'tcx>) -> bool {
         let mut parents = self.tcx.hir_parent_iter(path.hir_id).peekable();
         let Some((_, hir::Node::Expr(place))) = parents.next() else {
@@ -9352,17 +9374,21 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
         {
             return true;
         }
+        let vector = self
+            .check
+            .expr_ty(path)
+            .peel_refs()
+            .ty_adt_def()
+            .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()));
+        if vector && matches!(place.kind, E::Index(base, ..) if base.hir_id == path.hir_id) {
+            return self.indexed_store(place);
+        }
         // Inherent Vec operations and scalar slice fill return no loan.
         // The fill lowering rejects non-scalars and evaluates the value
         // before changing any elements.
-        if let E::MethodCall(_, receiver, ..) = place.kind
+        if vector
+            && let E::MethodCall(_, receiver, ..) = place.kind
             && receiver.hir_id == path.hir_id
-            && self
-                .check
-                .expr_ty(path)
-                .peel_refs()
-                .ty_adt_def()
-                .is_some_and(|def| self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()))
             && let Some(method) = self.check.type_dependent_def_id(place.hir_id)
             && self.tcx.trait_of_assoc(method).is_none()
         {
@@ -9430,19 +9456,8 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                     self.writes.push(place.hir_id);
                     true
                 }
-                E::Index(base, index, _)
-                    if base.hir_id == place.hir_id
-                        && self.check.expr_ty(index).is_usize()
-                        && matches!(ty.kind(), ty::Array(element, _) if element.is_primitive() && !wide_int(*element)) =>
-                {
-                    let Some((_, hir::Node::Expr(write))) = parents.next() else {
-                        return false;
-                    };
-                    if !matches!(write.kind, E::Assign(lhs, ..) if lhs.hir_id == parent.hir_id) {
-                        return false;
-                    }
-                    self.writes.push(parent.hir_id);
-                    true
+                E::Index(base, ..) if base.hir_id == place.hir_id && ty.is_array() => {
+                    self.indexed_store(parent)
                 }
                 E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) => true,
                 // Nested aggregate projections might hide a write. Only
