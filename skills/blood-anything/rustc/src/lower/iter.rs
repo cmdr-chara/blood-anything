@@ -4678,6 +4678,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         // remains opaque cannot be state-machine inspected soundly.
         if let ty::Alias(_, alias) = iterator_ty.kind()
             && let ty::AliasTyKind::Opaque { def_id } = alias.kind
+            && def_id.is_local()
         {
             iterator_ty = self
                 .tcx

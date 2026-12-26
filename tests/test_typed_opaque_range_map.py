@@ -70,6 +70,87 @@ pub fn inclusive_sum() -> i32 {
     for x in inclusive_numbers() { out += x; }
     out
 }
+
+pub fn plus_one() -> impl Iterator<Item = i32> {
+    (1..4).map(|i| i + 1)
+}
+pub fn plus_two() -> impl Iterator<Item = i32> {
+    (1..4).map(|i| i + 2)
+}
+pub fn sum_plus_one() -> i32 {
+    let mut out = 0;
+    for x in plus_one() { out += x; }
+    out
+}
+pub fn sum_plus_two() -> i32 {
+    let mut out = 0;
+    for x in plus_two() { out += x; }
+    out
+}
+pub fn early_break() -> i32 {
+    let mut out = 0;
+    for x in plus_two() {
+        if x > 4 { break; }
+        out += x;
+    }
+    out
+}
+pub fn effect_break(calls: &mut i32) -> i32 {
+    let mut out = 0;
+    for x in plus_two() {
+        *calls += 1;
+        if x > { *calls += 1; 4 } { break; }
+        out += x;
+    }
+    out
+}
+
+#[derive(Copy, Clone)]
+pub enum ProbeLevel { Error = 1, Warn, Info, Debug, Trace }
+impl ProbeLevel {
+    pub fn from_usize(x: usize) -> Option<Self> {
+        match x {
+            1 => Some(Self::Error),
+            2 => Some(Self::Warn),
+            3 => Some(Self::Info),
+            4 => Some(Self::Debug),
+            5 => Some(Self::Trace),
+            _ => None,
+        }
+    }
+    pub fn iter() -> impl Iterator<Item = Self> {
+        (1..6).map(|i| Self::from_usize(i).unwrap())
+    }
+}
+#[derive(Copy, Clone)]
+pub enum ProbeFilter { Off, Error, Warn, Info, Debug, Trace }
+impl ProbeFilter {
+    pub fn from_usize(x: usize) -> Option<Self> {
+        match x {
+            0 => Some(Self::Off),
+            1 => Some(Self::Error),
+            2 => Some(Self::Warn),
+            3 => Some(Self::Info),
+            4 => Some(Self::Debug),
+            5 => Some(Self::Trace),
+            _ => None,
+        }
+    }
+    pub fn iter() -> impl Iterator<Item = Self> {
+        (0..6).map(|i| Self::from_usize(i).unwrap())
+    }
+}
+pub fn level_probe() -> usize {
+    let mut out = 0usize;
+    for x in ProbeLevel::iter() { out = out * 10 + x as usize; }
+    out
+}
+pub fn filter_probe() -> usize {
+    let mut out = 1usize;
+    for x in ProbeFilter::iter() { out = out * 10 + x as usize; }
+    out
+}
+
 pub fn wide_numbers() -> impl Iterator<Item = u128> {
     (1u128..3u128).map(|i| i)
 }
@@ -113,6 +194,14 @@ fn main() {
     assert_eq!(count_inclusive_dynamic(3, 2), 0);
     assert_eq!(identity(41i32) + 1, 42);
     assert_eq!(identity((2u8, 3u8)), (2, 3));
+    assert_eq!(sum_plus_one(), 9);
+    assert_eq!(sum_plus_two(), 12);
+    assert_eq!(early_break(), 7);
+    let mut break_calls = 0;
+    assert_eq!(effect_break(&mut break_calls), 7);
+    assert_eq!(break_calls, 6);
+    assert_eq!(level_probe(), 12345);
+    assert_eq!(filter_probe(), 1012345);
 }
 '''
 
@@ -150,6 +239,18 @@ class TypedOpaqueRangeMap(unittest.TestCase):
                 "inclusive_numbers",
                 "inclusive_sum",
                 "wide_numbers",
+                "plus_one",
+                "plus_two",
+                "sum_plus_one",
+                "sum_plus_two",
+                "early_break",
+                "effect_break",
+                "ProbeLevel_from_usize",
+                "ProbeLevel_iter",
+                "ProbeFilter_from_usize",
+                "ProbeFilter_iter",
+                "level_probe",
+                "filter_probe",
             }
             for name in positive:
                 self.assertIsNone(items[name]["todo"], name)
@@ -191,6 +292,17 @@ test "opaque captureless range map matches rust" {
     assert count_inclusive_dynamic(3, 2) == 0u64
     assert identity(41i32) + 1i32 == 42i32
 }
+
+test "distinct closures early break and local unwrap match rust" {
+    assert sum_plus_one() == 9
+    assert sum_plus_two() == 12
+    assert early_break() == 7
+    let calls = 0
+    assert effect_break(mut calls) == 7
+    assert calls == 6
+    assert level_probe() == 12345u64
+    assert filter_probe() == 1012345u64
+}
 ''')
             db = root / "native" / "native.db"
             db.parent.mkdir()
@@ -203,7 +315,37 @@ test "opaque captureless range map matches rust" {
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("executed=1 passed=1", result.stdout + result.stderr)
+            self.assertIn("executed=2 passed=2", result.stdout + result.stderr)
+
+
+    def test_closure_coercions_are_not_zero_sized_machine_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dep = root / "dep"
+            app = root / "app"
+            (dep / "src").mkdir(parents=True)
+            (app / "src").mkdir(parents=True)
+            (dep / "Cargo.toml").write_text(
+                '[package]\nname = "coercedep"\nversion = "0.1.0"\nedition = "2021"\n'
+            )
+            (dep / "src/lib.rs").write_text('''
+pub fn invoke_fn(f: fn(i32) -> i32) -> i32 { f(3) }
+pub fn invoke_dyn(f: &dyn Fn(i32) -> i32) -> i32 { f(3) }
+''')
+            (app / "Cargo.toml").write_text(
+                '[package]\nname = "coerceapp"\nversion = "0.1.0"\nedition = "2021"\n'
+                '[dependencies]\ncoercedep = { path = "../dep" }\n'
+            )
+            (app / "src/lib.rs").write_text('''
+pub fn closure_fnptr() -> i32 { coercedep::invoke_fn(|i| i + 1) }
+pub fn closure_dyn() -> i32 { coercedep::invoke_dyn(&|i| i + 2) }
+''')
+            port = root / "port"
+            subprocess.run([*CLI, app / "Cargo.toml", port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNotNone(items["closure_fnptr"]["todo"])
+            self.assertIsNotNone(items["closure_dyn"]["todo"])
 
 
 if __name__ == "__main__":

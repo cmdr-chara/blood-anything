@@ -4646,6 +4646,33 @@ if {old} < ({place}).1 {{
         {
             return Err("machine observable box address call".into());
         }
+        if inputs.len() == 1
+            && self
+                .tcx()
+                .is_diagnostic_item(rustc_span::Symbol::intern("option_unwrap"), id)
+        {
+            let Some(option_def) = inputs[0].ty.peel_refs().ty_adt_def() else {
+                return Err("machine option unwrap receiver".into());
+            };
+            if !self.tcx().is_lang_item(option_def.did(), LangItem::Option) {
+                return Err("machine option unwrap receiver type".into());
+            }
+            let ty::Adt(_, option_args) = inputs[0].ty.peel_refs().kind() else {
+                return Err("machine option unwrap shape".into());
+            };
+            if option_args.type_at(0) != dest_ty {
+                return Err("machine option unwrap payload".into());
+            }
+            let payload = format!("baMunwrap{}", self.depth);
+            return Ok(MirValue {
+                text: format!(
+                    "match {} {{ .Some({payload}) => {payload}, .None => {{ assert false }} }}",
+                    inputs[0].text
+                ),
+                ty: dest_ty,
+                shape: MirShape::Plain,
+            });
+        }
         if let Some(value) = self.transparent_handle_deref(id, nested_args, &inputs, dest_ty) {
             return Ok(value);
         }
@@ -5177,8 +5204,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
         if let Some(next) = self.machine_range_next(resolved, &inputs, dest_ty)? {
             return Ok(next);
         }
-        if resolved.is_local()
-            || !matches!(self.tcx().def_kind(resolved),
+        if !matches!(self.tcx().def_kind(resolved),
                 hir::def::DefKind::Fn | hir::def::DefKind::AssocFn | hir::def::DefKind::Ctor(..))
             || !self.tcx().is_mir_available(resolved)
             || self
@@ -5552,7 +5578,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if !matches!(arg.kind, E::Closure(_)) {
                         return None;
                     }
-                    let ty::Closure(id, closure_args) = self.check.expr_ty(arg).kind() else {
+                    let unadjusted = self.check.expr_ty(arg);
+                    // Only an uncoerced closure value can use the zero-sized
+                    // closure representation. A coercion to `fn` or `dyn Fn`
+                    // erases the statically resolvable closure identity.
+                    if unadjusted != self.check.expr_ty_adjusted(arg)
+                        || !self.check.expr_adjustments(arg).is_empty()
+                    {
+                        return None;
+                    }
+                    let ty::Closure(id, closure_args) = unadjusted.kind() else {
                         return None;
                     };
                     closure_args
