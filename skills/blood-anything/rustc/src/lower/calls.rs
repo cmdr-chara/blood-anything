@@ -345,10 +345,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let item = self.join_element(place)?;
-        if !item
-            .ty_adt_def()
-            .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
-        {
+        if !self.join_text_type(item.peel_refs()) {
             return None;
         }
 
@@ -492,20 +489,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
-    fn join_text(&mut self, receiver: &'tcx Expr<'tcx>, sep: Option<&'tcx Expr<'tcx>>) -> Code {
-        let item = self.join_element(receiver).ok_or("join receiver")?;
-        let is_text = |ty: Ty<'tcx>| match ty.kind() {
+    fn join_text_type(&self, ty: Ty<'tcx>) -> bool {
+        match ty.kind() {
             ty::Str => true,
             ty::Adt(def, args) if def.is_box() && self.program.types.global_allocator(args) => {
                 args.type_at(0).is_str()
             }
             ty::Adt(def, _) => self.tcx.is_lang_item(def.did(), LangItem::String),
             _ => false,
-        };
+        }
+    }
+
+    fn join_text(&mut self, receiver: &'tcx Expr<'tcx>, sep: Option<&'tcx Expr<'tcx>>) -> Code {
+        let item = self.join_element(receiver).ok_or("join receiver")?;
         let cow_items = crate::types::cow_str(self.tcx, item);
         let helper = if cow_items {
             "baJoinCowText"
-        } else if is_text(item.peel_refs()) {
+        } else if self.join_text_type(item.peel_refs()) {
             "baJoinText"
         } else {
             return Err("join element".into());
@@ -514,13 +514,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         // baCowStrRead, leaving the original discriminant and value intact.
         if let Some(s) = sep {
             let ty = self.check.expr_ty(s).peel_refs();
-            if !is_text(ty) && !crate::types::cow_str(self.tcx, ty) {
+            if !self.join_text_type(ty) && !crate::types::cow_str(self.tcx, ty) {
                 return Err("join separator".into());
             }
         }
         let parts = self.join_parts(receiver, item)?;
         // Text concat is join with an empty separator, including on [].
         let separator = match sep {
+            // Box<str> is already a Blood str. Read the box directly before
+            // the standard Deref coercion to &str, without consuming it.
+            Some(s) if self.check.expr_ty(s).peel_refs().is_box() => match s.kind {
+                E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, inner) => self.expr(inner)?,
+                E::Path(ref path) => self.path(s, path)?,
+                _ => self.expr(s)?,
+            },
             Some(s) => self.expr(s)?,
             None => "\"\"".into(),
         };
