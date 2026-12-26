@@ -4778,6 +4778,78 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         }
     }
 
+    // Avoid erasing user-defined deref or index operations when projecting
+    // a shared binding directly from the original place.
+    fn shared_tuple_place(&self, expr: &'tcx Expr<'tcx>) -> bool {
+        match expr.kind {
+            E::Path(_) => self.place_root(expr).is_some(),
+            E::Field(base, _) => {
+                self.check.expr_ty_adjusted(base).peel_refs()
+                    == self.check.expr_ty(base).peel_refs()
+                    && self.shared_tuple_place(base)
+            }
+            E::Index(base, index, _) => {
+                self.builtin_index(base, index) && self.shared_tuple_place(base)
+            }
+            _ => false,
+        }
+    }
+
+    fn shared_tuple_element(&self, ty: Ty<'tcx>) -> bool {
+        !ty.is_ref()
+            && ty.is_freeze(self.tcx, ty::TypingEnv::post_analysis(self.tcx, self.id))
+            && self.program.types.cloneable_data(ty)
+    }
+
+    // For (&a, &b) each element can have a different owner. Evaluate
+    // indices and bounds checks once in tuple order, including wildcards.
+    fn tuple_of_borrows(
+        &mut self,
+        pat: &'tcx Pat<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<bool, String> {
+        let (PatKind::Tuple(fields, rest), E::Tup(items)) = (pat.kind, init.kind) else {
+            return Ok(false);
+        };
+        if rest.as_opt_usize().is_some() || self.plain_copy_data(self.check.expr_ty(init)) {
+            return Ok(false);
+        }
+        let mut setup = Vec::new();
+        let mut bindings = Vec::new();
+        for (field, item) in fields.iter().zip(items) {
+            let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, place) = item.kind else {
+                return Ok(false);
+            };
+            if !self.shared_tuple_place(place)
+                || !self.shared_tuple_element(self.check.expr_ty(place))
+            {
+                return Ok(false);
+            }
+            let Some(access) = self.exclusive_place(place, &mut setup)? else {
+                return Ok(false);
+            };
+            match field.kind {
+                PatKind::Wild => (),
+                PatKind::Binding(hir::BindingMode::NONE, key, _, None)
+                    if self.check.instantiate(self.check.node_type(key))
+                        == self.check.expr_ty(item) =>
+                {
+                    bindings.push((key, place, access));
+                }
+                _ => return Ok(false),
+            }
+        }
+        lines.extend(setup);
+        for (key, place, access) in bindings {
+            self.bindings.insert(key, access);
+            if let Some(root) = self.place_root(place) {
+                self.aliases.insert(key, root);
+            }
+        }
+        Ok(true)
+    }
+
     // Collect place substitutions for a simultaneous borrow of disjoint
     // tuple fields. The original places are exact: Rust's borrow checker has
     // already ruled out whole-tuple use while those borrows are live.
@@ -4791,6 +4863,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             PatKind::Wild => Some(Vec::new()),
             // A stored tuple of mutable borrows holds copies, not places.
             _ if tuple_ty.is_ref() => None,
+            PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::REF, key, _, None)
+                if self.check.pat_binding_modes().get(key) == Some(&hir::BindingMode::REF)
+                    && self.shared_tuple_element(tuple_ty) =>
+            {
+                Some(vec![(key, access.to_owned())])
+            }
             PatKind::Binding(mode, key, _, None)
                 if matches!(
                     mode,
@@ -6055,6 +6133,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         && let Some(init) = local.init
                         && matches!(local.pat.kind, PatKind::Tuple(..))
                     {
+                        if self.tuple_of_borrows(local.pat, init, &mut lines)? {
+                            continue;
+                        }
                         let init_ty = self.check.expr_ty(init);
                         let tuple_ty = match init_ty.kind() {
                             ty::Tuple(_) => Some(init_ty),
@@ -6063,13 +6144,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             {
                                 Some(*inner)
                             }
+                            ty::Ref(_, inner, hir::Mutability::Not)
+                                if matches!(inner.kind(), ty::Tuple(..))
+                                    && !self.plain_copy_data(*inner)
+                                    && let E::AddrOf(hir::BorrowKind::Ref, _, place) = init.kind
+                                    && self.shared_tuple_place(place) =>
+                            {
+                                Some(*inner)
+                            }
                             _ => None,
                         };
+                        let mut setup = Vec::new();
                         if let Some(tuple_ty) = tuple_ty
-                            && let Some(place) = self.exclusive_place(init, &mut lines)?
+                            && let Some(place) = self.exclusive_place(init, &mut setup)?
                             && let Some(bindings) =
                                 self.tuple_reference_binding_map(local.pat, &place, tuple_ty)
                         {
+                            lines.extend(setup);
                             for (key, access) in bindings {
                                 self.bindings.insert(key, access);
                                 if let Some(root) = self.place_root(init) {

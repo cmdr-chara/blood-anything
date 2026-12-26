@@ -111,3 +111,70 @@ pub fn valid() -> i32 { 1 }
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         for name in ["indirect", "reborrow", "receiver", "captured"]:
             self.assertEqual(todos[name], "mutable pattern alias", name)
+
+    def test_shared_tuple_projections(self):
+        report = self.translate("""
+struct Row { name: String, enabled: bool }
+impl Row {
+    fn len(&self) -> i32 { self.name.len() as i32 }
+}
+struct Table { rows: Vec<(Row, Row)> }
+impl Table {
+    fn read(&self, i: usize) -> i32 {
+        let mut effects = 0;
+        let (a, b) = &self.rows[{ effects += 1; i }];
+        let (left, right) = (&a.name, &b.name);
+        let mut out = left.clone();
+        if a.enabled || right.is_empty() { out.push_str(right); }
+        effects * 1000 + b.len() * 100 + out.len() as i32
+    }
+}
+pub fn rows(n: i32) -> i32 {
+    let a = Row { name: "è".to_string(), enabled: n < 0 };
+    let b = Row { name: n.to_string(), enabled: false };
+    let t = Table { rows: vec![(a, b)] };
+    t.read(0)
+}
+pub fn order(n: u32) -> u32 {
+    let vals = ["a".to_string(), "bc".to_string(), "def".to_string()];
+    let mut order = 0;
+    let (a, _, b) = (
+        &vals[{ order = order * 10 + 1; (n % 3) as usize }],
+        &vals[{ order = order * 10 + 2; 0 }],
+        &vals[{ order = order * 10 + 3; 1 }],
+    );
+    order * 1000 + a.len() as u32 * 100 + b.len() as u32 * 10 + a.len() as u32
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["rows", "order"])
+        self.assertEqual(report["verified_samples"], 256)
+        (self.port / "tuple_test.blood").write_text("""namespace baport
+test "shared tuple projections preserve index effects and UTF-8" {
+    assert rows(42) == 1202 && rows(-42) == 1305
+    assert order(0) == 123121 && order(2) == 123323
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_unsupported_tuple_aliases(self):
+        report = self.translate("""
+use std::cell::Cell;
+pub fn interior(n: i32) -> i32 {
+    let cell = Cell::new(n);
+    let (a, b) = (&cell, &cell);
+    a.set(1);
+    b.get()
+}
+pub fn rebind() -> usize {
+    let a = String::new();
+    let b = "x".to_string();
+    let (mut x, y) = (&a, &b);
+    x = y;
+    x.len()
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        for name in ["interior", "rebind"]:
+            self.assertEqual(todos[name], "non-scalar tuple binding", name)
