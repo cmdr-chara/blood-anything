@@ -40,6 +40,9 @@ impl BaTrait_traits_Pixel<u8> for LumaA<u8> {
     fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {
         color__LumaA_T__apply_with_alpha<u8>(mut p, f, { (x: u8) -> u8 => g(move x) })
     }
+    fn map_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(p: Self, f: (u8) -> u8, g: (move u8) -> u8) -> Self {
+        map_with_alpha<u8, LumaA<u8>>(move p, f, { (x: u8) -> u8 => g(move x) })
+    }
     fn broadcast(move x: u8) -> Self { color__LumaA_T__broadcast<u8>(move x) }
     fn from_slice(data: [u8]) -> Self { color__LumaA_T__from_slice<u8>(data) }
     fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
@@ -55,6 +58,9 @@ impl BaTrait_traits_Pixel<u8> for Rgba<u8> {
     fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) { color__Rgba_T__apply_with_alpha<u8>(mut p, f, g) }
     fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {
         color__Rgba_T__apply_with_alpha<u8>(mut p, f, { (x: u8) -> u8 => g(move x) })
+    }
+    fn map_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(p: Self, f: (u8) -> u8, g: (move u8) -> u8) -> Self {
+        map_with_alpha<u8, Rgba<u8>>(move p, f, { (x: u8) -> u8 => g(move x) })
     }
     fn broadcast(move x: u8) -> Self { color__Rgba_T__broadcast<u8>(move x) }
     fn from_slice(data: [u8]) -> Self { color__Rgba_T__from_slice<u8>(data) }
@@ -85,6 +91,31 @@ test "rgba applies mutable callback once per non-alpha channel" {
         x + n
     } })
     assert px.field0 == [11, 42, 13, 40]
+    assert n == 3
+}
+
+
+test "map without alpha reuses stateful callback and leaves input unchanged" {
+    let px = LumaA<u8> { field0: [10, 40] }
+    let n: u8 = 0
+    let mapped = map_without_alpha<u8, LumaA<u8>>(px, { (x: u8) -> u8 => {
+        n += 1
+        x + n
+    } })
+    assert mapped.field0 == [11, 40]
+    assert px.field0 == [10, 40]
+    assert n == 1
+}
+
+test "rgba map without alpha invokes callback three times outside alpha" {
+    let px = Rgba<u8> { field0: [10, 40, 10, 40] }
+    let n: u8 = 0
+    let mapped = map_without_alpha<u8, Rgba<u8>>(px, { (x: u8) -> u8 => {
+        n += 1
+        x + n
+    } })
+    assert mapped.field0 == [11, 42, 13, 40]
+    assert px.field0 == [10, 40, 10, 40]
     assert n == 3
 }
 """
@@ -122,6 +153,28 @@ impl Drop for Marker {
     fn drop(&mut self) {}
 }
 
+pub trait MixedCallbacks: Copy {
+    type Input: Copy;
+    type Other: Copy;
+    fn apply_mixed<F>(&mut self, f: F)
+    where
+        F: FnMut(Self::Input, Self::Other) -> Self::Input;
+    fn map_mixed<F>(&self, f: F) -> Self
+    where
+        F: FnMut(Self::Input, Self::Other) -> Self::Input,
+    {
+        let mut x = *self;
+        x.apply_mixed(f);
+        x
+    }
+    fn map_mixed_default<F>(&self, f: F) -> Self
+    where
+        F: FnMut(Self::Input, Self::Other) -> Self::Input,
+    {
+        self.map_mixed(f)
+    }
+}
+
 pub trait BadCallbacks: Copy {
     type Input: Copy + 'static;
     type Output: Drop;
@@ -154,6 +207,8 @@ pub trait BadCallbacks: Copy {
             probe_items = {item["name"]: item for item in probe_report["functions"]}
             self.assertIsNone(probe_items["apply_id"]["todo"])
             self.assertEqual(probe_items["apply_captureful"]["todo"], "generic trait operation")
+            self.assertEqual(probe_items["map_mixed"]["todo"], "generic trait operation")
+            self.assertEqual(probe_items["map_mixed_default"]["todo"], "blocked by map_mixed")
             for negative in ("apply_mut_input", "apply_ref_output", "apply_drop_output"):
                 self.assertIsNotNone(probe_items[negative]["todo"], negative)
 
@@ -189,6 +244,22 @@ fn main() {
         x + n
     });
     println!("{:?} {}", rgba.0, n);
+
+    let lumaa = LumaA([10u8, 40]);
+    let mut n = 0u8;
+    let mapped = lumaa.map_without_alpha(|x| {
+        n += 1;
+        x + n
+    });
+    println!("{:?} {:?} {}", mapped.0, lumaa.0, n);
+
+    let rgba = image::Rgba([10u8, 40, 10, 40]);
+    let mut n = 0u8;
+    let mapped = rgba.map_without_alpha(|x| {
+        n += 1;
+        x + n
+    });
+    println!("{:?} {:?} {}", mapped.0, rgba.0, n);
 }
 """
             )
@@ -198,6 +269,8 @@ fn main() {
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("[11, 40] 1", run.stdout)
             self.assertIn("[11, 42, 13, 40] 3", run.stdout)
+            self.assertIn("[11, 40] [10, 40] 1", run.stdout)
+            self.assertIn("[11, 42, 13, 40] [10, 40, 10, 40] 3", run.stdout)
 
             port = root / "port"
             result = subprocess.run(
@@ -207,9 +280,7 @@ fn main() {
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
             self.assertIsNone(items["apply_without_alpha"]["todo"])
-            self.assertEqual(
-                items["map_without_alpha"]["todo"], "unresolved callback default witness"
-            )
+            self.assertIsNone(items["map_without_alpha"]["todo"])
 
             (port / "alpha_test.blood").write_text(ALPHA_TEST)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
@@ -230,4 +301,4 @@ fn main() {
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=2 passed=2 failed=0", native.stdout + native.stderr)
+            self.assertIn("executed=4 passed=4 failed=0", native.stdout + native.stderr)

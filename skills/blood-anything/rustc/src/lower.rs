@@ -31,7 +31,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 pub(crate) use constants::ConstantExpr;
 pub(crate) use num_cast::num_cast_impl;
 pub use traits::Operation;
-pub(crate) use traits::copied_callback;
+pub(crate) use traits::{callback_bounds, copied_callback};
 
 #[derive(Clone, Copy, PartialEq)]
 pub enum FmtCtor {

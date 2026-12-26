@@ -400,17 +400,25 @@ fn callable<'tcx>(
                 || (tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
                     && tcx.item_name(def_id).as_str() == "Item");
             // Shared Fn values can carry an arbitrary projection once the
-            // signature declares its witness. FnMut is different: mutations
-            // of the callback state are preserved only by the copied-receiver
-            // forwarding pattern, not by an arbitrary function value.
+            // signature declares its witness. FnMut also needs proof that the
+            // callback object is forwarded without duplicating its state: either
+            // the copied-receiver shape with Copy inputs/result, or the exact
+            // same Copy projection throughout the callback signature.
             let mutable_projection_copy = forwarded_mut_projection
                 && inputs.iter().all(|input| {
                     !input.is_ref() && types.is_copy(input.peel_refs())
                 })
                 && !output.is_ref()
                 && types.is_copy(output.peel_refs());
+            let exact_copy_projection_callback = tcx.trait_of_assoc(id).is_some_and(|owner| {
+                let sig = tcx.instantiate_bound_regions_with_erased(
+                    tcx.fn_sig(id).instantiate_identity().skip_normalization(),
+                );
+                crate::lower::callback_bounds(tcx, id, owner, sig.inputs())
+            });
             let generalized = kinds.contains(&ty::ClosureKind::Fn)
-                || (mutable_projection_copy && kinds.contains(&ty::ClosureKind::FnMut));
+                || ((mutable_projection_copy || exact_copy_projection_callback)
+                    && kinds.contains(&ty::ClosureKind::FnMut));
             if legacy || generalized {
                 return Ok(projection_name(
                     tcx,
@@ -3749,8 +3757,7 @@ impl<'tcx> Program<'tcx> {
             || !op.owner.is_local()
             || (!free_function
                 && (tcx.trait_of_assoc(op.method) != Some(op.owner)
-                    || !tcx.defaultness(op.method).has_value()
-                    || !associated_types(tcx, op.owner).is_empty()))
+                    || !tcx.defaultness(op.method).has_value()))
         {
             return Vec::new();
         }

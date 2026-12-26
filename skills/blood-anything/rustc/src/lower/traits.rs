@@ -18,7 +18,6 @@ pub(crate) fn copied_callback<'tcx>(
     if !owner.is_local()
         || tcx.generics_of(owner).count() != 1
         || tcx.generics_of(id).own_params.is_empty()
-        || types.trait_implementations.contains_key(&owner)
         || !tcx.type_is_copy_modulo_regions(
             ty::TypingEnv::post_analysis(tcx, id),
             tcx.types.self_param,
@@ -109,7 +108,7 @@ pub(crate) fn copied_callback<'tcx>(
 
 // Each type parameter must occur as a plain value, constrained only by
 // FnMut(Self::Item, ...) -> Self::Item with a Copy item of this trait.
-fn callback_bounds<'tcx>(
+pub(crate) fn callback_bounds<'tcx>(
     tcx: TyCtxt<'tcx>,
     item: DefId,
     owner: DefId,
@@ -1370,11 +1369,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let tcx = self.tcx;
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
-        // A default method no local impl overrides dispatches to the same
-        // body for every implementor in this crate. Call the extracted free
-        // function directly instead of requiring a witness operation that a
-        // generic method cannot have. This is exact in the closed-world
-        // translation: only local implementors can be instantiated.
+        // A default method no local impl overrides can usually call the
+        // extracted free function directly. Copied-callback defaults instead
+        // need a witness operation: their implementations may override the
+        // method, and the witness selects that override or the default body.
         let method_generics = tcx.generics_of(method);
         let method_own_generics = method_generics.own_params.iter().any(|param| {
             matches!(
@@ -1390,6 +1388,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && !projection_self
             && tr.is_local()
             && tcx.defaultness(method).has_value()
+            && !self
+                .program
+                .functions
+                .get(&Key::original(method))
+                .is_some_and(|function| function.copied_callback.is_some())
             && self
                 .program
                 .types
