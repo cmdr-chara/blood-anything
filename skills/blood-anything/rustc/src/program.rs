@@ -3182,7 +3182,12 @@ impl<'tcx> Program<'tcx> {
         }
         // Imported callees already have final effects from their own crate.
         let mut queue = ids.to_vec();
-        queue.extend(callers.keys().filter(|target| !target.id.is_local()).copied());
+        queue.extend(
+            callers
+                .keys()
+                .filter(|target| !target.id.is_local())
+                .copied(),
+        );
         while let Some(target) = queue.pop() {
             for &(id, index) in callers.get(&target).into_iter().flatten() {
                 let callee = &self.functions[&target];
@@ -3503,7 +3508,9 @@ fn synthesized_iterator_reduction<'tcx>(
     if !folding && !matches!(method_name.as_str(), "all" | "any") {
         return None;
     }
-    if (method_name.as_str() == "rfold") != double_ended || (folding && method_name.as_str() == "fold" && !iterator) {
+    if (method_name.as_str() == "rfold") != double_ended
+        || (folding && method_name.as_str() == "fold" && !iterator)
+    {
         return None;
     }
     let implemented = tcx.impl_item_implementor_ids(imp);
@@ -3573,7 +3580,8 @@ fn synthesized_iterator_reduction<'tcx>(
         .collect::<Vec<_>>()
         .join(", ");
     let callback_index = if folding { 2 } else { 1 };
-    let (callback_inputs, callback_result) = function_type_parts(&concrete_inputs[callback_index].2)?;
+    let (callback_inputs, callback_result) =
+        function_type_parts(&concrete_inputs[callback_index].2)?;
     let input_name = if folding { "baInput" } else { "arg0" };
     let step_call = format!("move {}(mut {input_name})", step.name);
     let mut lines = Vec::new();
@@ -3598,7 +3606,11 @@ fn synthesized_iterator_reduction<'tcx>(
             return None;
         }
         let item_mode = callback_inputs[0].0;
-        let initial = if method_name.as_str() == "all" { "true" } else { "false" };
+        let initial = if method_name.as_str() == "all" {
+            "true"
+        } else {
+            "false"
+        };
         lines.push(format!("let baAcc: bool = {initial}"));
         let call = format!("arg1({item_mode}baItem)");
         let update = if method_name.as_str() == "all" {
@@ -3616,6 +3628,85 @@ fn synthesized_iterator_reduction<'tcx>(
         operation.name,
         params,
         result,
+        lines.join("\n    ")
+    ))
+}
+
+fn iterator_reduction_trait_default(
+    tcx: TyCtxt<'_>,
+    operation: &Operation<'_>,
+    operations: &BTreeMap<String, Operation<'_>>,
+) -> Option<String> {
+    let double_ended = tcx.crate_name(operation.owner.krate).as_str() == "core"
+        && tcx.item_name(operation.owner).as_str() == "DoubleEndedIterator";
+    let iterator = tcx.is_lang_item(operation.owner, crate::LangItem::Iterator);
+    if !iterator && !double_ended {
+        return None;
+    }
+    let method_name = tcx.item_name(operation.method).as_str().to_owned();
+    let folding = matches!(method_name.as_str(), "fold" | "rfold");
+    if !folding && !matches!(method_name.as_str(), "all" | "any") {
+        return None;
+    }
+    if (method_name.as_str() == "rfold") != double_ended {
+        return None;
+    }
+    let step = if double_ended { "next_back" } else { "next" };
+    if !operations
+        .values()
+        .any(|operation| tcx.item_name(operation.method).as_str() == step)
+    {
+        return None;
+    }
+    let inputs = operation_input_parts_named(&operation.declaration)?;
+    if inputs.len() != operation.arg_count || inputs.len() != if folding { 3 } else { 2 } {
+        return None;
+    }
+    let callback_index = if folding { 2 } else { 1 };
+    let (callback_inputs, callback_result) = function_type_parts(&inputs[callback_index].2)?;
+    let input_name = if folding { "baInput" } else { "arg0" };
+    let step_call = format!("Self.{step}(mut {input_name})");
+    let mut lines = Vec::new();
+    if folding {
+        lines.push("let baInput = arg0".to_owned());
+        if callback_inputs.len() != 2 || callback_result != operation.result {
+            return None;
+        }
+        if inputs[1].2 != operation.result {
+            return None;
+        }
+        lines.push(format!("let baAcc: {} = arg1", operation.result));
+        let acc_mode = callback_inputs[0].0;
+        let item_mode = callback_inputs[1].0;
+        lines.push(format!(
+            "loop {{\n    match {step_call} {{\n        .Some(baItem) => {{ baAcc = arg2({acc_mode}baAcc, {item_mode}baItem) }},\n        .None => break\n    }}\n}}"
+        ));
+        lines.push("baAcc".into());
+    } else {
+        if callback_inputs.len() != 1 || callback_result != "bool" || operation.result != "bool" {
+            return None;
+        }
+        let item_mode = callback_inputs[0].0;
+        let initial = if method_name.as_str() == "all" {
+            "true"
+        } else {
+            "false"
+        };
+        lines.push(format!("let baAcc: bool = {initial}"));
+        let call = format!("arg1({item_mode}baItem)");
+        let update = if method_name.as_str() == "all" {
+            format!("if !{call} {{ baAcc = false; break }}")
+        } else {
+            format!("if {call} {{ baAcc = true; break }}")
+        };
+        lines.push(format!(
+            "loop {{\n    match {step_call} {{\n        .Some(baItem) => {{ {update} }},\n        .None => break\n    }}\n}}"
+        ));
+        lines.push("baAcc".into());
+    }
+    Some(format!(
+        "{} {{\n    {}\n}}",
+        operation.declaration,
         lines.join("\n    ")
     ))
 }
@@ -3873,37 +3964,88 @@ pub(crate) fn implemented_type<'tcx>(
 // of `I`. `cycle` is translated structurally at the call site instead: an
 // exact implementation would have to move the receiver into the result,
 // which Blood rejects inside a generic trait impl.
-fn fuse_iterator_implementation(
+fn fuse_iterator_implementation<'tcx>(
+    tcx: TyCtxt<'tcx>,
     name: &str,
-    operations: &BTreeMap<String, Operation>,
+    operations: &BTreeMap<String, Operation<'tcx>>,
 ) -> Option<String> {
     let mut methods = Vec::<String>::new();
     for operation in operations.values() {
-        let method = match operation.name.as_str() {
-            "count" => format!(
-                "fn count(move arg0: Self) -> u64 {{
+        let reduction = matches!(tcx.item_name(operation.method).as_str(), "all" | "any")
+            .then(|| {
+                let inputs = operation_input_parts(&operation.declaration)?;
+                let (_, callback_ty) = inputs.get(1)?;
+                let (callback_inputs, callback_result) = function_type_parts(callback_ty)?;
+                if callback_inputs.len() != 1 || callback_result != "bool" {
+                    return None;
+                }
+                let item_mode = callback_inputs[0].0;
+                let all = tcx.item_name(operation.method).as_str() == "all";
+                let initial = if all { "true" } else { "false" };
+                let condition = if all {
+                    format!("if !arg1({item_mode}v) {{ out = false; break }}")
+                } else {
+                    format!("if arg1({item_mode}v) {{ out = true; break }}")
+                };
+                Some(format!(
+                    "fn {}(mut arg0: Self, arg1: ({}I_Item) -> bool) -> bool {{
+    let out = {initial}
+    loop {{
+        match move arg0.iter {{
+            .Some(inner) => {{
+                let cur = inner
+                match {name}.next(mut cur) {{
+                    .Some(v) => {{
+                        arg0.iter = .Some(cur)
+                        {condition}
+                    }},
+                    .None => {{
+                        arg0.iter = .None
+                        break
+                    }},
+                }}
+            }},
+            .None => break,
+        }}
+    }}
+    arg0.iter = .None
+    out
+}}",
+                    operation.name,
+                    if item_mode == "move " { "move " } else { "" },
+                ))
+            })
+            .flatten();
+        let method = if let Some(reduction) = reduction {
+            reduction
+        } else if matches!(tcx.item_name(operation.method).as_str(), "all" | "any") {
+            return None;
+        } else {
+            match operation.name.as_str() {
+                "count" => format!(
+                    "fn count(move arg0: Self) -> u64 {{
     match move arg0.iter {{
         .Some(inner) => {name}.count(move inner),
         .None => 0u64,
     }}
 }}"
-            ),
-            "item_clone" => "fn item_clone(arg0: I_Item) -> I_Item {
+                ),
+                "item_clone" => "fn item_clone(arg0: I_Item) -> I_Item {
     BaTrait_std_clone_Clone.clone_op(arg0)
 }"
-            .into(),
-            "item_cmp" => format!(
-                "fn item_cmp(arg0: I_Item, arg1: I_Item) -> Ext_std__cmp__Ordering {{
+                .into(),
+                "item_cmp" => format!(
+                    "fn item_cmp(arg0: I_Item, arg1: I_Item) -> Ext_std__cmp__Ordering {{
     {name}.item_cmp<I>(arg0, arg1)
 }}"
-            ),
-            "item_lt" => format!(
-                "fn item_lt(arg0: I_Item, arg1: I_Item) -> bool {{
+                ),
+                "item_lt" => format!(
+                    "fn item_lt(arg0: I_Item, arg1: I_Item) -> bool {{
     {name}.item_lt<I>(arg0, arg1)
 }}"
-            ),
-            "item_collect_Vec_Self_Item_" => format!(
-                "fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<I_Item> {{
+                ),
+                "item_collect_Vec_Self_Item_" => format!(
+                    "fn item_collect_Vec_Self_Item_(move arg0: Self) -> Vec<I_Item> {{
     let out: Vec<I_Item> = []
     while true {{
         match {name}.next(mut arg0) {{
@@ -3913,18 +4055,18 @@ fn fuse_iterator_implementation(
     }}
     out
 }}"
-            ),
-            "last" => format!(
-                "fn last(move arg0: Self) -> Option<I_Item> {{
+                ),
+                "last" => format!(
+                    "fn last(move arg0: Self) -> Option<I_Item> {{
     match move arg0.iter {{
         .Some(inner) => {name}.last(move inner),
         .None => .None,
     }}
 }}"
-            ),
+                ),
 
-            "next" => format!(
-                "fn next(mut arg0: Self) -> Option<I_Item> {{
+                "next" => format!(
+                    "fn next(mut arg0: Self) -> Option<I_Item> {{
     match move arg0.iter {{
         .Some(inner) => {{
             let cur = inner
@@ -3938,9 +4080,9 @@ fn fuse_iterator_implementation(
         }},
     }}
 }}"
-            ),
-            "nth" => format!(
-                "fn nth(mut arg0: Self, move arg1: u64) -> Option<I_Item> {{
+                ),
+                "nth" => format!(
+                    "fn nth(mut arg0: Self, move arg1: u64) -> Option<I_Item> {{
     match move arg0.iter {{
         .Some(inner) => {{
             let cur = inner
@@ -3954,32 +4096,33 @@ fn fuse_iterator_implementation(
         }},
     }}
 }}"
-            ),
-            "size_hint" => format!(
-                "fn size_hint(arg0: Self) -> (u64, Option<u64>) {{
+                ),
+                "size_hint" => format!(
+                    "fn size_hint(arg0: Self) -> (u64, Option<u64>) {{
     match arg0.iter {{
         .Some(inner) => {name}.size_hint(inner),
         .None => (0u64, .Some(0u64)),
     }}
 }}"
-            ),
-            "enumerate" => "fn enumerate(move arg0: Self) -> Ext_std__iter__Enumerate<Self> {
+                ),
+                "enumerate" => "fn enumerate(move arg0: Self) -> Ext_std__iter__Enumerate<Self> {
     Ext_std__iter__Enumerate<Self> { iter: arg0, count: 0 }
 }"
-            .into(),
-            "fuse" => "fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<Self> {
+                .into(),
+                "fuse" => "fn fuse(move arg0: Self) -> Ext_std__iter__Fuse<Self> {
     Ext_std__iter__Fuse<Self> { iter: .Some(arg0) }
 }"
-            .into(),
-            "skip" => "fn skip(move arg0: Self, move arg1: u64) -> Ext_std__iter__Skip<Self> {
+                .into(),
+                "skip" => "fn skip(move arg0: Self, move arg1: u64) -> Ext_std__iter__Skip<Self> {
     Ext_std__iter__Skip<Self> { iter: arg0, n: arg1 }
 }"
-            .into(),
-            "take" => "fn take(move arg0: Self, move arg1: u64) -> Ext_std__iter__Take<Self> {
+                .into(),
+                "take" => "fn take(move arg0: Self, move arg1: u64) -> Ext_std__iter__Take<Self> {
     Ext_std__iter__Take<Self> { iter: arg0, n: arg1 }
 }"
-            .into(),
-            _ => return None,
+                .into(),
+                _ => return None,
+            }
         };
         methods.push(method);
     }
@@ -4106,8 +4249,8 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 }
                 let double_ended = tcx.crate_name(tr.def_id.krate).as_str() == "core"
                     && tcx.item_name(tr.def_id).as_str() == "DoubleEndedIterator";
-                let std_iterator = tcx.is_lang_item(tr.def_id, crate::LangItem::Iterator)
-                    || double_ended;
+                let std_iterator =
+                    tcx.is_lang_item(tr.def_id, crate::LangItem::Iterator) || double_ended;
                 let concrete_local_iterator = std_iterator
                     && matches!(tr.self_ty().kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty());
                 if (tr.def_id.is_local() || concrete_local_iterator)
@@ -4546,10 +4689,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         let Some((base, _)) = bound.split_once('<') else {
             continue;
         };
-        let clashes = |other: &str| other.split_once('<').is_some_and(|(b, _)| b == base) && other != bound;
+        let clashes =
+            |other: &str| other.split_once('<').is_some_and(|(b, _)| b == base) && other != bound;
         let declared = program.functions[key].generics.iter().any(|declaration| {
             declaration.split_once(':').is_some_and(|(head, bounds)| {
-                head.trim() == owner.as_str() && bounds.split(" + ").any(|other| clashes(other.trim()))
+                head.trim() == owner.as_str()
+                    && bounds.split(" + ").any(|other| clashes(other.trim()))
             })
         });
         if declared
@@ -4858,7 +5003,10 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         );
         let declarations: Vec<_> = operations
             .values()
-            .map(|operation| operation.declaration.clone())
+            .map(|operation| {
+                iterator_reduction_trait_default(tcx, operation, &operations)
+                    .unwrap_or_else(|| operation.declaration.clone())
+            })
             .collect();
         let params = if params.is_empty() {
             String::new()
@@ -5149,7 +5297,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         if tcx.crate_name(id.krate).as_str() == "core"
             && tcx.is_lang_item(id, crate::LangItem::Iterator)
             && fuse_type_used
-            && let Some(implementation) = fuse_iterator_implementation(&name, &operations)
+            && let Some(implementation) = fuse_iterator_implementation(tcx, &name, &operations)
         {
             definitions.push(implementation);
         }
@@ -5500,7 +5648,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     let operation_move = operation_input.is_some_and(|(mode, _)| *mode == "move ");
                     let mode = if function.effects.mutable.contains(&index) {
                         "mut "
-                    } else if operation_move || (operation_input.is_none() && function.owned.contains(&index)) {
+                    } else if operation_move
+                        || (operation_input.is_none() && function.owned.contains(&index))
+                    {
                         "move "
                     } else {
                         ""
