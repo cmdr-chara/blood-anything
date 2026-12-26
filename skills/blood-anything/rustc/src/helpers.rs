@@ -13,6 +13,17 @@ const WHITESPACE: &str = "fn baWhitespace(c: u32) -> bool {
         || c == 8287 || c == 12288
 }";
 
+const JOIN_TEXT: &str = r#"fn baJoinText(parts: [str], separator: str) -> str {
+    let text: str = ""
+    let i: u64 = 0
+    while i < parts.len() {
+        if i != 0 { text.push(separator) }
+        text.push(parts[i])
+        i += 1
+    }
+    text
+}"#;
+
 const TRIM_START: &str = "fn baTrimStart(s: str) -> u64 {
     let at: u64 = 0
     for c in s.chars() {
@@ -632,6 +643,7 @@ pub fn sources(name: &str) -> Vec<String> {
 fn fixed(name: &str) -> &'static [&'static str] {
     match name {
         "baOptionSlice" => &[OPTION_SLICE],
+        "baJoinText" => &[JOIN_TEXT],
         "baReplace" => &[REPLACE],
         "baStripPrefix" => &[STRIP_PREFIX],
         "baStripSuffix" => &[STRIP_SUFFIX],

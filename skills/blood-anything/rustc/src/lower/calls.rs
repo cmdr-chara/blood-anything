@@ -277,6 +277,47 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    fn join_text(&mut self, receiver: &'tcx Expr<'tcx>, sep: &'tcx Expr<'tcx>) -> Code {
+        let tcx = self.tcx;
+        let element = |expr| match self.check.expr_ty(expr).peel_refs().kind() {
+            ty::Slice(inner) | ty::Array(inner, _) => Some(*inner),
+            ty::Adt(def, args) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                Some(args.type_at(0))
+            }
+            _ => None,
+        };
+        let item = element(receiver).ok_or("join receiver")?;
+        let is_text = |ty: Ty<'tcx>| {
+            ty.is_str()
+                || ty.ty_adt_def().is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
+        };
+        if !is_text(item.peel_refs()) {
+            return Err("join element".into());
+        }
+        if !is_text(self.check.expr_ty(sep).peel_refs()) {
+            return Err("join separator".into());
+        }
+
+        // The helper borrows both arguments for the call, so even a range of
+        // non-Copy Strings can be used without moving its elements or owner.
+        let parts = match receiver.kind {
+            E::Index(base, index, _)
+                if matches!(index.kind, E::Struct(..))
+                    && self.partial_range(index)
+                    && element(base) == Some(item) =>
+            {
+                self.slice_range_expr(base, index)?
+            }
+            _ => self.expr(receiver)?,
+        };
+        let separator = self.expr(sep)?;
+        if self.unique_local("baJoinText".into()) != "baJoinText" {
+            return Err("join helper name collision".into());
+        }
+        self.helper("baJoinText");
+        Ok(format!("baJoinText({parts}, {separator})"))
+    }
+
     fn slice_contains(
         &mut self,
         e: &'tcx Expr<'tcx>,
@@ -7550,62 +7591,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             };
             return Ok(format!("({}).{name}({})", self.expr(receiver)?, pattern));
         }
-        // <[T]>::join concatenates text items with the separator between
-        // them: empty input is empty text, a single item has no separator.
-        // Receiver and separator evaluate once each, receiver first. The
-        // loop copies bytes exactly like alloc's implementation.
         if name == "join"
             && let [sep] = args
             && matches!(tcx.crate_name(id.krate).as_str(), "core" | "alloc" | "std")
         {
-            let recv_ty = self.check.expr_ty(receiver).peel_refs();
-            let element = match recv_ty.kind() {
-                ty::Slice(inner) => *inner,
-                ty::Array(inner, _) => *inner,
-                ty::Adt(def, params) if tcx.is_diagnostic_item(sym::Vec, def.did()) => {
-                    params.type_at(0)
-                }
-                _ => return Err("join receiver".into()),
-            };
-            let element = element.peel_refs();
-            let textish = element.is_str()
-                || element
-                    .ty_adt_def()
-                    .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String));
-            if !textish {
-                return Err("join element".into());
-            }
-            let sep_ty = self.check.expr_ty(sep).peel_refs();
-            let n = e.hir_id.local_id.as_u32();
-            let items = self.unique_local(format!("baJoinItems{n}"));
-            let glue = self.unique_local(format!("baJoinSep{n}"));
-            let out = self.unique_local(format!("baJoin{n}"));
-            let first = self.unique_local(format!("baJoinFirst{n}"));
-            let at = self.unique_local(format!("baJoinAt{n}"));
-            let mut lines = Vec::new();
-            let recv_code = self.expr(receiver)?;
-            let sep_code = self.expr(sep)?;
-            let sep_code = if sep_ty.is_char() {
-                format!("std.text.from_scalar({sep_code})")
-            } else if sep_ty.is_str()
-                || sep_ty
-                    .ty_adt_def()
-                    .is_some_and(|d| tcx.is_lang_item(d.did(), LangItem::String))
-            {
-                sep_code
-            } else {
-                return Err("join separator".into());
-            };
-            lines.push(format!("let {items} = {recv_code}"));
-            lines.push(format!("let {glue}: str = {sep_code}"));
-            lines.push(format!("let {out}: str = \"\""));
-            lines.push(format!("let {first}: bool = true"));
-            lines.push(format!("let {at}: u64 = 0"));
-            lines.push(format!(
-                "while {at} < {items}.len() {{ if !{first} {{ std.text.push(mut {out}, {glue}) }}; std.text.push(mut {out}, {items}[{at}]); {first} = false; {at} = {at} + 1 }}"
-            ));
-            lines.push(out);
-            return Ok(block(&lines));
+            return self.join_text(receiver, sep);
         }
         if let Some(value) = self.ascii_sequence(id, receiver, args)? {
             return Ok(value);
