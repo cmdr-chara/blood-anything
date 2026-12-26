@@ -2055,6 +2055,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if self.register_std_to_string_impl(owner, actual) {
                         continue;
                     }
+                    if self.register_std_range_iterator_impl(owner, actual) {
+                        continue;
+                    }
                     // A trait and implementor that both come from dependency
                     // crates still have a real impl there: register it so the
                     // witness can be emitted from the impl's actual bodies.
@@ -7897,6 +7900,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    fn register_std_range_iterator_impl(
+        &mut self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+    ) -> bool {
+        if self.tcx.lang_items().iterator_trait() != Some(owner)
+            || !self.program.types.integer_range(actual)
+        {
+            return false;
+        }
+        let ty::Adt(_, args) = actual.kind() else {
+            return false;
+        };
+        let Ok(item) = self.program.types.blood(args.type_at(0)) else {
+            return false;
+        };
+        let Ok(implementor) = self.program.types.blood(actual) else {
+            return false;
+        };
+        let entry = (owner, implementor, item);
+        let mut impls = self.program.std_range_iterator_impls.borrow_mut();
+        if !impls.contains(&entry) {
+            impls.push(entry);
+        }
+        true
+    }
+
     // The standard ToString witness for text is exact: String, str and their
     // shared references all erase to Blood text, whose clone is the same
     // sequence of scalars produced by Display.
@@ -9015,6 +9045,25 @@ impl<'tcx> Lower<'_, 'tcx> {
                     if revealed == arg_ty { arg } else { revealed.into() }
                 },
             ));
+            let iterator_next = tcx
+                .opt_associated_item(id)
+                .and_then(|item| item.trait_item_def_id())
+                .unwrap_or(id);
+            if tcx.is_lang_item(iterator_next, LangItem::IteratorNext)
+                && let Some(tr) = tcx.trait_of_assoc(id)
+                && let Some(self_ty) = iterator_args.get(0).and_then(|arg| arg.as_type())
+                && matches!(self_ty.peel_refs().kind(), ty::Param(_))
+                && self.trait_bound_proven(tr, self_ty)
+            {
+                return self.call_operation_with_site(
+                    e,
+                    tr,
+                    id,
+                    &all,
+                    false,
+                    Some(iterator_args),
+                );
+            }
             let (iterator_target, iterator_types) = self.resolved(id, iterator_args);
             if !iterator_target.is_local() {
                 let reduced = self.reduce(e, receiver, name, args);

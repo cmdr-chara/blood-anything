@@ -491,7 +491,77 @@ fn invokes_param<'a>(tcx: TyCtxt<'a>, body: &hir::Body<'a>, index: u32) -> bool 
 }
 
 // An iterator parameter with a known item type is only consumed by the callee,
-// so the items can arrive as a slice.
+// so the items can arrive as a slice. A direct `Iterator::next` may instead
+// consume only a prefix, so such a cursor must keep its exact generic type.
+struct MutParamUseScan<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    check: &'a TypeckResults<'tcx>,
+    index: u32,
+    found: bool,
+}
+
+impl<'tcx> hir::intravisit::Visitor<'tcx> for MutParamUseScan<'_, 'tcx> {
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if let hir::ExprKind::Closure(closure) = expr.kind {
+            let body = self.tcx.hir_body(closure.body);
+            let check = self.tcx.typeck(closure.def_id);
+            let mut nested = MutParamUseScan {
+                tcx: self.tcx,
+                check,
+                index: self.index,
+                found: false,
+            };
+            hir::intravisit::Visitor::visit_expr(&mut nested, body.value);
+            self.found |= nested.found;
+            return;
+        }
+        if let hir::ExprKind::MethodCall(_, receiver, _, _) = expr.kind
+            && matches!(self.check.expr_ty(receiver).peel_refs().kind(), ty::Param(param) if param.index == self.index)
+            && let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
+        {
+            let sig = self
+                .tcx
+                .fn_sig(method)
+                .instantiate_identity()
+                .skip_normalization()
+                .skip_binder();
+            let trait_method = self
+                .tcx
+                .opt_associated_item(method)
+                .and_then(|item| item.trait_item_def_id())
+                .unwrap_or(method);
+            if self
+                .tcx
+                .is_lang_item(trait_method, crate::LangItem::IteratorNext)
+                && matches!(
+                    sig.inputs().first().map(|ty| ty.kind()),
+                    Some(ty::Ref(_, _, hir::Mutability::Mut))
+                )
+            {
+                self.found = true;
+                return;
+            }
+        }
+        hir::intravisit::walk_expr(self, expr);
+    }
+}
+
+fn mutates_type_param<'tcx>(tcx: TyCtxt<'tcx>, id: DefId, index: u32) -> bool {
+    let Some(local) = id.as_local() else {
+        return false;
+    };
+    let body = tcx.hir_body_owned_by(local);
+    let check = tcx.typeck_body(body.id());
+    let mut scan = MutParamUseScan {
+        tcx,
+        check,
+        index,
+        found: false,
+    };
+    hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+    scan.found
+}
+
 fn stream<'tcx>(
     types: &Types<'tcx>,
     id: DefId,
@@ -529,7 +599,8 @@ fn stream<'tcx>(
         && !crate::types::wide_int(value)
         && !value.is_ref()
         && types.is_copy(value)
-        && !types.borrowed(value))
+        && !types.borrowed(value)
+        && !mutates_type_param(tcx, id, param.index))
     .then_some(value)
 }
 
@@ -3454,6 +3525,10 @@ pub struct Program<'tcx> {
     // (trait, implementor).
     pub std_to_string_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String)>>,
+    // Concrete integer Range implementors whose Iterator cursor is the exact
+    // half-open tuple representation: (trait, implementor, item).
+    pub std_range_iterator_impls:
+        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String, String)>>,
     // Dependency-crate impls required by concrete instantiations:
     // (trait, impl block, self type).
     pub cross_impls:
@@ -5174,6 +5249,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         into_string: std::cell::Cell::new(false),
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
         std_to_string_impls: std::cell::RefCell::new(Vec::new()),
+        std_range_iterator_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
@@ -6155,6 +6231,31 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             && let Some(implementation) = fuse_clone_implementation(&operations)
         {
             definitions.push(implementation);
+        }
+        if tcx.crate_name(id.krate).as_str() == "core"
+            && tcx.is_lang_item(id, crate::LangItem::Iterator)
+            && operations.len() == 1
+            && operations.values().next().is_some_and(|operation| operation.name == "next")
+        {
+            let mut seen = std::collections::HashSet::new();
+            for (owner, implementor, item) in program.std_range_iterator_impls.borrow().iter() {
+                if *owner != id || !seen.insert((implementor.clone(), item.clone())) {
+                    continue;
+                }
+                definitions.push(format!(
+                    "impl {name}<{item}> for {implementor} {{
+    fn next(mut arg0: Self) -> Option<{item}> {{
+        let baRangeNext: {item} = arg0.0
+        if baRangeNext < arg0.1 {{
+            arg0.0 += 1
+            Option<{item}>.Some(baRangeNext)
+        }} else {{
+            Option<{item}>.None
+        }}
+    }}
+}}"
+                ));
+            }
         }
         if tcx.is_diagnostic_item(rustc_span::sym::Into, id)
             && (program.into_string.get()

@@ -191,9 +191,75 @@ pub fn unwrap_none_first() -> Option<i32> {
 pub fn generic_first<T: Iterator<Item = i32>>(mut it: T) -> Option<i32> {
     it.next()
 }
+pub fn generic_second<T: Iterator<Item = i32>>(mut it: T) -> Option<i32> {
+    let _ = it.next();
+    it.next()
+}
 pub fn generic_first_plus_one() -> Option<i32> {
     generic_first(plus_one())
 }
+pub fn generic_first_plus_two() -> Option<i32> {
+    generic_first(plus_two())
+}
+pub fn generic_range_first() -> Option<i32> {
+    generic_first(1..4)
+}
+pub fn generic_range_empty() -> Option<i32> {
+    generic_first(1..1)
+}
+pub fn generic_range_reversed() -> Option<i32> {
+    generic_first(4..1)
+}
+pub fn generic_range_second() -> Option<i32> {
+    generic_second(1..4)
+}
+pub fn generic_range_second_end() -> Option<i32> {
+    generic_second(1..2)
+}
+
+pub struct OneWitness(i32);
+impl Iterator for OneWitness {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.0 == 0 {
+            self.0 = 1;
+            Some(7)
+        } else if self.0 == 1 {
+            self.0 = 2;
+            Some(8)
+        } else {
+            None
+        }
+    }
+}
+pub struct TwoWitness(i32);
+impl Iterator for TwoWitness {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.0 == 0 {
+            self.0 = 1;
+            Some(70)
+        } else if self.0 == 1 {
+            self.0 = 2;
+            Some(80)
+        } else {
+            None
+        }
+    }
+}
+pub fn one_witness_first() -> Option<i32> {
+    generic_first(OneWitness(0))
+}
+pub fn two_witness_first() -> Option<i32> {
+    generic_first(TwoWitness(0))
+}
+pub fn one_witness_second() -> Option<i32> {
+    generic_second(OneWitness(0))
+}
+pub fn two_witness_second() -> Option<i32> {
+    generic_second(TwoWitness(0))
+}
+
 fn local_ref_input(x: &i32) -> i32 { *x }
 pub fn reject_ref_input() -> impl Iterator<Item = i32> {
     (1..3).map(|i| local_ref_input(&i))
@@ -274,6 +340,15 @@ fn main() {
     assert_eq!(panic_first(), Some(11));
     assert!(std::panic::catch_unwind(|| panic_second()).is_err());
     assert!(std::panic::catch_unwind(|| unwrap_none_first()).is_err());
+    assert_eq!(generic_range_first(), Some(1));
+    assert_eq!(generic_range_empty(), None);
+    assert_eq!(generic_range_reversed(), None);
+    assert_eq!(generic_range_second(), Some(2));
+    assert_eq!(generic_range_second_end(), None);
+    assert_eq!(one_witness_first(), Some(7));
+    assert_eq!(two_witness_first(), Some(70));
+    assert_eq!(one_witness_second(), Some(8));
+    assert_eq!(two_witness_second(), Some(80));
 }
 '''
 
@@ -331,6 +406,19 @@ class TypedOpaqueRangeMap(unittest.TestCase):
                 "panic_second",
                 "unwrap_none_numbers",
                 "unwrap_none_first",
+                "generic_first",
+                "generic_range_first",
+                "generic_range_empty",
+                "generic_range_reversed",
+                "generic_second",
+                "generic_range_second",
+                "generic_range_second_end",
+                "OneWitness_next",
+                "TwoWitness_next",
+                "one_witness_first",
+                "two_witness_first",
+                "one_witness_second",
+                "two_witness_second",
             }
             for name in positive:
                 self.assertIsNone(items[name]["todo"], name)
@@ -340,8 +428,8 @@ class TypedOpaqueRangeMap(unittest.TestCase):
                 "capturing_sum",
                 "capture_mut",
                 "indirect",
-                "generic_first",
                 "generic_first_plus_one",
+                "generic_first_plus_two",
                 "use_reject_ref_input",
                 "use_reject_drop_output",
                 "custom_opaque_local",
@@ -350,6 +438,8 @@ class TypedOpaqueRangeMap(unittest.TestCase):
             blood = (port / "port.blood").read_text()
             self.assertIn("pub fn numbers() -> Ext_std__iter__Map<(i32, i32), ()>", blood)
             self.assertIn(".iter).0 += 1", blood)
+            self.assertIn("pub fn generic_first<T: BaTrait_std_iter_Iterator<i32>>(move it: T) -> Option<i32>", blood)
+            self.assertIn("impl BaTrait_std_iter_Iterator<i32> for (i32, i32)", blood)
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors"],
@@ -376,6 +466,20 @@ test "opaque captureless range map matches rust" {
     assert count_inclusive_dynamic(2147483646, 2147483647) == 2u64
     assert count_inclusive_dynamic(3, 2) == 0u64
     assert identity(41i32) + 1i32 == 42i32
+    assert generic_first<(i32, i32)>(move (1, 4)) == Option<i32>.Some(1)
+    assert generic_first<(i32, i32)>(move (1, 1)) == Option<i32>.None
+    assert generic_first<(i32, i32)>(move (4, 1)) == Option<i32>.None
+    assert generic_range_first() == Option<i32>.Some(1)
+    assert generic_range_empty() == Option<i32>.None
+    assert generic_range_reversed() == Option<i32>.None
+    assert generic_second<(i32, i32)>(move (1, 4)) == Option<i32>.Some(2)
+    assert generic_second<(i32, i32)>(move (1, 2)) == Option<i32>.None
+    assert generic_range_second() == Option<i32>.Some(2)
+    assert generic_range_second_end() == Option<i32>.None
+    assert one_witness_first() == Option<i32>.Some(7)
+    assert two_witness_first() == Option<i32>.Some(70)
+    assert one_witness_second() == Option<i32>.Some(8)
+    assert two_witness_second() == Option<i32>.Some(80)
 }
 
 test "distinct closures early break and local unwrap match rust" {
