@@ -4349,6 +4349,292 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
         value_is_order_free(&self.check, item, value, 0)
     }
 
+    fn first_pattern_binding(pat: &Pat<'tcx>) -> Option<hir::HirId> {
+        match pat.kind {
+            PatKind::Binding(_, key, _, None) => Some(key),
+            PatKind::Ref(inner, _, _) => Self::first_pattern_binding(inner),
+            PatKind::Tuple(fields, _) => fields.first().and_then(|first| Self::first_pattern_binding(first)),
+            _ => None,
+        }
+    }
+
+    fn expr_local(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {
+        let E::Path(ref path) = e.kind else {
+            return None;
+        };
+        match self.check.qpath_res(path, e.hir_id) {
+            Res::Local(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    // Recognize iteration sources whose items carry a unique hash key. Values
+    // of a map are deliberately excluded: duplicates there would make an
+    // insertion race order-dependent.
+    fn unique_key_source(&mut self, source: &'tcx Expr<'tcx>, pat: &Pat<'tcx>) -> Option<hir::HirId> {
+        if let E::MethodCall(segment, receiver, [], _) = source.kind {
+            let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+            if self.program.types.hash_map(receiver_ty) {
+                return match segment.ident.as_str() {
+                    "keys" => Self::single_pattern_binding(pat),
+                    "iter" => Self::first_pattern_binding(pat),
+                    _ => None,
+                };
+            }
+            if self.program.types.hash_set(receiver_ty) && segment.ident.as_str() == "iter" {
+                return Self::single_pattern_binding(pat);
+            }
+        }
+        let source_ty = self.check.expr_ty(source).peel_refs();
+        if self.program.types.hash_set(source_ty) {
+            return Self::single_pattern_binding(pat);
+        }
+        if self.program.types.hash_map(source_ty) {
+            return Self::first_pattern_binding(pat);
+        }
+        None
+    }
+
+    fn standard_clone_of_key(
+        &mut self,
+        e: &Expr<'tcx>,
+        key: hir::HirId,
+        depth: u32,
+    ) -> bool {
+        if depth > 12 {
+            return false;
+        }
+        match e.kind {
+            E::Path(_) => self.expr_local(e) == Some(key),
+            E::MethodCall(segment, receiver, [], _) if segment.ident.as_str() == "clone" => {
+                let cloned = self.check.expr_ty(e).peel_refs();
+                let standard_clone = self
+                    .check
+                    .type_dependent_def_id(e.hir_id)
+                    .and_then(|id| self.tcx.trait_of_assoc(id))
+                    == self.tcx.lang_items().clone_trait();
+                standard_clone
+                    && self.program.types.cloneable_data(cloned)
+                    && !self.program.types.handwritten_clone_data(cloned)
+                    && self.standard_clone_of_key(receiver, key, depth + 1)
+            }
+            E::Unary(UnOp::Deref, inner) => self.standard_clone_of_key(inner, key, depth + 1),
+            E::DropTemps(inner) | E::Use(inner, _) => {
+                self.standard_clone_of_key(inner, key, depth + 1)
+            }
+            E::Block(block, _) => {
+                block.stmts.is_empty()
+                    && block
+                        .expr
+                        .is_some_and(|inner| self.standard_clone_of_key(inner, key, depth + 1))
+            }
+            _ => false,
+        }
+    }
+
+    // Data usable inside an order-free rebuild iteration. This is intentionally
+    // narrower than ordinary translation: constructor and structural clone
+    // evaluation only, with no indexing, arithmetic, user calls or reads of an
+    // output container. Reads of immutable outer state are stable because the
+    // admitted loop cannot mutate that state.
+    fn rebuild_data_expr(
+        &mut self,
+        e: &Expr<'tcx>,
+        outputs: &HashSet<hir::HirId>,
+        depth: u32,
+    ) -> bool {
+        if depth > 24 {
+            return false;
+        }
+        let scan = |this: &mut Self, inner: &Expr<'tcx>| {
+            this.rebuild_data_expr(inner, outputs, depth + 1)
+        };
+        match e.kind {
+            E::Lit(_) => true,
+            E::Path(_) => self.expr_local(e).is_none_or(|id| !outputs.contains(&id)),
+            E::MethodCall(segment, receiver, [], _) if segment.ident.as_str() == "clone" => {
+                let cloned = self.check.expr_ty(e).peel_refs();
+                let standard_clone = self
+                    .check
+                    .type_dependent_def_id(e.hir_id)
+                    .and_then(|id| self.tcx.trait_of_assoc(id))
+                    == self.tcx.lang_items().clone_trait();
+                standard_clone
+                    && self.program.types.cloneable_data(cloned)
+                    && !self.program.types.handwritten_clone_data(cloned)
+                    && scan(self, receiver)
+            }
+            E::Call(fun, args) => {
+                let constructor = matches!(
+                    fun.kind,
+                    E::Path(ref path)
+                        if matches!(
+                            self.check.qpath_res(path, fun.hir_id),
+                            Res::Def(hir::def::DefKind::Ctor(..), _)
+                        )
+                );
+                constructor && args.iter().all(|arg| scan(self, arg))
+            }
+            E::Struct(_, fields, hir::StructTailExpr::None) => {
+                fields.iter().all(|field| scan(self, field.expr))
+            }
+            E::Tup(parts) | E::Array(parts) => parts.iter().all(|part| scan(self, part)),
+            E::Unary(UnOp::Deref, inner) if !self.check.is_method_call(e) => scan(self, inner),
+            E::Unary(UnOp::Not, inner)
+                if matches!(
+                    self.check.expr_ty(e).peel_refs().kind(),
+                    ty::Bool | ty::Int(_) | ty::Uint(_)
+                ) =>
+            {
+                scan(self, inner)
+            }
+            E::Block(block, _) => {
+                block.stmts.is_empty() && block.expr.is_some_and(|inner| scan(self, inner))
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => scan(self, inner),
+            _ => false,
+        }
+    }
+
+    fn rebuild_effect_expr(
+        &mut self,
+        e: &Expr<'tcx>,
+        key: hir::HirId,
+        outputs: &HashSet<hir::HirId>,
+        depth: u32,
+    ) -> (bool, u32) {
+        if depth > 24 {
+            return (false, 0);
+        }
+        match e.kind {
+            E::MethodCall(segment, receiver, args, _) if segment.ident.as_str() == "insert" => {
+                let Some(output) = self.expr_local(receiver) else {
+                    return (false, 0);
+                };
+                if !outputs.contains(&output) {
+                    return (false, 0);
+                }
+                let output_ty = self.check.expr_ty(receiver).peel_refs();
+                let value_args = if self.program.types.hash_map(output_ty) && args.len() == 2 {
+                    &args[1..]
+                } else if self.program.types.hash_set(output_ty) && args.len() == 1 {
+                    &args[1..]
+                } else {
+                    return (false, 0);
+                };
+                let standard_insert = self
+                    .check
+                    .type_dependent_def_id(e.hir_id)
+                    .is_some_and(|id| {
+                        self.tcx.trait_of_assoc(id).is_none()
+                            && matches!(self.tcx.crate_name(id.krate).as_str(), "std" | "alloc")
+                    });
+                if !standard_insert || !self.standard_clone_of_key(&args[0], key, 0) {
+                    return (false, 0);
+                }
+                let values = value_args
+                    .iter()
+                    .all(|value| self.rebuild_data_expr(value, outputs, 0));
+                (values, 1)
+            }
+            E::If(cond, then, otherwise) => {
+                let condition = match cond.kind {
+                    E::Let(let_expr) => self.rebuild_data_expr(let_expr.init, outputs, 0),
+                    _ => Self::pure_total_expr(self.tcx, &self.check, cond, 0),
+                };
+                if !condition {
+                    return (false, 0);
+                }
+                let (yes, yes_inserts) = self.rebuild_effect_expr(then, key, outputs, depth + 1);
+                let (no, no_inserts) = otherwise
+                    .map(|no| self.rebuild_effect_expr(no, key, outputs, depth + 1))
+                    .unwrap_or((true, 0));
+                (yes && no, yes_inserts + no_inserts)
+            }
+            E::Block(block, _) => {
+                let mut inserts = 0;
+                for stmt in block.stmts {
+                    let (valid, count) = match stmt.kind {
+                        StmtKind::Let(local) => {
+                            if local.els.is_some() {
+                                (false, 0)
+                            } else {
+                                (
+                                    local
+                                        .init
+                                        .is_some_and(|init| self.rebuild_data_expr(init, outputs, 0)),
+                                    0,
+                                )
+                            }
+                        }
+                        StmtKind::Expr(inner) | StmtKind::Semi(inner) => {
+                            self.rebuild_effect_expr(inner, key, outputs, depth + 1)
+                        }
+                        StmtKind::Item(_) => (false, 0),
+                    };
+                    if !valid {
+                        return (false, 0);
+                    }
+                    inserts += count;
+                }
+                if let Some(tail) = block.expr {
+                    let (valid, count) = self.rebuild_effect_expr(tail, key, outputs, depth + 1);
+                    if !valid {
+                        return (false, 0);
+                    }
+                    inserts += count;
+                }
+                (true, inserts)
+            }
+            E::DropTemps(inner) | E::Use(inner, _) => {
+                self.rebuild_effect_expr(inner, key, outputs, depth + 1)
+            }
+            _ => (self.rebuild_data_expr(e, outputs, 0), 0),
+        }
+    }
+
+    // Rebuilding unordered containers from unique keys is independent of the
+    // source hash order when insertions are the only cross-iteration effect
+    // and every insertion key is exactly the current source key. Since source
+    // keys are unique, insertions commute; fresh or per-item values cannot
+    // affect another iteration. This is a proof about unique-key insertion,
+    // not a match on any particular source function.
+    fn order_free_rebuild_loop(
+        &mut self,
+        source: &'tcx Expr<'tcx>,
+        pat: &Pat<'tcx>,
+        body: &'tcx Expr<'tcx>,
+    ) -> bool {
+        struct InsertScan<'a, 'tcx> {
+            lower: &'a Lower<'a, 'tcx>,
+            outputs: HashSet<hir::HirId>,
+        }
+        impl<'tcx> intravisit::Visitor<'tcx> for InsertScan<'_, 'tcx> {
+            fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+                if let E::MethodCall(segment, receiver, _, _) = e.kind
+                    && segment.ident.as_str() == "insert"
+                    && let Some(local) = self.lower.expr_local(receiver)
+                {
+                    self.outputs.insert(local);
+                }
+                intravisit::walk_expr(self, e);
+            }
+        }
+        let Some(key) = self.unique_key_source(source, pat) else {
+            return false;
+        };
+        let mut scan = InsertScan {
+            lower: self,
+            outputs: HashSet::new(),
+        };
+        scan.visit_expr(body);
+        if scan.outputs.is_empty() {
+            return false;
+        }
+        let (valid, inserts) = self.rebuild_effect_expr(body, key, &scan.outputs, 0);
+        valid && inserts > 0
+    }
+
     pub(super) fn for_loop(
         &mut self,
         head: &'tcx Expr<'tcx>,
@@ -5310,7 +5596,8 @@ let {cached_key} = match {best_key} {{ .Some({cached_key}) => {cached_key}, .Non
                 return Ok(block(&setup));
             }
         }
-        let validation = self.order_free_validation_loop(field.pat, some.body);
+        let validation = self.order_free_validation_loop(field.pat, some.body)
+            || self.order_free_rebuild_loop(source, field.pat, some.body);
         self.hash_reduce = if validation { 6 } else { 0 };
         let pipelined = self.pipeline(source, false, &mut setup, &mut steps, &mut item);
         self.hash_reduce = 0;
