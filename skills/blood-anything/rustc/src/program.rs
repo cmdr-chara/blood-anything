@@ -4574,7 +4574,18 @@ fn synthesized_iterator_try_fold<'tcx>(
         trait_substitutions,
         implementor,
     );
-    let (success, _) = result_type_parts(&result)?;
+    let (success, option_result) = if let Some((success, _)) = result_type_parts(&result) {
+        (success, false)
+    } else if let Some(output) = result
+        .strip_prefix("Option<")
+        .and_then(|inner| inner.strip_suffix('>'))
+    {
+        // rustc's pinned Try implementation for Option<T> branches None to
+        // early None and reconstructs the final value as Some(output).
+        (output, true)
+    } else {
+        return None;
+    };
     let accumulator_ty = &concrete_inputs[1].2;
     if success != accumulator_ty {
         return None;
@@ -4595,6 +4606,19 @@ fn synthesized_iterator_try_fold<'tcx>(
     let acc_mode = callback_inputs[0].0;
     let item_mode = callback_inputs[1].0;
     let step_call = format!("move {}(mut arg0)", step.name);
+    let (continue_variant, break_match, final_wrap) = if option_result {
+        (
+            "Some",
+            format!(".None => return {result}.None"),
+            format!("{result}.Some(baAcc)"),
+        )
+    } else {
+        (
+            "Ok",
+            format!(".Err(baError) => return {result}.Err(baError)"),
+            format!("{result}.Ok(baAcc)"),
+        )
+    };
     Some(format!(
         "fn {}({}) -> {} {{
     let baAcc: {} = arg1
@@ -4602,14 +4626,14 @@ fn synthesized_iterator_try_fold<'tcx>(
         match {} {{
             .Some(baItem) => {{
                 match arg2({}baAcc, {}baItem) {{
-                    .Ok(baNextAcc) => {{ baAcc = baNextAcc }},
-                    .Err(baError) => return {}.Err(baError)
+                    .{}(baNextAcc) => {{ baAcc = baNextAcc }},
+                    {}
                 }}
             }},
             .None => break
         }}
     }}
-    {}.Ok(baAcc)
+    {}
 }}",
         operation.name,
         params,
@@ -4618,8 +4642,9 @@ fn synthesized_iterator_try_fold<'tcx>(
         step_call,
         acc_mode,
         item_mode,
-        result,
-        result
+        continue_variant,
+        break_match,
+        final_wrap
     ))
 }
 

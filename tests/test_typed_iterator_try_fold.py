@@ -79,6 +79,26 @@ pub fn try_acc<I: Iterator<Item = u32>>(mut it: I) -> (u32, Option<u32>) {
     let first = match r { Ok(v) => v.0, Err(e) => e.0 };
     (first, it.next())
 }
+pub fn try_option<I: Iterator<Item = u32>>(mut it: I) -> (u32, Option<u32>, u32) {
+    let mut calls = 0u32;
+    let r = it.try_fold(0u32, |acc, x| {
+        calls += 1;
+        if x == 3 { None } else { Some(acc.wrapping_add(x)) }
+    });
+    let first = r.unwrap_or(99);
+    (first, it.next(), calls)
+}
+pub fn try_option_acc<I: Iterator<Item = u32>>(mut it: I) -> (u32, Option<u32>) {
+    let r = it.try_fold(Acc(0), |acc, x| {
+        if x == 3 { None } else { Some(Acc(acc.0.wrapping_add(x))) }
+    });
+    let first = match r { Some(v) => v.0, None => 99 };
+    (first, it.next())
+}
+pub fn option_error() -> (u32, Option<u32>, u32) { try_option(Stream::new(1, 10)) }
+pub fn option_ok() -> (u32, Option<u32>, u32) { try_option(Stream::new(4, 5)) }
+pub fn option_acc_error() -> (u32, Option<u32>) { try_option_acc(Stream::new(1, 10)) }
+pub fn option_acc_ok() -> (u32, Option<u32>) { try_option_acc(Stream::new(4, 5)) }
 pub fn acc_error() -> (u32, Option<u32>) { try_acc(Stream::new(1, 10)) }
 pub fn acc_ok() -> (u32, Option<u32>) { try_acc(Stream::new(1, 3)) }
 pub fn stream_error() -> (u32, Option<u32>, u32) { try_sum(Stream::new(1, 10)) }
@@ -101,6 +121,14 @@ fn main() {
     println!("{:?}", acc_error());
     println!("{:?}", acc_ok());
     println!("{:?}", try_acc(Stream::new(1, 10)));
+    println!("{:?}", option_error());
+    println!("{:?}", option_ok());
+    println!("{:?}", try_option(Stream::new(1, 10)));
+    println!("{:?}", try_option(Stream::new(4, 5)));
+    println!("{:?}", option_acc_error());
+    println!("{:?}", option_acc_ok());
+    println!("{:?}", try_option_acc(Stream::new(1, 10)));
+    println!("{:?}", try_option_acc(Stream::new(4, 5)));
 }
 '''
 
@@ -116,6 +144,14 @@ EXPECTED_ORACLE = [
     "(36, Some(10))",
     "(6, None)",
     "(36, Some(10))",
+    "(99, Some(4), 3)",
+    "(9, None, 2)",
+    "(99, Some(4), 3)",
+    "(9, None, 2)",
+    "(99, Some(4))",
+    "(9, None)",
+    "(99, Some(4))",
+    "(9, None)",
 ]
 
 
@@ -157,6 +193,12 @@ class TypedIteratorTryFold(unittest.TestCase):
                 "try_acc",
                 "acc_error",
                 "acc_ok",
+                "try_option",
+                "try_option_acc",
+                "option_error",
+                "option_ok",
+                "option_acc_error",
+                "option_acc_ok",
             ]:
                 self.assertIsNone(functions[name]["todo"], name)
             self.assertEqual(
@@ -182,6 +224,14 @@ test "try_fold receiver reuse after error" {
     assert acc_ok() == (6, .None)
     assert try_acc<Stream>(move Stream_new(1, 10)) == (36, .Some(10))
     assert try_acc<Stream>(move Stream_new(1, 3)) == (6, .None)
+    assert option_error() == (99, .Some(4), 3)
+    assert option_ok() == (9, .None, 2)
+    assert try_option<Stream>(move Stream_new(1, 10)) == (99, .Some(4), 3)
+    assert try_option<Stream>(move Stream_new(4, 5)) == (9, .None, 2)
+    assert option_acc_error() == (99, .Some(4))
+    assert option_acc_ok() == (9, .None)
+    assert try_option_acc<Stream>(move Stream_new(1, 10)) == (99, .Some(4))
+    assert try_option_acc<Stream>(move Stream_new(4, 5)) == (9, .None)
 }
 ''')
 
