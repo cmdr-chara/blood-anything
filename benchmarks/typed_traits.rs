@@ -1632,6 +1632,7 @@ pub fn image() {
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.sample = f(p.sample) }}");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 1 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
+    println!("    fn from_slice(bytes: [u8]) -> Self {{ assert bytes.len() == 1u64; TestPixel {{ sample: bytes[0] }} }}");
     println!("    fn broadcast(move arg0: u8) -> Self {{ TestPixel {{ sample: arg0 }} }}");
     println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
     println!("    fn subpixel_zero() -> u8 {{ 0u8 }}");

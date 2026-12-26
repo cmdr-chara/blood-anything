@@ -2296,10 +2296,37 @@ pub fn image() {
         println!("    fn apply_with_alpha(mut p: Self, f: ({subpixel}) -> {subpixel}, g: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, g) }}");
         println!("    fn CHANNEL_COUNT() -> u8 {{ {count}u8 }}");
         println!("    fn HAS_ALPHA() -> bool {{ {has_alpha} }}");
+        println!("    fn from_slice(data: [{subpixel}]) -> Self {{ color__{name}_T__from_slice<{subpixel}>(data) }}");
         println!("    fn broadcast(move arg0: {subpixel}) -> Self {{ {pixel} {{ field0: [arg0; {count}] }} }}");
         println!("    fn subpixel_DEFAULT_MAX_VALUE() -> {subpixel} {{ {max} }}");
         println!("    fn subpixel_zero() -> {subpixel} {{ {zero} }}");
         println!("    fn to_luma_alpha(arg0: Self) -> LumaA<{subpixel}> {{ assert false }}");
+        println!("}}");
+    }
+    {
+        use image::{GenericImageView, ImageBuffer, Rgba};
+        let bytes = vec![1u8, 2, 3, 4, 21, 22, 23, 24, 99];
+        let image = ImageBuffer::<Rgba<u8>, _>::from_raw(2, 1, bytes.clone()).unwrap();
+        let buffer = "images__buffer__ImageBuffer_P__Container_";
+        let params = "<u8, Rgba<u8>, Vec<u8>>";
+        println!("test \"generic pixel reads with trailing storage\" {{");
+        println!("    match {buffer}_from_raw{params}(2, 1, {bytes:?}) {{");
+        println!("        .Some(img) => {{");
+        println!("            assert {buffer}_subpixels{params}(img).len() == {}u64", image.subpixels().len());
+        for x in 0..2 {
+            let pixel = image.get_pixel(x, 0).0;
+            let view = GenericImageView::get_pixel(&image, x, 0).0;
+            let indexed = image[(x, 0)].0;
+            println!("            assert {buffer}_get_pixel{params}(img, {x}, 0).field0 == {pixel:?}");
+            println!("            assert {buffer}_get_pixel_2{params}(img, {x}, 0).field0 == {view:?}");
+            println!("            assert {buffer}_index{params}(img, ({x}, 0)).field0 == {indexed:?}");
+        }
+        let dynamic = image::DynamicImage::ImageRgba8(image);
+        let pixel = dynamic.get_pixel(1, 0).0;
+        println!("            let dynimg = DynamicImage.ImageRgba8 {{ field0: move img }}");
+        println!("            assert images__dynimage__DynamicImage_get_pixel(dynimg, 1, 0).field0 == {pixel:?}");
+        println!("        }}, .None => assert false,");
+        println!("    }}");
         println!("}}");
     }
     {
@@ -2316,8 +2343,8 @@ pub fn image() {
         println!("    assert map2<u8, Rgba<u8>>(move p, a, {{ (x: u8, y: u8) -> u8 => x ^ y }}).field0 == {:?}", paired.0);
         println!("}}");
     }
-    println!("impl BaTrait_std_ops_Deref<[u8]> for [u8] {{  }}");
-    println!("impl BaTrait_std_ops_Deref<[u16]> for [u16] {{  }}");
+    println!("impl BaTrait_std_ops_Deref<[u8]> for [u8] {{ fn deref(data: Self) -> [u8] {{ data }} }}");
+    println!("impl BaTrait_std_ops_Deref<[u16]> for [u16] {{ fn deref(data: Self) -> [u16] {{ data }} }}");
 
     println!("test \"missing image invert colors\" {{");
     macro_rules! invert_case {
@@ -2477,6 +2504,7 @@ pub fn image() {
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
+    println!("    fn from_slice(data: [u8]) -> Self {{ assert false }}");
     println!("    fn broadcast(move arg0: u8) -> Self {{ DefaultAlphaNoPixel {{ field0: [arg0; 2] }} }}");
     println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
     println!("    fn subpixel_zero() -> u8 {{ 0u8 }}");
@@ -2488,6 +2516,7 @@ pub fn image() {
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(p.field0[1]) }}");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ true }}");
+    println!("    fn from_slice(data: [u8]) -> Self {{ assert false }}");
     println!("    fn broadcast(move arg0: u8) -> Self {{ DefaultAlphaYesPixel {{ field0: [arg0; 2] }} }}");
     println!("    fn subpixel_DEFAULT_MAX_VALUE() -> u8 {{ 255u8 }}");
     println!("    fn subpixel_zero() -> u8 {{ 0u8 }}");

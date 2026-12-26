@@ -224,6 +224,83 @@ test "optional hook" {
         )
         self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
 
+    def test_copy_cell_aggregates(self):
+        source = r'''
+use std::cell::Cell;
+#[derive(Clone, Copy)]
+pub struct Options { pub enabled: bool, pub limit: u32 }
+#[derive(Clone, Copy)]
+pub struct Borrowed { pub value: &'static u32 }
+thread_local! {
+    static STATE: Cell<Options> = const { Cell::new(Options { enabled: true, limit: 5 }) };
+    static BORROW: Cell<Borrowed> = const { Cell::new(Borrowed { value: &4 }) };
+    static PAIR: Cell<(u32, bool)> = const { Cell::new((0, false)) };
+}
+pub fn state() -> Options { STATE.with(Cell::get) }
+pub fn set_state(x: Options) { STATE.with(|slot| slot.set(x)) }
+pub fn set_pair(x: u32) { PAIR.with(|slot| slot.set((x, true))) }
+pub fn pair() -> (u32, bool) { PAIR.with(|slot| slot.get()) }
+pub fn borrowed() -> u32 { *BORROW.with(Cell::get).value }
+pub fn effect(xs: &[u32]) { PAIR.with(|slot| slot.set((xs[0], false))) }
+'''
+        report = self.translate(source)
+        blocked = {f["name"] for f in report["functions"] if f["todo"]}
+        self.assertEqual(blocked, {"borrowed", "effect"})
+        code = (self.port / "port.blood").read_text()
+        state = re.search(r"fn state\(.*?needs \{ (BaThreadCell\d+) \}", code)[1]
+        pair = re.search(r"fn pair\(.*?needs \{ (BaThreadCell\d+) \}", code)[1]
+        self.assertNotEqual(state, pair)
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source + r'''
+fn main() {
+    for x in [5, 0, u32::MAX, 1] {
+        let enabled = x % 2 == 0;
+        set_state(Options { enabled, limit: x });
+        set_pair(!x);
+        println!("        set_state(Options {{ enabled: {enabled}, limit: {x}u32 }})");
+        println!("        set_pair({}u32)", !x);
+        println!("        assert state().enabled == {}", state().enabled);
+        println!("        assert state().limit == {}u32", state().limit);
+        println!("        assert pair().0 == {}u32", pair().0);
+        println!("        assert pair().1 == {}", pair().1);
+    }
+}
+''')
+        exe = self.root / "oracle"
+        subprocess.run(["rustup", "run", TOOLCHAIN, "rustc", "--edition=2024", oracle,
+                        "-o", exe], check=True)
+        checks = subprocess.check_output([exe], text=True)
+        (self.port / "copy_test.blood").write_text(r'''
+namespace baport
+layer Settings: StateKey {
+    let enabled: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(true)
+    let limit: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(5)
+    fn get() -> Options {
+        Options { enabled: enabled.load(.Acquire), limit: limit.load(.Acquire) }
+    }
+    fn set(x: Options) {
+        enabled.store(x.enabled, .Release)
+        limit.store(x.limit, .Release)
+    }
+}
+layer Pair: PairKey {
+    let number: std.sync.Atomic<u32> = std.sync.Atomic.new<u32>(0)
+    let flag: std.sync.Atomic<bool> = std.sync.Atomic.new<bool>(false)
+    fn get() -> (u32, bool) { (number.load(.Acquire), flag.load(.Acquire)) }
+    fn set(x: (u32, bool)) {
+        number.store(x.0, .Release)
+        flag.store(x.1, .Release)
+    }
+}
+test "separate Copy cells" {
+    provide { Settings, Pair } {
+'''.replace("StateKey", state).replace("PairKey", pair) + checks + "    }\n}\n")
+        subprocess.run(["blood", "check", "--json", "--all-errors", "--db", self.root / "check"],
+                       cwd=self.port, check=True)
+        result = subprocess.check_output(["blood", "test", "--engine", "native", "--db",
+                                          self.root / "native"], cwd=self.port, text=True)
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", result)
+
     def test_reject_mutation_observation_and_indirection(self):
         report = self.translate(r'''
 use std::cell::Cell;

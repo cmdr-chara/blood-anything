@@ -402,8 +402,14 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 true
             }
-            ty::Array(inner, _) => self.projection_operands(owner, *inner, replacements),
-            ty::Ref(_, inner, hir::Mutability::Not) if self.program.types.is_copy(*inner) => {
+            ty::Array(inner, _) | ty::Slice(inner) => {
+                self.projection_operands(owner, *inner, replacements)
+            }
+            // A shared slice lowers to a view. Mapping its element projection
+            // does not require copying the referent into the operation.
+            ty::Ref(_, inner, hir::Mutability::Not)
+                if inner.is_slice() || self.program.types.is_copy(*inner) =>
+            {
                 self.projection_operands(owner, *inner, replacements)
             }
             ty::Param(param) if function.traits.contains(&(owner, param.index)) => {
@@ -1553,6 +1559,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         let output = |ty: Ty<'tcx>| {
+            // Keep the target in Deref's own witness. A caller's [T] is a
+            // substitution, and its element parameter is out of scope here.
+            if tcx.lang_items().deref_trait() == Some(owner)
+                && let Some(projection) = owner_projection(ty)
+            {
+                return Ok(projection);
+            }
             let ty = operand_type(ty);
             let self_output = implementor_is_contextual_self
                 && implementor.is_some_and(|implementor| ty.peel_refs() == implementor);
@@ -1662,9 +1675,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("std.Result<{}, {}>", output(value)?, output(error)?)
             }
         } else {
-            if self.program.types.borrowed(sig.output())
-                && !self.program.types.snapshot_ref(sig.output())
-                && !self.program.types.snapshot_borrowed_output(sig.output())
+            if self.program.types.borrowed(normalized_output)
+                && !self.program.types.snapshot_ref(normalized_output)
+                && !self.program.types.snapshot_borrowed_output(normalized_output)
             {
                 return Err("borrowed trait operation result".into());
             }
@@ -1786,10 +1799,62 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("recursive concrete trait witness".into());
         }
         let owner_name = trait_name(tcx, owner);
+        // A shared slice returned by a trait method borrows its sole shared
+        // input. Blood must see that provenance in the witness row; otherwise
+        // correct implementations look like escaping views. `Deref` is the
+        // one standard exception whose target is associated: even when the
+        // target type is opaque here, the trait contract is a borrow of the
+        // receiver.
+        let declared = tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder();
+        let shared_slice_output = matches!(declared.output().kind(),
+            ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice());
+        let deref_view = tcx.lang_items().deref_trait() == Some(owner)
+            && method_name == "deref";
+        let view_row = if shared_slice_output || deref_view {
+            let [input] = declared.inputs() else {
+                return Err("ambiguous trait view provenance".into());
+            };
+            let ty::Ref(region, source, hir::Mutability::Not) = *input.kind() else {
+                return Err("expected shared trait view input".into());
+            };
+            // Reinterpreting a slice of T as bytes needs a representation
+            // guarantee which an unconstrained Blood witness cannot provide.
+            if !matches!(*declared.output().kind(), ty::Ref(out, target, hir::Mutability::Not)
+                if region == out && (deref_view || target == source)) {
+                return Err("unproven trait slice conversion".into());
+            }
+            " from { arg0 }"
+        } else {
+            ""
+        };
+        // Blood 0.0.23 does not propagate provenance when a view stored in a
+        // local is fed through another trait operation. If the surrounding
+        // function itself returns a shared view, that local would become the
+        // visible lifetime boundary and the generated body cannot typecheck;
+        // keep the Rust body untranslated instead of emitting a false view.
+        if shared_slice_output && self.program.functions[&self.key].shared_view_input.is_some() {
+            let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+            for (index, arg) in args.iter().enumerate() {
+                if !matches!(sig.inputs()[index].kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice())
+                {
+                    continue;
+                }
+                let E::Path(hir::QPath::Resolved(_, path)) = arg.kind else {
+                    continue;
+                };
+                let Res::Local(hir_id) = path.res else {
+                    continue;
+                };
+                let is_parameter = body.params.iter().any(|param| param.pat.hir_id == hir_id);
+                if !is_parameter {
+                    return Err("shared trait operation view provenance".into());
+                }
+            }
+        }
         let operation = Operation {
             owner,
             method,
-            declaration: format!("fn {name}({}) -> {result}", params.join(", ")),
+            declaration: format!("fn {name}({}) -> {result}{view_row}", params.join(", ")),
             result: result.clone(),
             name: name.clone(),
             arg_count: args.len(),

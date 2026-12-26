@@ -149,8 +149,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         Err("unproven thread-local initializer".into())
     }
 
-    // LocalKey::with enters the key before evaluating its callback. Moving
-    // the argument outside that boundary is safe only for a plain Copy read.
+    // A service may pass complete owned copies, never a pointer or a view
+    // into the current thread. Keep the aggregate fields scalar as well.
+    fn cell_payload(&self, ty: Ty<'tcx>) -> bool {
+        let plain = |value: Ty<'tcx>| scalar(value) || value.is_floating_point();
+        match *ty.kind() {
+            ty::Tuple(fields) => !fields.is_empty() && fields.iter().all(plain),
+            ty::Adt(def, args) if def.is_struct() && args.is_empty() => {
+                let fields = &def.non_enum_variant().fields;
+                !fields.is_empty()
+                    && self.program.types.is_copy(ty)
+                    && fields.iter().all(|field| plain(field.ty(self.tcx, args).skip_normalization()))
+            }
+            _ => plain(ty),
+        }
+    }
+
+    // LocalKey::with enters the key before evaluating its callback. Only
+    // permit infallible, effect-free arguments outside that boundary.
+    fn cell_input(&self, value: &Expr<'tcx>) -> bool {
+        match value.kind {
+            E::Path(ref path) => matches!(self.check.qpath_res(path, value.hir_id), Res::Local(_)),
+            E::Lit(_) => self.check.expr_ty(value).is_bool(),
+            E::Tup(items) => items.iter().all(|item| self.cell_input(item)),
+            _ => false,
+        }
+    }
+
     fn cell_access(
         &self,
         cell: Ty<'tcx>,
@@ -164,7 +189,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             return None;
         }
         let inner = args.type_at(0);
-        if !scalar(inner) && !inner.is_floating_point() {
+        if !self.cell_payload(inner) {
             return None;
         }
         let (method, operands) = match callback.kind {
@@ -206,9 +231,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         match (tcx.item_name(method).as_str(), operands) {
             ("get", []) => Some((inner, None)),
             ("set", [value])
-                if self.check.expr_ty(value) == inner
-                    && matches!(value.kind, E::Path(ref path)
-                    if matches!(self.check.qpath_res(path, value.hir_id), Res::Local(_))) =>
+                if self.check.expr_ty(value) == inner && self.cell_input(value) =>
             {
                 Some((inner, Some(value)))
             }

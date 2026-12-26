@@ -1137,6 +1137,19 @@ impl<'tcx> Types<'tcx> {
         visiting: &mut Vec<Ty<'tcx>>,
         shared_cycle: &mut bool,
     ) -> bool {
+        // Equality bounds such as `C: Deref<Target = [T]>` determine an
+        // associated projection inside the caller. Use that normal form before
+        // deciding whether the snapshot carries cloneable data.
+        if matches!(ty.kind(), ty::Alias(..))
+            && ty.has_non_region_param()
+            && let Some(env) = *self.typing_env.borrow()
+            && let Ok(normal) = self
+                .tcx
+                .try_normalize_erasing_regions(env, ty::Unnormalized::new_wip(ty))
+            && normal != ty
+        {
+            return self.cloneable_data_at(normal, depth, visiting, shared_cycle);
+        }
         match ty.kind() {
             ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) | ty::Str => true,
             // A function pointer carries no captured state. Its text input is

@@ -1353,15 +1353,66 @@ fn cell_setters(ui: &str, vehicles: &str) -> (String, String) {
     (ui_tests, vehicle_tests)
 }
 
+fn cell_service<'a>(module: &'a str, signature: &str) -> &'a str {
+    module
+        .lines()
+        .find(|line| line.starts_with(signature))
+        .and_then(|line| line.split_once("needs { "))
+        .and_then(|(_, needs)| needs.split_whitespace().next())
+        .expect("thread-local cell service")
+}
+
+fn transition_clock(module: &str) -> String {
+    use pz_lua_api::bind_misc::{UITransition, set_ui_transition_clock};
+
+    let service = cell_service(module, "pub fn set_ui_transition_clock(");
+    let mut tests = format!(
+        r#"namespace ba_pz_lua_api
+layer TransitionClock: {service} {{
+    let time: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    let delta: std.sync.Atomic<i64> = std.sync.Atomic.new<i64>(0)
+    fn get() -> (i64, i64) {{
+        (time.load(std.sync.Ordering.Acquire), delta.load(std.sync.Ordering.Acquire))
+    }}
+    fn set(value: (i64, i64)) {{
+        time.store(value.0, std.sync.Ordering.Release)
+        delta.store(value.1, std.sync.Ordering.Release)
+    }}
+}}
+test "transition clock preserves elapsed time and frame gaps" {{
+    provide {{ TransitionClock }} {{
+        let t = UITransition {{ duration: 100.0f32, elapsed: 0.0f32, frac: 0.0f32, fade_out: false, ignore_update_time: false, update_time_ms: 0 }}
+        bind_misc__UITransition_init(mut t, 12.5f32, false)
+"#
+    );
+    let transition = UITransition::new();
+    transition.init(12.5, false);
+    for (current, elapsed, ignore) in [
+        (10, 4, false), (14, 3, false), (26, -1, false), (39, 6, false),
+        (40, 5, true), (4_294_967_296, 7, true), (4_294_967_297, 1, false),
+    ] {
+        if current == 40 {
+            transition.reset();
+            writeln!(tests, "        bind_misc__UITransition_reset(mut t)").unwrap();
+        }
+        transition.set_ignore_update_time(ignore);
+        set_ui_transition_clock(current, elapsed);
+        transition.update();
+        let expected = transition.fraction().to_bits();
+        writeln!(tests, "        bind_misc__UITransition_set_ignore_update_time(mut t, {ignore})").unwrap();
+        writeln!(tests, "        set_ui_transition_clock({current}, {elapsed})").unwrap();
+        writeln!(tests, "        bind_misc__UITransition_update(mut t)").unwrap();
+        writeln!(tests, "        assert bind_misc__UITransition_fraction(t).to_bits() == {expected}u32").unwrap();
+    }
+    set_ui_transition_clock(0, 0);
+    tests.push_str("    }\n}\n");
+    tests
+}
+
 fn vehicle_clock(env: &str) -> String {
     use pz_vehicles::env::{now_ms, set_now_ms};
 
-    let service = env
-        .lines()
-        .find(|line| line.starts_with("pub fn now_ms("))
-        .and_then(|line| line.split_once("needs { "))
-        .and_then(|(_, needs)| needs.split_whitespace().next())
-        .expect("vehicle clock service");
+    let service = cell_service(env, "pub fn now_ms(");
     let initial = now_ms();
     let mut tests = format!(
         r#"namespace ba_pz_vehicles
@@ -1468,6 +1519,8 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("vehicle_test.blood"), vehicle_bounds())?;
     let env = std::fs::read_to_string(output.join("pz_vehicles/env/mod.blood"))?;
     std::fs::write(output.join("clock_test.blood"), vehicle_clock(&env))?;
+    let misc = std::fs::read_to_string(output.join("pz_lua_api/bind_misc/mod.blood"))?;
+    std::fs::write(output.join("transition_test.blood"), transition_clock(&misc))?;
     std::fs::write(output.join("value_tags_test.blood"), value_tags())?;
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;
     let core = std::fs::read_to_string(output.join("pz_core/mod.blood"))?;
