@@ -10060,6 +10060,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 return Ok(format!("({}).clone()", self.expr(receiver)?));
             }
+
             return Err("clone of a type with a handwritten Clone impl".into());
         }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
