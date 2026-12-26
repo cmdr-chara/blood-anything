@@ -2539,6 +2539,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             } else {
                 let name = self.unique_local(format!("baFmtArg{index}"));
                 let init = self.expr(value)?;
+                // A temporary &str may be a view into the same String as
+                // the next operand. End its loan before evaluating that one.
+                let init = if ty.is_str() {
+                    format!("({init}).clone()")
+                } else {
+                    init
+                };
                 let annotated = self.ty(ty)?;
                 lines.push(format!("let {name}: {annotated} = {init}"));
                 name
