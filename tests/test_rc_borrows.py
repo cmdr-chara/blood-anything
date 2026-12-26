@@ -226,3 +226,36 @@ fn effect(a: &Rc<Entry<u32>>, n: &mut u32) -> u32 {
             self.assertTrue(todos[name], name)
         self.assertIn("Entry.guard", todos["hidden"])
         self.assertIn("Entry.flags", todos["interior"])
+
+    def test_scalar_and_text_reborrows(self):
+        code = """
+use std::rc::Rc;
+fn number(n: &u32) -> u32 { *n }
+fn twice(n: &Rc<u32>) -> u32 { number(n).wrapping_add(**n) }
+fn width(name: &Rc<str>) -> usize { name.len() }
+fn prefix(s: &str) -> bool { s.starts_with("abc") }
+fn named(name: &Rc<str>) -> bool { !name.as_ref().is_empty() && prefix(name) }
+fn identity(a: &Rc<u32>, b: &Rc<u32>) -> bool { Rc::ptr_eq(a, b) }
+fn escape(n: &Rc<u32>) -> &u32 { n.as_ref() }
+fn whole(name: &Rc<str>) -> Rc<str> { name.clone() }
+fn mutable(n: &mut Rc<u32>) -> u32 { **n }
+fn interior(n: &Rc<std::cell::Cell<u32>>) -> u32 { n.get() }
+"""
+        todos = self.translate(code)
+        for name in ("twice", "width", "named"):
+            self.assertIsNone(todos[name], name)
+        for name in ("identity", "escape", "whole", "mutable", "interior"):
+            self.assertTrue(todos[name], name)
+        self.compare(code, r'''
+fn main() {
+    println!("namespace baport");
+    for (i, (n, s)) in [(u32::MAX, ""), (3, "abcé"), (7, "é")].into_iter().enumerate() {
+        let text: Rc<str> = Rc::from(s);
+        println!("test \"Rc values {i}\" {{");
+        println!("    assert twice({n}) == {}", twice(&Rc::new(n)));
+        println!("    assert width(\"{s}\") == {}", width(&text));
+        println!("    assert named(\"{s}\") == {}", named(&text));
+        println!("}}");
+    }
+}
+''')

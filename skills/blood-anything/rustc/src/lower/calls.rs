@@ -6254,7 +6254,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return self.invoke(self.call_key(ftarget, ftypes)?, &[receiver], None);
             }
         }
-        let ty = self.check.expr_ty(receiver).peel_refs();
+        let source = self.check.expr_ty(receiver);
+        let adjusted = self.check.expr_ty_adjusted(receiver);
+        let ty = if self.program.types.rc_leaf_adjustment(source, adjusted) {
+            adjusted.peel_refs()
+        } else {
+            source.peel_refs()
+        };
         let all: Vec<_> = std::iter::once(receiver).chain(args).collect();
         if matches!(name, "as_ref" | "as_mut")
             && args.is_empty()

@@ -6884,6 +6884,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if crate::types::shared_str(self.check.expr_ty_adjusted(e))
             && !ty.is_never()
             && !ty.peel_refs().is_str()
+            && !self.program.types.rc_leaf_adjustment(ty, self.check.expr_ty_adjusted(e))
             && !crate::types::cow_str(self.tcx, ty.peel_refs())
             && !ty
                 .peel_refs()
