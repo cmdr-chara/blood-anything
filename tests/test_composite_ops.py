@@ -89,6 +89,32 @@ pub fn effects(x: i32) -> u32 {
 pub fn windows(a: &Target, b: &Target) -> bool { a != b }
 """
 
+CUSTOM = """
+#[derive(Clone, Copy)]
+pub struct Key(pub i32);
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool { self.0 % 10 == other.0 % 10 }
+}
+#[derive(Clone, Copy)]
+pub struct Odd(pub i32);
+// Deliberately distinguish an override from negating eq.
+impl PartialEq for Odd {
+    fn eq(&self, other: &Self) -> bool { self.0 == other.0 }
+    fn ne(&self, other: &Self) -> bool { self.0 == other.0 }
+}
+pub fn probe(x: i32) -> u32 {
+    let a = Key(x);
+    let b = Key(2);
+    (a == b) as u32 + 2 * (a != b) as u32 + 4 * (&a == &b) as u32 + 8 * (&a != &b) as u32
+}
+pub fn odd(x: i32) -> u32 {
+    let a = Odd(x);
+    let b = Odd(2);
+    (a == b) as u32 + 2 * (a != b) as u32 + 4 * (&a == &b) as u32 + 8 * (&a != &b) as u32
+}
+pub fn refs(a:&Key, b:&Key) -> bool { a == b }
+"""
+
 NEGATIVE = """
 #[derive(Clone, Copy)]
 pub struct Key(pub i32);
@@ -179,6 +205,17 @@ test "variant payloads and derived fields" {
     assert windows(a, Target.Window { north: true, k: 4 })
     assert !windows(a, a)
     assert windows(a, Target.Main)
+}
+""")
+
+    def test_custom_equality(self):
+        self.verify(CUSTOM, ["probe", "odd"], """
+test "dispatch eq and ne through shared references" {
+    assert probe(12) == 5
+    assert probe(11) == 10
+    assert odd(2) == 15
+    assert odd(3) == 0
+    assert refs(Key { field0: 12 }, Key { field0: 2 })
 }
 """)
 

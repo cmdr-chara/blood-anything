@@ -4033,6 +4033,46 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .is_some_and(|imp| tcx.is_automatically_derived(imp))
     }
 
+    // The standard shared-reference impl forwards both eq and ne. Resolve
+    // the same method on the referent, including a user override of ne.
+    fn local_equality(
+        &self,
+        method: DefId,
+        mut operand: Ty<'tcx>,
+        unequal: bool,
+    ) -> Option<(Key<'tcx>, bool)> {
+        let tcx = self.tcx;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        loop {
+            let args = tcx.mk_args(&[operand.into(), operand.into()]);
+            let instance = ty::Instance::try_resolve(tcx, env, method, args).ok()??;
+            let target = instance.def_id();
+            if target.is_local() {
+                return Some((self.call_key(target, instance.args).ok()?, false));
+            }
+            // Only the actual trait default is equivalent to !eq.
+            if unequal && target == method {
+                let owner = tcx.trait_of_assoc(method)?;
+                let eq = tcx
+                    .associated_items(owner)
+                    .in_definition_order()
+                    .find(|item| item.name().as_str() == "eq")?;
+                let (target, types) = self.resolved(eq.def_id, args);
+                if !target.is_local() {
+                    return None;
+                }
+                return Some((self.call_key(target, types).ok()?, true));
+            }
+            let ty::Ref(_, inner, hir::Mutability::Not) = *operand.kind() else {
+                return None;
+            };
+            if target.krate != method.krate || tcx.impl_of_assoc(target).is_none() {
+                return None;
+            }
+            operand = inner;
+        }
+    }
+
     // Blood compares these representations by value. Check every leaf so that
     // an enclosing container cannot mask a custom Rust PartialEq implementation.
     fn native_equality(&self, elem: Ty<'tcx>) -> bool {
@@ -7249,6 +7289,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     }
                     let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
                     if !target.is_local() {
+                        if equality
+                            && let Some((key, negate)) =
+                                self.local_equality(id, left, op.node.as_str() == "!=")
+                        {
+                            let call = self.invoke(key, &[x, y], None)?;
+                            return Ok(if negate { format!("!({call})") } else { call });
+                        }
                         return Err("overloaded binary operation".into());
                     }
                     return self.invoke(self.call_key(target, types)?, &[x, y], None);
