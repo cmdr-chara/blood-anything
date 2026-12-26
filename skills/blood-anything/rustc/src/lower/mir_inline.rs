@@ -954,6 +954,50 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         self.instantiate_ty(self.body.local_decls[place.local].ty) == owner_ty
     }
 
+    // A value placed in an omitted field is representationally empty only
+    // when its statically known aggregate contains no payload at all. This is
+    // stronger than a type query: `None::<T>` is empty even when `T` is not,
+    // while a type with its own Drop impl can observe destruction of even a
+    // fieldless variant and is never erased here.
+    fn representation_empty_mir_value(&self, value: &MirValue<'tcx>) -> bool {
+        if value
+            .ty
+            .ty_adt_def()
+            .is_some_and(|def| def.has_dtor(self.tcx()))
+        {
+            return false;
+        }
+        match &value.shape {
+            MirShape::Tuple(fields) => {
+                fields.iter().all(|field| self.representation_empty_mir_value(field))
+            }
+            MirShape::Adt { fields, .. } => {
+                fields.iter().all(|field| self.representation_empty_mir_value(field))
+            }
+            _ => false,
+        }
+    }
+
+    fn partial_empty_operand(
+        &mut self,
+        operand: &mir::Operand<'tcx>,
+        env: &HashMap<mir::Local, MirValue<'tcx>>,
+    ) -> bool {
+        // An unsupported Option payload cannot cross a translated boundary:
+        // constructing Some is rejected in machine mode and the type itself
+        // is not accepted in any signature. Every reachable value is therefore
+        // the statically empty None even if shape information was erased by a
+        // machine call boundary.
+        if self.erased_empty_option(self.place_ty_of(operand))
+            || self
+                .eval_operand(operand, env)
+                .is_ok_and(|value| self.representation_empty_mir_value(&value))
+        {
+            return true;
+        }
+        false
+    }
+
     fn partial_view_field_inclusion(
         &self,
         ty: Ty<'tcx>,
@@ -1313,7 +1357,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 .all(|field| self.machine_erased_copy(field, depth + 1)),
             ty::Array(inner, _) => self.machine_erased_copy(*inner, depth + 1),
             ty::Adt(def, args) if self.tcx().is_lang_item(def.did(), LangItem::Option) => {
-                self.machine_erased_copy(args.type_at(0), depth + 1)
+                self.erased_empty_option(ty)
+                    || self.machine_erased_copy(args.type_at(0), depth + 1)
             }
             _ => !ty.walk().any(|part| {
                 part.as_type()
@@ -1893,7 +1938,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         // representationally invisible. Constructing a new
                         // omitted value is not: its drop or presence could be
                         // observable outside the represented subset.
-                        if !self.partial_update_operand(operand, dest_ty, operand_index) {
+                        if !self.partial_update_operand(operand, dest_ty, operand_index)
+                            && !self.partial_empty_operand(operand, env)
+                        {
                             return Err("mir construction of omitted partial field".into());
                         }
                         continue;
@@ -1967,7 +2014,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 shape: MirShape::ControlFlowOption,
                             });
                         }
-                        let raw_type_name = if partial_inclusion.is_some() {
+                        let raw_type_name = if self.erased_empty_option(dest_ty) {
+                            self.machine_local_type(dest_ty)?
+                        } else if partial_inclusion.is_some() {
                             self.lower.mir_machine_type(dest_ty)?
                         } else {
                             self.lower.ty(dest_ty)?
@@ -1985,6 +2034,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             if variant_def.name.as_str() == "None" {
                                 format!("{type_name}.None")
                             } else {
+                                if self.erased_empty_option(dest_ty) {
+                                    return Err("mir non-empty erased option".into());
+                                }
                                 format!("{type_name}.Some({})", self.machine_duplicated_text(&values[0])?)
                             }
                         } else if crate::types::result_parts(self.tcx(), dest_ty).is_some() {
@@ -3309,6 +3361,19 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
 }
 
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
+    // An Option whose payload cannot cross the representation boundary may
+    // still exist inside a machine as `Option<()>` when the body only ever
+    // constructs None. Some construction is rejected explicitly below, so no
+    // payload is erased. This is useful for omitted struct fields whose Rust
+    // default is representationally empty.
+    fn erased_empty_option(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, _) = ty.kind() else {
+            return false;
+        };
+        self.tcx().is_lang_item(def.did(), crate::LangItem::Option)
+            && self.lower.ty(ty).is_err()
+    }
+
     // Zero construction for a machine-initialised local: exact bits with no
     // semantic content, because MIR paths always assign before reading.
     fn machine_zero(&mut self, ty: Ty<'tcx>) -> Result<String, String> {
@@ -3443,7 +3508,11 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 return Ok("[]".into());
             }
             if self.tcx().is_lang_item(def.did(), crate::LangItem::Option) {
-                let rendered = self.lower.ty(ty)?;
+                let rendered = if self.erased_empty_option(ty) {
+                    "Option<()>".into()
+                } else {
+                    self.lower.ty(ty)?
+                };
                 return Ok(format!("{rendered}.None"));
             }
             // Plain data structs have a structural zero: every field its own
@@ -3581,6 +3650,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             && self.lower.program.types.cloneable_data(ty)
         {
             return self.lower.program.types.snapshot_type(ty);
+        }
+        if self.erased_empty_option(ty) {
+            return Ok("Option<()>".into());
         }
         if ty.is_never() {
             return Ok("()".into());
@@ -3725,9 +3797,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             || (!self.lower.program.types.is_copy(machine_return_data)
                 && !machine_return_data.is_unit()
                 && !self.lower.program.types.cloneable_data(machine_return_data)
-                && !self.lower.mir_partial_view_mirror(machine_return_data))
+                && !self.lower.mir_partial_view_mirror(machine_return_data)
+                && !self.erased_empty_option(machine_return_data))
         {
-            return Err("machine return type".into());
+            return Err(format!("machine return type {machine_return}"));
         }
         for local in self.body.local_decls.iter() {
             let ty = self.instantiate_ty(local.ty);
@@ -5588,14 +5661,28 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                     },
                 );
             }
-            nested.eval_machine_seeded(seeded_env, declarations, None)?
+            nested.eval_machine_seeded(seeded_env, declarations, None)
         } else {
-            nested.eval_machine(inputs)?
+            nested.eval_machine(inputs)
+        }
+        .map_err(|error| format!("{} in {}", error, self.tcx().def_path_str(resolved)))?;
+        let shape = if self.erased_empty_option(dest_ty)
+            && let ty::Adt(def, _) = dest_ty.kind()
+        {
+            let variant = def
+                .variants()
+                .iter()
+                .position(|variant| variant.name.as_str() == "None")
+                .map(rustc_abi::VariantIdx::from)
+                .unwrap_or(rustc_abi::VariantIdx::ZERO);
+            MirShape::Adt { variant, fields: Vec::new() }
+        } else {
+            MirShape::Plain
         };
         Ok(MirValue {
             text,
             ty: dest_ty,
-            shape: MirShape::Plain,
+            shape,
         })
     }
 }

@@ -49,6 +49,10 @@ macro_rules! report {
 }
 
 fn main() {
+    println!("string_regex_initial {:?}", regex::RegexBuilder::new("x"));
+    println!("string_set_initial {:?}", regex::RegexSetBuilder::new(["x"]));
+    println!("bytes_regex_initial {:?}", regex::bytes::RegexBuilder::new("x"));
+    println!("bytes_set_initial {:?}", regex::bytes::RegexSetBuilder::new(["x"]));
     report!("string_regex", regex::RegexBuilder::new("x"));
     report!("string_set", regex::RegexSetBuilder::new(["x"]));
     report!("bytes_regex", regex::bytes::RegexBuilder::new("x"));
@@ -84,8 +88,8 @@ def oracle(regex_src: Path, work: Path) -> dict[str, dict[str, int]]:
     for line in run.stdout.splitlines():
         key, debug = line.split(" ", 1)
         lines[key] = debug
-    if len(lines) != 32:
-        raise RuntimeError(f"expected 32 oracle lines, got {len(lines)}")
+    if len(lines) != 36:
+        raise RuntimeError(f"expected 36 oracle lines, got {len(lines)}")
 
     out = {}
     for prefix, _module, _rust_type, _view in CASES:
@@ -115,6 +119,19 @@ def oracle(regex_src: Path, work: Path) -> dict[str, dict[str, int]]:
             if not found:
                 raise RuntimeError(f"missing unicode oracle for {prefix}/{enabled}")
             values["unicode" + enabled] = found.group(1) == "true"
+        initial = lines[f"{prefix}_initial"]
+        for key, pattern in (
+            ("initial_nfa", r"nfa_size_limit: Some\(Some\(([0-9]+)\)\)"),
+            ("initial_dfa", r"hybrid_cache_capacity: Some\(([0-9]+)\)"),
+        ):
+            found = re.search(pattern, initial)
+            if not found:
+                raise RuntimeError(f"missing initial {key} oracle for {prefix}")
+            values[key] = int(found.group(1))
+        found = re.search(r"syntaxc: Config \{[^}]*?unicode: (true|false)", initial)
+        if not found:
+            raise RuntimeError(f"missing initial unicode oracle for {prefix}")
+        values["initial_unicode"] = found.group(1) == "true"
         out[prefix] = values
     return out
 
@@ -132,7 +149,7 @@ def behavior(values: dict[str, dict[str, int]]) -> str:
         "}",
         "",
         "fn builder_base() -> BuilderView {",
-        '    BuilderView { pats: ["x"], metac: metac_base(), syntaxc: syntax_base() }',
+        "    builders__Builder_default()",
         "}",
     ]
     for prefix, module, rust_type, view in CASES:
@@ -141,7 +158,11 @@ def behavior(values: dict[str, dict[str, int]]) -> str:
             [
                 "",
                 f'test "{module} {rust_type} setters" {{',
-                f"    let b = {view} {{ builder: builder_base() }}",
+                f"    let base = builder_base()",
+                f"    assert base.metac.nfa_size_limit == .Some(.Some({v['initial_nfa']}u64))",
+                f"    assert base.metac.hybrid_cache_capacity == .Some({v['initial_dfa']}u64)",
+                f"    assert base.syntaxc.unicode == {str(v['initial_unicode']).lower()}",
+                f"    let b = {view} {{ builder: base }}",
                 f"    let loan = builders__{module}__{rust_type}_line_terminator(mut b, {v['line0_meta']}u8)",
                 f"    assert loan.len() == 1 && b.builder.metac.line_terminator == .Some({v['line0_meta']}u8) && b.builder.syntaxc.line_terminator == {v['line0_syntax']}u8",
                 f"    let loan = builders__{module}__{rust_type}_line_terminator(mut b, {v['linemax_meta']}u8)",
@@ -204,7 +225,7 @@ def main() -> int:
         if "executed=4 passed=4" not in test.stdout + test.stderr:
             print("expected executed=4 passed=4", file=sys.stderr)
             return 1
-    print("regex builder setters: 12 public bodies passed; 3 shared private bodies covered through all delegating families")
+    print("regex builder default plus setters: 4 private/shared bodies validated; 12 public setter bodies passed through all delegating families")
     return 0
 
 

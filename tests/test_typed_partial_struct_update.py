@@ -30,7 +30,7 @@ pub struct Prefilter {
     imp: Arc<dyn Fn() + Send + Sync>,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Config {
     a: Option<u64>,
     b: Option<u8>,
@@ -40,6 +40,9 @@ pub struct Config {
 impl Config {
     pub fn new() -> Config {
         Config { a: Some(1), b: Some(2), hidden: None }
+    }
+    pub fn hide_payload(self) -> Config {
+        Config { hidden: Some(Some(Prefilter { imp: Arc::new(|| ()) })), ..self }
     }
     pub fn set_a(self, x: u64) -> Config {
         Config { a: Some(x), ..self }
@@ -56,7 +59,7 @@ impl Config {
 }
 '''
 
-DEP_MANUAL_CLONE = DEP_DERIVED.replace("#[derive(Clone)]\npub struct Config", "pub struct Config") + r'''
+DEP_MANUAL_CLONE = DEP_DERIVED.replace("#[derive(Clone, Default)]\npub struct Config", "#[derive(Default)]\npub struct Config") + r'''
 impl Clone for Config {
     fn clone(&self) -> Config {
         Config { a: self.a, b: self.b, hidden: self.hidden.clone() }
@@ -72,8 +75,32 @@ pub struct Builder {
     count: u64,
 }
 
+pub struct Slot<T> {
+    pub value: T,
+    hidden: Option<Option<partialdep::Prefilter>>,
+}
+
+impl<T> Slot<T> {
+    pub fn new(value: T) -> Slot<T> {
+        Slot { value, hidden: None }
+    }
+}
+
 pub fn new_builder() -> Builder {
     Builder { cfg: Config::new(), count: 0 }
+}
+
+pub fn new_default_builder() -> Builder {
+    let cfg = Config::default().set_a(3).set_b(4);
+    Builder { cfg, count: 0 }
+}
+
+pub fn make_slot<T>(value: T) -> Slot<T> {
+    Slot::new(value)
+}
+
+pub fn read_slot(slot: &Slot<u64>) -> u64 {
+    slot.value
 }
 
 pub fn set_both(builder: &mut Builder, a: u64, b: u8) -> &mut Builder {
@@ -96,6 +123,10 @@ pub fn hide(builder: &mut Builder) {
     builder.cfg = builder.cfg.clone().hide_outer();
 }
 
+pub fn hide_payload(builder: &mut Builder) {
+    builder.cfg = builder.cfg.clone().hide_payload();
+}
+
 pub fn hidden(builder: &Builder) -> bool {
     builder.cfg.has_hidden()
 }
@@ -103,6 +134,9 @@ pub fn hidden(builder: &Builder) -> bool {
 
 ORACLE_SOURCE = r'''
 fn main() {
+    println!("initial|{:?}", partialapp::read(&partialapp::new_builder()));
+    println!("default|{:?}", partialapp::read(&partialapp::new_default_builder()));
+    println!("slot|{}", partialapp::read_slot(&partialapp::make_slot(5u64)));
     let mut builder = partialapp::new_builder();
     partialapp::set_both(&mut builder, 7, 9);
     println!("first|{:?}", partialapp::read(&builder));
@@ -161,17 +195,20 @@ class TypedPartialStructUpdate(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
+            self.assertIn("initial|(1, 2, 0)", oracle.stdout)
+            self.assertIn("default|(3, 4, 0)", oracle.stdout)
+            self.assertIn("slot|5", oracle.stdout)
             self.assertIn("first|(7, 9, 1)", oracle.stdout)
             self.assertIn("second|(8, 4, 2)", oracle.stdout)
             self.assertIn("effect|11|11|(7, 9, 1)", oracle.stdout)
 
             report = json.loads((port / "translation.json").read_text())
             items = {item["name"]: item for item in report["functions"]}
-            for name in ["set_both", "read", "set_effect"]:
+            for name in ["new_builder", "new_default_builder", "make_slot", "read_slot", "set_both", "read", "set_effect"]:
                 self.assertIsNone(items[name]["todo"], (name, items[name]["todo"]))
             self.assertIsNotNone(items["hide"]["todo"])
+            self.assertIsNotNone(items["hide_payload"]["todo"])
             self.assertIsNotNone(items["hidden"]["todo"])
-            self.assertIsNotNone(items["new_builder"]["todo"])
 
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors", "--db", root / "check"],
@@ -182,6 +219,12 @@ class TypedPartialStructUpdate(unittest.TestCase):
             )
             self.assertTrue(json.loads(checked.stdout)["ok"])
             (port / "behavior.blood").write_text(f'''namespace baport
+
+test "constructors use the rust default state" {{
+    assert read(new_builder()) == (1u64, 2u8, 0u64)
+    assert read(new_default_builder()) == (3u64, 4u8, 0u64)
+    assert read_slot(make_slot<u64>(5u64)) == 5u64
+}}
 
 test "struct update preserves unrelated represented state" {{
     let builder: BuilderView = {INITIAL_BUILDER}
@@ -210,7 +253,7 @@ test "effects remain visible and the receiver is reusable" {{
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("executed=2 passed=2", result.stdout + result.stderr)
+            self.assertIn("executed=3 passed=3", result.stdout + result.stderr)
 
     def test_handwritten_clone_is_not_erased(self):
         with tempfile.TemporaryDirectory() as tmp:

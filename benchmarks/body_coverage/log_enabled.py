@@ -22,6 +22,22 @@ impl Log for Tape {
 }
 
 fn main() {
+    let mut builder = Record::builder();
+    builder
+        .level(Level::Warn)
+        .target("hité🦀")
+        .module_path(Some("probe::path"))
+        .file(Some("probe.rs"))
+        .line(Some(42));
+    let record = builder.build();
+    println!(
+        "record|{}|{}|{}|{}|{}",
+        record.level(),
+        record.target(),
+        record.module_path().unwrap_or(""),
+        record.file().unwrap_or(""),
+        record.line().unwrap_or(0)
+    );
     for (level, target) in [
         (Level::Warn, "hit"),
         (Level::Info, "hit"),
@@ -42,7 +58,7 @@ def blood_string(text: str) -> str:
     return '"' + text.replace('\\', '\\\\').replace('"', '\\"') + '"'
 
 
-def behavior(results: list[bool]) -> str:
+def behavior(results: list[bool], record: list[str]) -> str:
     lines = [
         "namespace baport",
         "",
@@ -54,7 +70,22 @@ def behavior(results: list[bool]) -> str:
         "    fn flush(arg0: Self) -> () { () }",
         "}",
         "",
-        'test "enabled builder chain matches Rust" {',
+        'test "enabled builder chain and record build match Rust" {',
+        "    let rb = RecordBuilderView { record: RecordView { metadata: Metadata { level: .Info, target: \"\" }, module_path: .None, file: .None, line: .None } }",
+        "    let loan = RecordBuilder__a__level(mut rb, .Warn)",
+        "    assert loan.len() == 1",
+        "    let loan = RecordBuilder__a__target(mut rb, \"hité🦀\")",
+        "    assert loan.len() == 1",
+        "    let loan = RecordBuilder__a__module_path(mut rb, .Some(\"probe::path\"))",
+        "    assert loan.len() == 1",
+        "    let loan = RecordBuilder__a__file(mut rb, .Some(\"probe.rs\"))",
+        "    assert loan.len() == 1",
+        "    let loan = RecordBuilder__a__line(mut rb, .Some(42u32))",
+        "    assert loan.len() == 1",
+        "    let built = RecordBuilder__a__build(rb)",
+        "    assert match built.metadata.level { .Warn => true, _ => false }",
+        "    assert built.metadata.target == \"hité🦀\"",
+        "    assert match built.line { .Some(42u32) => true, _ => false }",
     ]
     for result, level, target in zip(results, LEVELS, TARGETS):
         call = f"enabled<Tape>(Tape {{ marker: 0 }}, {level}, {blood_string(target)})"
@@ -88,12 +119,18 @@ def main() -> int:
             text=True,
             capture_output=True,
         )
-        results = [line == "true" for line in run.stdout.splitlines()]
-        if len(results) != 5:
-            raise RuntimeError(f"expected 5 oracle results, got {len(results)}")
+        lines_out = run.stdout.splitlines()
+        if len(lines_out) != 6 or not lines_out[0].startswith("record|"):
+            raise RuntimeError(f"expected record plus 5 oracle results, got {len(lines_out)}")
+        record = lines_out[0].split("|")[1:]
+        if len(record) != 5:
+            raise RuntimeError(f"bad record oracle: {lines_out[0]}")
+        if record != ["WARN", "hité🦀", "probe::path", "probe.rs", "42"]:
+            raise RuntimeError(f"unexpected record oracle: {record}")
+        results = [line == "true" for line in lines_out[1:]]
         port_copy = work / "port"
         shutil.copytree(args.port, port_copy)
-        (port_copy / "behavior.blood").write_text(behavior(results))
+        (port_copy / "behavior.blood").write_text(behavior(results, record))
         check = subprocess.run(
             [blood, "check", "--json", "--all-errors", "--db", work / "check.db"],
             cwd=port_copy,
@@ -117,7 +154,7 @@ def main() -> int:
         if "executed=1 passed=1" not in test.stdout + test.stderr:
             print("expected executed=1 passed=1", file=sys.stderr)
             return 1
-    print("log enabled: Rust oracle and native Blood matched 5 level/target cases")
+    print("log enabled and RecordBuilder::build: Rust oracle and native Blood matched builder plus 5 level/target cases")
     return 0
 
 
