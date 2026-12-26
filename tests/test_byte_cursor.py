@@ -126,8 +126,9 @@ fn main() {
     println!("overlap {:?}", bytes);
     println!("read {}", unsafe { write_read_roundtrip(bytes.as_mut_ptr()) });
     println!("method {}", unsafe { method_roundtrip(bytes.as_mut_ptr()) });
-    unsafe { copy_disjoint(bytes.as_mut_ptr()) };
-    println!("disjoint {:?}", bytes);
+    let mut disjoint = [0u8; 8];
+    unsafe { copy_disjoint(disjoint.as_mut_ptr()) };
+    println!("disjoint {:?}", disjoint);
 }
 """)
         binary = self.root / "oracle"
@@ -142,6 +143,10 @@ fn main() {
         self.assertEqual(values["write-order"], "12")
         self.assertEqual(values["copy-order"], "123")
         self.assertEqual(values["overlap-order"], "123")
+        self.assertEqual(values["overlap"], "[66, 66, 67, 68, 0, 0, 0, 0]")
+        self.assertEqual(values["read"], "66")
+        self.assertEqual(values["method"], "67")
+        self.assertEqual(values["disjoint"], "[65, 66, 0, 0, 65, 66, 0, 0]")
 
         port, report = self.translate(source)
         items = {item["name"]: item for item in report["functions"]}
