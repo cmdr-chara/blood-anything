@@ -19,7 +19,7 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 10,206 checked bodies out of 29,796 (34.25%) across 49 libraries and one binary. The remaining 19,590 bodies have TODOs. The checked subset includes 952 of 1,560 bodies in `pz-core` (61.03%) and 472 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 10,284 checked bodies out of 29,796 (34.51%) across 49 libraries and one binary. The remaining 19,512 bodies have TODOs. The checked subset includes 991 of 1,560 bodies in `pz-core` (63.53%) and 475 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
 The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. For the current run, five native Blood tests compared 85 results against Rust. They exercised the boolean parser from `pz-animals` through `pz-world`, boolean reads and writes in `pz-core`, integer option reads, zoom and streamer mode updates, and 28 getters on two UI element states.
 
@@ -34,6 +34,8 @@ python3 -m unittest discover -s tests -p test_typed_workspace.py
 The differential test uses a small Cargo workspace with a renamed dependency, a generic identity function, mutation and error propagation. It compares Rust and Blood after updating a nested boxed field through an imported view. Hidden fields stay in Rust. Shared ownership, interior mutability and calls requiring trait witnesses still account for many TODOs in the public workspace.
 
 For a scalar getter such as `self.st().x` where `st` only calls `self.state.borrow()`, the host can supply an `Option<StateView>` snapshot. Use `Some` with the projected fields when `try_borrow()` succeeds and `None` when it fails. The generated getter traps on `None`. This support is limited to owners with no ordinary visible fields and a local, nongeneric partial state. Guard returns, mutating accessors and accessors with other effects stay blocked.
+
+For optional fields with a projected payload, the host supplies `Option<ChildView>`. A read through `as_ref().unwrap()` traps on `None`. For `Option<Rc<T>>` fields the view can expose presence alone as `Option<()>`. Supply `Some(())` when the handle exists. Reads of the handle and mutations of the field remain blocked.
 
 ### pz-joml
 
