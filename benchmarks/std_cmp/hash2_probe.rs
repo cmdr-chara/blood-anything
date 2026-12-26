@@ -48,3 +48,12 @@ pub fn equality_probe(seed: u64) -> u64 {
     total += a.len() as u64;
     total
 }
+
+#[derive(PartialEq, Eq, Hash)]
+struct Pair(u64, u64);
+
+pub fn struct_key(seed: u64) -> u64 {
+    let mut m: HashMap<Pair, u64> = HashMap::new();
+    m.insert(Pair(seed % 3, 1), 7);
+    *m.get(&Pair(seed % 3, 1)).unwrap_or(&0)
+}

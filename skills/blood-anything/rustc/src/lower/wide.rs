@@ -9,6 +9,9 @@ pub(super) enum Overflow {
 
 impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn direct_value(&mut self, expr: &'tcx Expr<'tcx>) -> Code {
+        if let Some(place) = self.temporary_loan_roots.get(&expr.hir_id) {
+            return Ok(place.clone());
+        }
         if wide_int(self.check.expr_ty(expr)) {
             self.wide_value(expr)
         } else {

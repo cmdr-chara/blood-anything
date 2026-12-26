@@ -386,6 +386,13 @@ fn callable<'tcx>(
     // FnMut and FnOnce may carry mutable or consumed state. Their
     // projected returns require the dedicated forwarding path below.
     let shared = kinds.contains(&ty::ClosureKind::Fn);
+    let mutable_receiver = kinds.contains(&ty::ClosureKind::FnMut)
+        && tcx.fn_sig(id).instantiate_identity().skip_normalization().skip_binder()
+            .inputs().first().is_some_and(|ty| matches!(ty.kind(),
+                ty::Ref(_, target, hir::Mutability::Mut)
+                    if matches!(target.kind(), ty::Param(p) if p.index == 0)))
+        && types.is_copy(output)
+        && inputs.iter().all(|ty| !ty.is_ref() && types.is_copy(*ty));
     let callable_type = |ty: ty::Ty<'tcx>| {
         // An associated projection uses the same synthetic type as the
         // witness that the signature scan declares for this function.
@@ -396,6 +403,7 @@ fn callable<'tcx>(
         if let ty::Alias(_, alias) = inner.kind()
             && let ty::AliasTyKind::Projection { def_id } = alias.kind
             && (shared
+                || mutable_receiver
                 || ty.is_ref()
                 || tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
                 || (tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
@@ -417,7 +425,7 @@ fn callable<'tcx>(
             callable_type(*ty).map(|ty| if *consume { format!("move {ty}") } else { ty })
         })
         .collect::<Result<Vec<_>, _>>();
-    let output = if shared { callable_type(output) } else { types.blood(output) };
+    let output = if shared || mutable_receiver { callable_type(output) } else { types.blood(output) };
     let (inputs, output) = match (inputs, output) {
         (Ok(inputs), Ok(output)) => (inputs.join(", "), output),
         (Err(error), _) | (_, Err(error)) => {

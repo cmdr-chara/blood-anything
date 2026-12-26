@@ -86,12 +86,27 @@ fn snapshot_field<'tcx>(
 impl<'tcx> Types<'tcx> {
     pub(super) fn rc_cell_read(&self, body: &'tcx hir::Body<'tcx>) -> Option<SnapshotRead<'tcx>> {
         let (binding, tail) = getter_tail(body)?;
-        let tail = snapshot_field(self.tcx, self.tcx.typeck_body(body.id()), tail)?;
+        let tcx = self.tcx;
+        let check = tcx.typeck_body(body.id());
+        // String::clone returns owned bytes. The field lowering clones the
+        // text from a checked snapshot, so no loan escapes the getter.
+        let (tail, cloned_text) = match tail.kind {
+            E::MethodCall(_, field, [], _) if matches!(field.kind, E::Field(..)) => {
+                let method = check.type_dependent_def_id(tail.hir_id)?;
+                let def = check.expr_ty(field).ty_adt_def()?;
+                if !tcx.is_lang_item(method, crate::LangItem::CloneFn)
+                    || !tcx.is_lang_item(def.did(), crate::LangItem::String)
+                    || check.expr_ty(tail) != check.expr_ty(field)
+                {
+                    return None;
+                }
+                (field, true)
+            }
+            _ => (snapshot_field(tcx, check, tail)?, false),
+        };
         let E::Field(guard, field) = tail.kind else {
             return None;
         };
-        let tcx = self.tcx;
-        let check = tcx.typeck_body(body.id());
         let (receiver, payload) = self.rc_borrow(body, binding, guard, "borrow")?;
         let state = payload.ty_adt_def()?;
         let env = ty::TypingEnv::post_analysis(tcx, binding.owner.def_id);
@@ -99,10 +114,11 @@ impl<'tcx> Types<'tcx> {
         if check.expr_ty_adjusted(guard) != payload
             || !state.is_struct()
             || state.has_dtor(tcx)
-            || !tcx.type_is_copy_modulo_regions(env, value)
+            || (!cloned_text
+                && (!tcx.type_is_copy_modulo_regions(env, value)
+                    || !check.expr_adjustments(tail).is_empty()))
             || value.walk().any(|arg| arg.as_region().is_some())
             || !self.view_field(value, env)
-            || !check.expr_adjustments(tail).is_empty()
         {
             return None;
         }

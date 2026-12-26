@@ -4965,6 +4965,17 @@ fn itertools_projection_snapshots() {
         );
     }
     println!("}}");
+    let mut state = 0u32;
+    let mut key = |value: u32| { state += value; state };
+    println!("test \"mutable key callback retains its accumulator\" {{");
+    println!("    let state: u32 = 0");
+    let key_callback = r#"{ (move value: u32) -> u32 => { state += value; state } }"#;
+    for value in [3, 0, 5, 1] {
+        let expected = KeyFunction::call_mut(&mut key, value);
+        println!("    assert F_call_mut<u32, u32>({key_callback}, {value}u32) == {expected}u32");
+    }
+    println!("    assert state == {state}u32");
+    println!("}}");
     for (case, size) in [1usize, 2, 4].into_iter().enumerate() {
         let mut index = ChunkIndex::new(size);
         println!("test \"chunk index projection {case}\" {{");
@@ -7166,6 +7177,39 @@ fn regex_replacer_ref_forwarding() {
     println!("    regex__bytes__ReplacerRef__a__R__replace_append<ReplacerProbe>(mut rep, caps, mut dst)");
     println!("    assert dst.len() == 3u64 && dst[0] == 97u8 && dst[1] == 120u8 && dst[2] == 121u8");
     println!("    assert rep.hits == 1u64");
+    println!("}}");
+
+    let mut bytes = vec![97u8];
+    let mut text = String::from("a");
+    let mut byte_calls = 0u8;
+    let mut text_calls = 0u8;
+    let mut replace_bytes = |_: &regex::bytes::Captures<'_>| {
+        byte_calls += 1;
+        vec![0, byte_calls, 255]
+    };
+    let mut replace_text = |_: &regex::Captures<'_>| {
+        text_calls += 1;
+        if text_calls == 2 { "" } else { "é" }
+    };
+    println!("test \"mutable replacers append temporary bytes and text exactly once\" {{");
+    println!("    let input = {{ let x: [u8] = \"a\"; x }}");
+    println!("    let b = Captures {{ haystack: input, caps: baReplacerCaps(), static_captures_len: .Some(1u64) }}");
+    println!("    let s = Captures_2 {{ haystack: \"a\", caps: baReplacerCaps(), static_captures_len: .Some(1u64) }}");
+    println!("    let bytes: Vec<u8> = [97u8]");
+    println!("    let text = \"a\"");
+    println!("    let nb: u8 = 0");
+    println!("    let ns: u8 = 0");
+    let rb_callback = r#"{ (c: Captures) -> ReplacementProbe => { nb += 1; ReplacementProbe { bytes: [0u8, nb, 255u8], text: "" } } }"#;
+    let rs_callback = r#"{ (c: Captures_2) -> ReplacementProbe => { ns += 1; ReplacementProbe { bytes: [], text: if ns == 2 { "" } else { "é" } } } }"#;
+    for step in 1..=3 {
+        regex::bytes::Replacer::replace_append(&mut replace_bytes, &bytes_caps, &mut bytes);
+        regex::Replacer::replace_append(&mut replace_text, &string_caps, &mut text);
+        println!("    F_replace_append<ReplacementProbe>({rb_callback}, b, mut bytes)");
+        println!("    F_replace_append_2<ReplacementProbe>({rs_callback}, s, mut text)");
+        println!("    let expected{step}: Vec<u8> = {bytes:?}");
+        println!("    assert bytes == expected{step} && text == {text:?}");
+    }
+    println!("    assert nb == {byte_calls} && ns == {text_calls}");
     println!("}}");
 }
 

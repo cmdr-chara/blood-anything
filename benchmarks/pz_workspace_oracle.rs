@@ -1380,6 +1380,113 @@ test "replace debug definitions in input order" {
     tests
 }
 
+fn perk_names() -> String {
+    use pz_characters::skills::PerkFactory;
+    let mut factory = PerkFactory::default();
+    let perk = factory.new_perk("Test").unwrap();
+    let alias = perk.clone();
+    let mut tests = String::from("namespace ba_pz_characters\ntest \"perk name snapshots after alias writes\" {\n");
+    for (i, name) in ["Test", "", "Pêche", "水"].into_iter().enumerate() {
+        alias.borrow_mut().name = name.into();
+        let state = perk.try_borrow().unwrap();
+        let expected = PerkFactory::perk_name(&perk);
+        writeln!(tests, "    let p{i}: Option<PerkView> = .Some(PerkView {{ id: {:?}, index: {}, custom: {}, translation: {:?}, name: {:?}, passiv: {}, xp: {:?}, parent: .None }})",
+            state.id(), state.index(), state.is_custom(), state.translation, state.name, state.passiv, state.xp).unwrap();
+        writeln!(tests, "    assert skills__PerkFactory_perk_name(p{i}) == {expected:?}").unwrap();
+    }
+    tests.push_str("}\n");
+    tests
+}
+
+fn spawn_buildings() -> String {
+    use pz_world::{defs::BuildingIdx, spawn_points::{SpawnPoint, SpawnPoints}};
+    let mut state = SpawnPoints::new();
+    let mut tests = String::from(r#"namespace ba_pz_world
+test "spawn building membership before and after clear" {
+    let state = SpawnPoints { points: [], spawn_buildings: Set.new(), spawn_building_ids: Set.new() }
+"#);
+    for index in [0, 7, 7, u32::MAX] {
+        state.spawn_buildings.insert(BuildingIdx(index));
+        writeln!(tests, "    state.spawn_buildings.insert(BuildingIdx {{ field0: {index}u32 }})").unwrap();
+    }
+    state.spawn_building_ids.insert(42);
+    tests.push_str("    state.spawn_building_ids.insert(42i64)\n");
+    for round in 0..3 {
+        if round == 1 {
+            state.clear();
+            tests.push_str("    spawn_points__SpawnPoints_clear(mut state)\n");
+        } else {
+            for _ in 0..2 {
+                state.add_point(SpawnPoint::new(-5, 8, 1));
+                tests.push_str("    spawn_points__SpawnPoints_add_point(mut state, SpawnPoint { x: -5, y: 8, z: 1 })\n");
+            }
+        }
+        writeln!(tests, "    assert state.points.len() == {}u64", state.points.len()).unwrap();
+        writeln!(tests, "    assert state.spawn_buildings.len() == {}u64", state.spawn_buildings.len()).unwrap();
+        writeln!(tests, "    assert spawn_points__SpawnPoints_is_spawn_building_id(state, 42) == {}", state.is_spawn_building_id(42)).unwrap();
+        for index in [0, 1, 7, u32::MAX] {
+            writeln!(tests, "    assert spawn_points__SpawnPoints_is_spawn_building(state, BuildingIdx {{ field0: {index}u32 }}) == {}", state.is_spawn_building(BuildingIdx(index))).unwrap();
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
+fn grid_buildings() -> String {
+    use pz_iso_render::{
+        cutaways::{BuildingDef, CutawayWorld, GridWorld, OcclusionData},
+        weather::SurfaceWorld,
+        world::{BuildingId, RenderSquare},
+    };
+    let mut grid = GridWorld::default();
+    let mut tests = String::from(r#"namespace ba_pz_iso_render
+test "grid lookup distinguishes missing and replaced buildings" {
+    let grid = GridWorld { squares: Map.new(), buildings: Map.new(), chunks: [], levels: Map.new(), blood: Map.new() }
+"#);
+    for (id, x) in [(7, -1), (u32::MAX, 3), (7, 9)] {
+        let b = BuildingDef { x, y: 1, x2: x + 4, y2: 5, entirely_empty_outside: x < 0 };
+        writeln!(tests, "    grid.buildings.insert(BuildingId {{ field0: {id}u32 }}, BuildingDef {{ x: {x}, y: 1, x2: {}, y2: 5, entirely_empty_outside: {} }})", b.x2, b.entirely_empty_outside).unwrap();
+        grid.buildings.insert(BuildingId(id), b);
+        for query in [0, 7, u32::MAX] {
+            let call = format!("cutaways__GridWorld_building(grid, BuildingId {{ field0: {query}u32 }})");
+            if let Some(found) = grid.building(BuildingId(query)) {
+                writeln!(tests, "    assert match {call} {{ .Some(v) => v.x == {} && v.x2 == {} && v.entirely_empty_outside == {}, .None => false }}", found.x, found.x2, found.entirely_empty_outside).unwrap();
+            } else {
+                writeln!(tests, "    assert {call} is .None").unwrap();
+            }
+        }
+    }
+    for (i, (x, y, id)) in [(0, 0, 7), (0, 1, 8), (1, 0, 9), (0, 0, 8)].into_iter().enumerate() {
+        let mut square = RenderSquare::new(x, y, 0);
+        square.cut.building = Some(BuildingId(id));
+        grid.insert(square);
+        writeln!(tests, "    let sq{i} = world__RenderSquare_new({x}, {y}, 0)").unwrap();
+        writeln!(tests, "    sq{i}.cut.building = .Some(BuildingId {{ field0: {id}u32 }})").unwrap();
+        writeln!(tests, "    cutaways__GridWorld_insert(mut grid, sq{i})").unwrap();
+        for (suffix, found) in [
+            ("", SurfaceWorld::square(&grid, x, y, 0)),
+            ("_2", CutawayWorld::square(&grid, x, y, 0)),
+        ] {
+            let expected = found.unwrap().cut.building.unwrap().0;
+            writeln!(tests, "    assert match cutaways__GridWorld_square{suffix}(grid, {x}, {y}, 0) {{ .Some(s) => s.cut.building is .Some(b) && b.field0 == {expected}u32, .None => false }}").unwrap();
+        }
+    }
+    tests.push_str("    let world: DynCutawayWorld = .AsGridWorld(grid)\n");
+    for (i, (x, y)) in [(0, 0), (1, 0), (-1, 0), (10, 10)].into_iter().enumerate() {
+        let result = OcclusionData::compute(&grid, x, y, 0);
+        writeln!(tests, "    let oc{i} = cutaways__OcclusionData_compute(world, {x}, {y}, 0)").unwrap();
+        writeln!(tests, "    assert oc{i}.left_orphan == {} && oc{i}.right_orphan == {}", result.left_orphan, result.right_orphan).unwrap();
+        for (field, buildings) in [("left", result.left), ("right", result.right), ("all", result.all)] {
+            writeln!(tests, "    assert oc{i}.{field}.len() == {}u64", buildings.len()).unwrap();
+            for (j, id) in buildings.iter().enumerate() {
+                writeln!(tests, "    assert oc{i}.{field}[{j}].field0 == {}u32", id.0).unwrap();
+            }
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn zone_outfits() -> String {
     use pz_characters::population::zombie_defs::{ZombiesZoneDefinition, ZzdOutfit, ZzdZone};
     let mut definition = ZombiesZoneDefinition::default();
@@ -3429,6 +3536,9 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;
     std::fs::write(output.join("debug_definitions_test.blood"), debug_definitions())?;
     std::fs::write(output.join("zone_outfits_test.blood"), zone_outfits())?;
+    std::fs::write(output.join("perk_names_test.blood"), perk_names())?;
+    std::fs::write(output.join("spawn_buildings_test.blood"), spawn_buildings())?;
+    std::fs::write(output.join("grid_buildings_test.blood"), grid_buildings())?;
     std::fs::write(output.join("erosion_names_test.blood"), erosion_names())?;
     std::fs::write(output.join("timestamps_test.blood"), log_timestamps())?;
     std::fs::write(output.join("accounts_test.blood"), account_timestamps())?;

@@ -2316,6 +2316,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && bound_args.is_none()
                     && !actual.is_ref()
                     && crate::types::loan_wrapper_inner(self.tcx, actual).is_none()
+                    && !self.temporary_loan_roots.contains_key(&arg.hir_id)
                     && self.temporary_match_subject(arg)
                 {
                     let local =
@@ -3013,6 +3014,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("match {mode}{receiver} {{ {} }}", cases.join(", ")))
     }
 
+    // Only built-in dereference of a mutable callback binding is a pure
+    // callee. Computed paths and user-defined Deref may have effects.
+    fn deref_callback(&self, fun: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
+        if let E::Unary(UnOp::Deref, inner) = fun.kind
+            && matches!(inner.kind, E::Path(_))
+            && let ty::Ref(_, target, hir::Mutability::Mut) = self.check.expr_ty(inner).kind()
+            && let ty::Param(param) = target.kind()
+            && self.program.functions[&self.key].callables.contains_key(&param.index)
+        {
+            return Some(inner);
+        }
+        None
+    }
+
     // A resolved FnDef identifies the target, but evaluating its expression
     // can still have effects. Rust runs those before evaluating any argument.
     pub(super) fn with_callee(
@@ -3025,7 +3040,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.extend(self.statement_lines(body)?);
             fun = body.expr.ok_or("missing callee")?;
         }
-        if !matches!(fun.kind, E::Path(_)) {
+        if !matches!(fun.kind, E::Path(_)) && self.deref_callback(fun).is_none() {
             // Function-pointer values are bound and called by fn_pointer_call,
             // which already evaluates the callee before the arguments.
             if matches!(self.check.expr_ty(fun).kind(), ty::FnPtr(..)) && lines.is_empty() {
@@ -3330,8 +3345,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(body);
             return Ok(block(&lines));
         }
+        let explicit_deref_path = self.deref_callback(fun);
         if let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
-            && matches!(fun.kind, E::Path(_))
+            && (matches!(fun.kind, E::Path(_)) || explicit_deref_path.is_some())
             && self.program.functions[&self.key]
                 .callables
                 .contains_key(&param.index)
@@ -3352,7 +3368,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                     })
                 })
                 .collect::<Result<Vec<_>, _>>()?;
-            return Ok(format!("{}({})", self.expr(fun)?, args.join(", ")));
+            let callee = explicit_deref_path.unwrap_or(fun);
+            return Ok(format!("{}({})", self.expr(callee)?, args.join(", ")));
         }
         if matches!(self.check.expr_ty(fun).kind(), ty::FnPtr(..)) {
             return self.fn_pointer_call(e, fun, args);
@@ -11117,7 +11134,41 @@ impl<'tcx> Lower<'_, 'tcx> {
             // str::as_bytes needs a slice context in Blood. Keep the type
             // before coercion so owned vectors and arrays retain their storage.
             let source_ty = self.check.expr_ty(source_expr).peel_refs();
-            let value = self.expr(source_expr)?;
+            // `temporary.as_ref()` borrows an owner that Rust keeps alive
+            // until the end of the extend statement. Materialize that owner in
+            // the same block, then reuse the materialized place while lowering
+            // the method. This preserves both evaluation order and the exact
+            // temporary lifetime without copying the input twice.
+            let as_ref_owner = match source_expr.kind {
+                E::MethodCall(_, owner, [], _)
+                    if matches!(source_ty.kind(), ty::Slice(_))
+                        && !owner.is_syntactic_place_expr()
+                        && self
+                            .check
+                            .type_dependent_def_id(source_expr.hir_id)
+                            .and_then(|method| tcx.trait_of_assoc(method))
+                            .is_some_and(|tr| tcx.is_diagnostic_item(sym::AsRef, tr)) =>
+                {
+                    Some(owner)
+                }
+                _ => None,
+            };
+            let value = if let Some(owner) = as_ref_owner {
+                let owner_ty = self.check.expr_ty(owner);
+                let temporary = self.unique_local(format!(
+                    "baExtendOwner{}",
+                    owner.hir_id.local_id.as_u32()
+                ));
+                let rendered = self.ty(owner_ty)?;
+                let owner_value = self.expr(owner)?;
+                lines.push(format!("let {temporary}: {rendered} = {owner_value}"));
+                self.temporary_loan_roots.insert(owner.hir_id, temporary);
+                let value = self.expr(source_expr);
+                self.temporary_loan_roots.remove(&owner.hir_id);
+                value?
+            } else {
+                self.expr(source_expr)?
+            };
             if matches!(source_ty.kind(), ty::Slice(_)) {
                 lines.push(format!("let {src}: {} = {value}", self.ty(source_ty)?));
             } else {

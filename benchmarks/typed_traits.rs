@@ -1686,6 +1686,7 @@ pub fn image() {
     println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.sample = f(p.sample) }}");
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.sample = f(p.sample, b.sample) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.sample = f(p.sample) }}");
+    println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.sample = f(p.sample) }}");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 1 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
     println!("    fn from_slice(bytes: [u8]) -> Self {{ assert bytes.len() == 1u64; TestPixel {{ sample: bytes[0] }} }}");

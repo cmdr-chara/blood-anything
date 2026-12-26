@@ -2315,6 +2315,7 @@ pub fn image() {
         println!("    fn apply(mut p: Self, f: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply<{subpixel}>(mut p, f) }}");
         println!("    fn apply2(mut p: Self, b: Self, f: ({subpixel}, {subpixel}) -> {subpixel}) {{ color__{name}_T__apply2<{subpixel}>(mut p, b, f) }}");
         println!("    fn apply_with_alpha(mut p: Self, f: ({subpixel}) -> {subpixel}, g: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, g) }}");
+        println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: ({subpixel}) -> {subpixel}, g: (move {subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, {{ (x: {subpixel}) -> {subpixel} => g(move x) }}) }}");
         println!("    fn CHANNEL_COUNT() -> u8 {{ {count}u8 }}");
         println!("    fn HAS_ALPHA() -> bool {{ {has_alpha} }}");
         println!("    fn from_slice(data: [{subpixel}]) -> Self {{ color__{name}_T__from_slice<{subpixel}>(data) }}");
@@ -2362,6 +2363,16 @@ pub fn image() {
         println!("    let a = map_with_alpha<u8, Rgba<u8>>(move p, {{ (v: u8) -> u8 => v + 1 }}, {{ (v: u8) -> u8 => v - 2 }})");
         println!("    assert a.field0 == {:?}", alpha.0);
         println!("    assert map2<u8, Rgba<u8>>(move p, a, {{ (x: u8, y: u8) -> u8 => x ^ y }}).field0 == {:?}", paired.0);
+        let mut pixel = p;
+        let mut calls = 0;
+        pixel.apply_without_alpha(|v| {
+            calls += 1;
+            v + calls
+        });
+        println!("    let pixel = Rgba<u8> {{ field0: {:?} }}", p.0);
+        println!("    let calls: u8 = 0");
+        println!("    apply_without_alpha<u8, Rgba<u8>>(mut pixel, {{ (v: u8) -> u8 => {{ calls += 1; v + calls }} }})");
+        println!("    assert pixel.field0 == {:?} && calls == {calls}", pixel.0);
         println!("}}");
     }
     println!("impl BaTrait_std_ops_Deref<[u8]> for [u8] {{ fn deref(data: Self) -> [u8] {{ data }} }}");
@@ -2523,6 +2534,7 @@ pub fn image() {
     println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
+    println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
     println!("    fn from_slice(data: [u8]) -> Self {{ assert false }}");
@@ -2535,6 +2547,7 @@ pub fn image() {
     println!("    fn apply(mut p: Self, f: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(p.field0[1]) }}");
+    println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(move p.field0[1]) }}");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ true }}");
     println!("    fn from_slice(data: [u8]) -> Self {{ assert false }}");
@@ -4888,6 +4901,10 @@ mod batch86_nq {
     include!("batch86_nq.rs");
 }
 
+impl hash_table_original::Hashable for u32 {
+    fn hash(&self) -> usize { *self as usize }
+}
+
 pub fn rust_private_order_bodies() {
     use self::{point_order_original as order, stable_matching_original as stable};
     use std::collections::{HashMap, VecDeque};
@@ -4928,6 +4945,24 @@ pub fn rust_private_order_bodies() {
     }
     println!("}}");
 
+    println!("impl BaTrait_data_structures_hash_table_Hashable for u32 {{ fn hash(k: Self) -> u64 {{ k.to_u64() }} }}");
+    println!("test \"hash table search keeps the first matching entry in a collision chain\" {{");
+    let mut table = hash_table_original::HashTable::new();
+    println!("    let table = data_structures__hash_table__HashTable_K__V__new<u32, i32>()");
+    for (k, v) in [(1u32, 3), (3001, 4), (1, 5), (6001, -2)] {
+        table.insert(k, v);
+        println!("    table.elements[1].push(({k}u32, {v}i32))");
+    }
+    println!("    table.count = {}u64", table.count);
+    for key in [1, 3001, 6001, 9001, 0] {
+        let call = format!("data_structures__hash_table__HashTable_K__V__search<u32, i32>(table, {key}u32)");
+        if let Some(value) = table.search(key) {
+            println!("    assert match {call} {{ .Some(v) => v == {value}, .None => false }}");
+        } else {
+            println!("    assert {call} is .None");
+        }
+    }
+    println!("}}");
     println!("test \"private dinic bfs\" {{");
     let graphs: [(usize, usize, usize, &[(usize, usize, i32)]); 4] = [
         (1, 6, 6, &[(1, 2, 16), (1, 4, 13), (2, 3, 12), (3, 4, 9), (3, 6, 20), (4, 2, 4), (4, 5, 14), (5, 3, 7), (5, 6, 4)]),

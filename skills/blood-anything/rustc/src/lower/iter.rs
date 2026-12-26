@@ -1003,6 +1003,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(combined)
     }
 
+    // Only the standard collection iteration methods have the direct vector
+    // order modeled here. A same-named local trait method remains user code.
+    fn standard_collection_iter_method(&self, id: DefId, op: &str) -> bool {
+        if id.is_local() {
+            return false;
+        }
+        if op == "into_iter" {
+            return self
+                .tcx
+                .is_lang_item(id, crate::LangItem::IntoIterIntoIter);
+        }
+        if !matches!(op, "iter" | "iter_mut") || self.tcx.trait_of_assoc(id).is_some() {
+            return false;
+        }
+        let Some(imp) = self.tcx.impl_of_assoc(id) else {
+            return false;
+        };
+        let owner = self.tcx.type_of(imp).skip_binder();
+        owner.is_slice()
+            || owner.ty_adt_def().is_some_and(|def| {
+                self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                    || self
+                        .tcx
+                        .is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                    || self
+                        .tcx
+                        .is_diagnostic_item(rustc_span::Symbol::intern("LinkedList"), def.did())
+            })
+    }
+
     fn order_local_source(&self, mut x: &'tcx Expr<'tcx>) -> Option<&'tcx Expr<'tcx>> {
         if let E::Path(ref path) = x.kind
             && let Res::Local(key) = self.check.qpath_res(path, x.hir_id)
@@ -1040,13 +1070,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let E::MethodCall(_, recv, [], _) = x.kind
             && let Some(id) = self.check.type_dependent_def_id(x.hir_id)
             && matches!(self.tcx.item_name(id).as_str(), "iter" | "into_iter")
+            && self.standard_collection_iter_method(id, self.tcx.item_name(id).as_str())
         {
             let ty = self.check.expr_ty(recv).peel_refs();
             let direct = (ty.is_array()
                 || ty.is_slice()
                 || ty
                     .ty_adt_def()
-                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+                    .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+                || matches!(ty.kind(), ty::Adt(def, params)
+                    if (self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                        || self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("LinkedList"), def.did()))
+                        && self.plain_copy_data(params.type_at(0))))
                 && !matches!(
                     self.check.expr_ty_adjusted(recv).kind(),
                     ty::Ref(_, _, hir::Mutability::Mut)
@@ -1686,12 +1721,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             if !id.is_local()
                 && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")
+                && self.standard_collection_iter_method(id, op.as_str())
                 && (ty.is_array()
                     || ty.is_slice()
                     || matches!(ty.kind(), ty::Adt(def, args) if def.is_box() && matches!(args.type_at(0).kind(), ty::Slice(_)))
                     || ty
                         .ty_adt_def()
-                        .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did())))
+                        .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+                    || matches!(ty.kind(), ty::Adt(def, params)
+                        if (self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("VecDeque"), def.did())
+                            || self.tcx.is_diagnostic_item(rustc_span::Symbol::intern("LinkedList"), def.did()))
+                            && self.plain_copy_data(params.type_at(0))))
             {
                 let mode = if matches!(
                     self.check.expr_ty_adjusted(recv).kind(),

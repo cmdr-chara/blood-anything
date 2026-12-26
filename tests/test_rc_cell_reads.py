@@ -26,6 +26,7 @@ type Sensor<T> = Rc<RefCell<Reading<T>>>;
 struct Switch(Sensor<u32>);
 
 fn read<T: Copy>(state: &Shared<T>) -> T { state.borrow().value }
+fn clone_value(s: &Shared<String>) -> String { s.borrow().value.clone() }
 fn first(pair: &Rc<RefCell<Pair>>) -> i32 { pair.borrow().x }
 impl Handle {
     fn get(&self) -> u32 { self.0.borrow().value }
@@ -88,9 +89,26 @@ fn main() {
         }
         println!("}}");
     }
+    let text = Rc::new(RefCell::new(State {
+        value: String::new(), ticket: Ticket(Rc::new(Cell::new(0)))
+    }));
+    let text_alias = text.clone();
+    for (i, value) in ["", "水é", "updated"].into_iter().enumerate() {
+        text_alias.borrow_mut().value = value.into();
+        let copy = clone_value(&text);
+        text_alias.borrow_mut().value.push('!');
+        assert_eq!(copy, value);
+        println!("test \"independent string {i}\" {{");
+        println!("    let s: Option<StateView<str>> = .Some(StateView<str> {{ value: {value:?} }})");
+        println!("    let copy = clone_value(s)");
+        println!("    assert copy == {copy:?} && clone_value(s) == {copy:?}\n}}");
+    }
     let writer = alias.0.borrow_mut();
     assert!(state.try_borrow().is_err());
     std::panic::set_hook(Box::new(|_| {}));
+    let text_writer = text_alias.borrow_mut();
+    assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| clone_value(&text))).is_err());
+    drop(text_writer);
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| read(&state))).is_err());
     assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| alias.get())).is_err());
     let sensor_writer = sensor.borrow_mut();
@@ -120,13 +138,16 @@ class RcCellReads(unittest.TestCase):
         path = self.root / "read.rs"
         path.write_text(source)
         subprocess.run([*CLI, path, self.port], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run(["blood", "check"], cwd=self.port, check=True)
+        subprocess.run(
+            ["blood", "check", "--json", "--all-errors", "--db", self.root / "check.db"],
+            cwd=self.port, check=True, stdout=subprocess.DEVNULL,
+        )
         report = json.loads((self.port / "translation.json").read_text())
         return {f["name"]: f["todo"] for f in report["functions"]}
 
     def test_shared_reads_and_borrow_conflict(self):
         todos = self.translate(SOURCE)
-        for name in ("read", "first", "Handle_get", "Switch_disabled", "remaining",
+        for name in ("read", "clone_value", "first", "Handle_get", "Switch_disabled", "remaining",
                      "negative", "saturate", "at_limit", "high_bit", "flipped", "zero"):
             self.assertIsNone(todos[name], name)
         oracle = self.root / "oracle.rs"
@@ -136,8 +157,13 @@ class RcCellReads(unittest.TestCase):
         tests = subprocess.check_output([binary], text=True)
         path = self.port / "read_test.blood"
         path.write_text(tests)
-        subprocess.run(["blood", "test"], cwd=self.port, check=True)
+        native = ["blood", "test", "--engine", "native", "--db"]
+        subprocess.run([*native, self.root / "reads.db"], cwd=self.port, check=True)
         path.write_text("""namespace baport
+test "clone conflict" {
+    let s: Option<StateView<str>> = .None
+    let ignored = clone_value(s)
+}
 test "direct conflict" {
     let s: Option<StateView<u32>> = .None
     let ignored = read<u32>(s)
@@ -155,10 +181,12 @@ test "right operand conflict" {
     let ignored = remaining<u32>(s)
 }
 """)
-        result = subprocess.run(["blood", "test"], cwd=self.port, capture_output=True, text=True)
+        result = subprocess.run(
+            [*native, self.root / "conflict.db"], cwd=self.port, capture_output=True, text=True
+        )
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("passed=0 failed=4", output, output)
+        self.assertIn("passed=0 failed=5", output, output)
         self.assertIn("assertion_failed", output, output)
 
     def test_reject_overflowing_snapshot_literals(self):
@@ -181,7 +209,12 @@ fn take(s: Shared<u32>) -> u32 { s.borrow().value }
 fn exclusive(s: &mut Shared<u32>) -> u32 { s.borrow().value }
 fn write(s: &Shared<u32>) -> u32 { s.borrow_mut().value }
 fn escape(s: &Shared<u32>) -> std::cell::Ref<'_, State<u32>> { s.borrow() }
-fn clone_value(s: &Shared<String>) -> String { s.borrow().value.clone() }
+struct Custom(String);
+impl Clone for Custom {
+    fn clone(&self) -> Self { panic!("observable") }
+}
+fn clone_custom(s: &Shared<Custom>) -> Custom { s.borrow().value.clone() }
+fn clone_generic<T: Clone>(s: &Shared<T>) -> T { s.borrow().value.clone() }
 fn reference(s: &Shared<&'static u32>) -> &'static u32 { s.borrow().value }
 fn duplicate(s: &Shared<u32>) -> u32 { s.borrow().value + s.borrow().value }
 fn alias(s: &Shared<u32>) -> u32 { let other = s.clone(); other.borrow().value }
@@ -227,7 +260,7 @@ mod shadow {
     pub fn custom(s: &Shared<u32>) -> i32 { s.borrow().x }
 }
 """)
-        for name in ("take", "exclusive", "write", "escape", "clone_value", "reference",
+        for name in ("take", "exclusive", "write", "escape", "clone_custom", "clone_generic", "reference",
                      "duplicate", "alias", "effect", "indirect", "left", "right",
                      "custom_deref", "custom_receiver", "custom_payload", "implicit", "overloaded",
                      "changed", "skipped", "before", "after", "twice", "ambiguous", "custom"):

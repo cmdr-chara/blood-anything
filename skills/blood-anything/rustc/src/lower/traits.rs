@@ -1573,12 +1573,27 @@ impl<'tcx> Lower<'_, 'tcx> {
             matches!(ty.kind(), ty::Param(param)
                 if self.program.functions[&self.key].callables.contains_key(&param.index))
         };
+        // A closure passed to a required FnMut operation has no state to
+        // transfer when captureless. Check the full trait bounds: all of its
+        // arguments and its result must be the same Copy projection of Self.
+        let stateless_callback = |ty: Ty<'tcx>| {
+            matches!(ty.kind(), ty::Closure(_, args) if args.as_closure().upvar_tys().is_empty())
+                && owner == tr
+                && parents == 1
+                && implementor == Some(tcx.types.self_param)
+                && !tcx.defaultness(method).has_value()
+                && matches!(sig.inputs().first().map(|ty| ty.kind()),
+                    Some(ty::Ref(_, t, hir::Mutability::Mut)) if *t == tcx.types.self_param)
+                && sig.output().is_unit()
+                && callback_bounds(
+                    tcx, method, owner,
+                    tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder().inputs(),
+                )
+        };
         if !forwarded
-            && site
-                .iter()
-                .skip(parents)
-                .filter_map(|arg| arg.as_type())
-                .any(|ty| !representable_method_arg(ty) && !callable_parameter(ty))
+            && site.iter().skip(parents).filter_map(|arg| arg.as_type()).any(|ty| {
+                !representable_method_arg(ty) && !callable_parameter(ty) && !stateless_callback(ty)
+            })
         {
             return Err("generic trait operation".into());
         }

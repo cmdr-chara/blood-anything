@@ -2762,15 +2762,102 @@ impl<'tcx> Types<'tcx> {
         self.vec_into_iter_item(ty).is_some()
     }
 
+    fn primitive_hash_data(&self, ty: Ty<'tcx>) -> bool {
+        match ty.kind() {
+            ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Str => true,
+            ty::Tuple(fields) => {
+                !fields.is_empty() && fields.iter().all(|field| self.primitive_hash_data(field))
+            }
+            ty::Adt(def, _) => {
+                self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                    || self.shared_text(ty)
+                    || self.derived_hash_key(ty)
+            }
+            _ => false,
+        }
+    }
+
+    // Local non-generic keys have one coherent implementation. Inspect that
+    // concrete impl rather than scanning every implementor in the crate graph.
+    // `#[automatically_derived]` can be written manually, so also require the
+    // expansion span of the builtin derive exported by the standard trait's crate.
+    fn automatic_impl(&self, ty: Ty<'tcx>, tr: DefId, derive: rustc_span::Symbol) -> bool {
+        let erased = self.tcx.erase_and_anonymize_regions(ty);
+        self.tcx.local_trait_impls(tr).iter().any(|local| {
+            let imp = local.to_def_id();
+            if !self.tcx.is_automatically_derived(imp) {
+                return false;
+            }
+            let implementation = self
+                .tcx
+                .impl_trait_ref(imp)
+                .instantiate_identity()
+                .skip_normalization();
+            if self.tcx.erase_and_anonymize_regions(implementation.self_ty()) != erased {
+                return false;
+            }
+            if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
+                && implementation.args.type_at(1).peel_refs() != ty.peel_refs()
+            {
+                return false;
+            }
+            let expansion = self.tcx.def_span(imp).ctxt().outer_expn_data();
+            matches!(
+                expansion.kind,
+                rustc_span::hygiene::ExpnKind::Macro(
+                    rustc_span::hygiene::MacroKind::Derive,
+                    name
+                ) if name == derive
+            ) && expansion.macro_def_id.is_some_and(|mac| mac.krate == tr.krate)
+        })
+    }
+
+    // A local struct of scalar fields can use Blood's structural Eq/Hash
+    // exactly when Rust's three implementations were all derived. Manual
+    // implementations remain user code with potentially different semantics.
+    pub fn derived_hash_key(&self, ty: Ty<'tcx>) -> bool {
+        let ty::Adt(def, args) = ty.kind() else {
+            return false;
+        };
+        if !def.did().is_local() || !def.is_struct() || !args.is_empty() || def.has_dtor(self.tcx) {
+            return false;
+        }
+        let Some(eq) = self.tcx.get_diagnostic_item(sym::Eq) else {
+            return false;
+        };
+        let Some(hash) = self.tcx.get_diagnostic_item(sym::Hash) else {
+            return false;
+        };
+        let Some(partial_eq) = self.tcx.lang_items().get(crate::LangItem::PartialEq) else {
+            return false;
+        };
+        if !self.automatic_impl(ty, eq, sym::Eq)
+            || !self.automatic_impl(ty, hash, sym::Hash)
+            || !self.automatic_impl(ty, partial_eq, sym::PartialEq)
+        {
+            return false;
+        }
+        def.all_fields().all(|field| {
+            let field_ty = self
+                .tcx
+                .type_of(field.did)
+                .instantiate_identity()
+                .skip_normalization();
+            self.primitive_hash_data(field_ty)
+        })
+    }
+
     // Blood hashes these types with the same equality as Rust. Nominal keys
-    // need Blood trait impls and may define their own equality in Rust.
+    // are admitted only for the derived structural case proved above.
     pub fn hash_key(&self, ty: Ty<'tcx>) -> bool {
         match ty.kind() {
             ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Str => true,
             ty::Ref(_, inner, hir::Mutability::Not) => self.hash_key(*inner),
             ty::Tuple(fields) => !fields.is_empty() && fields.iter().all(|f| self.hash_key(f)),
             ty::Adt(def, _) => {
-                self.tcx.is_lang_item(def.did(), crate::LangItem::String) || self.shared_text(ty)
+                self.tcx.is_lang_item(def.did(), crate::LangItem::String)
+                    || self.shared_text(ty)
+                    || self.derived_hash_key(ty)
             }
             _ => false,
         }
@@ -3174,7 +3261,19 @@ impl<'tcx> Types<'tcx> {
         });
         let declared = tcx.type_of(id).instantiate_identity().skip_normalization();
         let copy = self.is_copy(declared) && !text_snapshot && !self.contains_static_text(declared);
-        let derive = if copy { "@derive(Copy)\n" } else { "" };
+        let mut derives = Vec::new();
+        if copy {
+            derives.push("Copy");
+        }
+        if self.derived_hash_key(declared) {
+            derives.push("Eq");
+            derives.push("Hash");
+        }
+        let derive = if derives.is_empty() {
+            String::new()
+        } else {
+            format!("@derive({})\n", derives.join(", "))
+        };
         let mut variants = Vec::new();
         for variant in def.variants() {
             let mut fields = Vec::new();
@@ -3187,7 +3286,7 @@ impl<'tcx> Types<'tcx> {
                 // when the referent cannot. If that referent becomes an owned
                 // non-Copy snapshot here, the Copy contract is not
                 // representable in Blood.
-                if !derive.is_empty()
+                if copy
                     && let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
                     && !shared_slice(ty)
                     && self.snapshot_ref(ty)
@@ -3201,7 +3300,7 @@ impl<'tcx> Types<'tcx> {
                     .walk()
                     .any(|arg| arg.as_type().is_some_and(|t| t.is_ref()))
                     && !(shared_slice(ty)
-                        || (derive.is_empty() && def.is_struct() && shared_str(ty))
+                        || (!copy && def.is_struct() && shared_str(ty))
                         || (matches!(ty.kind(), ty::Ref(..)) && self.snapshot_ref(ty))
                         || self.snapshot_borrowed_data(ty))
                 {

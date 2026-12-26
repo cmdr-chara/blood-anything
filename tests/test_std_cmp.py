@@ -208,6 +208,7 @@ CASES = {
             "copied_probe",
             "cloned_probe",
             "equality_probe",
+            "struct_key",
         ],
         "hash indexing with trap, Option<&T>::copied/cloned identity, Map equality/clone",
     ),
@@ -575,7 +576,6 @@ test "veb insert out of range" {
         self.assertEqual(todos["custom_key"], "hash container key")
         self.assertTrue(todos["iterate_map"])
         self.assertTrue(todos["entry_api"])
-        self.assertTrue(todos["struct_key"])
         self.assertTrue(todos["copied_cell_like"])
         self.assertTrue(todos["index_noncloneable"])
         self.assertTrue(todos["map_equality_custom"])

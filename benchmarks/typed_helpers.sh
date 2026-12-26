@@ -363,7 +363,7 @@ sed -n '129,148p;165,197p' "$src/itertools/src/duplicates_impl.rs" >> "$probe/sr
   sed -n '15p;101,149p;171,211p' "$src/itertools/src/merge_join.rs"
   echo 'enum Either<L, R> { Left(L), Right(R) }'
 } >> "$probe/src/main.rs"
-sed -n '5,9p;22,52p' "$src/itertools/src/groupbylazy.rs" >> "$probe/src/main.rs"
+sed -n '5,52p' "$src/itertools/src/groupbylazy.rs" >> "$probe/src/main.rs"
 {
   echo 'mod cons_extract {'
   sed -n '10,14p' "$src/itertools/src/adaptors/map.rs"
@@ -664,11 +664,8 @@ cp benchmarks/typed_patterns.rs "$probe/src/"
   echo '#[derive(Clone, Copy, Debug)]'
   sed -n '/^enum AesMode {/,/^}/p; /^fn sub_bytes(/,/^}/p' "$aes" | sed 's/^enum/pub enum/; s/^fn/pub fn/'
   bfs="$src/Rust/src/graph/breadth_first_search.rs"
-  sed -n '/^pub struct Node(/p; /^pub struct Edge(/p; /^pub struct Graph {/,/^}/p; /^impl From<u32> for Node {/,/^}/p' "$bfs" |
+  sed '/^#\[cfg(test)\]/,$d' "$bfs" |
     sed 's/Node(u32)/Node(pub u32)/; s/Edge(u32, u32)/Edge(pub u32, pub u32)/; s/^    nodes:/    pub nodes:/; s/^    edges:/    pub edges:/'
-  echo 'impl Node {'
-  sed -n '/^    pub fn neighbors(/,/^    }/p' "$bfs"
-  echo '}'
 } > "$probe/src/pattern_helpers.rs"
 
 # Private matrix, window and clustering originals.
