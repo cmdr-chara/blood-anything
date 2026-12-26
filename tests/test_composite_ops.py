@@ -168,6 +168,16 @@ pub fn handle(a: Option<Handle>, b: Option<Handle>) -> bool { a == b }
 pub struct Zone(pub i32);
 pub fn zones(a: &[Zone], b: &[Zone]) -> bool { a != b }
 pub fn arrays(x: i32) -> u32 { ([Zone(0),Zone(x)] == [Zone(0),Zone(1)]) as u32 }
+#[derive(Clone, Copy, PartialEq)]
+pub enum Kind { Water, Milk }
+#[derive(PartialEq)]
+pub struct Filter { pub values: Vec<Kind>, pub enabled: bool }
+pub fn filters(x: i32) -> u32 {
+    let k = if x < 0 { Kind::Milk } else { Kind::Water };
+    let a = Some(Filter { values: vec![Kind::Water, k], enabled: true });
+    let b = Some(Filter { values: vec![Kind::Water, Kind::Milk], enabled: x != -1 });
+    (a == b) as u32 + 2 * (a != b) as u32
+}
 """
 
 OPTION_IDS = """
@@ -201,6 +211,14 @@ pub fn custom_array(a: Keys, b: Keys) -> bool { a == b }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Wrapper { Value(Key), Blank }
 pub fn custom_option(a: Option<Wrapper>, b: Option<Wrapper>) -> bool { a == b }
+#[derive(Clone, Copy)]
+pub enum CustomKind { Water, Milk }
+impl PartialEq for CustomKind {
+    fn eq(&self, _other: &Self) -> bool { true }
+}
+#[derive(PartialEq)]
+pub struct Filter { values: Vec<CustomKind> }
+pub fn custom_filter(a: Option<Filter>, b: Option<Filter>) -> bool { a == b }
 impl std::ops::Add<Key> for u32 {
     type Output = u32;
     fn add(self, _key: Key) -> u32 { self ^ std::process::id() }
@@ -309,7 +327,7 @@ test "primitive receiver with a local RHS" {
 """)
 
     def test_sequences(self):
-        self.verify(SEQUENCES, ["values", "arrays"], """
+        self.verify(SEQUENCES, ["values", "arrays", "filters"], """
 test "compare structural elements without moving either sequence" {
     assert fluids([], [])
     assert values(-0.0) == 7
@@ -322,6 +340,9 @@ test "compare structural elements without moving either sequence" {
     assert zones([one, two], [two, one])
     assert arrays(1) == 1
     assert arrays(-1) == 0
+    assert filters(-2) == 1
+    assert filters(-1) == 2
+    assert filters(0) == 2
     assert handle(Option<Handle>.Some(Handle { name: "a", index: 1 }),
                   Option<Handle>.Some(Handle { name: "a", index: 1 }))
     assert !handle(Option<Handle>.Some(Handle { name: "a", index: 1 }),
@@ -349,6 +370,6 @@ test "Option dispatches eq in the Some arm" {
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertIn("<Keys as std::cmp::PartialEq>::eq", todos["custom_array"])
         self.assertTrue(todos["unsupported"])
-        for name in ("nested", "unknown", "custom_option"):
+        for name in ("nested", "unknown", "custom_option", "custom_filter"):
             with self.subTest(name=name):
                 self.assertIn("overloaded binary operation", todos[name])

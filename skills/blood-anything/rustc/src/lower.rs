@@ -4217,6 +4217,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let ty::Adt(def, args) = ty.kind() else {
             return Err("constant pattern type".into());
         };
+        // A fieldless enum terminates the descent even inside a Vec field.
+        // Its own structural marker is checked by the element comparison.
+        if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+            && let Some(elem) = args.type_at(0).ty_adt_def()
+            && elem.is_enum()
+            && elem.all_fields().next().is_none()
+        {
+            let (_, test) = self.structural_comparison(left, ty, right)?;
+            return Ok(vec![format!("({test})")]);
+        }
         // Option has a library PartialEq implementation. For user types the
         // shallow structural marker certifies derive only at this level.
         let option = self.tcx.is_lang_item(def.did(), crate::LangItem::Option);
