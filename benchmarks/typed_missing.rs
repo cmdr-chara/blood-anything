@@ -2919,26 +2919,40 @@ pub fn log() {
     struct TargetLogger;
     impl Log for TargetLogger {
         fn enabled(&self, metadata: &Metadata) -> bool { metadata.target() == "core" }
-        fn log(&self, _record: &log::Record) {}
+        fn log(&self, record: &log::Record) {
+            assert_eq!(record.target(), "café");
+            assert_eq!(record.module_path(), Some("水"));
+        }
         fn flush(&self) {}
     }
     #[derive(Clone, Copy)]
     struct ErrorLogger;
     impl Log for ErrorLogger {
         fn enabled(&self, metadata: &Metadata) -> bool { metadata.level() == Level::Error }
-        fn log(&self, _record: &log::Record) {}
+        fn log(&self, record: &log::Record) {
+            assert_eq!(record.level(), Level::Error);
+            assert_eq!(record.line(), Some(433));
+        }
         fn flush(&self) {}
     }
     println!("@derive(Copy)");
     println!("pub struct TargetLogger {{  }}");
     println!("impl BaTrait_Log for TargetLogger {{");
     println!("    fn enabled(arg0: Self, arg1: Metadata) -> bool {{ arg1.target == \"core\" }}");
+    println!("    fn log(arg0: Self, record: RecordView) -> () {{");
+    println!("        assert Record__a__target(record) == \"café\"");
+    println!("        assert Record__a__module_path(record) == Option<str>.Some(\"水\")");
+    println!("    }}");
     println!("    fn flush(arg0: Self) -> () {{ () }}");
     println!("}}");
     println!("@derive(Copy)");
     println!("pub struct ErrorLogger {{  }}");
     println!("impl BaTrait_Log for ErrorLogger {{");
     println!("    fn enabled(arg0: Self, arg1: Metadata) -> bool {{ match arg1.level {{ .Error => true, _ => false }} }}");
+    println!("    fn log(arg0: Self, record: RecordView) -> () {{");
+    println!("        assert match Record__a__level(record) {{ .Error => true, _ => false }}");
+    println!("        assert Record__a__line(record) == Option<u32>.Some(433u32)");
+    println!("    }}");
     println!("    fn flush(arg0: Self) -> () {{ () }}");
     println!("}}");
     println!("test \"missing log reference forwarding\" {{");
@@ -2964,6 +2978,27 @@ pub fn log() {
     }
     println!("    _T_flush<TargetLogger>(TargetLogger {{  }})");
     println!("    _T_flush<ErrorLogger>(ErrorLogger {{  }})");
+    println!("}}");
+
+    let mut builder = log::Record::builder();
+    let first = builder.level(Level::Info).target("café").module_path(Some("水")).build();
+    let second = builder.level(Level::Error).target("core").line(Some(433)).build();
+    <&TargetLogger as Log>::log(&&TargetLogger, &first);
+    <&ErrorLogger as Log>::log(&&ErrorLogger, &second);
+    println!("test \"reference log dispatch preserves earlier record snapshots\" {{");
+    println!("    let b = Record__a__builder()");
+    println!("    let info = RecordBuilder__a__level(mut b, Level.Info)");
+    println!("    let name = RecordBuilder__a__target(mut b, \"café\")");
+    println!("    let path = RecordBuilder__a__module_path(mut b, Option<str>.Some(\"水\"))");
+    println!("    let first = RecordBuilder__a__build(b)");
+    println!("    let error = RecordBuilder__a__level(mut b, Level.Error)");
+    println!("    let core_target = RecordBuilder__a__target(mut b, \"core\")");
+    println!("    let line = RecordBuilder__a__line(mut b, Option<u32>.Some(433u32))");
+    println!("    let second = RecordBuilder__a__build(b)");
+    println!("    _T_log<TargetLogger>(TargetLogger {{}}, first)");
+    println!("    _T_log<ErrorLogger>(ErrorLogger {{}}, second)");
+    println!("    assert Record__a__target(first) == {:?}", first.target());
+    println!("    assert Record__a__target(second) == {:?}", second.target());
     println!("}}");
 }
 
