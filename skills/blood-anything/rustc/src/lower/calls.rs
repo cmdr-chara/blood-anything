@@ -2311,7 +2311,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if let [iter] = args
             && matches!(fun.kind, E::Path(_))
-            && tcx.item_name(id).as_str() == "collect"
+            && matches!(tcx.item_name(id).as_str(), "collect" | "count")
             && let Some(value) = self.split_terminal(e, id, iter, &[])?
         {
             return Ok(value);
