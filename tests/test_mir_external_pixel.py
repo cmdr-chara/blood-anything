@@ -268,6 +268,49 @@ class MirExternalPixel(unittest.TestCase):
                 self.assertNotEqual(trapped.returncode, 0, name)
                 self.assertIn("blood trap:", trapped.stdout + trapped.stderr, name)
 
+
+    def test_mir_ord_method_keeps_direct_generic_witness(self):
+        source = r"""
+use std::cmp::min;
+pub fn min3<T: Ord>(a: T, b: T, c: T) -> T {
+    min(a, min(b, c))
+}
+"""
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            input_rs = root / "min3.rs"
+            input_rs.write_text(source)
+            port = root / "port"
+            subprocess.run(
+                ["python3", "skills/blood-anything/scripts/ba.py", "translate",
+                 str(input_rs), str(port), "--rustc"],
+                cwd=ROOT, check=True, capture_output=True, timeout=600,
+            )
+            report = json.loads((port / "translation.json").read_text())
+            functions = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(functions["min3"]["todo"])
+            blood = (port / "port.blood").read_text()
+            self.assertIn("BaTrait_std_cmp_Ord", blood)
+            witnesses = r"""
+impl BaTrait_std_cmp_Ord for u8 {
+    fn min(arg0: u8, arg1: u8) -> u8 { if arg0 <= arg1 { arg0 } else { arg1 } }
+}
+test "mir ord direct generic literals" {
+    assert min3<u8>(3u8, 5u8, 4u8) == 3u8
+    assert min3<u8>(9u8, 2u8, 7u8) == 2u8
+    assert min3<u8>(8u8, 6u8, 1u8) == 1u8
+}
+"""
+            (port / "port.blood").write_text(blood + witnesses)
+            env = os.environ.copy()
+            env["BLOOD_NO_VERDICT_CACHE"] = "1"
+            result = subprocess.run(
+                ["blood", "test", "--engine", "native", "--db", str(root / "blood-db")],
+                cwd=port, env=env, capture_output=True, text=True, timeout=600,
+            )
+            output = result.stdout + result.stderr
+            self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output, output[-2500:])
+
     def test_divergence_scan_keeps_effects_and_loops(self):
         with tempfile.TemporaryDirectory() as root:
             root = Path(root)

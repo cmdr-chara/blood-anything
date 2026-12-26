@@ -3160,7 +3160,6 @@ impl<'tcx> Function<'tcx> {
             // Debug carries no operation in this encoding; keeping it as an
             // empty synthetic trait only forces meaningless impl boilerplate.
             if marker_or_auto_trait(tcx, owner)
-                || tcx.is_diagnostic_item(rustc_span::sym::Ord, owner)
                 || tcx.is_diagnostic_item(rustc_span::sym::Debug, owner)
             {
                 continue;
@@ -3214,7 +3213,6 @@ impl<'tcx> Function<'tcx> {
                     && Some(owner) != implemented_trait
                     && !self.traits.contains(&(owner, param.index))
                     && !marker_or_auto_trait(tcx, owner)
-                    && !tcx.is_diagnostic_item(rustc_span::sym::Ord, owner)
                     && !tcx.is_diagnostic_item(rustc_span::sym::Debug, owner)
                     && tcx.fn_trait_kind_from_def_id(owner).is_none()
                     && self.implied_trait(types, id, owner, param)

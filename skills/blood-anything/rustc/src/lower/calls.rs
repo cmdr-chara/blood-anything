@@ -7783,22 +7783,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         // already type-checked, so the impl's where-clauses necessarily hold.
         let shape_matches = |generic: rustc_middle::ty::Ty<'tcx>,
                              concrete: rustc_middle::ty::Ty<'tcx>| {
-            match (generic.kind(), concrete.kind()) {
-                (rustc_middle::ty::Adt(gdef, gargs), rustc_middle::ty::Adt(cdef, cargs)) => {
-                    gdef.did() == cdef.did()
-                        && gargs.len() == cargs.len()
-                        && gargs.iter().zip(cargs.iter()).all(|(g, c)| {
-                            match (g.as_type(), c.as_type()) {
-                                (Some(g), Some(c)) => {
-                                    matches!(g.kind(), rustc_middle::ty::Param(_))
-                                        || !g.has_non_region_param() && g == c
-                                }
-                                _ => true,
-                            }
-                        })
-                }
-                _ => !generic.has_non_region_param() && generic == concrete,
-            }
+            let mut map = HashMap::new();
+            Self::match_impl_type(generic, concrete, &mut map)
         };
         let candidates: Vec<_> = self
             .tcx
