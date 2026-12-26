@@ -5936,6 +5936,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 Ok(name)
             }
+            PatKind::Tuple([], rest) if rest.as_opt_usize().is_none() => Ok("()".into()),
             PatKind::Tuple([field], rest) if rest.as_opt_usize().is_none() => {
                 Ok(format!("BaTuple1 {{ field0: {} }}", self.pattern(field)?))
             }
@@ -9212,6 +9213,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::If(cond, yes, no)
                 if let E::Let(local) = cond.kind
+                    && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() =>
+            {
+                let subject = self.capture_result(local.init)?;
+                let pattern = self.arm_pattern(local.pat)?;
+                let implicit = self.take_pattern_guards();
+                let pattern = if implicit.is_empty() {
+                    pattern
+                } else {
+                    format!("{pattern} if ({})", implicit.join(" && "))
+                };
+                let yes = self.expr(yes)?;
+                let no = no
+                    .map(|e| self.expr(e))
+                    .transpose()?
+                    .unwrap_or_else(|| "()".into());
+                Ok(format!(
+                    "match {subject} {{ {pattern} => {yes}, _ => {no} }}"
+                ))
+            }
+            E::If(cond, yes, no)
+                if let E::Let(local) = cond.kind
                     && self.is_slice_pattern(local.pat) =>
             {
                 if result_parts(self.tcx, self.check.expr_ty(local.init)).is_some() {
@@ -9323,6 +9345,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 // guard or a bare binding, so the loop desugars to the match
                 // form, where arm guards exist. The subject still evaluates
                 // once per iteration, before the pattern test.
+                if let E::Let(local) = cond.kind
+                    && result_parts(self.tcx, self.check.expr_ty(local.init)).is_some()
+                {
+                    let subject = self.capture_result(local.init)?;
+                    let pattern = self.arm_pattern(local.pat)?;
+                    let implicit = self.take_pattern_guards();
+                    let pattern = if implicit.is_empty() {
+                        pattern
+                    } else {
+                        format!("{pattern} if ({})", implicit.join(" && "))
+                    };
+                    let body = self.loop_body(e.hir_id, label.is_some(), body)?;
+                    return Ok(format!(
+                        "while true {{ match {subject} {{ {pattern} => {body}, _ => break }} }}"
+                    ));
+                }
                 if let E::Let(local) = cond.kind
                     && (matches!(local.pat.kind, PatKind::Binding(_, _, _, Some(_)))
                         || matches!(local.pat.kind, PatKind::Range(..))
