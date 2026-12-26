@@ -2189,6 +2189,41 @@ fn check_row(name: &str, args: &str, expected: &[i32], pivot: Option<usize>) {
 }
 
 
+fn trial_division_wide() {
+    let cases = [
+        0i128,
+        1,
+        9,
+        -9,
+        10,
+        11,
+        33,
+        2003,
+        100001,
+        (1i128 << 100) * 81 * 35,
+        -((1i128 << 100) * 81 * 35),
+        (1i128 << 96) * 17,
+    ];
+    println!("test \"trial division wide inputs\" {{");
+    for (case_index, case) in cases.iter().enumerate() {
+        let factors = the_algorithms_rust::math::trial_division(*case);
+        println!(
+            "    let r{case_index} = trial_division({})",
+            words(*case as u128)
+        );
+        println!("    assert r{case_index}.len() == {}", factors.len());
+        for (index, factor) in factors.iter().enumerate() {
+            let bits = *factor as u128;
+            println!(
+                "    assert r{case_index}[{index}].0 == {}u64 && r{case_index}[{index}].1 == {}u64",
+                bits as u64,
+                bits >> 64
+            );
+        }
+    }
+    println!("}}");
+}
+
 fn signed_wide_recovered() {
     println!("test \"recovered signed wide bodies\" {{");
     // 1 is the smallest accepted input and 8 is the largest Sylvester
@@ -2546,6 +2581,7 @@ fn algorithms() {
     sudoku::compare();
     wide_fibonacci();
     signed_wide_recovered();
+    trial_division_wide();
     let words = [
         "", "a", "aa", "kitten", "sitting", "café", "東京", "e\u{301}",
     ];
