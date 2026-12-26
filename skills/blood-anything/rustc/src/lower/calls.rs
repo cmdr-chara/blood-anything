@@ -4265,7 +4265,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         self.tcx.item_name(id).as_str() == "unwrap" && self.is_option_method(id)
     }
 
-    fn is_option_method(&self, id: DefId) -> bool {
+    pub(super) fn is_option_method(&self, id: DefId) -> bool {
         let tcx = self.tcx;
         tcx.crate_name(id.krate).as_str() == "core"
             && tcx.trait_of_assoc(id).is_none()
