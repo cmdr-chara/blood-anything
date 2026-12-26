@@ -107,6 +107,62 @@ pub fn errors(xs: &[u32]) -> usize { xs.iter().map(fail).count() }
         for name in ["cells", "write", "escape", "errors"]:
             self.assertEqual(items[name]["todo"], "unsupported function callback", name)
 
+    def test_sibling_function_items(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            manifest = root / "Cargo.toml"
+            manifest.write_text('[workspace]\nmembers = ["text", "app"]\nresolver = "2"\n')
+            for name, dep in [("text", ""), ("app", 'util = { path = "../text", package = "text" }')]:
+                package = root / name
+                (package / "src").mkdir(parents=True)
+                (package / "Cargo.toml").write_text(
+                    f'[package]\nname = "{name}"\nversion = "0.1.0"\nedition = "2021"\n'
+                    f'[dependencies]\n{dep}\n'
+                )
+            (root / "text/src/lib.rs").write_text(r"""
+pub fn trim(s: &str) -> &str { s.trim_matches(|c: char| c <= ' ') }
+pub fn is_space(c: char) -> bool { c == ' ' || c == '\t' }
+pub fn bad(s: &str) -> bool { std::env::var(s).is_ok() }
+pub fn bump(n: &mut u32) { *n += 1; }
+""")
+            (root / "app/src/lib.rs").write_text(r"""
+pub use util::trim as strip;
+pub fn run(n: u32) -> u32 {
+    let mut calls = 0;
+    let s = if n == 0 { "a ; \t;猫" } else { "\u{1c}b; \u{a0};" };
+    let xs: Vec<&str> = { calls += 1; s }.split(';').map(strip).collect();
+    let mut out = calls + 2 * s.chars().take(n as usize).any(util::is_space) as u32;
+    for x in xs { out = out * 13 + x.len() as u32; }
+    out
+}
+pub fn unavailable(s: &str) -> bool { s.split(';').any(util::bad) }
+pub fn mutable(xs: &mut [u32]) { xs.iter_mut().for_each(util::bump); }
+""")
+            (root / "app/src/main.rs").write_text(r'''
+fn main() {
+    println!("namespace baport\ntest \"named imports\" {{");
+    for n in 0..10 {
+        println!("    assert ba_app.run({n}) == {}", app::run(n));
+    }
+    println!("}}");
+}
+''')
+            oracle = subprocess.check_output(
+                ["cargo", f"+{TOOLCHAIN}", "run", "--quiet", "-p", "app"], cwd=root, text=True
+            )
+            port = root / "out"
+            result = subprocess.run([*CLI, "--workspace", manifest, port], capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            report = json.loads((port / "translation.json").read_text())
+            items = {f["name"]: f for f in report["functions"]}
+            self.assertIsNone(items["ba_app.run"]["todo"])
+            self.assertIn("ba_text.trim", items["ba_app.run"]["calls"])
+            self.assertIn("ba_text.is_space", items["ba_app.run"]["calls"])
+            for name in ["ba_app.mutable", "ba_app.unavailable"]:
+                self.assertTrue(items[name]["todo"], name)
+            (port / "linked_test.blood").write_text(oracle)
+            subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_reject_dynamic_or_effectful_items(self):
         report = self.translate(r"""
 pub fn dynamic(s: &str, f: fn(char) -> bool) -> bool { s.chars().all(f) }

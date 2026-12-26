@@ -109,7 +109,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if !matches!(expr.kind, E::Path(_)) {
             return Err("iterator callback is not a closure".into());
         }
-        if id.is_local() {
+        if id.is_local() || self.program.types.imported_functions.contains(&id) {
             return self.callback(id, args.skip_binder(), names, true);
         }
         let tcx = self.tcx;
@@ -324,7 +324,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let sig = normalized_signature(self.tcx, key)?;
         // An iterator's item is available for the call, but a borrow of it
         // must not escape the iteration. Exclude interior mutation as well.
-        let shared = allow_shared && !self.program.types.borrowed(sig.output());
+        // Workspace exports have already passed the portability checks.
+        // A shared str from such a function is returned as owned Blood text.
+        let exported_text = self.program.types.imported_functions.contains(&id)
+            && crate::types::shared_str(sig.output());
+        let shared = allow_shared && (!self.program.types.borrowed(sig.output()) || exported_text);
         if self.tcx.trait_of_assoc(id).is_some()
             || args.iter().any(|arg| arg.as_region().is_none())
             || sig.inputs().len() != names.len()
@@ -2880,15 +2884,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                     let refers = element
                         .walk()
                         .any(|arg| arg.as_type().is_some_and(|ty| ty.is_ref()));
-                    let fresh = matches!(recv.kind, E::MethodCall(_, _, [f], _)
-                        if self.iterator_method(recv, "map")
-                        && (matches!(f.kind, E::Closure(_))
-                            || matches!(self.check.expr_ty(f).kind(), ty::FnDef(id, _) if id.is_local())));
+                    let mapper = match recv.kind {
+                        E::MethodCall(_, _, [f], _) if self.iterator_method(recv, "map") => Some(f),
+                        _ => None,
+                    };
+                    let named = mapper.is_some_and(|f| {
+                        matches!(*self.check.expr_ty(f).kind(), ty::FnDef(id, _)
+                            if id.is_local() || self.program.types.imported_functions.contains(&id))
+                    });
+                    let fresh = named || mapper.is_some_and(|f| matches!(f.kind, E::Closure(_)));
                     // Both baTrim and the copy conversions yield owned Blood
                     // strings, including when Rust returns a shared str.
-                    let mapped_text = matches!(recv.kind, E::MethodCall(_, _, [f], _)
-                        if self.iterator_method(recv, "map")
-                        && matches!(self.text_callback(f), Some(TextCallback::Trim | TextCallback::Copy)));
+                    let mapped_text = (named && crate::types::shared_str(element))
+                        || matches!(mapper.and_then(|f| self.text_callback(f)),
+                            Some(TextCallback::Trim | TextCallback::Copy));
                     if scalar {
                         ("[]".into(), format!("{acc}.push({item})"))
                     } else if mapped_text {
