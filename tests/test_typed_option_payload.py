@@ -354,3 +354,55 @@ pub fn baseline(n: u32) -> u32 { n }
         self.assertEqual(report["blocked"], 2)
         for name in ["escape", "store"]:
             self.assertIsNotNone(items[name]["todo"], name)
+
+    def test_recursive_phantom_id(self):
+        source = self.root / "marker.rs"
+        source.write_text("""
+use std::marker::PhantomData;
+struct Id<T> { raw: u32, marker: PhantomData<fn() -> T> }
+impl<T> Copy for Id<T> {}
+impl<T> Clone for Id<T> { fn clone(&self) -> Self { *self } }
+struct Node { next: Option<Id<Node>> }
+fn last(nodes: &[Id<Node>]) -> u32 {
+    let id = *nodes.last().unwrap();
+    id.raw
+}
+pub fn run(n: u32) -> u32 {
+    let item: Id<Node> = Id { raw: n & 31, marker: PhantomData };
+    let o = Some(&item);
+    let x = o.expect("exists");
+    x.raw + o.unwrap().raw + last(&[item]) + item.raw
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["run"])
+        self.assertEqual(report["verified_samples"], 32)
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "recursive marker reused after extraction" {
+    let id: Id<BaMarker_Node> = Id<BaMarker_Node> { raw: 81234, marker: () }
+    assert last([id]) == 81234
+    assert Id_T__clone(id).raw == id.raw
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_phantom_marker_does_not_hide_fields_or_drop(self):
+        source = self.root / "marker_reject.rs"
+        source.write_text("""
+use std::{cell::Cell, marker::PhantomData, rc::Rc, sync::Arc};
+struct Node { next: Option<Box<Node>> }
+struct State<T> { raw: Cell<u32>, marker: PhantomData<T> }
+struct Guard<T> { raw: u32, marker: PhantomData<T> }
+impl<T> Drop for Guard<T> { fn drop(&mut self) { println!("dropped"); } }
+fn cell(o: Option<&State<Node>>) -> u32 { o.unwrap().raw.get() }
+fn guard(o: Option<&Guard<Node>>) -> u32 { o.unwrap().raw }
+fn shared(o: Option<Rc<u32>>) -> Rc<u32> { o.unwrap() }
+fn atomic(o: Option<Arc<u32>>) -> Arc<u32> { o.unwrap() }
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        for name in ["cell", "guard", "shared", "atomic"]:
+            self.assertIsNotNone(items[name]["todo"], name)
