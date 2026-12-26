@@ -50,6 +50,15 @@ fn ptr_copy_name(tcx: TyCtxt<'_>, id: DefId) -> Option<&'static str> {
     }
 }
 
+fn ptr_read_write_name(tcx: TyCtxt<'_>, id: DefId) -> Option<&'static str> {
+    let path = tcx.def_path_str(id);
+    match path.as_str() {
+        "core::ptr::read" | "std::ptr::read" => Some("read"),
+        "core::ptr::write" | "std::ptr::write" => Some("write"),
+        _ => None,
+    }
+}
+
 pub(super) enum ByteSource {
     Destination { cursor: String },
     Constant { source: String, cursor: String },
@@ -188,13 +197,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(None)
     }
 
-    fn cursor_lines(
-        &self,
-        prefix: &str,
-        cursor: &str,
-        len: &str,
-        count: &str,
-    ) -> Vec<String> {
+    fn cursor_lines(&self, prefix: &str, cursor: &str, len: &str) -> Vec<String> {
         let signed = format!("{prefix}Cursor");
         let at = format!("{prefix}At");
         vec![
@@ -202,14 +205,51 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             format!("assert 0 <= {signed}"),
             format!("let {at}: u64 = ({signed}).to_u64()"),
             format!("assert {at} <= {len}"),
-            format!("assert {count} <= ({len} - {at})"),
         ]
+    }
+
+    fn cursor_count_check(&self, prefix: &str, len: &str, count: &str) -> String {
+        format!("assert {count} <= ({len} - {prefix}At)")
     }
 
     pub(super) fn byte_memory_call(
         &mut self,
         e: &'tcx Expr<'tcx>,
     ) -> Result<Option<String>, String> {
+        if self.program.functions[&self.key].byte_cursor_input.is_none() {
+            return Ok(None);
+        }
+        if let E::Call(fun, args) = e.kind
+            && let E::Path(ref path) = fun.kind
+            && let hir::def::Res::Def(_, id) = self.check.qpath_res(path, fun.hir_id)
+            && let Some(operation) = ptr_read_write_name(self.tcx, id)
+        {
+            let (pointer, value) = match (operation, args.len()) {
+                ("read", 1) => (&args[0], None),
+                ("write", 2) => (&args[0], Some(&args[1])),
+                _ => return Ok(None),
+            };
+            return self.byte_read_write(e, pointer, value, operation);
+        }
+        if let E::MethodCall(_, receiver, args, _) = e.kind
+            && let Some(method) = self.check.type_dependent_def_id(e.hir_id)
+        {
+            let operation = if inherent_raw_pointer_method(self.tcx, method, "read") {
+                Some("read")
+            } else if inherent_raw_pointer_method(self.tcx, method, "write") {
+                Some("write")
+            } else {
+                None
+            };
+            if let Some(operation) = operation {
+                let value = match (operation, args.len()) {
+                    ("read", 0) => None,
+                    ("write", 1) => Some(&args[0]),
+                    _ => return Ok(None),
+                };
+                return self.byte_read_write(e, receiver, value, operation);
+            }
+        }
         let E::Call(fun, [source_expr, dest_expr, count_expr]) = e.kind else {
             return Ok(None);
         };
@@ -231,48 +271,108 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let Some((buffer, dest_cursor)) = self.byte_cursor_code(dest_expr)? else {
             return Err("unproven byte copy destination".into());
         };
-        lines.push(format!("let {count}: u64 = {}", self.expr(count_expr)?));
+        let at = self.unique_local(format!("baByteAt{n}"));
+        let mut constant_copy = None;
+        let mut overlapping_copy = None;
+        let mut nonoverlapping_destination_copy = false;
         match (kind, source) {
-            ("copy_nonoverlapping", ByteSource::Constant { source, cursor }) => {
+            ("copy_nonoverlapping", ByteSource::Constant { source, cursor })
+            | ("copy", ByteSource::Constant { source, cursor }) => {
                 let src = self.unique_local(format!("baByteSource{n}"));
                 let prefix = self.unique_local(format!("baByteSrc{n}"));
                 let dst = self.unique_local(format!("baByteDst{n}"));
-                let at = self.unique_local(format!("baByteAt{n}"));
+                // Rust evaluates source, destination and count in argument order.
                 lines.push(format!("let {src}: [u8] = {source}"));
-                lines.extend(self.cursor_lines(&prefix, &cursor, &format!("{src}.len()"), &count));
-                lines.extend(self.cursor_lines(&dst, &dest_cursor, &format!("{buffer}.len()"), &count));
-                lines.push(format!("let {at}: u64 = 0"));
-                lines.push(format!(
-                    "while {at} < {count} {{ {buffer}[{dst}At + {at}] = Option<u8>.Some({src}[{prefix}At + {at}]); {at} += 1 }}"
-                ));
+                lines.extend(self.cursor_lines(&prefix, &cursor, &format!("{src}.len()")));
+                lines.extend(self.cursor_lines(&dst, &dest_cursor, &format!("{buffer}.len()")));
+                constant_copy = Some((src, prefix, dst));
             }
             ("copy", ByteSource::Destination { cursor: source_cursor }) => {
                 let src = self.unique_local(format!("baByteSrc{n}"));
                 let dst = self.unique_local(format!("baByteDst{n}"));
-                let snapshot = self.unique_local(format!("baByteSnapshot{n}"));
-                let at = self.unique_local(format!("baByteAt{n}"));
-                let byte = self.unique_local(format!("baByteValue{n}"));
-                lines.extend(self.cursor_lines(&src, &source_cursor, &format!("{buffer}.len()"), &count));
-                lines.extend(self.cursor_lines(&dst, &dest_cursor, &format!("{buffer}.len()"), &count));
-                lines.push(format!("let {snapshot}: Vec<u8> = []"));
-                lines.push(format!("let {at}: u64 = 0"));
-                lines.push(format!(
-                    "while {at} < {count} {{ let {byte} = (match {buffer}[{src}At + {at}] {{ .Some(baBytePayload) => baBytePayload, .None => {{ assert false }} }}); {snapshot}.push({byte}); {at} += 1 }}"
-                ));
-                lines.push(format!("{at} = 0"));
-                lines.push(format!(
-                    "while {at} < {count} {{ {buffer}[{dst}At + {at}] = Option<u8>.Some({snapshot}[{at}]); {at} += 1 }}"
-                ));
+                lines.extend(self.cursor_lines(&src, &source_cursor, &format!("{buffer}.len()")));
+                lines.extend(self.cursor_lines(&dst, &dest_cursor, &format!("{buffer}.len()")));
+                overlapping_copy = Some((src, dst));
             }
-            ("copy", ByteSource::Constant { .. }) => {
-                return Err("copy from immutable byte source".into());
-            }
-            ("copy_nonoverlapping", ByteSource::Destination { .. }) => {
-                return Err("overlapping byte copy source".into());
+            ("copy_nonoverlapping", ByteSource::Destination { cursor: source_cursor }) => {
+                let src = self.unique_local(format!("baByteSrc{n}"));
+                let dst = self.unique_local(format!("baByteDst{n}"));
+                lines.extend(self.cursor_lines(&src, &source_cursor, &format!("{buffer}.len()")));
+                lines.extend(self.cursor_lines(&dst, &dest_cursor, &format!("{buffer}.len()")));
+                overlapping_copy = Some((src, dst));
+                nonoverlapping_destination_copy = true;
             }
             _ => unreachable!(),
         }
+        lines.push(format!("let {count}: u64 = {}", self.expr(count_expr)?));
+        if let Some((src, prefix, dst)) = &constant_copy {
+            lines.push(self.cursor_count_check(prefix, &format!("{src}.len()"), &count));
+            lines.push(self.cursor_count_check(dst, &format!("{buffer}.len()"), &count));
+        }
+        if let Some((src, dst)) = &overlapping_copy {
+            lines.push(self.cursor_count_check(src, &format!("{buffer}.len()"), &count));
+            lines.push(self.cursor_count_check(dst, &format!("{buffer}.len()"), &count));
+            if nonoverlapping_destination_copy {
+                lines.push(format!(
+                    "assert ({src}At + {count} <= {dst}At) || ({dst}At + {count} <= {src}At)"
+                ));
+            }
+        }
+        if let Some((src, prefix, dst)) = constant_copy {
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {count} {{ {buffer}[{dst}At + {at}] = Option<u8>.Some({src}[{prefix}At + {at}]); {at} += 1 }}"
+            ));
+        }
+        if let Some((src, dst)) = overlapping_copy {
+            let snapshot = self.unique_local(format!("baByteSnapshot{n}"));
+            let byte = self.unique_local(format!("baByteValue{n}"));
+            lines.push(format!("let {snapshot}: Vec<u8> = []"));
+            lines.push(format!("let {at}: u64 = 0"));
+            lines.push(format!(
+                "while {at} < {count} {{ let {byte} = (match {buffer}[{src}At + {at}] {{ .Some(baBytePayload) => baBytePayload, .None => {{ assert false }} }}); {snapshot}.push({byte}); {at} += 1 }}"
+            ));
+            lines.push(format!("{at} = 0"));
+            lines.push(format!(
+                "while {at} < {count} {{ {buffer}[{dst}At + {at}] = Option<u8>.Some({snapshot}[{at}]); {at} += 1 }}"
+            ));
+        }
         lines.push("()".into());
+        Ok(Some(block(&lines)))
+    }
+
+    fn byte_read_write(
+        &mut self,
+        e: &'tcx Expr<'tcx>,
+        pointer: &'tcx Expr<'tcx>,
+        value: Option<&'tcx Expr<'tcx>>,
+        operation: &str,
+    ) -> Result<Option<String>, String> {
+        if !matches!(self.check.expr_ty(pointer).kind(), ty::RawPtr(pointee, _) if matches!(pointee.kind(), ty::Uint(ty::UintTy::U8))) {
+            return Ok(None);
+        }
+        let Some((buffer, cursor)) = self.byte_cursor_code(pointer)? else {
+            return Err("unproven byte read/write pointer".into());
+        };
+        let n = e.hir_id.local_id.as_u32();
+        let at = self.unique_local(format!("baByteIndex{n}"));
+        let mut lines = vec![
+            format!("let {at}: i64 = {cursor}"),
+            format!("assert 0 <= {at}"),
+            format!("assert ({at}).to_u64() < {buffer}.len()"),
+        ];
+        if operation == "write" {
+            let Some(value) = value else {
+                return Ok(None);
+            };
+            let first = self.unique_local(format!("baByteWrite{n}"));
+            // In a call the destination operand is evaluated before the value.
+            lines.push(format!("let {first}: u8 = {}", self.value(value)?));
+            lines.push(format!("{buffer}[({at}).to_u64()] = Option<u8>.Some({first})"));
+            lines.push("()".into());
+        } else {
+            lines.push(format!("(match {buffer}[({at}).to_u64()] {{ .Some(baBytePayload) => baBytePayload, .None => {{ assert false }} }})"));
+        }
         Ok(Some(block(&lines)))
     }
 

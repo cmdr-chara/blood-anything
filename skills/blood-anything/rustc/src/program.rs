@@ -2281,7 +2281,14 @@ impl<'tcx> Function<'tcx> {
             BTreeSet::new()
         };
         let byte_cursor_input = if sig.safety().is_unsafe() {
+            // A closed write-only out-parameter proof is more precise than the
+            // view/cursor ABI: the caller owns a scalar MaybeUninit slot whose
+            // initialization is tracked interprocedurally. Keep that ABI when
+            // both proofs apply; writers with arithmetic, reads, copies or
+            // forwarding are not write-only out-parameters and still use the
+            // byte cursor model.
             unsafe_bytes::writer_input(sig)
+                .filter(|index| !unsafe_outparams.contains(index))
         } else {
             None
         };
