@@ -117,23 +117,23 @@ fn monomorph_user_drop<'tcx>(types: &crate::types::Types<'tcx>, ty: Ty<'tcx>, de
             let container = tcx.is_diagnostic_item(sym::Vec, def.did())
                 || tcx.is_lang_item(def.did(), crate::LangItem::Option)
                 || tcx.is_diagnostic_item(sym::Result, def.did());
-            if def.did().is_local() && def.has_dtor(tcx) {
-                return true;
-            }
             if container {
                 return args
                     .types()
                     .any(|part| monomorph_user_drop(types, part, depth + 1));
             }
-            def.did().is_local()
-                && def.all_fields().any(|field| {
-                    monomorph_user_drop(
-                        types,
-                        field.ty(tcx, args).skip_normalization(),
-                        depth + 1,
-                    )
-                })
+            if def.has_dtor(tcx) {
+                return true;
+            }
+            def.all_fields().any(|field| {
+                monomorph_user_drop(
+                    types,
+                    field.ty(tcx, args).skip_normalization(),
+                    depth + 1,
+                )
+            })
         }
+        ty::Param(_) | ty::Alias(..) => true,
         _ => false,
     }
 }

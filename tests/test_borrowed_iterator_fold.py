@@ -58,6 +58,18 @@ impl Iterator for Counter {
         f(init, 100)
     }
 }
+pub struct OddByRef { seen: i32 }
+impl Iterator for OddByRef {
+    type Item = i32;
+    fn next(&mut self) -> Option<i32> {
+        if self.seen >= 3 { None } else { self.seen += 1; Some(self.seen) }
+    }
+    fn by_ref(&mut self) -> &mut Self where Self: Sized {
+        self.seen += 100;
+        self
+    }
+}
+pub struct Holder { it: OddByRef }
 pub fn custom_try_fold_case() -> i32 {
     let mut it = Counter { seen: 0 };
     it.by_ref().fold(0, |a,x| a+x)
@@ -65,6 +77,14 @@ pub fn custom_try_fold_case() -> i32 {
 pub fn vec_case() -> i32 {
     let mut it = vec![1,2,3].into_iter();
     it.by_ref().fold(0, |a,x| a+x)
+}
+pub fn overridden_by_ref_case() -> i32 {
+    let mut it = OddByRef { seen: 0 };
+    it.by_ref().fold(0, |a,x| a+x)
+}
+pub fn field_receiver_case() -> i32 {
+    let mut holder = Holder { it: OddByRef { seen: 0 } };
+    holder.it.by_ref().fold(0, |a,x| a+x)
 }
 """
         with tempfile.TemporaryDirectory() as temporary:
@@ -115,6 +135,8 @@ test "borrowed iterator fold" {
             todos = {item["name"]: item["todo"] for item in report["functions"]}
             self.assertEqual(todos["custom_try_fold_case"], "borrowed iterator try_fold override")
             self.assertEqual(todos["vec_case"], "borrowed iterator try_fold override")
+            self.assertEqual(todos["overridden_by_ref_case"], "borrowed iterator by_ref override")
+            self.assertIsNotNone(todos["field_receiver_case"])
 
 
 if __name__ == "__main__":

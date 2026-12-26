@@ -3019,7 +3019,8 @@ impl<'tcx> Lower<'_, 'tcx> {
                 && !matches!(inner_ty.kind(), ty::Param(_) | ty::Alias(..))
                 && matches!(
                     base.kind,
-                    E::Path(_) | E::Field(..) | E::Index(..) | E::Unary(UnOp::Deref, _)
+                    E::Path(ref path)
+                        if matches!(self.check.qpath_res(path, base.hir_id), Res::Local(_))
                 )
                 && let Some(iterator) = self.tcx.lang_items().iterator_trait()
             {
@@ -3028,6 +3029,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                     self.tcx, env, iterator, *inner_ty,
                 ) {
                     return Err("borrowed iterator try_fold override".into());
+                }
+                if super::traits::iterator_by_ref_overridden(
+                    self.tcx, env, iterator, *inner_ty,
+                ) {
+                    return Err("borrowed iterator by_ref override".into());
                 }
                 let Some(next_method) = self
                     .tcx

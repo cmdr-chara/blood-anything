@@ -75,6 +75,10 @@ pub fn usewrap_closure_drop() -> i32 {
     let dropped = DropCounter::new(0);
     Wrap { it: Counter::new(3) }.fold(0, move |a,x| { let _ = &dropped; a+x })
 }
+pub fn usewrap_vec_closure_drop() -> i32 {
+    let dropped = vec![DropCounter::new(0)];
+    Wrap { it: Counter::new(3) }.fold(0, move |a,x| { let _ = &dropped; a+x })
+}
 pub fn usewrap_effect() -> i32 {
     let mut calls = 0;
     let sum = Wrap { it: Jump::new(3) }.fold(0, |a,x| { calls += 1; a + x });
@@ -107,6 +111,7 @@ pub fn truly_generic<I: Iterator<Item=i32>, B>(it: I, b: B) -> B {
             self.assertIsNotNone(todos["usewrap_drop"])
             self.assertIsNotNone(todos["usewrap_nested_drop"])
             self.assertIsNotNone(todos["usewrap_closure_drop"])
+            self.assertIsNotNone(todos["usewrap_vec_closure_drop"])
 
             oracle = root / "oracle.rs"
             oracle.write_text(

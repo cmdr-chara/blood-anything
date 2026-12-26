@@ -414,6 +414,33 @@ pub(super) fn iterator_try_fold_overridden<'tcx>(
     true
 }
 
+pub(super) fn iterator_by_ref_overridden<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    env: ty::TypingEnv<'tcx>,
+    owner: DefId,
+    self_ty: Ty<'tcx>,
+) -> bool {
+    if matches!(self_ty.kind(), ty::Param(_)) {
+        return false;
+    }
+    let Some(by_ref) = tcx
+        .associated_items(owner)
+        .in_definition_order()
+        .find(|item| item.name().as_str() == "by_ref")
+        .map(|item| item.def_id)
+    else {
+        return true;
+    };
+    let identity = ty::GenericArgs::identity_for_item(tcx, by_ref);
+    let args = tcx.mk_args_from_iter(identity.iter().enumerate().map(|(index, arg)| {
+        if index == 0 { self_ty.into() } else { arg }
+    }));
+    let Ok(Some(instance)) = ty::Instance::try_resolve(tcx, env, by_ref, args) else {
+        return true;
+    };
+    instance.def_id() != by_ref
+}
+
 fn iterator_related_trait(tcx: TyCtxt<'_>, owner: DefId) -> bool {
     tcx.lang_items()
         .iterator_trait()
