@@ -74,6 +74,25 @@ test "unwrap standard numeric parse" {
 }
 """, ["unsupported", "error"])
 
+    def test_split_before_pattern_rebind(self):
+        self.translate(r"""
+pub fn rebound(mut s: &str) -> usize {
+    let (a, b) = s.split_once({ s = "new"; "e" }).unwrap();
+    a.len() + 10 * b.len() + 100 * s.len()
+}
+pub fn probe(x: u32) -> u64 {
+    rebound(match x % 4 { 0 => "e", 1 => "abcet", 2 => "雪eé", _ => "ee" }) as u64
+}
+pub fn dynamic(s: &str, message: &str) -> usize {
+    s.split_once("e").expect(message).0.len()
+}
+""", """
+test "split reads receiver before reassigning it" {
+    assert rebound("abcet") == 313
+    assert rebound("雪eé") == 323
+}
+""", ["dynamic"])
+
     def test_unwrap_split(self):
         self.translate(r"""
 pub fn lengths(s: &str) -> usize {
