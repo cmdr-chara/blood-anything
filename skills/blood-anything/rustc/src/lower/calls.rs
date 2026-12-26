@@ -8421,6 +8421,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if let Some(buf) = self.fmt_buffer()
+            && name == "entry"
+            && let [key, value] = args
+            && self.fmt_debug_map_key(receiver).is_some()
+        {
+            let first = self.fmt_debug_maps[&self.fmt_debug_map_key(receiver).unwrap()].clone();
+            let mut lines = vec![format!(
+                "if {first} {{ {first} = false }} else {{ {buf}.push(\", \") }}"
+            )];
+            let mut key = key;
+            while let E::AddrOf(_, _, inner) = key.kind {
+                key = inner;
+            }
+            let mut value = value;
+            while let E::AddrOf(_, _, inner) = value.kind {
+                value = inner;
+            }
+            self.fmt_debug_push(&buf, key, &mut lines)?;
+            lines.push(format!("{buf}.push(\": \")"));
+            self.fmt_debug_push(&buf, value, &mut lines)?;
+            return Ok(block(&lines));
+        }
+        if let Some(buf) = self.fmt_buffer()
             && (name == "finish" || name.starts_with("debug_"))
         {
             let mut lines = Vec::new();

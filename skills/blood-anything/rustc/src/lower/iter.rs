@@ -4623,7 +4623,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return Ok(block(&setup));
             }
         }
-        let (source, _) = self.pipeline(source, false, &mut setup, &mut steps, &mut item)?;
+        let pipelined = self.pipeline(source, false, &mut setup, &mut steps, &mut item);
+        let (source, _) = match pipelined {
+            Ok(pipelined) => pipelined,
+            Err(pipeline_error) => {
+                if self.check.expr_ty(source) == self.check.expr_ty(head)
+                    && let Ok(code) = self.machine_for_loop(head, source, outer, scrutinee, field.pat, some.body)
+                {
+                    return Ok(code);
+                }
+                return Err(pipeline_error);
+            }
+        };
         self.seal_positions(&source, &mut steps);
         self.bind_pattern(field.pat, &item, &mut steps)?;
         let mut body = self.labeled(head.hir_id, false, |this| this.expr(some.body))?;
@@ -4637,6 +4648,66 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         setup.push(code);
         Ok(block(&setup))
+    }
+
+    // Lower the exact desugaring of `for` over an already-materialized
+    // iterator whose `next` implementation is available as external MIR.
+    // Collection pipelines are preferred because they are indexed; this is
+    // the general stateful form and is accepted only when `into_iter` is the
+    // iterator identity (the source and head types are equal) and the whole
+    // state is representable. The constructor is evaluated once before the
+    // loop; each iteration evaluates `Iterator::next` at the same point as
+    // Rust's desugaring.
+    fn machine_for_loop(
+        &mut self,
+        head: &'tcx Expr<'tcx>,
+        source: &'tcx Expr<'tcx>,
+        outer: &'tcx hir::Arm<'tcx>,
+        scrutinee: &'tcx Expr<'tcx>,
+        item_pat: &'tcx hir::Pat<'tcx>,
+        body_expr: &'tcx Expr<'tcx>,
+    ) -> Code {
+        let PatKind::Binding(hir::BindingMode::MUT, iter_key, _, None) = outer.pat.kind else {
+            return Err("machine for iterator binding".into());
+        };
+        let iterator_ty = self.check.expr_ty(head);
+        if matches!(iterator_ty.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..)) {
+            return Err("machine for iterator type".into());
+        }
+        let iterator_type = self.ty(iterator_ty)?;
+        let next_type = self.ty(self.check.expr_ty(scrutinee))?;
+        let suffix = head.hir_id.local_id.as_u32();
+        let iter_name = self.unique_local(format!("baMachineIter{suffix}"));
+        let next_name = self.unique_local(format!("baMachineNext{suffix}"));
+        let raw = self.unique_local(format!("baMachineItem{suffix}"));
+        let constructed = self.expr(source)?;
+        let old = self.bindings.insert(iter_key, iter_name.clone());
+        let lowered: Code = (|| {
+            let next_value = self.expr(scrutinee)?;
+            let next_line = format!("let {next_name}: {next_type} = {next_value}");
+            let mut some_lines = Vec::new();
+            self.bind_pattern(item_pat, &raw, &mut some_lines)?;
+            let body = self.labeled(head.hir_id, false, |this| this.expr(body_expr))?;
+            some_lines.push(body);
+            let match_code = format!(
+                "match {next_name} {{ .Some({raw}) => {}, .None => break }}",
+                block(&some_lines)
+            );
+            Ok(format!(
+                "while true {}",
+                block(&[next_line, match_code])
+            ))
+        })();
+        if let Some(old) = old {
+            self.bindings.insert(iter_key, old);
+        } else {
+            self.bindings.remove(&iter_key);
+        }
+        let loop_code = lowered?;
+        Ok(block(&[
+            format!("let {iter_name}: {iterator_type} = {constructed}"),
+            loop_code,
+        ]))
     }
 }
 

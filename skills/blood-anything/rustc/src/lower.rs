@@ -296,6 +296,7 @@ pub struct Lower<'a, 'tcx> {
     loop_labels: HashMap<hir::HirId, usize>,
     fmt_target: Option<(hir::HirId, String)>,
     fmt_lets: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
+    fmt_debug_maps: HashMap<hir::HirId, String>,
     terminated_blocks: HashSet<hir::HirId>,
     // Expressions whose Result leaves the function: only these ride the fail
     // channel, every other Result is a std.Result value.
@@ -615,6 +616,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             loop_labels: HashMap::new(),
             fmt_target: None,
             fmt_lets: Default::default(),
+            fmt_debug_maps: Default::default(),
             terminated_blocks: HashSet::new(),
             result_exits: result_exits(tcx.hir_body_owned_by(id.expect_local()).value),
             raw_results: HashSet::new(),
@@ -2754,6 +2756,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             self.fmt_tail(tail, &mut lines)?;
         }
         self.fmt_lets.clear();
+        self.fmt_debug_maps.clear();
         lines.push(buf);
         Ok(block(&lines))
     }
@@ -2799,6 +2802,22 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::Unary(UnOp::Deref, inner) => self.fmt_param_use(inner),
             E::AddrOf(_, _, inner) => self.fmt_param_use(inner),
             _ => false,
+        }
+    }
+
+    // A local bound to Formatter::debug_map is represented only by its
+    // first-entry state. The builder itself has no observable value in the
+    // append-only formatter model.
+    fn fmt_debug_map_key(&self, e: &Expr<'tcx>) -> Option<hir::HirId> {
+        match e.kind {
+            E::Path(ref path) => match self.check.qpath_res(path, e.hir_id) {
+                Res::Local(id) if self.fmt_debug_maps.contains_key(&id) => Some(id),
+                _ => None,
+            },
+            E::DropTemps(inner) | E::Use(inner, _) | E::Unary(UnOp::Deref, inner) | E::AddrOf(_, _, inner) => {
+                self.fmt_debug_map_key(inner)
+            }
+            _ => None,
         }
     }
 
@@ -3891,6 +3910,8 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 ) =>
             {
                 let text = self.expr(arg)?;
+                let type_name = self.ty(ty)?;
+                let text = self.scalar_atom(arg, &text, &type_name).unwrap_or(text);
                 let conv = self.fmt_int_conv(ty, text)?;
                 let push = if matches!(ty.kind(), ty::Int(..)) {
                     "push_i64"
@@ -4133,6 +4154,14 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                 }
                 return self.fmt_debug_record(buf, &type_name, tuple, &fields, lines);
             }
+        }
+        // A DebugMap builder bound to a local finishes the open map. The
+        // entries have already appended their separators and contents.
+        if name == "finish"
+            && self.fmt_debug_map_key(receiver).is_some()
+        {
+            lines.push(format!("{buf}.push(\"}}\")"));
+            return Ok(());
         }
         // Longer chains nest field() over debug_struct/debug_tuple and end
         // in finish(). Peel them back to the formatter.
@@ -6727,6 +6756,25 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                         && let PatKind::Binding(mode, key, _, None) = local.pat.kind
                         && self.text_iterator(mode, key, init, &mut lines)?
                     {
+                        continue;
+                    }
+                    if self.fmt_target.is_some()
+                        && let Some(init) = local.init
+                        && local.els.is_none()
+                        && let PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, key, _, None) = local.pat.kind
+                        && !self.local_reassigned(b, key)
+                        && let E::MethodCall(_, receiver, [], _) = init.kind
+                        && self
+                            .check
+                            .type_dependent_def_id(init.hir_id)
+                            .is_some_and(|id| self.tcx.item_name(id).as_str() == "debug_map")
+                        && self.fmt_param_use(receiver)
+                    {
+                        let first = self.unique_local(format!("baFmtMapFirst{}", key.local_id.as_u32()));
+                        self.fmt_debug_maps.insert(key, first.clone());
+                        let buf = self.fmt_buffer().unwrap();
+                        lines.push(format!("let {first}: bool = true"));
+                        lines.push(format!("{buf}.push(\"{{\")"));
                         continue;
                     }
                     // The long-record derive binds the field names and
