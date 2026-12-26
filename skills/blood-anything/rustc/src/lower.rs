@@ -9093,7 +9093,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 let operand = self.check.expr_ty(y);
                 let op = op.node.as_str();
                 let shift = matches!(op, "<<=" | ">>=");
+                let standard_reference_compound = self
+                    .check
+                    .type_dependent_def_id(e.hir_id)
+                    .is_some_and(|id| {
+                        let (target, _) = self.resolved(id, self.check.node_args(e.hir_id));
+                        let Some(imp) = self.tcx.impl_of_assoc(target) else {
+                            return false;
+                        };
+                        let implementor = self
+                            .tcx
+                            .type_of(imp)
+                            .instantiate_identity()
+                            .skip_normalization();
+                        let args = self.tcx.impl_trait_ref(imp).instantiate_identity().skip_normalization().args;
+                        matches!(self.tcx.crate_name(target.krate).as_str(), "core" | "std")
+                            && implementor == place
+                            && implementor.is_numeric()
+                            && args.len() >= 2
+                            && matches!(
+                                args.type_at(1).kind(),
+                                ty::Ref(_, inner, hir::Mutability::Not) if *inner == place
+                            )
+                    });
                 if let Some(id) = self.check.type_dependent_def_id(e.hir_id)
+                    && !standard_reference_compound
                     && !(self.key.args.is_some()
                         && matches!(x.kind, E::Path(_))
                         && place.is_numeric()
