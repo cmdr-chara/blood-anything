@@ -2968,19 +2968,6 @@ impl<'tcx> Lower<'_, 'tcx> {
                     ),
                 )
             }
-            ("find_map", [f])
-                if let ty::Adt(_, args) = self.check.expr_ty(e).kind()
-                    && crate::types::shared_str(args.type_at(0)) =>
-            {
-                let candidate = self.unique_local(format!("baCandidate{n}"));
-                let value = self.closure(f, &[&item], &mut captures)?;
-                (
-                    ".None".into(),
-                    format!(
-                        "let {candidate}: {ty} = {value}\nif {candidate}.is_some() {{\n    {acc} = {candidate}.clone()\n    break\n}}"
-                    ),
-                )
-            }
             ("find_map", [f]) => {
                 let found = self.check.expr_ty(e);
                 let text = matches!(found.kind(), ty::Adt(_, args)
