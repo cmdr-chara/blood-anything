@@ -2968,6 +2968,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if !id.is_local() {
+            if tcx.def_kind(id) == DefKind::AssocFn
+                && tcx.item_name(id).as_str() == "replace_range"
+                && tcx.trait_of_assoc(id).is_none()
+                && let Some(imp) = tcx.impl_of_assoc(id)
+                && let Some(owner) = tcx.type_of(imp).skip_binder().ty_adt_def()
+                && tcx.is_lang_item(owner.did(), LangItem::String)
+                && let [receiver, rest @ ..] = args
+                && self.check.expr_ty(receiver).peel_refs().ty_adt_def() == Some(owner)
+            {
+                return self.edit_string(receiver, "replace_range", rest);
+            }
             let io_impl = tcx.def_kind(id) == crate::hir::def::DefKind::AssocFn
                 && tcx
                     .fn_sig(id)
@@ -4269,6 +4280,46 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(can_hold_view(sig.output()) || can_store)
     }
 
+    fn slice_bounds(
+        &mut self,
+        source_name: &str,
+        range: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<(String, String, String), String> {
+        // Rust evaluates both endpoints, in field order, even for an
+        // invalid range. Guard the Blood view before slicing.
+        let n = range.hir_id.local_id.as_u32();
+        let len = format!("{source_name}.len()");
+        let (start, mut end, inclusive) = if let Some(bounds) = self.range_bounds(range, lines)? {
+            bounds
+        } else if self.range_full(range) {
+            ("0u64".into(), len.clone(), false)
+        } else if self.partial_range(range)
+            && let E::Struct(_, [field], hir::StructTailExpr::None) = range.kind
+        {
+            let bound = self.unique_local(format!("baBound{n}"));
+            lines.push(format!("let {bound}: u64 = {}", self.expr(field.expr)?));
+            if field.ident.name.as_str() == "start" {
+                (bound, len.clone(), false)
+            } else {
+                let def = self.check.expr_ty(range).ty_adt_def().unwrap();
+                let inclusive = self.tcx.is_lang_item(def.did(), LangItem::RangeToInclusive);
+                ("0u64".into(), bound, inclusive)
+            }
+        } else {
+            return Err("slice access shape".into());
+        };
+        let valid = if inclusive {
+            // Check before incrementing, including for usize::MAX.
+            let valid = format!("{end} < {len} && {start} <= ({end} + 1u64)");
+            end = format!("({end} + 1u64)");
+            valid
+        } else {
+            format!("{start} <= {end} && {end} <= {len}")
+        };
+        Ok((start, end, valid))
+    }
+
     // Shared elements can be copied as immutable snapshots. Range access
     // and slice splits also keep a view into the original storage.
     fn slice_access(
@@ -4328,38 +4379,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if let ("get", [range]) = (name, args)
             && self.check.expr_ty(range) != self.tcx.types.usize
         {
-            // Rust evaluates both endpoints, in field order, even for an
-            // invalid range. Guard the Blood view before slicing.
-            let len = format!("{source_name}.len()");
-            let (start, mut end, inclusive) = if let Some(bounds) =
-                self.range_bounds(range, &mut lines)?
-            {
-                bounds
-            } else if self.range_full(range) {
-                ("0u64".into(), len.clone(), false)
-            } else if self.partial_range(range)
-                && let E::Struct(_, [field], hir::StructTailExpr::None) = range.kind
-            {
-                let bound = self.unique_local(format!("baBound{n}"));
-                lines.push(format!("let {bound}: u64 = {}", self.expr(field.expr)?));
-                if field.ident.name.as_str() == "start" {
-                    (bound, len.clone(), false)
-                } else {
-                    let def = self.check.expr_ty(range).ty_adt_def().unwrap();
-                    let inclusive = self.tcx.is_lang_item(def.did(), LangItem::RangeToInclusive);
-                    ("0u64".into(), bound, inclusive)
-                }
-            } else {
-                return Err("slice access shape".into());
-            };
-            let valid = if inclusive {
-                // Check before incrementing, including for usize::MAX.
-                let valid = format!("{end} < {len} && {start} <= ({end} + 1u64)");
-                end = format!("({end} + 1u64)");
-                valid
-            } else {
-                format!("{start} <= {end} && {end} <= {len}")
-            };
+            let (start, end, valid) = self.slice_bounds(&source_name, range, &mut lines)?;
             lines.push(format!(
                 "if {valid} {{ {option}.Some({source_name}[{start}..{end}]) }} else {{ {option}.None }}"
             ));
@@ -8819,7 +8839,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         }
         if string
-            && matches!(name, "push" | "push_str" | "insert" | "insert_str")
+            && matches!(
+                name,
+                "push" | "push_str" | "insert" | "insert_str" | "replace_range"
+            )
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
         {
@@ -10366,17 +10389,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         name: &str,
         args: &'tcx [Expr<'tcx>],
     ) -> Code {
-        if !matches!(receiver.kind, E::Path(_)) {
-            return Err("string edit requires a direct receiver".into());
-        }
-        let recv = self.expr(receiver)?;
         let mut lines = Vec::new();
-        let (index, item) = match args {
+        let recv = if name == "replace_range" {
+            self.vector_edit_place(receiver, &mut lines)?
+        } else if matches!(receiver.kind, E::Path(_)) {
+            self.expr(receiver)?
+        } else {
+            return Err("string edit requires a direct receiver".into());
+        };
+        let (bounds, item) = match args {
             [item] => (None, item),
+            [range, item] if name == "replace_range" => {
+                let (start, end, valid) = self.slice_bounds(&recv, range, &mut lines)?;
+                (Some((start, end, Some(valid))), item)
+            }
             [at, item] => {
                 let index = self.unique_local(format!("baIndex{}", at.hir_id.local_id.as_u32()));
                 lines.push(format!("let {index}: u64 = {}", self.expr(at)?));
-                (Some(index), item)
+                (Some((index.clone(), index, None)), item)
             }
             _ => return Err("string edit arguments".into()),
         };
@@ -10388,7 +10418,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!("std.text.push_scalar(mut {recv}, {value})"));
             return Ok(block(&lines));
         }
-        let content = if name.ends_with("_str") {
+        let content = if name.ends_with("_str") || name == "replace_range" {
             let ty = self.check.expr_ty(item).peel_refs();
             if !ty.is_str()
                 && !ty
@@ -10402,9 +10432,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!("std.text.from_scalar({arg})")
         };
         lines.push(format!("let {value}: str = {content}"));
-        if let Some(i) = index {
-            // String indices count bytes. Blood slices also trap on a split scalar.
-            lines.push(format!("{recv} = std.text.concat(std.text.concat({recv}[0..{i}], {value}), {recv}[{i}..{recv}.len()])"));
+        if let Some((start, end, valid)) = bounds {
+            // Range checks happen inside replace_range, after the replacement
+            // argument (which may itself return early). Slices check UTF-8.
+            if let Some(valid) = valid {
+                lines.push(format!("assert {valid}"));
+            }
+            lines.push(format!("{recv} = std.text.concat(std.text.concat({recv}[0..{start}], {value}), {recv}[{end}..{recv}.len()])"));
         } else {
             lines.push(format!("std.text.push(mut {recv}, {value})"));
         }
