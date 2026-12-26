@@ -20,7 +20,7 @@ TOOLCHAIN = re.search(
     "requires Blood and the pinned rustc-dev nightly",
 )
 class TypedNamedCallbacks(unittest.TestCase):
-    def translate(self, code, *args):
+    def translate(self, code, *args, direct=None):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
             source = root / "callbacks.rs"
@@ -29,6 +29,9 @@ class TypedNamedCallbacks(unittest.TestCase):
             result = subprocess.run([*CLI, source, port, *args], capture_output=True, text=True)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             subprocess.run(["blood", "check"], cwd=port, check=True)
+            if direct:
+                (port / "direct_test.blood").write_text(direct)
+                subprocess.run(["blood", "test"], cwd=port, check=True)
             return json.loads((port / "translation.json").read_text())
 
     def test_character_functions(self):
@@ -60,6 +63,42 @@ pub fn numeric(n: u32) -> u32 {
         self.assertEqual(report["blocked"], 0, report["functions"])
         self.assertCountEqual(report["verified_symbols"], ["blank", "ascii", "numeric"])
         self.assertEqual(report["verified_samples"], 120)
+
+    def test_constructor_arguments(self):
+        report = self.translate(r"""
+#[derive(Clone, Copy)]
+pub struct Flag(pub u8);
+#[derive(Clone, Copy)]
+enum Entry { Code(u8), Empty }
+pub fn make<T: Copy>(x: u8, mk: impl Fn(u8) -> T) -> T { mk(x) }
+pub fn flags(n: u32) -> u32 {
+    let mut calls = 0;
+    let flag = make({ calls += 1; n as u8 }, Flag);
+    let code = match make(7, Entry::Code) { Entry::Code(v) => v, Entry::Empty => 0 };
+    calls + 3 * flag.0 as u32 + 5 * code as u32
+}
+""", "--verify", "--edges", "--count", "40", direct="""
+namespace baport
+test "generic constructor" {
+    let flag = make<Flag>(37, { (v: u8) -> Flag => Flag { field0: v } })
+    assert flag.field0 == 37
+}
+""")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 40)
+
+    def test_reject_constructor_argument_effects(self):
+        report = self.translate(r"""
+struct Flag(u8);
+fn make(mk: impl Fn(u8) -> Flag) -> Flag { mk(7) }
+pub fn effect() -> u32 {
+    let mut calls = 0;
+    let flag = make({ calls += 1; Flag });
+    calls + flag.0 as u32
+}
+""")
+        items = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(items["effect"]["todo"], "unsupported function callback")
 
     def test_local_constructors(self):
         report = self.translate(r"""
