@@ -1745,14 +1745,20 @@ impl<'tcx> Lower<'_, 'tcx> {
                 // operands are evaluated once in Rust receiver-then-argument
                 // order, then membership in the second set is exact.
                 let base = self.collection(recv, before_args, setup)?;
-                let excluded = self.unique_local(format!("baDifference{}", x.hir_id.local_id.as_u32()));
+                let n = x.hir_id.local_id.as_u32();
+                let included = self.unique_local(format!("baDifferenceBase{n}"));
+                let excluded = self.unique_local(format!("baDifference{n}"));
+                // Rust evaluates the receiver before the argument. Bind the
+                // receiver collection first even when collection construction
+                // is an effectful block rather than an already-bound variable.
+                setup.push(format!("let {included}: {} = {base}", self.ty(ty)?));
                 setup.push(format!(
                     "let {excluded}: {} = {}",
                     self.ty(other_ty)?,
                     self.expr(other)?
                 ));
                 steps.push(format!("if {excluded}.contains({item}) {{ continue }}"));
-                return Ok((format!("{base}.items_view()"), false));
+                return Ok((format!("{included}.items_view()"), false));
             }
             if !id.is_local()
                 && matches!(op.as_str(), "iter" | "iter_mut" | "into_iter")

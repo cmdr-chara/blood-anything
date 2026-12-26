@@ -117,6 +117,25 @@ pub fn generic_deque<T: Copy>(xs: &[T]) -> VecDeque<T> {
     xs.iter().copied().collect()
 }
 
+pub fn difference_effect_probe(n: i32) -> i32 {
+    let mut log = Vec::new();
+    let left = ['a', 'b', 'c'];
+    let right = ['b'];
+    let missing = ({
+        log.push(1u32);
+        left.iter().copied().collect::<HashSet<_>>()
+    })
+        .difference(&({
+            log.push(2u32);
+            right.iter().copied().collect::<HashSet<_>>()
+        }))
+        .cloned()
+        .collect::<HashSet<_>>()
+        .len();
+    let order = log.iter().fold(0u32, |acc, x| acc * 10 + *x);
+    (missing as u32 * 100 + order + (n as u32 % 2)) as i32
+}
+
 pub fn set_probe(n: i32) -> i32 {
     let xs = ['a' as char, 'b', 'b', if n % 2 == 0 { 'c' } else { 'a' }];
     chars_set(&xs) as i32
@@ -170,6 +189,7 @@ pub fn generic_set_probe(n: i32) -> i32 {
                     "set_probe", "vertex_probe", "pangram_probe", "missing_probe",
                     "reverse_probe", "empty_reverse_probe", "generic_probe", "captured_probe",
                     "ordered_key_probe", "filter_fn_probe", "generic_set_probe",
+                    "difference_effect_probe",
                 ],
             )
             self.assertGreaterEqual(report["verified_samples"], 200)
@@ -281,6 +301,43 @@ fn cell_callback(x: &Cell<u64>) -> u64 {
 pub fn cell_fn_input(xs: &[Cell<u64>], f: fn(&Cell<u64>) -> u64) -> usize {
     xs.iter().map(f).collect::<HashSet<_>>().len()
 }
+
+pub fn difference_mutable_capture(xs: &[char]) -> usize {
+    let set: HashSet<char> = xs.iter().copied().collect();
+    let other: HashSet<char> = ['x'].into_iter().collect();
+    let mut calls = 0usize;
+    set.difference(&other)
+        .filter(|c| { calls += 1; **c != 'z' })
+        .copied()
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+pub fn difference_panic_filter(xs: &[char]) -> usize {
+    let set: HashSet<char> = xs.iter().copied().collect();
+    let other: HashSet<char> = ['x'].into_iter().collect();
+    set.difference(&other)
+        .filter(|c| if **c == 'x' { panic!("observable") } else { true })
+        .copied()
+        .collect::<HashSet<_>>()
+        .len()
+}
+
+pub fn difference_nested_panic_collect(xs: &[char]) -> usize {
+    let set: HashSet<char> = xs.iter().copied().collect();
+    let other: HashSet<char> = ['x'].into_iter().collect();
+    set.difference(&other)
+        .filter(|c| {
+            let inner: HashSet<char> = set.iter()
+                .filter(|d| if **d == 'x' { panic!("inner") } else { **d != **c })
+                .copied()
+                .collect();
+            !inner.is_empty()
+        })
+        .copied()
+        .collect::<HashSet<_>>()
+        .len()
+}
 """, Path(temporary))
             functions = {item["rust"]: item for item in report["functions"]}
             self.assertEqual(functions["ordered_keys"]["todo"], "hash iteration order")
@@ -297,3 +354,6 @@ pub fn cell_fn_input(xs: &[Cell<u64>], f: fn(&Cell<u64>) -> u64) -> usize {
             self.assertEqual(functions["same_hash_manual"]["todo"], "hash container key")
             self.assertEqual(functions["noncopy_fn_input"]["todo"], "iterator fn pointer callback")
             self.assertEqual(functions["cell_fn_input"]["todo"], "iterator fn pointer callback")
+            self.assertEqual(functions["difference_mutable_capture"]["todo"], "hash iteration order")
+            self.assertEqual(functions["difference_panic_filter"]["todo"], "hash iteration order")
+            self.assertEqual(functions["difference_nested_panic_collect"]["todo"], "hash iteration order")
