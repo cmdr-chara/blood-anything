@@ -11347,11 +11347,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         if self.program.types.tree_map(ty)
             && matches!(
                 name,
-                "insert" | "remove" | "remove_entry" | "contains_key" | "get" | "get_key_value"
+                "insert" | "remove" | "remove_entry" | "append" | "contains_key" | "get" | "get_key_value"
             )
             && tcx.crate_name(id.krate).as_str() == "alloc"
             && tcx.trait_of_assoc(id).is_none()
         {
+            if name == "append" {
+                return self.append_map(receiver, ty, args);
+            }
             return self.edit_map(receiver, ty, name, args);
         }
 
@@ -11935,6 +11938,123 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         lines.push(format!("[{}]", items.join(", ")));
         Ok(block(&lines))
+    }
+
+    // Merge two sorted BTreeMap representations. Process the backs so both
+    // inputs are consumed by pop, build the descending result, then reverse
+    // it once. On duplicate keys the appended map wins; types with Rust Drop
+    // implementations are not representable, so the exact drop order of the
+    // overwritten twin is unobservable in supported programs.
+    fn append_map(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        map: Ty<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Code {
+        if args.len() != 1 {
+            return Err("map append arguments".into());
+        }
+        let ty::Adt(_, params) = map.kind() else {
+            return Err("map append receiver".into());
+        };
+        let (key, value) = (params.type_at(0), params.type_at(1));
+        let ordered = key.is_integral()
+            || key.is_bool()
+            || key.is_char()
+            || key.is_str()
+            || key
+                .ty_adt_def()
+                .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
+            || matches!(key.kind(), ty::Param(p)
+                if self.program.functions[&self.key].ordered.contains(&p.index));
+        if !ordered || wide_int(key) {
+            return Err("map append requires an ordered scalar key".into());
+        }
+        let mut other = &args[0];
+        loop {
+            match other.kind {
+                E::DropTemps(inner) | E::Use(inner, _) => other = inner,
+                E::AddrOf(_, hir::Mutability::Mut, inner) => other = inner,
+                _ => break,
+            }
+        }
+        if !matches!(receiver.kind, E::Path(_) | E::Field(..))
+            || !matches!(other.kind, E::Path(_) | E::Field(..))
+        {
+            return Err("map append requires direct receivers".into());
+        }
+        let left = self.expr(receiver)?;
+        let right = self.expr(other)?;
+        let suffix = receiver.hir_id.local_id.as_u32();
+        let pair_ty = format!("({}, {})", self.ty(key)?, self.ty(value)?);
+        let [merged, li, ri, pair, discard, duplicate, rev, rev_end] =
+            ["Merged", "Left", "Right", "Pair", "Discard", "Duplicate", "Reverse", "ReverseEnd"]
+                .map(|part| self.unique_local(format!("baAppend{part}{suffix}")));
+        let pop = |place: &str, target: &str| {
+            format!(
+                "let {target}: {pair_ty} = match (try {place}.pop()).ok() {{ .Some(v) => v, .None => {{ assert false }} }}"
+            )
+        };
+        Ok(block(&[
+            format!("let {merged}: Vec<{pair_ty}> = []"),
+            format!("let {li}: u64 = {left}.len()"),
+            format!("let {ri}: u64 = {right}.len()"),
+            format!(
+                "while {li} > 0 || {ri} > 0 {}",
+                block(&[
+                    format!(
+                        "if {ri} == 0 {}",
+                        block(&[
+                            format!("{li} -= 1"),
+                            pop(&left, &pair),
+                            format!("{merged}.push(move {pair})"),
+                        ])
+                    ),
+                    format!(
+                        "else if {li} == 0 {}",
+                        block(&[
+                            format!("{ri} -= 1"),
+                            pop(&right, &pair),
+                            format!("{merged}.push(move {pair})"),
+                        ])
+                    ),
+                    format!(
+                        "else if {left}[{li} - 1].0 > {right}[{ri} - 1].0 {}",
+                        block(&[
+                            format!("{li} -= 1"),
+                            pop(&left, &pair),
+                            format!("{merged}.push(move {pair})"),
+                        ])
+                    ),
+                    format!(
+                        "else {}",
+                        block(&[
+                            format!("{ri} -= 1"),
+                            pop(&right, &pair),
+                            format!("let {duplicate}: bool = {left}[{li} - 1].0 == {pair}.0"),
+                            format!("{merged}.push(move {pair})"),
+                            format!(
+                                "if {duplicate} {}",
+                                block(&[
+                                    format!("{li} -= 1"),
+                                    pop(&left, &discard),
+                                ])
+                            ),
+                        ])
+                    ),
+                ])
+            ),
+            format!("let {rev}: u64 = 0"),
+            format!(
+                "while {rev} < {merged}.len() / 2 {}",
+                block(&[
+                    format!("let {rev_end}: u64 = {merged}.len() - 1 - {rev}"),
+                    format!("{merged}.swap({rev}, {rev_end})"),
+                    format!("{rev} += 1"),
+                ])
+            ),
+            format!("{left} = move {merged}"),
+        ]))
     }
 
     // Keep pairs in ascending key order, as BTreeMap iteration requires.
