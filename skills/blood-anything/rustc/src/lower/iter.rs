@@ -122,6 +122,21 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
     }
 
+    fn integer_text_item(&self, expr: &Expr<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::FnDef(id, args) = *self.check.expr_ty(expr).kind() else {
+            return None;
+        };
+        if id.is_local()
+            || self.tcx.crate_name(id.krate).as_str() != "alloc"
+            || !matches!(self.tcx.def_path_str(id).as_str(),
+                "std::string::ToString::to_string" | "alloc::string::ToString::to_string")
+        {
+            return None;
+        }
+        let ty = args.skip_binder().type_at(0);
+        (ty.is_integral() && !wide_int(ty)).then_some(ty)
+    }
+
     pub(super) fn iterator_callback(
         &mut self,
         expr: &'tcx Expr<'tcx>,
@@ -143,6 +158,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let Some(test) = self.variant_predicate(expr)
         {
             return Ok(format!("({item}).{test}()"));
+        }
+        if let [item] = names
+            && let Some(ty) = self.integer_text_item(expr)
+        {
+            return self.integer_text(ty, item.to_string(), expr.hir_id.local_id.as_u32());
         }
         let tcx = self.tcx;
         let name = tcx.item_name(id);
@@ -3039,7 +3059,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                         matches!(*self.check.expr_ty(f).kind(), ty::FnDef(id, _)
                             if id.is_local() || self.program.types.imported_functions.contains(&id))
                     });
-                    let fresh = named || mapper.is_some_and(|f| matches!(f.kind, E::Closure(_)));
+                    let fresh = named || mapper.is_some_and(|f| {
+                        matches!(f.kind, E::Closure(_)) || self.integer_text_item(f).is_some()
+                    });
                     // Both baTrim and the copy conversions yield owned Blood
                     // strings, including when Rust returns a shared str.
                     let mapped_text = (named && crate::types::shared_str(element))

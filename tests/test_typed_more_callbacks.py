@@ -61,6 +61,36 @@ pub fn numeric(n: u32) -> u32 {
         self.assertCountEqual(report["verified_symbols"], ["blank", "ascii", "numeric"])
         self.assertEqual(report["verified_samples"], 120)
 
+    def test_integer_strings(self):
+        report = self.translate(r"""
+pub fn digits(n: i32, m: u64) -> u32 {
+    let mut calls = 0;
+    let signed: Vec<String> = { calls += 1; [n, 0, -1] }.iter().map(i32::to_string).collect();
+    let unsigned: Vec<String> = [m, 0].iter().map(ToString::to_string).collect();
+    let mut hash = calls as u32;
+    for s in signed {
+        for b in s.bytes() { hash = hash.wrapping_mul(31) ^ b as u32; }
+    }
+    for s in unsigned {
+        for b in s.bytes() { hash = hash.wrapping_mul(31) ^ b as u32; }
+    }
+    hash
+}
+""", "--verify", "--edges", "--count", "40")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertEqual(report["verified_samples"], 40)
+
+    def test_custom_to_string(self):
+        report = self.translate(r"""
+struct Other(u32);
+impl ToString for Other {
+    fn to_string(&self) -> String { "other".to_owned() }
+}
+pub fn custom(xs: &[Other]) -> usize { xs.iter().map(ToString::to_string).count() }
+""")
+        items = {f["name"]: f for f in report["functions"]}
+        self.assertEqual(items["custom"]["todo"], "iterator callback is not a closure")
+
     def test_chunk_copy(self):
         report = self.translate(r"""
 #[derive(Clone, Copy)]
