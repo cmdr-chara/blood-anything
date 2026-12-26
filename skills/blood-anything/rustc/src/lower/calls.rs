@@ -291,34 +291,6 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("baJoinText({parts}, {separator})"))
     }
 
-||||||| parent of 0887725 (Compare shared and nested built-in values in Rust equality operators)
-    // Vec.contains uses Blood equality recursively. Only admit representations
-    // whose Rust PartialEq is known, including every leaf of a composite.
-    fn native_contains_element(&self, elem: Ty<'tcx>) -> bool {
-        match elem.kind() {
-            ty::Tuple(fields) => {
-                !fields.is_empty()
-                    && fields
-                        .iter()
-                        .all(|field| self.native_contains_element(field))
-            }
-            ty::Array(inner, _) => self.native_contains_element(*inner),
-            ty::Adt(def, args)
-                if self.tcx.is_lang_item(def.did(), LangItem::Option)
-                    || self.tcx.is_diagnostic_item(sym::Vec, def.did()) =>
-            {
-                self.native_contains_element(args.type_at(0))
-            }
-            ty::Adt(def, _) => self.tcx.is_lang_item(def.did(), LangItem::String),
-            _ => {
-                elem.is_numeric() && !wide_int(elem)
-                    || elem.is_bool()
-                    || elem.is_char()
-                    || elem.peel_refs().is_str()
-            }
-        }
-    }
-
     fn slice_contains(
         &mut self,
         e: &'tcx Expr<'tcx>,
