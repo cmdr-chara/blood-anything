@@ -9166,11 +9166,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     )
                     && read == e.hir_id
                 {
-                    let owner = self.expr(receiver)?;
+                    let mut snapshot = self.expr(receiver)?;
+                    if let Some(cell) = cell {
+                        snapshot.push_str(&format!(".{}", ident(cell)));
+                    }
                     let value = self.unique_local("baState".to_owned());
                     return Ok(format!(
-                        "match {owner}.{} {{ .Some({value}) => {value}.{}, .None => {{ assert false }} }}",
-                        ident(cell), ident(field)
+                        "match {snapshot} {{ .Some({value}) => {value}.{}, .None => {{ assert false }} }}",
+                        ident(field)
                     ));
                 }
                 let unary_tuple = matches!(
