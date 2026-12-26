@@ -2518,6 +2518,33 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         )))
     }
 
+    fn definitely_unreachable_block(&self, start: mir::BasicBlock) -> bool {
+        let mut block = start;
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(block) {
+                return false;
+            }
+            let data = &self.body.basic_blocks[block];
+            if !data.statements.iter().all(|statement| {
+                matches!(
+                    statement.kind,
+                    mir::StatementKind::StorageLive(_)
+                        | mir::StatementKind::StorageDead(_)
+                        | mir::StatementKind::Nop
+                        | mir::StatementKind::FakeRead(_)
+                )
+            }) {
+                return false;
+            }
+            match &data.terminator().kind {
+                mir::TerminatorKind::Unreachable => return true,
+                mir::TerminatorKind::Goto { target } => block = *target,
+                _ => return false,
+            }
+        }
+    }
+
     fn switch_expression(
         &mut self,
         discr: &mir::Operand<'tcx>,
@@ -2547,19 +2574,30 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
             let then_env = env.clone();
             let else_env = env.clone();
             let then = self.eval_block(target, then_env, gas, path)?;
+            let otherwise_block = otherwise;
             let otherwise = self.eval_block(otherwise, else_env, gas, path)?;
-            return Ok(self.value(
+            let formatted = matches!(then.shape, MirShape::FormattedText)
+                && (self.definitely_unreachable_block(otherwise_block)
+                    || matches!(otherwise.shape, MirShape::FormattedText));
+            let mut out = self.value(
                 format!(
                     "(if {} == {} {{ {} }} else {{ {} }})",
                     discr.text, literals[0], then.text, otherwise.text
                 ),
                 then.ty,
-            ));
+            );
+            if formatted {
+                out.shape = MirShape::FormattedText;
+            }
+            return Ok(out);
         }
         let mut expr = self.eval_block(otherwise, env.clone(), gas, path)?;
+        let mut formatted = self.definitely_unreachable_block(otherwise)
+            || matches!(expr.shape, MirShape::FormattedText);
         for ((_, target), literal) in cases.iter().zip(&literals).rev() {
             let arm_env = env.clone();
             let arm = self.eval_block(*target, arm_env, gas, path)?;
+            formatted &= matches!(arm.shape, MirShape::FormattedText);
             expr = self.value(
                 format!(
                     "(if {} == {literal} {{ {} }} else {{ {} }})",
@@ -2567,6 +2605,9 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 ),
                 arm.ty,
             );
+        }
+        if formatted {
+            expr.shape = MirShape::FormattedText;
         }
         return Ok(expr);
     }
@@ -2907,6 +2948,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                 mir::TerminatorKind::Goto { .. }
                     | mir::TerminatorKind::Call { .. }
                     | mir::TerminatorKind::Return
+                    | mir::TerminatorKind::SwitchInt { .. }
             )
         {
             path.remove(&start);
@@ -3002,19 +3044,32 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     }
                     inputs.push(input);
                     }
-                    if self.is_formatter_write_str(id)
-                        && inputs.len() == 2
-                        && destination.local == mir::Local::ZERO
+                    if destination.local == mir::Local::ZERO
                         && destination.projection.is_empty()
                         && target.is_some_and(|next| self.tail_returns(self.body, next))
                     {
-                        let mut write = inputs[1].clone();
-                        write.shape = MirShape::FormattedText;
-                        path.remove(&start);
-                        return Ok(write);
+                        if self.is_formatter_write_str(id) && inputs.len() == 2 {
+                            let mut write = inputs[1].clone();
+                            write.shape = MirShape::FormattedText;
+                            path.remove(&start);
+                            return Ok(write);
+                        }
+                        if self.is_formatter_write_fmt(id)
+                            && inputs.len() == 2
+                            && matches!(inputs[1].shape, MirShape::FormatArgumentsText)
+                        {
+                            path.remove(&start);
+                            return Ok(MirValue {
+                                text: format!("(({}).text).clone()", inputs[1].text),
+                                ty: self.tcx().types.str_,
+                                shape: MirShape::FormattedText,
+                            });
+                        }
                     }
-                    path.remove(&start);
-                    return Err("fmt write or effect".into());
+                    if self.is_formatter_write_str(id) || self.is_formatter_write_fmt(id) {
+                        path.remove(&start);
+                        return Err("fmt non-tail write".into());
+                    }
                 }
                 if let [source, pattern] = args.as_ref()
                     && self.place_ty_of(&source.node).peel_refs().is_str()
@@ -3144,6 +3199,22 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                         text: input.text.clone(),
                         ty: self.local_ty(destination.local),
                         shape: MirShape::FormatArgument(Box::new(input)),
+                    }
+                } else if matches!(
+                    self.tcx().crate_name(id.krate).as_str(),
+                    "core" | "std"
+                ) && self.tcx().def_path_str(id).contains("fmt::Arguments")
+                    && self.tcx().item_name(id).as_str() == "from_str"
+                    && inputs.len() == 1
+                {
+                    let text = format!("({}).clone()", inputs[0].text);
+                    self.lower.program.types.fmt_arguments_used.set(true);
+                    MirValue {
+                        text: format!(
+                            "BaFmtArguments {{ text: {text}, literal: Option<str>.Some({text}) }}"
+                        ),
+                        ty: self.local_ty(destination.local),
+                        shape: MirShape::FormatArgumentsText,
                     }
                 } else if self.tcx().crate_name(id.krate).as_str() == "core"
                     && self.tcx().def_path_str(id).contains("fmt::Arguments")
@@ -6069,6 +6140,34 @@ impl<'tcx> Lower<'_, 'tcx> {
                 },
             );
         }
+        let blanket_to_string_display = (|| {
+            let tcx = self.tcx;
+            if tcx.item_name(id).as_str() != "to_string" {
+                return None;
+            }
+            let implementation = tcx.impl_of_assoc(id)?;
+            let implemented_trait = tcx
+                .impl_trait_ref(implementation)
+                .instantiate_identity()
+                .skip_normalization()
+                .def_id;
+            if !tcx.def_path_str(implemented_trait).ends_with("string::ToString") {
+                return None;
+            }
+            let implementor = tcx
+                .type_of(implementation)
+                .instantiate_identity()
+                .skip_normalization();
+            // Coherence makes a bare type-parameter impl of ToString the
+            // standard Display blanket impl: a downstream overlapping impl
+            // for all types cannot coexist with it, while concrete manual
+            // implementations keep a concrete self type and are rejected.
+            if !matches!(implementor.kind(), ty::Param(_)) || hir_args.len() != 1 {
+                return None;
+            }
+            let display = tcx.get_diagnostic_item(sym::Display)?;
+            Some((display, input_types[0].peel_refs()))
+        })();
         let mut inline = MirInline {
             lower: self,
             body,
@@ -6081,9 +6180,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             has_bounds_check: false,
             fmt_tail: false,
         };
+        let blanket_to_string = (|| {
+            let (display, receiver_ty) = blanket_to_string_display?;
+            let instance = inline.resolve_fmt_instance(display, receiver_ty).ok()?;
+            let receiver = env.get(&mir::Local::from_usize(1))?.clone();
+            let text = inline.eval_single_write_fmt(instance, &receiver).ok()?;
+            Some(MirValue {
+                text,
+                ty: inline.instantiate_ty(body.return_ty()),
+                shape: MirShape::FormattedText,
+            })
+        })();
         let mut gas = 220;
         let mut path = HashSet::new();
-        let structured_result = if mutable_targets.iter().any(Option::is_some) {
+        let structured_result = if let Some(result) = blanket_to_string {
+            Ok(result)
+        } else if mutable_targets.iter().any(Option::is_some) {
             Err("mutable input".into())
         } else {
             inline.eval_block(mir::BasicBlock::ZERO, env.clone(), &mut gas, &mut path)

@@ -63,7 +63,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         .then_some(method)
     }
 
-    fn resolve_fmt_instance(
+    pub(super) fn resolve_fmt_instance(
         &self,
         trait_id: DefId,
         self_ty: Ty<'tcx>,
@@ -118,7 +118,10 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 mir::TerminatorKind::Drop { place, target, .. }
                     if std::ptr::eq(body, self.body)
                         && place.projection.is_empty()
-                        && self.lower.program.types.is_copy(self.local_ty(place.local)) =>
+                        && !self.local_ty(place.local).needs_drop(
+                            self.tcx(),
+                            ty::TypingEnv::post_analysis(self.tcx(), self.lower.id),
+                        ) =>
                 {
                     block = *target;
                 }
@@ -250,7 +253,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
 
     pub(super) fn is_formatter_write_str(&self, id: DefId) -> bool {
         let tcx = self.tcx();
-        if tcx.crate_name(id.krate).as_str() != "core"
+        if !matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
             || !tcx.def_path_str(id).contains("fmt::Formatter")
             || tcx.item_name(id).as_str() != "write_str"
         {
@@ -277,12 +280,49 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             )
     }
 
-    // Evaluate a concrete fmt-like implementation only when its normal control
-    // flow is a single infallible `write_str` tail write. Any branch, panic
-    // edge, formatter use, or other call is rejected by fmt_tail mode. The
-    // resulting text is the exact byte content that would have been appended
-    // to the string formatter.
-    fn eval_single_write_fmt(
+    pub(super) fn is_formatter_write_fmt(&self, id: DefId) -> bool {
+        let tcx = self.tcx();
+        if !matches!(tcx.crate_name(id.krate).as_str(), "core" | "std")
+            || !tcx.def_path_str(id).contains("fmt::Formatter")
+            || tcx.item_name(id).as_str() != "write_fmt"
+        {
+            return false;
+        }
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(id).instantiate_identity().skip_normalization(),
+        );
+        let inputs = sig.inputs();
+        if inputs.len() != 2
+            || !inputs[1].peel_refs().ty_adt_def().is_some_and(|def| {
+                matches!(
+                    tcx.def_path_str(def.did()).as_str(),
+                    "core::fmt::Arguments" | "std::fmt::Arguments"
+                )
+            })
+        {
+            return false;
+        }
+        let Some((ok, error)) = crate::types::result_parts(tcx, sig.output()) else {
+            return false;
+        };
+        ok.is_unit()
+            && matches!(
+                error.kind(),
+                ty::Adt(def, _)
+                    if matches!(
+                        tcx.def_path_str(def.did()).as_str(),
+                        "core::fmt::Error" | "std::fmt::Error"
+                    )
+            )
+    }
+
+    // Evaluate a concrete fmt-like implementation only when every reachable
+    // control-flow arm ends in one infallible tail write. `write_str` contributes
+    // its direct text and `write_fmt` contributes an already proven Arguments
+    // rendering. Non-tail formatter writes, panic edges, formatter state use,
+    // and other unsupported effects are rejected. The resulting text is the
+    // exact byte content appended to the infallible string formatter.
+    pub(super) fn eval_single_write_fmt(
         &mut self,
         instance: ty::Instance<'tcx>,
         receiver: &MirValue<'tcx>,
