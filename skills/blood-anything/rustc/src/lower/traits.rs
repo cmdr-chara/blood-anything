@@ -1288,8 +1288,47 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return None;
             }
         }
+        let concrete_iterator_reduction = self
+            .tcx
+            .trait_of_assoc(method)
+            .is_some_and(|tr| {
+                if !self.tcx.is_lang_item(tr, crate::LangItem::Iterator)
+                    || self.tcx.item_name(method).as_str() != "fold"
+                    || receiver_ty.peel_refs().has_non_region_param()
+                {
+                    return false;
+                }
+                let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+                let uses_default = ty::Instance::try_resolve(
+                    self.tcx,
+                    env,
+                    method,
+                    self.check.node_args(e.hir_id),
+                )
+                .ok()
+                .flatten()
+                .is_some_and(|instance| instance.def_id() == method);
+                uses_default
+                    && self
+                        .program
+                        .types
+                        .trait_implementations
+                        .get(&tr)
+                        .into_iter()
+                        .flatten()
+                        .any(|&imp| {
+                            self.tcx
+                                .type_of(imp)
+                                .instantiate_identity()
+                                .skip_normalization()
+                                == receiver_ty.peel_refs()
+                        })
+            });
         let tr = self.bound_trait(method, receiver_ty).or_else(|| {
             let tr = self.tcx.trait_of_assoc(method)?;
+            if concrete_iterator_reduction {
+                return Some(tr);
+            }
             let parents = self.tcx.generics_of(tr).count();
             let projected_trait_argument = self
                 .check

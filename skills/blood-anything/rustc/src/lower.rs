@@ -6492,18 +6492,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 }
                 if let PatKind::Binding(hir::BindingMode::MUT, key, _, _) = param.pat.kind
                     && !self.check.pat_ty(param.pat).is_ref()
-                    && !matches!(
+                {
+                    if matches!(self.check.pat_ty(param.pat).kind(), ty::Closure(..)) {
+                        if self.local_reassigned(b, key) {
+                            return Err("reassigned closure parameter".into());
+                        }
+                    } else if !matches!(
                         self.check.pat_ty(param.pat).kind(),
                         ty::Param(param_ty)
                             if self.program.functions[&self.key]
                                 .callables
                                 .contains_key(&param_ty.index)
                     )
-                {
-                    let local = self.local_name(key);
-                    let source = &self.program.functions[&self.key].params[index].0;
-                    lines.push(format!("let {local} = {source}"));
-                    self.bindings.insert(key, local);
+                    {
+                        let local = self.local_name(key);
+                        let source = &self.program.functions[&self.key].params[index].0;
+                        lines.push(format!("let {local} = {source}"));
+                        self.bindings.insert(key, local);
+                    }
                 }
             }
         }

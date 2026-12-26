@@ -808,22 +808,43 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("growing recursive type arguments".into());
         }
         let scalar = |t: Ty<'tcx>| t.is_primitive() && !wide_int(t) && !t.is_str();
-        let supported = |t: Ty<'tcx>| match t.kind() {
-            ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
-                scalar(params.type_at(0))
+        let target_generics = self.tcx.generics_of(target);
+        let method_generic_trait_impl = self.tcx.trait_impl_of_assoc(target).is_some()
+            && target_generics.own_params.iter().any(|param| {
+                matches!(
+                    param.kind,
+                    ty::GenericParamDefKind::Type { .. } | ty::GenericParamDefKind::Const { .. }
+                )
+            });
+        let supported = |t: Ty<'tcx>| {
+            if method_generic_trait_impl {
+                // Method type parameters are erased from Blood trait operations,
+                // so these callees need rustc-style monomorphization. Adapter
+                // iterators are usually affine concrete structs rather than
+                // scalar Copy values.
+                return matches!(t.kind(), ty::Closure(..))
+                    || (!wide_int(t)
+                        && !t.has_non_region_param()
+                        && !t.is_ref()
+                        && self.program.types.blood(t).is_ok());
             }
-            ty::Adt(def, params) if def.did().is_local() && !params.is_empty() => {
-                params.iter().all(|p| p.as_type().is_some_and(scalar))
-                    && self.program.types.is_copy(t)
+            match t.kind() {
+                ty::Adt(def, params) if self.tcx.is_diagnostic_item(sym::Vec, def.did()) => {
+                    scalar(params.type_at(0))
+                }
+                ty::Adt(def, params) if def.did().is_local() && !params.is_empty() => {
+                    params.iter().all(|p| p.as_type().is_some_and(scalar))
+                        && self.program.types.is_copy(t)
+                }
+                ty::Adt(def, params) if def.did().is_local() && params.is_empty() => {
+                    self.program.types.is_copy(t)
+                        || (snapshot == Some(t) && self.program.types.snapshot_cloneable_data(t))
+                        || (def.is_struct()
+                            && def.non_enum_variant().fields.is_empty()
+                            && !def.has_dtor(self.tcx))
+                }
+                _ => scalar(t),
             }
-            ty::Adt(def, params) if def.did().is_local() && params.is_empty() => {
-                self.program.types.is_copy(t)
-                    || (snapshot == Some(t) && self.program.types.snapshot_cloneable_data(t))
-                    || (def.is_struct()
-                        && def.non_enum_variant().fields.is_empty()
-                        && !def.has_dtor(self.tcx))
-            }
-            _ => scalar(t),
         };
         // i128 and u128 both map to (u64, u64). A generic default method
         // cannot select a trait witness on that tuple. Keep the Rust Self
@@ -1163,6 +1184,26 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(())
     }
 
+    pub(super) fn closure_input_moves(&self, ty: Ty<'tcx>) -> Option<Vec<bool>> {
+        let ty::Closure(_, parts) = ty.peel_refs().kind() else {
+            return None;
+        };
+        let sig = parts.as_closure().sig().skip_binder();
+        let inputs: Vec<Ty<'tcx>> = if let [input] = sig.inputs()
+            && let ty::Tuple(fields) = input.kind()
+        {
+            fields.iter().collect()
+        } else {
+            sig.inputs().to_vec()
+        };
+        Some(
+            inputs
+                .iter()
+                .map(|input| !matches!(input.kind(), ty::Ref(..)))
+                .collect(),
+        )
+    }
+
     fn closure_literal(&mut self, expr: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
         let E::Closure(closure) = expr.kind else {
             return Err("function value is not a closure".into());
@@ -1285,7 +1326,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(format!("{name} {{ field0: {item} }}"))
     }
 
-    pub(super) fn function_value(&mut self, arg: &'tcx Expr<'tcx>, expected_moves: Option<&[bool]>) -> Code {
+    pub(super) fn function_value(
+        &mut self,
+        arg: &'tcx Expr<'tcx>,
+        expected_moves: Option<&[bool]>,
+    ) -> Code {
+        if matches!(self.check.expr_ty(arg).peel_refs().kind(), ty::Closure(..))
+            && matches!(arg.kind, E::Path(_) | E::Field(..))
+        {
+            return self.expr(arg);
+        }
         let mut value = arg;
         while let E::Use(inner, _) | E::DropTemps(inner) = value.kind {
             value = inner;
@@ -1702,7 +1752,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // Generated type parameters are Copy unless the driver could prove a
         // move is enough, so a concrete type that moves cannot be passed.
-        let declared = self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder();
+        let specialized_declared = if key.args.is_some() {
+            Some(normalized_signature(self.tcx, key)?)
+        } else {
+            None
+        };
+        let declared = specialized_declared.as_ref().map_or_else(
+            || self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder(),
+            |sig| sig.inputs(),
+        );
         for (input, &arg) in declared.iter().zip(args) {
             let input = input.peel_refs();
             let whole_actual = self.check.expr_ty_adjusted(arg).peel_refs();
@@ -1975,7 +2033,11 @@ impl<'tcx> Lower<'_, 'tcx> {
                 }
                 _ => None,
             };
-            let callable = callable_param.is_some()
+            let concrete_closure_param = matches!(
+                declared.get(index).map(|ty| ty.peel_refs().kind()),
+                Some(ty::Closure(..))
+            );
+            let callable = (callable_param.is_some() || concrete_closure_param)
                 || (fn_pointer_param && {
                     // Blood closures are second-class: a closure literal typed
                     // by an outer generic parameter is refused outright.
@@ -1999,12 +2061,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 binding.to_owned()
             } else if callable {
-                let moves = callable_param.and_then(|param| {
+                let mut moves = callable_param.and_then(|param| {
                     function
                         .callables
                         .get(&param)
                         .map(|callable| callable.moves.clone())
                 });
+                if moves.is_none()
+                    && let Some(ty) = declared.get(index)
+                {
+                    moves = self.closure_input_moves(*ty);
+                }
                 self.function_value(arg, moves.as_deref())?
             } else {
                 self.direct_value(arg)?
@@ -3032,6 +3099,24 @@ impl<'tcx> Lower<'_, 'tcx> {
             let body = self.closure(closure, &names, &mut lines)?;
             lines.push(body);
             return Ok(block(&lines));
+        }
+        if let Some(moves) = self.closure_input_moves(self.check.expr_ty(fun).peel_refs())
+            && matches!(fun.kind, E::Path(_))
+        {
+            let args = args
+                .iter()
+                .enumerate()
+                .map(|(index, arg)| {
+                    self.expr(arg).map(|arg| {
+                        if moves.get(index) == Some(&true) {
+                            format!("move {arg}")
+                        } else {
+                            arg
+                        }
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            return Ok(format!("{}({})", self.expr(fun)?, args.join(", ")));
         }
         if let ty::Param(param) = self.check.expr_ty(fun).peel_refs().kind()
             && matches!(fun.kind, E::Path(_))
