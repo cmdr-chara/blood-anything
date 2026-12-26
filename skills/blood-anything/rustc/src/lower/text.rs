@@ -417,7 +417,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
-    fn reverse_text(
+    fn search_text(
         &mut self,
         method: &str,
         receiver: &'tcx Expr<'tcx>,
@@ -433,14 +433,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         let pat = self.check.expr_ty(pattern).peel_refs();
         if matches!(pat.kind(), ty::Array(c, _) | ty::Slice(c) if c.is_char()) {
-            let helper = if method == "rfind" {
-                "baRfindChars"
-            } else {
-                "baStripSuffixChars"
+            let helper = match method {
+                "find" | "contains" => "baFindChars",
+                "rfind" => "baRfindChars",
+                "strip_suffix" => "baStripSuffixChars",
+                _ => return Err(format!("{method} pattern")),
             };
             let set = self.char_set_expr(pattern);
             self.helper(helper);
-            return Ok(format!("{helper}({input}, {})", self.expr(set)?));
+            let call = format!("{helper}({input}, {})", self.expr(set)?);
+            return Ok(if method == "contains" {
+                format!("{call}.is_some()")
+            } else {
+                call
+            });
         }
         let by = if pat.is_char() {
             format!("std.text.from_scalar({})", self.expr(pattern)?)
@@ -453,11 +459,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         } else {
             return Err(format!("{method} pattern"));
         };
-        if method == "rfind" {
-            return Ok(format!("(try std.text.rfind({input}, {by})).ok()"));
+        match method {
+            "find" | "rfind" => Ok(format!("(try std.text.{method}({input}, {by})).ok()")),
+            "contains" => Ok(format!("({input}).contains({by})")),
+            "strip_suffix" => {
+                self.helper("baStripSuffix");
+                Ok(format!("baStripSuffix({input}, {by})"))
+            }
+            _ => Err(format!("{method} pattern")),
         }
-        self.helper("baStripSuffix");
-        Ok(format!("baStripSuffix({input}, {by})"))
     }
 
     pub(super) fn text_matches(
@@ -467,8 +477,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let options = match method {
-            "strip_suffix" | "rfind" if let [pattern] = args => {
-                return self.reverse_text(method, receiver, pattern).map(Some);
+            "strip_suffix" | "rfind" | "find" | "contains" if let [pattern] = args => {
+                return self.search_text(method, receiver, pattern).map(Some);
             }
             "trim" | "trim_start" | "trim_end" => {
                 self.helper("baTrim");
