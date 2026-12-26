@@ -168,7 +168,11 @@ test "projected callback mutates backing and handles zero dimensions" {
                 text=True,
             )
             self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
-            self.assertIn("executed=4 passed=4 failed=0", native.stdout + native.stderr)
+            expected_tests = len(re.findall(r"^test\s", blood, re.MULTILINE))
+            self.assertIn(
+                f"executed={expected_tests} passed={expected_tests} failed=0",
+                native.stdout + native.stderr,
+            )
 
     def test_projected_callback_rejects_mutable_input(self):
         with tempfile.TemporaryDirectory() as temporary:
