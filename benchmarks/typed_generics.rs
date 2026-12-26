@@ -7037,7 +7037,7 @@ fn comparison_results() {
 }
 
 fn text_encoding_oracles() {
-    use the_algorithms_rust::ciphers::{base32_decode, base32_encode, base85_decode};
+    use the_algorithms_rust::ciphers::{base32_decode, base32_encode, base85_decode, decode_ascii};
     use the_algorithms_rust::hashing::md5_hex;
 
     println!("test \"base encodings and hex digest\" {{");
@@ -7067,6 +7067,59 @@ fn text_encoding_oracles() {
         let expected = base32_decode(input).expect_err("invalid input");
         println!("    let bad{case}: Vec<u8> = {input:?}");
         println!("    assert match (try base32_decode(bad{case})) {{ .Err(e) => e.value == {expected:?}, .Ok(_) => false }}");
+    }
+    for (case, input) in [
+        "",
+        "44 23 24 43 24 43 11 44 15 43 44 ",
+        "94 63 64 83 64 48 77 00 05 47 48 ",
+        "11 22 33 4",
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("    assert decode_ascii({input:?}) == {:?}", decode_ascii(input));
+    }
+    println!("}}\n");
+}
+
+fn json_utf8_as_str_oracle() {
+    println!("pub struct WitnessJsonRead {{ line: u64, column: u64, failed: bool }}");
+    println!("fn witness_json_error() -> Error {{ Error {{ err: ErrorImpl {{ code: ErrorCode.EofWhileParsingString, line: 0, column: 0 }} }} }}");
+    println!("impl BaTrait_read_Read for WitnessJsonRead {{");
+    println!("    fn byte_offset(arg0: Self) -> u64 {{ 0 }}");
+    println!("    fn decode_hex_escape(mut arg0: Self) -> std.Result<u16, Error> {{ .Err(witness_json_error()) }}");
+    println!("    fn discard(mut arg0: Self) -> () {{ () }}");
+    println!("    fn ignore_str(mut arg0: Self) -> std.Result<(), Error> {{ .Ok(()) }}");
+    println!("    fn next(mut arg0: Self) -> std.Result<Option<u8>, Error> {{ .Ok(Option<u8>.None) }}");
+    println!("    fn peek(mut arg0: Self) -> std.Result<Option<u8>, Error> {{ .Ok(Option<u8>.None) }}");
+    println!("    fn peek_position(arg0: Self) -> Position {{ Position {{ line: arg0.line, column: arg0.column }} }}");
+    println!("    fn position(arg0: Self) -> Position {{ Position {{ line: arg0.line, column: arg0.column }} }}");
+    println!("    fn set_failed(mut arg0: Self, mut arg1: bool) -> () {{ arg0.failed = arg1 }}");
+    println!("}}");
+    println!("test \"json as_str utf8 positions\" {{");
+    for (case, (bytes, line, column)) in [
+        (b"text".as_slice(), 3u64, 10u64),
+        (&[0xff], 4, 10),
+        (&[b'a', 0xff], 5, 12),
+        (&[b'a', 0xe1, 0x80], 6, 20),
+    ]
+    .iter()
+    .enumerate()
+    {
+        println!("    let bytes{case}: Vec<u8> = {bytes:?}");
+        println!("    let reader{case} = WitnessJsonRead {{ line: {line}, column: {column}, failed: false }}");
+        match std::str::from_utf8(bytes) {
+            Ok(text) => println!(
+                "    assert match (try as_str<WitnessJsonRead>(reader{case}, bytes{case})) {{ .Ok(s) => s == {text:?}, .Err(_) => false }}"
+            ),
+            Err(error) => {
+                let expected_column = column.saturating_sub(bytes.len() as u64 - error.valid_up_to() as u64);
+                println!("    assert match (try as_str<WitnessJsonRead>(reader{case}, bytes{case})) {{");
+                println!("        .Err(e) => e.value.err.line == {line} && e.value.err.column == {expected_column} && match e.value.err.code {{ .InvalidUnicodeCodePoint => true, _ => false }},");
+                println!("        .Ok(_) => false");
+                println!("    }}");
+            }
+        }
     }
     println!("}}\n");
 }
@@ -7990,6 +8043,7 @@ fn main() {
             typed_witness::json();
             typed_witness::json_maps();
             json_cursors();
+            json_utf8_as_str_oracle();
             typed_fmt::json();
             typed_fmt::debug_json();
             json_numbers();
