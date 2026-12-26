@@ -179,6 +179,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             error_value: false,
             constant: false,
             projection: None,
+            method_types: Vec::new(),
             concrete_witness: false,
         });
         let owner = trait_name(tcx, owner);

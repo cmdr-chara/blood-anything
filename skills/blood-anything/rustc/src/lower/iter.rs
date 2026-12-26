@@ -2438,6 +2438,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             error_value: false,
             constant: false,
             projection: None,
+            method_types: Vec::new(),
             concrete_witness: false,
         });
         setup.push(format!("let {count}: u64 = {}", self.expr(limit)?));

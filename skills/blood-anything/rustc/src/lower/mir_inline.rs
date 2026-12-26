@@ -478,6 +478,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             error_value: false,
             constant: true,
             projection: None,
+            method_types: Vec::new(),
             concrete_witness: false,
         });
         let owner_name = trait_name(tcx, owner);
@@ -993,6 +994,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             error_value: false,
             constant: false,
             projection: projection.map(|assoc| (assoc, method_args)),
+            method_types: Vec::new(),
             concrete_witness: false,
         });
         let owner_name = trait_name(self.tcx(), owner);

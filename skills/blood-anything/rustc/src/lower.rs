@@ -3310,6 +3310,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             error_value: false,
             constant: false,
             projection: Some((assoc, alias.args)),
+            method_types: Vec::new(),
             concrete_witness: false,
         });
         let parameter = type_param_name(param.name, param.index);
@@ -4985,6 +4986,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 error_value: false,
                 constant: false,
                 projection: None,
+                method_types: Vec::new(),
                 concrete_witness: false,
             });
             let name = crate::types::trait_name(self.tcx, owner);

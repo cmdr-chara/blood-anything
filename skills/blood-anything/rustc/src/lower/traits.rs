@@ -1,7 +1,7 @@
 use super::*;
 use crate::types::{
     encodes_trait_type_parameters, projection_name, projection_owner_name, result_parts,
-    trait_includes, trait_name,
+    trait_includes, trait_name, type_param_name,
 };
 use rustc_middle::ty::TypeVisitableExt;
 
@@ -202,6 +202,10 @@ pub struct Operation<'tcx> {
     pub constant: bool,
     // The associated type and the Rust arguments of the projected operation.
     pub projection: Option<(DefId, ty::GenericArgsRef<'tcx>)>,
+    // Method-level type parameters fixed by the use site, keyed by their
+    // trait-method parameter name. Witness generation uses these only when
+    // the instantiation is concrete enough to render inside the impl.
+    pub method_types: Vec<(String, Ty<'tcx>)>,
     pub concrete_witness: bool,
 }
 
@@ -664,6 +668,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             error_value: false,
             constant: true,
             projection: projection.map(|assoc| (assoc, args)),
+            method_types: Vec::new(),
             concrete_witness: false,
         });
         let owner = trait_name(tcx, owner);
@@ -720,6 +725,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 error_value: false,
                 constant: false,
                 projection: None,
+                method_types: Vec::new(),
                 concrete_witness: false,
             });
             let clone_trait = trait_name(self.tcx, clone_owner);
@@ -838,6 +844,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         error_value: false,
                         constant: false,
                         projection: None,
+                        method_types: Vec::new(),
                         concrete_witness: false,
                     });
                     format!("{owner_name}.{}(move {{value}})", method_name.as_str())
@@ -870,6 +877,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         error_value: false,
                         constant: false,
                         projection: None,
+                        method_types: Vec::new(),
                         concrete_witness: false,
                     });
                     format!("{owner_name}.next(mut {{value}})")
@@ -904,6 +912,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         error_value: false,
                         constant: false,
                         projection: None,
+                        method_types: Vec::new(),
                         concrete_witness: false,
                     });
                     format!("{owner_name}.size_hint({{value}})")
@@ -1236,12 +1245,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         let forwarded = self.program.functions[&self.key].copied_callback == Some(method)
             && owner == tr
             && site.first().and_then(|arg| arg.as_type()) == Some(tcx.types.self_param);
+        let callable_parameter = |ty: Ty<'tcx>| {
+            matches!(ty.kind(), ty::Param(param)
+                if self.program.functions[&self.key].callables.contains_key(&param.index))
+        };
         if !forwarded
             && site
                 .iter()
                 .skip(parents)
                 .filter_map(|arg| arg.as_type())
-                .any(|ty| !representable_method_arg(ty))
+                .any(|ty| !representable_method_arg(ty) && !callable_parameter(ty))
         {
             return Err("generic trait operation".into());
         }
@@ -1315,12 +1328,28 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
         };
         for (index, (&arg, &raw_ty)) in args.iter().zip(sig.inputs()).enumerate() {
-            if forwarded && let ty::Param(param) = raw_ty.kind() {
-                let callback = self.program.functions[&self.key]
+            if let ty::Param(param) = raw_ty.kind()
+                && let Some(callback) = self.program.functions[&self.key]
                     .callables
                     .get(&param.index)
-                    .ok_or("generic trait operation")?;
-                params.push(format!("arg{index}: {}", callback.text));
+            {
+                let mut text = callback.text.clone();
+                if let Some(ty::Param(implementor_param)) = implementor.map(|ty| ty.kind()) {
+                    for (caller, (source_owner, source_param, assoc)) in
+                        &self.program.functions[&self.key].projection_sources
+                    {
+                        if *source_param == implementor_param.index
+                            && trait_includes(tcx, owner, *source_owner)
+                        {
+                            text = replace_type_token(
+                                &text,
+                                caller,
+                                &projection_name(tcx, "Self", *assoc),
+                            );
+                        }
+                    }
+                }
+                params.push(format!("arg{index}: {text}"));
                 values.push(lowered[index].take().unwrap());
                 continue;
             }
@@ -1541,6 +1570,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         error_value: false,
                         constant: false,
                         projection: None,
+                        method_types: Vec::new(),
                         concrete_witness: false,
                     });
                     let clone_trait = trait_name(self.tcx, clone_owner);
@@ -1786,6 +1816,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("recursive concrete trait witness".into());
         }
         let owner_name = trait_name(tcx, owner);
+        let method_types = tcx
+            .generics_of(method)
+            .own_params
+            .iter()
+            .filter_map(|param| {
+                if !matches!(param.kind, ty::GenericParamDefKind::Type { .. }) {
+                    return None;
+                }
+                let actual = site.get(param.index as usize)?.as_type()?;
+                Some((type_param_name(param.name, param.index), actual))
+            })
+            .collect();
         let operation = Operation {
             owner,
             method,
@@ -1797,6 +1839,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             error_value,
             constant: false,
             projection: projection.map(|assoc| (assoc, site)),
+            method_types,
             concrete_witness: implementor
                 .is_some_and(|implementor| !implementor.has_non_region_param()),
         };
