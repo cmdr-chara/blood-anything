@@ -19,7 +19,10 @@ pub fn forward<T: Copy>(_value: T) -> Site { get() }
 pub fn concrete() -> Site { forward(17u32) }
 pub fn other() -> Site { Location::caller() }
 macro_rules! via { () => { get() }; }
-pub fn wrapper() -> Site { via!() }
+macro_rules! nested { () => { via!() }; }
+pub fn wrapper() -> Site { nested!() }
+pub fn unicode() -> Site { /* 水 */ get() }
+pub fn closure() -> Site { let f = || get(); f() }
 pub struct Marker;
 impl Marker {
     #[track_caller]
@@ -27,8 +30,20 @@ impl Marker {
 }
 pub fn method() -> Site { Marker.site() }
 pub fn indirect() -> Site { let f: fn() -> Site = get; f() }
+pub fn invoke(f: fn() -> Site) -> Site { f() }
+pub fn callback() -> Site { invoke(get) }
+pub trait Tracked {
+    #[track_caller]
+    fn location(&self) -> Site;
+}
+impl Tracked for Marker {
+    fn location(&self) -> Site { Location::caller() }
+}
+pub fn generic<T: Tracked>(x: &T) -> Site { x.location() }
+pub fn qualified<T: Tracked>(x: &T) -> Site { Tracked::location(x) }
+pub fn direct() -> Site { generic(&Marker) }
 pub fn main() {
-    for loc in [concrete(), other(), wrapper(), method()] {
+    for loc in [concrete(), other(), wrapper(), method(), unicode(), closure()] {
         println!("{} {} {}", loc.file(), loc.line(), loc.column());
     }
 }
@@ -50,8 +65,13 @@ class CallerLocation(unittest.TestCase):
             report = json.loads((port / "translation.json").read_text())
             todos = {f["name"]: f["todo"] for f in report["functions"]}
             self.assertIsNotNone(todos["indirect"])
+            self.assertIsNone(todos["invoke"])
+            self.assertIsNotNone(todos["callback"])
+            for name in ("Marker_location", "generic", "qualified"):
+                self.assertEqual(todos[name], "track_caller trait operation", name)
+            self.assertIsNotNone(todos["direct"])
             tests = ["namespace baport"]
-            names = ["concrete", "other", "wrapper", "method"]
+            names = ["concrete", "other", "wrapper", "method", "unicode", "closure"]
             for name, location in zip(names, locations, strict=True):
                 file, line, column = location.rsplit(" ", 2)
                 tests.extend([
@@ -74,4 +94,4 @@ class CallerLocation(unittest.TestCase):
                 ["blood", "test", "--engine", "native", "--db", root / "test.db"],
                 cwd=port, env=env, text=True,
             )
-            self.assertIn("executed=4 passed=4 failed=0 skipped=0 refused=0", output)
+            self.assertIn("executed=6 passed=6 failed=0 skipped=0 refused=0", output)

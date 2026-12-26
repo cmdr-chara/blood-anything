@@ -1381,6 +1381,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         site_override: Option<ty::GenericArgsRef<'tcx>>,
     ) -> Code {
         let tcx = self.tcx;
+        // Local trait implementations can observe the Rust caller, but their
+        // generated witness operations have no parameter for its location.
+        // Dependency operations use the external provider's own contract.
+        if method.is_local() && track_caller(tcx, method) {
+            return Err("track_caller trait operation".into());
+        }
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
         // A default method no local impl overrides can usually call the
         // extracted free function directly. Copied-callback defaults instead
