@@ -227,6 +227,31 @@ fn effect(a: &Rc<Entry<u32>>, n: &mut u32) -> u32 {
         self.assertIn("Entry.guard", todos["hidden"])
         self.assertIn("Entry.flags", todos["interior"])
 
+    def test_reject_custom_deref_between_identical_views(self):
+        todos = self.translate("""
+use std::rc::Rc;
+struct A;
+struct B;
+struct Item<T> { count: u32, hidden: Rc<T> }
+impl std::ops::Deref for Item<A> {
+    type Target = Item<B>;
+    fn deref(&self) -> &Item<B> { panic!() }
+}
+impl Item<B> {
+    fn value(&self) -> u32 { self.count }
+}
+fn read(x: &Item<B>) -> u32 { x.count }
+fn field(x: &Rc<Item<A>>) -> u32 { x.as_ref().count }
+fn method(x: &Rc<Item<A>>) -> u32 { x.value() }
+fn direct(x: &Rc<Item<A>>) -> u32 { read(x) }
+fn projected(x: &Rc<Item<A>>) -> u32 { read(x.as_ref()) }
+fn alias(x: &Rc<Item<A>>) -> u32 { let y: &Item<B> = x; y.count }
+fn chain(x: &Rc<Item<A>>) -> u32 { let y = x.as_ref(); y.value() }
+""")
+        self.assertIsNone(todos["field"])
+        for name in ("method", "direct", "projected", "alias", "chain"):
+            self.assertIn("custom deref", todos[name], name)
+
     def test_scalar_and_text_reborrows(self):
         code = """
 use std::rc::Rc;
