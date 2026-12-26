@@ -16,6 +16,22 @@ CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
 
 
 SOURCE = r'''
+pub trait Encoding {
+    type Bits: Copy;
+    const LEADING: Self::Bits;
+}
+impl Encoding for f32 {
+    type Bits = u32;
+    const LEADING: Self::Bits = 1 << 23;
+}
+impl Encoding for f64 {
+    type Bits = u64;
+    const LEADING: Self::Bits = 1 << 52;
+}
+pub fn leading<T: Encoding>(_: T) -> T::Bits { T::LEADING }
+pub fn leading32() -> u32 { leading(1f32) }
+pub fn leading64() -> u64 { leading(1f64) }
+
 pub trait Format {
     const BIAS: u32;
     const PRECISION: u32;
@@ -68,6 +84,12 @@ fn main() {
         println!("    assert double({x}) == {}", double(x));
         println!("}}");
     }
+    println!("test \"associated integer widths\" {{");
+    println!("    assert leading<u32, f32>(move 1.0f32) == {}u32", leading(1f32));
+    println!("    assert leading<u64, f64>(move 1.0f64) == {}u64", leading(1f64));
+    println!("    assert leading32() == {}u32", leading32());
+    println!("    assert leading64() == {}u64", leading64());
+    println!("}}");
     println!("test \"caller parameters\" {{");
     println!("    assert threshold<f32, f64>(move 0.0f32, move 0.0f64) == {}", threshold(0f32, 0f64));
     println!("    assert threshold<f64, f32>(move 0.0f64, move 0.0f32) == {}", threshold(0f64, 0f32));
@@ -101,7 +123,7 @@ class InherentConstants(unittest.TestCase):
                         "-o", exe], check=True)
         (self.port / "oracle_test.blood").write_bytes(subprocess.check_output([exe]))
         result = subprocess.check_output(["blood", "test"], cwd=self.port, text=True)
-        self.assertIn("passed=12 failed=0 skipped=0 refused=0", result)
+        self.assertIn("passed=13 failed=0 skipped=0 refused=0", result)
 
     def test_reject_unsupported_initializers(self):
         report = self.translate(SOURCE + r'''

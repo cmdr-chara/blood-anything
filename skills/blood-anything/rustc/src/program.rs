@@ -3027,15 +3027,14 @@ fn constant_value<'tcx>(
     id: DefId,
     args: ty::GenericArgsRef<'tcx>,
 ) -> Result<String, String> {
-    let ty = tcx.type_of(id).instantiate(tcx, args).skip_normalization();
+    let env = ty::TypingEnv::fully_monomorphized();
+    let ty = tcx
+        .try_normalize_erasing_regions(env, tcx.type_of(id).instantiate(tcx, args))
+        .map_err(|_| "unresolved associated constant type")?;
     let width = scalar_width(tcx, ty).ok_or("unsupported associated scalar")?;
     let constant = rustc_middle::mir::UnevaluatedConst::new(id, args);
     let value = tcx
-        .const_eval_resolve(
-            ty::TypingEnv::fully_monomorphized(),
-            constant,
-            rustc_span::DUMMY_SP,
-        )
+        .const_eval_resolve(env, constant, rustc_span::DUMMY_SP)
         .map_err(|_| format!("unevaluated constant {}", tcx.def_path_str(id)))?;
     let bits = value
         .try_to_bits(Size::from_bits(width))
