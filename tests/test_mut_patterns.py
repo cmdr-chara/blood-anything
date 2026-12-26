@@ -548,3 +548,66 @@ pub fn valid() -> i32 { 1 }
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         for name in ["alias", "saved"]:
             self.assertEqual(todos[name], "unsafe Option::as_mut alias use")
+
+    def test_vec_payload_remove(self):
+        report = self.translate("""
+enum Scope { All, Local(Vec<i64>) }
+struct Store { scope: Scope }
+impl Store {
+    fn remove(&mut self, needle: i64) {
+        if let Scope::Local(items) = &mut self.scope {
+            if let Some(i) = items.iter().position(|&x| x == needle) {
+                items.remove(i);
+            }
+        }
+    }
+}
+pub fn remove_one(n: i64) -> i64 {
+    let mut store = Store { scope: Scope::Local(vec![1, 2, 1]) };
+    store.remove(n);
+    match store.scope { Scope::Local(v) => v.len() as i64 * 100 + v[0] * 10 + v[1], _ => 0 }
+}
+fn take_last(data: &mut Option<Vec<i32>>, n: i32) -> i32 {
+    if let Some(items) = data.as_mut() {
+        if let Some(i) = items.iter().rposition(|&x| x == n) {
+            return items.remove(i);
+        }
+    }
+    0
+}
+pub fn removed(n: i32) -> i32 {
+    let mut list = Some(vec![1, 2, 1]);
+    let x = take_last(&mut list, n);
+    match list { Some(v) => x * 100 + v[0] * 10 + v[1], _ => 0 }
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["remove_one", "removed"])
+        self.assertEqual(report["verified_samples"], 256)
+        (self.port / "remove_test.blood").write_text("""namespace baport
+test "position removes the first match, rposition the last" {
+    assert remove_one(1) == 221 && remove_one(2) == 211 && remove_one(4) == 312
+    assert removed(1) == 112 && removed(2) == 211 && removed(4) == 12
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_vec_payload_search_rejections(self):
+        report = self.translate("""
+fn saved(data: &mut Option<Vec<i32>>) {
+    if let Some(items) = data.as_mut() {
+        let mut it = items.iter();
+        if let Some(i) = it.position(|&x| x == 0) { items.remove(i); }
+    }
+}
+fn borrowed(data: &mut Option<Vec<i32>>) -> Option<&i32> {
+    if let Some(items) = data.as_mut() {
+        return items.iter().find(|&&x| x == 0);
+    }
+    None
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        for name in ["saved", "borrowed"]:
+            self.assertEqual(todos[name], "unsafe Option::as_mut alias use")

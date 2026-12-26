@@ -9226,7 +9226,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             E::MethodCall(_, receiver, args, _) => {
                 let call = self.method(e, receiver, args)?;
                 if let Some(store) = self.payload_stores.get(&e.hir_id) {
-                    return Ok(block(&[call, store.clone()]));
+                    if self.check.expr_ty(e).is_unit() {
+                        return Ok(block(&[call, store.clone()]));
+                    }
+                    // Vec::remove returns the removed element. Commit only
+                    // after the call succeeds and preserve that value.
+                    let result =
+                        self.unique_local(format!("baRemoved{}", e.hir_id.local_id.as_u32()));
+                    return Ok(block(&[
+                        format!("let {result} = {call}"),
+                        store.clone(),
+                        result,
+                    ]));
                 }
                 Ok(call)
             }
@@ -9937,11 +9948,28 @@ impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
                 self.tcx.crate_name(method.krate).as_str(),
                 self.tcx.item_name(method).as_str(),
             ) {
-                ("alloc", "clear" | "push") | ("core", "fill") => {
+                ("alloc", "clear" | "push" | "remove") | ("core", "fill") => {
                     self.writes.push(place.hir_id);
                     true
                 }
                 ("alloc", "len" | "is_empty") => true,
+                // These consumers return an index and cannot retain a loan.
+                ("core", "iter") => {
+                    let Some((_, hir::Node::Expr(search))) = parents.next() else {
+                        return false;
+                    };
+                    matches!(search.kind, E::MethodCall(_, recv, ..) if recv.hir_id == place.hir_id)
+                        && self
+                            .check
+                            .type_dependent_def_id(search.hir_id)
+                            .is_some_and(|method| {
+                                self.tcx.crate_name(method.krate).as_str() == "core"
+                                    && matches!(
+                                        self.tcx.item_name(method).as_str(),
+                                        "position" | "rposition"
+                                    )
+                            })
+                }
                 ("core", "get_mut" | "first_mut" | "last_mut") => self.element_writes(place),
                 _ => false,
             };
