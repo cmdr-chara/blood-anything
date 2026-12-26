@@ -33,6 +33,111 @@ class StdMethods(unittest.TestCase):
         report = json.loads((output / "translation.json").read_text())
         return report, {item["name"]: item for item in report["functions"]}
 
+    def test_pop_scalar_and_parse_predicates(self):
+        source = self.root / "text.rs"
+        source.write_text("""
+fn next_index(calls: &mut usize) -> usize {
+    *calls += 1;
+    *calls - 1
+}
+fn take(text: &mut String) -> u32 {
+    text.pop().unwrap_or('?') as u32
+}
+pub fn popped(n: u32) -> u64 {
+    let text = match n % 6 {
+        0 => "", 1 => "ab", 2 => "abé", 3 => "ab中", 4 => "ab𝄞", _ => "é",
+    };
+    let mut words = vec![text.to_string(), "other".to_string()];
+    let mut calls = 0;
+    let first = words[next_index(&mut calls)].pop().unwrap_or('!') as u64;
+    let second = take(&mut words[0]) as u64;
+    (first << 32) | (second << 8) | ((words[0].len() as u64) << 4) | calls as u64
+}
+pub fn predicates(n: u32) -> u32 {
+    let text = match n % 10 {
+        0 => "", 1 => "-128", 2 => "+127", 3 => "128", 4 => "ff",
+        5 => "100", 6 => "０", 7 => "1.5", 8 => " 1", _ => "NaN",
+    };
+    let mut calls = 0;
+    let words = [text, "bad"];
+    let ok = words[next_index(&mut calls)].parse::<i8>().is_ok();
+    let bad = ({ calls = calls * 10 + 2; u8::from_str_radix })(
+        { calls = calls * 10 + 3; text },
+        { calls = calls * 10 + 4; 16 },
+    ).is_err();
+    let float = text.parse::<f32>().is_ok();
+    let bytes = [n as u8];
+    let invalid = ({ calls = calls * 10 + 5; std::str::from_utf8 })(
+        { calls = calls * 10 + 6; &bytes },
+    ).is_err();
+    calls as u32 * 16 + ok as u32 + 2 * bad as u32 + 4 * float as u32 + 8 * invalid as u32
+}
+""")
+        report, items = self.translate(
+            source, self.root / "port", "--verify", "--edges", "--count", "128"
+        )
+        for item in items.values():
+            self.assertIsNone(item["todo"], item["name"])
+        self.assertCountEqual(report["verified_symbols"], ["popped", "predicates"])
+        self.assertEqual(report["verified_samples"], 256)
+
+    def test_integer_midpoint_and_float_abs(self):
+        source = self.root / "numbers.rs"
+        functions = {}
+        for prefix in ("i", "u"):
+            for width in (8, 16, 32, 64):
+                ty = f"{prefix}{width}"
+                functions[f"mid_{ty}"] = (
+                    f"pub fn mid_{ty}(x: {ty}, y: {ty}) -> {ty} {{ {ty}::midpoint(x, y) }}"
+                )
+        source.write_text("\n".join(functions.values()) + """
+pub fn order(x: i32) -> i32 {
+    let mut n = 0;
+    let a = { n += 1; x }.midpoint({ n = n * 10 + 2; 17 });
+    a ^ (i32::midpoint(-5, 2) + n)
+}
+pub fn first(x: u64) -> u64 {
+    let mut n = x;
+    n.midpoint({ n = n.wrapping_add(3); n })
+}
+pub fn abs32(x: u32) -> u32 { f32::abs(f32::from_bits(x)).to_bits() }
+pub fn abs64(x: u64) -> u64 {
+    let mut calls = 0;
+    let v = ({ calls += 1; f64::abs })({ calls = calls * 10 + 2; f64::from_bits(x) });
+    v.to_bits() ^ calls ^ f64::abs(-1.5).to_bits()
+}
+""")
+        report, _ = self.translate(
+            source, self.root / "numbers", "--verify", "--edges", "--count", "256"
+        )
+        expected = [*functions, "order", "first", "abs32", "abs64"]
+        self.assertCountEqual(report["verified_symbols"], expected)
+        self.assertEqual(report["verified_samples"], 256 * len(expected))
+        # Exercise mixed extremes too. The CLI uses the same edge for both operands.
+        output = self.root / "numbers"
+        (output / "pairs.rs").write_text("""
+mod bindings;
+fn main() {
+    for a in 0..=u8::MAX {
+        for b in 0..=u8::MAX {
+            assert_eq!(bindings::mid_u8(a, b), Ok(a.midpoint(b)));
+            let (x, y) = (a as i8, b as i8);
+            assert_eq!(bindings::mid_i8(x, y), Ok(x.midpoint(y)));
+        }
+    }
+    for x in [i64::MIN, -3, -1, 0, 1, i64::MAX] {
+        for y in [i64::MIN, -3, -1, 0, 1, i64::MAX] {
+            assert_eq!(bindings::mid_i64(x, y), Ok(x.midpoint(y)));
+        }
+    }
+}
+""")
+        subprocess.run(
+            ["rustc", f"+{TOOLCHAIN}", "--edition=2024", "-Awarnings", "pairs.rs", "-L", "."],
+            cwd=output, check=True,
+        )
+        subprocess.run([output / "pairs"], check=True)
+
     def test_std_method_batch(self):
         source = self.root / "stdm.rs"
         source.write_text("""

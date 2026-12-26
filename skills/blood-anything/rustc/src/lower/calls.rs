@@ -5367,6 +5367,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 return code;
             }
             match (tcx.item_name(id).as_str(), rest) {
+                ("abs", []) => return self.float_operation(e, float, arg, "abs", "abs", rest),
                 ("from_bits", []) => {
                     return Ok(format!(
                         "{}.from_bits({})",
@@ -6187,13 +6188,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let input = self.check.expr_ty(bytes).peel_refs();
-        if !matches!(input.kind(), ty::Slice(element) if *element == self.tcx.types.u8) {
+        if !matches!(input.kind(), ty::Slice(element) | ty::Array(element, _)
+            if *element == self.tcx.types.u8)
+        {
             return Ok(None);
         }
-        let input = self.expr(bytes)?;
-        Ok(Some(format!(
-            "match (try std.text.from_utf8_slice({input})) {{ .Ok(baUtf8Text) => Option<str>.Some(baUtf8Text), .Err(_) => Option<str>.None }}"
-        )))
+        self.with_callee(fun, |lower| {
+            let input = lower.expr(bytes)?;
+            Ok(format!(
+                "match (try std.text.from_utf8_slice({input})) {{ .Ok(baUtf8Text) => Option<str>.Some(baUtf8Text), .Err(_) => Option<str>.None }}"
+            ))
+        })
+        .map(Some)
     }
 
     // u64::from_str_radix(text, radix) and kin collapse to the same Option
@@ -6239,13 +6245,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         let suffix = call.hir_id.local_id.as_u32();
         let text_local = format!("baRadixText{suffix}");
         let radix_local = format!("baRadix{suffix}");
-        let radix_expr = self.expr(radix)?;
         let radix_wide_expr = if radix_ty_str == radix_wide {
             radix_local.clone()
         } else {
             format!("({radix_local}).to_{radix_wide}()")
         };
-        let text_expr = self.expr(text)?;
         let inner = format!("{helper}({text_local}, {radix_wide_expr}, {max})");
         let inner = if number == wide {
             inner
@@ -6255,12 +6259,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             )
         };
         let text_ty_str = self.ty(self.check.expr_ty(text))?;
-        Ok(Some(crate::lower::block(&[
-            format!("let {text_local}: {text_ty_str} = {text_expr}"),
-            format!("let {radix_local}: {radix_ty_str} = {radix_expr}"),
-            format!("assert {radix_local} >= 2 && {radix_local} <= 36"),
-            inner,
-        ])))
+        self.with_callee(fun, |lower| {
+            Ok(block(&[
+                format!("let {text_local}: {text_ty_str} = {}", lower.expr(text)?),
+                format!("let {radix_local}: {radix_ty_str} = {}", lower.expr(radix)?),
+                format!("assert {radix_local} >= 2 && {radix_local} <= 36"),
+                inner,
+            ]))
+        })
+        .map(Some)
     }
 
     // Share the receiver and index evaluation between method syntax and
@@ -10898,6 +10905,24 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             return Ok(format!("{}[{}]", self.expr(receiver)?, self.expr(index)?));
         }
+        // Result predicates discard the parse error and only inspect the tag.
+        if matches!(name, "is_ok" | "is_err")
+            && args.is_empty()
+            && result_parts(tcx, ty).is_some()
+            && tcx.trait_of_assoc(id).is_none()
+            && tcx.crate_name(id.krate).as_str() == "core"
+            && let Some(parsed) = self
+                .parse_number(receiver)?
+                .or(self.parse_radix(receiver)?)
+                .or(self.utf8_text(receiver)?)
+        {
+            let predicate = if name == "is_ok" {
+                "is_some"
+            } else {
+                "is_none"
+            };
+            return Ok(format!("({parsed}).{predicate}()"));
+        }
         if matches!(name, "is_ok" | "is_err")
             && args.is_empty()
             && let Some((dest, _)) = result_parts(tcx, ty)
@@ -11511,6 +11536,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                     "(if {recv}.len() == 0 {{ {output}.None }} else {{ {output}.Some({recv}[{index}].clone()) }})"
                 ));
             }
+        }
+        if string && name == "pop" && args.is_empty() && self.inherent_string_method(id) {
+            let mut lines = Vec::new();
+            let recv = self.vector_edit_place(receiver, &mut lines)?;
+            self.helper("baPopChar");
+            lines.push(format!("baPopChar(mut {recv})"));
+            return Ok(block(&lines));
         }
         if string
             && name == "truncate"

@@ -493,7 +493,8 @@ impl<'tcx> Lower<'_, 'tcx> {
         let suffix = e.hir_id.local_id.as_u32();
         // The pow loop mutates both operands. A computed RHS may also
         // overwrite the receiver's source, so snapshot both in Rust order.
-        let snapshot = name == "pow" || args.iter().any(|arg| !self.simple_integer_chain(arg));
+        let snapshot = matches!(name, "pow" | "midpoint")
+            || args.iter().any(|arg| !self.simple_integer_chain(arg));
         let mut lines = Vec::new();
         let mut operand = |expr: &'tcx Expr<'tcx>, prefix: &str| -> Code {
             let mapped = self.ty(self.check.expr_ty(expr).peel_refs())?;
@@ -520,6 +521,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             String::new()
         };
         let result = match (name, args) {
+            ("midpoint", [_]) => {
+                // Split the sum into common and differing bits to avoid
+                // overflow. A signed shift rounds down, so negative odd
+                // sums need one step back towards zero.
+                let diff = self.unique_local(format!("baDiff{suffix}"));
+                let floor = self.unique_local(format!("baFloor{suffix}"));
+                lines.push(format!("let {diff}: {ty} = {x} ^ {y}"));
+                lines.push(format!("let {floor}: {ty} = ({x} & {y}) + ({diff} >> 1)"));
+                if integer.is_signed() {
+                    format!("if {floor} < 0 {{ {floor} + ({diff} & 1) }} else {{ {floor} }}")
+                } else {
+                    floor
+                }
+            }
             ("swap_bytes", []) if integer.is_signed() => {
                 format!("{x}.to_{unsigned}().swap_bytes().to_{ty}()")
             }

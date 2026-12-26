@@ -881,6 +881,14 @@ const LOSSY_UTF16: &str = r#"fn baLossyUtf16(units: [u16]) -> str {
     out
 }"#;
 
+const POP_CHAR: &str = "fn baPopChar(mut text: str) -> Option<u32> {
+    if text.len() == 0 { return .None }
+    let at = std.text.floor_char_boundary(text, text.len() - 1)
+    let scalar = std.text.scalar_at(text, at)
+    text = (text[0..at]).clone()
+    .Some(scalar)
+}";
+
 const BYTE_CURSOR: &str = "fn baReadByte(text: str, mut at: u64) -> Option<u8> {
     let bytes: [u8] = text
     if at == bytes.len() { return .None }
@@ -1139,6 +1147,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baEqAsciiBytes" => &[EQ_ASCII_BYTES],
         "baUtf16" => &[UTF16],
         "baLossyUtf16" => &[LOSSY_UTF16],
+        "baPopChar" => &[POP_CHAR],
         "baReadByte" => &[BYTE_CURSOR],
         "baReadUtf16" => &[UTF16_CURSOR],
         "baReadText" => &[READ_TEXT],

@@ -3547,11 +3547,92 @@ fn json_integers() -> String {
     tests
 }
 
+fn paths_and_lua_strings() -> (String, String) {
+    use pz_kahlua::value::LuaObject;
+    use pz_lua_api::{bind_misc::is_valid_steam_id, bind_misc_classes::Vector2, savefile};
+
+    let mut fs = String::from("namespace ba_pz_fs\ntest \"normalize separators\" {\n");
+    let mut api = String::from("namespace ba_pz_lua_api\ntest \"file name after normalization\" {\n");
+    for path in ["", "/", "///", "a/", "a//b///", "//a/b", "abc", "//𝄞/é//", "中//a/é",
+                 "a\\b", "x/..//", "././"] {
+        let normalized = pz_fs::jfile::normalize(path);
+        let name = savefile::file_name(path);
+        writeln!(fs, "    assert normalize({path:?}) == {normalized:?}").unwrap();
+        writeln!(api, "    assert file_name_2({path:?}) == {name:?}").unwrap();
+    }
+    fs.push_str("}\n");
+    api.push_str("}\ntest \"Steam ID signs and u64 bounds\" {\n");
+    for id in ["", "0", "00", "-0", "-00", "+0", "+", "-", "1", "++1", "01",
+               "0018446744073709551615", "18446744073709551615", "18446744073709551616",
+               "-1", " 0", "7 ", "０", "𝄞", "12345678901234567890123456789"] {
+        writeln!(api, "    assert is_valid_steam_id({id:?}) == {}", is_valid_steam_id(id)).unwrap();
+    }
+    api.push_str("}\ntest \"Vector2 formatted coordinates, length and direction\" {\n    provide { BaFfi } {\n");
+    for (x, y) in [(0., 0.), (1., 0.), (0., -1.), (3., 4.), (-2.5, 3.25), (-0., 1.)] {
+        let expected = Vector2::new(x, y).to_lua_string();
+        let vector = format!("bind_misc_classes__Vector2_new(f32.from_bits({}u32), f32.from_bits({}u32))",
+                             x.to_bits(), y.to_bits());
+        writeln!(api, "        assert bind_misc_classes__Vector2_to_lua_string({vector}) == {expected:?}").unwrap();
+    }
+    api.push_str("    }\n}\n");
+    (fs, api)
+}
+
+fn double_formats() -> (String, String) {
+    use pz_core::debug::{FmtArg, java_format};
+    use pz_text::{JavaArg, jfmt::{self, FormatError}};
+
+    let mut core = String::from("namespace ba_pz_core\ntest \"hexadecimal mantissas\" {\n");
+    let mut text = String::from("namespace ba_pz_text\n");
+    let values = [
+        0., -0., 1., 3.25, -0.125, 1.9999, std::f64::consts::PI,
+        f64::MIN_POSITIVE, f64::from_bits(1), f64::MAX, f64::INFINITY, f64::NEG_INFINITY, f64::NAN,
+    ];
+    for (case, d) in values.into_iter().enumerate() {
+        // The debug formatter handles the sign and non-finite values before calling double_to_hex.
+        if d.is_finite() {
+            let bits = d.abs().to_bits();
+            let expected = java_format("%a", &[FmtArg::Double(d.abs())]).unwrap();
+            writeln!(core, "    assert double_to_hex(f64.from_bits({bits}u64)) == {expected:?}").unwrap();
+        }
+        writeln!(text, "test \"double formatting {case}\" {{").unwrap();
+        writeln!(text, "    let d = f64.from_bits({}u64)", d.to_bits()).unwrap();
+        writeln!(text, "    assert double_to_hex_string(d) == {:?}", jfmt::double_to_hex_string(d)).unwrap();
+        for fmt in ["%a", "%.3a", "%A", "%f", "%.2f", "%g", "%e", "%+016.4a", "é %a 𝄞", "%d", "%", "%2$f"] {
+            let expected = match jfmt::format(fmt, &[JavaArg::Double(d)]) {
+                Ok(s) => format!(".Ok(s) => s == {s:?}"),
+                Err(FormatError::IllegalFormatConversion(c)) => format!(
+                    ".Err(e) => match e.value {{ .IllegalFormatConversion(v) => v == {}u32, _ => false }}", c as u32
+                ),
+                Err(FormatError::UnknownFormatConversion(s)) => format!(
+                    ".Err(e) => match e.value {{ .UnknownFormatConversion(v) => v == {s:?}, _ => false }}"
+                ),
+                Err(FormatError::MissingFormatArgument(s)) => format!(
+                    ".Err(e) => match e.value {{ .MissingFormatArgument(v) => v == {s:?}, _ => false }}"
+                ),
+                Err(error) => panic!("unexpected error for {fmt}: {error:?}"),
+            };
+            let call = format!("format({fmt:?}, [JavaArg.Double {{ field0: d }}])");
+            let assertion = format!("    assert match (try {call}) {{ {expected}, _ => false }}");
+            writeln!(text, "{}", assertion.replace('$', "$$")).unwrap();
+        }
+        text.push_str("}\n");
+    }
+    core.push_str("}\n");
+    (core, text)
+}
+
 fn main() -> std::io::Result<()> {
     let output = std::env::args_os()
         .nth(1)
         .expect("pass the translated workspace directory");
     let output = Path::new(&output);
+    let (paths, lua_strings) = paths_and_lua_strings();
+    std::fs::write(output.join("normalize_test.blood"), paths)?;
+    std::fs::write(output.join("lua_strings_test.blood"), lua_strings)?;
+    let (hex, formats) = double_formats();
+    std::fs::write(output.join("debug_hex_test.blood"), hex)?;
+    std::fs::write(output.join("double_formats_test.blood"), formats)?;
     let (items, chat) = absent_handles();
     std::fs::write(output.join("absent_items_test.blood"), items)?;
     std::fs::write(output.join("absent_chat_test.blood"), chat)?;

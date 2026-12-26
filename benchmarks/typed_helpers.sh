@@ -549,6 +549,7 @@ json="$src/json/src"
   sed -n '/^fn _min3</,/^}/p' "$alg/string/levenshtein_distance.rs"
   sed -n '/^fn deflate_matrix(/,/^}/p' "$alg/machine_learning/principal_component_analysis.rs"
   sed -n '/^pub struct Node {/,/^}/p; /^impl Node {/,/^}/p' "$alg/string/suffix_tree.rs"
+  sed -n '/^pub struct Point {/,/^}/p; /^pub fn area_of_polygon(/,/^}/p' "$alg/math/area_of_polygon.rs"
   sed -n '/^pub struct LZ77Compressor {/,/^}/p; /^impl Default for LZ77Compressor {/,/^}/p' "$alg/compression/lz77.rs"
   echo 'impl LZ77Compressor {'
   sed -n '/^    pub fn new(window_size:/,/^    }$/p; /^    fn match_length_from_index(/,/^    }$/p' "$alg/compression/lz77.rs"

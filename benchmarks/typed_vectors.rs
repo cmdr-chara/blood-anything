@@ -307,6 +307,12 @@ fn string_edits() {
         );
     }
     println!("}}");
+    println!("test \"Decode run lengths by Unicode scalar\" {{");
+    for input in ["", "  ", "123", "0a1b", "3a2é5中", "2𝄞1e3́", "0004Z", "1 1a", "12𝄞"] {
+        let decoded = the_algorithms_rust::string::run_length_decoding(input);
+        check_text(&format!("run_length_decoding({input:?})"), &decoded);
+    }
+    println!("}}");
     println!("test \"Binary digits from a local character iterator\" {{");
     for n in [0, 1, 2, 13, 255, 1 << 63, u64::MAX] {
         println!("    assert decimal_to_binary({n}u64) == {:?}", decimal_to_binary(n));
@@ -520,7 +526,41 @@ fn compression() {
     }
 }
 
+fn geometry() {
+    use the_algorithms_rust::math::perfect_square_binary_search;
+
+    println!("test \"Perfect squares by binary search\" {{");
+    for n in [-19, 0, 1, 2, 3, 4, 80, 81, 82, 90_000, 92_681] {
+        println!(
+            "    assert perfect_square_binary_search({n}) == {}",
+            perfect_square_binary_search(n)
+        );
+    }
+    println!("}}");
+
+    println!("test \"Polygon area in either winding order\" {{");
+    for coordinates in [
+        vec![],
+        vec![(1.0, 2.0)],
+        vec![(0.0, 0.0), (1.0, 1.0), (2.0, 2.0)],
+        vec![(-1.5, 0.0), (0.0, 1.0), (2.0, 0.0)],
+        vec![(0.0, 0.0), (0.0, 2.0), (3.0, 2.0), (3.0, 0.0)],
+    ] {
+        let mut points: Vec<Point> = coordinates.into_iter().map(|(x, y)| Point { x, y }).collect();
+        for _ in 0..2 {
+            println!("    let points: Vec<Point_2> = []");
+            for Point { x, y } in &points {
+                println!("    points.push(Point_2 {{ x: {x:?}, y: {y:?} }})");
+            }
+            println!("    assert area_of_polygon(points).to_bits() == {}u64", area_of_polygon(&points).to_bits());
+            points.reverse();
+        }
+    }
+    println!("}}");
+}
+
 pub fn compare() {
+    geometry();
     println!("test \"LZ77 search buffers\" {{");
     let prefix = "compression__lz77__LZ77Compressor_";
     let custom = LZ77Compressor::new(21, 4);
