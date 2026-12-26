@@ -13,6 +13,121 @@ fn text_table(ty: Ty<'_>) -> bool {
         if matches!(*inner.kind(), ty::Slice(element) if crate::types::shared_str(element)))
 }
 
+// Trait discovery and lowering must agree even when a bound is used
+// exclusively inside the initializer, e.g. Wrapper::<T>::LIMIT.
+pub(crate) enum ConstantExpr<'tcx> {
+    Literal(String, Ty<'tcx>),
+    Trait {
+        owner: DefId,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    },
+    Binary(hir::BinOpKind, Box<Self>, Box<Self>),
+}
+
+impl<'tcx> ConstantExpr<'tcx> {
+    pub(crate) fn new(
+        tcx: TyCtxt<'tcx>,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+    ) -> Result<Self, String> {
+        Self::expand(tcx, id, args, &mut 64)
+    }
+
+    // Inherent constants have no trait operation of their own. Expand a
+    // bounded tree of primitive arithmetic, substituting at each reference
+    // so that trait leaves use the caller's parameters, not the impl's.
+    fn expand(
+        tcx: TyCtxt<'tcx>,
+        id: DefId,
+        args: ty::GenericArgsRef<'tcx>,
+        remaining: &mut usize,
+    ) -> Result<Self, String> {
+        let unsupported = || format!("generic constant {}", tcx.def_path_str(id));
+        let local = id.as_local().ok_or_else(unsupported)?;
+        if args.len() != 1
+            || tcx.generics_of(id).count() != 1
+            || !matches!(args[0].as_type().map(|ty| ty.kind()), Some(ty::Param(_)))
+        {
+            return Err(unsupported());
+        }
+        let check = Checked {
+            tcx,
+            raw: tcx.typeck(local),
+            args: Some(args),
+        };
+        let expr = tcx.hir_body_owned_by(local).value;
+        Self::arithmetic(&check, expr, remaining)
+    }
+
+    fn arithmetic(
+        check: &Checked<'tcx>,
+        expr: &'tcx Expr<'tcx>,
+        remaining: &mut usize,
+    ) -> Result<Self, String> {
+        *remaining = remaining
+            .checked_sub(1)
+            .ok_or("associated constant expansion limit")?;
+        let ty = check.expr_ty(expr);
+        if !ty.is_integral() || wide_int(ty) || !check.expr_adjustments(expr).is_empty() {
+            return Err(format!("unsupported generic constant type {ty}"));
+        }
+        match expr.kind {
+            E::Lit(lit) if matches!(lit.node, LitKind::Int(..)) => {
+                Ok(Self::Literal(literal(&lit)?, ty))
+            }
+            E::Binary(op, left, right)
+                if matches!(op.node, hir::BinOpKind::Add | hir::BinOpKind::Sub)
+                    && check.type_dependent_def_id(expr.hir_id).is_none()
+                    && check.expr_ty(left) == ty
+                    && check.expr_ty(right) == ty =>
+            {
+                let left = Self::arithmetic(check, left, remaining)?;
+                let right = Self::arithmetic(check, right, remaining)?;
+                Ok(Self::Binary(op.node, Box::new(left), Box::new(right)))
+            }
+            E::Path(ref path)
+                if let Res::Def(hir::def::DefKind::AssocConst, id) =
+                    check.qpath_res(path, expr.hir_id) =>
+            {
+                let args = check.node_args(expr.hir_id);
+                if let Some(owner) = check.tcx.trait_of_assoc(id) {
+                    if args.len() != 1 || !matches!(args.type_at(0).kind(), ty::Param(_)) {
+                        return Err("unsupported constant dispatch".into());
+                    }
+                    Ok(Self::Trait { owner, id, args })
+                } else {
+                    Self::expand(check.tcx, id, args, remaining)
+                }
+            }
+            _ => Err("unsupported generic constant expression".into()),
+        }
+    }
+
+    pub(crate) fn visit_bounds(&self, visit: &mut impl FnMut(Ty<'tcx>, DefId)) {
+        match self {
+            Self::Trait { owner, args, .. } => visit(args.type_at(0), *owner),
+            Self::Binary(_, lhs, rhs) => {
+                lhs.visit_bounds(visit);
+                rhs.visit_bounds(visit);
+            }
+            Self::Literal(..) => {}
+        }
+    }
+
+    fn render(self, lower: &mut Lower<'_, 'tcx>) -> Code {
+        match self {
+            Self::Literal(value, ty) => Ok(format!("{value}{}", lower.ty(ty)?)),
+            Self::Trait { id, args, .. } => lower.constant_operation(id, args),
+            Self::Binary(op, lhs, rhs) => {
+                let left = lhs.render(lower)?;
+                let right = rhs.render(lower)?;
+                Ok(format!("({left} {} {right})", op.as_str()))
+            }
+        }
+    }
+}
+
 impl<'tcx> Lower<'_, 'tcx> {
     // rustc folds literal divisions before code generation. A runtime
     // division can produce a different NaN sign (notably 0.0 / 0.0 on
@@ -102,7 +217,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     pub(super) fn associated_constant(&mut self, id: DefId, expr: &'tcx Expr<'tcx>) -> Code {
         let args = self.check.node_args(expr.hir_id);
         if args.has_non_region_param() || args.has_escaping_bound_vars() {
-            return self.constant_operation(id, expr);
+            if self.tcx.trait_of_assoc(id).is_none() {
+                return ConstantExpr::new(self.tcx, id, args)?.render(self);
+            }
+            return self.constant_operation(id, args);
         }
         // Preserve the concrete type arguments of e.g. Wrapper::<u16>::TABLE.
         // Ordinary non-scalar constants use the same path as free constants.

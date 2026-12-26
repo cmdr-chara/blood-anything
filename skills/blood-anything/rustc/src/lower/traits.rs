@@ -566,12 +566,11 @@ impl<'tcx> Lower<'_, 'tcx> {
     // Blood traits have no associated constants. Represent a constant used
     // through a bounded type parameter as a zero-argument trait operation,
     // passing the implementing type explicitly at the call site.
-    pub(super) fn constant_operation(&mut self, id: DefId, e: &'tcx Expr<'tcx>) -> Code {
+    pub(super) fn constant_operation(&mut self, id: DefId, args: ty::GenericArgsRef<'tcx>) -> Code {
         let tcx = self.tcx;
         let const_trait = tcx
             .trait_of_assoc(id)
             .ok_or_else(|| format!("generic constant {}", tcx.def_path_str(id)))?;
-        let args = self.check.node_args(e.hir_id);
         let self_ty = args
             .iter()
             .find_map(|arg| arg.as_type())
