@@ -186,6 +186,25 @@ impl<'tcx> Lower<'_, 'tcx> {
         rhs: &'tcx Expr<'tcx>,
         op: &str,
     ) -> Code {
+        self.wide_unsigned_divrem_ordered(lhs, rhs, op, false)
+    }
+
+    pub(super) fn wide_unsigned_divrem_assign(
+        &mut self,
+        lhs: &'tcx Expr<'tcx>,
+        rhs: &'tcx Expr<'tcx>,
+        op: &str,
+    ) -> Code {
+        self.wide_unsigned_divrem_ordered(lhs, rhs, op, true)
+    }
+
+    fn wide_unsigned_divrem_ordered(
+        &mut self,
+        lhs: &'tcx Expr<'tcx>,
+        rhs: &'tcx Expr<'tcx>,
+        op: &str,
+        rhs_first: bool,
+    ) -> Code {
         let left = self.wide_value(lhs)?;
         let right = self.wide_value(rhs)?;
         let n = lhs.hir_id.local_id.as_u32();
@@ -222,9 +241,10 @@ while {index} < 128 {{
         } else {
             format!("({rem_low}, {rem_high})")
         };
-        Ok(block(&[
-            format!("let {x}: (u64, u64) = {left}"),
-            format!("let {y}: (u64, u64) = {right}"),
+        let lhs_line = format!("let {x}: (u64, u64) = {left}");
+        let rhs_line = format!("let {y}: (u64, u64) = {right}");
+        let mut lines = if rhs_first { vec![rhs_line, lhs_line] } else { vec![lhs_line, rhs_line] };
+        lines.extend([
             format!("if {y}.0 == 0 && {y}.1 == 0 {{ assert false }}"),
             format!("let {quotient_low}: u64 = 0"),
             format!("let {quotient_high}: u64 = 0"),
@@ -232,7 +252,8 @@ while {index} < 128 {{
             format!("let {rem_high}: u64 = 0"),
             division,
             result,
-        ]))
+        ]);
+        Ok(block(&lines))
     }
 
     pub(super) fn wide_arithmetic(
@@ -242,14 +263,34 @@ while {index} < 128 {{
         op: &str,
         overflow: Overflow,
     ) -> Code {
+        self.wide_arithmetic_ordered(lhs, rhs, op, overflow, false)
+    }
+
+    pub(super) fn wide_arithmetic_assign(
+        &mut self,
+        lhs: &'tcx Expr<'tcx>,
+        rhs: &'tcx Expr<'tcx>,
+        op: &str,
+        overflow: Overflow,
+    ) -> Code {
+        self.wide_arithmetic_ordered(lhs, rhs, op, overflow, true)
+    }
+
+    fn wide_arithmetic_ordered(
+        &mut self,
+        lhs: &'tcx Expr<'tcx>,
+        rhs: &'tcx Expr<'tcx>,
+        op: &str,
+        overflow: Overflow,
+        rhs_first: bool,
+    ) -> Code {
         let left = self.wide_value(lhs)?;
         let right = self.wide_value(rhs)?;
         let x = self.unique_local(format!("baLhs{}", lhs.hir_id.local_id.as_u32()));
         let y = self.unique_local(format!("baRhs{}", rhs.hir_id.local_id.as_u32()));
-        let mut lines = vec![
-            format!("let {x}: (u64, u64) = {left}"),
-            format!("let {y}: (u64, u64) = {right}"),
-        ];
+        let lhs_line = format!("let {x}: (u64, u64) = {left}");
+        let rhs_line = format!("let {y}: (u64, u64) = {right}");
+        let mut lines = if rhs_first { vec![rhs_line, lhs_line] } else { vec![lhs_line, rhs_line] };
         let checked = overflow == Overflow::Trap;
         if op == "*" {
             // Split the low words into 32-bit halves. The two middle

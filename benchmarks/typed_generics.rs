@@ -2190,7 +2190,8 @@ fn check_row(name: &str, args: &str, expected: &[i32], pivot: Option<usize>) {
 
 fn wide_fibonacci() {
     use the_algorithms_rust::dynamic_programming::{
-        classical_fibonacci, fibonacci, logarithmic_fibonacci, recursive_fibonacci,
+        classical_fibonacci, fibonacci, logarithmic_fibonacci, matrix_fibonacci,
+        recursive_fibonacci,
     };
     for n in 0..=186 {
         if n % 10 == 0 {
@@ -2201,6 +2202,7 @@ fn wide_fibonacci() {
             &format!("logarithmic_fibonacci({n})"),
             logarithmic_fibonacci(n),
         );
+        check_words(&format!("matrix_fibonacci({n})"), matrix_fibonacci(n));
         // These four functions also compute F(n + 1), which overflows at n = 186.
         if n < 186 {
             check_words(&format!("fibonacci({n})"), fibonacci(n));

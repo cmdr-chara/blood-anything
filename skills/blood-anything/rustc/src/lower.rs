@@ -9157,11 +9157,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         } else {
                             wide::Overflow::Wrap
                         };
-                        self.wide_arithmetic(x, y, &op[..1], overflow)?
+                        self.wide_arithmetic_assign(x, y, &op[..1], overflow)?
                     } else if matches!(op, "/=" | "%=")
                         && matches!(place.kind(), ty::Uint(ty::UintTy::U128))
                     {
-                        self.wide_unsigned_divrem(x, y, &op[..1])?
+                        self.wide_unsigned_divrem_assign(x, y, &op[..1])?
                     } else {
                         return Err("compound 128-bit assignment".into());
                     };
