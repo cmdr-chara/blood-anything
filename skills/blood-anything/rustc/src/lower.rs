@@ -4033,6 +4033,31 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .is_some_and(|imp| tcx.is_automatically_derived(imp))
     }
 
+    // Blood compares these representations by value. Check every leaf so that
+    // an enclosing container cannot mask a custom Rust PartialEq implementation.
+    fn native_equality(&self, elem: Ty<'tcx>) -> bool {
+        match elem.kind() {
+            ty::Tuple(fields) => {
+                !fields.is_empty() && fields.iter().all(|field| self.native_equality(field))
+            }
+            ty::Ref(_, inner, hir::Mutability::Not) => self.native_equality(*inner),
+            ty::Array(inner, _) | ty::Slice(inner) => self.native_equality(*inner),
+            ty::Adt(def, args)
+                if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    || self.tcx.is_diagnostic_item(sym::Vec, def.did()) =>
+            {
+                self.native_equality(args.type_at(0))
+            }
+            ty::Adt(def, _) => self.tcx.is_lang_item(def.did(), crate::LangItem::String),
+            _ => {
+                elem.is_numeric() && !wide_int(elem)
+                    || elem.is_bool()
+                    || elem.is_char()
+                    || elem.is_str()
+            }
+        }
+    }
+
     fn structural_equality(
         &self,
         left: &str,
@@ -7051,15 +7076,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     && left == self.check.expr_ty(y)
                     && matches!(left.peel_refs().kind(), ty::Param(p)
                         if self.program.functions[&self.key].ordered.contains(&p.index));
-                // Blood compares optional scalars by value, as Rust does.
-                let optional = matches!(op.node.as_str(), "==" | "!=")
-                    && left == self.check.expr_ty(y)
-                    && matches!(left.kind(), ty::Adt(def, args)
-                        if self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
-                            && (scalar_default(args.type_at(0)).is_some()
-                                || crate::types::shared_str(args.type_at(0)))
-                            && !wide_int(args.type_at(0)));
-                if optional {
+                // Shared references compare their referents. In particular,
+                // slice.get(i) and Some(&x) each lower to an Option of values.
+                let equality =
+                    matches!(op.node.as_str(), "==" | "!=") && left == self.check.expr_ty(y);
+                if equality
+                    && let ty::Adt(def, _) = left.peel_refs().kind()
+                    && self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+                    && self.native_equality(left)
+                {
                     let option = self.ty(left)?;
                     let n = e.hir_id.local_id.as_u32();
                     let [a, b] =
@@ -7070,26 +7095,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                         format!("({a} {} {b})", op.node.as_str()),
                     ]));
                 }
-                fn structural_eq(ty: Ty<'_>, depth: u32) -> bool {
-                    if depth > 16 {
-                        return false;
-                    }
-                    match ty.kind() {
-                        ty::Bool | ty::Char | ty::Int(_) | ty::Uint(_) | ty::Float(_) => {
-                            !wide_int(ty)
-                        }
-                        ty::Tuple(fields) => {
-                            fields.iter().all(|field| structural_eq(field, depth + 1))
-                        }
-                        ty::Array(inner, _) => structural_eq(*inner, depth + 1),
-                        _ => false,
-                    }
-                }
-                let structural = matches!(op.node.as_str(), "==" | "!=")
-                    && left == self.check.expr_ty(y)
-                    && !left.is_ref()
-                    && structural_eq(left, 0);
-                if structural {
+                if equality && self.native_equality(left) {
                     let lhs = self.expr(x)?;
                     let rhs = self.expr(y)?;
                     return Ok(format!("({lhs} {} {rhs})", op.node.as_str()));
@@ -7101,7 +7107,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 if matches!(op.node.as_str(), "==" | "!=")
                     && left == self.check.expr_ty(y)
                     && !left.is_ref()
-                    && !structural_eq(left, 0)
                     && matches!(left.kind(), ty::Adt(def, _) if def.is_struct() && def.did().is_local())
                 {
                     if let Ok(tests) = (|| -> Result<Vec<String>, String> {
