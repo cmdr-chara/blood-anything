@@ -431,6 +431,49 @@ test "returning the first item also drops the remaining items" {
 """)
         subprocess.run(["blood", "test"], cwd=port, check=True)
 
+    def test_collect_drain(self):
+        port, _ = self.translate("""
+pub struct Packet { pub title: String, pub id: u32 }
+pub struct Batch { pub free: Vec<Packet>, pub current: Vec<Packet> }
+pub fn reset(b: &mut Batch) -> Vec<Packet> {
+    let mut retired: Vec<_> = b.free.drain(..).collect();
+    retired.append(&mut b.current);
+    retired
+}
+pub fn retire(seed: u32) -> u32 {
+    let mut b = Batch { free: vec![
+        Packet { title: "a".to_string(), id: seed },
+        Packet { title: "bc".to_string(), id: 2 }],
+        current: vec![Packet { title: "def".to_string(), id: 3 }] };
+    let retired = reset(&mut b);
+    let mut score = (b.free.len() * 10 + b.current.len()) as u32;
+    b.free.push(Packet { title: "z".to_string(), id: 4 });
+    for packet in &retired {
+        score = score.wrapping_mul(17).wrapping_add(packet.id);
+        score = score.wrapping_add(packet.title.len() as u32);
+    }
+    score.wrapping_add(b.free[0].id)
+}
+pub fn collect_ids<T: Copy>(v: &mut Vec<T>) -> Vec<T> { v.drain(..).collect() }
+pub fn indexed(seed: u32) -> u32 {
+    let mut rows = vec![vec![seed, 9u32], vec![7, 8]];
+    let mut visits = 0u32;
+    let values: Vec<_> = rows[{ visits += 1; (seed % 2) as usize }].drain(..).collect();
+    let left = collect_ids(&mut rows[0]);
+    values[0].wrapping_add(visits * 100 + left.len() as u32 * 10 + rows[1].len() as u32)
+}
+""", "retire", "indexed")
+        (port / "collect.blood").write_text("""namespace baport
+test "draining a vector twice" {
+    let v: Vec<u32> = [5, 2, 9]
+    let first = collect_ids<u32>(mut v)
+    assert first.len() == 3 && first[0] == 5 && first[1] == 2 && first[2] == 9
+    let second = collect_ids<u32>(mut v)
+    assert v.is_empty() && second.is_empty()
+}
+""")
+        subprocess.run(["blood", "test"], cwd=port, check=True)
+
     def test_unsupported_places_and_elements(self):
         _, todos = self.translate("""
 pub struct Row { pub data: Vec<u32> }
@@ -442,6 +485,8 @@ pub fn cell(v: &mut Vec<std::cell::Cell<u32>>) { v.remove(0); }
 pub fn append_views<'a>(dst: &mut Vec<&'a u32>, src: &mut Vec<&'a u32>) {
     dst.append(src);
 }
+pub fn drain_text(v: &mut Vec<char>) -> String { v.drain(..).collect() }
+pub fn collect_borrowed<'a>(v: &mut Vec<&'a u32>) -> Vec<&'a u32> { v.drain(..).collect() }
 pub fn alias_drain(v: &mut Vec<u32>) {
     for ref mut item in v.drain(..) { *item = 0; }
 }
@@ -467,6 +512,8 @@ pub fn reverse_slice(s: &mut [Row]) { s.reverse(); }
 pub fn borrowed(v: &mut Vec<&u32>) { v.remove(0); }
 pub fn deque(v: &mut std::collections::VecDeque<u32>) -> Option<u32> { v.remove(0) }
 """)
+        self.assertIn("iterator source", todos["drain_text"])
+        self.assertIn("Vec::drain requires owned data", todos["collect_borrowed"])
         self.assertIn("by-value binding", todos["alias_drain"])
         self.assertIn("Vec::drain requires owned data", todos["borrowed_items"])
         self.assertIn("Vec::drain iterator escapes", todos["held"])
