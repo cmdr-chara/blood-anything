@@ -40,7 +40,40 @@ edition = "2021"
 path = "src/lib.rs"
 """)
             (dep / "src/lib.rs").write_text(r"""
-use core::fmt::Display;
+use core::fmt::{Display, Formatter};
+
+pub trait PlainExpected {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result;
+}
+
+impl PlainExpected for &str {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(self)
+    }
+}
+
+impl Display for dyn PlainExpected + '_ {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
+        PlainExpected::fmt(self, formatter)
+    }
+}
+
+pub trait PrefixedExpected {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result;
+}
+
+impl PrefixedExpected for &str {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str(self)
+    }
+}
+
+impl Display for dyn PrefixedExpected + '_ {
+    fn fmt(&self, formatter: &mut Formatter<'_>) -> core::fmt::Result {
+        formatter.write_str("prefix:")?;
+        PrefixedExpected::fmt(self, formatter)
+    }
+}
 
 pub trait IsError: Sized {
     fn custom<T: Display>(msg: T) -> Self;
@@ -55,6 +88,14 @@ pub trait IsError: Sized {
 
     fn int_error(signed: i32, unsigned: u16, big: i64) -> Self {
         Self::custom(format_args!("int {signed} unsigned {unsigned} big {big}"))
+    }
+
+    fn plain_error(expected: &dyn PlainExpected) -> Self {
+        Self::custom(format_args!("expected {expected}"))
+    }
+
+    fn prefixed_error(expected: &dyn PrefixedExpected) -> Self {
+        Self::custom(format_args!("expected {expected}"))
     }
 
     fn width_error(n: u32) -> Self {
@@ -156,26 +197,12 @@ pub fn custom_display() -> String {
     <SimpleError as fmtdep::IsError>::length_error(2, &Custom).text
 }
 
-pub trait PrefixedExpected {
-    fn describe(&self, f: &mut Formatter<'_>) -> std::fmt::Result;
-}
-
-impl PrefixedExpected for &str {
-    fn describe(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        Display::fmt(self, f)
-    }
-}
-
-impl Display for dyn PrefixedExpected + '_ {
-    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        f.write_str("prefix:")?;
-        self.describe(f)
-    }
-}
-
 pub fn prefixed_expected() -> String {
-    let expected: &dyn PrefixedExpected = &"fewer elements in map";
-    <SimpleError as fmtdep::IsError>::custom(format_args!("expected {expected}")).text
+    <SimpleError as fmtdep::IsError>::prefixed_error(&"fewer elements in map").text
+}
+
+pub fn plain_expected() -> String {
+    <SimpleError as fmtdep::IsError>::plain_error(&"fewer elements in map").text
 }
 """)
             (main / "src/main.rs").write_text(r"""
@@ -193,6 +220,7 @@ fn main() {
     println!("{calls}");
     println!("{text}");
     println!("{}", fmtmain::prefixed_expected());
+    println!("{}", fmtmain::plain_expected());
 }
 """)
 
@@ -202,8 +230,9 @@ fn main() {
             )
             self.assertEqual(oracle_result.returncode, 0, oracle_result.stderr)
             oracle = oracle_result.stdout.splitlines()
-            self.assertEqual(len(oracle), 12)
+            self.assertEqual(len(oracle), 13)
             self.assertTrue(oracle[11].startswith("expected prefix:"), oracle[11])
+            self.assertEqual(oracle[12], "expected fewer elements in map")
 
             port = root / "port"
             subprocess.run(
@@ -221,6 +250,7 @@ fn main() {
                 "bool_char",
                 "ints",
                 "length_order",
+                "plain_expected",
                 "<Custom as std::fmt::Display>::fmt",
             ]
             for rust in positive:
@@ -243,6 +273,7 @@ test "external MIR format arguments" {{
     assert bool_char(3) == {text(oracle[7])}
     assert ints(7) == {text(oracle[8])}
     assert length_order(12) == ({oracle[9]}u32, {text(oracle[10])})
+    assert plain_expected() == {text(oracle[12])}
 }}
 """)
             env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")

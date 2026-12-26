@@ -26,6 +26,13 @@ enum MirShape<'tcx> {
     FormatArgument(Box<MirValue<'tcx>>),
     FormatTemplate(Vec<u8>),
     FormattedText,
+    // A concrete value behind a trait object coercion. The erased text and
+    // type describe the concrete implementor, while `object` retains the
+    // dispatch contract selected by the final unsize adjustment.
+    DynConcrete {
+        object: Ty<'tcx>,
+        implementor: Ty<'tcx>,
+    },
 }
 
 struct MirInline<'a, 'b, 'tcx> {
@@ -50,6 +57,9 @@ struct MirInline<'a, 'b, 'tcx> {
         >,
     >,
     machine: bool,
+    // Specialized proof mode for fmt-like trait methods: admit only straight-line
+    // evaluation that ends in one infallible Formatter::write_str tail call.
+    fmt_tail: bool,
 }
 
 impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
@@ -573,6 +583,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .ok_or_else(|| "mir adt projection".into()),
                     MirShape::FormatArgument(_) | MirShape::FormatTemplate(_) | MirShape::FormattedText => {
                         return Err("mir format projection".into())
+                    }
+                    MirShape::DynConcrete { .. } => {
+                        return Err("mir trait object projection".into())
                     }
                     MirShape::Plain => {
                         let access = match value.ty.kind() {
@@ -1113,6 +1126,339 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         return Ok(expr);
     }
 
+    // A fmt-like trait method has the standard formatting protocol:
+    // `fn fmt(&self, &mut fmt::Formatter) -> fmt::Result`. The method name is
+    // not sufficient by itself; the formatter input and result shape are
+    // checked before its MIR is used as a text producer.
+    fn fmt_protocol_method(&self, trait_id: DefId) -> Option<DefId> {
+        let tcx = self.tcx();
+        let method = tcx
+            .associated_items(trait_id)
+            .in_definition_order()
+            .find(|item| item.is_method() && item.name().as_str() == "fmt")?
+            .def_id;
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method).instantiate_identity().skip_normalization(),
+        );
+        let inputs = sig.inputs();
+        if inputs.len() != 2 {
+            return None;
+        }
+        let formatter_is = |input: Ty<'tcx>| {
+            matches!(
+                input.kind(),
+                ty::Ref(_, formatter, hir::Mutability::Mut)
+                    if matches!(formatter.kind(), ty::Adt(def, _)
+                        if matches!(
+                            tcx.def_path_str(def.did()).as_str(),
+                            "core::fmt::Formatter" | "std::fmt::Formatter"
+                        ))
+            )
+        };
+        if !formatter_is(inputs[1]) {
+            return None;
+        }
+        let (ok, error) = crate::types::result_parts(tcx, sig.output())?;
+        if !ok.is_unit() {
+            return None;
+        }
+        matches!(
+            error.kind(),
+            ty::Adt(def, _)
+                if matches!(
+                    tcx.def_path_str(def.did()).as_str(),
+                    "core::fmt::Error" | "std::fmt::Error"
+                )
+        )
+        .then_some(method)
+    }
+
+    fn resolve_fmt_instance(
+        &self,
+        trait_id: DefId,
+        self_ty: Ty<'tcx>,
+    ) -> Result<ty::Instance<'tcx>, String> {
+        let method = self
+            .fmt_protocol_method(trait_id)
+            .ok_or("fmt protocol method")?;
+        let env = ty::TypingEnv::fully_monomorphized();
+        ty::Instance::try_resolve(
+            self.tcx(),
+            env,
+            method,
+            self.tcx().mk_args(&[self_ty.into()]),
+        )
+        .ok()
+        .flatten()
+        .ok_or_else(|| "fmt dispatch resolve".into())
+    }
+
+    fn mir_call_def(
+        &self,
+        body: &mir::Body<'tcx>,
+        func: &mir::Operand<'tcx>,
+    ) -> Option<DefId> {
+        let func_ty = func.ty(&body.local_decls, self.tcx());
+        match func_ty.kind() {
+            ty::FnDef(id, _) => Some(*id),
+            _ => None,
+        }
+    }
+
+    fn tail_returns(&self, body: &mir::Body<'tcx>, start: mir::BasicBlock) -> bool {
+        let mut block = start;
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(block) {
+                return false;
+            }
+            let data = &body.basic_blocks[block];
+            if !data.statements.iter().all(|statement| {
+                matches!(
+                    statement.kind,
+                    mir::StatementKind::StorageLive(_)
+                        | mir::StatementKind::StorageDead(_)
+                        | mir::StatementKind::Nop
+                        | mir::StatementKind::FakeRead(_)
+                )
+            }) {
+                return false;
+            }
+            match &data.terminator().kind {
+                mir::TerminatorKind::Return => return true,
+                mir::TerminatorKind::Goto { target } => block = *target,
+                _ => return false,
+            }
+        }
+    }
+
+    // Prove that the Display implementation selected for a trait object is a
+    // direct forwarding call of the object's own fmt-like trait method. The
+    // proof is dataflow-based rather than a name or basic-block shape match:
+    // the sole normal call must receive values derived only from the two
+    // original parameters, target the trait method, produce the method result,
+    // and then return without further writes or effects.
+    fn prove_display_delegates(
+        &self,
+        display_instance: ty::Instance<'tcx>,
+        trait_method: DefId,
+    ) -> Result<(), String> {
+        let tcx = self.tcx();
+        if !tcx.is_mir_available(display_instance.def_id()) {
+            return Err("fmt object dispatch metadata".into());
+        }
+        let body = tcx.optimized_mir(display_instance.def_id());
+        if body.arg_count != 2 {
+            return Err("fmt object dispatch arity".into());
+        }
+        let mut origins: HashMap<mir::Local, Option<usize>> = HashMap::new();
+        origins.insert(mir::Local::from_usize(1), Some(1));
+        origins.insert(mir::Local::from_usize(2), Some(2));
+
+        fn place_origin<'tcx>(
+            place: mir::Place<'tcx>,
+            origins: &HashMap<mir::Local, Option<usize>>,
+        ) -> Option<usize> {
+            if !place
+                .projection
+                .iter()
+                .all(|elem| matches!(elem, mir::PlaceElem::Deref))
+            {
+                return None;
+            }
+            origins.get(&place.local).copied().flatten()
+        }
+        fn operand_origin<'tcx>(
+            operand: &mir::Operand<'tcx>,
+            origins: &HashMap<mir::Local, Option<usize>>,
+        ) -> Option<usize> {
+            match operand {
+                mir::Operand::Copy(place) | mir::Operand::Move(place) => {
+                    place_origin(*place, origins)
+                }
+                mir::Operand::Constant(_) | mir::Operand::RuntimeChecks(_) => None,
+            }
+        }
+        fn rvalue_origin<'tcx>(
+            rvalue: &mir::Rvalue<'tcx>,
+            origins: &HashMap<mir::Local, Option<usize>>,
+        ) -> Option<usize> {
+            match rvalue {
+                mir::Rvalue::Use(operand, _) => operand_origin(operand, origins),
+                mir::Rvalue::Ref(_, _, place) => place_origin(*place, origins),
+                _ => None,
+            }
+        }
+
+        let mut block = mir::BasicBlock::ZERO;
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(block) {
+                return Err("fmt object dispatch cycle".into());
+            }
+            let data = &body.basic_blocks[block];
+            for statement in &data.statements {
+                if let mir::StatementKind::Assign(assign) = &statement.kind {
+                    let (destination, rvalue) = &**assign;
+                    if destination.projection.is_empty() {
+                        let origin = rvalue_origin(rvalue, &origins);
+                        origins.insert(destination.local, origin);
+                    }
+                } else if !matches!(
+                    statement.kind,
+                    mir::StatementKind::StorageLive(_)
+                        | mir::StatementKind::StorageDead(_)
+                        | mir::StatementKind::Nop
+                        | mir::StatementKind::FakeRead(_)
+                ) {
+                    return Err("fmt object dispatch statement".into());
+                }
+            }
+            match &data.terminator().kind {
+                mir::TerminatorKind::Goto { target } => block = *target,
+                mir::TerminatorKind::Call {
+                    func,
+                    args,
+                    destination,
+                    target: Some(next),
+                    ..
+                } => {
+                    if self.mir_call_def(body, func) != Some(trait_method) {
+                        return Err("fmt object dispatch target".into());
+                    }
+                    if args.len() != 2
+                        || operand_origin(&args[0].node, &origins) != Some(1)
+                        || operand_origin(&args[1].node, &origins) != Some(2)
+                    {
+                        return Err("fmt object dispatch arguments".into());
+                    }
+                    if destination.local != mir::Local::ZERO
+                        || !destination.projection.is_empty()
+                        || !self.tail_returns(body, *next)
+                    {
+                        return Err("fmt object dispatch tail".into());
+                    }
+                    return Ok(());
+                }
+                mir::TerminatorKind::Call { .. } => {
+                    return Err("fmt object diverging dispatch".into());
+                }
+                mir::TerminatorKind::Return => {
+                    return Err("fmt object dispatch missing".into());
+                }
+                _ => return Err("fmt object dispatch control flow".into()),
+            }
+        }
+    }
+
+    fn is_formatter_write_str(&self, id: DefId) -> bool {
+        let tcx = self.tcx();
+        if !tcx.def_path_str(id).contains("fmt::Formatter")
+            || tcx.item_name(id).as_str() != "write_str"
+        {
+            return false;
+        }
+        let sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(id).instantiate_identity().skip_normalization(),
+        );
+        let inputs = sig.inputs();
+        if inputs.len() != 2 || !inputs[1].peel_refs().is_str() {
+            return false;
+        }
+        let Some((ok, error)) = crate::types::result_parts(tcx, sig.output()) else {
+            return false;
+        };
+        ok.is_unit()
+            && matches!(
+                error.kind(),
+                ty::Adt(def, _)
+                    if matches!(
+                        tcx.def_path_str(def.did()).as_str(),
+                        "core::fmt::Error" | "std::fmt::Error"
+                    )
+            )
+    }
+
+    // Evaluate a concrete fmt-like implementation only when its normal control
+    // flow is a single infallible `write_str` tail write. Any branch, panic
+    // edge, formatter use, or other call is rejected by fmt_tail mode. The
+    // resulting text is the exact byte content that would have been appended
+    // to the string formatter.
+    fn eval_single_write_fmt(
+        &mut self,
+        instance: ty::Instance<'tcx>,
+        receiver: &MirValue<'tcx>,
+    ) -> Result<String, String> {
+        let tcx = self.tcx();
+        if !tcx.is_mir_available(instance.def_id()) {
+            return Err("fmt concrete dispatch metadata".into());
+        }
+        let body = tcx.optimized_mir(instance.def_id());
+        if body.arg_count != 2 {
+            return Err("fmt concrete dispatch arity".into());
+        }
+        let mut inline = MirInline {
+            lower: self.lower,
+            body,
+            args: instance.args,
+            depth: self.depth + 1,
+            aliases: std::cell::RefCell::new(HashMap::new()),
+            closures: std::cell::RefCell::new(HashMap::new()),
+            machine: false,
+            fmt_tail: true,
+        };
+        let receiver_ty = inline.local_ty(mir::Local::from_usize(1));
+        let formatter_ty = inline.local_ty(mir::Local::from_usize(2));
+        let mut env = HashMap::new();
+        env.insert(
+            mir::Local::from_usize(1),
+            MirValue {
+                text: receiver.text.clone(),
+                ty: receiver_ty,
+                shape: MirShape::Plain,
+            },
+        );
+        env.insert(
+            mir::Local::from_usize(2),
+            MirValue {
+                text: "()".into(),
+                ty: formatter_ty,
+                shape: MirShape::Plain,
+            },
+        );
+        let mut gas = 80;
+        let mut path = HashSet::new();
+        let result = inline.eval_block(mir::BasicBlock::ZERO, env, &mut gas, &mut path)?;
+        if !result.ty.peel_refs().is_str() {
+            return Err("fmt write value type".into());
+        }
+        Ok(result.text)
+    }
+
+    fn mir_dyn_display_text(
+        &mut self,
+        value: &MirValue<'tcx>,
+        object: Ty<'tcx>,
+        implementor: Ty<'tcx>,
+    ) -> Result<String, String> {
+        let ty::Dynamic(preds, ..) = object.kind() else {
+            return Err("fmt object type".into());
+        };
+        let principal = preds.principal().ok_or("fmt object principal")?;
+        let trait_id = principal.def_id();
+        let display = self
+            .tcx()
+            .get_diagnostic_item(sym::Display)
+            .ok_or("fmt display trait")?;
+        let object_display = self.resolve_fmt_instance(display, object)?;
+        let trait_method = self
+            .fmt_protocol_method(trait_id)
+            .ok_or("fmt object trait method")?;
+        self.prove_display_delegates(object_display, trait_method)?;
+        let concrete = self.resolve_fmt_instance(trait_id, implementor)?;
+        self.eval_single_write_fmt(concrete, value)
+    }
+
     // Push the exact plain-Display representation of a scalar or text value.
     // Custom Display implementations can observe formatter state or interior
     // mutability, so only these demonstrably pure standard implementations
@@ -1123,6 +1469,27 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         value: &MirValue<'tcx>,
         lines: &mut Vec<String>,
     ) -> Result<(), String> {
+        if let MirShape::DynConcrete {
+            object,
+            implementor,
+        } = &value.shape
+        {
+            let display_object = matches!(
+                object.kind(),
+                ty::Dynamic(preds, ..)
+                    if preds.principal().is_some_and(|principal| {
+                        matches!(
+                            self.tcx().def_path_str(principal.def_id()).as_str(),
+                            "core::fmt::Display" | "std::fmt::Display"
+                        )
+                    })
+            );
+            if !display_object {
+                let text = self.mir_dyn_display_text(value, *object, *implementor)?;
+                lines.push(format!("{buf}.push({text})"));
+                return Ok(());
+            }
+        }
         let ty = value.ty.peel_refs();
         if ty.is_str()
             || matches!(ty.kind(), ty::Adt(def, _)
@@ -1283,6 +1650,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             aliases: Default::default(),
             closures: Default::default(),
             machine: false,
+            fmt_tail: false,
         };
         let env = HashMap::from([(mir::Local::from_usize(2), scalar)]);
         let test = nested.eval_block(mir::BasicBlock::ZERO, env, &mut 64, &mut HashSet::new())?;
@@ -1325,6 +1693,17 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 mir::StatementKind::Nop | mir::StatementKind::FakeRead(_) => (),
                 _ => return Err("mir statement".into()),
             }
+        }
+        if self.fmt_tail
+            && !matches!(
+                data.terminator().kind,
+                mir::TerminatorKind::Goto { .. }
+                    | mir::TerminatorKind::Call { .. }
+                    | mir::TerminatorKind::Return
+            )
+        {
+            path.remove(&start);
+            return Err("fmt effectful control flow".into());
         }
         match &data.terminator().kind {
             mir::TerminatorKind::Goto { target } => {
@@ -1370,6 +1749,25 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     return Err("mir indirect call".into());
                 };
                 let nested_args = nested_args.skip_binder();
+                if self.fmt_tail {
+                    let mut inputs = Vec::new();
+                    for operand in args.iter() {
+                        inputs.push(self.eval_operand(&operand.node, &env)?);
+                    }
+                    if self.is_formatter_write_str(id)
+                        && inputs.len() == 2
+                        && destination.local == mir::Local::ZERO
+                        && destination.projection.is_empty()
+                        && target.is_some_and(|next| self.tail_returns(self.body, next))
+                    {
+                        let mut write = inputs[1].clone();
+                        write.shape = MirShape::FormattedText;
+                        path.remove(&start);
+                        return Ok(write);
+                    }
+                    path.remove(&start);
+                    return Err("fmt write or effect".into());
+                }
                 if let [source, pattern] = args.as_ref()
                     && self.place_ty_of(&source.node).peel_refs().is_str()
                     && self.tcx().crate_name(id.krate).as_str() == "core"
@@ -1527,6 +1925,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         aliases: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
                         machine: false,
+            fmt_tail: false,
                     };
                     let mut nested_env = HashMap::new();
                     for (index, input) in inputs.into_iter().enumerate() {
@@ -2317,6 +2716,7 @@ else "
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: true,
+            fmt_tail: false,
         };
         nested.eval_machine_seeded(env, declarations, None)
     }
@@ -2498,6 +2898,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            fmt_tail: false,
         };
         let mut nested_env = HashMap::new();
         for (index, input) in inputs.iter().enumerate() {
@@ -2522,6 +2923,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            fmt_tail: false,
         };
         nested.machine = true;
         let text = nested.eval_machine(inputs)?;
@@ -2555,31 +2957,23 @@ impl<'tcx> Lower<'_, 'tcx> {
         if args.len() != self.tcx.generics_of(id).count() {
             return Ok(None);
         }
-        let input_types: Vec<_> = hir_args
+        let recovered_inputs: Vec<(Ty<'tcx>, Option<(Ty<'tcx>, Ty<'tcx>)>)> = hir_args
             .iter()
             .map(|arg| {
                 let adjusted = self.check.expr_ty_adjusted(arg);
                 let unadjusted = self.check.expr_ty(arg);
-                // A concrete value coerced to the standard Display object still
-                // carries its concrete implementation. Accept only the simple
-                // coercion chain whose final step is an unsize: builtin
-                // dereferences and shared borrows do not run user code. The
-                // recovered referent is useful only when its own Display
-                // implementation is one of the pure standard implementations
-                // the MIR formatter can render exactly. Other trait objects can
-                // give dyn a Display implementation unlike the concrete type's
-                // Display, so their dispatch stays TODO rather than guessed.
+                // A concrete value coerced to a trait object still carries its
+                // concrete implementation. Accept only the simple coercion
+                // chain whose final step is an unsize: builtin dereferences
+                // and shared borrows do not run user code. The concrete type
+                // is kept for the erased value, while the object type is
+                // retained in the MIR shape so formatting cannot confuse it
+                // with a direct Display implementation of the implementor.
                 if let ty::Ref(_, object, hir::Mutability::Not) = adjusted.kind()
-                    && matches!(object.kind(), ty::Dynamic(preds, ..)
-                        if preds.principal().is_some_and(|principal| {
-                            matches!(
-                                self.tcx.def_path_str(principal.def_id()).as_str(),
-                                "core::fmt::Display" | "std::fmt::Display"
-                            )
-                        }))
+                    && matches!(object.kind(), ty::Dynamic(..))
                 {
                     let chain = self.check.expr_adjustments(arg);
-                    chain
+                    let implementor = chain
                         .iter()
                         .rposition(|adjustment| {
                             matches!(
@@ -2625,13 +3019,16 @@ impl<'tcx> Lower<'_, 'tcx> {
                                 )
                                 || matches!(peeled.kind(), ty::Adt(def, _)
                                     if self.tcx.is_lang_item(def.did(), LangItem::String))
-                        })
-                        .unwrap_or(unadjusted)
-                } else {
-                    adjusted
+                        });
+                    if let Some(implementor) = implementor {
+                        return (implementor, Some((*object, implementor)));
+                    }
+                    return (unadjusted, None);
                 }
+                (adjusted, None)
             })
             .collect();
+        let input_types: Vec<_> = recovered_inputs.iter().map(|(input, _)| *input).collect();
         if input_types.iter().any(|input| match input.kind() {
             ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
             _ if input.has_escaping_bound_vars() => true,
@@ -2655,7 +3052,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 MirValue {
                     text: name,
                     ty: input_ty,
-                    shape: MirShape::Plain,
+                    shape: recovered_inputs[index]
+                        .1
+                        .map(|(object, implementor)| MirShape::DynConcrete {
+                            object,
+                            implementor,
+                        })
+                        .unwrap_or(MirShape::Plain),
                 },
             );
         }
@@ -2667,6 +3070,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
             machine: false,
+            fmt_tail: false,
         };
         let mut gas = 220;
         let mut path = HashSet::new();
@@ -2687,6 +3091,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         aliases: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
                         machine: true,
+            fmt_tail: false,
                     };
                     match machine.eval_machine(inputs) {
                         Ok(text) => {
