@@ -19,7 +19,7 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 9,850 checked bodies out of 29,796 (33.06%) across 49 libraries and one binary. The remaining 19,946 bodies have TODOs. The checked subset includes 910 of 1,560 bodies in `pz-core` (58.33%) and 368 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 10,206 checked bodies out of 29,796 (34.25%) across 49 libraries and one binary. The remaining 19,590 bodies have TODOs. The checked subset includes 952 of 1,560 bodies in `pz-core` (61.03%) and 472 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
 The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. For the current run, five native Blood tests compared 85 results against Rust. They exercised the boolean parser from `pz-animals` through `pz-world`, boolean reads and writes in `pz-core`, integer option reads, zoom and streamer mode updates, and 28 getters on two UI element states.
 
@@ -52,13 +52,13 @@ joml-port/oracle > joml-port/joml_test.blood
 
 ## Typed library inventory
 
-**On Linux x86-64 the experimental driver generated 55.54% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 2,975 bodies (44.46%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
+**On Linux x86-64 the experimental driver generated 55.69% of active function bodies across the ten [pinned libraries](../benchmarks/sources.json). It fully translated 0 of 10 libraries.** It left 2,965 bodies (44.31%) as TODOs, including callers of blocked functions. The Linux baseline at `6185539` generated 3,619 of the same 6,692 bodies.
 
-All ten partial packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 1,969 native Blood tests with Clang 19. The separate iterator and image fixtures passed 56 and 41 tests respectively. Both expected iterator traps fired.
+All ten partial packages passed `blood check`. The checker ignores TODO comments. The main generated fixtures passed 1,970 native Blood tests with Clang 19. The separate fixtures passed 56 iterator tests, 41 tuple-image tests and six image buffer tests. Both iterator overflow cases and the image buffer overflow trapped as expected.
 
 | Library | Active bodies | Generated | Blocked | Generated share | Native tests passed |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| Rust | 1,337 | 835 | 502 | 62.45% | 424 |
+| Rust | 1,337 | 836 | 501 | 62.53% | 424 |
 | imageproc | 504 | 209 | 295 | 41.47% | 89 |
 | itertools | 914 | 442 | 472 | 48.36% | 46 |
 | itoa | 26 | 6 | 20 | 23.08% | 1 |
@@ -66,13 +66,15 @@ All ten partial packages passed `blood check`. The checker ignores TODO comments
 | regex | 311 | 41 | 270 | 13.18% | 20 |
 | log | 81 | 38 | 43 | 46.91% | 18 |
 | json | 1,009 | 494 | 515 | 48.96% | 522 |
-| image | 1,441 | 605 | 836 | 41.98% | 212 |
-| libm | 1,029 | 1,019 | 10 | 99.03% | 636 |
-| **Total** | **6,692** | **3,717** | **2,975** | **55.54%** | **1,969** |
+| image | 1,441 | 612 | 829 | 42.47% | 212 |
+| libm | 1,029 | 1,021 | 8 | 99.22% | 637 |
+| **Total** | **6,692** | **3,727** | **2,965** | **55.69%** | **1,970** |
 
-Compared with `6185539`, 13 previously generated functions have less restrictive `Copy` or `Clone` bounds. Seven are in `imageproc` and six in `image`. All 723 baseline `impl` lines remain. The driver added ten in TheAlgorithms/Rust and one in `image`. The `Float` witnesses for `libm` now supply `IMPLICIT_BIT`. The tests invoke all three generic `Norm` functions for both float widths and compare the f64 specialization. Handwritten `Pixel` implementations now need `apply`, `apply2` and `apply_with_alpha` for the three generic mapping defaults.
+Compared with `6185539`, 13 previously generated functions have less restrictive `Copy` or `Clone` bounds. Seven are in `imageproc` and six in `image`. All 723 baseline `impl` lines remain. The driver added ten in TheAlgorithms/Rust, one in `image` and two in `libm`. Handwritten `Pixel` implementations now need `apply`, `apply2` and `apply_with_alpha` for the three generic mapping defaults.
 
-The reports list 864 local specializations under `instances`. The driver emitted 371 of them and recorded a TODO for 493. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
+The driver emits the two `Float` implementations for `libm`, including `IMPLICIT_BIT`. The tests invoke all three generic `Norm` functions for both float widths and compare the f64 specialization. Another 42 bitwise checks cover direct calls to generic `sqrt` and `sqrt_round` and both `sqrt_round` specializations, including signed zero, subnormals and positive infinity.
+
+The reports list 874 local specializations under `instances`. The driver emitted 381 of them and recorded a TODO for 493. The table counts original function bodies only. A generic body keeps its TODO when only a concrete instance succeeds.
 
 Generated share is the number of emitted function bodies divided by all active bodies the driver counted. Each body counts once regardless of size. The compiler counts private functions, methods and macro expansions and excludes automatically derived implementations. The earlier [syntax inventory](../benchmarks/README.md#rust-inventory) scanned 14,183 functions including tests, examples and inactive source, so its percentage uses a different denominator.
 
@@ -98,7 +100,7 @@ The [test generator](../benchmarks/typed_generics.rs) calls the pinned Rust libr
 
 The immutable snapshot cases cover checked slice indexing in `kth_factor`, the private JSON digit test, JSON string and number accessors, four optional PNM header views, the PNM decoder header, the flat descriptors of both image views and all twelve immutable dynamic image accessors. They use the pinned Rust implementations as oracles, including public constructors for the PNM values and an extracted private body for `starts_with_digit`. Recursive JSON values cover object and array snapshots, numeric indexing, and owned and borrowed `IntoDeserializer` identity implementations. Borrowed textual keys cover `Map::get`, `contains_key`, `get_key_value` and `remove`, plus full-string indexing through both `str` and `String`; the fixtures include hits, misses, nested arrays and objects, removal and absent-key behavior.
 
-The [error probes](../benchmarks/typed_errors.rs) compare 95 results from 23 `serde_json` functions and 50 from 16 `image` functions. The JSON cases cover four error categories, positions and map key serialization. Image cases cover dimension limits, arithmetic overflow, format and color errors, metadata buffers and decoder layouts. Private methods use the pinned source bodies with minimal receivers containing the fields they access. External I/O errors, paths and boxed dynamic errors in data fields use caller-provided opaque handles. Blood can preserve those handles and match the surrounding variants. Inspecting or releasing the underlying resources requires host support.
+The [error probes](../benchmarks/typed_errors.rs) compare 95 results from 23 `serde_json` functions and 50 from 16 `image` functions. The JSON cases cover four error categories, positions and map key serialization. Image cases cover dimension limits, arithmetic overflow, format and color errors, metadata buffers and decoder layouts. Private methods use the pinned source bodies with minimal receivers containing the fields they access. The driver represents standard paths as encoded bytes and keeps Path and PathBuf distinct. External I/O errors and boxed dynamic errors in data fields can use caller-provided opaque handles. Blood can preserve those handles and match the surrounding variants. Inspecting or releasing the underlying resources requires host support.
 
 `std::io::Error` keeps its kind and `Display` text, so construction from text or an `ErrorKind`, `kind()`, `to_string()`, `map_err`, `err()` and `?` with a local `From` impl translate. Payloads that are not text, `Debug` output and OS error codes stay TODO. `from_str_radix` returns the same values as Rust and stops on a radix outside 2 to 36. Its error value cannot be read.
 
@@ -233,13 +235,20 @@ num = "0.4"
 memchr = "=2.8.4"
 zune-core = "=0.5.6"
 byteorder-lite = "0.1.0"
+either = "1"
+gif = "0.14"
+num-bigint = "0.4"
+pic-scale-safe = "0.1.5"
+moxcms = "0.8"
+ravif = { version = "0.13", default-features = false }
+jpeg-encoder = "0.7"
 [features]
 default = ["perf-literal"]
 perf-literal = []
 EOF
 for name in itertools imageproc image regex Rust libm log json itoa ryu; do
     cargo +nightly-2026-10-01 run --quiet --manifest-path "$probe/Cargo.toml" -- "$name" > "port-$name/generic_test.blood"
-    (cd "port-$name" && blood test)
+    (cd "port-$name" && blood test --engine native --db "$probe/$name.db")
 done
 ~~~
 
