@@ -4398,6 +4398,40 @@ impl<'tcx> Lower<'_, 'tcx> {
                 found,
             ]));
         }
+        if args.is_empty()
+            && !id.is_local()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "core::hint::unreachable_unchecked" | "std::hint::unreachable_unchecked"
+            )
+        {
+            // The caller's unsafe contract says this point cannot be reached.
+            // If the contract is violated the Rust program has undefined
+            // behavior, so trapping is a sound refinement.
+            return Ok("{ assert false }".into());
+        }
+        if let [bytes] = args
+            && !id.is_local()
+            && matches!(
+                tcx.def_path_str(id).as_str(),
+                "core::str::from_utf8_unchecked" | "std::str::from_utf8_unchecked"
+            )
+        {
+            let input_ty = self.check.expr_ty(bytes).peel_refs();
+            if !matches!(input_ty.kind(), ty::Slice(element) if *element == tcx.types.u8) {
+                return Err("utf8 unchecked input".into());
+            }
+            // Valid UTF-8 is the unsafe precondition. Reuse the validator and
+            // trap if the contract is violated; valid inputs are exact.
+            let suffix = e.hir_id.local_id.as_u32();
+            let input = self.unique_local(format!("baUtf8Unchecked{suffix}"));
+            return Ok(block(&[
+                format!("let {input}: [u8] = {}", self.expr(bytes)?),
+                format!(
+                    "match (try std.text.from_utf8_slice({input})) {{ .Ok(baUtf8Text) => baUtf8Text, .Err(_) => {{ assert false }} }}"
+                ),
+            ]));
+        }
         if let [bytes] = args
             && !id.is_local()
             && matches!(
@@ -5081,6 +5115,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "split_first",
                 "split_last",
                 "split_at_checked",
+                "split_at",
             ],
         ) {
             return Ok(None);
@@ -5101,7 +5136,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         // The remainder borrows the source. Rebinding an &mut &[T]
         // cursor would overwrite its lender in Blood while the view is live.
-        if matches!(name, "split_first" | "split_last" | "split_at_checked")
+        if matches!(name, "split_first" | "split_last" | "split_at_checked" | "split_at")
             && (!crate::types::shared_slice(self.check.expr_ty_adjusted(receiver))
                 || self.slice_view_can_escape()?)
         {
@@ -5145,6 +5180,13 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!(
                     "if {mid} <= {source_name}.len() {{ {option}.Some({pair}) }} else {{ {option}.None }}"
                 )
+            }
+            ("split_at", [index]) => {
+                // Blood's slice operator traps for an out-of-range bound, the
+                // same observable failure as split_at before either half is produced.
+                let mid = self.unique_local(format!("baMid{n}"));
+                lines.push(format!("let {mid}: u64 = {}", self.expr(index)?));
+                format!("({source_name}[0..{mid}], {source_name}[{mid}..])")
             }
             ("split_first", []) => format!(
                 "if {source_name}.len() > 0 {{ {option}.Some((({source_name}[0]).clone(), {source_name}[1..])) }} else {{ {option}.None }}"
@@ -6496,7 +6538,22 @@ impl<'tcx> Lower<'_, 'tcx> {
             _ => value,
         };
         if self.program.types.borrowed(value) {
-            return Err("non-Copy or borrowed Option payload".into());
+            // A view in an owned temporary Option may still be moved through a
+            // purely local computation. Shared snapshot data cannot be mutated
+            // through the source, and the function-signature check keeps the
+            // view out of every output or mutable store.
+            let local_view = self.program.types.snapshot_output(value)
+                && matches!(self.slice_view_can_escape(), Ok(false));
+            if !local_view {
+                return Err("non-Copy or borrowed Option payload".into());
+            }
+            // unwrap consumes the Option. Move the payload even when Rust's
+            // reference tuple is Copy: Blood views are affine, and copying is
+            // not needed because the source Option is consumed. If Rust left a
+            // reusable copy live, Blood rejects the body instead of changing it.
+            return Ok(format!(
+                "(match move {receiver} {{ .Some(baValue) => baValue, .None => {{ assert false }} }})"
+            ));
         }
         Ok(self.match_option_payload(value, receiver))
     }
@@ -6563,6 +6620,33 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&[
             format!("let {value}: {bity} = ({}).to_bits()", self.expr(receiver)?),
             test,
+        ]))
+    }
+
+    // IEEE `classify` is the same exponent/significand partition as the
+    // individual predicates. Keep the bit exactness of those predicates while
+    // returning the standard enum instead of a boolean.
+    fn float_classify(
+        &mut self,
+        ty: Ty<'tcx>,
+        receiver: &'tcx Expr<'tcx>,
+        output: Ty<'tcx>,
+    ) -> Code {
+        let (bity, shift, emask, smask) = match ty.kind() {
+            ty::Float(ty::FloatTy::F32) => ("u32", 23u32, "255u32", "8388607u32"),
+            ty::Float(ty::FloatTy::F64) => ("u64", 52u32, "2047u64", "4503599627370495u64"),
+            _ => return Err(format!("unsupported float classify for {ty}")),
+        };
+        let n = receiver.hir_id.local_id.as_u32();
+        let value = self.unique_local(format!("baFloatBits{n}"));
+        let exponent = format!("((({value} >> {shift})) & {emask})");
+        let zero = format!("0{bity}");
+        let name = self.constructor_ty(output)?;
+        Ok(block(&[
+            format!("let {value}: {bity} = ({}).to_bits()", self.expr(receiver)?),
+            format!(
+                "if {exponent} == {emask} {{ if ({value} & {smask}) == {zero} {{ {name}.Infinite }} else {{ {name}.Nan }} }} else if {exponent} == {zero} {{ if ({value} & {smask}) == {zero} {{ {name}.Zero }} else {{ {name}.Subnormal }} }} else {{ {name}.Normal }}"
+            ),
         ]))
     }
 
@@ -6672,6 +6756,21 @@ impl<'tcx> Lower<'_, 'tcx> {
                     body
                 }?;
                 (format!(".Ok({payload})"), body)
+            }
+            "map_err" => {
+                let [arg] = args else {
+                    return Err("Result combinator arity".into());
+                };
+                let body = if let Some(body) = self.constructor_callback(arg, &error)? {
+                    Ok(body)
+                } else {
+                    let previous_cr = self.closure_result_value;
+                    self.closure_result_value = true;
+                    let body = self.closure(arg, &[&error], &mut lines);
+                    self.closure_result_value = previous_cr;
+                    body
+                }?;
+                (format!(".Ok({payload})"), format!(".Err({body})"))
             }
             "unwrap_or" => {
                 let [arg] = args else {
@@ -7445,6 +7544,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some((_, converted)) = result_parts(tcx, self.check.expr_ty(expr)) else {
             return Err("map_err output".into());
         };
+        let receiver_ty = self.check.expr_ty(receiver).peel_refs();
+        let output_ty = self.check.expr_ty(expr);
+        if [receiver_ty, output_ty]
+            .into_iter()
+            .any(|ty| self.program.types.borrowed(ty) && !self.program.types.owned_text(ty))
+        {
+            return Err("borrowed Result combinator".into());
+        }
         let ret = crate::program::normalized_signature(tcx, self.key)?.output();
         if result_parts(tcx, ret).map(|pair| tcx.erase_and_anonymize_regions(pair.1))
             != Some(tcx.erase_and_anonymize_regions(converted))
@@ -7649,9 +7756,36 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(crate::lower::block(&lines))
     }
 
-    // The tail expression of the enclosing body block, with compiler
-    // wrappers peeled: only there a Result value is the return value.
+    // Whether an expression's value is returned unchanged by the enclosing
+    // body. Compiler wrappers, nested blocks, and the arms of a tail match or
+    // if-expression preserve that position; other control-flow constructs are
+    // conservative non-tail positions.
     pub(super) fn is_body_tail(&self, e: &'tcx Expr<'tcx>) -> bool {
+        fn peel<'a, 'tcx>(mut expr: &'a Expr<'tcx>) -> &'a Expr<'tcx> {
+            loop {
+                match expr.kind {
+                    E::DropTemps(inner) | E::Use(inner, _) => expr = inner,
+                    _ => return expr,
+                }
+            }
+        }
+        fn contains_tail<'tcx>(expr: &Expr<'tcx>, target: hir::HirId) -> bool {
+            let expr = peel(expr);
+            if expr.hir_id == target {
+                return true;
+            }
+            match expr.kind {
+                E::Block(block, _) => block
+                    .expr
+                    .is_some_and(|tail| contains_tail(tail, target)),
+                E::Match(_, arms, _) => arms.iter().any(|arm| contains_tail(arm.body, target)),
+                E::If(_, then, otherwise) => {
+                    contains_tail(then, target)
+                        || otherwise.is_some_and(|other| contains_tail(other, target))
+                }
+                _ => false,
+            }
+        }
         if self.in_closure {
             return false;
         }
@@ -7662,16 +7796,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         let E::Block(block, _) = body.value.kind else {
             return false;
         };
-        let Some(mut tail) = block.expr else {
+        let Some(tail) = block.expr else {
             return false;
         };
-        loop {
-            match tail.kind {
-                E::DropTemps(inner) | E::Use(inner, _) => tail = inner,
-                _ => break,
-            }
-        }
-        tail.hir_id == e.hir_id
+        contains_tail(tail, e.hir_id)
     }
 
     pub(super) fn mutable_loan_receiver(
@@ -9150,11 +9278,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     | "is_finite"
                     | "is_subnormal"
                     | "is_normal"
+                    | "classify"
             )
             && let Some(imp) = tcx.impl_of_assoc(id)
             && matches!(tcx.def_kind(imp), DefKind::Impl { of_trait: false })
             && tcx.type_of(imp).instantiate_identity().skip_normalization() == ty
         {
+            if name == "classify" {
+                return self.float_classify(ty, receiver, self.check.expr_ty(e));
+            }
             return self.float_class(ty, receiver, name);
         }
         if ty.is_floating_point()
@@ -9640,7 +9772,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         if result_adt
             && matches!(
                 name,
-                "and_then" | "map" | "or_else" | "unwrap_or" | "unwrap_or_else"
+                "and_then" | "map" | "or_else" | "map_err" | "unwrap_or" | "unwrap_or_else"
             )
             && !args.is_empty()
             && tcx.trait_of_assoc(id).is_none()

@@ -1,0 +1,48 @@
+namespace baport
+
+struct StringSink { bytes: Vec<u8>, calls: u64, fail_at: u64 }
+
+impl BaTrait_core_io_Write for StringSink {
+    fn write_all(mut s: Self, bytes: [u8]) -> std.Result<(), BaIoError> {
+        s.calls += 1
+        if s.calls == s.fail_at { return .Err(BaIoError { kind: .BrokenPipe, message: "stop" }) }
+        for b in bytes { s.bytes.push(b) }
+        .Ok(())
+    }
+}
+
+priv fn stringSerializer(fail_at: u64) -> Serializer<StringSink, CompactFormatter> {
+    Serializer<StringSink, CompactFormatter> { writer: StringSink { bytes: [], calls: 0, fail_at: fail_at }, formatter: CompactFormatter {} }
+}
+
+test "JSON string escaping compact" {
+    let s = stringSerializer(0)
+    assert (try __a_mut_ser__Serializer_W__F__serialize_str<StringSink, CompactFormatter>(mut s, "a\"b\\c\n\t\u{8}\u{c}\r\u{1f}α😀/")).ok().is_some()
+    let want: Vec<u8> = [34u8, 97u8, 92u8, 34u8, 98u8, 92u8, 92u8, 99u8, 92u8, 110u8, 92u8, 116u8, 92u8, 98u8, 92u8, 102u8, 92u8, 114u8, 92u8, 117u8, 48u8, 48u8, 49u8, 102u8, 206u8, 177u8, 240u8, 159u8, 152u8, 128u8, 47u8, 34u8]
+    assert s.writer.bytes == want
+}
+
+test "JSON string unit variant delegates escaping" {
+    let s = stringSerializer(0)
+    assert (try __a_mut_ser__Serializer_W__F__serialize_unit_variant<StringSink, CompactFormatter>(mut s, "E", 0u32, "x\ny")).ok().is_some()
+    let want: Vec<u8> = [34u8, 120u8, 92u8, 110u8, 121u8, 34u8]
+    assert s.writer.bytes == want
+}
+
+test "JSON map key string escaping compact" {
+    let s = stringSerializer(0)
+    assert (try ser__MapKeySerializer__a__W__F__serialize_str<StringSink, CompactFormatter>(mut s, "k\u{0}\u{1f}α")).ok().is_some()
+    let want: Vec<u8> = [34u8, 107u8, 92u8, 117u8, 48u8, 48u8, 48u8, 48u8, 92u8, 117u8, 48u8, 48u8, 49u8, 102u8, 206u8, 177u8, 34u8]
+    assert s.writer.bytes == want
+}
+
+test "JSON string write failure preserves prefix" {
+    let s = stringSerializer(3)
+    match (try __a_mut_ser__Serializer_W__F__serialize_str<StringSink, CompactFormatter>(mut s, "ab\ncd")) {
+        .Ok(_) => assert false
+        .Err(e) => assert match e.value.err.code { .Io { field0: io } => io.message == "stop", _ => false }
+    }
+    let want: Vec<u8> = [34u8, 97u8, 98u8]
+    assert s.writer.bytes == want
+    assert s.writer.calls == 3
+}
