@@ -2010,11 +2010,50 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .collect()
     }
 
-    // `Option::as_mut` produces a temporary mutable reference that Blood has
-    // no value for. For a primitive payload the exact local form is a copy
-    // plus a writeback: the original enum is reconstructed before every
-    // return and when the arm ends. Reads of the original inside the arm are
-    // rejected, so the copy cannot become observably stale.
+    // In Option<usize>::and_then(|i| place.get_mut(i)) the temporary loan
+    // need never be stored in an Option. Only inline the identity index, with
+    // no closure setup, custom receiver projections or extra statements.
+    fn optional_get_mut(
+        &self,
+        init: &'tcx Expr<'tcx>,
+    ) -> Option<(&'tcx Expr<'tcx>, &'tcx Expr<'tcx>)> {
+        let E::MethodCall(_, input, [callback], _) = init.kind else {
+            return None;
+        };
+        let method = self.check.type_dependent_def_id(init.hir_id)?;
+        let ty::Adt(def, args) = self.check.expr_ty(input).kind() else {
+            return None;
+        };
+        if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
+            || args.type_at(0) != self.tcx.types.usize
+            || self.tcx.crate_name(method.krate).as_str() != "core"
+            || self.tcx.trait_of_assoc(method).is_some()
+            || self.tcx.item_name(method).as_str() != "and_then"
+        {
+            return None;
+        }
+        let E::Closure(closure) = callback.kind else {
+            return None;
+        };
+        let body = self.tcx.hir_body(closure.body);
+        let [param] = body.params else {
+            return None;
+        };
+        let PatKind::Binding(hir::BindingMode::NONE, key, _, None) = param.pat.kind else {
+            return None;
+        };
+        let E::MethodCall(_, owner, [index], _) = body.value.kind else {
+            return None;
+        };
+        if !matches!(closure.capture_clause, rustc_ast::CaptureBy::Ref)
+            || !matches!(index.kind, E::Path(ref path) if self.check.qpath_res(path, index.hir_id) == Res::Local(key))
+            || !self.builtin_projection(owner)
+        {
+            return None;
+        }
+        Some((input, body.value))
+    }
+
     fn option_get_mut_writeback(
         &mut self,
         cond: &'tcx Expr<'tcx>,
@@ -2024,10 +2063,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let E::Let(local) = cond.kind else {
             return Ok(None);
         };
-        let E::MethodCall(_, receiver, call_args, _) = local.init.kind else {
+        let chained = self.optional_get_mut(local.init);
+        let lookup = chained.map_or(local.init, |(_, lookup)| lookup);
+        let E::MethodCall(_, receiver, call_args, _) = lookup.kind else {
             return Ok(None);
         };
-        let Some(method) = self.check.type_dependent_def_id(local.init.hir_id) else {
+        let Some(method) = self.check.type_dependent_def_id(lookup.hir_id) else {
             return Ok(None);
         };
         let method_name = self.tcx.item_name(method);
@@ -2067,6 +2108,13 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ) {
             return Err("get_mut binding".into());
         }
+        if chained.is_some() {
+            let mut scan = PayloadUses::new(self, key);
+            intravisit::Visitor::visit_expr(&mut scan, yes);
+            if scan.violation {
+                return Err("unsafe chained get_mut alias use".into());
+            }
+        }
         let receiver_ty = self.check.expr_ty(receiver).peel_refs();
         let element = match receiver_ty.kind() {
             ty::Array(element, _) | ty::Slice(element) => *element,
@@ -2092,7 +2140,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             ("first_mut", None) => format!("{owner}[0]"),
             ("last_mut", None) => format!("{owner}[{owner}.len() - 1]"),
             (_, Some(index)) => {
-                lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+                if chained.is_none() {
+                    lines.push(format!("let {at}: u64 = {}", self.expr(index)?));
+                }
                 format!("{owner}[{at}]")
             }
             _ => unreachable!(),
@@ -2114,6 +2164,16 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         } else {
             format!("{{ {no} }}")
         };
+        if let Some((input, _)) = chained {
+            // Blood cannot call array.len() in a pattern guard. Keep the
+            // bounds check in the Some arm, after evaluating the input once.
+            let subject = self.unique_local(format!("baIndexOption{n}"));
+            lines.push(format!("let {subject}: Option<u64> = {}", self.expr(input)?));
+            lines.push(format!(
+                "match {subject} {{ .Some({at}) => if {at} < {owner}.len() {yes} else {no}, .None => {no} }}"
+            ));
+            return Ok(Some(block(&lines)));
+        }
         let guard = if index.is_some() {
             format!("{at} < {owner}.len()")
         } else {
@@ -2123,6 +2183,9 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         Ok(Some(block(&lines)))
     }
 
+    // Primitive Option payloads use a copy written back on exit and forbid
+    // owner reads. Aggregate mutations write through at the mutation site
+    // so a later owner read or replacement observes Rust's state.
     fn option_as_mut_writeback(
         &mut self,
         cond: &'tcx Expr<'tcx>,
