@@ -429,11 +429,12 @@ impl<'tcx> Lower<'_, 'tcx> {
         args: &'tcx [Expr<'tcx>],
     ) -> Result<Option<String>, String> {
         let tcx = self.tcx;
-        let [from, to] = args else {
-            return Ok(None);
+        let (from, to, count) = match (tcx.item_name(id).as_str(), args) {
+            ("replace", [from, to]) => (from, to, None),
+            ("replacen", [from, to, count]) => (from, to, Some(count)),
+            _ => return Ok(None),
         };
-        if tcx.item_name(id).as_str() != "replace"
-            || tcx.crate_name(id.krate).as_str() != "alloc"
+        if tcx.crate_name(id.krate).as_str() != "alloc"
             || tcx.trait_of_assoc(id).is_some()
             || !tcx
                 .impl_of_assoc(id)
@@ -444,7 +445,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut input = self.expr(receiver)?;
         // Evaluating later arguments can reassign an earlier &str or &[char].
         let simple = |e: &Expr<'_>| matches!(e.kind, E::Lit(_) | E::Path(_));
-        if !simple(from) || !simple(to) {
+        let save_to = count.is_some_and(|n| !simple(n));
+        let save_pattern = !simple(to) || save_to;
+        if !simple(from) || save_pattern {
             input = format!("({input})[0..].clone()");
         }
         let ty = self.check.expr_ty(from).peel_refs();
@@ -453,7 +456,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         {
             let set = self.char_set_expr(from);
             let mut pattern = self.expr(set)?;
-            if !simple(to) {
+            if save_pattern {
                 let saved = self.unique_local(format!("baSet{}", from.hir_id.local_id.as_u32()));
                 let saved_input =
                     self.unique_local(format!("baText{}", receiver.hir_id.local_id.as_u32()));
@@ -477,7 +480,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 .is_some_and(|d| tcx.is_lang_item(d.did(), crate::LangItem::String))
         {
             let mut pattern = self.expr(from)?;
-            if !simple(to) {
+            if save_pattern {
                 pattern = format!("({pattern})[0..].clone()");
             }
             ("baReplace", pattern)
@@ -485,7 +488,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("replace pattern".into());
         };
         self.helper(helper);
-        let call = format!("{helper}({input}, {pattern}, {})", self.expr(to)?);
+        let mut replacement = self.expr(to)?;
+        if save_to {
+            replacement = format!("({replacement})[0..].clone()");
+        }
+        let limit = match count {
+            Some(n) => self.expr(n)?,
+            None => "18446744073709551615u64".to_owned(),
+        };
+        let call = format!("{helper}({input}, {pattern}, {replacement}, {limit})");
         if setup.is_empty() {
             return Ok(Some(call));
         }
