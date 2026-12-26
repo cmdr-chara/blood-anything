@@ -1574,6 +1574,9 @@ impl<'tcx> Types<'tcx> {
                 ))
             }
             ty::Adt(..) if self.hash_map(ty) || self.hash_set(ty) => self.blood(ty),
+            // A phantom type argument is never stored. Keep the layout marker
+            // chosen by blood() for recursive declarations such as Id<Node>.
+            ty::Adt(def, args) if self.needs_phantom_marker(def, args) => self.blood(ty),
             ty::Adt(def, args) if args.types().next().is_some() => {
                 let id = def.did();
                 if !id.is_local() {
@@ -1898,13 +1901,7 @@ impl<'tcx> Types<'tcx> {
                             return Err(format!("borrowed generic argument {arg}"));
                         }
                         let value = self.blood(arg)?;
-                        if args.len() == 1
-                            && let ty::Adt(target, target_args) = *arg.kind()
-                            && target.did().is_local()
-                            && target_args.is_empty()
-                            && self.phantom_wrapper(def)
-                            && self.recursive_declaration(target)
-                        {
+                        if self.needs_phantom_marker(def, args) {
                             // Blood follows type arguments when checking layout.
                             // Id<Node> inside Node would therefore be recursive
                             // even though its T appears only in PhantomData.
@@ -2284,6 +2281,20 @@ impl<'tcx> Types<'tcx> {
                         "alloc::alloc::Global" | "std::alloc::Global"
                     )
             })
+    }
+
+    fn needs_phantom_marker(&self, def: ty::AdtDef<'tcx>, args: ty::GenericArgsRef<'tcx>) -> bool {
+        if args.len() != 1 {
+            return false;
+        }
+        let Some(arg) = args[0].as_type() else {
+            return false;
+        };
+        matches!(*arg.kind(), ty::Adt(target, target_args)
+            if target.did().is_local()
+                && target_args.is_empty()
+                && self.phantom_wrapper(def)
+                && self.recursive_declaration(target))
     }
 
     fn phantom_wrapper(&self, def: ty::AdtDef<'tcx>) -> bool {
