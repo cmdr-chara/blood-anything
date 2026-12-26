@@ -1213,6 +1213,7 @@ impl<'tcx> Types<'tcx> {
             ty::Adt(def, args) if def.is_box() && self.global_allocator(args) => {
                 self.cloneable_data_at(args.type_at(0), depth + 1, visiting, shared_cycle)
             }
+            ty::Adt(_, _) if self.shared_arc_slice(ty) => true,
             ty::Adt(def, args) => {
                 let tcx = self.tcx;
                 let id = def.did();
@@ -2032,6 +2033,12 @@ impl<'tcx> Types<'tcx> {
                 {
                     return Ok(format!("Vec<{}>", self.blood(args.type_at(0))?));
                 }
+                if self.shared_arc_slice(ty) {
+                    let element = self
+                        .shared_arc_slice_element(ty)
+                        .expect("checked Arc slice");
+                    return Ok(format!("Vec<{}>", self.blood(element)?));
+                }
                 // Shared text is immutable, so a copy is indistinguishable
                 // unless the program compares addresses or counts.
                 if self.shared_text(ty) {
@@ -2254,6 +2261,34 @@ impl<'tcx> Types<'tcx> {
                         .skip_normalization(),
                 )
             })
+    }
+
+    pub fn shared_arc_slice_element(&self, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+        let ty::Adt(def, args) = ty.kind() else {
+            return None;
+        };
+        if !self.tcx.is_diagnostic_item(sym::Arc, def.did()) || !self.global_allocator(args) {
+            return None;
+        }
+        match args.type_at(0).kind() {
+            ty::Slice(element) => Some(*element),
+            _ => None,
+        }
+    }
+
+    // An Arc slice of immutable cloneable data has the same observable value
+    // as a Blood vector when only shared reads cross the representation. The
+    // strong count and allocation are not observable in the supported subset;
+    // Freeze still rejects Cell/RefCell/atomics inside the element.
+    pub fn shared_arc_slice(&self, ty: Ty<'tcx>) -> bool {
+        let Some(element) = self.shared_arc_slice_element(ty) else {
+            return false;
+        };
+        let env = self
+            .typing_env
+            .borrow()
+            .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
+        element.is_freeze(self.tcx, env) && self.cloneable_data(element)
     }
 
     pub fn shared_text(&self, ty: Ty<'tcx>) -> bool {
