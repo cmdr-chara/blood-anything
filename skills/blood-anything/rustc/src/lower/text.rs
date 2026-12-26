@@ -417,6 +417,77 @@ impl<'tcx> Lower<'_, 'tcx> {
         ])))
     }
 
+    pub(super) fn replace_text(
+        &mut self,
+        id: DefId,
+        receiver: &'tcx Expr<'tcx>,
+        args: &'tcx [Expr<'tcx>],
+    ) -> Result<Option<String>, String> {
+        let tcx = self.tcx;
+        let [from, to] = args else {
+            return Ok(None);
+        };
+        if tcx.item_name(id).as_str() != "replace"
+            || tcx.crate_name(id.krate).as_str() != "alloc"
+            || tcx.trait_of_assoc(id).is_some()
+            || !tcx
+                .impl_of_assoc(id)
+                .is_some_and(|imp| tcx.type_of(imp).skip_binder().is_str())
+        {
+            return Ok(None);
+        }
+        let mut input = self.expr(receiver)?;
+        // Evaluating later arguments can reassign an earlier &str or &[char].
+        let simple = |e: &Expr<'_>| matches!(e.kind, E::Lit(_) | E::Path(_));
+        if !simple(from) || !simple(to) {
+            input = format!("({input})[0..].clone()");
+        }
+        let ty = self.check.expr_ty(from).peel_refs();
+        let mut setup = Vec::new();
+        let (helper, pattern) = if matches!(ty.kind(), ty::Array(c, _) | ty::Slice(c) if c.is_char())
+        {
+            let set = self.char_set_expr(from);
+            let mut pattern = self.expr(set)?;
+            if !simple(to) {
+                let saved = self.unique_local(format!("baSet{}", from.hir_id.local_id.as_u32()));
+                let saved_input =
+                    self.unique_local(format!("baText{}", receiver.hir_id.local_id.as_u32()));
+                setup.push(format!("let {saved_input}: str = {input}"));
+                setup.push(format!(
+                    "let {saved}: {} = {pattern}",
+                    self.ty(self.check.expr_ty(set))?
+                ));
+                input = saved_input;
+                pattern = saved;
+            }
+            ("baReplaceChars", pattern)
+        } else if ty.is_char() {
+            (
+                "baReplace",
+                format!("std.text.from_scalar({})", self.expr(from)?),
+            )
+        } else if ty.is_str()
+            || ty
+                .ty_adt_def()
+                .is_some_and(|d| tcx.is_lang_item(d.did(), crate::LangItem::String))
+        {
+            let mut pattern = self.expr(from)?;
+            if !simple(to) {
+                pattern = format!("({pattern})[0..].clone()");
+            }
+            ("baReplace", pattern)
+        } else {
+            return Err("replace pattern".into());
+        };
+        self.helper(helper);
+        let call = format!("{helper}({input}, {pattern}, {})", self.expr(to)?);
+        if setup.is_empty() {
+            return Ok(Some(call));
+        }
+        setup.push(call);
+        Ok(Some(block(&setup)))
+    }
+
     fn search_text(
         &mut self,
         method: &str,

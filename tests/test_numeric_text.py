@@ -212,3 +212,39 @@ test "check one scalar at either edge" {
     assert edges("𐀀a", [65536]) == 1 && edges("a𐀀", [65536]) == 2
 }
 """, ["left", "right"])
+
+    def test_replace_sets(self):
+        self.translate(r"""
+pub fn rewrite(s: &str, set: &[char], to: &str) -> String {
+    str::replace(s, set, to)
+}
+pub fn swap(mut s: &str) -> String {
+    s.replace({ s = "new"; ['é', '𐀀'] }, s)
+}
+pub fn change(s: &str, mut set: &[char]) -> String {
+    let v = s.replace(set, { set = &['x']; "_" });
+    v.replace(set, "!")
+}
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 7 {
+        0 => "", 1 => "𐀀éé", 2 => " -𐀀", 3 => "a\0b", 4 => "a///b", 5 => "-é", _ => "\\雪/"
+    };
+    let sep = if x % 2 == 0 { '/' } else { 'é' };
+    let a = s.replace([' ', '-'], "_");
+    let b = rewrite(s, &[sep, '𐀀', sep], "éé");
+    let c = s.replace(sep, "");
+    let d = s.replace(['/', '\\'], &sep.to_string());
+    (a.len() + b.len() * 32 + c.len() * 1024 + d.len() * 32768 + swap(s).len() * 1048576) as u64
+}
+pub fn effect(s: &str) -> String {
+    let mut n = 0;
+    s.replace(|_| { n += 1; n == 1 }, "_")
+}
+""", """
+test "replace every matching scalar once" {
+    assert rewrite("aé𐀀é!", [233, 65536, 233], "éé") == "aéééééé!"
+    assert rewrite("aé", [], "") == "aé" && rewrite("aé", [97], "") == "é"
+    assert swap("éa𐀀") == "newanew"
+    assert change("ax", [97]) == "_!"
+}
+""", ["effect"])
