@@ -512,6 +512,26 @@ fn forwards_input_slice<'tcx>(
     forwarded_output_expr(tcx, check, &inputs, optional, body.value)
 }
 
+// Both the bound scan and the operator lowering must agree on which
+// Option<&H> payloads may be represented by value in Blood.
+pub(crate) fn option_ref_copy_param<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    owner: DefId,
+    ty: Ty<'tcx>,
+) -> Option<Ty<'tcx>> {
+    let ty::Adt(def, args) = ty.kind() else {
+        return None;
+    };
+    if tcx.is_lang_item(def.did(), crate::LangItem::Option)
+        && let ty::Ref(_, inner, hir::Mutability::Not) = *args.type_at(0).kind()
+        && matches!(inner.kind(), ty::Param(_))
+        && tcx.type_is_copy_modulo_regions(ty::TypingEnv::post_analysis(tcx, owner), inner)
+    {
+        return Some(inner);
+    }
+    None
+}
+
 struct TraitUseScan<'a, 'tcx> {
     tcx: TyCtxt<'tcx>,
     check: &'a TypeckResults<'tcx>,
@@ -779,12 +799,19 @@ impl<'tcx> hir::intravisit::Visitor<'tcx> for TraitUseScan<'_, 'tcx> {
                     self.record(self.check.expr_ty(operand), tr);
                 }
             }
-            hir::ExprKind::Binary(_, left, _) | hir::ExprKind::AssignOp(_, left, _) => {
+            hir::ExprKind::Binary(_, left, right) | hir::ExprKind::AssignOp(_, left, right) => {
                 if let Some(method) = self.check.type_dependent_def_id(expr.hir_id)
                     && let Some(tr) = self.tcx.trait_of_assoc(method)
                 {
                     let ty = self.check.expr_ty(left);
-                    if let Some(ord) = self.native_comparison(tr, ty) {
+                    // Option<&H> forwards equality to H through two library
+                    // impls. The generic function needs the payload witness.
+                    if self.tcx.is_lang_item(tr, crate::LangItem::PartialEq)
+                        && ty == self.check.expr_ty(right)
+                        && let Some(inner) = option_ref_copy_param(self.tcx, self.owner, ty)
+                    {
+                        self.record(inner, tr);
+                    } else if let Some(ord) = self.native_comparison(tr, ty) {
                         if let ty::Param(param) = ty.peel_refs().kind() {
                             self.uses.insert((ord, param.index));
                         }
@@ -3340,6 +3367,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 if tr.def_id.is_local() {
                     types.all_trait_impls.entry(tr.def_id).or_default().push(id);
                 }
+                // PartialEq's RHS is erased in the Blood witness. Only an
+                // exact Self/Self pair can supply its two Self arguments.
+                if tcx.is_lang_item(tr.def_id, crate::LangItem::PartialEq)
+                    && !tcx.is_automatically_derived(id)
+                    && tr.self_ty() == tr.args.type_at(1)
+                    && matches!(tr.self_ty().kind(), ty::Adt(adt, _) if adt.did().is_local())
+                    && !tr.self_ty().has_non_region_param()
+                {
+                    types
+                        .trait_implementations
+                        .entry(tr.def_id)
+                        .or_default()
+                        .push(id);
+                }
                 if tr.def_id.is_local()
                     && tr.args.types().count() == 1
                     && !tr.self_ty().has_non_region_param()
@@ -4097,7 +4138,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             "pub trait {name}{params} {{\n    {}\n}}",
             declarations.join("\n    ")
         ));
-        let local_impls = program.witness_impls(id);
+        let partial_eq = tcx.is_lang_item(id, crate::LangItem::PartialEq);
+        let local_impls = if partial_eq && operations.is_empty() {
+            Vec::new()
+        } else {
+            program.witness_impls(id)
+        };
         let primitive_trait = matches!(
             tcx.def_path_str(id).as_str(),
             "core::clone::Clone"
@@ -4162,7 +4208,9 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 | "std::ops::BitXorAssign"
         );
         if primitive_trait
-            && (local_impls.is_empty() || tcx.is_lang_item(id, crate::LangItem::Clone))
+            && (local_impls.is_empty()
+                || partial_eq
+                || tcx.is_lang_item(id, crate::LangItem::Clone))
             && tcx.crate_name(id.krate).as_str() == "core"
         {
             let primitive_impls = [
