@@ -3465,7 +3465,7 @@ fn unique_name(base: String, used: &mut HashSet<String>) -> String {
 
 // The type can come from the impl of a supertrait, as MinInt::Unsigned does
 // for Int.
-fn implemented_type<'tcx>(
+pub(crate) fn implemented_type<'tcx>(
     tcx: TyCtxt<'tcx>,
     implementor: Ty<'tcx>,
     item: DefId,
@@ -4482,6 +4482,19 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         } else {
             program.witness_impls(id)
         };
+        // Projected integers can carry a formatting bound even when the
+        // actual conversion lives on the projection owner's witness.
+        let radix_trait = matches!(
+            tcx.def_path_str(id).as_str(),
+            "core::fmt::LowerHex"
+                | "std::fmt::LowerHex"
+                | "core::fmt::UpperHex"
+                | "std::fmt::UpperHex"
+                | "core::fmt::Octal"
+                | "std::fmt::Octal"
+                | "core::fmt::Binary"
+                | "std::fmt::Binary"
+        );
         let primitive_trait = matches!(
             tcx.def_path_str(id).as_str(),
             "core::clone::Clone"
@@ -4545,16 +4558,20 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 | "core::ops::BitXorAssign"
                 | "std::ops::BitXorAssign"
         );
-        if primitive_trait
-            && (local_impls.is_empty()
-                || partial_eq
-                || tcx.is_lang_item(id, crate::LangItem::Clone))
+        if (radix_trait
+            || primitive_trait
+                && (local_impls.is_empty()
+                    || partial_eq
+                    || tcx.is_lang_item(id, crate::LangItem::Clone)))
             && tcx.crate_name(id.krate).as_str() == "core"
         {
             let primitive_impls = [
                 "u8", "u16", "u32", "u64", "i8", "i16", "i32", "i64", "f32", "f64",
             ];
             'implementors: for implementor in primitive_impls {
+                if radix_trait && matches!(implementor, "f32" | "f64") {
+                    continue;
+                }
                 if !primitive_trait_implementor_valid(tcx.def_path_str(id).as_str(), implementor) {
                     continue;
                 }
@@ -4904,6 +4921,21 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                     if dispatch_ty.has_non_region_param() {
                         supported = false;
                         break;
+                    }
+                    if operation.method == assoc {
+                        let Some(bits) = crate::lower::radix_bits(dispatch_ty, "arg0") else {
+                            supported = false;
+                            break;
+                        };
+                        let Ok(input) = program.types.blood(dispatch_ty) else {
+                            supported = false;
+                            break;
+                        };
+                        methods.push(format!(
+                            "fn {}(arg0: {input}) -> u64 {{ {bits} }}",
+                            operation.name
+                        ));
+                        continue;
                     }
                     let Some(method_trait) = tcx.trait_of_assoc(operation.method) else {
                         supported = false;
