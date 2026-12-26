@@ -21,6 +21,10 @@ enum MirShape<'tcx> {
     Plain,
     BoxStorage(Ty<'tcx>),
     BoxDeref,
+    BoxAddress {
+        target: Ty<'tcx>,
+        box_text: String,
+    },
     Tuple(Vec<MirValue<'tcx>>),
     // A runtime enum value after a MIR downcast. The variant is statically
     // known at that projection even though the payload is not a structural
@@ -218,7 +222,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     if matches!(value.ty.kind(), ty::Param(_)) {
                         return Err("machine move of type parameter".into());
                     }
-                    if !self.lower.program.types.cloneable_data(copy_ty) {
+                    if !self.lower.program.types.cloneable_data(copy_ty)
+                        && !self.lower.mir_partial_view_mirror(copy_ty)
+                    {
                         return Err(format!("machine noncopy operand {copy_ty}"));
                     }
                     return Ok(MirValue {
@@ -668,8 +674,30 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                 if matches!(value.shape, MirShape::BoxDeref) {
                     value.shape = MirShape::Plain;
                     Ok(value)
+                } else if let MirShape::BoxAddress { target, box_text } = value.shape.clone() {
+                    value.ty = target;
+                    value.text = format!("({box_text}).get()");
+                    value.shape = MirShape::Plain;
+                    Ok(value)
                 } else if let ty::Ref(_, inner, _) = value.ty.kind() {
                     value.ty = *inner;
+                    Ok(value)
+                } else if let Some(target) = self.lower.program.types.boxed_value(value.ty) {
+                    // std.Box exposes immutable payload reads through get(). The
+                    // payload is structural cloneable data, so copying it for a
+                    // read has no observable effect beyond time and memory.
+                    value.ty = target;
+                    value.text = format!("({}).get()", value.text);
+                    Ok(value)
+                } else if let Some(target) = self.lower.program.types.shared_arc_target(value.ty)
+                    && target.ty_adt_def().is_some_and(|def| {
+                        self.lower.program.types.views.contains_key(&def.did())
+                            && !self.lower.program.types.names.contains_key(&def.did())
+                    })
+                {
+                    // A projected Arc field is stored as the pointee view, so
+                    // its compiler-generated Deref is representation identity.
+                    value.ty = target;
                     Ok(value)
                 } else {
                     Err(format!(
@@ -748,10 +776,56 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         .get(field.as_usize())
                         .cloned()
                         .ok_or_else(|| "mir adt projection".into()),
-                    MirShape::BoxStorage(_) | MirShape::BoxDeref => {
+                    MirShape::BoxStorage(_) | MirShape::BoxDeref | MirShape::BoxAddress { .. } => {
                         Err("mir box pointer field".into())
                     }
                     MirShape::Plain if value.ty.is_box() => {
+                        let internal_pointer = matches!(field_ty.kind(), ty::RawPtr(..))
+                            || field_ty
+                                .ty_adt_def()
+                                .is_some_and(|def| {
+                                    self.tcx().crate_name(def.did().krate).as_str() == "core"
+                                        && matches!(
+                                            self.tcx().item_name(def.did()).as_str(),
+                                            "Unique" | "NonNull"
+                                        )
+                                });
+                        if internal_pointer
+                            && let Some(target) = self.lower.program.types.boxed_value(value.ty)
+                        {
+                            let env = if target.has_non_region_param() {
+                                ty::TypingEnv::post_analysis(self.tcx(), self.lower.id)
+                            } else {
+                                ty::TypingEnv::fully_monomorphized()
+                            };
+                            let layout = self
+                                .tcx()
+                                .layout_of(env.as_query_input(target))
+                                .map_err(|_| "mir box payload layout".to_owned())?;
+                            let align = layout.align.abi.bytes().max(1);
+                            return Ok(MirValue {
+                                text: format!("{align}u64"),
+                                ty: field_ty,
+                                shape: MirShape::BoxAddress {
+                                    target,
+                                    box_text: value.text,
+                                },
+                            });
+                        }
+                        if !internal_pointer
+                            && let Some(inner) = self.lower.program.types.boxed_value(value.ty)
+                            && let ty::Adt(inner_def, _) = inner.kind()
+                            && inner_def.is_struct()
+                            && let Some(field_def) = inner_def
+                                .non_enum_variant()
+                                .fields
+                                .get(field)
+                        {
+                            return Ok(self.value(
+                                format!("({}).get().{}", value.text, ident(field_def.name)),
+                                field_ty,
+                            ));
+                        }
                         let inner = self.boxed_slice(value.ty).ok_or("mir opaque box")?;
                         if field.as_usize() != 0 || self.machine {
                             return Err("mir box storage".into());
@@ -944,7 +1018,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
         if matches!(copy_ty.kind(), ty::Param(_))
             || !copy_ty.is_freeze(self.tcx(), env)
-            || !self.lower.program.types.cloneable_data(copy_ty)
+            || (!self.lower.program.types.cloneable_data(copy_ty)
+                && !self.lower.mir_partial_view_mirror(copy_ty))
             || self.lower.handwritten_clone(copy_ty)
         {
             return Err(format!("machine affine value {}", value.ty));
@@ -1183,10 +1258,23 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             }
             mir::Rvalue::Cast(mir::CastKind::BoxDerefTransmute, operand, target) => {
                 let bx = self.eval_operand(operand, env)?;
+                let target = self.instantiate(*target);
+                if let MirShape::BoxAddress { target: pointee, box_text } = bx.shape.clone() {
+                    if !matches!(*target.kind(),
+                        ty::RawPtr(raw_pointee, hir::Mutability::Not) if raw_pointee == pointee)
+                    {
+                        return Err("mir box pointer type".into());
+                    }
+                    return Ok(MirValue {
+                        text: bx.text,
+                        ty: target,
+                        shape: MirShape::BoxAddress { target: pointee, box_text },
+                    });
+                }
                 let MirShape::BoxStorage(inner) = bx.shape else {
                     return Err("mir box pointer projection".into());
                 };
-                if !matches!(*self.instantiate(*target).kind(),
+                if !matches!(*target.kind(),
                     ty::RawPtr(pointee, hir::Mutability::Not) if pointee == inner)
                 {
                     return Err("mir box pointer type".into());
@@ -1259,6 +1347,20 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         // Shared array-to-slice unsizing is a whole-array view.
                         // Both sides erase the shared reference in Blood.
                         Ok(self.value(format!("(({})[..])", operand.text), target))
+                    }
+                    mir::CastKind::PtrToPtr | mir::CastKind::Transmute
+                        if matches!(operand.shape, MirShape::BoxAddress { .. })
+                            && (matches!(target.kind(), ty::RawPtr(..))
+                                || target == self.tcx().types.usize) =>
+                    {
+                        // The address token is already a usize-sized opaque value;
+                        // its only supported use is proof of the box invariant or
+                        // dereference back to the same payload.
+                        Ok(MirValue {
+                            text: operand.text,
+                            ty: target,
+                            shape: operand.shape,
+                        })
                     }
                     mir::CastKind::PtrToPtr | mir::CastKind::Transmute
                         if crate::types::nonzero_primitive(self.tcx(), operand.ty)
@@ -2053,6 +2155,40 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             let rendered = self.machine_local_type(ty)?;
             return Ok(format!("{rendered}.None"));
         }
+        if self.lower.mir_partial_view_mirror(ty) {
+            let payload = if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
+                *inner
+            } else {
+                self.lower.program.types.shared_arc_target(ty).unwrap_or(ty)
+            };
+            let ty::Adt(def, args) = payload.kind() else {
+                return Err(format!("machine zero view {ty}"));
+            };
+            if !def.is_struct() {
+                return Err(format!("machine zero view {ty}"));
+            }
+            let view = self
+                .lower
+                .program
+                .types
+                .views
+                .get(&def.did())
+                .ok_or_else(|| format!("machine zero view {ty}"))?;
+            let mut fields = Vec::new();
+            for field in def.all_fields() {
+                if !view.fields.contains_key(&field.name) {
+                    continue;
+                }
+                let field_ty = self.instantiate_ty(field.ty(self.tcx(), args).skip_normalization());
+                let zero = self.machine_zero(field_ty)?;
+                fields.push(format!("{}: {zero}", crate::types::ident(field.name)));
+            }
+            let rendered = self
+                .lower
+                .mir_machine_type(ty)
+                .map_err(|error| format!("machine zero view {ty}: {error}"))?;
+            return Ok(format!("{rendered} {{ {} }}", fields.join(", ")));
+        }
 
         // Shared slice/str views erase to the slice in Blood; the empty slice
         // is the only value that never aliases anything.
@@ -2116,6 +2252,14 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             && self.lower.program.types.shared_arc_data(ty)
         {
             return self.machine_zero(target);
+        }
+        if let ty::Adt(def, args) = ty.kind()
+            && def.is_box()
+            && self.lower.program.types.boxed_value(ty).is_some()
+        {
+            let inner = args.type_at(0);
+            let zero = self.machine_zero(inner)?;
+            return Ok(format!("std.Box.new({zero})"));
         }
         if let ty::Adt(def, args) = ty.kind() {
             if def.is_phantom_data() {
@@ -2253,8 +2397,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         if ty.is_never() {
             return Ok("()".into());
         }
+        if matches!(ty.kind(), ty::RawPtr(..))
+            || ty.ty_adt_def().is_some_and(|def| {
+                self.tcx().crate_name(def.did().krate).as_str() == "core"
+                    && matches!(
+                        self.tcx().item_name(def.did()).as_str(),
+                        "Unique" | "NonNull"
+                    )
+            })
+        {
+            return Ok("u64".into());
+        }
         self.lower
-            .ty(ty)
+            .mir_machine_type(ty)
             .map_err(|error| format!("machine type {ty}: {error}"))
     }
 
@@ -2386,7 +2541,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             || self.machine_local_type(machine_return).is_err()
             || (!self.lower.program.types.is_copy(machine_return_data)
                 && !machine_return_data.is_unit()
-                && !self.lower.program.types.cloneable_data(machine_return_data))
+                && !self.lower.program.types.cloneable_data(machine_return_data)
+                && !self.lower.mir_partial_view_mirror(machine_return_data))
         {
             return Err("machine return type".into());
         }
@@ -3258,7 +3414,18 @@ else "
         if inputs[0].ty.peel_refs() != owner {
             return None;
         }
-        let transparent_arc = self.lower.program.types.shared_arc_data(owner);
+        let transparent_arc = self
+            .lower
+            .program
+            .types
+            .shared_arc_target(owner)
+            .is_some_and(|target| {
+                self.lower.program.types.shared_arc_data(owner)
+                    || target.ty_adt_def().is_some_and(|def| {
+                        self.lower.program.types.views.contains_key(&def.did())
+                            && !self.lower.program.types.names.contains_key(&def.did())
+                    })
+            });
         let vec = matches!(owner.kind(), ty::Adt(def, args)
             if self.tcx().is_diagnostic_item(rustc_span::sym::Vec, def.did())
                 && self.lower.program.types.global_allocator(args));
@@ -3901,6 +4068,47 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
 }
 
 impl<'tcx> Lower<'_, 'tcx> {
+    // MIR machine locals use the same partial representation as the caller's
+    // access-restricted view. This applies both to a shared reference to a
+    // partial struct and to a transparently projected shared Arc payload.
+    fn mir_partial_view_mirror(&self, ty: Ty<'tcx>) -> bool {
+        let payload = if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind() {
+            Some(*inner)
+        } else {
+            self.program.types.shared_arc_target(ty).or(Some(ty))
+        };
+        payload.is_some_and(|payload| {
+            payload.ty_adt_def().is_some_and(|def| {
+                self.program.types.views.contains_key(&def.did())
+                    && !self.program.types.names.contains_key(&def.did())
+            })
+        })
+    }
+
+    fn mir_machine_type(&self, ty: Ty<'tcx>) -> Code {
+        if let Some(def) = ty.ty_adt_def()
+            && self.program.types.views.contains_key(&def.did())
+            && !self.program.types.names.contains_key(&def.did())
+        {
+            return self.program.types.partial_view_type(ty);
+        }
+        if let ty::Ref(_, inner, hir::Mutability::Not) = ty.kind()
+            && let Some(def) = inner.ty_adt_def()
+            && self.program.types.views.contains_key(&def.did())
+            && !self.program.types.names.contains_key(&def.did())
+        {
+            return self.program.types.partial_view_type(*inner);
+        }
+        if let Some(target) = self.program.types.shared_arc_target(ty)
+            && let Some(def) = target.ty_adt_def()
+            && self.program.types.views.contains_key(&def.did())
+            && !self.program.types.names.contains_key(&def.did())
+        {
+            return self.program.types.partial_view_type(target);
+        }
+        self.ty(ty)
+    }
+
     // Inline a non-local mutable method by making its receiver borrow an
     // alias of the exclusive HIR place. This is the MIR-level form of the
     // mutable-loan rule: no reference value is materialised, and every write
@@ -4256,9 +4464,15 @@ impl<'tcx> Lower<'_, 'tcx> {
             {
                 let owned = self.unique_local(format!("baMirOwn{suffix}_{index}"));
                 lines.push(format!("let {owned} = {value}"));
-                lines.push(format!("let {name}: {} = {owned}", self.ty(input_ty)?));
+                lines.push(format!(
+                    "let {name}: {} = {owned}",
+                    self.mir_machine_type(input_ty)?
+                ));
             } else {
-                lines.push(format!("let {name}: {} = {value}", self.ty(input_ty)?));
+                lines.push(format!(
+                    "let {name}: {} = {value}",
+                    self.mir_machine_type(input_ty)?
+                ));
             }
         }
         if let MirShape::LocalTail(target) = result.shape {

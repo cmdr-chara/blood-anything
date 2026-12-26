@@ -104,6 +104,76 @@ impl CaptureState {
     }
 }
 
+pub struct PropI {
+    pub static_len: Option<usize>,
+}
+pub struct Prop(Box<PropI>);
+impl Prop {
+    pub fn new(static_len: Option<usize>) -> Prop {
+        Prop(Box::new(PropI { static_len }))
+    }
+    pub fn static_len(&self) -> Option<usize> {
+        self.0.static_len.map(|len| len.saturating_add(1))
+    }
+}
+
+pub struct Config {
+    pub utf8: bool,
+}
+pub struct InfoI {
+    pub config: Config,
+    pub props: Vec<Prop>,
+    pub props_union: Prop,
+}
+pub struct Info(std::sync::Arc<InfoI>);
+impl Info {
+    fn props(&self) -> &[Prop] {
+        &self.0.props
+    }
+    pub fn pattern_len(&self) -> usize {
+        self.props().len()
+    }
+    pub fn static_len(&self) -> Option<usize> {
+        self.0.props_union.static_len()
+    }
+}
+
+pub struct MetaI {
+    pub info: Info,
+}
+pub trait Opaque {}
+pub struct Meta {
+    imp: std::sync::Arc<MetaI>,
+    opaque: std::sync::Arc<dyn Opaque>,
+}
+impl Meta {
+    pub fn make(props: Vec<Prop>) -> Meta {
+        Meta::make_with_union(props, None)
+    }
+    pub fn make_with_union(props: Vec<Prop>, union_static: Option<usize>) -> Meta {
+        struct Token;
+        impl Opaque for Token {}
+        let info = Info(std::sync::Arc::new(InfoI {
+            config: Config { utf8: true },
+            props_union: Prop::new(union_static),
+            props,
+        }));
+        Meta {
+            imp: std::sync::Arc::new(MetaI { info }),
+            opaque: std::sync::Arc::new(Token),
+        }
+    }
+    pub fn pattern_len(&self) -> usize {
+        self.imp.info.pattern_len()
+    }
+    pub fn static_len(&self) -> Option<usize> {
+        self.imp.info.static_len()
+    }
+    pub fn opaque_count(&self) -> usize {
+        std::sync::Arc::strong_count(&self.opaque)
+    }
+}
+
 pub struct DropCell(String);
 impl Drop for DropCell {
     fn drop(&mut self) {}
@@ -119,7 +189,7 @@ impl DropBox {
 '''
 
 APP = r'''
-use depbox::{CaptureState, DropBox, PatternSet, SmallIndex};
+use depbox::{CaptureState, DropBox, Meta, PatternSet, Prop, SmallIndex};
 
 pub fn capacity_probe(set: &PatternSet) -> usize {
     set.capacity()
@@ -153,13 +223,51 @@ pub fn capture_map_or_group_start(state: &CaptureState, pid: Option<usize>) -> u
     state.map_or_group_start(pid)
 }
 
+pub struct Set {
+    meta: Meta,
+    patterns: Vec<String>,
+}
+impl Set {
+    pub fn new_for_test() -> Set {
+        Set {
+            meta: Meta::make(vec![Prop::new(None), Prop::new(Some(3))]),
+            patterns: vec![],
+        }
+    }
+    pub fn len(&self) -> usize {
+        self.meta.pattern_len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.meta.pattern_len() == 0
+    }
+    pub fn static_len(&self) -> Option<usize> {
+        self.meta.static_len()
+    }
+}
+
+pub fn meta_len_probe(set: &Set) -> usize {
+    set.len()
+}
+
+pub fn meta_empty_probe(set: &Set) -> bool {
+    set.is_empty()
+}
+
+pub fn meta_static_probe(set: &Set) -> Option<usize> {
+    set.static_len()
+}
+
+pub fn meta_opaque_probe(set: &Set) -> usize {
+    set.meta.opaque_count()
+}
+
 pub fn drop_probe(set: &DropBox) -> bool {
     set.erase_is_unsound()
 }
 '''
 
 ORACLE = r'''
-use depbox::{CaptureState, Group, PatternSet, SmallIndex};
+use depbox::{CaptureState, Group, Meta, PatternSet, Prop, SmallIndex};
 fn main() {
     let mut partial = PatternSet::new(vec![false; 3]);
     partial.insert(0);
@@ -199,6 +307,13 @@ fn main() {
         state.map_or_group_start(Some(9))
     }))
     .is_err());
+    let meta = Meta::make(vec![Prop::new(None), Prop::new(Some(3))]);
+    assert_eq!(meta.pattern_len(), 2);
+    assert_eq!(meta.static_len(), None);
+    let with_static = Meta::make_with_union(vec![Prop::new(Some(3))], Some(3));
+    assert_eq!(with_static.static_len(), Some(4));
+    let empty = Meta::make(vec![]);
+    assert_eq!(empty.pattern_len(), 0);
 }
 '''
 
@@ -237,12 +352,16 @@ class TypedExternalBoxMir(unittest.TestCase):
                 "capture_slot_pair",
                 "capture_mapped",
                 "capture_map_or_group_start",
+                "meta_len_probe",
+                "meta_empty_probe",
+                "meta_static_probe",
             ):
                 self.assertIsNone(items[name]["todo"])
             self.assertEqual(
                 items["drop_probe"]["todo"],
                 "external type depbox::DropBox: unsupported box std::boxed::Box<depbox::DropCell>",
             )
+            self.assertIsNotNone(items["meta_opaque_probe"]["todo"])
             checked = subprocess.run(
                 ["blood", "check", "--json", "--all-errors"],
                 cwd=port,
@@ -288,6 +407,26 @@ test "option try map checked arithmetic and transparent arc" {
     assert capture_map_or_group_start(state, Option<u64>.None) == 103u64
 }
 
+test "partial external meta through shared arc" {
+    let prop0 = Ext_depbox__Prop { field0: std.Box.new(Ext_depbox__PropI { static_len: Option<u64>.None }) }
+    let prop1 = Ext_depbox__Prop { field0: std.Box.new(Ext_depbox__PropI { static_len: Option<u64>.Some(3u64) }) }
+    let union0 = Ext_depbox__Prop { field0: std.Box.new(Ext_depbox__PropI { static_len: Option<u64>.Some(3u64) }) }
+    let union1 = Ext_depbox__Prop { field0: std.Box.new(Ext_depbox__PropI { static_len: Option<u64>.None }) }
+    let info = Ext_depbox__Info { field0: Ext_depbox__InfoI { config: Ext_depbox__Config { utf8: true }, props: [prop0, prop1], props_union: union0 } }
+    let meta = Ext_depbox__MetaView { imp: Ext_depbox__MetaI { info: info } }
+    let set = SetView { meta: meta, patterns: [] }
+    assert meta_len_probe(set) == 2u64
+    assert meta_len_probe({ let effect = set; effect }) == 2u64
+    assert !meta_empty_probe(set)
+    assert meta_static_probe(set) == Option<u64>.Some(4u64)
+    assert meta_static_probe({ let effect = set.clone(); effect }) == Option<u64>.Some(4u64)
+    let empty_info = Ext_depbox__Info { field0: Ext_depbox__InfoI { config: Ext_depbox__Config { utf8: true }, props: [], props_union: union1 } }
+    let empty = SetView { meta: Ext_depbox__MetaView { imp: Ext_depbox__MetaI { info: empty_info } }, patterns: [] }
+    assert meta_len_probe(empty) == 0u64
+    assert meta_empty_probe(empty)
+    assert meta_static_probe(empty) == Option<u64>.None
+}
+
 test "mir literal and effect receivers" {
     let mapped = {
         let x: Option<u64> = Option<u64>.Some(6u64)
@@ -312,7 +451,7 @@ test "mir literal and effect receivers" {
                 text=True,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-            self.assertIn("executed=4 passed=4", result.stdout + result.stderr)
+            self.assertIn("executed=5 passed=5", result.stdout + result.stderr)
 
             (port / "mapor_panic_test.blood").write_text("""namespace baport
 test "map_or closure indexing keeps the bounds assert" {

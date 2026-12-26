@@ -35,7 +35,7 @@ pub struct View {
     pub(super) declaration: String,
     params: Vec<usize>,
     // A nested view is still partial. Only a complete field ends the check.
-    fields: HashMap<Symbol, Option<DefId>>,
+    pub(crate) fields: HashMap<Symbol, Option<DefId>>,
     // Available only to checked field reads and writes. Never expose the RefCell
     // itself as a projected place or pass a guard across a call boundary.
     cells: HashMap<Symbol, DefId>,
@@ -235,10 +235,29 @@ impl<'tcx> Types<'tcx> {
                 {
                     args.type_at(0)
                 }
-                _ => self.rc_target(ty).or(optional).unwrap_or(ty),
+                _ => self
+                    .rc_target(ty)
+                    .or_else(|| self.shared_arc_target(ty))
+                    .or(optional)
+                    .unwrap_or(ty),
             };
             let nested = projected.ty_adt_def().map(|d| d.did());
             if let Some(child) = nested {
+                if !child.is_local()
+                    && !self.tcx.generics_of(child).own_params.iter().any(|param| {
+                        matches!(
+                            param.kind,
+                            ty::GenericParamDefKind::Type { .. }
+                                | ty::GenericParamDefKind::Const { .. }
+                        )
+                    })
+                    && !matches!(self.tcx.crate_name(child.krate).as_str(), "alloc" | "core" | "std")
+                    && !pending.contains_key(&child)
+                    && !self.views.contains_key(&child)
+                    && !self.names.contains_key(&child)
+                {
+                    pending.insert(child, format!("{}View", self.external_name(child)));
+                }
                 self.prepare_view(child, pending, requested);
             }
             let nested = nested.filter(|child| {
@@ -1393,7 +1412,10 @@ impl<'tcx> Uses<'_, 'tcx> {
         {
             id = instance.def_id();
         }
-        if !id.is_local() && !self.types.imported_functions.contains(&id) {
+        if !id.is_local()
+            && !self.types.imported_functions.contains(&id)
+            && !tcx.is_mir_available(id)
+        {
             return None;
         }
         let sig = tcx.fn_sig(id).instantiate_identity().skip_binder();
