@@ -814,10 +814,13 @@ impl<'tcx> Lower<'_, 'tcx> {
             ("is_negative", []) if ty.is_signed() => {
                 lines.push(format!("{x}.1 >> 63 == 1"));
             }
-            ("abs", []) if ty.is_signed() => {
-                lines.push(format!(
-                    "assert !({x}.0 == 0 && {x}.1 == 9223372036854775808u64)"
-                ));
+            ("abs" | "unsigned_abs", []) if ty.is_signed() && self.integer_impl(id) == Some(ty) => {
+                // The magnitude of i128::MIN fits in u128.
+                if name == "abs" {
+                    lines.push(format!(
+                        "assert !({x}.0 == 0 && {x}.1 == 9223372036854775808u64)"
+                    ));
+                }
                 lines.push(format!("let low = 0u64.wrapping_sub({x}.0)"));
                 lines.push(format!("let high = 0u64.wrapping_sub({x}.1)"));
                 lines.push(format!(
