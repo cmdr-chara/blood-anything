@@ -87,7 +87,7 @@ These results come from the [workspace preview](docs/status.md). â€œTranslatedâ€
 
 | Project | Translated | TODOs | Native tests passed |
 | --- | ---: | ---: | ---: |
-| [Ten libraries](docs/status.md#typed-library-inventory) | 4,241 / 6,692 (63.37%) | 2,451 | 2,275 / 2,275 |
+| [Ten libraries](docs/status.md#typed-library-inventory) | 4,250 / 6,692 (63.51%) | 2,442 | 2,366 / 2,366 |
 | [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 12,882 / 29,796 (43.23%) | 16,914 | 348 / 348 |
 
 Native tests cover a subset of the generated code. Before switching, compare both versions on inputs your app uses, including empty inputs and values near a limit. [How verification works](skills/blood-anything/references/verification.md)
