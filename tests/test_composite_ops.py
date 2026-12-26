@@ -1,0 +1,109 @@
+import json
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SKILL = Path(__file__).resolve().parents[1] / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+BUILTINS = """
+pub fn bytes(i: u32) -> u32 {
+    let b = b":?";
+    (b.get(i as usize) == Some(&b':')) as u32 + 2 * (b.get(i as usize) != Some(&b'?')) as u32
+}
+pub fn chars(i: u32) -> u32 {
+    let cs = vec!['a', '*'];
+    (cs.get(i as usize) == Some(&'*')) as u32
+}
+pub fn opt(x: i32) -> u32 {
+    let a = if x > 0 { Some(String::from("ab")) } else { None };
+    let b = Some(String::from("ab"));
+    (a == b) as u32 + 2 * (a != None) as u32 + 4 * b.is_some() as u32
+}
+pub fn refs(a: &Option<String>, b: &Option<String>) -> bool { a == b }
+pub fn strings(a: &[&str]) -> bool { a.last() == Some(&"") }
+pub fn lists(a: &Vec<String>, b: &Vec<String>) -> bool { a != b }
+pub fn multi(x: i32) -> u32 {
+    let a = (vec![x, 2], String::from("A"));
+    let b = (vec![0, 2], String::from("A"));
+    (a == b) as u32 + a.0.len() as u32
+}
+pub fn opt_tuple(x: f64) -> u32 {
+    (Some((x, 0.0)) == Some((x, -0.0))) as u32
+}
+pub fn header(a: Option<&[u8; 4]>) -> bool { a == Some(b"WAVE") }
+pub fn slice(a: Option<&[u8]>, b: Option<&[u8]>) -> bool { a == b }
+"""
+
+NEGATIVE = """
+#[derive(Clone, Copy)]
+pub struct Key(pub i32);
+impl PartialEq for Key {
+    fn eq(&self, other: &Self) -> bool { self.0 % 10 == other.0 % 10 }
+}
+pub fn nested(a: Vec<(i32, Key)>, b: Vec<(i32, Key)>) -> bool { a == b }
+pub fn unknown<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool { a == b }
+"""
+
+BLOOD = """
+test "borrowed and owned equality" {
+    assert bytes(0) == 3
+    assert bytes(1) == 0
+    assert bytes(2) == 2
+    assert chars(1) == 1
+    assert strings(["a", ""])
+    assert !strings([])
+    assert lists(["a"], ["b"])
+    assert refs(Option<str>.Some("a"), Option<str>.Some("a"))
+    assert header(Option<[u8; 4]>.Some([87, 65, 86, 69]))
+    let a: [u8] = [1u8, 2u8]
+    let b: [u8] = [1u8]
+    assert slice(Option<[u8]>.Some(a), Option<[u8]>.Some(a))
+    assert !slice(Option<[u8]>.Some(a), Option<[u8]>.Some(b))
+    assert opt_tuple(f64.from_bits(9221120237041090561)) == 0
+}
+"""
+
+
+@unittest.skipUnless(shutil.which("blood") and shutil.which("rustup"), "requires Blood and rustup")
+class CompositeOps(unittest.TestCase):
+    def setUp(self):
+        if TOOLCHAIN not in subprocess.check_output(["rustup", "toolchain", "list"], text=True):
+            self.skipTest("requires the pinned rustc-dev nightly")
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.source = Path(tmp.name) / "ops.rs"
+        self.port = Path(tmp.name) / "port"
+
+    def translate(self, source, *options):
+        self.source.write_text(source)
+        result = subprocess.run(
+            [*CLI, self.source, self.port, *options], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads((self.port / "translation.json").read_text())
+
+    def verify(self, source, symbols, blood):
+        report = self.translate(source, "--verify", "--edges", "--count", "256")
+        self.assertEqual(report["blocked"], 0, report["functions"])
+        self.assertCountEqual(report["verified_symbols"], symbols)
+        self.assertEqual(report["verified_samples"], len(symbols) * 256)
+        (self.port / "ops_test.blood").write_text("namespace baport\n" + blood)
+        subprocess.run(["blood", "test", "--engine", "native"], cwd=self.port, check=True)
+
+    def test_builtin_equality(self):
+        self.verify(BUILTINS, ["bytes", "chars", "opt", "multi", "opt_tuple"], BLOOD)
+
+    def test_unsupported_equality(self):
+        report = self.translate(NEGATIVE)
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        for name in ("nested", "unknown"):
+            with self.subTest(name=name):
+                self.assertIn("overloaded binary operation", todos[name])
