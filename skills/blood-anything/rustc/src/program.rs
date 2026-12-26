@@ -2831,6 +2831,10 @@ pub struct Program<'tcx> {
     // (trait, implementor, target, body).
     pub std_deref_impls:
         std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String, String, String)>>,
+    // Concrete text implementors needing the standard ToString witness:
+    // (trait, implementor).
+    pub std_to_string_impls:
+        std::cell::RefCell<Vec<(rustc_span::def_id::DefId, String)>>,
     // Dependency-crate impls required by concrete instantiations:
     // (trait, impl block, self type).
     pub cross_impls:
@@ -3934,6 +3938,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         functions,
         into_string: std::cell::Cell::new(false),
         std_deref_impls: std::cell::RefCell::new(Vec::new()),
+        std_to_string_impls: std::cell::RefCell::new(Vec::new()),
         cross_impls: std::cell::RefCell::new(Vec::new()),
         global_names: used,
     };
@@ -4914,6 +4919,25 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
                 };
                 definitions.push(format!(
                     "impl {name}{arguments} for {implementor} {{\n    {method}\n}}"
+                ));
+            }
+        }
+        if matches!(
+            tcx.def_path_str(id).as_str(),
+            "alloc::string::ToString" | "std::string::ToString"
+        ) {
+            let mut seen = std::collections::HashSet::new();
+            for (owner, implementor) in program.std_to_string_impls.borrow().iter() {
+                if *owner != id || !seen.insert(implementor.clone()) {
+                    continue;
+                }
+                let method = if operations.contains_key("to_string") {
+                    format!("fn to_string(arg0: {implementor}) -> str {{ (arg0).clone() }}")
+                } else {
+                    String::new()
+                };
+                definitions.push(format!(
+                    "impl {name} for {implementor} {{\n    {method}\n}}"
                 ));
             }
         }

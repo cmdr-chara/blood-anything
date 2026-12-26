@@ -1744,6 +1744,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     {
                         continue;
                     }
+                    if self.register_std_to_string_impl(owner, actual) {
+                        continue;
+                    }
                     // A trait and implementor that both come from dependency
                     // crates still have a real impl there: register it so the
                     // witness can be emitted from the impl's actual bodies.
@@ -7144,6 +7147,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             [only] => Some(only),
             _ => None,
         }
+    }
+
+    // The standard ToString witness for text is exact: String, str and their
+    // shared references all erase to Blood text, whose clone is the same
+    // sequence of scalars produced by Display.
+    fn register_std_to_string_impl(
+        &mut self,
+        owner: rustc_span::def_id::DefId,
+        actual: rustc_middle::ty::Ty<'tcx>,
+    ) -> bool {
+        if !matches!(
+            self.tcx.def_path_str(owner).as_str(),
+            "alloc::string::ToString" | "std::string::ToString"
+        ) {
+            return false;
+        }
+        let peeled = actual.peel_refs();
+        let text = peeled.is_str()
+            || peeled
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String));
+        if !text {
+            return false;
+        }
+        let mut impls = self.program.std_to_string_impls.borrow_mut();
+        let entry = (owner, "str".to_string());
+        if !impls.contains(&entry) {
+            impls.push(entry);
+        }
+        true
     }
 
     // Register a synthesized Deref impl for a concrete standard container.
