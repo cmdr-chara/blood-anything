@@ -1345,6 +1345,119 @@ fn log_timestamps() -> String {
     tests
 }
 
+fn debug_definitions() -> String {
+    use pz_core::debug::{DebugOptionDef, DebugOptions};
+    let mut options = DebugOptions::default();
+    let mut tests = String::from(r#"namespace ba_pz_core
+test "replace debug definitions in input order" {
+    let options = DebugOptions { options: [], cache_dir: .None, core_debug: false }
+"#);
+    for entries in [
+        &[("é", true, false), ("extra", false, true), ("é", false, false)][..],
+        &[("new", true, true)],
+        &[],
+    ] {
+        let mut definitions = Vec::new();
+        tests.push_str("    debug__DebugOptions_set_definitions(mut options, move [");
+        for &(name, default_value, debug_only) in entries {
+            if !definitions.is_empty() {
+                tests.push_str(", ");
+            }
+            write!(tests, "DebugOptionDef {{ name: {name:?}, default_value: {default_value}, debug_only: {debug_only} }}").unwrap();
+            definitions.push(DebugOptionDef { name: name.into(), default_value, debug_only });
+        }
+        tests.push_str("])\n");
+        options.set_definitions(definitions);
+        writeln!(tests, "    assert options.options.len() == {}", options.options.len()).unwrap();
+        for (i, (def, option)) in options.options.iter().enumerate() {
+            writeln!(tests, "    assert options.options[{i}].0.name == {:?}", def.name).unwrap();
+            writeln!(tests, "    assert options.options[{i}].0.debug_only == {}", def.debug_only).unwrap();
+            writeln!(tests, "    assert options.options[{i}].1.name == {:?}", option.name()).unwrap();
+            writeln!(tests, "    assert config__ConfigOption_get_value_as_string(options.options[{i}].1) == {:?}", option.get_value_as_string()).unwrap();
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
+fn zone_outfits() -> String {
+    use pz_characters::population::zombie_defs::{ZombiesZoneDefinition, ZzdOutfit, ZzdZone};
+    let mut definition = ZombiesZoneDefinition::default();
+    let mut tests = String::from(r#"namespace ba_pz_characters
+test "assign outfit names and replace zones" {
+    let state = ZombiesZoneDefinitionView { dirty: true, zone_list: [], zone_map: Map.new(), custom_outfit_map: Map.new(), zone_spawns: Map.new() }
+    let zones: Vec<ZzdZone> = []
+"#);
+    let mut zones = Vec::new();
+    for (i, zone) in ["city", "中", "city"].into_iter().enumerate() {
+        let mut outfits = Vec::new();
+        writeln!(tests, "    let items{i}: Vec<ZzdOutfit> = []").unwrap();
+        for name in [Some("A"), None, Some("é")] {
+            let value = name.map_or(".None".into(), |s| format!(".Some({s:?})"));
+            writeln!(tests, "    items{i}.push(ZzdOutfit {{ name: {value}, custom_name: \"\", chance: 1.0f32, to_spawn: 0, gender: .None, mandatory: .None, room: .None, female_hair_styles: .None, male_hair_styles: .None, beard_styles: .None }})").unwrap();
+            outfits.push(ZzdOutfit::new(name.map(String::from), 1.0, None, 0, None, None, None, None, None).unwrap());
+        }
+        writeln!(tests, "    zones.push(population__zombie_defs__ZzdZone_new({zone:?}, 1, 2, 3, 4, move items{i}))").unwrap();
+        zones.push(ZzdZone::new(zone.into(), 1, 2, 3, 4, outfits));
+    }
+    definition.set_zones(zones);
+    tests.push_str("    population__zombie_defs__ZombiesZoneDefinition_set_zones(mut state, move zones)\n");
+    writeln!(tests, "    assert state.zone_list.len() == {}", definition.zones().len()).unwrap();
+    for (i, zone) in definition.zones().iter().enumerate() {
+        writeln!(tests, "    assert state.zone_list[{i}].name == {:?}", zone.name).unwrap();
+        for (j, outfit) in zone.outfits.iter().enumerate() {
+            writeln!(tests, "    assert state.zone_list[{i}].outfits[{j}].custom_name == {:?}", outfit.custom_name).unwrap();
+        }
+    }
+    definition.set_zones(Vec::new());
+    tests.push_str("    population__zombie_defs__ZombiesZoneDefinition_set_zones(mut state, move [])\n");
+    writeln!(tests, "    assert state.zone_list.len() == {}", definition.zones().len()).unwrap();
+    tests.push_str("    assert state.zone_map.len() == 0\n}\n");
+    tests
+}
+
+fn erosion_names() -> String {
+    use pz_erosion::category::{Category, Flowerbed};
+    use pz_erosion::obj::{ErosionObj, ErosionObjSprites};
+    use pz_erosion::regions::{ErosionRegions, Region};
+
+    let mut world = ErosionRegions::default();
+    let mut tests = String::from(r#"namespace ba_pz_erosion
+test "keep the first occurrence of each object name across regions" {
+    let world = ErosionRegions { regions: [] }
+"#);
+    for (id, names) in [
+        &["rose", "iris", "rose"][..],
+        &[],
+        &["iris", "白", "", "rose"],
+    ].into_iter().enumerate() {
+        let mut bed = Flowerbed::new();
+        writeln!(tests, "    let bed{id} = category__flowerbed__Flowerbed_new()").unwrap();
+        for name in names {
+            let sprites = ErosionObjSprites::new(1, name, false, true, false);
+            bed.objs.push(ErosionObj::new(sprites, 2, 0.0, 1.0, false));
+            writeln!(tests, "    bed{id}.objs.push(obj__ErosionObj_new(move obj__ErosionObjSprites_new(1, {name:?}, false, true, false), 2, 0.0f32, 1.0f32, false))").unwrap();
+        }
+        world.regions.push(Region {
+            id: id as i32,
+            tile_name_match: None,
+            check_exterior: false,
+            is_exterior: false,
+            has_wall: false,
+            categories: vec![Category::Flowerbed(bed)],
+        });
+        writeln!(tests, "    world.regions.push(Region {{ id: {id}, tile_name_match: .None, check_exterior: false, is_exterior: false, has_wall: false, categories: [Category.Flowerbed {{ field0: move bed{id} }}] }})").unwrap();
+        let expected = world.get_object_names();
+        writeln!(tests, "    let names{id} = regions__ErosionRegions_get_object_names(world)").unwrap();
+        writeln!(tests, "    assert names{id}.len() == {}", expected.len()).unwrap();
+        for (i, name) in expected.iter().enumerate() {
+            writeln!(tests, "    assert names{id}[{i}] == {name:?}").unwrap();
+        }
+    }
+    tests.push_str("}\n");
+    tests
+}
+
 fn debug_categories() -> String {
     use pz_core::debug::DebugType;
 
@@ -3314,6 +3427,9 @@ fn main() -> std::io::Result<()> {
     std::fs::write(output.join("constructors_test.blood"), value_constructors())?;
     std::fs::write(output.join("square_test.blood"), square_value())?;
     std::fs::write(output.join("categories_test.blood"), debug_categories())?;
+    std::fs::write(output.join("debug_definitions_test.blood"), debug_definitions())?;
+    std::fs::write(output.join("zone_outfits_test.blood"), zone_outfits())?;
+    std::fs::write(output.join("erosion_names_test.blood"), erosion_names())?;
     std::fs::write(output.join("timestamps_test.blood"), log_timestamps())?;
     std::fs::write(output.join("accounts_test.blood"), account_timestamps())?;
     std::fs::write(output.join("alarms_test.blood"), alarm_updates())?;

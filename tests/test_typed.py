@@ -1521,6 +1521,124 @@ fn custom() -> bool { Custom::Same == Custom::Other }
         self.assertEqual(report["verified_samples"], 32)
         self.assertIsNone(functions["custom"]["todo"])
 
+    def test_tree_merge_clone_and_missing_key(self):
+        source = self.root / "ordered.rs"
+        source.write_text("""
+use std::collections::BTreeMap;
+use std::ops::Index;
+
+type Map = BTreeMap<u32, i32>;
+pub fn append(left: &mut Map, right: &mut Map) { left.append(right) }
+pub fn copy(left: &mut Map, right: &Map) { left.clone_from(right) }
+pub fn lookup(map: &Map, calls: &mut u32, key: u32) -> i32 {
+    *map.index(&{ *calls += 1; key })
+}
+#[derive(Clone)]
+pub struct Row { pub items: std::collections::HashMap<String, u32> }
+type Rows = BTreeMap<u32, Row>;
+pub fn copy_rows(left: &mut Rows, right: &Rows) { left.clone_from(right) }
+#[derive(Copy)]
+pub struct Effect(pub u32);
+#[automatically_derived]
+impl Clone for Effect {
+    fn clone(&self) -> Self { Effect(self.0 + 1) }
+}
+type Custom = BTreeMap<u32, Effect>;
+pub fn copy_custom(left: &mut Custom, right: &Custom) { left.clone_from(right) }
+pub fn copied_values(values: &[Effect]) -> Vec<Effect> {
+    values.iter().cloned().collect()
+}
+pub fn merge_generic<T: Ord>(a: &mut BTreeMap<T, i32>, b: &mut BTreeMap<T, i32>) {
+    a.append(b)
+}
+""")
+        oracle = self.root / "oracle.rs"
+        oracle.write_text(source.read_text() + """
+fn main() {
+    let mut left = Map::from([(1, 10), (3, 30)]);
+    let mut right = Map::from([(1, 11), (2, 20)]);
+    append(&mut left, &mut right);
+    assert!(right.is_empty());
+    append(&mut left, &mut right);
+    append(&mut right, &mut left);
+    assert!(left.is_empty());
+    copy(&mut left, &right);
+    let mut calls = 0;
+    for key in 1..=3 { println!("{}", lookup(&left, &mut calls, key)); }
+    assert_eq!(calls, 3);
+    assert!(std::panic::catch_unwind(|| lookup(&left, &mut 0, 0)).is_err());
+    let a = Custom::from([(1, Effect(7))]);
+    let mut b = Custom::new();
+    copy_custom(&mut b, &a);
+    assert_eq!(b[&1].0, 8);
+    assert_eq!(copied_values(&[Effect(7)])[0].0, 8);
+    let mut items = std::collections::HashMap::new();
+    items.insert("first".to_owned(), 7);
+    let rows = Rows::from([(1, Row { items })]);
+    let mut copied = Rows::new();
+    copy_rows(&mut copied, &rows);
+    copied.get_mut(&1).unwrap().items.clear();
+    assert_eq!(rows[&1].items.len(), 1);
+    assert!(copied[&1].items.is_empty());
+}
+""")
+        binary = self.root / "oracle"
+        subprocess.run(["rustc", f"+{TOOLCHAIN}", oracle, "-o", binary], check=True)
+        expected = subprocess.run([binary], check=True, capture_output=True, text=True).stdout.splitlines()
+        self.assertEqual(len(expected), 3)
+        port = self.root / "port"
+        _, functions = self.translate(source, port)
+        for name in ["append", "copy", "copy_rows", "lookup"]:
+            self.assertIsNone(functions[name]["todo"], name)
+        for name in ["copy_custom", "copied_values", "merge_generic"]:
+            self.assertIsNotNone(functions[name]["todo"], name)
+        checks = "\n".join(
+            f"    assert lookup(left, mut calls, {key}) == {value}"
+            for key, value in enumerate(expected, 1)
+        )
+        (port / "positive_test.blood").write_text("""namespace baport
+test "append empty and overlapping maps and copy" {
+    let left: Vec<(u32, i32)> = [(1, 10), (3, 30)]
+    let right: Vec<(u32, i32)> = [(1, 11), (2, 20)]
+    append(mut left, mut right)
+    assert right.len() == 0
+    append(mut left, mut right)
+    append(mut right, mut left)
+    assert left.len() == 0
+    copy(mut left, right)
+    let calls: u32 = 0
+""" + checks + """
+    assert calls == 3
+    assert right.len() == 3
+    let items: Map<str, u32> = Map.new()
+    items.insert("first", 7)
+    let rows: Vec<(u32, Row)> = [(1, Row { items: move items })]
+    let copied: Vec<(u32, Row)> = []
+    copy_rows(mut copied, rows)
+    copied[0].1.items.clear()
+    assert rows[0].1.items.len() == 1
+    assert copied[0].1.items.len() == 0
+}
+""")
+        (port / "missing_test.blood").write_text("""namespace baport
+test "missing key" {
+    let map: Vec<(u32, i32)> = []
+    let calls: u32 = 0
+    let _ = lookup(map, mut calls, 0)
+}
+""")
+        for case in ["positive", "missing"]:
+            result = subprocess.run(
+                ["blood", "--db", self.root / case, "test", "--engine", "native", f"{case}_test.blood"],
+                cwd=port, text=True, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            )
+            self.assertIn("executed=1", result.stdout)
+            if case == "positive":
+                self.assertEqual(result.returncode, 0, result.stdout)
+            else:
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("assertion_failed in baport:baport.lookup", result.stdout)
+
     def test_btree_map_storage(self):
         source = self.root / "maps.rs"
         source.write_text("""
@@ -1553,10 +1671,12 @@ fn lookup(t: &BTreeMap<usize, i32>) -> i32 { t[&1] }
         self.assertCountEqual(report["verified_symbols"], ["empty", "edits"])
         self.assertEqual(report["verified_samples"], 64)
         self.assertFalse(functions["get"].get("todo"))
-        self.assertEqual(functions["lookup"]["todo"], "overloaded index")
+        self.assertIsNone(functions["lookup"]["todo"])
         (out / "map_test.blood").write_text("""
 namespace baport
 test "Map clear" {
+    let one: Vec<(u64, i32)> = [(1, 52)]
+    assert lookup(one) == 52
     let pairs: Vec<(str, i32)> = [("a", 1), ("b", 2)]
     let t = Table { map: move pairs }
     assert put(mut t, "é", 3).is_none()

@@ -4319,6 +4319,39 @@ fn json_cursors() {
     check(map.values(), "map__Values__a__", &format!("{MAP}values(m)"), |v| string("v", v));
     start("owned values");
     check(map.clone().into_values(), "map__IntoValues_", &format!("{MAP}into_values(move m)"), |v| string("v", &v));
+    start("append and index");
+    let mut merged = map.clone();
+    let mut other = Map::new();
+    println!("    let other = {MAP}new()");
+    for (k, v) in [("a", "replacement"), ("中", "last"), ("b", "middle"), ("", "first")] {
+        other.insert(k.into(), Value::String(v.into()));
+        println!("    let _ = {MAP}insert(mut other, {k:?}, Value.String {{ field0: {v:?} }})");
+    }
+    merged.append(&mut other);
+    println!("    {MAP}append(mut m, mut other)");
+    println!("    assert {MAP}len(other) == {}u64", other.len());
+    println!("    assert {MAP}len(m) == {}u64", merged.len());
+    for (i, k) in merged.keys().enumerate() {
+        println!("    assert m.map[{i}].0 == {k:?}");
+        println!("    assert {}", string(&format!("{MAP}index(m, {k:?})"), &merged[k]));
+    }
+    println!("}}");
+    start("clone_from and reuse");
+    let mut copy = Map::new();
+    copy.insert("stale".into(), Value::Null);
+    copy.clone_from(&map);
+    println!("    let copy = {MAP}new()");
+    println!("    let _ = {MAP}insert(mut copy, \"stale\", Value.Null)");
+    println!("    {MAP}clone_from(mut copy, m)");
+    copy.remove("é");
+    println!("    let _ = {MAP}remove(mut copy, \"é\")");
+    for (label, values) in [("m", &map), ("copy", &copy)] {
+        println!("    assert {MAP}len({label}) == {}u64", values.len());
+        for (k, v) in values {
+            println!("    assert {}", string(&format!("{MAP}index({label}, {k:?})"), v));
+        }
+    }
+    println!("}}");
     start("remove entry");
     let mut remaining = map.clone();
     for key in ["é", "é", "a", "missing", "", "z"] {

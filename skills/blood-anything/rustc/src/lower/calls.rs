@@ -11310,14 +11310,36 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(format!("({}).clone()", self.expr(receiver)?));
         }
         if self.program.types.tree_map(ty)
-            && matches!(
-                name,
-                "insert" | "remove" | "remove_entry" | "contains_key" | "get" | "get_key_value"
-            )
-            && tcx.crate_name(id.krate).as_str() == "alloc"
-            && tcx.trait_of_assoc(id).is_none()
+            && name == "clone_from"
+            && args.len() == 1
+            && tcx
+                .trait_of_assoc(id)
+                .is_some_and(|tr| tcx.is_lang_item(tr, LangItem::Clone))
         {
-            return self.edit_map(receiver, ty, name, args);
+            if !self.local_field_place(receiver)
+                || ty.has_param()
+                || !self.program.types.snapshot_cloneable_data(ty)
+                || self.program.types.handwritten_clone_data(ty)
+            {
+                return Err("map clone_from requires inert cloneable data".into());
+            }
+            let recv = self.expr(receiver)?;
+            let source = self.expr(&args[0])?;
+            return Ok(format!("{recv} = ({source}).clone()"));
+        }
+        if self.program.types.tree_map(ty) {
+            let owner = tcx.trait_of_assoc(id);
+            let inherent = owner.is_none() && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                let base = tcx.type_of(imp).skip_binder();
+                base.ty_adt_def() == ty.ty_adt_def()
+            });
+            if inherent && matches!(
+                name,
+                "insert" | "remove" | "remove_entry" | "append" | "contains_key" | "get" | "get_key_value"
+            ) || (name == "index" && owner.is_some() && owner == tcx.lang_items().index_trait())
+            {
+                return self.edit_map(receiver, ty, name, args);
+            }
         }
 
         if (self.program.types.hash_map(ty) || self.program.types.hash_set(ty))
@@ -11902,8 +11924,70 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
+    // The pair vectors are sorted. Pop the larger key from the back, taking
+    // the right value on ties, then reverse once. Only inert scalar and text
+    // keys are supported because this changes the order of comparisons.
+    fn append_map(
+        &mut self,
+        receiver: &'tcx Expr<'tcx>,
+        other: &'tcx Expr<'tcx>,
+        pair_ty: &str,
+    ) -> Code {
+        let other = match other.kind {
+            E::AddrOf(_, hir::Mutability::Mut, inner) => inner,
+            _ => other,
+        };
+        if !self.local_field_place(receiver) || !self.local_field_place(other) {
+            return Err("map append requires direct receivers".into());
+        }
+        let left = self.expr(receiver)?;
+        let right = self.expr(other)?;
+        let suffix = receiver.hir_id.local_id.as_u32();
+        let [merged, li, ri, pair, discard, rev] =
+            ["Merged", "Left", "Right", "Pair", "Discard", "Reverse"]
+                .map(|part| self.unique_local(format!("baAppend{part}{suffix}")));
+        let pop = |place: &str, target: &str| {
+            format!(
+                "let {target}: {pair_ty} = {}", Self::pop_nonempty(place)
+            )
+        };
+        let take_left = pop(&left, &pair);
+        let take_right = pop(&right, &pair);
+        let skip_left = pop(&left, &discard);
+        Ok(block(&[
+            format!("let {merged}: Vec<{pair_ty}> = []"),
+            format!("let {li}: u64 = {left}.len()"),
+            format!("let {ri}: u64 = {right}.len()"),
+            format!(
+                "while {li} > 0 || {ri} > 0 {{
+    if {ri} == 0 || ({li} > 0 && {left}[{li} - 1].0 > {right}[{ri} - 1].0) {{
+        {li} -= 1
+        {take_left}
+        {merged}.push(move {pair})
+    }} else {{
+        {ri} -= 1
+        {take_right}
+        if {li} > 0 && {left}[{li} - 1].0 == {pair}.0 {{
+            {li} -= 1
+            {skip_left}
+        }}
+        {merged}.push(move {pair})
+    }}
+}}"
+            ),
+            format!("let {rev}: u64 = 0"),
+            format!(
+                "while {rev} < {merged}.len() / 2 {{
+    {merged}.swap({rev}, {merged}.len() - 1 - {rev})
+    {rev} += 1
+}}"
+            ),
+            format!("{left} = move {merged}"),
+        ]))
+    }
+
     // Keep pairs in ascending key order, as BTreeMap iteration requires.
-    fn edit_map(
+    pub(super) fn edit_map(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
         map: Ty<'tcx>,
@@ -11929,6 +12013,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                 if self.program.functions[&self.key].ordered.contains(&p.index));
         if !matches!(root.kind, E::Path(_)) || !ordered || wide_int(key) {
             return Err("map edit requires a direct receiver and an ordered scalar key".into());
+        }
+        if name == "append" {
+            if map.has_param() || !self.program.types.snapshot_cloneable_data(value) {
+                return Err("map append requires inert comparisons and drops".into());
+            }
+            let pair = format!("({}, {})", self.ty(key)?, self.ty(value)?);
+            return self.append_map(receiver, &args[0], &pair);
+        }
+        // The standard Index impl takes a borrowed key. A downstream
+        // impl with a local index type can have arbitrary behavior.
+        if name == "index" && (map.has_param()
+            || !self.check.expr_ty_adjusted(&args[0]).is_ref()
+            || !self.local_field_place(receiver)
+            || !self.program.types.snapshot_cloneable_data(value))
+        {
+            return Err("map index requires a snapshot".into());
         }
         let query = self.check.expr_ty_adjusted(&args[0]).peel_refs();
         let (key_ty, value_ty) = (self.ty(key)?, self.ty(value)?);
@@ -11969,6 +12069,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             lines.push(format!(
                 "if {found} {{ Option<({key_ty}, {value_ty})>.Some((({recv}[{at}].0).clone(), ({recv}[{at}].1).clone())) }} else {{ Option<({key_ty}, {value_ty})>.None }}"
             ));
+            return Ok(block(&lines));
+        }
+        if name == "index" {
+            lines.push(format!("assert {found}"));
+            lines.push(format!("({recv}[{at}].1).clone()"));
             return Ok(block(&lines));
         }
         if name == "remove_entry" {
@@ -12181,7 +12286,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         && instance.def_id().is_local()
                         && tcx
                             .impl_of_assoc(instance.def_id())
-                            .is_some_and(|imp| !tcx.is_automatically_derived(imp))
+                            .is_some_and(|imp| !self.program.types.derived_clone(imp, clone_method))
                         && !self.structural_clone_body(instance.def_id())
                     {
                         return true;

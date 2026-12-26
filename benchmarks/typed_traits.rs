@@ -1658,6 +1658,20 @@ pub fn image_direct_generic_blend() {
 pub fn json_direct_generic_option_from() {
     println!("impl BaTrait_core_convert_Into<Value> for bool {{\n    fn into_T(move x: bool) -> Value {{ Value.Bool {{ field0: x }} }}\n}}");
     println!("impl BaTrait_core_convert_Into<Value> for u64 {{\n    fn into_T(move x: u64) -> Value {{ Value.Number {{ field0: number__Number_from_5(x) }} }}\n}}");
+    println!("impl BaTrait_core_convert_Into<Value> for str {{\n    fn into_T(move x: str) -> Value {{ value__Value_from_14(move x) }}\n}}");
+    for input in [vec![], vec![""], vec!["first", "é", "中", "first"]] {
+        let value = serde_json::Value::from(input.iter().copied().map(String::from).collect::<Vec<_>>());
+        let items = value.as_array().unwrap();
+        println!("test \"direct generic Value from Vec length {}\" {{", items.len());
+        println!("    let values: Vec<str> = {input:?}");
+        println!("    match value__Value_from_19<str>(move values) {{");
+        println!("        .Array {{ field0: items }} => {{");
+        println!("            assert items.len() == {}u64", items.len());
+        for (index, item) in items.iter().enumerate() {
+            println!("            assert match items[{index}] {{ .String {{ field0: s }} => s == {:?}, _ => false }}", item.as_str().unwrap());
+        }
+        println!("        }}\n        _ => assert false\n    }}\n}}");
+    }
     println!("test \"direct generic Value from Option\" {{");
     println!("    assert match value__Value_from_23<bool>(.Some(true)) {{ .Bool {{ field0: x }} => x == true, _ => false }}");
     println!("    assert match value__Value_from_23<bool>(.None) {{ .Null => true, _ => false }}");

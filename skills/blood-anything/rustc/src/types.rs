@@ -2519,6 +2519,16 @@ impl<'tcx> Types<'tcx> {
         self.handwritten_clone_in_tree(ty, 0, &mut HashSet::new())
     }
 
+    // A manual impl can also carry #[automatically_derived]. Check the
+    // expansion against the macro from the crate defining the Clone trait.
+    pub(crate) fn derived_clone(&self, imp: DefId, clone_fn: DefId) -> bool {
+        use rustc_span::hygiene::{ExpnKind, MacroKind};
+        let expansion = self.tcx.def_span(imp).ctxt().outer_expn_data();
+        self.tcx.is_automatically_derived(imp)
+            && matches!(expansion.kind, ExpnKind::Macro(MacroKind::Derive, sym::Clone))
+            && expansion.macro_def_id.is_some_and(|id| id.krate == clone_fn.krate)
+    }
+
     fn handwritten_clone_in_tree(
         &self,
         value: Ty<'tcx>,
@@ -2540,12 +2550,22 @@ impl<'tcx> Types<'tcx> {
             }
             ty::Ref(_, inner, _) => self.handwritten_clone_in_tree(*inner, depth + 1, seen),
             ty::Adt(def, args) => {
+                // The hash container checks already require the standard
+                // hasher and allocator. Only keys and values enter Blood.
+                if self.hash_map(value) || self.hash_set(value) {
+                    let payload = if self.hash_map(value) { 2 } else { 1 };
+                    return args.types().take(payload).any(|arg| {
+                        self.handwritten_clone_in_tree(arg, depth + 1, seen)
+                    });
+                }
+                // PathBuf is represented by its owned platform bytes.
+                if is_std_path_buf(self.tcx, def.did()) {
+                    return false;
+                }
                 let library_container = def.is_box()
                     || self.tcx.is_lang_item(def.did(), crate::LangItem::String)
                     || self.tcx.is_lang_item(def.did(), crate::LangItem::Option)
                     || self.tcx.is_diagnostic_item(sym::Vec, def.did())
-                    || self.hash_map(value)
-                    || self.hash_set(value)
                     || self.tree_map(value)
                     || self.shared_handle_target(value).is_some();
                 if library_container {
@@ -2562,10 +2582,10 @@ impl<'tcx> Types<'tcx> {
                     if let Ok(Some(instance)) =
                         ty::Instance::try_resolve(self.tcx, env, clone_fn, clone_args)
                         && let Some(imp) = self.tcx.impl_of_assoc(instance.def_id())
-                        && !self.tcx.is_automatically_derived(imp)
+                        && !self.derived_clone(imp, clone_fn)
                     {
-                        let krate = self.tcx.crate_name(instance.def_id().krate);
-                        if !matches!(krate.as_str(), "core" | "alloc" | "std")
+                        if imp.krate != clone_fn.krate
+                            && !self.tcx.lang_items().string().is_some_and(|id| id.krate == imp.krate)
                             && !self.structural_clone_body(instance.def_id())
                         {
                             return true;

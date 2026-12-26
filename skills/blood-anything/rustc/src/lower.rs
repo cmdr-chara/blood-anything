@@ -10110,15 +10110,11 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     let Some(id) = self.check.type_dependent_def_id(e.hir_id) else {
                         return Err("overloaded index".into());
                     };
-                    let index_trait = self.tcx.trait_of_assoc(id).is_some_and(|tr| {
-                        self.tcx.crate_name(tr.krate).as_str() == "core"
-                            && matches!(
-                                self.tcx.def_path_str(tr).as_str(),
-                                "core::ops::Index" | "std::ops::Index"
-                            )
-                    });
-                    if !index_trait || self.tcx.item_name(id).as_str() != "index" {
+                    if self.tcx.lang_items().index_trait() != Some(self.tcx.parent(id)) {
                         return Err("overloaded index".into());
+                    }
+                    if self.program.types.tree_map(container) {
+                        return self.edit_map(x, container, "index", std::slice::from_ref(index));
                     }
                     let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
                     if !target.is_local() {
