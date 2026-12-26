@@ -38,7 +38,14 @@ enum MirShape<'tcx> {
     // Some is Continue and None is Break. This never crosses the inline boundary.
     ControlFlowOption,
     ControlFlowOptionVariant(rustc_abi::VariantIdx),
-    Closure(rustc_span::def_id::DefId, ty::GenericArgsRef<'tcx>),
+    // The text is a stable assignable place behind a mutable reference, not
+    // a copy of the referenced value.
+    MutablePlace,
+    Closure(
+        rustc_span::def_id::DefId,
+        ty::GenericArgsRef<'tcx>,
+        Vec<MirValue<'tcx>>,
+    ),
     Adt {
         variant: rustc_abi::VariantIdx,
         fields: Vec<MirValue<'tcx>>,
@@ -77,6 +84,9 @@ struct MirInline<'a, 'b, 'tcx> {
             ),
         >,
     >,
+    // Machine mode only: a borrow of a closure is the receiver of a standard
+    // closure trait call. It has no Blood place, so track the borrowed closure local.
+    closure_refs: std::cell::RefCell<HashMap<mir::Local, mir::Local>>,
     machine: bool,
     has_bounds_check: bool,
     // Specialized proof mode for fmt-like trait methods: admit only straight-line
@@ -216,12 +226,34 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
     ) -> Result<MirValue<'tcx>, String> {
         match operand {
             mir::Operand::Copy(place) | mir::Operand::Move(place) => {
+                if place.projection.is_empty()
+                    && let Some((id, closure_args, captures)) =
+                        self.closures.borrow().get(&place.local).cloned()
+                {
+                    return Ok(MirValue {
+                        text: String::new(),
+                        ty: self.place_ty_of(operand),
+                        shape: MirShape::Closure(id, closure_args, captures),
+                    });
+                }
                 let value = self.eval_place(*place, env)?;
                 // Machine variables outlive a MIR move: a block can run again,
                 // so a moved non-Copy value must be duplicated.
                 // Shared references are Copy in Rust, but Blood erases them
                 // to the referent: the copy question is about the referent.
                 if matches!(value.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                    return Ok(value);
+                }
+                // A structural aggregate move transfers its fields. In
+                // particular a mutable-reference field is an alias and can
+                // never be cloned merely to satisfy the affine machine
+                // representation.
+                if self.machine
+                    && matches!(&value.shape, MirShape::Tuple(fields) if fields.iter().any(|field| {
+                        matches!(field.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                            || matches!(field.shape, MirShape::MutablePlace)
+                    }))
+                {
                     return Ok(value);
                 }
                 let copy_ty = match value.ty.kind() {
@@ -284,7 +316,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             return Ok(MirValue {
                 text: String::new(),
                 ty,
-                shape: MirShape::Closure(*id, *args),
+                shape: MirShape::Closure(*id, *args, Vec::new()),
             });
         }
         if ty.is_unit() || self.lower.ty(ty).ok().as_deref() == Some("()") {
@@ -655,7 +687,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             MirValue {
                 text: target.clone(),
                 ty: self.instantiate_ty(self.body.local_decls[place.local].ty),
-                shape: MirShape::Plain,
+                shape: MirShape::MutablePlace,
             }
         } else {
             env.get(&place.local)
@@ -864,7 +896,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                     | MirShape::FormatTemplate(_)
                     | MirShape::FormattedText => Err("mir format projection".into()),
                     MirShape::DynConcrete { .. } => Err("mir trait object projection".into()),
-                    MirShape::ScalarConst(_) | MirShape::Plain => {
+                    MirShape::ScalarConst(_) | MirShape::Plain | MirShape::MutablePlace => {
                         let access = if self.lower.program.types.integer_range(value.ty) {
                             format!("({}).{}", value.text, field.as_usize())
                         } else {
@@ -1839,6 +1871,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
             depth: self.depth + 1,
             aliases: Default::default(),
             closures: Default::default(),
+            closure_refs: Default::default(),
             machine: false,
             has_bounds_check: false,
             fmt_tail: false,
@@ -2200,6 +2233,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
                         depth: self.depth + 1,
                         aliases: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
+                        closure_refs: std::cell::RefCell::new(HashMap::new()),
                         machine: false,
                         has_bounds_check: false,
                         fmt_tail: false,
@@ -2600,6 +2634,21 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         let mut declarations = Vec::new();
         for (index, input) in inputs.into_iter().enumerate() {
             let local = mir::Local::from_usize(index + 1);
+            if matches!(input.ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                if !matches!(input.shape, MirShape::MutablePlace) {
+                    return Err("machine mutable input is not a stable place".into());
+                }
+                self.aliases
+                    .borrow_mut()
+                    .insert(local, input.text.clone());
+                continue;
+            }
+            if let MirShape::Closure(id, closure_args, captures) = input.shape {
+                self.closures
+                    .borrow_mut()
+                    .insert(local, (id, closure_args, captures));
+                continue;
+            }
             let name = format!("baMa{}x{}", self.depth, local.as_usize());
             let rendered = self.machine_local_type(input.ty)?;
             let input_text = self.machine_duplicated_text(&input)?;
@@ -2707,11 +2756,38 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         {
                             continue;
                         }
+                        // A shared borrow of a closure is still the same
+                        // inline closure value; only mutable borrows of other
+                        // places become assignable aliases below.
+                        if let mir::Rvalue::Ref(_, mir::BorrowKind::Shared, place) = rvalue
+                            && dest.projection.is_empty()
+                            && place.projection.is_empty()
+                            && self.closures.borrow().contains_key(&place.local)
+                        {
+                            if self.assignments(dest.local) != 1 {
+                                return Err("machine reassigned closure borrow".into());
+                            }
+                            self.closure_refs
+                                .borrow_mut()
+                                .insert(dest.local, place.local);
+                            continue;
+                        }
                         // A mutable borrow is not a value: record the alias so
                         // mutation methods through it write the real place.
                         if let mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place) = rvalue
                             && dest.projection.is_empty()
                         {
+                            if place.projection.is_empty()
+                                && self.closures.borrow().contains_key(&place.local)
+                            {
+                                if self.assignments(dest.local) != 1 {
+                                    return Err("machine reassigned closure borrow".into());
+                                }
+                                self.closure_refs
+                                    .borrow_mut()
+                                    .insert(dest.local, place.local);
+                                continue;
+                            }
                             let fixed_index = place.projection.iter().all(|elem| match elem {
                                 mir::PlaceElem::Index(local) => self.assignments(local) == 1,
                                 _ => true,
@@ -2734,9 +2810,19 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             }
                             // The closure runs in a later block: store the
                             // captures now, before their sources change.
+                            let typing_env = self
+                                .lower
+                                .program
+                                .types
+                                .typing_env
+                                .borrow()
+                                .unwrap_or_else(ty::TypingEnv::fully_monomorphized);
                             let mut captures = Vec::new();
                             for (index, operand) in operands.iter().enumerate() {
                                 let value = self.eval_operand(operand, &env)?;
+                                if !value.ty.is_freeze(self.tcx(), typing_env) {
+                                    return Err("machine closure capture interior mutability".into());
+                                }
                                 let name = format!(
                                     "baMaCap{}x{}x{index}",
                                     self.depth,
@@ -2761,7 +2847,8 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         {
                             let target = self.aliases.borrow().get(&place.local).cloned();
                             let closure = self.closures.borrow().get(&place.local).cloned();
-                            if (target.is_some() || closure.is_some())
+                            let closure_ref = self.closure_refs.borrow().get(&place.local).copied();
+                            if (target.is_some() || closure.is_some() || closure_ref.is_some())
                                 && self.assignments(dest.local) != 1
                             {
                                 return Err("machine reassigned alias".into());
@@ -2772,6 +2859,12 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                             }
                             if let Some(closure) = closure {
                                 self.closures.borrow_mut().insert(dest.local, closure);
+                                continue;
+                            }
+                            if let Some(closure_ref) = closure_ref {
+                                self.closure_refs
+                                    .borrow_mut()
+                                    .insert(dest.local, closure_ref);
                                 continue;
                             }
                         }
@@ -2945,6 +3038,79 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         ));
                         continue;
                     }
+                    // A statically known closure behind a standard `Fn`/`FnMut`
+                    // call is still the same closure value: evaluate its MIR inline
+                    // and unpack the compiler-generated tuple of call arguments.
+                    let method = self.tcx().item_name(id);
+                    let fn_trait_call = self
+                        .tcx()
+                        .trait_of_assoc(id)
+                        .is_some_and(|tr| {
+                            method.as_str() == "call" && self.tcx().is_lang_item(tr, LangItem::Fn)
+                                || method.as_str() == "call_mut"
+                                    && self.tcx().is_lang_item(tr, LangItem::FnMut)
+                        });
+                    if fn_trait_call && args.len() == 2 {
+                        let Some((closure_id, closure_args, captures)) =
+                            self.closure_operand(&args[0].node)
+                        else {
+                            return Err("machine fnmut receiver".into());
+                        };
+                        let tuple = self.eval_operand(&args[1].node, &env)?;
+                        let call_args = match tuple.shape {
+                            MirShape::Tuple(fields) => fields,
+                            _ => {
+                                let ty::Tuple(fields) = tuple.ty.kind() else {
+                                    return Err("machine fnmut argument tuple".into());
+                                };
+                                if fields.iter().any(|field| {
+                                    matches!(field.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                                }) {
+                                    return Err("machine fnmut opaque mutable tuple".into());
+                                }
+                                fields
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, field)| MirValue {
+                                        text: format!("({}).{}", tuple.text, index),
+                                        ty: field,
+                                        shape: MirShape::Plain,
+                                    })
+                                    .collect()
+                            }
+                        };
+                        let applied = self.eval_closure_call(
+                            closure_id,
+                            closure_args,
+                            captures,
+                            call_args,
+                        )?;
+                        let dest_ty = self.local_ty(destination.local);
+                        let value = MirValue {
+                            text: applied,
+                            ty: dest_ty,
+                            shape: MirShape::Plain,
+                        };
+                        if !destination.projection.is_empty() {
+                            let target_text = self.machine_place_target(*destination, &env)?;
+                            lines.push(format!("{target_text} = {}", value.text));
+                        } else if let Some(slot) = env.get(&destination.local) {
+                            lines.push(format!("{} = {}", slot.text, value.text));
+                        } else {
+                            if self.assignments(destination.local) != 1 {
+                                return Err("machine reassigned opaque call result".into());
+                            }
+                            env.insert(destination.local, value);
+                        }
+                        lines.push(format!("baMbb = {}u32", next.as_u32()));
+                        arms.push(format!(
+                            "if baMbb == {}u32 {{\n{}\n}}",
+                            bb.as_u32(),
+                            lines.join("\n")
+                        ));
+                        continue;
+                    }
+
                     // Option combinators with a closure argument: the closure
                     // cannot be a Blood value, so the combination is a match
                     // with the closure machine inline.
@@ -3181,6 +3347,66 @@ else "
         }
     }
 
+    fn closure_operand(
+        &self,
+        operand: &mir::Operand<'tcx>,
+    ) -> Option<(
+        rustc_span::def_id::DefId,
+        ty::GenericArgsRef<'tcx>,
+        Vec<MirValue<'tcx>>,
+    )> {
+        match operand {
+            mir::Operand::Move(place) | mir::Operand::Copy(place) => {
+                if !place.projection.is_empty() {
+                    return None;
+                }
+                let mut local = place.local;
+                for _ in 0..16 {
+                    if let Some((id, args, captures)) = self.closures.borrow().get(&local).cloned() {
+                        return Some((id, args, captures));
+                    }
+                    let next = self.closure_refs.borrow().get(&local).copied()?;
+                    if next == local {
+                        return None;
+                    }
+                    local = next;
+                }
+                None
+            }
+            mir::Operand::Constant(constant) => {
+                let constant_ty = self.instantiate_ty(constant.const_.ty());
+                let ty::Closure(closure_id, closure_args) = constant_ty.kind() else {
+                    return None;
+                };
+                closure_args
+                    .as_closure()
+                    .upvar_tys()
+                    .is_empty()
+                    .then_some((*closure_id, *closure_args, Vec::new()))
+            }
+            mir::Operand::RuntimeChecks(_) => None,
+        }
+    }
+
+    fn closure_mutates_captures(&self, body: &mir::Body<'tcx>) -> bool {
+        body.basic_blocks.iter().any(|data| {
+            data.statements.iter().any(|statement| {
+                let mir::StatementKind::Assign(assign) = &statement.kind else {
+                    return false;
+                };
+                let (dest, rvalue) = &**assign;
+                if dest.local == mir::Local::from_usize(1) && !dest.projection.is_empty() {
+                    return true;
+                }
+                matches!(
+                    rvalue,
+                    mir::Rvalue::Ref(_, mir::BorrowKind::Mut { .. }, place)
+                        if place.local == mir::Local::from_usize(1)
+                )
+            })
+        })
+    }
+
     // Evaluate a closure invocation as a nested machine: the environment is
     // the first local with the captures as its shape, the call arguments are
     // ordinary machine inputs from local two onwards.
@@ -3202,8 +3428,13 @@ else "
                 call_args.len()
             ));
         }
+        if self.closure_mutates_captures(body) {
+            return Err("machine closure mutates captures".into());
+        }
         let env_ty = self.instantiate_ty(body.local_decls[mir::Local::from_usize(1)].ty);
         let mut env: HashMap<mir::Local, MirValue<'tcx>> = HashMap::new();
+        let mut nested_closure_inputs = Vec::new();
+        let mut nested_mutable_inputs = Vec::new();
         env.insert(
             mir::Local::from_usize(1),
             MirValue {
@@ -3218,7 +3449,6 @@ else "
         let mut declarations = Vec::new();
         for (index, input) in call_args.into_iter().enumerate() {
             let local = mir::Local::from_usize(index + 2);
-            let name = format!("baMa{}x{}", self.depth, local.as_usize());
             // The parameter type comes from the closure body itself, in the
             // closure's own instantiation.
             let raw_ty = body.local_decls[local].ty;
@@ -3227,8 +3457,25 @@ else "
                     .instantiate(self.tcx(), closure_args)
                     .skip_normalization(),
             );
+            if matches!(input_ty.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                if !matches!(input.shape, MirShape::MutablePlace) {
+                    return Err("machine closure mutable input is not a stable place".into());
+                }
+                nested_mutable_inputs.push((local, input.text.clone()));
+                continue;
+            }
+            if let MirShape::Closure(id, args, captures) = input.shape {
+                nested_closure_inputs.push((local, id, args, captures));
+                continue;
+            }
+            let name = format!("baMa{}x{}", self.depth, local.as_usize());
             let rendered = self.machine_local_type(input_ty)?;
-            declarations.push(format!("let {name}: {rendered} = {}", input.text));
+            let input_text = if input.ty == input_ty {
+                input.text
+            } else {
+                return Err("machine closure input type".into());
+            };
+            declarations.push(format!("let {name}: {rendered} = {input_text}"));
             env.insert(
                 local,
                 MirValue {
@@ -3246,10 +3493,20 @@ else "
             depth: self.depth + 1,
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
             has_bounds_check: false,
             fmt_tail: false,
         };
+        for (local, target) in nested_mutable_inputs {
+            nested.aliases.borrow_mut().insert(local, target);
+        }
+        for (local, id, args, captures) in nested_closure_inputs {
+            nested
+                .closures
+                .borrow_mut()
+                .insert(local, (id, args, captures));
+        }
         nested.eval_machine_seeded(env, declarations, None)
     }
 
@@ -3595,7 +3852,7 @@ let baMaSliceValue{} = {}
             && inputs.len() == 2
             && let ty::Adt(option_def, option_args) = inputs[0].ty.kind()
             && self.tcx().is_lang_item(option_def.did(), LangItem::Option)
-            && let MirShape::Closure(closure_id, closure_args) = inputs[1].shape
+            && let MirShape::Closure(closure_id, closure_args, captures) = inputs[1].shape.clone()
         {
             let output = self.lower.ty(dest_ty)?;
             let binding = self.lower.unique_local(format!("baMirMap{}", self.depth));
@@ -3605,7 +3862,7 @@ let baMaSliceValue{} = {}
                 shape: MirShape::Plain,
             };
             let applied =
-                self.eval_closure_call(closure_id, closure_args, Vec::new(), vec![input])?;
+                self.eval_closure_call(closure_id, closure_args, captures, vec![input])?;
             return Ok(MirValue {
                 text: format!(
                     "match {} {{ .Some({binding}) => {output}.Some({applied}), .None => {output}.None }}",
@@ -3925,6 +4182,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             depth: self.depth + 1,
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
             fmt_tail: false,
@@ -3951,6 +4209,7 @@ while {vec}.len() < {count} {{ {vec}.push({elem}.clone()) }}
             depth: self.depth + 1,
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
             fmt_tail: false,
@@ -4072,6 +4331,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 depth: 0,
                 aliases: std::cell::RefCell::new(HashMap::new()),
                 closures: std::cell::RefCell::new(HashMap::new()),
+                closure_refs: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
                 has_bounds_check: false,
                 fmt_tail: false,
@@ -4102,6 +4362,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 depth: 0,
                 aliases: std::cell::RefCell::new(HashMap::new()),
                 closures: std::cell::RefCell::new(HashMap::new()),
+                closure_refs: std::cell::RefCell::new(HashMap::new()),
                 machine: false,
                 has_bounds_check: false,
                 fmt_tail: false,
@@ -4134,6 +4395,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             depth: 0,
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: true,
             has_bounds_check: false,
             fmt_tail: false,
@@ -4261,16 +4523,37 @@ impl<'tcx> Lower<'_, 'tcx> {
             })
             .collect();
         let input_types: Vec<_> = recovered_inputs.iter().map(|(input, _)| *input).collect();
-        if input_types.iter().any(|input| match input.kind() {
-            ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
-            _ if input.has_escaping_bound_vars() => true,
-            _ => !self.program.types.is_copy(*input) && !self.program.types.cloneable_data(*input),
-        }) {
+        let mutable_input_count = input_types
+            .iter()
+            .filter(|input| matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Mut)))
+            .count();
+        if mutable_input_count > 1
+            || input_types.iter().any(|input| match input.kind() {
+                ty::Ref(_, _, hir::Mutability::Mut) => false,
+                ty::Ref(_, _, hir::Mutability::Not) => !self.program.types.snapshot_ref(*input),
+                _ if input.has_escaping_bound_vars() => true,
+                _ => {
+                    !self.program.types.is_copy(*input) && !self.program.types.cloneable_data(*input)
+                }
+            })
+        {
             return Ok(None);
         }
         let body = self.tcx.optimized_mir(id);
         if body.arg_count != hir_args.len() {
             return Ok(None);
+        }
+        let mut mutable_targets: Vec<Option<(String, Vec<String>)>> =
+            (0..hir_args.len()).map(|_| None).collect();
+        for (index, input) in input_types.iter().enumerate() {
+            if !matches!(input.kind(), ty::Ref(_, _, hir::Mutability::Mut)) {
+                continue;
+            }
+            let mut setup = Vec::new();
+            let Some(place) = self.exclusive_place(hir_args[index], &mut setup)? else {
+                return Ok(None);
+            };
+            mutable_targets[index] = Some((place, setup));
         }
         let suffix = e.hir_id.local_id.as_u32();
         let mut names = Vec::new();
@@ -4279,18 +4562,26 @@ impl<'tcx> Lower<'_, 'tcx> {
             let input_ty = input_types[index];
             let name = self.unique_local(format!("baMirArg{suffix}_{index}"));
             names.push(name.clone());
-            env.insert(
-                mir::Local::from_usize(index + 1),
-                MirValue {
-                    text: name,
-                    ty: input_ty,
-                    shape: recovered_inputs[index]
+            let (text, shape) = if let Some((place, _)) = &mutable_targets[index] {
+                (place.clone(), MirShape::MutablePlace)
+            } else {
+                (
+                    name.clone(),
+                    recovered_inputs[index]
                         .1
                         .map(|(object, implementor)| MirShape::DynConcrete {
                             object,
                             implementor,
                         })
                         .unwrap_or(MirShape::Plain),
+                )
+            };
+            env.insert(
+                mir::Local::from_usize(index + 1),
+                MirValue {
+                    text,
+                    ty: input_ty,
+                    shape,
                 },
             );
         }
@@ -4301,14 +4592,19 @@ impl<'tcx> Lower<'_, 'tcx> {
             depth: 0,
             aliases: std::cell::RefCell::new(HashMap::new()),
             closures: std::cell::RefCell::new(HashMap::new()),
+            closure_refs: std::cell::RefCell::new(HashMap::new()),
             machine: false,
             has_bounds_check: false,
             fmt_tail: false,
         };
         let mut gas = 220;
         let mut path = HashSet::new();
-        let result =
-            match inline.eval_block(mir::BasicBlock::ZERO, env.clone(), &mut gas, &mut path) {
+        let structured_result = if mutable_targets.iter().any(Option::is_some) {
+            Err("mutable input".into())
+        } else {
+            inline.eval_block(mir::BasicBlock::ZERO, env.clone(), &mut gas, &mut path)
+        };
+        let result = match structured_result {
                 Ok(result) => result,
                 Err(_structured_error) => {
                     // Cyclic bodies cannot be structured expressions, but the
@@ -4323,6 +4619,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                         depth: 0,
                         aliases: std::cell::RefCell::new(HashMap::new()),
                         closures: std::cell::RefCell::new(HashMap::new()),
+                        closure_refs: std::cell::RefCell::new(HashMap::new()),
                         machine: true,
                         has_bounds_check: false,
                         fmt_tail: false,
@@ -4347,6 +4644,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         for (index, arg) in hir_args.iter().enumerate() {
             let input_ty = input_types[index];
             let name = &names[index];
+            if let Some((_, setup)) = &mutable_targets[index] {
+                lines.extend(setup.iter().cloned());
+                continue;
+            }
             let value = self.expr(arg)?;
             // A borrowed input cannot bind a composite expression directly:
             // the owner inside the block would die at the block end. Rust

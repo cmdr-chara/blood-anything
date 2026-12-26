@@ -116,6 +116,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             depth: 0,
             aliases: RefCell::default(),
             closures: RefCell::default(),
+            closure_refs: RefCell::default(),
             // All non-Copy values here are indices. A MIR move transfers the
             // index without cloning the underlying Rust value.
             machine: false,
