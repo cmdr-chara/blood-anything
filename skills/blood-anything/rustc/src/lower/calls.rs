@@ -8874,7 +8874,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 format!("({at} + {len} - {kk}) % {len}")
             };
             let mut lines = Vec::new();
-            let mut emit = |vec_source: String| -> Vec<String> {
+            let emit = |vec_source: String| -> Vec<String> {
                 vec![
                     format!("let {kk}: u64 = {shift_code}"),
                     format!("let {src}: Vec<{tyname}> = {vec_source}"),

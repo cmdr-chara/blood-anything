@@ -7837,7 +7837,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         // argument onward, but only into a loan position.
         if let E::Call(fun, [arg]) = e.kind
             && let E::Path(ref path) = fun.kind
-            && let Res::Def(hir::def::DefKind::Ctor(..), ctor) = self.check.qpath_res(path, fun.hir_id)
+            && let Res::Def(hir::def::DefKind::Ctor(..), _ctor) = self.check.qpath_res(path, fun.hir_id)
         {
             if crate::types::loan_wrapper_inner(self.tcx, self.check.expr_ty(e)).is_some() {
                 if !self.loan_wrapper_position_allowed(e.hir_id) {
@@ -9302,7 +9302,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     self.value(end.expr)?
                 ))
             }
-            E::Struct(path, fields, hir::StructTailExpr::None)
+            E::Struct(_path, fields, hir::StructTailExpr::None)
                 if crate::types::loan_wrapper_inner(self.tcx, ty).is_some() && fields.len() == 1 =>
             {
                 if !self.loan_wrapper_position_allowed(e.hir_id) {

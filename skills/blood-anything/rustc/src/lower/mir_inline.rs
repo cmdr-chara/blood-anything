@@ -1700,7 +1700,7 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         }
                         // Moves propagate the alias.
                         if let mir::Rvalue::Use(operand, _) = rvalue
-                            && let (mir::Operand::Move(place) | mir::Operand::Copy(place)) = operand
+                            && let mir::Operand::Move(place) | mir::Operand::Copy(place) = operand
                             && place.projection.is_empty()
                             && dest.projection.is_empty()
                         {

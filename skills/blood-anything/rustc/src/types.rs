@@ -416,7 +416,7 @@ fn erased_tokens(ty: Ty<'_>) -> String {
     let raw = ty.to_string();
     let mut out = String::with_capacity(raw.len());
     let mut word = String::new();
-    let mut flush = |word: &mut String, out: &mut String| {
+    let flush = |word: &mut String, out: &mut String| {
         if word.is_empty() {
             return;
         }
