@@ -364,11 +364,21 @@ impl<'tcx> Lower<'_, 'tcx> {
             ty::Adt(def, _) => self.tcx.is_lang_item(def.did(), LangItem::String),
             _ => false,
         };
-        if !is_text(item.peel_refs()) {
+        let cow_items = crate::types::cow_str(self.tcx, item);
+        let helper = if cow_items {
+            "baJoinCowText"
+        } else if is_text(item.peel_refs()) {
+            "baJoinText"
+        } else {
             return Err("join element".into());
-        }
-        if sep.is_some_and(|s| !is_text(self.check.expr_ty(s).peel_refs())) {
-            return Err("join separator".into());
+        };
+        // Use only standard text coercions. expr lowers Cow's Deref to
+        // baCowStrRead, leaving the original discriminant and value intact.
+        if let Some(s) = sep {
+            let ty = self.check.expr_ty(s).peel_refs();
+            if !is_text(ty) && !crate::types::cow_str(self.tcx, ty) {
+                return Err("join separator".into());
+            }
         }
         let parts = self.join_parts(receiver, item)?;
         // Text concat is join with an empty separator, including on [].
@@ -376,11 +386,14 @@ impl<'tcx> Lower<'_, 'tcx> {
             Some(s) => self.expr(s)?,
             None => "\"\"".into(),
         };
-        if self.unique_local("baJoinText".into()) != "baJoinText" {
+        if self.unique_local(helper.into()) != helper {
             return Err("join helper name collision".into());
         }
-        self.helper("baJoinText");
-        Ok(format!("baJoinText({parts}, {separator})"))
+        if cow_items {
+            self.program.types.cow_str_used.set(true);
+        }
+        self.helper(helper);
+        Ok(format!("{helper}({parts}, {separator})"))
     }
 
     fn slice_contains(

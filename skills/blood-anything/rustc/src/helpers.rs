@@ -13,16 +13,18 @@ const WHITESPACE: &str = "fn baWhitespace(c: u32) -> bool {
         || c == 8287 || c == 12288
 }";
 
-const JOIN_TEXT: &str = r#"fn baJoinText(parts: [str], separator: str) -> str {
+fn join_text(name: &str, item: &str, read: &str) -> String {
+    format!(r#"fn {name}(parts: [{item}], separator: str) -> str {{
     let text: str = ""
     let i: u64 = 0
-    while i < parts.len() {
-        if i != 0 { text.push(separator) }
-        text.push(parts[i])
+    while i < parts.len() {{
+        if i != 0 {{ text.push(separator) }}
+        text.push({read})
         i += 1
-    }
+    }}
     text
-}"#;
+}}"#)
+}
 
 const TRIM_START: &str = "fn baTrimStart(s: str) -> u64 {
     let at: u64 = 0
@@ -596,6 +598,11 @@ fn char_table(name: &str, predicate: fn(char) -> bool) -> String {
 }
 
 pub fn sources(name: &str) -> Vec<String> {
+    match name {
+        "baJoinText" => return vec![join_text(name, "str", "parts[i]")],
+        "baJoinCowText" => return vec![join_text(name, "BaCowStr", "baCowStrRead(parts[i])")],
+        _ => {}
+    }
     for predicate in [
         "is_alphabetic",
         "is_alphanumeric",
@@ -620,7 +627,6 @@ pub fn sources(name: &str) -> Vec<String> {
 fn fixed(name: &str) -> &'static [&'static str] {
     match name {
         "baOptionSlice" => &[OPTION_SLICE],
-        "baJoinText" => &[JOIN_TEXT],
         "baReplace" => &[REPLACE],
         "baStripPrefix" => &[STRIP_PREFIX],
         "baStripSuffix" => &[STRIP_SUFFIX],
