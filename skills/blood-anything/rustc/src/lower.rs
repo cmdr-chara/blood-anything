@@ -260,6 +260,7 @@ pub struct Lower<'a, 'tcx> {
     text_views: HashSet<String>,
     own_text_views: bool,
     writebacks: Vec<ActiveWriteback>,
+    payload_stores: HashMap<hir::HirId, String>,
     loan_receivers: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
@@ -566,6 +567,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             text_views: HashSet::new(),
             own_text_views: false,
             writebacks: Vec::new(),
+            payload_stores: HashMap::new(),
             loan_receivers: HashMap::new(),
             indexed_loan_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
@@ -1669,6 +1671,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                 scan.found
             })
             .map(|writeback| writeback.store.clone())
+            .chain(self.payload_stores.get(&place.hir_id).cloned())
             .collect()
     }
 
@@ -3672,6 +3675,23 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if arm.guard.is_some() {
             return None;
         }
+        let writeback = self.enum_payload(head, arm.pat)?;
+        let mut scan = WritebackScan {
+            check: &self.check,
+            key: writeback.key,
+            scrut: writeback.scrut,
+            allowed: HashSet::new(),
+            violation: false,
+        };
+        <WritebackScan as intravisit::Visitor>::visit_expr(&mut scan, arm.body);
+        (!scan.violation).then_some(writeback)
+    }
+
+    fn enum_payload(
+        &self,
+        head: &'tcx Expr<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+    ) -> Option<Writeback<'tcx>> {
         // When the function itself hands back a mutable slice view, matching
         // must borrow the original enum payload. A copy/writeback would sever
         // exactly the write-through connection the caller observes.
@@ -3682,7 +3702,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return None;
         }
-        let PatKind::TupleStruct(ref path, [inner], dots) = arm.pat.kind else {
+        let PatKind::TupleStruct(ref path, [inner], dots) = pat.kind else {
             return None;
         };
         if dots.as_opt_usize().is_some() {
@@ -3736,29 +3756,64 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         if !self.program.types.cloneable_data(payload) {
             return None;
         }
-        let ctor = self.check.qpath_res(path, arm.pat.hir_id).opt_def_id()?;
+        let ctor = self.check.qpath_res(path, pat.hir_id).opt_def_id()?;
         let variant_did = self.tcx.parent(ctor);
         if self.tcx.def_kind(variant_did) != hir::def::DefKind::Variant {
             return None;
         }
         let variant = ident(self.tcx.item_name(variant_did));
-        let mut scan = WritebackScan {
-            check: &self.check,
-            key,
-            scrut,
-            allowed: HashSet::new(),
-            violation: false,
-        };
-        <WritebackScan as intravisit::Visitor>::visit_expr(&mut scan, arm.body);
-        if scan.violation {
-            return None;
-        }
         Some(Writeback {
             scrut,
             place,
             key,
             variant,
         })
+    }
+
+    // The borrow may end before the block does. A deferred store would
+    // overwrite subsequent changes to the owner, including changes made by a
+    // callback after the last use. Attach stores to actual assignments only.
+    fn let_mut_payload(
+        &mut self,
+        block: &'tcx hir::Block<'tcx>,
+        pat: &'tcx Pat<'tcx>,
+        init: &'tcx Expr<'tcx>,
+        fallback: &'tcx hir::Block<'tcx>,
+    ) -> Result<Option<String>, String> {
+        let Some(payload) = self.enum_payload(init, pat) else {
+            return Ok(None);
+        };
+        let owner_ty = self.check.expr_ty(init).peel_refs();
+        if owner_ty
+            .ty_adt_def()
+            .is_some_and(|def| def.has_dtor(self.tcx))
+            || self.check.pat_binding_modes().get(payload.key) != Some(&hir::BindingMode::REF_MUT)
+            || matches!(self.check.instantiate(self.check.node_type(payload.key)).kind(), ty::Ref(_, inner, _) if inner.is_ref())
+        {
+            return Ok(None);
+        }
+        let mut scan = PayloadUses::new(self, payload.key);
+        intravisit::Visitor::visit_block(&mut scan, block);
+        if scan.violation {
+            return Ok(None);
+        }
+        let writes = scan.writes;
+        let Some(owner) = self.exclusive_place(payload.place, &mut Vec::new())? else {
+            return Ok(None);
+        };
+        let variant = payload.variant;
+        let source = self.unique_local(format!("baSource{}", pat.hir_id.local_id.as_u32()));
+        let copy = self.local_name(payload.key);
+        let failure = self.statements(fallback)?;
+        let name = self.ty(owner_ty)?;
+        let store = format!("{owner} = {name}.{variant} {{ field0: ({copy}).clone() }}");
+        for place in writes {
+            self.payload_stores.insert(place, store.clone());
+        }
+        self.bindings.insert(payload.key, copy.clone());
+        Ok(Some(format!(
+            "let {copy} = match {owner} {{ .{variant} {{ field0: {source} }} => ({source}).clone(), _ => {failure} }}"
+        )))
     }
 
     fn plain_copy_data(&self, ty: Ty<'tcx>) -> bool {
@@ -5217,6 +5272,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         for (statement_index, stmt) in b.stmts.iter().enumerate() {
             match stmt.kind {
                 StmtKind::Let(local) => {
+                    if let (Some(init), Some(fallback)) = (local.init, local.els)
+                        && let Some(line) = self.let_mut_payload(b, local.pat, init, fallback)?
+                    {
+                        lines.push(line);
+                        continue;
+                    }
                     let ty = self.check.pat_ty(local.pat);
                     if let Some(init) = local.init
                         && local.els.is_none()
@@ -8841,6 +8902,93 @@ struct Writeback<'tcx> {
 struct ActiveWriteback {
     key: hir::HirId,
     store: String,
+}
+
+// Accept direct field reads and writes, or a dereferenced scalar. Borrowing
+// the copy mutably or capturing it could hide a write from the assignment path.
+struct PayloadUses<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    check: &'a Checked<'tcx>,
+    key: hir::HirId,
+    writes: Vec<hir::HirId>,
+    violation: bool,
+}
+
+impl<'a, 'tcx> PayloadUses<'a, 'tcx> {
+    fn new(lower: &'a Lower<'_, 'tcx>, key: hir::HirId) -> Self {
+        Self {
+            tcx: lower.tcx,
+            check: &lower.check,
+            key,
+            writes: Vec::new(),
+            violation: false,
+        }
+    }
+
+    fn projection(&mut self, path: &'tcx Expr<'tcx>) -> bool {
+        let mut parents = self.tcx.hir_parent_iter(path.hir_id);
+        let Some((_, hir::Node::Expr(place))) = parents.next() else {
+            return false;
+        };
+        if !matches!(place.kind, E::Field(..) | E::Unary(UnOp::Deref, _))
+            || self.check.expr_ty_adjusted(path).peel_refs() != self.check.expr_ty(path).peel_refs()
+            || matches!(
+                self.check.expr_ty_adjusted(place).kind(),
+                ty::Ref(_, _, hir::Mutability::Mut)
+            )
+        {
+            return false;
+        }
+        let ty = self.check.expr_ty(place);
+        if !ty.is_primitive()
+            && !ty
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_lang_item(def.did(), crate::LangItem::String))
+        {
+            return false;
+        }
+        match parents.next() {
+            Some((_, hir::Node::Expr(parent))) => match parent.kind {
+                E::Assign(lhs, ..) | E::AssignOp(_, lhs, _) if lhs.hir_id == place.hir_id => {
+                    if wide_int(ty) || self.check.type_dependent_def_id(parent.hir_id).is_some() {
+                        return false;
+                    }
+                    self.writes.push(place.hir_id);
+                    true
+                }
+                E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, _) => true,
+                E::AddrOf(..) | E::Match(..) | E::Let(..) | E::InlineAsm(..) => false,
+                _ => true,
+            },
+            Some((_, hir::Node::LetStmt(local))) => matches!(
+                local.pat.kind,
+                PatKind::Binding(hir::BindingMode::NONE | hir::BindingMode::MUT, _, _, None)
+            ),
+            _ => true,
+        }
+    }
+}
+
+impl<'tcx> intravisit::Visitor<'tcx> for PayloadUses<'_, 'tcx> {
+    fn visit_expr(&mut self, e: &'tcx Expr<'tcx>) {
+        match e.kind {
+            E::Closure(closure)
+                if self
+                    .tcx
+                    .upvars_mentioned(closure.def_id)
+                    .is_some_and(|captures| captures.contains_key(&self.key)) =>
+            {
+                self.violation = true
+            }
+            E::Path(ref path) if self.check.qpath_res(path, e.hir_id) == Res::Local(self.key) => {
+                if !self.projection(e) {
+                    self.violation = true;
+                }
+            }
+            _ => (),
+        }
+        intravisit::walk_expr(self, e);
+    }
 }
 
 struct WritebackScan<'a, 'tcx> {
