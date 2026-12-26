@@ -366,3 +366,62 @@ pub fn valid() -> i32 { 1 }
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertEqual(todos["callback"], "borrowed Option callback")
         self.assertEqual(todos["reborrow"], "unsafe chained get_mut alias use")
+
+    def test_conditional_local_enum(self):
+        report = self.translate("""
+struct Settings { enabled: bool, size: i32 }
+enum Mode { Custom(Settings), Default }
+struct Config { mode: Mode }
+impl Config {
+    fn adjust(mut self, n: i32) -> Self {
+        if let Mode::Custom(p) = &mut self.mode {
+            p.enabled = n >= 0;
+            p.size = if p.enabled { 4 } else { 2 };
+        }
+        self
+    }
+    fn size(&self) -> i32 {
+        match &self.mode { Mode::Custom(p) => p.size, _ => 0 }
+    }
+}
+pub fn conditional(x: i32) -> i32 {
+    let mode = if x == 0 { Mode::Default } else {
+        Mode::Custom(Settings { enabled: false, size: 0 })
+    };
+    let mut calls = 0;
+    let mut c = { calls += 1; Config { mode } }.adjust({ calls *= 10; x });
+    if let Mode::Custom(s) = &mut c.mode {
+        s.size += 1;
+        if x == 1 { return c.size(); }
+        calls += c.size();
+        c.mode = Mode::Default;
+    } else {
+        calls += 9;
+    }
+    calls * 100 + c.size()
+}
+""", "--verify", "--edges", "--count", "128")
+        self.assertEqual(report["blocked"], 0)
+        self.assertEqual(report["verified_symbols"], ["conditional"])
+        self.assertEqual(report["verified_samples"], 128)
+        (self.port / "conditional_test.blood").write_text("""namespace baport
+test "immediate conditional stores and fallback effects" {
+    assert conditional(0) == 1900 && conditional(1) == 5
+    assert conditional(2) == 1500 && conditional(-1) == 1300
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=self.port, check=True)
+
+    def test_conditional_local_enum_alias(self):
+        report = self.translate("""
+enum Mode { Number(i32), Off }
+fn escape(mode: &mut Mode) {
+    if let Mode::Number(n) = mode {
+        let alias = &mut *n;
+        *alias += 1;
+    }
+}
+pub fn valid() -> i32 { 1 }
+""")
+        todos = {item["name"]: item["todo"] for item in report["functions"]}
+        self.assertEqual(todos["escape"], "mutable pattern alias")
