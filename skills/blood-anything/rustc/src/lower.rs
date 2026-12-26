@@ -267,6 +267,7 @@ pub struct Lower<'a, 'tcx> {
     expr_substitutions: HashMap<hir::HirId, String>,
     local_names: RefCell<LocalNames>,
     origins: HashMap<hir::HirId, usize>,
+    input_origins: HashMap<hir::HirId, usize>,
     aliases: HashMap<hir::HirId, hir::HirId>,
     local_closures: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
     byte_buffer_casts: HashMap<hir::HirId, &'tcx Expr<'tcx>>,
@@ -529,6 +530,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         let id = key.id;
         let tcx = program.types.tcx;
         let mut origins = HashMap::new();
+        let mut input_origins = HashMap::new();
         let mut bindings = HashMap::new();
         let mut local_names = LocalNames::default();
         for (param, _) in &program.functions[&key].params {
@@ -545,6 +547,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             .enumerate()
         {
             if let PatKind::Binding(mode, binding, _, _) = param.pat.kind {
+                input_origins.insert(binding, i);
                 let ty = sig.inputs()[i];
                 let rebindable_shared = mode == hir::BindingMode::MUT
                     && (crate::types::shared_str(ty) || crate::types::shared_slice(ty));
@@ -594,6 +597,15 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             byte_cursors.insert(binding, ByteCursor { buffer, cursor });
             bindings.remove(&binding);
         }
+        for &(index, ref length) in &program.functions[&key].array_len_guards {
+            if let Some((source, mapped)) = program.functions[&key].params.get(index)
+                && mapped.starts_with("Vec<")
+            {
+                prologues.push(format!(
+                    "assert {source}.len() == BaConst_usize.value<{length}>()"
+                ));
+            }
+        }
         Self {
             program,
             tcx,
@@ -609,6 +621,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             expr_substitutions: HashMap::new(),
             local_names: RefCell::new(local_names),
             origins,
+            input_origins,
             aliases: HashMap::new(),
             local_closures: HashMap::new(),
             byte_buffer_casts: HashMap::new(),
@@ -2066,6 +2079,10 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     fn origin(&self, expr: &Expr<'_>) -> Option<usize> {
         self.origins.get(&self.place_root(expr)?).copied()
+    }
+
+    fn input_origin(&self, expr: &Expr<'_>) -> Option<usize> {
+        self.input_origins.get(&self.place_root(expr)?).copied()
     }
 
     pub fn wrap_prologue(&self, code: String) -> String {
