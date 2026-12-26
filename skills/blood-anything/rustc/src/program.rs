@@ -384,18 +384,14 @@ fn callable<'tcx>(
         .map(|ty| !ty.is_ref() && !types.is_copy(ty.peel_refs()))
         .collect();
     let callable_type = |ty: ty::Ty<'tcx>| {
-        // An owned iterator item uses the same projected type as the
-        // witness. Its calling convention above still consumes the item.
+        // An associated projection uses the same synthetic type as the
+        // witness that the signature scan declares for this function.
         let inner = match ty.kind() {
             ty::Ref(_, inner, hir::Mutability::Not) => *inner,
             _ => ty,
         };
         if let ty::Alias(_, alias) = inner.kind()
             && let ty::AliasTyKind::Projection { def_id } = alias.kind
-            && (ty.is_ref()
-                || tcx.is_diagnostic_item(rustc_span::sym::IteratorItem, def_id)
-                || (tcx.is_diagnostic_item(rustc_span::sym::IntoIterator, tcx.parent(def_id))
-                    && tcx.item_name(def_id).as_str() == "Item"))
             && let ty::Param(owner) = alias.args.type_at(0).kind()
         {
             return Ok(projection_name(
@@ -413,7 +409,7 @@ fn callable<'tcx>(
             callable_type(*ty).map(|ty| if *consume { format!("move {ty}") } else { ty })
         })
         .collect::<Result<Vec<_>, _>>();
-    let output = types.blood(output);
+    let output = callable_type(output);
     let (inputs, output) = match (inputs, output) {
         (Ok(inputs), Ok(output)) => (inputs.join(", "), output),
         (Err(error), _) | (_, Err(error)) => {
@@ -1222,6 +1218,60 @@ fn needed_trait_uses<'tcx>(
             .liberate_late_bound_regions(id, tcx.fn_sig(id).instantiate_identity().skip_norm_wip());
         for ty in sig.inputs_and_output.iter() {
             for part in ty.walk().filter_map(|arg| arg.as_type()) {
+                if let ty::Alias(_, alias) = part.kind()
+                    && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                    && let ty::Param(param) = alias.args.type_at(0).kind()
+                {
+                    scan.uses.insert((tcx.parent(def_id), param.index));
+                }
+            }
+        }
+        // Callback bounds are part of the function contract even
+        // when their projected input does not appear in the ordinary Rust
+        // signature. A projection nested in those predicates still requires
+        // the corresponding witness declaration in Blood.
+        for clause in tcx.param_env(id).caller_bounds() {
+            let Some(bound) = clause.as_trait_clause() else {
+                continue;
+            };
+            if tcx.fn_trait_kind_from_def_id(bound.skip_binder().def_id()).is_none() {
+                continue;
+            }
+            for part in bound
+                .skip_binder()
+                .trait_ref
+                .args
+                .iter()
+                .skip(1)
+                .filter_map(|arg| arg.as_type())
+                .flat_map(|ty| ty.walk().filter_map(|arg| arg.as_type()))
+            {
+                if let ty::Alias(_, alias) = part.kind()
+                    && let ty::AliasTyKind::Projection { def_id } = alias.kind
+                    && let ty::Param(param) = alias.args.type_at(0).kind()
+                {
+                    scan.uses.insert((tcx.parent(def_id), param.index));
+                }
+            }
+        }
+        // FnOnce::Output is a projection clause rather than an argument of
+        // the parenthesized Fn trait reference. Treat projections in that
+        // result as contract uses as well; otherwise a callback type could
+        // mention an undeclared synthetic type.
+        for clause in tcx.param_env(id).caller_bounds() {
+            let Some(bound) = clause.as_projection_clause() else {
+                continue;
+            };
+            let bound = bound.skip_binder();
+            if !tcx.is_lang_item(tcx.parent(bound.def_id()), crate::LangItem::FnOnce)
+                || !matches!(bound.projection_term.self_ty().kind(), ty::Param(_))
+            {
+                continue;
+            }
+            let Some(term) = bound.term.as_type() else {
+                continue;
+            };
+            for part in term.walk().filter_map(|arg| arg.as_type()) {
                 if let ty::Alias(_, alias) = part.kind()
                     && let ty::AliasTyKind::Projection { def_id } = alias.kind
                     && let ty::Param(param) = alias.args.type_at(0).kind()
