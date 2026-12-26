@@ -119,6 +119,9 @@ pub struct Function<'tcx> {
     // std::io::Read parameters received as the bytes a bridge has read.
     pub readers: HashSet<u32>,
     pub operations: Vec<Operation<'tcx>>,
+    // Concrete local trait witnesses required by generic instantiations in
+    // this body. Validation waits until every candidate method body exists.
+    pub concrete_witnesses: Vec<(DefId, Ty<'tcx>)>,
     pub output: String,
     pub loan_projection: Option<LoanProjection<'tcx>>,
     // Shared slice output tied to the sole shared input of the Rust
@@ -3499,6 +3502,74 @@ impl<'tcx> Program<'tcx> {
         }
     }
 
+
+    // Blood trait witnesses are all-or-nothing. A generic body can mention a
+    // missing witness while it remains uninstantiated, but a caller that
+    // instantiates it for a concrete local implementor must prove that every
+    // operation row needed by that witness has a compatible body. Otherwise
+    // the emitted package would typecheck only until the caller was used.
+    fn concrete_local_witness_supported(&self, owner: DefId, actual: Ty<'tcx>) -> bool {
+        let tcx = self.types.tcx;
+        if !owner.is_local() || actual.has_non_region_param() {
+            return true;
+        }
+        let actual_erased = tcx.erase_and_anonymize_regions(actual);
+        let Some((imp, implementor_ty, _)) = self.witness_impls(owner).into_iter().find(|(_, ty, _)| {
+            tcx.erase_and_anonymize_regions(*ty) == actual_erased
+        }) else {
+            return false;
+        };
+        let mut seen = HashSet::new();
+        for operation in self
+            .functions
+            .values()
+            .flat_map(|function| function.operations.iter())
+            .filter(|operation| operation.owner == owner)
+        {
+            if !seen.insert((operation.method, operation.projection.map(|(item, _)| item))) {
+                continue;
+            }
+            let key = self.witness_key(operation, imp, implementor_ty);
+            if !self
+                .functions
+                .get(&key)
+                .is_some_and(|target| target.supports_operation(operation))
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn validate_concrete_witnesses(&mut self, ids: &[Key<'tcx>]) {
+        loop {
+            let mut changed = false;
+            for &id in ids {
+                let unsupported = {
+                    let function = &self.functions[&id];
+                    function.todo.is_none()
+                        && function
+                            .concrete_witnesses
+                            .iter()
+                            .any(|&(owner, actual)| {
+                                !self.concrete_local_witness_supported(owner, actual)
+                            })
+                };
+                if unsupported {
+                    self.functions.get_mut(&id).unwrap().todo =
+                        Some("concrete trait witness".into());
+                    changed = true;
+                }
+            }
+            if changed {
+                self.propagate(ids);
+            } else {
+                break;
+            }
+        }
+    }
+
+
     fn body(&self, key: Key<'tcx>) -> (Code, Lower<'_, 'tcx>) {
         self.types
             .projections
@@ -5032,7 +5103,12 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
         for (target, args) in propagation_edges {
             edge_list.push((id, Key::original(target), args));
         }
-        let (effects, calls, operations) = (lower.effects, lower.calls, lower.operations);
+        let (effects, calls, operations, concrete_witnesses) = (
+            lower.effects,
+            lower.calls,
+            lower.operations,
+            lower.concrete_witnesses,
+        );
         let f = program.functions.get_mut(&id).unwrap();
         for name in storable {
             for declaration in &mut f.generics {
@@ -5085,6 +5161,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
             }
         }
         f.operations = operations;
+        f.concrete_witnesses = concrete_witnesses;
         f.todo = if projection_trait_conflict {
             Some("projected trait witness equality".into())
         } else {
@@ -5365,6 +5442,7 @@ pub fn translate(tcx: TyCtxt<'_>, workspace: Option<&crate::workspace::Workspace
     }
     program.propagate(&ids);
     program.validate_defaults(&ids);
+    program.validate_concrete_witnesses(&ids);
     // The Clone witness copy insertion is only visible in the lowered body,
     // so the witness requirement propagates to callers here, where every
     // body is available. Copy implies Clone in Rust: the bound only restates

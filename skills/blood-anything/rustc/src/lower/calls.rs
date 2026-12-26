@@ -1774,6 +1774,9 @@ impl<'tcx> Lower<'_, 'tcx> {
                     continue;
                 };
                 let concrete_external = !actual.has_non_region_param() && !actual.is_primitive();
+                if owner.is_local() && !actual.has_non_region_param() {
+                    self.concrete_witnesses.push((owner, actual));
+                }
                 let local = actual
                     .peel_refs()
                     .ty_adt_def()
