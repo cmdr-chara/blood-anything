@@ -586,9 +586,29 @@ pub fn libm_trait_defaults() {
     println!("impl BaTrait_core_convert_From<u8> for u32 {{");
     println!("    fn from_T(move x: u8) -> u32 {{ x.to_u32() }}");
     println!("}}");
-    println!("impl BaTrait_core_fmt_LowerHex for u32 {{  }}");
-    println!("impl BaTrait_core_fmt_Binary for u32 {{  }}");
-    println!("impl BaTrait_core_fmt_Display for u32 {{  }}");
+    for int in ["u32", "u64"] {
+        println!("impl BaTrait_core_fmt_LowerHex for {int} {{  }}");
+        println!("impl BaTrait_core_fmt_Binary for {int} {{  }}");
+        println!("impl BaTrait_core_fmt_Display for {int} {{  }}");
+    }
+    println!("test \"libm direct generic square roots\" {{");
+    for x in [0.0f32, -0.0, f32::from_bits(1), 2.0, 4.0, f32::MAX, f32::INFINITY] {
+        let bits = x.to_bits();
+        let expected = libm::sqrtf(x).to_bits();
+        let params = "<u32, u32, u32, i32, f32>";
+        println!("    assert sqrt{params}(f32.from_bits({bits})).to_bits() == {expected}");
+        println!("    assert sqrt_round{params}(f32.from_bits({bits}), Round.Nearest).val.to_bits() == {expected}");
+        println!("    assert sqrt_round__f32(f32.from_bits({bits}), Round.Nearest).val.to_bits() == {expected}");
+    }
+    for x in [0.0f64, -0.0, f64::from_bits(1), 2.0, 4.0, f64::MAX, f64::INFINITY] {
+        let bits = x.to_bits();
+        let expected = libm::sqrt(x).to_bits();
+        let params = "<u32, u32, u64, i64, f64>";
+        println!("    assert sqrt{params}(f64.from_bits({bits})).to_bits() == {expected}");
+        println!("    assert sqrt_round{params}(f64.from_bits({bits}), Round.Nearest).val.to_bits() == {expected}");
+        println!("    assert sqrt_round__f64(f64.from_bits({bits}), Round.Nearest).val.to_bits() == {expected}");
+    }
+    println!("}}");
     println!("test \"libm float trait default methods\" {{");
     for bits in [
         0u32,
