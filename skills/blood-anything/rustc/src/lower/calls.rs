@@ -6810,7 +6810,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut lines = vec![format!(
             "let {subject}: {} = {}",
             self.ty(ty)?,
-            self.expr(receiver)?
+            self.capture_result(receiver)?
         )];
         let output_ty = self.ty(output)?;
         let (some, none) = match name {
