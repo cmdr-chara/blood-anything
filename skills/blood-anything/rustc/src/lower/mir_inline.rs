@@ -956,6 +956,32 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
         self.instantiate_ty(self.body.local_decls[place.local].ty) == owner_ty
     }
 
+    fn representation_empty_mir_value(&self, value: &MirValue<'tcx>) -> bool {
+        match &value.shape {
+            MirShape::Adt { variant, fields } if fields.is_empty() => {
+                let ty::Adt(def, _) = value.ty.kind() else {
+                    return false;
+                };
+                self.tcx().is_lang_item(def.did(), LangItem::Option)
+                    && self.tcx().is_lang_item(def.variant(*variant).def_id, LangItem::OptionNone)
+            }
+            MirShape::Tuple(parts) => parts
+                .iter()
+                .all(|part| self.representation_empty_mir_value(part)),
+            MirShape::Plain => value.ty.is_unit(),
+            _ => false,
+        }
+    }
+
+    fn representation_empty_mir_operand(
+        &mut self,
+        operand: &mir::Operand<'tcx>,
+        env: &HashMap<mir::Local, MirValue<'tcx>>,
+    ) -> bool {
+        self.eval_operand(operand, env)
+            .is_ok_and(|value| self.representation_empty_mir_value(&value))
+    }
+
     fn partial_view_field_inclusion(
         &self,
         ty: Ty<'tcx>,
@@ -1896,7 +1922,9 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                         // representationally invisible. Constructing a new
                         // omitted value is not: its drop or presence could be
                         // observable outside the represented subset.
-                        if !self.partial_update_operand(operand, dest_ty, operand_index) {
+                        if !self.partial_update_operand(operand, dest_ty, operand_index)
+                            && !self.representation_empty_mir_operand(operand, &env)
+                        {
                             return Err("mir construction of omitted partial field".into());
                         }
                         continue;
@@ -1970,12 +1998,24 @@ impl<'a, 'b, 'tcx> MirInline<'a, 'b, 'tcx> {
                                 shape: MirShape::ControlFlowOption,
                             });
                         }
+                        let variant_def = def.variant(*variant);
                         let raw_type_name = if partial_inclusion.is_some() {
                             self.lower.mir_machine_type(dest_ty)?
+                        } else if self.tcx().is_lang_item(def.did(), LangItem::Option)
+                            && self.tcx().is_lang_item(variant_def.def_id, LangItem::OptionNone)
+                            && values.is_empty()
+                        {
+                            // None carries no payload or drop glue. When the
+                            // payload is outside the representable subset, a
+                            // tag-only option is exact for this constructor;
+                            // any later Some construction or payload use is
+                            // still rejected on its own path.
+                            self.lower
+                                .ty(dest_ty)
+                                .unwrap_or_else(|_| "Option<()>".into())
                         } else {
                             self.lower.ty(dest_ty)?
                         };
-                        let variant_def = def.variant(*variant);
                         let tuple_struct = def.is_struct()
                             && values.len() > 1
                             && raw_type_name.starts_with('(')
@@ -2839,6 +2879,7 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
                     let ty = self.local_ty(dest.local);
                     let typing_env = ty::TypingEnv::post_analysis(self.tcx(), self.lower.id);
                     if ty.needs_drop(self.tcx(), typing_env)
+                        && env.contains_key(&dest.local)
                         && !(dest.local == mir::RETURN_PLACE
                             && env.values().any(|v| matches!(v.shape, MirShape::FormattedText))
                             && self.lower.program.types.cloneable_data(ty))
