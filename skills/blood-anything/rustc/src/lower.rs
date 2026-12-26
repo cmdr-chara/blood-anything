@@ -13,6 +13,7 @@ mod transparent;
 mod wide;
 mod wide_division;
 
+use self::wide::CompoundReference;
 use crate::program::{Call, Effects, Key, Program, normalized_signature};
 use crate::types::{Code, dynamic, ident, result_parts, type_param_name, wide_int};
 use hir::intravisit;
@@ -941,6 +942,14 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         };
         intravisit::walk_block(&mut scan, block);
         scan.found
+    }
+
+    fn reassigned_parameter(&self, key: hir::HirId) -> bool {
+        let body = self.tcx.hir_body_owned_by(self.id.expect_local());
+        let E::Block(block, _) = body.value.kind else {
+            return true;
+        };
+        self.local_reassigned(block, key)
     }
 
     fn fixed_local(&self, expr: &Expr<'tcx>) -> bool {
@@ -9452,35 +9461,23 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     self.expr(y)?
                 };
                 let rhs = self.unique_local(format!("baOperand{}", e.hir_id.local_id.as_u32()));
-                let assignment = if let Some((view, _, _, index)) = &computed {
-                    format!("{view}[{index}] {op} {rhs}")
-                } else if place.is_bool() {
-                    // Only a local can be repeated without evaluating a place
-                    // twice. Indexed places are stabilized after the RHS below.
-                    if matches!(x.kind, E::Path(_)) {
-                        let logical = match op {
-                            "&=" => "&&",
-                            "|=" => "||",
-                            "^=" => "!=",
-                            _ => return Err("compound boolean operator".into()),
-                        };
-                        format!("{lhs} = {lhs} {logical} {rhs}")
-                    } else {
-                        String::new()
-                    }
-                } else {
-                    format!("{lhs} {op} {rhs}")
-                };
-                let mut lines = vec![format!("let {rhs}: {source} = {value}")];
-                if place.is_bool() && !matches!(x.kind, E::Path(_)) && computed.is_none() {
-                    let logical = match op {
+                let logical = if place.is_bool() {
+                    Some(match op {
                         "&=" => "&&",
                         "|=" => "||",
                         "^=" => "!=",
                         _ => return Err("compound boolean operator".into()),
-                    };
+                    })
+                } else {
+                    None
+                };
+                let mut lines = vec![format!("let {rhs}: {source} = {value}")];
+                if let Some(logical) = logical
+                    && !matches!(x.kind, E::Path(_))
+                    && computed.is_none()
+                {
                     let stable = self
-                        .stable_wide_place(x, &mut lines)
+                        .stable_compound_place(x, &mut lines, CompoundReference::DirectMutableParameter)
                         .map_err(|_| "compound boolean place")?;
                     lines.push(format!("{stable} = {stable} {logical} {rhs}"));
                     lines.extend(self.assignment_writebacks(x));
@@ -9493,9 +9490,18 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     lines.push(format!("{view}[0] {op} {rhs}"));
                     return Ok(block(&lines));
                 }
-                if let Some((view, view_ty, base, _)) = computed {
+                if let Some((view, view_ty, base, _)) = &computed {
                     lines.push(format!("let {view}: {view_ty} = {base}"));
                 }
+                let assignment = if let Some((view, _, _, index)) = &computed {
+                    format!("{view}[{index}] {op} {rhs}")
+                } else if let Some(logical) = logical {
+                    // Only a local can be repeated without evaluating a place
+                    // twice. Indexed places were stabilized after the RHS above.
+                    format!("{lhs} = {lhs} {logical} {rhs}")
+                } else {
+                    format!("{lhs} {op} {rhs}")
+                };
                 lines.push(assignment);
                 lines.extend(self.assignment_writebacks(x));
                 Ok(block(&lines))

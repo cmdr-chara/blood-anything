@@ -1,6 +1,12 @@
 use super::*;
 
 #[derive(PartialEq)]
+pub(super) enum CompoundReference {
+    Reject,
+    DirectMutableParameter,
+}
+
+#[derive(PartialEq)]
 pub(super) enum Overflow {
     Trap,
     Wrap,
@@ -523,20 +529,23 @@ impl<'tcx> Lower<'_, 'tcx> {
     // direct mutable input represented by a `&mut` parameter. Other references
     // and call receivers have ownership and aliasing semantics that a repeated
     // Blood place cannot represent exactly.
-    pub(super) fn stable_wide_place(
+    pub(super) fn stable_compound_place(
         &mut self,
         place: &'tcx Expr<'tcx>,
         lines: &mut Vec<String>,
+        references: CompoundReference,
     ) -> Code {
         match place.kind {
-            E::DropTemps(inner) | E::Use(inner, _) => self.stable_wide_place(inner, lines),
+            E::DropTemps(inner) | E::Use(inner, _) => self.stable_compound_place(inner, lines, references),
             E::Path(ref path)
                 if match self.check.qpath_res(path, place.hir_id) {
                     Res::Local(id) => {
                         let ty = self.check.expr_ty(place);
                         !ty.is_ref()
-                            || (matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
-                                && self.origins.contains_key(&id))
+                            || (references == CompoundReference::DirectMutableParameter
+                                && matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Mut))
+                                && self.origins.contains_key(&id)
+                                && !self.reassigned_parameter(id))
                     }
                     _ => false,
                 } =>
@@ -556,7 +565,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                     }) =>
             {
                 let base_ty = self.check.expr_ty_adjusted(base);
-                let base = self.stable_wide_place(base, lines)?;
+                let base = self.stable_compound_place(base, lines, references)?;
                 let name = match base_ty.peel_refs().kind() {
                     ty::Adt(..) => ident(field),
                     ty::Tuple(fields) if fields.len() == 1 => ident(field),
@@ -565,7 +574,7 @@ impl<'tcx> Lower<'_, 'tcx> {
                 Ok(format!("{base}.{name}"))
             }
             E::Index(base, index, _) if self.stable_wide_index_base(base) => {
-                let base = self.stable_wide_place(base, lines)?;
+                let base = self.stable_compound_place(base, lines, references)?;
                 let at = self.unique_local(format!("baWideAt{}", index.hir_id.local_id.as_u32()));
                 let bound = self.slice_bound(index)?;
                 lines.push(format!("let {at}: u64 = {bound}"));
@@ -591,7 +600,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             "let {first}: (u64, u64) = {}",
             self.wide_value(value)?
         )];
-        let stable = self.stable_wide_place(place, &mut lines)?;
+        let stable = self.stable_compound_place(place, &mut lines, CompoundReference::Reject)?;
         lines.push(format!("{stable} = {first}"));
         Ok(block(&lines))
     }
@@ -623,7 +632,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             self.wide_value(operand)?
         };
         let mut lines = vec![format!("let {rhs}: {rhs_ty} = {rhs_value}")];
-        let stable = self.stable_wide_place(place, &mut lines)?;
+        let stable = self.stable_compound_place(place, &mut lines, CompoundReference::Reject)?;
         let old_place = self.expr_substitutions.insert(place.hir_id, stable.clone());
         let old_operand = self
             .expr_substitutions
