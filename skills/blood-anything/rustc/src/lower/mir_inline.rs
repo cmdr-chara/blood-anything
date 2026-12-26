@@ -1785,14 +1785,15 @@ assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {slice}.len()
         // still prove and inline the dependency's unique implementation; if
         // it cannot, emitting a trait operation would only produce a missing
         // impl in the final Blood package.
-        if !owner.is_local()
-            && !implementor_ty.has_non_region_param()
-            && !implementor_ty
-                .peel_refs()
-                .ty_adt_def()
-                .is_some_and(|def| def.did().is_local())
-        {
-            return Ok(None);
+        if !owner.is_local() {
+            let peeled = implementor_ty.peel_refs();
+            let representable = matches!(peeled.kind(), ty::Param(_) | ty::Alias(..))
+                || peeled
+                    .ty_adt_def()
+                    .is_some_and(|def| def.did().is_local());
+            if !representable {
+                return Ok(None);
+            }
         }
         let identity_raw = self.tcx().fn_sig(method).instantiate_identity();
         let identity_sig = self
