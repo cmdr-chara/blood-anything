@@ -335,17 +335,20 @@ impl<'tcx> Lower<'_, 'tcx> {
             if checked {
                 lines.push(format!("assert {count}.1 == 0 && {count}.0 < {width}"));
             }
-            let narrowed = if target_ty != "u64" {
-                format!("{count}.0.to_{target_ty}()")
-            } else {
+            let low = if checked {
                 format!("{count}.0")
-            };
-            let result = if checked {
-                narrowed
             } else {
-                format!("({narrowed} & {})", width - 1)
+                // Mask in the source width before narrowing. Blood integer
+                // conversions truncate, but doing the width reduction first
+                // matches Rust's wrapping shift semantics directly.
+                format!("({count}.0 & {})", width - 1)
             };
-            return Ok(with_setup(lines, result));
+            let narrowed = if target_ty != "u64" {
+                format!("{low}.to_{target_ty}()")
+            } else {
+                low
+            };
+            return Ok(with_setup(lines, narrowed));
         }
         let source_ty = self.ty(source)?;
         let raw = self.expr(expr)?;

@@ -18,7 +18,7 @@ DRIVER = Path(__file__).resolve().parent.parent / "rustc"
 TOOLCHAIN = re.search(r'channel = "([^"]+)"', (DRIVER / "rust-toolchain.toml").read_text())[1]
 
 
-def analyze(source, stage, edition, workspace=False):
+def analyze(source, stage, edition, workspace=False, overflow_checks=None):
     rustup = ["rustup", "run", TOOLCHAIN]
     sysroot = subprocess.check_output(
         [*rustup, "rustc", "--print", "sysroot"], cwd=DRIVER, text=True, timeout=30
@@ -54,6 +54,8 @@ def analyze(source, stage, edition, workspace=False):
     else:
         cmd = [driver, source, "--crate-type=lib", "--crate-name=ba_input",
                "--edition=" + edition, "--emit=metadata", "--out-dir", stage]
+        if overflow_checks:
+            cmd.extend(["-C", f"overflow-checks={overflow_checks}"])
     subprocess.run(cmd, cwd=source.parent, env=env, check=True, timeout=600)
     require(report.is_file(), "rustc did not analyze a library target")
     return json.loads(report.read_text())
@@ -74,7 +76,7 @@ def translate(args, verify):
         pkg = stage / "port"
         original = source.read_bytes()
         digest = hashlib.sha256(original).hexdigest()
-        result = analyze(source, stage, args.edition, args.workspace)
+        result = analyze(source, stage, args.edition, args.workspace, args.overflow_checks)
         require(digest == hashlib.sha256(source.read_bytes()).hexdigest(), "source changed")
         items = result["functions"]
         # Derived implementations are emitted so callers can use them, but

@@ -259,6 +259,10 @@ def main():
         "--edition", choices=("2018", "2021", "2024"), default="2024",
         help="edition for standalone --rustc input",
     )
+    p.add_argument(
+        "--overflow-checks", choices=("on", "off"),
+        help="explicit overflow-checks mode for standalone --rustc input",
+    )
     p.add_argument("--seed", type=int, default=42)
     a = p.parse_args()
     a.verify = a.verify or a.bench or a.edges

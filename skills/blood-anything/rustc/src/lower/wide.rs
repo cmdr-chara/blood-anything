@@ -110,6 +110,18 @@ impl<'tcx> Lower<'_, 'tcx> {
             }
             E::Unary(UnOp::Neg, arg)
                 if wide_int(dest)
+                    && !self.check.expr_ty(arg).peel_refs().is_primitive()
+                    && self.check.type_dependent_def_id(expr.hir_id).is_some() =>
+            {
+                let id = self.check.type_dependent_def_id(expr.hir_id).unwrap();
+                let (target, types) = self.resolved(id, self.check.node_args(expr.hir_id));
+                if !target.is_local() {
+                    return Err("overloaded unary operation".into());
+                }
+                self.invoke(self.call_key(target, types)?, &[arg], None)
+            }
+            E::Unary(UnOp::Neg, arg)
+                if wide_int(dest)
                     && dest.is_signed()
                     && matches!(arg.kind, E::Lit(lit)
                         if matches!(lit.node, LitKind::Int(n, _) if n.get() == 1u128 << 127)) =>
