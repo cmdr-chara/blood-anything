@@ -93,6 +93,24 @@ pub fn read_next(values: &Box<[i32]>, next: &mut usize) -> i32 {
 }
 pub fn array(values: &Box<[i32; 2]>, at: usize) -> i32 { values[at] }
 pub fn array_write(values: &mut Box<[i32; 2]>, at: usize) { values[at] = 7; }
+pub fn restore(values: &mut Box<[i32; 2]>, source: &[i32; 2], calls: &mut i32) {
+    values.copy_from_slice(&{ *calls += 1; *source });
+}
+fn replace_then_fail(values: &mut Box<[i32; 2]>, source: &[i32; 2]) -> Option<i32> {
+    values.copy_from_slice(source);
+    None
+}
+pub fn try_replace(values: &mut Box<[i32; 2]>, source: &[i32; 2]) -> Option<i32> {
+    let value = replace_then_fail(values, source)?;
+    values[0] = value;
+    Some(value)
+}
+pub fn replace_on_return(values: &mut Box<[i32; 2]>) -> i32 {
+    return { values.copy_from_slice(&[31, -7]); values[1] };
+}
+pub fn mismatch(values: &mut Box<[i32; 2]>, source: &[i32; 1]) {
+    values.copy_from_slice(source);
+}
 pub fn read_after(values: &mut Box<[i32; 2]>) -> i32 {
     values[{ values[0] = 42; 0 }]
 }
@@ -120,7 +138,7 @@ pub fn custom(values: &Box<Other>, at: usize) -> i32 { values[at] }
         subprocess.run([*CLI, source, port], check=True)
         report = json.loads((port / "translation.json").read_text())
         blocked = [item["name"] for item in report["functions"] if item["todo"]]
-        self.assertEqual(blocked, ["complex"])
+        self.assertCountEqual(blocked, ["complex", "mismatch"])
         oracle = self.root / "oracle.rs"
         oracle.write_text(source.read_text() + r"""
 fn main() {
@@ -153,6 +171,24 @@ fn main() {
     println!("    array_write(mut boxed, 0)");
     println!("    effects(mut boxed, mut calls)");
     println!("    assert calls == {calls}i32");
+    let mut copy = Box::new([9, 9]);
+    let mut source = [12, -3];
+    restore(&mut copy, &source, &mut calls);
+    source[1] = 19;
+    println!("    let copy = std.Box.new([9i32, 9i32])");
+    println!("    let source = [12i32, -3i32]");
+    println!("    restore(mut copy, source, mut calls)");
+    println!("    source[1] = 19");
+    println!("    assert calls == {calls}i32");
+    println!("    assert array(copy, 0) == {}i32", copy[0]);
+    println!("    assert array(copy, 1) == {}i32", copy[1]);
+    println!("    assert source[1] == {}i32", source[1]);
+    assert_eq!(try_replace(&mut copy, &source), None);
+    println!("    assert try_replace(mut copy, source) == Option<i32>.None");
+    println!("    assert array(copy, 1) == {}i32", copy[1]);
+    println!("    assert replace_on_return(mut copy) == {}i32", replace_on_return(&mut copy));
+    println!("    assert array(copy, 0) == {}i32", copy[0]);
+    println!("    assert array(copy, 1) == {}i32", copy[1]);
     let mut changed = Box::new([1, 2]);
     println!("    let changed = std.Box.new([1i32, 2i32])");
     println!("    assert read_after(mut changed) == {}i32", read_after(&mut changed));

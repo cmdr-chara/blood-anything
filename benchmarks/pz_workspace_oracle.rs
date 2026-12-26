@@ -1843,6 +1843,18 @@ test "boxed generator state across wraps" {
             writeln!(test, "    assert raw{end}.0[{i}] == {}u32", state[i]).unwrap();
         }
     }
+    // Restore into an independent generator just before a wrap. The source
+    // snapshot must survive writes to the destination's boxed array.
+    let mut restored = Mt19937::new(1);
+    let (state, _) = mt.raw();
+    restored.set_raw(state, 1247);
+    test.push_str("    let restored = native__rand__Mt19937_new(1)\n");
+    test.push_str("    native__rand__Mt19937_set_raw(mut restored, raw10000.0, 1247)\n");
+    writeln!(test, "    assert native__rand__Mt19937_raw(restored).1 == {}u64", restored.raw().1).unwrap();
+    for _ in 0..3 {
+        writeln!(test, "    assert native__rand__Mt19937_next_u32(mut restored) == {}u32", restored.next_u32()).unwrap();
+    }
+    writeln!(test, "    assert raw10000.0[0] == {}u32", state[0]).unwrap();
     test.push_str("    let rng = native__rand__NativeRand_new(0)\n");
     let mut rng = NativeRand::new(0);
     for max in [-1, 0, 1, 7, i32::MAX] {

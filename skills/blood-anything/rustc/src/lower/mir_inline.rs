@@ -5442,8 +5442,32 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Ok(None);
         }
         let mut lines = Vec::new();
-        let Some(receiver_place) = self.exclusive_place(hir_args[0], &mut lines)? else {
-            return Ok(None);
+        let raw_receiver_ty = self.check.expr_ty(hir_args[0]);
+        let receiver_ty = crate::types::reveal_local_iterator(self.tcx, raw_receiver_ty);
+        let temporary_receiver = receiver_ty != raw_receiver_ty
+            && !receiver_ty.is_ref()
+            && !hir_args[0].is_syntactic_place_expr()
+            && !receiver_ty.needs_drop(
+                self.tcx,
+                ty::TypingEnv::post_analysis(self.tcx, self.id),
+            );
+        let receiver_place = if temporary_receiver {
+            // An owned non-place temporary cannot be observed after the call.
+            // It can therefore be materialized as a mutable machine slot; the
+            // needs_drop check above excludes an end-of-scope Drop effect.
+            let temporary = self.unique_local(format!(
+                "baMaTemp{}",
+                site.hir_id.local_id.as_u32()
+            ));
+            let rendered = self.ty(receiver_ty)?;
+            let value = self.expr(hir_args[0])?;
+            lines.push(format!("let {temporary}: {rendered} = {value}"));
+            temporary
+        } else {
+            let Some(place) = self.exclusive_place(hir_args[0], &mut lines)? else {
+                return Ok(None);
+            };
+            place
         };
         let mut machine = MirInline {
             lower: self,

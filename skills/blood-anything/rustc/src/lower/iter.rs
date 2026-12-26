@@ -4713,20 +4713,7 @@ impl<'tcx> Lower<'_, 'tcx> {
         let PatKind::Binding(hir::BindingMode::MUT, iter_key, _, None) = outer.pat.kind else {
             return Err("machine for iterator binding".into());
         };
-        let mut iterator_ty = self.check.expr_ty(head);
-        // A local opaque `impl Iterator` has a single hidden state type in
-        // this crate. Reveal that type for protocol resolution; an alias that
-        // remains opaque cannot be state-machine inspected soundly.
-        if let ty::Alias(_, alias) = iterator_ty.kind()
-            && let ty::AliasTyKind::Opaque { def_id } = alias.kind
-            && def_id.is_local()
-        {
-            iterator_ty = self
-                .tcx
-                .type_of(def_id)
-                .instantiate(self.tcx, alias.args)
-                .skip_normalization();
-        }
+        let iterator_ty = crate::types::reveal_local_iterator(self.tcx, self.check.expr_ty(head));
         if matches!(iterator_ty.kind(), ty::Ref(..) | ty::Dynamic(..) | ty::Alias(..)) {
             return Err("machine for iterator type".into());
         }

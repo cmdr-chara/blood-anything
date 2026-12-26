@@ -6463,16 +6463,10 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         ]))
     }
 
-    // An indexed write to a boxed array evaluates the RHS, then the index.
-    // Both can mutate the array, so only read the snapshot after both finish.
-    fn box_array_write(&mut self, place: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
-        let E::Index(base, index, _) = place.kind else {
-            return Err("mutable Box dereference".into());
-        };
-        let element = self.check.expr_ty(place);
+    // Snapshot-based updates require a stable path to the same Box at writeback.
+    fn boxed_array_target(&mut self, base: &'tcx Expr<'tcx>, element: Ty<'tcx>) -> Code {
         if !self.local_field_place(base)
             || !self.box_copy_adjustment(base)
-            || !self.snapshot_index(base, index, element)
             || wide_int(element)
             || matches!(base.kind, E::Field(parent, _) if self.box_write_place(parent))
             || !(element.is_numeric() || element.is_bool() || element.is_char())
@@ -6487,6 +6481,20 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         if !setup.is_empty() {
             return Err("computed mutable Box place".into());
         }
+        Ok(target)
+    }
+
+    // An indexed write to a boxed array evaluates the RHS, then the index.
+    // Both can mutate the array, so only read the snapshot after both finish.
+    fn box_array_write(&mut self, place: &'tcx Expr<'tcx>, value: &'tcx Expr<'tcx>) -> Code {
+        let E::Index(base, index, _) = place.kind else {
+            return Err("mutable Box dereference".into());
+        };
+        let element = self.check.expr_ty(place);
+        if !self.snapshot_index(base, index, element) {
+            return Err("mutable Box dereference".into());
+        }
+        let target = self.boxed_array_target(base, element)?;
         let n = place.hir_id.local_id.as_u32();
         let rhs = self.unique_local(format!("baBoxRhs{n}"));
         let at = self.unique_local(format!("baBoxIndex{n}"));

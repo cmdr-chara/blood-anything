@@ -7184,6 +7184,20 @@ impl<'tcx> Lower<'_, 'tcx> {
         let Some(inner) = self.program.types.boxed_value(boxed) else {
             return Err("mutable Box dereference".into());
         };
+        // Matching array types prove the slice lengths equal. Copy the
+        // source before replacing the payload so later writes stay private.
+        if let ty::Array(element, _) = *inner.kind()
+            && let [source] = args
+            && self.inherent_slice_method(id, &["copy_from_slice"])
+            && self.check.expr_ty(source).peel_refs() == inner
+        {
+            let place = self.boxed_array_target(receiver, element)?;
+            let copy = self.unique_local(format!("baBoxCopy{}", e.hir_id.local_id.as_u32()));
+            return Ok(block(&[
+                format!("let {copy}: {} = ({}).clone()", self.ty(inner)?, self.expr(source)?),
+                format!("{place}.set(move {copy})"),
+            ]));
+        }
         let (target, types) = self.resolved(id, self.check.node_args(e.hir_id));
         if !target.is_local() {
             return Err("mutable Box dereference".into());
@@ -9016,8 +9030,15 @@ impl<'tcx> Lower<'_, 'tcx> {
                     && tcx.crate_name(tr.krate).as_str() == "core"
                     && tcx.item_name(tr).as_str() == "ExactSizeIterator")
         }) {
-            let (iterator_target, iterator_types) =
-                self.resolved(id, self.check.node_args(e.hir_id));
+            let raw_args = self.check.node_args(e.hir_id);
+            let self_ty = raw_args.type_at(0);
+            let hidden = crate::types::reveal_local_iterator(tcx, self_ty);
+            let iterator_args = if hidden == self_ty {
+                raw_args
+            } else {
+                tcx.mk_args_from_iter(std::iter::once(hidden.into()).chain(raw_args.iter().skip(1)))
+            };
+            let (iterator_target, iterator_types) = self.resolved(id, iterator_args);
             if !iterator_target.is_local() {
                 let reduced = self.reduce(e, receiver, name, args);
                 if reduced.is_ok() {

@@ -131,6 +131,36 @@ fn into_iterator_item_projection<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Optio
     ))
 }
 
+// A local opaque iterator has one concrete state type. Use the same
+// identity for its Blood representation and for Iterator dispatch.
+pub fn reveal_local_iterator<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Ty<'tcx> {
+    let ty::Alias(_, alias) = ty.kind() else {
+        return ty;
+    };
+    let ty::AliasTyKind::Opaque { def_id } = alias.kind else {
+        return ty;
+    };
+    let Some(iterator) = tcx.lang_items().iterator_trait() else {
+        return ty;
+    };
+    if !def_id.is_local() {
+        return ty;
+    }
+    let is_iterator = tcx.explicit_item_bounds(def_id)
+        .iter_instantiated_copied(tcx, alias.args)
+        .any(|clause| {
+            let (clause, _) = clause.skip_norm_wip();
+            clause.as_trait_clause().is_some_and(|bound| {
+                trait_includes(tcx, bound.skip_binder().def_id(), iterator)
+            })
+        });
+    if is_iterator {
+        tcx.type_of(def_id).instantiate(tcx, alias.args).skip_normalization()
+    } else {
+        ty
+    }
+}
+
 pub fn shared_str(ty: Ty<'_>) -> bool {
     matches!(ty.kind(), ty::Ref(_, inner, hir::Mutability::Not) if inner.is_str())
 }
@@ -2113,6 +2143,10 @@ impl<'tcx> Types<'tcx> {
                 let forwarded = Ty::new_projection(tcx, ty::IsRigid::No, projection_item, [inner]);
                 return self.blood(forwarded);
             }
+        }
+        let revealed = reveal_local_iterator(tcx, ty);
+        if revealed != ty {
+            return self.blood(revealed);
         }
         if let Some(normal) = self.normalized_alias(ty) {
             return self.blood(normal);
