@@ -11975,11 +11975,160 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
-    // Merge two sorted BTreeMap representations. Process the backs so both
-    // inputs are consumed by pop, build the descending result, then reverse
-    // it once. On duplicate keys the appended map wins; types with Rust Drop
-    // implementations are not representable, so the exact drop order of the
-    // overwritten twin is unobservable in supported programs.
+    fn inert_clone_implementation(&self, value: Ty<'tcx>) -> bool {
+        let Some(clone_fn) = self.tcx.lang_items().clone_fn() else {
+            return false;
+        };
+        let env = ty::TypingEnv::post_analysis(self.tcx, self.id);
+        let args = self.tcx.mk_args(&[value.into()]);
+        let implemented = matches!(
+            ty::Instance::try_resolve(self.tcx, env, clone_fn, args),
+            Ok(Some(_))
+        );
+        implemented
+            && self.program.types.cloneable_data(value)
+            && !self.handwritten_clone_in_tree(value, clone_fn, 0, &mut HashSet::new())
+    }
+
+    // A custom key comparison may be evaluated in a different order from
+    // std's private merge implementation. Accept it only when its HIR cannot
+    // panic or perform opaque calls; scalar Ord recursion and pure comparisons
+    // are the representable core.
+    fn panic_free_key_cmp(&self, method: DefId) -> bool {
+        struct Scan<'a, 'tcx> {
+            tcx: TyCtxt<'tcx>,
+            check: &'a rustc_middle::ty::TypeckResults<'tcx>,
+            pure: bool,
+        }
+        impl<'tcx> hir::intravisit::Visitor<'tcx> for Scan<'_, 'tcx> {
+            fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) {
+                match expr.kind {
+                    E::Call(..) => self.pure = false,
+                    E::MethodCall(_, receiver, ..) => {
+                        let trait_impl = self
+                            .check
+                            .type_dependent_def_id(expr.hir_id)
+                            .and_then(|id| {
+                                self.tcx.trait_of_assoc(id).or_else(|| {
+                                    self.tcx.trait_impl_of_assoc(id).map(|imp| {
+                                        self.tcx
+                                            .impl_trait_ref(imp)
+                                            .instantiate_identity()
+                                            .skip_normalization()
+                                            .def_id
+                                    })
+                                })
+                            });
+                        let scalar_cmp = trait_impl
+                            .is_some_and(|tr| self.tcx.is_diagnostic_item(sym::Ord, tr))
+                            && matches!(
+                                self.check.expr_ty(receiver).peel_refs().kind(),
+                                ty::Int(_) | ty::Uint(_) | ty::Bool | ty::Char | ty::Str
+                            );
+                        if !scalar_cmp {
+                            self.pure = false;
+                        }
+                    }
+                    E::Binary(op, ..) if !op.node.is_comparison() => self.pure = false,
+                    E::Unary(hir::UnOp::Neg, _) => self.pure = false,
+                    E::Index(..) | E::AssignOp(..) => self.pure = false,
+                    _ => {}
+                }
+                hir::intravisit::walk_expr(self, expr);
+            }
+        }
+        let Some(local) = method.as_local() else {
+            return false;
+        };
+        let body = self.tcx.hir_body_owned_by(local);
+        let check = self.tcx.typeck(local);
+        let mut scan = Scan { tcx: self.tcx, check, pure: true };
+        hir::intravisit::Visitor::visit_expr(&mut scan, body.value);
+        scan.pure
+    }
+
+    // Prove the comparison used for one ordered key. Scalar keys use their
+    // primitive ordering. Local custom Ord implementations are called exactly
+    // as rustc resolves them, but only when their translated body cannot
+    // mutate, panic or perform external effects: the backward merge may order
+    // those pure comparisons differently from std's private merge iterator.
+    fn ordered_key_comparison(
+        &mut self,
+        key: Ty<'tcx>,
+        left: &str,
+        right: &str,
+        operands: &[&'tcx Expr<'tcx>],
+        suffix: u32,
+    ) -> Result<(Vec<String>, String, String), String> {
+        let scalar = key.is_integral()
+            || key.is_bool()
+            || key.is_char()
+            || key.is_str()
+            || key
+                .ty_adt_def()
+                .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String));
+        if scalar && !wide_int(key) {
+            return Ok((Vec::new(), format!("{left} > {right}"), format!("{left} == {right}")));
+        }
+        if matches!(key.kind(), ty::Param(p)
+            if self.program.functions[&self.key].ordered.contains(&p.index))
+        {
+            return Ok((Vec::new(), format!("{left} > {right}"), format!("{left} == {right}")));
+        }
+        let tcx = self.tcx;
+        let ord = tcx
+            .get_diagnostic_item(sym::Ord)
+            .ok_or("map append key Ord")?;
+        let cmp = tcx
+            .associated_items(ord)
+            .in_definition_order()
+            .find(|item| item.name().as_str() == "cmp")
+            .map(|item| item.def_id)
+            .ok_or("map append key Ord::cmp")?;
+        let env = ty::TypingEnv::post_analysis(tcx, self.id);
+        let args = tcx.mk_args(&[key.into()]);
+        let instance = ty::Instance::try_resolve(tcx, env, cmp, args)
+            .ok()
+            .flatten()
+            .ok_or("map append key Ord::cmp")?;
+        if !instance.def_id().is_local() {
+            return Err("map append key Ord::cmp".into());
+        }
+        let key_call = self.call_key(instance.def_id(), instance.args)?;
+        let Some(function) = self.program.functions.get(&key_call) else {
+            return Err("map append key Ord::cmp".into());
+        };
+        if function.todo.is_some()
+            || !self.panic_free_key_cmp(instance.def_id())
+            || !function.effects.mutable.is_empty()
+            || !function.effects.fails.is_empty()
+            || !function.effects.needs.is_empty()
+        {
+            return Err("map append key Ord::cmp effects".into());
+        }
+        let lk = self.unique_local(format!("baAppendKeyL{suffix}"));
+        let rk = self.unique_local(format!("baAppendKeyR{suffix}"));
+        let order = self.unique_local(format!("baAppendOrder{suffix}"));
+        let key_ty = self.ty(key)?;
+        let left_arg = format!("({lk}).clone()");
+        let right_arg = format!("({rk}).clone()");
+        let call = self.invoke_instantiated(
+            key_call,
+            operands,
+            None,
+            None,
+            Some(&[&left_arg, &right_arg]),
+        )?;
+        let setup = vec![
+            format!("let {lk}: {key_ty} = ({left}).clone()"),
+            format!("let {rk}: {key_ty} = ({right}).clone()"),
+            format!("let {order} = {call}"),
+        ];
+        let greater = format!("match {order} {{ .Greater => true, _ => false }}");
+        let equal = format!("match {order} {{ .Equal => true, _ => false }}");
+        Ok((setup, greater, equal))
+    }
+
     // BTreeMap equality compares lengths and then key/value pairs in sorted
     // iteration order. The sorted-vector representation has the same order;
     // each element comparison dispatches to the exact PartialEq implementation
@@ -12057,6 +12206,11 @@ impl<'tcx> Lower<'_, 'tcx> {
         ]))
     }
 
+    // Merge two sorted BTreeMap representations. Process the backs so both
+    // inputs are consumed by pop, build the descending result, then reverse
+    // it once. On duplicate keys the appended value wins while the original
+    // key object is retained; key/value types must have inert Clone proofs
+    // and no Drop implementation whose ordering Blood cannot represent.
     fn append_map(
         &mut self,
         receiver: &'tcx Expr<'tcx>,
@@ -12070,17 +12224,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             return Err("map append receiver".into());
         };
         let (key, value) = (params.type_at(0), params.type_at(1));
-        let ordered = key.is_integral()
-            || key.is_bool()
-            || key.is_char()
-            || key.is_str()
-            || key
-                .ty_adt_def()
-                .is_some_and(|d| self.tcx.is_lang_item(d.did(), LangItem::String))
-            || matches!(key.kind(), ty::Param(p)
-                if self.program.functions[&self.key].ordered.contains(&p.index));
-        if !ordered || wide_int(key) {
-            return Err("map append requires an ordered scalar key".into());
+        if wide_int(key) {
+            return Err("map append requires an ordered key".into());
+        }
+        if !self.inert_clone_implementation(key) || !self.inert_clone_implementation(value) {
+            return Err("map append requires inert Clone and no Drop".into());
         }
         let mut other = &args[0];
         loop {
@@ -12099,14 +12247,58 @@ impl<'tcx> Lower<'_, 'tcx> {
         let right = self.expr(other)?;
         let suffix = receiver.hir_id.local_id.as_u32();
         let pair_ty = format!("({}, {})", self.ty(key)?, self.ty(value)?);
-        let [merged, li, ri, pair, discard, duplicate, rev, rev_end] =
-            ["Merged", "Left", "Right", "Pair", "Discard", "Duplicate", "Reverse", "ReverseEnd"]
+        let [merged, li, ri, pair, discard, rev, rev_end] =
+            ["Merged", "Left", "Right", "Pair", "Discard", "Reverse", "ReverseEnd"]
                 .map(|part| self.unique_local(format!("baAppend{part}{suffix}")));
+        let left_key = format!("{left}[{li} - 1].0");
+        let right_key = format!("{right}[{ri} - 1].0");
+        let (comparison_setup, greater, equal) = self.ordered_key_comparison(
+            key,
+            &left_key,
+            &right_key,
+            &[receiver, other],
+            suffix,
+        )?;
         let pop = |place: &str, target: &str| {
             format!(
                 "let {target}: {pair_ty} = match (try {place}.pop()).ok() {{ .Some(v) => v, .None => {{ assert false }} }}"
             )
         };
+        let pop_left = block(&[
+            format!("{li} -= 1"),
+            pop(&left, &pair),
+            format!("{merged}.push(move {pair})"),
+        ]);
+        let pop_right = block(&[
+            format!("{ri} -= 1"),
+            pop(&right, &pair),
+            format!("{merged}.push(move {pair})"),
+        ]);
+        let left_branch = block(&[
+            format!("{li} -= 1"),
+            pop(&left, &pair),
+            format!("{merged}.push(move {pair})"),
+        ]);
+        let greater_key = self.unique_local(format!("baAppendGreater{suffix}"));
+        let equal_key = self.unique_local(format!("baAppendEqual{suffix}"));
+        let duplicate_branch = block(&[
+            format!("{li} -= 1"),
+            pop(&left, &discard),
+            // Rust keeps the key already present in self and only the value
+            // from the appended map.
+            format!("{merged}.push((move {discard}.0, move {pair}.1))"),
+        ]);
+        let right_branch = block(&[
+            format!("{ri} -= 1"),
+            pop(&right, &pair),
+            format!("if {equal_key} {duplicate_branch}"),
+            format!("else {}", block(&[format!("{merged}.push(move {pair})")])),
+        ]);
+        let mut both = comparison_setup;
+        both.push(format!("let {greater_key}: bool = {greater}"));
+        both.push(format!("let {equal_key}: bool = {equal}"));
+        both.push(format!("if {greater_key} {left_branch}"));
+        both.push(format!("else {right_branch}"));
         Ok(block(&[
             format!("let {merged}: Vec<{pair_ty}> = []"),
             format!("let {li}: u64 = {left}.len()"),
@@ -12114,46 +12306,9 @@ impl<'tcx> Lower<'_, 'tcx> {
             format!(
                 "while {li} > 0 || {ri} > 0 {}",
                 block(&[
-                    format!(
-                        "if {ri} == 0 {}",
-                        block(&[
-                            format!("{li} -= 1"),
-                            pop(&left, &pair),
-                            format!("{merged}.push(move {pair})"),
-                        ])
-                    ),
-                    format!(
-                        "else if {li} == 0 {}",
-                        block(&[
-                            format!("{ri} -= 1"),
-                            pop(&right, &pair),
-                            format!("{merged}.push(move {pair})"),
-                        ])
-                    ),
-                    format!(
-                        "else if {left}[{li} - 1].0 > {right}[{ri} - 1].0 {}",
-                        block(&[
-                            format!("{li} -= 1"),
-                            pop(&left, &pair),
-                            format!("{merged}.push(move {pair})"),
-                        ])
-                    ),
-                    format!(
-                        "else {}",
-                        block(&[
-                            format!("{ri} -= 1"),
-                            pop(&right, &pair),
-                            format!("let {duplicate}: bool = {left}[{li} - 1].0 == {pair}.0"),
-                            format!("{merged}.push(move {pair})"),
-                            format!(
-                                "if {duplicate} {}",
-                                block(&[
-                                    format!("{li} -= 1"),
-                                    pop(&left, &discard),
-                                ])
-                            ),
-                        ])
-                    ),
+                    format!("if {li} > 0 && {ri} > 0 {}", block(&both)),
+                    format!("else if {li} > 0 {pop_left}"),
+                    format!("else {pop_right}"),
                 ])
             ),
             format!("let {rev}: u64 = 0"),

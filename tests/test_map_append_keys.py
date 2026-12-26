@@ -1,0 +1,164 @@
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+SKILL = ROOT / "skills/blood-anything"
+CLI = [sys.executable, SKILL / "scripts/ba.py", "translate", "--rustc"]
+TOOLCHAIN = re.search(
+    r'channel = "([^"]+)"', (SKILL / "rustc/rust-toolchain.toml").read_text()
+)[1]
+
+KEY = r"""
+use std::collections::BTreeMap;
+use std::cmp::Ordering;
+#[derive(Clone)]
+pub struct Key { pub sort: u64, pub data: u64 }
+impl PartialEq for Key { fn eq(&self, other: &Self) -> bool { self.sort == other.sort } }
+impl Eq for Key {}
+impl PartialOrd for Key { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for Key { fn cmp(&self, other: &Self) -> Ordering { self.sort.cmp(&other.sort) } }
+"""
+
+
+def installed():
+    if not shutil.which("rustup") or not shutil.which("blood"):
+        return False
+    return TOOLCHAIN in subprocess.check_output(["rustup", "toolchain", "list"], text=True)
+
+
+@unittest.skipUnless(installed(), "requires Blood and the pinned rustc-dev nightly")
+class MapAppendKeys(unittest.TestCase):
+    def test_equivalent_duplicate_keeps_original_key(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.rs"
+            source.write_text(KEY + r"""
+pub fn append_keys(left: &mut BTreeMap<Key, u64>, right: &mut BTreeMap<Key, u64>) -> u64 {
+    left.append(right);
+    left.len() as u64
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertIsNone(items["append_keys"]["todo"])
+            self.assertIsNone(items["Key_cmp"]["todo"])
+            (port / "direct_test.blood").write_text(r"""namespace baport
+
+test "append duplicate keeps original key" {
+    let left: Vec<(Key, u64)> = [
+        (Key { sort: 1u64, data: 10u64 }, 100u64),
+        (Key { sort: 3u64, data: 30u64 }, 300u64)
+    ]
+    let right: Vec<(Key, u64)> = [
+        (Key { sort: 1u64, data: 20u64 }, 200u64),
+        (Key { sort: 2u64, data: 21u64 }, 201u64)
+    ]
+    assert append_keys(mut left, mut right) == 3
+    assert left.len() == 3
+    assert right.len() == 0
+    assert left[0].0.sort == 1u64
+    assert left[0].0.data == 10u64
+    assert left[0].1 == 200u64
+    assert left[1].0.sort == 2u64
+    assert left[1].0.data == 21u64
+    assert left[1].1 == 201u64
+    assert left[2].0.sort == 3u64
+    assert left[2].0.data == 30u64
+    assert left[2].1 == 300u64
+}
+""")
+            env = dict(os.environ, BLOOD_NO_VERDICT_CACHE="1")
+            runtime = subprocess.run(
+                ["blood", "--db", str(root / "test-db"), "test", "--engine", "native", "direct_test.blood"],
+                cwd=port,
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            self.assertEqual(runtime.returncode, 0, runtime.stdout + runtime.stderr)
+            self.assertIn("executed=1", runtime.stdout + runtime.stderr)
+            self.assertIn("passed=1", runtime.stdout + runtime.stderr)
+
+            oracle = root / "oracle.rs"
+            oracle.write_text(KEY + r"""
+fn key(sort: u64, data: u64) -> Key { Key { sort, data } }
+fn main() {
+    let mut left = BTreeMap::new();
+    left.insert(key(1, 10), 100u64);
+    left.insert(key(3, 30), 300u64);
+    let mut right = BTreeMap::new();
+    right.insert(key(1, 20), 200u64);
+    right.insert(key(2, 21), 201u64);
+    left.append(&mut right);
+    for (key, value) in &left {
+        println!("{} {} {}", key.sort, key.data, value);
+    }
+    println!("right {}", right.len());
+}
+""")
+            binary = root / "oracle"
+            subprocess.run(["rustc", "--edition", "2024", oracle, "-o", binary], check=True, capture_output=True)
+            self.assertEqual(
+                subprocess.check_output([binary], text=True),
+                "1 10 200\n2 21 201\n3 30 300\nright 0\n",
+            )
+
+    def test_missing_clone_panicking_cmp_drop_and_generic_stay_unsupported(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "input.rs"
+            source.write_text(r"""
+use std::collections::BTreeMap;
+use std::cmp::Ordering;
+pub struct NoClone { sort: u64 }
+impl PartialEq for NoClone { fn eq(&self, other: &Self) -> bool { self.sort == other.sort } }
+impl Eq for NoClone {}
+impl PartialOrd for NoClone { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for NoClone { fn cmp(&self, other: &Self) -> Ordering { self.sort.cmp(&other.sort) } }
+pub fn append_no_clone(left: &mut BTreeMap<NoClone, u64>, right: &mut BTreeMap<NoClone, u64>) { left.append(right); }
+#[derive(Clone)]
+pub struct PanicKey { sort: u64 }
+impl PartialEq for PanicKey { fn eq(&self, other: &Self) -> bool { self.sort == other.sort } }
+impl Eq for PanicKey {}
+impl PartialOrd for PanicKey { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for PanicKey {
+    fn cmp(&self, other: &Self) -> Ordering {
+        assert!(self.sort < 100);
+        self.sort.cmp(&other.sort)
+    }
+}
+pub fn append_panic_key(left: &mut BTreeMap<PanicKey, u64>, right: &mut BTreeMap<PanicKey, u64>) { left.append(right); }
+#[derive(Clone)]
+pub struct DropKey { sort: u64 }
+impl Drop for DropKey { fn drop(&mut self) {} }
+impl PartialEq for DropKey { fn eq(&self, other: &Self) -> bool { self.sort == other.sort } }
+impl Eq for DropKey {}
+impl PartialOrd for DropKey { fn partial_cmp(&self, other: &Self) -> Option<Ordering> { Some(self.cmp(other)) } }
+impl Ord for DropKey { fn cmp(&self, other: &Self) -> Ordering { self.sort.cmp(&other.sort) } }
+pub fn append_drop_key(left: &mut BTreeMap<DropKey, u64>, right: &mut BTreeMap<DropKey, u64>) { left.append(right); }
+pub fn append_generic<K: Ord + Clone, V: Clone>(left: &mut BTreeMap<K, V>, right: &mut BTreeMap<K, V>) -> u64 {
+    left.append(right);
+    left.len() as u64
+}
+""")
+            port = root / "port"
+            subprocess.run([*CLI, source, port], check=True)
+            report = json.loads((port / "translation.json").read_text())
+            items = {item["name"]: item for item in report["functions"]}
+            self.assertEqual(items["append_no_clone"]["todo"], "map append requires inert Clone and no Drop")
+            self.assertEqual(items["append_panic_key"]["todo"], "map append key Ord::cmp effects")
+            self.assertEqual(items["append_drop_key"]["todo"], "unsupported item DropKey")
+            self.assertEqual(items["append_generic"]["todo"], "map append requires inert Clone and no Drop")
+
+
+if __name__ == "__main__":
+    unittest.main()
