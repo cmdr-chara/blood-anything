@@ -4268,10 +4268,9 @@ impl<'tcx> Lower<'_, 'tcx> {
         Ok(block(&lines))
     }
 
-    // Move the entire drain out before entering the loop. Rust's exclusive
-    // borrow prevents the body from observing the source and even a break
-    // or return drops the rest of the drain. Popping the temporary restores
-    // forward iteration order.
+    // A full drain leaves its source empty even on early exit. The exclusive
+    // borrow prevents a loop body from observing the source. Return the
+    // moved values in reverse order for a pop loop or a single reversal.
     pub(super) fn full_vec_drain(
         &mut self,
         source: &'tcx Expr<'tcx>,

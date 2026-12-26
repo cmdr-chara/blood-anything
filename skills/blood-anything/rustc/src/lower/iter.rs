@@ -2544,6 +2544,18 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut item = binder.clone();
         let mut steps = Vec::new();
         let mut setup = Vec::new();
+        if let ("collect", []) = (name, args)
+            && self
+                .check
+                .expr_ty(e)
+                .ty_adt_def()
+                .is_some_and(|def| self.tcx.is_diagnostic_item(sym::Vec, def.did()))
+            && let Some(pending) = self.full_vec_drain(recv, &mut setup)?
+        {
+            setup.push(format!("{pending}.reverse()"));
+            setup.push(pending);
+            return Ok(block(&setup));
+        }
         if let ("for_each", [callback]) = (name, args)
             && matches!(recv.kind, E::Path(_))
             && let ty::Param(param) = self.check.expr_ty(recv).peel_refs().kind()
