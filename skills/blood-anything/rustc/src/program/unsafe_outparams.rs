@@ -292,6 +292,34 @@ fn maybe_uninit_as_mut_ptr(tcx: TyCtxt<'_>, method: DefId) -> bool {
     })
 }
 
+
+// The exact direct receiver shape that makes a raw pointer valid for the
+// duration of one closed call: an owned local MaybeUninit and the inherent
+// as_mut_ptr method, not a trait method, temporary, cast or stored pointer.
+pub fn uninit_as_mut_ptr_local(
+    tcx: TyCtxt<'_>,
+    check: &TypeckResults<'_>,
+    expr: &Expr<'_>,
+) -> Option<hir::HirId> {
+    let E::MethodCall(_, receiver, method_args, _) = expr.kind else {
+        return None;
+    };
+    if !method_args.is_empty() {
+        return None;
+    }
+    let method = check.type_dependent_def_id(expr.hir_id)?;
+    if !maybe_uninit_as_mut_ptr(tcx, method) {
+        return None;
+    }
+    let receiver_ty = check.expr_ty(receiver);
+    if !receiver_ty.ty_adt_def().is_some_and(|def| {
+        tcx.is_lang_item(def.did(), LangItem::MaybeUninit)
+    }) {
+        return None;
+    }
+    path_local(check, receiver)
+}
+
 fn calls_prove_distinct_uninit(
     tcx: TyCtxt<'_>,
     ids: &[DefId],
@@ -313,31 +341,7 @@ fn calls_prove_distinct_uninit(
                     self.valid = false;
                     return;
                 };
-                let E::MethodCall(_, receiver, method_args, _) = arg.kind else {
-                    self.valid = false;
-                    return;
-                };
-                if !method_args.is_empty() {
-                    self.valid = false;
-                    return;
-                }
-                let Some(method) = self.check.type_dependent_def_id(arg.hir_id) else {
-                    self.valid = false;
-                    return;
-                };
-                if !maybe_uninit_as_mut_ptr(self.tcx, method) {
-                    self.valid = false;
-                    return;
-                }
-                let receiver_ty = self.check.expr_ty(receiver);
-                let is_uninit = receiver_ty.ty_adt_def().is_some_and(|def| {
-                    self.tcx.is_lang_item(def.did(), LangItem::MaybeUninit)
-                });
-                if !is_uninit {
-                    self.valid = false;
-                    return;
-                }
-                let Some(local) = path_local(self.check, receiver) else {
+                let Some(local) = uninit_as_mut_ptr_local(self.tcx, self.check, arg) else {
                     self.valid = false;
                     return;
                 };

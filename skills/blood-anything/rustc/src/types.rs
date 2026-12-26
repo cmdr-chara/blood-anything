@@ -2298,10 +2298,24 @@ impl<'tcx> Types<'tcx> {
                 Err(format!("unsupported box {ty}"))
             }
             ty::Adt(def, args)
-                if tcx.is_lang_item(def.did(), crate::LangItem::MaybeUninit)
-                    && args.type_at(0) == tcx.types.u8 =>
+                if tcx.is_lang_item(def.did(), crate::LangItem::MaybeUninit) =>
             {
-                Ok("Option<u8>".into())
+                let inner = args.type_at(0);
+                if inner == tcx.types.u8 {
+                    return Ok("Option<u8>".into());
+                }
+                // Outside the legacy byte-buffer model, scalar MaybeUninit is
+                // represented by the pointee. Writes are modeled through the
+                // proven out-parameter discipline; reading before initialization
+                // is Rust UB, so the unused initial value is unobservable in
+                // every defined execution.
+                if matches!(
+                    inner.kind(),
+                    ty::Bool | ty::Char | ty::Int(..) | ty::Uint(..) | ty::Float(..)
+                ) {
+                    return self.blood(inner);
+                }
+                Err(format!("unsupported type {ty}"))
             }
             ty::Adt(def, args) => {
                 let id = def.did();

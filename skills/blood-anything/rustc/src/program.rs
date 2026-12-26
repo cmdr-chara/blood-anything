@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod virtual_input;
 mod direct_result;
-mod unsafe_outparams;
+pub(crate) mod unsafe_outparams;
 
 #[derive(Default, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Effects {

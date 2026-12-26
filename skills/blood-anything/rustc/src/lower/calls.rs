@@ -2216,6 +2216,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         let mut values = Vec::new();
         let mut read_name = None;
         for (index, &arg) in args.iter().enumerate() {
+            if key.args.is_none()
+                && self
+                    .program
+                    .types
+                    .unsafe_outparams
+                    .get(&key.id)
+                    .is_some_and(|indexes| indexes.contains(&index))
+            {
+                let Some(local) = crate::program::unsafe_outparams::uninit_as_mut_ptr_local(
+                    self.tcx, self.check.raw, arg,
+                ) else {
+                    return Err("unproven raw out-parameter argument".into());
+                };
+                let place = self
+                    .bindings
+                    .get(&local)
+                    .cloned()
+                    .unwrap_or_else(|| self.local_name(local));
+                // Taking the address of a local MaybeUninit has no effect;
+                // the exclusive local itself is the writeback place.
+                values.push(format!("mut {place}"));
+                continue;
+            }
             // The same Rust input may lower to a snapshot or an identity.
             // Forward only the original token to its exact local parameter.
             let token = function
@@ -4209,7 +4232,19 @@ impl<'tcx> Lower<'_, 'tcx> {
                 "core::mem::MaybeUninit::<T>::uninit" | "std::mem::MaybeUninit::<T>::uninit"
             )
         {
-            return Ok(format!("{}.None", self.ty(self.check.expr_ty(e))?));
+            let result = self.check.expr_ty(e);
+            if let ty::Adt(_, args) = *result.kind() {
+                let inner = args.type_at(0);
+                if inner != tcx.types.u8
+                    && let Some(default) = scalar_default(inner)
+                {
+                    // The pointee representation starts with an arbitrary
+                    // value. Defined Rust executions cannot observe it before
+                    // initialization; proven out-parameter calls overwrite it.
+                    return Ok(default.into());
+                }
+            }
+            return Ok(format!("{}.None", self.ty(result)?));
         }
         // The pinned vec! expansion writes the entire array into a fresh
         // uninitialized box, then immediately converts that box to a vector.
@@ -8467,6 +8502,29 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tcx = self.tcx;
         let name = tcx.item_name(id);
         let name = name.as_str();
+        if name == "assume_init"
+            && args.is_empty()
+            && tcx.impl_of_assoc(id).is_some_and(|imp| {
+                matches!(tcx.def_kind(imp), hir::def::DefKind::Impl { of_trait: false })
+                    && tcx
+                        .type_of(imp)
+                        .skip_binder()
+                        .ty_adt_def()
+                        .is_some_and(|def| tcx.is_lang_item(def.did(), crate::LangItem::MaybeUninit))
+            })
+            && matches!(
+                self.check.expr_ty(receiver).peel_refs().kind(),
+                ty::Adt(_, args)
+                    if matches!(
+                        args.type_at(0).kind(),
+                        ty::Bool | ty::Char | ty::Int(..) | ty::Uint(..) | ty::Float(..)
+                    ) && args.type_at(0) != tcx.types.u8
+            )
+        {
+            // The representation already is the pointee. Consumption is
+            // irrelevant for the scalar Copy pointees admitted here.
+            return self.expr(receiver);
+        }
         if let Some(code) = self.sequence_cursor_constructor(e, receiver, args, id, name)? {
             return Ok(code);
         }

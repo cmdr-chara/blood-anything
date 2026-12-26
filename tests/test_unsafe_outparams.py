@@ -72,6 +72,7 @@ fn main() {
         port, report = self.translate(source)
         items = {item["name"]: item for item in report["functions"]}
         self.assertIsNone(items["write_pair"]["todo"])
+        self.assertIsNone(items["caller"]["todo"])
         x, y, center, state = values
         (port / "outparams_test.blood").write_text(f"""
 namespace baport
@@ -84,6 +85,7 @@ test "raw outparams write back in argument order" {{
     assert y == {y}
     assert center == {center}
     assert state == {state}
+    assert caller() == ({x}, {y}, {center}, {state})
 }}
 """)
         output = self.native(port)
@@ -205,4 +207,72 @@ fn main() {{
             "namespace baport\ntest \"mul shift all writes both outputs\" {" + "".join(assertions) + "}\n"
         )
         output = self.native(port, "ryu-native.db")
+        self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output)
+
+    @unittest.skipUnless(
+        Path(os.environ.get("BLOOD_ANYTHING_RYU", "/tmp/baclones/ryu/Cargo.toml")).exists(),
+        "requires the pinned ryu checkout",
+    )
+    def test_pinned_ryu_d2d_differential(self):
+        manifest = Path(os.environ.get("BLOOD_ANYTHING_RYU", "/tmp/baclones/ryu/Cargo.toml"))
+        root = manifest.parent / "src"
+        oracle = self.root / "d2d_oracle.rs"
+        def inc(name):
+            return json.dumps(str(root / name))
+        oracle.write_text(f"""
+mod common {{ include!({inc("common.rs")}); }}
+mod d2s_intrinsics {{ include!({inc("d2s_intrinsics.rs")}); }}
+mod d2s_full_table {{ include!({inc("d2s_full_table.rs")}); }}
+mod d2s {{ include!({inc("d2s.rs")}); }}
+fn probe(m: u64, e: u32) {{
+    let v = d2s::d2d(m, e);
+    println!("{{}} {{}}", v.mantissa, v.exponent);
+}}
+fn main() {{
+    probe(1, 0);
+    probe(4503599627370495, 0);
+    probe(0, 1);
+    probe(0, 1023);
+    probe(2251799813685248, 1023);
+    probe(123456789, 997);
+    probe(4503599627370495, 2046);
+}}
+""")
+        binary = self.root / "d2d_oracle"
+        compile_result = subprocess.run(
+            ["rustc", f"+{TOOLCHAIN}", "--edition", "2021", oracle, "-o", binary],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(compile_result.returncode, 0, compile_result.stderr)
+        rows = [list(map(int, line.split())) for line in subprocess.check_output([binary], text=True).splitlines()]
+        cases = [
+            (1, 0),
+            (4503599627370495, 0),
+            (0, 1),
+            (0, 1023),
+            (2251799813685248, 1023),
+            (123456789, 997),
+            (4503599627370495, 2046),
+        ]
+        self.assertEqual(len(rows), len(cases))
+
+        port = self.root / "ryu-d2d-port"
+        subprocess.run([*CLI, manifest, port], check=True)
+        report = json.loads((port / "translation.json").read_text())
+        items = {item["name"]: item for item in report["functions"]}
+        self.assertIsNone(items["d2d"]["todo"])
+        assertions = []
+        for index, ((mantissa, exponent), (out_mantissa, out_exponent)) in enumerate(zip(cases, rows)):
+            assertions.append(f"""
+    let v{index} = d2d({mantissa}, {exponent})
+    assert v{index}.mantissa == {out_mantissa}
+    assert v{index}.exponent == {out_exponent}
+""")
+        (port / "d2d_test.blood").write_text(
+            "namespace baport\ntest \"d2d decimal conversion\" {"
+            + "".join(assertions)
+            + "}\n"
+        )
+        output = self.native(port, "d2d-native.db")
         self.assertIn("executed=1 passed=1 failed=0 skipped=0 refused=0", output)
