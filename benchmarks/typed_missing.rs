@@ -765,7 +765,53 @@ fn print_roulette_wheel_tests() {
     println!("}}");
 }
 
+fn print_vector_updates() {
+    use the_algorithms_rust::machine_learning::perceptron;
+    use the_algorithms_rust::math::gaussian_error_linear_unit;
+
+    println!("test \"GELU updates a copy and preserves signed zero\" {{");
+    let input = vec![-3.0, -1.5, -0.0, 0.0, 0.5, 1.0, 3.0];
+    let expected = gaussian_error_linear_unit(&input);
+    println!("    let input: Vec<f64> = [{}]", blood_vec_f64(&input));
+    println!("    let result = gaussian_error_linear_unit(input)");
+    println!("    assert result.len() == {}u64", expected.len());
+    for (i, value) in expected.iter().enumerate() {
+        println!("    assert result[{i}].to_bits() == {}", value.to_bits());
+        println!("    assert input[{i}].to_bits() == {}", input[i].to_bits());
+    }
+    println!("}}");
+
+    println!("test \"perceptron updates only the overlapping features\" {{");
+    for (i, (data, rounds)) in [
+        (vec![], 3),
+        (vec![(vec![], 1.0)], 3),
+        (vec![(vec![1.0, 2.0], -1.0)], 0),
+        (vec![(vec![2.0, 3.0], -1.0), (vec![1.0], 1.0)], 4),
+        (vec![(vec![1.0], -1.0), (vec![2.0, 3.0], 1.0)], 5),
+    ].into_iter().enumerate() {
+        let items = data.iter().map(|(features, label)| {
+            format!("([{}], {})", blood_vec_f64(features), f64_expr(*label))
+        }).collect::<Vec<_>>().join(", ");
+        println!("    let points{i}: Vec<(Vec<f64>, f64)> = [{items}]");
+        println!("    match perceptron(move points{i}, {rounds}, 0.25f64) {{");
+        if let Some((weights, bias)) = perceptron(data, rounds, 0.25) {
+            println!("        .Some(result) => {{");
+            println!("            assert result.0.len() == {}u64", weights.len());
+            for (j, weight) in weights.iter().enumerate() {
+                println!("            assert result.0[{j}].to_bits() == {}", weight.to_bits());
+            }
+            println!("            assert result.1.to_bits() == {}", bias.to_bits());
+            println!("        }}, .None => assert false,");
+        } else {
+            println!("        .None => {{}}, .Some(_) => assert false,");
+        }
+        println!("    }}");
+    }
+    println!("}}");
+}
+
 pub fn rust() {
+    print_vector_updates();
     print_roulette_wheel_tests();
     println!("test \"lossy UTF-8 at byte chunk boundaries\" {{");
     for text in ["", "A", "AAAAA", "AAAABAAAAB", "AAAAéAAAA", "界界", "AAAA😀A"] {
@@ -2316,6 +2362,7 @@ pub fn image() {
         println!("    fn apply2(mut p: Self, b: Self, f: ({subpixel}, {subpixel}) -> {subpixel}) {{ color__{name}_T__apply2<{subpixel}>(mut p, b, f) }}");
         println!("    fn apply_with_alpha(mut p: Self, f: ({subpixel}) -> {subpixel}, g: ({subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, g) }}");
         println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: ({subpixel}) -> {subpixel}, g: (move {subpixel}) -> {subpixel}) {{ color__{name}_T__apply_with_alpha<{subpixel}>(mut p, f, {{ (x: {subpixel}) -> {subpixel} => g(move x) }}) }}");
+        crate::typed_traits::print_pixel_map_with_alpha(pixel, subpixel);
         println!("    fn CHANNEL_COUNT() -> u8 {{ {count}u8 }}");
         println!("    fn HAS_ALPHA() -> bool {{ {has_alpha} }}");
         println!("    fn from_slice(data: [{subpixel}]) -> Self {{ color__{name}_T__from_slice<{subpixel}>(data) }}");
@@ -2356,12 +2403,14 @@ pub fn image() {
         let p = image::Rgba([1u8, 5, 19, 255]);
         let mapped = p.map(|v| 255 - v);
         let alpha = p.map_with_alpha(|v| v + 1, |v| v - 2);
+        let preserved = p.map_without_alpha(|v| 255 - v);
         let paired = p.map2(&alpha, |a, b| a ^ b);
         println!("test \"generic pixel callback defaults\" {{");
         println!("    let p = Rgba<u8> {{ field0: {:?} }}", p.0);
         println!("    assert map<u8, Rgba<u8>>(move p, {{ (v: u8) -> u8 => 255u8 - v }}).field0 == {:?}", mapped.0);
         println!("    let a = map_with_alpha<u8, Rgba<u8>>(move p, {{ (v: u8) -> u8 => v + 1 }}, {{ (v: u8) -> u8 => v - 2 }})");
         println!("    assert a.field0 == {:?}", alpha.0);
+        println!("    assert map_without_alpha<u8, Rgba<u8>>(p, {{ (v: u8) -> u8 => 255u8 - v }}).field0 == {:?}", preserved.0);
         println!("    assert map2<u8, Rgba<u8>>(move p, a, {{ (x: u8, y: u8) -> u8 => x ^ y }}).field0 == {:?}", paired.0);
         let mut pixel = p;
         let mut calls = 0;
@@ -2535,6 +2584,7 @@ pub fn image() {
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
     println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = f(p.field0[1]) }}");
+    crate::typed_traits::print_pixel_map_with_alpha("DefaultAlphaNoPixel", "u8");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ false }}");
     println!("    fn from_slice(data: [u8]) -> Self {{ assert false }}");
@@ -2548,6 +2598,7 @@ pub fn image() {
     println!("    fn apply2(mut p: Self, b: Self, f: (u8, u8) -> u8) {{ p.field0[0] = f(p.field0[0], b.field0[0]); p.field0[1] = f(p.field0[1], b.field0[1]) }}");
     println!("    fn apply_with_alpha(mut p: Self, f: (u8) -> u8, g: (u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(p.field0[1]) }}");
     println!("    fn apply_with_alpha_F__move_Self_Subpixel_____Self_Subpixel(mut p: Self, f: (u8) -> u8, g: (move u8) -> u8) {{ p.field0[0] = f(p.field0[0]); p.field0[1] = g(move p.field0[1]) }}");
+    crate::typed_traits::print_pixel_map_with_alpha("DefaultAlphaYesPixel", "u8");
     println!("    fn CHANNEL_COUNT() -> u8 {{ 2 }}");
     println!("    fn HAS_ALPHA() -> bool {{ true }}");
     println!("    fn from_slice(data: [u8]) -> Self {{ assert false }}");

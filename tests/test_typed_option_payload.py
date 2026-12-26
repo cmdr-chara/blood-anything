@@ -35,6 +35,25 @@ class TypedOptionPayload(unittest.TestCase):
         report = json.loads((output / "translation.json").read_text())
         return report, {item["name"]: item for item in report["functions"]}
 
+    def test_copy_borrowed_vector_in_option(self):
+        source = self.root / "borrowed.rs"
+        source.write_text("""
+pub fn pick(rows: &[Option<Vec<u32>>], i: usize) -> u32 {
+    rows[i].as_ref().unwrap()[0]
+}
+pub fn read(v: Option<&Vec<u32>>) -> u32 {
+    v.unwrap()[0] + v.unwrap()[1]
+}
+pub fn probe(x: u8) -> u32 {
+    let rows = [None, Some(vec![x as u32, 7])];
+    read(rows[1].as_ref()) + pick(&rows, 1)
+}
+""")
+        report, items = self.translate(source, self.root / "port", "--verify", "--edges", "--count", "32")
+        self.assertIsNone(items["read"]["todo"])
+        self.assertIsNone(items["pick"]["todo"])
+        self.assertIn("probe", report["verified_symbols"])
+
     def test_lazy_default_and_named_mapper(self):
         source = self.root / "lazy.rs"
         source.write_text("""

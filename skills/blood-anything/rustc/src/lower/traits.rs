@@ -18,7 +18,6 @@ pub(crate) fn copied_callback<'tcx>(
     if !owner.is_local()
         || tcx.generics_of(owner).count() != 1
         || tcx.generics_of(id).own_params.is_empty()
-        || types.trait_implementations.contains_key(&owner)
         || !tcx.type_is_copy_modulo_regions(
             ty::TypingEnv::post_analysis(tcx, id),
             tcx.types.self_param,
@@ -109,7 +108,7 @@ pub(crate) fn copied_callback<'tcx>(
 
 // Each type parameter must occur as a plain value, constrained only by
 // FnMut(Self::Item, ...) -> Self::Item with a Copy item of this trait.
-fn callback_bounds<'tcx>(
+pub(crate) fn callback_bounds<'tcx>(
     tcx: TyCtxt<'tcx>,
     item: DefId,
     owner: DefId,
@@ -1304,11 +1303,15 @@ impl<'tcx> Lower<'_, 'tcx> {
         let tr = self.bound_trait(method, receiver_ty).or_else(|| {
             let tr = self.tcx.trait_of_assoc(method)?;
             let parents = self.tcx.generics_of(tr).count();
+            let has_receiver = self.tcx
+                .opt_associated_item(method)
+                .is_some_and(|item| item.is_method());
             let projected_trait_argument = self
                 .check
                 .node_args(e.hir_id)
                 .iter()
                 .take(parents)
+                .skip(usize::from(has_receiver))
                 .filter_map(|arg| arg.as_type())
                 .any(|ty| {
                     ty.walk()
@@ -1370,11 +1373,10 @@ impl<'tcx> Lower<'_, 'tcx> {
     ) -> Code {
         let tcx = self.tcx;
         let site = site_override.unwrap_or_else(|| self.check.node_args(e.hir_id));
-        // A default method no local impl overrides dispatches to the same
-        // body for every implementor in this crate. Call the extracted free
-        // function directly instead of requiring a witness operation that a
-        // generic method cannot have. This is exact in the closed-world
-        // translation: only local implementors can be instantiated.
+        // A default method no local impl overrides can usually call the
+        // extracted free function directly. Copied-callback defaults instead
+        // need a witness operation: their implementations may override the
+        // method, and the witness selects that override or the default body.
         let method_generics = tcx.generics_of(method);
         let method_own_generics = method_generics.own_params.iter().any(|param| {
             matches!(
@@ -1390,6 +1392,11 @@ impl<'tcx> Lower<'_, 'tcx> {
             && !projection_self
             && tr.is_local()
             && tcx.defaultness(method).has_value()
+            && !self
+                .program
+                .functions
+                .get(&Key::original(method))
+                .is_some_and(|function| function.copied_callback.is_some())
             && self
                 .program
                 .types
@@ -1448,7 +1455,16 @@ impl<'tcx> Lower<'_, 'tcx> {
         }
         if projection.is_none() {
             let function = &self.program.functions[&self.key];
-            let site_types = site.iter().filter_map(|arg| arg.as_type());
+            // Exact projection receivers are recognized above. For methods
+            // with a receiver, do not reinterpret the operation as a method
+            // of an associated type merely because that associated type is
+            // nested inside the receiver's implementor (for example inside
+            // ImageBuffer<P, Vec<P::Subpixel>>). Static operations still scan
+            // the implementing type because they have no exact receiver.
+            let site_types = site
+                .iter()
+                .skip(usize::from(method_has_receiver))
+                .filter_map(|arg| arg.as_type());
             'site_args: for arg in site_types {
                 if matches!(arg.peel_refs().kind(), ty::Closure(..)) {
                     continue;
@@ -1573,27 +1589,89 @@ impl<'tcx> Lower<'_, 'tcx> {
             matches!(ty.kind(), ty::Param(param)
                 if self.program.functions[&self.key].callables.contains_key(&param.index))
         };
-        // A closure passed to a required FnMut operation has no state to
-        // transfer when captureless. Check the full trait bounds: all of its
-        // arguments and its result must be the same Copy projection of Self.
-        let stateless_callback = |ty: Ty<'tcx>| {
-            matches!(ty.kind(), ty::Closure(_, args) if args.as_closure().upvar_tys().is_empty())
-                && owner == tr
-                && parents == 1
-                && implementor == Some(tcx.types.self_param)
-                && !tcx.defaultness(method).has_value()
-                && matches!(sig.inputs().first().map(|ty| ty.kind()),
-                    Some(ty::Ref(_, t, hir::Mutability::Mut)) if *t == tcx.types.self_param)
-                && sig.output().is_unit()
-                && callback_bounds(
-                    tcx, method, owner,
-                    tcx.fn_sig(method).instantiate_identity().skip_normalization().skip_binder().inputs(),
-                )
+        let identity_sig = tcx.instantiate_bound_regions_with_erased(
+            tcx.fn_sig(method).instantiate_identity().skip_normalization(),
+        );
+        let formal_callback_input = |index: usize| {
+            identity
+                .get(index)
+                .and_then(|arg| arg.as_type())
+                .and_then(|ty| match ty.kind() {
+                    ty::Param(param) => Some(param),
+                    _ => None,
+                })
+                .is_some_and(|formal| {
+                    identity_sig.inputs().iter().any(|input| {
+                        matches!(input.kind(), ty::Param(param) if param.index == formal.index)
+                    })
+                })
+        };
+        let stateless_closure_parameter = |index: usize, ty: Ty<'tcx>| {
+            if !formal_callback_input(index) {
+                return false;
+            }
+            // A captureless closure has no object state whose FnMut effects
+            // could be lost when it is represented as a Blood function value.
+            // Immutable data captures are also duplication-inert. Keep mutable
+            // captures and borrowed or non-Copy results conservative: the
+            // operation ABI cannot express their ownership or provenance.
+            let ty::Closure(def_id, closure_args) = ty.kind() else {
+                return false;
+            };
+            {
+                let output = closure_args.as_closure().sig().skip_binder().output();
+                if self.program.types.borrowed(output)
+                    || !self.program.types.is_copy(output.peel_refs())
+                {
+                    return false;
+                }
+            }
+            if closure_args.as_closure().upvar_tys().is_empty() {
+                return true;
+            }
+            let Some(local_def_id) = def_id.as_local() else {
+                return false;
+            };
+            args.iter().any(|arg| {
+                matches!(arg.kind, E::Closure(closure) if closure.def_id == local_def_id)
+            }) && tcx.closure_captures(local_def_id).iter().all(|capture| {
+                if !capture.place.projections.is_empty()
+                    || capture.place.base_ty.has_non_region_param()
+                {
+                    return false;
+                }
+                match capture.info.capture_kind {
+                    ty::UpvarCapture::ByRef(ty::BorrowKind::Immutable) => {
+                        self.program.types.cloneable_data(capture.place.base_ty)
+                            && !self
+                                .program
+                                .types
+                                .handwritten_clone_data(capture.place.base_ty)
+                    }
+                    ty::UpvarCapture::ByValue => {
+                        tcx.type_is_copy_modulo_regions(
+                            ty::TypingEnv::post_analysis(tcx, self.id),
+                            capture.place.base_ty,
+                        ) && self
+                            .program
+                            .types
+                            .snapshot_cloneable_data(capture.place.base_ty)
+                    }
+                    _ => false,
+                }
+            })
         };
         if !forwarded
-            && site.iter().skip(parents).filter_map(|arg| arg.as_type()).any(|ty| {
-                !representable_method_arg(ty) && !callable_parameter(ty) && !stateless_callback(ty)
-            })
+            && site
+                .iter()
+                .enumerate()
+                .skip(parents)
+                .filter_map(|(index, arg)| arg.as_type().map(|ty| (index, ty)))
+                .any(|(index, ty)| {
+                    !representable_method_arg(ty)
+                        && !callable_parameter(ty)
+                        && !stateless_closure_parameter(index, ty)
+                })
         {
             return Err("generic trait operation".into());
         }

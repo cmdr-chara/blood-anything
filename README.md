@@ -28,8 +28,8 @@ The demo translates [four Rust functions](examples/translate/math.rs) and prints
 
 | Linux x86-64, default features | Function bodies passing `blood check` | TODOs | Native tests passed |
 | --- | ---: | ---: | ---: |
-| [Ten Rust libraries](docs/status.md#typed-library-inventory) | 4,211 / 6,692 (62.93%) | 2,481 | 2,188 / 2,188 |
-| [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 12,865 / 29,796 (43.18%) | 16,931 | 348 / 348 |
+| [Ten Rust libraries](docs/status.md#typed-library-inventory) | 4,229 / 6,692 (63.19%) | 2,463 | 2,190 / 2,190 |
+| [pz-rs workspace](docs/status.md#cargo-workspace-translation) | 12,867 / 29,796 (43.18%) | 16,929 | 348 / 348 |
 
 The percentages count active Rust function bodies. Native tests exercise a subset of the generated code. [Try the typed translator](#rust-functions-and-modules) · [Migrate existing code](#migrate-existing-code)
 

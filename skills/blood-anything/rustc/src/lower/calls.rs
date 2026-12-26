@@ -4701,10 +4701,10 @@ impl<'tcx> Lower<'_, 'tcx> {
             && let float = tcx.type_of(imp).instantiate_identity().skip_normalization()
             && float.is_floating_point()
         {
+            if let Some(code) = self.float_method(e, float, arg, tcx.item_name(id).as_str(), rest) {
+                return code;
+            }
             match (tcx.item_name(id).as_str(), rest) {
-                ("mul_add", [_, _]) => {
-                    return self.float_operation(e, float, arg, "mul_add", "fma", rest);
-                }
                 ("from_bits", []) => {
                     return Ok(format!(
                         "{}.from_bits({})",
@@ -11743,7 +11743,7 @@ impl<'tcx> Lower<'_, 'tcx> {
             })());
         }
         let blood = match (name, args.len()) {
-            ("min" | "max", 1) | ("round" | "round_ties_even" | "ceil" | "trunc", 0) => name,
+            ("min" | "max", 1) | ("round" | "round_ties_even" | "ceil" | "trunc" | "floor" | "sqrt", 0) => name,
             ("powf", 1) => "pow",
             ("mul_add", 2) => "fma",
             ("rem_euclid", 1) | ("clamp", 2) => "",

@@ -992,6 +992,94 @@ impl<'tcx> Types<'tcx> {
         Ok(name)
     }
 
+    // rustc's type solver can miss a conditional Copy impl for an external
+    // generic ADT even though its metadata records the impl. Accept only the
+    // identity-shaped impl whose extra predicates are inert for the ADT: those
+    // are exactly the conditions Blood's structural derive can represent.
+    fn conditional_copy_impl(&self, def: ty::AdtDef<'tcx>) -> bool {
+        let tcx = self.tcx;
+        let Some(copy) = tcx.lang_items().copy_trait() else {
+            return false;
+        };
+        use rustc_infer::infer::TyCtxtInferExt;
+        use rustc_infer::traits::Obligation;
+        use rustc_middle::traits::ObligationCause;
+        use rustc_trait_selection::traits::query::evaluate_obligation::InferCtxtExt;
+
+        let infcx = tcx.infer_ctxt().build(ty::TypingMode::PostAnalysis);
+        let adt_env = tcx.param_env(def.did());
+        let implied_by_type = |clause: ty::Clause<'tcx>| {
+            let obligation = Obligation::new(
+                tcx,
+                ObligationCause::dummy(),
+                adt_env,
+                clause,
+            );
+            infcx.predicate_must_hold_modulo_regions(&obligation)
+        };
+        tcx.all_impls(copy).any(|imp| {
+            let self_ty = tcx.type_of(imp).instantiate_identity().skip_normalization();
+            let ty::Adt(imp_def, args) = self_ty.kind() else {
+                return false;
+            };
+            if *imp_def != def || *args != ty::GenericArgs::identity_for_item(tcx, imp) {
+                return false;
+            }
+            if tcx.impl_polarity(imp) != ty::ImplPolarity::Positive {
+                return false;
+            }
+            let mut copy_params = std::collections::HashSet::new();
+            let adt_clauses = tcx.explicit_clauses_of(def.did()).clauses;
+            let outlives_implied_by_type = |clause: &ty::Clause<'tcx>| {
+                adt_clauses
+                    .iter()
+                    .any(|(adt_clause, _)| adt_clause.kind() == clause.kind())
+            };
+            for (clause, _) in tcx.explicit_clauses_of(imp).clauses {
+                match clause.kind().skip_binder() {
+                    ty::ClauseKind::Trait(pred) => {
+                        if pred.polarity != ty::ClausePolarity::Positive {
+                            return false;
+                        }
+                        let tr = pred.trait_ref.def_id;
+                        if tr == copy
+                            && matches!(pred.trait_ref.self_ty().kind(), ty::Param(param) if {
+                                copy_params.insert(param.index);
+                                true
+                            })
+                        {
+                            continue;
+                        }
+                        // Bounds already implied by the ADT itself are inert.
+                        // Region-carrying predicates must match exactly; modulo
+                        // regions would erase a stricter lifetime requirement.
+                        let implied = if clause.has_regions() {
+                            adt_clauses.iter().any(|(adt_clause, _)| {
+                                adt_clause.kind() == clause.kind()
+                            })
+                        } else {
+                            implied_by_type(*clause)
+                        };
+                        if !implied {
+                            return false;
+                        }
+                    }
+                    ty::ClauseKind::ConstArgHasType(..) => (),
+                    ty::ClauseKind::RegionOutlives(..) | ty::ClauseKind::TypeOutlives(..)
+                        if outlives_implied_by_type(clause) =>
+                    {
+                        ()
+                    }
+                    _ => return false,
+                }
+            }
+            tcx.generics_of(imp).own_params.iter().all(|param| {
+                !matches!(param.kind, ty::GenericParamDefKind::Type { .. })
+                    || copy_params.contains(&param.index)
+            })
+        })
+    }
+
     // Outside a function body there is no real typing environment. Ask rustc
     // whether the aggregate is Copy under the legacy parameter assumptions;
     // inside a body the affine environment below takes precedence.
@@ -1065,9 +1153,19 @@ impl<'tcx> Types<'tcx> {
         } else {
             tcx.type_is_copy_modulo_regions(env, value)
         };
-        copy && value.walk().filter_map(|arg| arg.as_type()).all(|ty| {
+        if !copy {
+            return false;
+        }
+        let mut parts = value.walk();
+        while let Some(arg) = parts.next() {
+            let Some(ty) = arg.as_type() else { continue };
+            // Copying a shared reference copies only the reference. In
+            // Option<&Vec<T>>, for example, the vector stays borrowed.
+            if ty.is_ref() {
+                parts.skip_current_subtree();
+                continue;
+            }
             if let ty::Adt(def, args) = ty.kind()
-                && def.did().is_local()
                 && (args.types().next().is_some() || args.consts().next().is_some())
             {
                 let declared = tcx
@@ -1079,15 +1177,17 @@ impl<'tcx> Types<'tcx> {
                 // only use the conditional structural implementation, so judge
                 // the declared generic shape with type parameters assumed Copy.
                 if declared == ty {
-                    return true;
+                    continue;
                 }
                 let saved = self.typing_env.replace(None);
                 let copy = self.is_copy(declared);
                 self.typing_env.replace(saved);
-                return copy;
+                if !copy {
+                    return false;
+                }
             }
-            true
-        })
+        }
+        true
     }
 
     // Blood 0.0.19 accepts Vec.with_capacity<Node<T>> during checking but
@@ -3260,7 +3360,9 @@ impl<'tcx> Types<'tcx> {
             )
         });
         let declared = tcx.type_of(id).instantiate_identity().skip_normalization();
-        let copy = self.is_copy(declared) && !text_snapshot && !self.contains_static_text(declared);
+        let copy = (self.is_copy(declared) || self.conditional_copy_impl(def))
+            && !text_snapshot
+            && !self.contains_static_text(declared);
         let mut derives = Vec::new();
         if copy {
             derives.push("Copy");
