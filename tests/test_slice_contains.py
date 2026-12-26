@@ -515,7 +515,83 @@ pub fn probe(n: i32) -> i32 {
         self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
         self.assertIn("executed=1 passed=1", native.stdout)
 
-    def test_fake_automatically_derived_and_reference_rhs_stay_blocked(self):
+
+    def test_lifetime_structural_witness_and_fake_derive_negative(self):
+        report = self.translate(r"""
+#[derive(PartialEq)]
+pub struct Level(pub u32, pub (u32, u32));
+#[derive(PartialEq)]
+pub struct LevelRef<'a> { pub id: u32, pub level: &'a Level }
+pub fn generic_contains<T: PartialEq>(xs: &[T], needle: T) -> bool {
+    xs.contains(&needle)
+}
+pub fn level_probe(n: i32) -> i32 {
+    let a = Level(7, (1, 2));
+    let b = Level(7, (1, 2));
+    let c = Level(8, (1, 2));
+    let xs = [LevelRef { id: 1, level: &a }, LevelRef { id: 2, level: &c }];
+    let needle = LevelRef { id: (n as u32) % 3, level: &b };
+    let direct = xs.contains(&needle);
+    let generic = generic_contains(&xs, needle);
+    (direct as u32 * 2 + generic as u32) as i32
+}
+""", "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["level_probe"])
+        self.assertEqual(report["verified_samples"], 32)
+        module = (self.port / "module.blood").read_text()
+        self.assertIn("impl BaTrait_std_cmp_PartialEq for LevelRef", module)
+        self.assertIn("(arg0).id == (arg1).id", module)
+        self.assertIn("((arg0).level).field0 == ((arg1).level).field0", module)
+        test = self.port / "level_test.blood"
+        test.write_text("""test "structural lifetime reference witness" {
+    let matching: baport.LevelRef = baport.LevelRef { id: 1u32, level: baport.Level { field0: 7u32, field1: (1u32, 2u32) } }
+    let other: baport.LevelRef = baport.LevelRef { id: 1u32, level: baport.Level { field0: 8u32, field1: (1u32, 2u32) } }
+    let xs: Vec<baport.LevelRef> = [baport.LevelRef { id: 1u32, level: baport.Level { field0: 7u32, field1: (1u32, 2u32) } }]
+    assert baport.generic_contains<baport.LevelRef>(xs, move matching)
+    assert !baport.generic_contains<baport.LevelRef>(xs, move other)
+}
+""")
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.port / "level-db", test],
+            cwd=self.port,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "BLOOD_CC": "/usr/bin/clang-19",
+                "BLOOD_NO_VERDICT_CACHE": "1",
+            },
+        )
+        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+        self.assertIn("executed=1 passed=1", native.stdout)
+
+        negative_source = self.port.parent / "fake_lifetime.rs"
+        negative_port = self.port.parent / "fake_lifetime_port"
+        negative_source.write_text(r"""
+pub struct FakeRef<'a>(pub u32, pub &'a u32);
+#[automatically_derived]
+impl<'a> PartialEq for FakeRef<'a> {
+    fn eq(&self, other: &Self) -> bool { self.0 % 10 == other.0 % 10 }
+}
+pub fn fake_lifetime_probe() -> i32 {
+    let x = 1u32;
+    let y = 1u32;
+    [FakeRef(1, &x)].contains(&FakeRef(11, &y)) as i32
+}
+""")
+        result = subprocess.run(
+            [*CLI, negative_source, negative_port], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        negative = json.loads((negative_port / "translation.json").read_text())
+        functions = {item["rust"]: item for item in negative["functions"]}
+        self.assertEqual(
+            functions["fake_lifetime_probe"]["todo"],
+            "contains of a non-scalar element",
+        )
+
+    def test_fake_derive_negative_and_exact_reference_rhs(self):
         report = self.translate(r"""
 pub struct Fake(pub u64);
 #[automatically_derived]
@@ -538,7 +614,28 @@ pub fn rhs_probe() -> bool {
 """)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertEqual(todos["fake_probe"], "contains of a non-scalar element")
-        self.assertEqual(todos["rhs_probe"], "contains of a non-scalar element")
+        self.assertIsNone(todos["rhs_probe"])
         module = (self.port / "port.blood").read_text()
         self.assertNotIn("impl BaTrait_std_cmp_PartialEq for Fake", module)
+        witness = re.search(
+            r"impl BaTrait_std_cmp_PartialEq for Key \{\n(.*?)\n\}", module, re.S
+        )
+        self.assertIsNotNone(witness)
+        self.assertIn("Key_eq(this, other)", witness[1])
+        self.assertNotIn("Key_eq_2", witness[1])
+        test = self.port / "rhs_test.blood"
+        test.write_text('test "exact self rhs witness" {\n    assert baport.rhs_probe()\n}\n')
+        native = subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.port / "rhs-db", test],
+            cwd=self.port,
+            capture_output=True,
+            text=True,
+            env={
+                **os.environ,
+                "BLOOD_CC": "/usr/bin/clang-19",
+                "BLOOD_NO_VERDICT_CACHE": "1",
+            },
+        )
+        self.assertEqual(native.returncode, 0, native.stdout + native.stderr)
+        self.assertIn("executed=1 passed=1", native.stdout)
 

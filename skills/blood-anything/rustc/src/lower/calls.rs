@@ -705,14 +705,14 @@ impl<'tcx> Lower<'_, 'tcx> {
         // replace it with field equality. When the closed-world witness is
         // unambiguous, dispatch to it with the same item/needle order.
         if !elem.has_non_region_param()
-            && self.program.types.is_copy(elem)
             && let Some(owner) = self.tcx.lang_items().get(crate::LangItem::PartialEq)
             && self
                 .program
                 .witness_impls(owner)
                 .iter()
                 .any(|(imp, implementor, _)| {
-                    *implementor == elem
+                    self.tcx.erase_and_anonymize_regions(*implementor)
+                        == self.tcx.erase_and_anonymize_regions(elem)
                         && (!self.tcx.is_automatically_derived(*imp)
                             || crate::program::derived_witness_equality(
                                 self.tcx, "arg0", elem, "arg1", 0,

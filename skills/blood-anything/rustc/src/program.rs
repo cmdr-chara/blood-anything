@@ -3549,6 +3549,12 @@ pub(crate) fn derived_witness_equality<'tcx>(
     if derived_witness_native_equality(ty) {
         return Some(vec![format!("{left} == {right}")]);
     }
+    if let ty::Ref(_, inner, _) = ty.kind() {
+        // PartialEq for a Rust reference delegates to the pointee. Blood has
+        // already erased the reference constructor, so the same operands are
+        // the correct structural representation.
+        return derived_witness_equality(tcx, left, *inner, right, depth + 1);
+    }
     if let ty::Tuple(fields) = ty.kind() {
         let mut tests = Vec::new();
         for (index, field) in fields.iter().enumerate() {
@@ -3670,7 +3676,9 @@ impl<'tcx> Program<'tcx> {
                     .skip_normalization();
                 let ty = implementation.self_ty();
                 if implementation.args.type_at(1) == ty
-                    && matches!(ty.kind(), ty::Adt(adt, args) if adt.did().is_local() && args.is_empty())
+                    && matches!(ty.kind(), ty::Adt(adt, args)
+                        if adt.did().is_local()
+                            && args.iter().all(|arg| arg.as_region().is_some()))
                     && ty.is_structural_eq_shallow(tcx)
                     && self
                         .types
