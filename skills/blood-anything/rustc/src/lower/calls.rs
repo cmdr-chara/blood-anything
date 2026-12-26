@@ -1475,10 +1475,10 @@ impl<'tcx> Lower<'_, 'tcx> {
         // move is enough, so a concrete type that moves cannot be passed.
         let declared = self.tcx.fn_sig(key.id).skip_binder().inputs().skip_binder();
         for (input, &arg) in declared.iter().zip(args) {
-            // A caller-supplied identity cannot be synthesized from a normal
-            // value or a partial view, including through an implicit Deref.
+            // Only the host can supply a borrow snapshot or allocation token.
+            // A partial view cannot synthesize either through implicit Deref.
             if self.program.types.rc_identity_input(*input) {
-                return Err("call requires an Rc allocation identity".into());
+                return Err("call requires a host-provided Rc snapshot or identity".into());
             }
             let input = input.peel_refs();
             let whole_actual = self.check.expr_ty_adjusted(arg).peel_refs();

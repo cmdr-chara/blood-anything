@@ -717,7 +717,7 @@ impl<'tcx> Types<'tcx> {
             };
             uses.visit_expr(body.value);
             if uses.invalid {
-                return Err("unsupported use of Rc allocation identity".into());
+                return Err("unsupported use of shared Rc<RefCell<_>> input".into());
             }
             self.witness_declarations
                 .borrow_mut()

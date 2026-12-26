@@ -19,15 +19,15 @@ CI targets Linux and macOS with Blood and Windows with Python-only tests. Check 
 
 ## Cargo workspace translation
 
-Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 10,290 checked bodies out of 29,796 (34.53%) across 49 libraries and one binary. The remaining 19,506 bodies have TODOs. The checked subset includes 991 of 1,560 bodies in `pz-core` (63.53%) and 475 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
+Use `translate --rustc --workspace` with a Cargo manifest and a fresh destination. On Linux x86-64, nightly-2026-10-01 and Blood 0.0.19, the public [pz-rs revision](https://github.com/H4ZM47/pz-rs/tree/1049195dbbef05fd72a2dead13ce44478d17441f) produced 10,377 checked bodies out of 29,796 (34.83%) across 49 libraries and one binary. The remaining 19,419 bodies have TODOs. The checked subset includes 991 of 1,560 bodies in `pz-core` (63.53%) and 494 distinct cross-target caller/callee pairs across the workspace. These counts cover default features and exclude generated specializations and derives.
 
-The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. For the current run, nine native Blood tests compared 151 results against Rust. These include 66 string comparisons for six functions that use zero-padded hexadecimal formatting in audio, gamepad input, Lua colors and networking. The other tests exercised the boolean parser from `pz-animals` through `pz-world`, boolean reads and writes in `pz-core`, integer option reads, zoom and streamer mode updates, and 28 getters on two UI element states.
+The first workspace run on this revision generated 6,083 checked bodies, including 312 in `pz-core`. For the current run, 15 native Blood tests compared 225 results against Rust. Nine tests cover 151 results for hexadecimal formatting, boolean parsing across crates, options, zoom, streamer mode and 28 getters on two UI element states. Six more tests exercise table identity, shared state getters and serialization.
 
 ~~~sh
 git clone https://github.com/H4ZM47/pz-rs.git ../pz-rs
 git -C ../pz-rs checkout 1049195dbbef05fd72a2dead13ce44478d17441f
 python3 skills/blood-anything/scripts/ba.py translate --rustc --workspace ../pz-rs/Cargo.toml pz-port
-(cd pz-port && blood check)
+(cd pz-port && blood check --json --all-errors)
 python3 -m unittest discover -s tests -p test_typed_workspace.py
 ~~~
 
@@ -36,6 +36,36 @@ The differential test uses a small Cargo workspace with a renamed dependency, a 
 For a scalar getter such as `self.st().x` where `st` only calls `self.state.borrow()`, the host can supply an `Option<StateView>` snapshot. Use `Some` with the projected fields when `try_borrow()` succeeds and `None` when it fails. The generated getter traps on `None`. This support is limited to owners with no ordinary visible fields and a local, nongeneric partial state. Guard returns, mutating accessors and accessors with other effects stay blocked.
 
 For optional fields with a projected payload, the host supplies `Option<ChildView>`. A read through `as_ref().unwrap()` traps on `None`. For `Option<Rc<T>>` fields the view can expose presence alone as `Option<()>`. Supply `Some(())` when the handle exists. Reads of the handle and mutations of the field remain blocked.
+
+### Shared allocations and serialization in pz-rs
+
+The [workspace oracle](../benchmarks/pz_workspace_oracle.rs) generates the six tests for the linked package. It checks 48 pairs of table handles against `TableRef::ptr_eq` with no borrow, a reader or a writer. Rust owns the tables and assigns one token per allocation. The two getters use snapshots after changes through aliases (seven preset limits and four frame indices). The three serialization tests compare 15 byte buffers, including supplementary Unicode characters. The table map and garbage collector remain in Rust.
+
+Run from the repository root after translating the workspace above. The Rust oracle builds `pz-engine` and needs the native build dependencies of pz-rs.
+
+~~~sh
+oracle_dir=$(mktemp -d)
+mkdir "$oracle_dir/src"
+cp benchmarks/pz_workspace_oracle.rs "$oracle_dir/src/main.rs"
+pz_crates=$(realpath ../pz-rs/crates)
+cat > "$oracle_dir/Cargo.toml" <<EOF
+[package]
+name = "pz-workspace-oracle"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+pz-engine = { path = "$pz_crates/pz-engine" }
+pz-inventory = { path = "$pz_crates/pz-inventory" }
+pz-kahlua = { path = "$pz_crates/pz-kahlua" }
+pz-lua-api = { path = "$pz_crates/pz-lua-api" }
+pz-world-render = { path = "$pz_crates/pz-world-render" }
+EOF
+cargo +nightly-2026-10-01 run --manifest-path "$oracle_dir/Cargo.toml" -- pz-port
+(cd pz-port && blood check --json --all-errors && BLOOD_NO_VERDICT_CACHE=1 blood test --engine native --db "$oracle_dir/native.db")
+~~~
+
+The local graph tests construct `Rc<RefCell<T>>` inside the translated function. They check shared writes, conflicting borrows, weak upgrades, guard lifetimes and slot reuse for scalar and simple `Copy` payloads. Run `python3 -m unittest discover -s tests -p 'test_rc*.py'` for those cases and the input boundary tests.
 
 ### pz-joml
 
