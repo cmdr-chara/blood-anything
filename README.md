@@ -1,169 +1,133 @@
-# Build apps from scratch in Blood
+# Blood Anything
 
-**Blood Anything** is a skill for coding agents. Describe the app you want to build in [Blood](https://blood-lang.org/), and the skill guides your agent through writing the code, testing it and building a release.
+**Translate Rust into [Blood](https://blood-lang.org/) and compare both versions on the same inputs.** Start with one function or a Cargo library. You can edit the generated Blood code.
 
-Already have an app? You can also move one piece at a time to Blood and check that it still behaves the same way.
+[Run the demo](#run-the-demo) · [Translate your code](#translate-your-code) · [Build an app with an agent](#use-a-coding-agent)
 
-<p align="center">
-  <a href="#build-your-first-app">
-    <picture>
-      <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/heart-mobile.png">
-      <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/heart.png">
-      <source media="(max-width: 640px)" srcset="docs/assets/heart-mobile.gif">
-      <img src="docs/assets/heart.gif" width="100%" alt="Blood Anything — Build apps from scratch in Blood. Port existing code. Test every change.">
-    </picture>
-  </a>
-</p>
+<a href="docs/assets/rust-to-blood.mp4?raw=true">
+  <picture>
+    <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/translate-mobile.png">
+    <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/translate.png">
+    <img src="docs/assets/rust-to-blood.webp" width="100%" alt="Rust and Blood agree on 128 inputs. Changing multiplication to addition makes square(1) return 2 instead of 1. All 128 checks pass again after the fix.">
+  </picture>
+</a>
 
-[Build your first app](#build-your-first-app) · [Install](#install) · [Migrate existing code](#migrate-existing-code) · [Latest release](https://github.com/cmdr-chara/blood-anything/releases/latest)
+[Watch with sound (30 seconds)](docs/assets/rust-to-blood.mp4?raw=true) · [Film credits](docs/assets/film-credits.md)
 
-## Build your first app
+## Run the demo
 
-Start with an empty project folder, the Blood compiler and a coding agent with the [skill installed](#install). You don’t need Rust or an existing codebase.
+You’ll need Linux or macOS, Python 3.10+, Rust, [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23) and a native linker.
 
-Try this prompt in a new agent session.
-
-> Use $blood-anything to build a command-line to-do app in Blood from scratch. Let me add tasks, list them and mark them as done. Save them locally so they’re still there when I reopen the app. Test an empty list and an unknown task ID. Build the app and show me how to run it.
-
-A good first test is to add a task, close the app and run it again. The task should still be there. Mark it as done and check that the change survives another restart.
-
-For a new app, your examples define what the tests should check. See [how to describe a new program](skills/blood-anything/references/new-app.md) and [patterns for writing Blood](skills/blood-anything/references/idioms.md).
-
-## Install
-
-For agents that read skills from `.agents/skills`, run these commands from the folder where you want to clone this repository. Replace `project` with the path to your app.
+Open a terminal in the folder containing this README.
 
 ~~~sh
-git clone https://github.com/cmdr-chara/blood-anything.git
-cd blood-anything
-project=/absolute/path/to/your/project
-mkdir -p "$project/.agents/skills"
-test ! -e "$project/.agents/skills/blood-anything" &&
-  cp -R skills/blood-anything "$project/.agents/skills/"
+python3 examples/translate/demo.py
 ~~~
 
-This skips existing installations. If your agent looks elsewhere, copy the [skill folder](skills/blood-anything/) into its skills directory. Open a new session in your app’s folder.
+The demo prints [four Rust functions](examples/translate/math.rs) and their Blood translations. It tries 32 inputs per function, then introduces a bug in a temporary copy.
 
-[Optional MCP setup](skills/blood-anything/references/mcp.md)
+| What the demo runs | What you’ll see |
+| --- | --- |
+| Generated Blood | All 128 results match Rust. |
+| `square` with `x * x` changed to `x + x` | `square(1)` returns **1** in Rust and **2** in Blood. |
+| Restored Blood | All 128 results match again. |
 
-## Migrate existing code
+### Keep the generated code
 
-If you already have a working program, use it as the reference. Ask your agent to start small.
-
-> Use $blood-anything to pick one Rust function that always gives the same answer for the same input. Translate it to Blood and test both versions. Show me any differences and tell me which cases you couldn’t test. Leave the rest of the app unchanged.
-
-<p align="center">
-<a href="#rust-functions-and-modules"><img width="50%" src="docs/assets/rust.svg" alt="Port Rust modules"></a><a href="#user-interfaces"><img width="50%" src="docs/assets/ui.svg" alt="Build a UI from JSX"></a><br>
-<a href="#calling-blood-from-another-language"><img width="50%" src="docs/assets/ffi.svg" alt="Generate FFI bindings"></a><a href="#how-do-i-check-the-results"><img width="50%" src="docs/assets/checks.svg" alt="Run behavior checks"></a>
-</p>
-
-[Plan a whole app migration](skills/blood-anything/references/whole-app.md) · [Compare performance](#benchmarks)
-
-### See it run
-
-The bundled translator can run locally without an agent. This demo translates four [Rust functions](examples/translate/math.rs) and compares their results with the generated Blood code.
-
-<picture>
-  <source media="(prefers-reduced-motion: reduce) and (max-width: 640px)" srcset="docs/assets/translate-mobile.png">
-  <source media="(prefers-reduced-motion: reduce)" srcset="docs/assets/translate.png">
-  <source media="(max-width: 640px)" srcset="docs/assets/translate-mobile.gif">
-  <img src="docs/assets/translate.gif" width="100%" alt="Rust and Blood implementations of square. Both produce the same result for 0, 1, -1, 2 and 7.">
-</picture>
-
-**You’ll need** Linux or macOS, Python 3.10+, Rust, [Blood](https://blood-lang.org/) and a native linker. Run this from the root of the [cloned repository](#install).
+The demo uses temporary files. Run the translator directly to save a copy you can edit.
 
 ~~~sh
 python3 skills/blood-anything/scripts/ba.py translate \
   examples/translate/math.rs math-port --verify
 ~~~
 
-Look for **`"verified_samples": 128`**. That means all four functions matched on 32 samples each. Open `math-port/port.blood` to read the generated code. Use a new output directory if you run the demo again.
+Open `math-port/port.blood` to see the code. Look for `"verified_samples": 128` in `math-port/translation.json` to confirm the comparisons passed.
 
-## What can I port?
+## Translate your code
 
-### Rust functions and modules
+For a small file of numeric functions, replace `examples/translate/math.rs` in the command above with your Rust file. Choose a fresh output folder each time.
 
-**Rust → Blood translation is experimental.** On ten Rust libraries, `translate --rustc` generated 3,629 of 6,696 active function bodies (54.20%) and left 3,067 TODOs (45.80%). **All ten libraries still need manual work.** The partial packages passed `blood check`. Runtime checks covered 91,886 results across 1,873 functions in all ten libraries. [Coverage by library](docs/status.md#typed-library-inventory)
-
-Use `translate --rustc` for trusted Rust files or Cargo libraries. It reads the compiler's typed, macro-expanded code, follows local calls and lowers supported borrows, iterator chains, trait methods and `Result` errors. Unsupported functions and their callers get source-located `TODO` comments. Cargo can run build scripts and procedural macros.
-
-~~~sh
-rustup toolchain install nightly-2026-10-01 --profile minimal --component rustc-dev,llvm-tools-preview,rustfmt
-python3 skills/blood-anything/scripts/ba.py translate examples/translate/typed.rs typed-port --rustc --verify
-~~~
-
-The [typed example](examples/translate/typed.rs) generates 16 functions. Six numeric exports exercise macro expansion, recursion, interior mutation, trait dispatch, iteration and error recovery across 192 Rust/Blood comparisons. For small standalone inputs, the default numeric parser and [Tree-sitter mode](skills/blood-anything/references/advanced.md) work without the nightly compiler.
-
-[Supported Rust syntax](skills/blood-anything/references/automation.md) · [Multiple Rust files](skills/blood-anything/references/workspace.md) · [Guides for other languages](skills/blood-anything/references/languages/index.md)
-
-### User interfaces
-
-The [Studio desk example](examples/app/Desk.jsx) has two counters. Click a button and check that only the corresponding counter changes.
-
-The [UI importer](skills/blood-anything/references/app.md) handles simple JSX layouts, labels, buttons and numeric state. It can build a native desktop app or a web preview. Mobile previews use a WebView. Arbitrary JavaScript and CSS need manual work.
-
-### Calling Blood from another language
-
-You can keep your app in Rust, Python, C, Go or Node.js and call a single Blood function. The [bridge generator](skills/blood-anything/references/ffi.md) writes the code that connects the two languages.
-
-## How do I check the results?
-
-For a new app, write tests for the behavior you described. For a migration, compare both versions.
-
-1. **Record** what the original program returns for inputs you care about.
-2. **Compare** the Blood version against those answers. Include edge cases like empty input and values near a limit.
-3. **Measure** speed and memory use with the same workload before deciding whether to switch.
-
-Passing tests only tell you about the inputs you tried. Use code you trust and can safely run twice. For example, replaying a request that creates an order could create two orders.
+For a **Cargo library**, use `--rustc` to read the code after Rust expands macros and checks types. Only run this on projects you trust. Cargo can run build scripts and procedural macros.
 
 <details>
-<summary>Try a deliberate mismatch with two local HTTP servers</summary>
+<summary>Set up Rust nightly and translate a Cargo project</summary>
 
-From the repository root, run the following command using the demo prerequisites.
+Install the compiler version the translator uses.
 
 ~~~sh
-python3 examples/translate/live.py
+rustup toolchain install nightly-2026-10-01 --profile minimal \
+  --component rustc-dev,llvm-tools-preview,rustfmt
 ~~~
 
-The demo changes the second server’s answer on purpose. You’ll see `match` followed by `mismatch`. The client still gets **49** both times.
+Try the [included example](examples/translate/typed.rs) first.
 
-[Compare your own HTTP services](skills/blood-anything/references/automation.md#compare-two-running-local-services)
+~~~sh
+python3 skills/blood-anything/scripts/ba.py translate \
+  examples/translate/typed.rs typed-port --rustc --verify
+~~~
+
+Then replace `../my-project/Cargo.toml` with the path to your library’s manifest.
+
+~~~sh
+python3 skills/blood-anything/scripts/ba.py translate \
+  ../my-project/Cargo.toml my-port --rustc
+~~~
+
+Check `my-port/translation.json` for functions that still need work. [Supported Rust features](skills/blood-anything/references/automation.md#typed-rust-translation)
 
 </details>
 
-## Benchmarks
+For a **Cargo workspace**, use the [`feat/workspace-translation` branch](https://github.com/cmdr-chara/blood-anything/tree/feat/workspace-translation). Add `--workspace` to the command above and point it at the workspace manifest. [Workspace example](https://github.com/cmdr-chara/blood-anything/blob/5c51b5f802893ec0380e3692cba6aa33b1dd2b54/docs/status.md#cargo-workspace-translation)
 
-Does switching to Blood make a function faster? In these tests, Blood was faster for `signum` and Rust was faster for the other two functions.
+### How much Rust can it translate?
 
-| Batch of 20,000 | Rust | Blood via FFI |
-| :--- | ---: | ---: |
-| `signum` | 0.814 ns | 0.389 ns |
-| `dynamic_lucas_number` | 2.212 ns | 3.506 ns |
-| `div5` | 0.545 ns | 0.615 ns |
+The translator is experimental. In Cargo projects, it marks functions it can’t translate with a `TODO` pointing to the Rust source.
 
-Lower is faster. Each number is the median time per value over 11 runs on Linux x86-64. Rust called Blood once per batch of 20,000 values. Calling it once per value can cost much more.
+These results come from the [workspace preview](https://github.com/cmdr-chara/blood-anything/blob/5c51b5f802893ec0380e3692cba6aa33b1dd2b54/docs/status.md). “Translated” counts active Rust function bodies that passed `blood check` on Linux x86-64 with default features.
 
-[Compare individual calls and batches](benchmarks/README.md#batch-comparison) · [Raw results](benchmarks/batch-linux-x86_64.json)
+| Project | Translated | TODOs | Native tests passed |
+| --- | ---: | ---: | ---: |
+| [Ten libraries](https://github.com/cmdr-chara/blood-anything/blob/5c51b5f802893ec0380e3692cba6aa33b1dd2b54/docs/status.md#typed-library-inventory) | 4,229 / 6,692 (63.19%) | 2,463 | 2,190 / 2,190 |
+| [pz-rs workspace](https://github.com/cmdr-chara/blood-anything/blob/5c51b5f802893ec0380e3692cba6aa33b1dd2b54/docs/status.md#cargo-workspace-translation) | 12,867 / 29,796 (43.18%) | 16,929 | 348 / 348 |
 
-## Further reading
+Native tests cover a subset of the generated code. Before switching, compare both versions on inputs your app uses, including empty inputs and values near a limit. [How verification works](skills/blood-anything/references/verification.md)
 
-- [Command reference](skills/blood-anything/references/cli.md) and [step-by-step workflow](skills/blood-anything/references/workflow.md)
-- [How verification works](skills/blood-anything/references/verification.md) and [what the tests cover](docs/status.md)
-- [Blood skill instructions](skills/blood-anything/SKILL.md)
+## Use a coding agent
+
+The [Blood Anything skill](skills/blood-anything/SKILL.md) guides your agent through writing, testing and building Blood apps.
 
 <details>
-<summary>Development and contributing</summary>
+<summary>Install the skill in your project</summary>
 
-```sh
-python3 -m unittest discover -s tests -v
-```
+From the root of this repository, set `project` to your app’s folder. These commands copy the skill into `.agents/skills` and skip existing installations.
 
-[Contributing](CONTRIBUTING.md) · [Design](docs/design.md) · [Test status](docs/status.md)
+~~~sh
+project=/absolute/path/to/your/project
+mkdir -p "$project/.agents/skills"
+test ! -e "$project/.agents/skills/blood-anything" &&
+  cp -R skills/blood-anything "$project/.agents/skills/"
+~~~
+
+If your agent uses a different skills directory, copy the [skill folder](skills/blood-anything/) there. Start a new session in your app’s folder. [Optional MCP setup](skills/blood-anything/references/mcp.md)
 
 </details>
+
+**Build a new app** with the Blood compiler and an empty project folder. Try this prompt.
+
+> Use $blood-anything to build a command-line to-do app in Blood. Let me add, list and complete tasks. Save them locally. Test that completed tasks stay completed after a restart. Show me how to run it.
+
+**Migrate an existing app** one function at a time.
+
+> Use $blood-anything to find one Rust function that always returns the same result for the same input. Translate it to Blood, compare both versions and show me any differences or untested cases.
+
+## More guides
+
+- [Plan a migration](skills/blood-anything/references/whole-app.md) or [call Blood from Rust, Python, C, Go or Node.js](skills/blood-anything/references/ffi.md).
+- [Start a new app](skills/blood-anything/references/new-app.md), [learn common Blood patterns](skills/blood-anything/references/idioms.md) or [import a simple JSX interface](skills/blood-anything/references/app.md).
+- [Compare two local HTTP services](skills/blood-anything/references/automation.md#compare-two-running-local-services) or [benchmark Rust and Blood](benchmarks/README.md#batch-comparison).
+
+[Command reference](skills/blood-anything/references/cli.md) · [Test results](docs/status.md) · [Latest release](https://github.com/cmdr-chara/blood-anything/releases/latest) · [Contributing](CONTRIBUTING.md)
 
 ---
 
 Blood Anything is an independent project unaffiliated with Anomaly.
-
-The banner uses [Blood’s](https://blood-lang.org/) drop mark, Anton and DM Mono. [Static banner](docs/assets/heart.png) · [Static demo](docs/assets/translate.png)
