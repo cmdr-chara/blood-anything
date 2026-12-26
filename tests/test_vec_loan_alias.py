@@ -313,6 +313,73 @@ test "field projection preserves writes on failure and subsequent reuse" {
 """)
         subprocess.run(["blood", "test"], cwd=self.port, check=True)
 
+    def test_last_mut_return_from_vector_field(self):
+        self.source.write_text("""
+pub struct Node { value: u32 }
+pub struct Store { items: Vec<Node> }
+impl Store {
+    fn append(&mut self, value: u32) -> &mut Node {
+        self.items.push(Node { value });
+        self.items.last_mut().unwrap()
+    }
+}
+fn bump(n: &mut Node, fail: bool) -> Result<(), u32> {
+    n.value += 1;
+    if fail { return Err(7); }
+    Ok(())
+}
+pub fn edit<T>(s: &mut Store, value: u32, fail: bool, _tag: T) -> Result<(), u32> {
+    let n = s.append(value);
+    bump(n, fail)?;
+    return { n.value += 2; Ok(()) };
+}
+pub fn probe(x: u32) -> u32 {
+    let mut s = Store { items: Vec::new() };
+    s.append(9);
+    let code = match edit(&mut s, x % 20, x & 1 == 0, true) {
+        Ok(()) => 0, Err(e) => e,
+    };
+    s.items[0].value * 1000 + s.items[1].value * 10 + code
+}
+pub fn computed(v: &mut Vec<Store>, i: usize) -> &mut Node {
+    v[i].items.last_mut().unwrap()
+}
+pub mod shadow {
+    use super::*;
+    trait Other { fn last_mut(&mut self) -> Option<&mut Node>; }
+    impl Other for Vec<Node> {
+        fn last_mut(&mut self) -> Option<&mut Node> { self.first_mut() }
+    }
+    pub fn wrong(s: &mut Store) -> &mut Node { s.items.last_mut().unwrap() }
+}
+""")
+        subprocess.run([*CLI, self.source, self.port, "--verify", "--edges"], check=True)
+        report = json.loads((self.port / "translation.json").read_text())
+        self.assertEqual(report["verified_samples"], 32)
+        todos = {f["name"]: f["todo"] for f in report["functions"]}
+        for name in ("computed", "wrong"):
+            self.assertEqual(todos[name], "mutable loan projection")
+        (self.port / "direct_test.blood").write_text("""namespace baport
+
+test "last element remains mutable after append" {
+    let s = Store { items: [] }
+    let view = Store_append(mut s, 1)
+    view[0].value += 5
+    let bad = try edit<bool>(mut s, 10, true, false)
+    assert bad.is_err()
+    let good = try edit<u32>(mut s, 20, false, 0u32)
+    assert good.is_ok()
+    assert s.items.len() == 3
+    assert s.items[0].value == 6
+    assert s.items[1].value == 11
+    assert s.items[2].value == 23
+}
+""")
+        subprocess.run(
+            ["blood", "test", "--engine", "native", "--db", self.source.parent / "db"],
+            cwd=self.port, check=True,
+        )
+
     def test_rust_rejects_overlapping_owner_access(self):
         for access, code in (
             ("let other = v.obj_mut(1); other.value += 2;", "E0499"),

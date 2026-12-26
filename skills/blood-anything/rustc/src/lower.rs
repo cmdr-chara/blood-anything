@@ -7410,6 +7410,24 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         ])))
     }
 
+    fn indexed_loan_owner(&mut self, base: &'tcx Expr<'tcx>, root: hir::HirId) -> Code {
+        if !matches!(self.check.expr_ty(base).peel_refs().kind(), ty::Adt(def, args)
+            if self.tcx.is_diagnostic_item(sym::Vec, def.did())
+                && self.program.types.global_allocator(args))
+            || self.place_root(base) != Some(root)
+        {
+            return Err("mutable loan projection".into());
+        }
+        let mut setup = Vec::new();
+        let owner = self
+            .exclusive_place(base, &mut setup)?
+            .ok_or("mutable vector owner")?;
+        if !setup.is_empty() {
+            return Err("computed mutable vector owner".into());
+        }
+        Ok(owner)
+    }
+
     fn indexed_loan_return(&mut self, expr: &'tcx Expr<'tcx>, root: hir::HirId) -> Code {
         match expr.kind {
             E::Match(_, arms, MatchSource::Normal) => {
@@ -7440,27 +7458,37 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             }
             E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Mut, place)
                 if let E::Index(base, index, _) = place.kind
-                    && let ty::Adt(def, args) = self.check.expr_ty(base).peel_refs().kind()
-                    && self.tcx.is_diagnostic_item(sym::Vec, def.did())
-                    && self.program.types.global_allocator(args)
-                    && self.place_root(base) == Some(root)
-                    && matches!(
-                        self.check.expr_ty(index).kind(),
-                        ty::Uint(ty::UintTy::Usize)
-                    ) =>
+                    && self.check.expr_ty(index).is_usize() =>
             {
-                let mut setup = Vec::new();
-                let owner = self
-                    .exclusive_place(base, &mut setup)?
-                    .ok_or("mutable vector owner")?;
-                if !setup.is_empty() {
-                    return Err("computed mutable vector owner".into());
-                }
+                let owner = self.indexed_loan_owner(base, root)?;
                 let at = self.unique_local(format!("baIndex{}", place.hir_id.local_id.as_u32()));
                 let value = self.slice_bound(index)?;
                 Ok(block(&[
                     format!("let {at}: u64 = {value}"),
                     format!("{owner}[{at}..{at} + 1]"),
+                ]))
+            }
+            E::MethodCall(_, lookup, [], _)
+                if self
+                    .check
+                    .type_dependent_def_id(expr.hir_id)
+                    .is_some_and(|id| self.is_option_unwrap(id))
+                    && let E::MethodCall(_, base, [], _) = lookup.kind
+                    && self
+                        .check
+                        .type_dependent_def_id(lookup.hir_id)
+                        .is_some_and(|id| self.inherent_slice_method(id, &["last_mut"]))
+                    && self.local_field_place(base)
+                    && self.check.expr_ty(expr) == self.check.expr_ty_adjusted(expr) =>
+            {
+                let owner = self.indexed_loan_owner(base, root)?;
+                // Capture the length after preceding mutations. Empty unwrap
+                // traps before subtraction, and the range stays a live view.
+                let end = self.unique_local(format!("baEnd{}", lookup.hir_id.local_id.as_u32()));
+                Ok(block(&[
+                    format!("let {end}: u64 = {owner}.len()"),
+                    format!("assert {end} > 0"),
+                    format!("{owner}[{end} - 1..{end}]"),
                 ]))
             }
             E::MethodCall(segment, source, [fallback], _)
