@@ -465,6 +465,12 @@ test "first and empty tail" {
         subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
 
     def test_split_first_rejects_escaping_and_observable_borrows(self):
+        self.check_rejected_split("split_first")
+
+    def test_split_last_rejects_escaping_and_observable_borrows(self):
+        self.check_rejected_split("split_last")
+
+    def check_rejected_split(self, method):
         source = self.root / "parts_reject.rs"
         source.write_text("""
 use std::cell::Cell;
@@ -483,9 +489,70 @@ fn identity(a: &[u8]) -> bool {
     match a.split_first() { Some((v, _)) => std::ptr::eq(v, &a[0]), None => false }
 }
 pub fn baseline(n: u32) -> u32 { n }
-""")
+""".replace("split_first", method))
         _, items = self.translate(source, self.root / "port")
         for name in ["escape", "cursor"]:
-            self.assertEqual(items[name]["todo"], "escaping split_first view")
+            self.assertEqual(items[name]["todo"], f"escaping {method} view")
         for name in ["cells", "drops", "mutate", "identity"]:
             self.assertIsNotNone(items[name]["todo"], name)
+
+    def test_split_last_order_bounds_and_error(self):
+        source = self.root / "last.rs"
+        source.write_text("""
+fn end<T: Copy>(a: &[T], default: T) -> T {
+    match a.split_last() { Some((v, _)) => *v, None => default }
+}
+fn read(a: &[u32], effects: &mut u32) -> Result<u32, u32> {
+    let (&last, prefix) = ({ *effects += 1; a }).split_last().ok_or_else(|| {
+        *effects = *effects * 10 + 2;
+        901u32
+    })?;
+    Ok(last + 100 * prefix.len() as u32 + end(prefix, 83))
+}
+pub fn checked(n: u32) -> u32 {
+    let a = [1u32, 4, 70001];
+    let mut trace = 0u32;
+    let val = match read(&a[..(n & 3) as usize], &mut trace) { Ok(v) => v, Err(e) => e };
+    trace * 100000 + val + a[1]
+}
+pub fn back(n: u32) -> u32 {
+    let a = [1u32, 4, 70001];
+    let mut effects = 0u32;
+    let s = &a[(n & 3) as usize..];
+    let result = ({effects += 1; s}).split_last().ok_or({ effects *= 3; 99u32 });
+    let value = match result {
+        Ok((v, prefix)) => *v + end(prefix, 75),
+        Err(error) => error,
+    };
+    effects * 100000 + value
+}
+pub fn reuse(n: u32) -> u32 {
+    let mut v = Vec::new();
+    v.push(501u32);
+    v.push(n & 31);
+    let score = match v.split_last() { Some((x, rest)) => *x + rest[0], None => 0 };
+    v[0] += 1;
+    score + v[0]
+}
+""")
+        port = self.root / "port"
+        report, _ = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual(report["blocked"], 0)
+        self.assertCountEqual(report["verified_symbols"], ["checked", "back", "reuse"])
+        self.assertEqual(report["verified_samples"], 96)
+        for file in ["port.blood", "module.blood"]:
+            self.assertNotIn("assert false", (port / file).read_text())
+        with (port / "module.blood").open("a") as out:
+            out.write("""
+test "last and empty prefix" {
+    let a: [u16; 2] = [713u16, 911u16]
+    assert end(a, 51u16) == 911
+    assert end(a[0..1], 51u16) == 713
+    assert end(a[0..0], 51u16) == 51
+    assert checked(0) == 1200905
+    assert checked(1) == 100088
+    assert checked(3) == 170209
+    assert back(3) == 300099
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
