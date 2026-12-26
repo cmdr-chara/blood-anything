@@ -4494,28 +4494,54 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
 
     // Option compares two Some payloads with eq, even for Option::ne.
     // Keep a handwritten implementation as a real call in that match arm.
-    fn option_equality_key(&self, operator: hir::HirId, ty: Ty<'tcx>) -> Option<Key<'tcx>> {
+    fn option_payload_equality(
+        &mut self,
+        operator: hir::HirId,
+        ty: Ty<'tcx>,
+        operands: &[&'tcx Expr<'tcx>],
+        left: &str,
+        right: &str,
+    ) -> Option<Code> {
         let ty::Adt(def, args) = *ty.kind() else {
             return None;
         };
         if !self.tcx.is_lang_item(def.did(), crate::LangItem::Option) {
             return None;
         }
-        let inner = args.type_at(0);
+        let method = self.eq_method(self.check.type_dependent_def_id(operator)?)?;
+        if let Some(param) = crate::program::option_ref_copy_param(self.tcx, self.id, ty) {
+            let owner = self.bound_trait(method, param)?;
+            self.operations.push(Operation {
+                owner,
+                method,
+                name: "eq".into(),
+                declaration: "fn eq(arg0: Self, arg1: Self) -> bool".into(),
+                result: "bool".into(),
+                arg_count: 2,
+                fallible: false,
+                error_value: false,
+                constant: false,
+                projection: None,
+                concrete_witness: false,
+            });
+            let name = crate::types::trait_name(self.tcx, owner);
+            return Some(Ok(format!("{name}.eq({left}, {right})")));
+        }
+        let payload = args.type_at(0);
+        let inner = payload.peel_refs();
         if !inner.is_adt()
             || inner.is_structural_eq_shallow(self.tcx)
             || !self.program.types.is_copy(inner)
         {
             return None;
         }
-        let method = self.eq_method(self.check.type_dependent_def_id(operator)?)?;
-        let (key, _) = self.local_equality(method, inner, inner, false)?;
+        let (key, _) = self.local_equality(method, payload, payload, false)?;
         if let Some(function) = self.program.functions.get(&key)
             && (!function.effects.mutable.is_empty() || !function.owned.is_empty())
         {
             return None;
         }
-        Some(key)
+        Some(self.invoke_instantiated(key, operands, None, None, Some(&[left, right])))
     }
 
     // Blood compares these representations by value. Check every leaf so that
@@ -7827,17 +7853,18 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                     let a = self.unique_local(format!("baEqL{n}"));
                     let b = self.unique_local(format!("baEqR{n}"));
                     let mut comparison_code = self.structural_comparison(&a, comparison, &b);
-                    if comparison_code.is_err()
-                        && let Some(key) = self.option_equality_key(e.hir_id, comparison)
-                    {
+                    if comparison_code.is_err() && optional {
                         let l = self.unique_local(format!("baSomeL{n}"));
                         let r = self.unique_local(format!("baSomeR{n}"));
-                        let call =
-                            self.invoke_instantiated(key, &[x, y], None, None, Some(&[&l, &r]))?;
-                        let test = format!(
-                            "(match ({a}, {b}) {{ (.None, .None) => true, (.Some({l}), .Some({r})) => {call}, _ => false }})"
-                        );
-                        comparison_code = Ok((self.ty(comparison)?, test));
+                        if let Some(call) =
+                            self.option_payload_equality(e.hir_id, comparison, &[x, y], &l, &r)
+                        {
+                            let call = call?;
+                            let test = format!(
+                                "(match ({a}, {b}) {{ (.None, .None) => true, (.Some({l}), .Some({r})) => {call}, _ => false }})"
+                            );
+                            comparison_code = Ok((self.ty(comparison)?, test));
+                        }
                     }
                     if let Ok((tycode, joined)) = comparison_code {
                         let result = if op.node.as_str() == "==" {

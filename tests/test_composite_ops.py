@@ -197,6 +197,41 @@ pub fn probe(x: u32) -> u32 {
 }
 """
 
+OPTION_REF_MAP = """
+use std::collections::HashMap;
+
+#[derive(Clone, Copy, Eq)]
+pub struct Handle(pub u32);
+impl PartialEq for Handle {
+    fn eq(&self, other: &Self) -> bool { self.0 % 10 == other.0 % 10 }
+    // Option::ne must use the payload's eq even when ne is overridden.
+    fn ne(&self, other: &Self) -> bool { self.0 != other.0 }
+}
+impl PartialEq<u32> for Handle {
+    fn eq(&self, other: &u32) -> bool { self.0 == *other }
+}
+
+pub struct Registry<H> { by_id: HashMap<i32, H> }
+impl<H: Copy + Eq> Registry<H> {
+    pub fn new() -> Self { Registry { by_id: HashMap::new() } }
+    pub fn register(&mut self, value: H, id: i32) { self.by_id.insert(id, value); }
+    pub fn unregister(&mut self, value: H, id: i32) -> bool {
+        if self.by_id.get(&id) != Some(&value) { return false; }
+        self.by_id.remove(&id);
+        true
+    }
+    pub fn live(&self, id: i32) -> bool { self.by_id.contains_key(&id) }
+}
+pub fn release<H: Copy + Eq>(registry: &mut Registry<H>, value: H) -> bool {
+    registry.unregister(value, 4)
+}
+pub fn probe(x: u32) -> u32 {
+    let mut registry = Registry::new();
+    registry.register(Handle(12), 4);
+    release(&mut registry, Handle(x)) as u32 + 2 * registry.live(4) as u32
+}
+"""
+
 NEGATIVE = """
 #[derive(Clone, Copy)]
 pub struct Key(pub i32);
@@ -205,6 +240,13 @@ impl PartialEq for Key {
 }
 pub fn nested(a: Vec<(i32, Key)>, b: Vec<(i32, Key)>) -> bool { a == b }
 pub fn unknown<T: PartialEq>(a: Option<T>, b: Option<T>) -> bool { a == b }
+pub fn borrowed<T: Eq>(a: Option<&T>, b: Option<&T>) -> bool { a == b }
+#[derive(Clone, Copy, Eq)]
+pub struct Host(pub u32);
+impl PartialEq for Host {
+    fn eq(&self, b: &Self) -> bool { self.0 ^ std::process::id() == b.0 }
+}
+pub fn unavailable(a: Option<&Host>, b: Option<&Host>) -> bool { a != b }
 #[derive(Clone, Copy, PartialEq)]
 pub struct Keys { pub data: [[Key; 2]; 2] }
 pub fn custom_array(a: Keys, b: Keys) -> bool { a == b }
@@ -365,11 +407,37 @@ test "Option dispatches eq in the Some arm" {
 }
 """)
 
+    def test_optional_reference_witness(self):
+        self.verify(OPTION_REF_MAP, ["probe"], """
+test "direct generic map dispatches payload equality" {
+    let m = Registry_H__new<Handle>()
+    let a = Handle { field0: 12u32 }
+    let b = Handle { field0: 2u32 }
+    let c = Handle { field0: 1u32 }
+    assert !Registry_H__unregister<Handle>(mut m, b, 4)
+    Registry_H__register<Handle>(mut m, a, 4)
+    assert !Registry_H__unregister<Handle>(mut m, c, 4)
+    assert Registry_H__live<Handle>(m, 4)
+    assert Registry_H__unregister<Handle>(mut m, b, 4)
+    assert !Registry_H__live<Handle>(m, 4)
+    assert !release<Handle>(mut m, a)
+    Registry_H__register<Handle>(mut m, a, 4)
+    assert release<Handle>(mut m, b)
+    let p = Registry_H__new<u32>()
+    Registry_H__register<u32>(mut p, 12u32, 4)
+    assert !release<u32>(mut p, 2u32)
+    assert release<u32>(mut p, 12u32)
+    assert probe(2) == 1
+    assert probe(3) == 2
+}
+""")
+
     def test_unsupported_operators(self):
         report = self.translate(NEGATIVE)
         todos = {item["name"]: item["todo"] for item in report["functions"]}
         self.assertIn("<Keys as std::cmp::PartialEq>::eq", todos["custom_array"])
         self.assertTrue(todos["unsupported"])
-        for name in ("nested", "unknown", "custom_option", "custom_filter"):
+        self.assertIn("blocked by Host_eq", todos["unavailable"])
+        for name in ("nested", "unknown", "borrowed", "custom_option", "custom_filter"):
             with self.subTest(name=name):
                 self.assertIn("overloaded binary operation", todos[name])
