@@ -309,3 +309,94 @@ pub fn baseline(n: u32) -> u32 { n }
         for name in ["custom", "other", "effect", "nested"]:
             self.assertEqual(items[name]["todo"], "borrowed Option callback", name)
         self.assertIsNotNone(items["escaped"]["todo"])
+
+    def test_optional_ranges(self):
+        source = self.root / "ranges.rs"
+        source.write_text("""
+use std::io;
+fn part(b: &[u8], first: usize, end: usize) -> io::Result<u32> {
+    let bytes = b.get(first..end).ok_or_else(|| io::Error::other("bad"))?;
+    Ok(bytes.len() as u32)
+}
+pub fn read(n: u32) -> u32 {
+    let a = [1u8, 3, 5];
+    match part(&a, (n & 3) as usize, (n & 7) as usize) { Ok(x) => x, Err(_) => 20 }
+}
+fn tail<T: Copy>(a: &[T], start: usize) -> usize {
+    a.get(start..).unwrap_or(&[]).len()
+}
+pub fn rest(n: u32) -> u32 {
+    let a = [1u8, 3, 5];
+    tail(&a, (n & 7) as usize) as u32
+}
+pub fn prefix(n: u32) -> u32 {
+    let a = [1u8, 3, 5];
+    a.get(..(n & 7) as usize).map_or(12, |b| b.len() as u32)
+}
+pub fn effects(n: u32) -> u32 {
+    let a = [1u8, 3, 5];
+    let mut count = 0u32;
+    let range = a.get({count += 1; (n & 3) as usize}..{count *= 3; ((n >> 2) & 7) as usize});
+    count * 100 + range.map_or(12, |b| b.len() as u32)
+}
+pub fn reuse(n: u32) -> u32 {
+    let mut bytes = Vec::new();
+    bytes.push(100u32);
+    bytes.push(200u32);
+    bytes.push(300u32);
+    let mut log = 1u32;
+    let r = bytes.get((n & 7) as usize..3).ok_or_else(|| {
+        log *= 3;
+        io::Error::other("empty")
+    });
+    let value = match r {
+        Ok(s) => if s.is_empty() { 23 } else { s[0] },
+        Err(_) => 17
+    };
+    bytes[1] += 3;
+    log * 1000 + value + bytes[1]
+}
+""")
+        port = self.root / "port"
+        report, items = self.translate(source, port, "--verify", "--edges")
+        self.assertEqual({name: f["todo"] for name, f in items.items() if f["todo"]}, {})
+        symbols = ["read", "rest", "prefix", "effects", "reuse"]
+        self.assertCountEqual(report["verified_symbols"], symbols)
+        self.assertEqual(report["verified_samples"], 32 * len(symbols))
+        module = port / "module.blood"
+        self.assertNotIn("assert false", module.read_text())
+        with module.open("a") as out:
+            out.write("""
+test "generic slice fallback" {
+    let a: [u16; 3] = [1u16, 2u16, 3u16]
+    assert tail(a, 1) == 2
+    assert tail(a, 3) == 0
+    assert tail(a, 18446744073709551615u64) == 0
+    assert effects(2u32) == 312
+    assert effects(10u32) == 300
+    assert reuse(4u32) == 3220
+}
+""")
+        subprocess.run(["blood", "test", "--engine", "vm"], cwd=port, check=True)
+
+    def test_reject_unsupported_ranges(self):
+        source = self.root / "invalid_ranges.rs"
+        source.write_text("""
+use std::cell::Cell;
+fn cells(a: &[Cell<u32>]) -> bool { a.get(0..1).is_some() }
+fn inclusive(a: &[u32]) -> bool { a.get(0..=usize::MAX).is_some() }
+fn escape(a: &[u32]) -> &[u32] { a.get(3..).unwrap_or(&[]) }
+fn mutate(a: &mut [u32]) -> bool { a.get_mut(1..).is_some() }
+fn stored(a: &[u32], r: std::ops::Range<usize>) -> bool { a.get(r).is_some() }
+struct Container(Vec<u32>);
+impl std::ops::Deref for Container {
+    type Target = [u32];
+    fn deref(&self) -> &[u32] { &self.0 }
+}
+fn custom(a: &Container) -> bool { a.get(1..).is_some() }
+pub fn baseline(n: u32) -> u32 { n }
+""")
+        report, items = self.translate(source, self.root / "port")
+        self.assertEqual(report["blocked"], 6)
+        for name in ["cells", "inclusive", "escape", "mutate", "stored", "custom"]:
+            self.assertIsNotNone(items[name]["todo"], name)

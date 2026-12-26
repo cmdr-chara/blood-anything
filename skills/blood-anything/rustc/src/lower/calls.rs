@@ -3693,6 +3693,22 @@ impl<'tcx> Lower<'_, 'tcx> {
                     some(index_name.clone())
                 )
             }
+            ("get", [index]) if self.partial_range(index) => {
+                let (lo, hi) = self
+                    .subslice_bounds(index, &mut lines)?
+                    .ok_or("slice access shape")?;
+                let len = format!("{source_name}.len()");
+                let valid = match (&lo, &hi) {
+                    (Some(start), Some(end)) => format!("{start} <= {end} && {end} <= {len}"),
+                    (Some(bound), None) | (None, Some(bound)) => format!("{bound} <= {len}"),
+                    _ => return Err("slice access shape".into()),
+                };
+                let start = lo.unwrap_or_else(|| "0u64".into());
+                let end = hi.unwrap_or(len);
+                format!(
+                    "if {valid} {{ {option}.Some({source_name}[{start}..{end}]) }} else {{ {option}.None }}"
+                )
+            }
             ("first", []) => format!(
                 "if {source_name}.len() > 0 {{ {} }} else {{ {option}.None }}",
                 some("0".into())
@@ -7104,6 +7120,17 @@ impl<'tcx> Lower<'_, 'tcx> {
             return self.result_method(e, receiver, name, args);
         }
         let option = adt.is_some_and(|id| tcx.is_lang_item(id, LangItem::Option));
+        // Blood infers [] as a zero-length array at an unwrap_or call.
+        // Use the typed slice default and its existing escape checks.
+        if name == "unwrap_or"
+            && self.is_option_method(id)
+            && crate::types::shared_slice(self.check.expr_ty(e))
+            && let [fallback] = args
+            && let E::AddrOf(hir::BorrowKind::Ref, hir::Mutability::Not, array) = fallback.kind
+            && matches!(array.kind, E::Array([]))
+        {
+            return self.option_default(e, receiver, self.check.expr_ty(e));
+        }
         // strip_suffix returns owned text in Blood, so unwrap_or also
         // needs an owned fallback even when Rust reuses the original &str.
         if name == "unwrap_or"

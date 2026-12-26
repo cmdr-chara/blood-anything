@@ -951,74 +951,62 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Ok(None);
         }
-        let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
+        if !matches!(index.kind, E::Struct(_, _, hir::StructTailExpr::None)) {
             return Ok(None);
-        };
+        }
         let Some(base_place) = self.exclusive_place(base, lines)? else {
             return Ok(None);
         };
-        let n = index.hir_id.local_id.as_u32();
-        let start = self.unique_local(format!("baDsStart{n}"));
-        let end = self.unique_local(format!("baDsEnd{n}"));
-        let mut have_start = false;
-        let mut have_end = false;
-        // Rust evaluates the bound expressions in the order they are written.
-        // Only the canonical order is accepted; a reversed construction stays
-        // a TODO rather than reordering effects.
-        let ordered = fields
-            .iter()
-            .map(|f| f.ident.name.as_str())
-            .collect::<Vec<_>>();
-        let canonical: &[&str] = match ordered.as_slice() {
-            ["start", "end"] => &["start", "end"],
-            ["start"] => &["start"],
-            ["end"] => &["end"],
-            _ => return Ok(None),
-        };
-        if ordered != canonical {
+        let Some((start, end)) = self.subslice_bounds(index, lines)? else {
             return Ok(None);
+        };
+        let end = end.unwrap_or_else(|| format!("{base_place}.len()"));
+        if let Some(start) = &start {
+            lines.push(format!("assert {start} <= {end}"));
         }
-        // Inclusive ends need end < len rather than end <= len and an
-        // overflow-free increment; keep the rare shape a TODO.
-        use crate::LangItem::{Range, RangeFrom, RangeTo};
-        let Some(range_def) = self.check.expr_ty(index).ty_adt_def() else {
+        lines.push(format!("assert {end} <= {base_place}.len()"));
+        let start = start.unwrap_or_else(|| "0u64".into());
+        Ok(Some((base_place, start, end)))
+    }
+
+    // Rust indexing panics for invalid ranges, while slice.get returns None.
+    // Evaluate the bounds in source order before the caller checks them.
+    fn subslice_bounds(
+        &mut self,
+        index: &'tcx Expr<'tcx>,
+        lines: &mut Vec<String>,
+    ) -> Result<Option<(Option<String>, Option<String>)>, String> {
+        let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
             return Ok(None);
         };
-        if ![Range, RangeFrom, RangeTo]
-            .iter()
-            .any(|&item| self.tcx.is_lang_item(range_def.did(), item))
+        let Some(def) = self.check.expr_ty(index).ty_adt_def() else {
+            return Ok(None);
+        };
+        use crate::LangItem::{Range, RangeFrom, RangeTo};
+        // Keep reversed struct literal fields out of the destination path.
+        if let [first, _] = fields
+            && first.ident.name.as_str() != "start"
         {
             return Ok(None);
         }
+        if ![Range, RangeFrom, RangeTo]
+            .iter()
+            .any(|&item| self.tcx.is_lang_item(def.did(), item))
+        {
+            return Ok(None);
+        }
+        let n = index.hir_id.local_id.as_u32();
+        let mut start = None;
+        let mut end = None;
         for field in fields {
-            let value = self.expr(field.expr)?;
-            match field.ident.name.as_str() {
-                "start" => {
-                    lines.push(format!("let {start}: u64 = {value}"));
-                    have_start = true;
-                }
-                "end" => {
-                    lines.push(format!("let {end}: u64 = {value}"));
-                    have_end = true;
-                }
+            let bound = match field.ident.name.as_str() {
+                "start" => start.insert(self.unique_local(format!("baDsStart{n}"))),
+                "end" => end.insert(self.unique_local(format!("baDsEnd{n}"))),
                 _ => return Ok(None),
-            }
+            };
+            lines.push(format!("let {bound}: u64 = {}", self.expr(field.expr)?));
         }
-        let start_expr = if have_start {
-            start.clone()
-        } else {
-            "0u64".into()
-        };
-        let end_expr = if have_end {
-            end.clone()
-        } else {
-            format!("{base_place}.len()")
-        };
-        if have_start {
-            lines.push(format!("assert {start} <= {end_expr}"));
-        }
-        lines.push(format!("assert {end_expr} <= {base_place}.len()"));
-        Ok(Some((base_place, start_expr, end_expr)))
+        Ok(Some((start, end)))
     }
 
     // Destructuring `as_chunks_mut::<N>()` makes two disjoint symbolic
