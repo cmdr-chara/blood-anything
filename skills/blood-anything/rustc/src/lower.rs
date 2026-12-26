@@ -287,6 +287,7 @@ pub struct Lower<'a, 'tcx> {
     writebacks: Vec<ActiveWriteback>,
     payload_stores: HashMap<hir::HirId, String>,
     loan_receivers: HashMap<hir::HirId, String>,
+    chain_receivers: HashSet<hir::HirId>,
     temporary_loan_roots: HashMap<hir::HirId, String>,
     indexed_loan_arms: HashSet<hir::HirId>,
     wrapper_aliases: HashMap<hir::HirId, String>,
@@ -597,6 +598,7 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             writebacks: Vec::new(),
             payload_stores: HashMap::new(),
             loan_receivers: HashMap::new(),
+            chain_receivers: HashSet::new(),
             temporary_loan_roots: HashMap::new(),
             indexed_loan_arms: HashSet::new(),
             wrapper_aliases: HashMap::new(),
@@ -4666,9 +4668,12 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
             let writeback = format!("{base}.{field} = .Some({name}[0].clone())");
             (name, value, writeback)
         } else {
-            let Some((name, value, writeback, _)) = self.mutable_loan_receiver(init, &[])? else {
+            let Some((name, value, writeback, _, setup)) = self.mutable_loan_receiver(init, &[])? else {
                 return Ok(false);
             };
+            if !setup.is_empty() {
+                return Ok(false);
+            }
             (name, value, writeback)
         };
         lines.push(format!("let {name} = {value}"));
@@ -6546,10 +6551,13 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
         {
             return Ok(None);
         }
-        let Some((name, extraction, writeback, direct)) = self.mutable_loan_receiver(base, &[])?
+        let Some((name, extraction, writeback, direct, setup)) = self.mutable_loan_receiver(base, &[])?
         else {
             return Ok(None);
         };
+        if !setup.is_empty() {
+            return Ok(None);
+        }
         let rhs = self.unique_local(format!("baAssigned{}", place.hir_id.local_id.as_u32()));
         let input = match op {
             "<<=" | ">>=" => self.shift_count(ty, value)?,
