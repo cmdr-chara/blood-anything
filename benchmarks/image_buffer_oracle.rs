@@ -13,6 +13,99 @@ impl std::ops::Deref for ProbeContainer {
     }
 }
 
+#[derive(Clone, Copy)]
+struct ProbePixel([u8; 1]);
+
+impl Pixel for ProbePixel {
+    type Subpixel = u8;
+    const CHANNEL_COUNT: u8 = 1;
+    const COLOR_MODEL: &'static str = "Y";
+
+    fn channels(&self) -> &[u8] {
+        &self.0
+    }
+
+    fn channels_mut(&mut self) -> &mut [u8] {
+        &mut self.0
+    }
+
+    fn from_slice(slice: &[u8]) -> &Self {
+        assert_eq!(slice.len(), 1);
+        unsafe { &*(slice.as_ptr() as *const Self) }
+    }
+
+    fn from_slice_mut(slice: &mut [u8]) -> &mut Self {
+        assert_eq!(slice.len(), 1);
+        unsafe { &mut *(slice.as_mut_ptr() as *mut Self) }
+    }
+
+    fn pixels_from_channels(slice: &[u8]) -> &[Self] {
+        unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const Self, slice.len()) }
+    }
+
+    fn pixels_from_channels_mut(slice: &mut [u8]) -> &mut [Self] {
+        unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr() as *mut Self, slice.len()) }
+    }
+
+    fn pixels_as_channels(slice: &[Self]) -> &[u8] {
+        unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, slice.len()) }
+    }
+
+    fn pixels_as_channels_mut(slice: &mut [Self]) -> &mut [u8] {
+        unsafe { std::slice::from_raw_parts_mut(slice.as_mut_ptr() as *mut u8, slice.len()) }
+    }
+
+    fn broadcast(value: u8) -> Self {
+        Self([value])
+    }
+
+    fn to_rgb(&self) -> Rgb<u8> {
+        Rgb([self.0[0], self.0[0], self.0[0]])
+    }
+
+    fn to_rgba(&self) -> Rgba<u8> {
+        Rgba([self.0[0], self.0[0], self.0[0], u8::MAX])
+    }
+
+    fn to_luma(&self) -> Luma<u8> {
+        Luma(self.0)
+    }
+
+    fn to_luma_alpha(&self) -> LumaA<u8> {
+        LumaA([self.0[0], u8::MAX])
+    }
+
+    fn apply<F>(&mut self, mut f: F)
+    where
+        F: FnMut(u8) -> u8,
+    {
+        self.0[0] = f(self.0[0]);
+    }
+
+    fn apply_with_alpha<F, G>(&mut self, mut f: F, _g: G)
+    where
+        F: FnMut(u8) -> u8,
+        G: FnMut(u8) -> u8,
+    {
+        self.0[0] = f(self.0[0]);
+    }
+
+    fn apply2<F>(&mut self, other: &Self, mut f: F)
+    where
+        F: FnMut(u8, u8) -> u8,
+    {
+        self.0[0] = f(self.0[0], other.0[0]);
+    }
+
+    fn invert(&mut self) {
+        self.0[0] = u8::MAX - self.0[0];
+    }
+
+    fn blend(&mut self, other: &Self) {
+        self.0[0] = other.0[0];
+    }
+}
+
 fn assert_srgb<P, C>(image: &ImageBuffer<P, C>)
 where
     P: Pixel,
@@ -124,6 +217,35 @@ fn main() {
     assert_eq!(frame.delay().as_millis(), 0);
     assert_eq!(frame.buffer().dimensions(), (2, 1));
     assert!(frame.buffer().as_raw().iter().all(|v| *v == 0));
+
+    let channels = (1u8..=24).collect::<Vec<_>>();
+    let pixels = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(3, 2, channels).unwrap();
+    assert_eq!(pixels.get_pixel(0, 0).0, [1, 2, 3, 4]);
+    assert_eq!(pixels.get_pixel(1, 0).0, [5, 6, 7, 8]);
+    assert_eq!(pixels.get_pixel(2, 1).0, [21, 22, 23, 24]);
+    assert_eq!(pixels.subpixels().len(), 24);
+    assert_eq!(pixels.subpixels()[20], 21);
+
+    let padded = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(
+        2,
+        1,
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 99],
+    )
+    .unwrap();
+    assert_eq!(padded.as_raw().len(), 9);
+    assert_eq!(padded.subpixels().len(), 8);
+    assert_eq!(padded.subpixels()[7], 8);
+
+    let probe = ImageBuffer::<ProbePixel, Vec<u8>>::from_raw(2, 1, vec![9, 8]).unwrap();
+    assert_eq!(probe.get_pixel(0, 0).0, [9]);
+    assert_eq!(probe.get_pixel(1, 0).0, [8]);
+    assert_eq!(probe.subpixels(), &[9, 8]);
+
+    assert!(std::panic::catch_unwind(|| {
+        let image = ImageBuffer::<Rgba<u8>, Vec<u8>>::from_raw(1, 1, vec![1, 2, 3, 4]).unwrap();
+        let _ = image.get_pixel(1, 0);
+    })
+    .is_err());
 
     assert!(std::panic::catch_unwind(|| {
         let _ = ImageBuffer::<Rgba<u8>, Vec<u8>>::new(u32::MAX, u32::MAX);

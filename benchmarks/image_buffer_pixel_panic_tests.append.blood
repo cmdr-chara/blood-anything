@@ -1,0 +1,8 @@
+test "image buffer get pixel x bounds panic" {
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u8__std__vec__Vec_u8_(1, 1, [1u8, 2u8, 3u8, 4u8]) {
+        .Some(img) => {
+            let _ = images__buffer__ImageBuffer_P__Container__get_pixel__color__Rgba_u8__std__vec__Vec_u8_(img, 1, 0)
+        },
+        .None => assert false,
+    }
+}

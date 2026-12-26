@@ -1,0 +1,77 @@
+
+@derive(Copy)
+pub struct ImageBufferPixelProbe { field0: [u8; 1] }
+
+impl baport.BaTrait_traits_Pixel<u8> for ImageBufferPixelProbe {
+    fn CHANNEL_COUNT() -> u8 { 1u8 }
+    fn HAS_ALPHA() -> bool { false }
+    fn apply(mut arg0: ImageBufferPixelProbe, arg1: (u8) -> u8) -> () {
+        arg0.field0[0] = arg1(arg0.field0[0])
+    }
+    fn apply2(mut arg0: ImageBufferPixelProbe, arg1: ImageBufferPixelProbe, arg2: (u8, u8) -> u8) -> () {
+        arg0.field0[0] = arg2(arg0.field0[0], arg1.field0[0])
+    }
+    fn apply_with_alpha(mut arg0: ImageBufferPixelProbe, arg1: (u8) -> u8, arg2: (u8) -> u8) -> () {
+        arg0.field0[0] = arg1(arg0.field0[0])
+    }
+    fn broadcast(move arg0: u8) -> ImageBufferPixelProbe {
+        ImageBufferPixelProbe { field0: [arg0] }
+    }
+    fn from_slice(arg0: [u8]) -> ImageBufferPixelProbe {
+        assert arg0.len() == 1u64
+        ImageBufferPixelProbe { field0: [arg0[0]] }
+    }
+    fn subpixel_DEFAULT_MAX_VALUE() -> u8 { 255u8 }
+    fn subpixel_as_bytes(arg0: [u8]) -> [u8] { arg0 }
+    fn subpixel_zero() -> u8 { 0u8 }
+    fn to_luma_alpha(arg0: ImageBufferPixelProbe) -> LumaA<u8> {
+        LumaA<u8> { field0: [arg0.field0[0], 255u8] }
+    }
+}
+
+test "image buffer get pixel reads logical rows and channels" {
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u8__std__vec__Vec_u8_(3, 2, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8, 17u8, 18u8, 19u8, 20u8, 21u8, 22u8, 23u8, 24u8]) {
+        .Some(img) => {
+            assert images__buffer__ImageBuffer_P__Container__width__color__Rgba_u8__std__vec__Vec_u8_(img) == 3
+            assert images__buffer__ImageBuffer_P__Container__height__color__Rgba_u8__std__vec__Vec_u8_(img) == 2
+            assert images__buffer__ImageBuffer_P__Container__dimensions__color__Rgba_u8__std__vec__Vec_u8_(img) == (3, 2)
+            let first = images__buffer__ImageBuffer_P__Container__get_pixel__color__Rgba_u8__std__vec__Vec_u8_(img, 0, 0)
+            assert first.field0 == [1u8, 2u8, 3u8, 4u8]
+            let middle = images__buffer__ImageBuffer_P__Container__get_pixel__color__Rgba_u8__std__vec__Vec_u8_(img, 1, 0)
+            assert middle.field0 == [5u8, 6u8, 7u8, 8u8]
+            let last = images__buffer__ImageBuffer_P__Container__get_pixel__color__Rgba_u8__std__vec__Vec_u8_(img, 2, 1)
+            assert last.field0 == [21u8, 22u8, 23u8, 24u8]
+            let subpixels = images__buffer__ImageBuffer_P__Container__subpixels__color__Rgba_u8__std__vec__Vec_u8_(img)
+            assert subpixels.len() == 24u64
+            assert subpixels[20] == 21u8
+        },
+        .None => assert false,
+    }
+}
+
+test "image buffer subpixels use logical length not backing length" {
+    match images__buffer__ImageBuffer_P__Container__from_raw__color__Rgba_u8__std__vec__Vec_u8_(2, 1, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 99u8]) {
+        .Some(img) => {
+            assert img.data.len() == 9u64
+            let subpixels = images__buffer__ImageBuffer_P__Container__subpixels__color__Rgba_u8__std__vec__Vec_u8_(img)
+            assert subpixels.len() == 8u64
+            assert subpixels[7] == 8u8
+        },
+        .None => assert false,
+    }
+}
+
+test "image buffer generic get pixel dispatch with explicit literals" {
+    match images__buffer__ImageBuffer_P__Container__from_raw<u8, ImageBufferPixelProbe, Vec<u8>>(2, 1, [9u8, 8u8]) {
+        .Some(img) => {
+            let first = images__buffer__ImageBuffer_P__Container__get_pixel<u8, ImageBufferPixelProbe, Vec<u8>>(img, 0, 0)
+            let second = images__buffer__ImageBuffer_P__Container__get_pixel<u8, ImageBufferPixelProbe, Vec<u8>>(img, 1, 0)
+            assert first.field0 == [9u8]
+            assert second.field0 == [8u8]
+            let subpixels = images__buffer__ImageBuffer_P__Container__subpixels<u8, ImageBufferPixelProbe, Vec<u8>>(img)
+            assert subpixels.len() == 2u64
+            assert subpixels[1] == 8u8
+        },
+        .None => assert false,
+    }
+}

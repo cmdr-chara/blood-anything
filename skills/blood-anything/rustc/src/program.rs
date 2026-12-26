@@ -112,6 +112,10 @@ pub struct Function<'tcx> {
     pub operations: Vec<Operation<'tcx>>,
     pub output: String,
     pub loan_projection: Option<LoanProjection<'tcx>>,
+    // Shared slice output tied to the sole shared input of the Rust
+    // signature. Blood needs the provenance row to let the view escape.
+    pub shared_view_input: Option<usize>,
+    pub mutable_view_output: bool,
     pub snapshot_text: bool,
     pub snapshot_borrows: bool,
     pub error: Option<String>,
@@ -2181,6 +2185,29 @@ impl<'tcx> Function<'tcx> {
         }) {
             return Err("loan wrapper return".into());
         }
+        self.shared_view_input = {
+            let shared_input = |ty: ty::Ty<'tcx>| {
+                matches!(ty.kind(), ty::Ref(_, _, hir::Mutability::Not))
+            };
+            let shared_inputs: Vec<usize> = sig
+                .inputs()
+                .iter()
+                .enumerate()
+                .filter_map(|(index, ty)| shared_input(*ty).then_some(index))
+                .collect();
+            let shared_slice_output = matches!(
+                output.kind(),
+                ty::Ref(_, inner, hir::Mutability::Not)
+                    if matches!(inner.kind(), ty::Slice(_) | ty::Str)
+            );
+            (shared_slice_output
+                && self.loan_projection.is_none()
+                && shared_inputs.len() == 1
+                && types.shared_borrowed_output(output)
+                && !types.static_borrowed_output(output))
+            .then(|| shared_inputs[0])
+        };
+        self.mutable_view_output = types.mutable_view_output(output);
         self.output = if let Some(result) = value_result {
             result
         } else if let Some(snapshot) = snapshot_borrow_type {
@@ -2320,6 +2347,24 @@ impl<'tcx> Function<'tcx> {
         Ok(())
     }
 
+    // Render a type while the signature is still being assembled. Projection
+    // names of earlier parameters already exist in `self`, but Types only
+    // receives the completed context at the end of signature construction.
+    fn blood_with_current_projections(&self, types: &Types<'tcx>, ty: ty::Ty<'tcx>) -> Code {
+        let projections = types.projections.replace(self.projections.clone());
+        let projection_types = types
+            .projection_types
+            .replace(self.projection_types.clone());
+        let substitutions = types
+            .projection_substitutions
+            .replace(self.projection_substitutions.clone());
+        let result = types.blood(ty);
+        types.projections.replace(projections);
+        types.projection_types.replace(projection_types);
+        types.projection_substitutions.replace(substitutions);
+        result
+    }
+
     fn emit_projected_trait(
         &mut self,
         types: &Types<'tcx>,
@@ -2370,8 +2415,12 @@ impl<'tcx> Function<'tcx> {
                 concrete_ground.insert(bound.def_id(), false);
                 continue;
             }
-            if !term.has_aliases()
-                && let Ok(rendered) = types.blood(term)
+            // A projection equality may target a composite parametric type,
+            // most importantly `Target = [T]`. The equality is part of the
+            // caller's Rust bounds, so when Blood can render that term it is
+            // the exact witness argument rather than an opaque synthetic type.
+            if (!term.has_aliases() || matches!(term.kind(), ty::Slice(_)))
+                && let Ok(rendered) = self.blood_with_current_projections(types, term)
             {
                 concrete_terms.insert(bound.def_id(), term);
                 concrete.insert(bound.def_id(), rendered);
@@ -2439,10 +2488,12 @@ impl<'tcx> Function<'tcx> {
                             .filter(|_| concrete_ground.get(&target).copied().unwrap_or(false))
                             .cloned()
                     }
-                    _ if !normalized.has_non_region_param() && !normalized.has_aliases() => {
-                        types.blood(normalized).ok()
-                    }
-                    _ => None,
+                    // Parametric equality terms such as `[T]` are valid
+                    // witness arguments in Blood just as they are in Rust.
+                    // Accept any term the type renderer can represent; the
+                    // renderer remains the conservative gate for opaque or
+                    // unsupported shapes.
+                    _ => self.blood_with_current_projections(types, normalized).ok(),
                 };
             }
             if let Some(term) = explicit {
@@ -2686,6 +2737,8 @@ impl<'tcx> Function<'tcx> {
         }) = &self.loan_projection
         {
             head.push_str(&format!(" from {{ {} }}", self.params[*input].0));
+        } else if let Some(input) = self.shared_view_input {
+            head.push_str(&format!(" from {{ {} }}", self.params[input].0));
         }
         for (kind, effects) in [
             ("needs", &self.effects.needs),

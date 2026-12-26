@@ -7,6 +7,7 @@ mod num_cast;
 mod text;
 mod thread_local;
 mod traits;
+mod transparent;
 mod wide;
 
 use crate::program::{Call, Effects, Key, Program, normalized_signature};
@@ -7575,7 +7576,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             false
         };
         let function = &self.program.functions[&self.key];
-        if function.snapshot_text && !self.check.expr_ty(expr).is_never() && !option_none {
+        if function.shared_view_input.is_none()
+            && function.snapshot_text
+            && !self.check.expr_ty(expr).is_never()
+            && !option_none
+        {
             if function.snapshot_borrows
                 && let ty::Ref(_, inner, hir::Mutability::Not) =
                     self.check.expr_ty_adjusted(expr).kind()
@@ -7698,10 +7703,12 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             return self.owned_text_expr(e);
         }
         let code = self.expr(e)?;
-        if self
-            .program
-            .types
-            .snapshot_ref(self.check.expr_ty_adjusted(e))
+        let adjusted_ty = self.check.expr_ty_adjusted(e);
+        let shared_slice = matches!(
+            adjusted_ty.kind(),
+            ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()
+        );
+        if (self.program.types.snapshot_ref(adjusted_ty) && !shared_slice)
             || self.needs_text_copy(e)
         {
             return Ok(format!("({code}).clone()"));
@@ -7986,13 +7993,29 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             || ty
                 .ty_adt_def()
                 .is_some_and(|d| self.tcx.is_lang_item(d.did(), crate::LangItem::String));
-        let element = match self.check.expr_ty(base).peel_refs().kind() {
-            ty::Slice(element) | ty::Array(element, _) => *element,
+        let direct_element = match self.check.expr_ty(base).peel_refs().kind() {
+            ty::Slice(element) | ty::Array(element, _) => Some(*element),
             ty::Adt(def, args) if self.tcx.is_diagnostic_item(rustc_span::sym::Vec, def.did()) => {
-                args.type_at(0)
+                Some(args.type_at(0))
             }
-            _ if text => self.tcx.types.u8,
-            _ => return Err("unsupported slice base".into()),
+            _ if text => Some(self.tcx.types.u8),
+            _ => None,
+        };
+        // Indexing a bounded parameter through `Deref<Target = [T]>` reads
+        // the witness view. While that shared borrow is live Rust excludes
+        // mutation of the owner, so reading the returned slice is exact.
+        let (element, source) = if let Some(element) = direct_element {
+            (element, self.slice_operand(base)?)
+        } else if matches!(ty.kind(), ty::Param(_))
+            && let ty::Slice(element) = self.check.expr_ty_adjusted(base).peel_refs().kind()
+            && let Some(witness) = self.param_deref_witness(base, base)?
+        {
+            if self.program.functions[&self.key].mutable_view_output {
+                return Err("mutable slice requires mutable deref".into());
+            }
+            (*element, witness)
+        } else {
+            return Err("unsupported slice base".into());
         };
         if !element.is_primitive()
             && !matches!(element.kind(), ty::Param(_))
@@ -8000,7 +8023,6 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         {
             return Err("non-Copy slice element".into());
         }
-        let source = self.slice_operand(base)?;
         self.slice_range_expr(base, index, source)
     }
 
@@ -8011,20 +8033,27 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
         source: String,
     ) -> Code {
         let E::Struct(_, fields, hir::StructTailExpr::None) = index.kind else {
-            if crate::types::shared_slice(self.check.expr_ty(base))
-                && self.program.types.integer_range(self.check.expr_ty(index))
-            {
+            let adjusted_base = self.check.expr_ty_adjusted(base);
+            let view_base = crate::types::shared_slice(self.check.expr_ty(base))
+                || matches!(adjusted_base.peel_refs().kind(), ty::Slice(_));
+            if view_base && self.program.types.integer_range(self.check.expr_ty(index)) {
                 let n = index.hir_id.local_id.as_u32();
-                let source = self.unique_local(format!("baSlice{n}"));
+                let source_name = self.unique_local(format!("baSlice{n}"));
                 let bounds = self.unique_local(format!("baBounds{n}"));
-                let source_ty = self.ty(self.check.expr_ty(base))?;
+                let adjusted = self.check.expr_ty_adjusted(base);
+                let source_ty = if matches!(adjusted.peel_refs().kind(), ty::Slice(_)) {
+                    self.ty(adjusted)?
+                } else {
+                    self.ty(self.check.expr_ty(base))?
+                };
                 // Evaluate the base before the range, and the range just
-                // once even when a callback computes both endpoints.
+                // once even when a callback computes both endpoints. The
+                // operand may already be a Deref witness view.
                 return Ok(block(&[
-                    format!("let {source}: {source_ty} = {}", self.expr(base)?),
+                    format!("let {source_name}: {source_ty} = {source}"),
                     format!("let {bounds}: (u64, u64) = {}", self.expr(index)?),
-                    format!("assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {source}.len()"),
-                    format!("{source}[{bounds}.0..{bounds}.1]"),
+                    format!("assert {bounds}.0 <= {bounds}.1 && {bounds}.1 <= {source_name}.len()"),
+                    format!("{source_name}[{bounds}.0..{bounds}.1]"),
                 ]));
             }
             return Err("stored slice range".into());
@@ -8096,6 +8125,11 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
             && !self.loan_wrapper_use_allowed(e.hir_id)
         {
             return Err("stored loan wrapper".into());
+        }
+        if let E::Unary(UnOp::Deref, cast) = e.kind
+            && let Some(value) = self.transparent_slice_value(cast)?
+        {
+            return Ok(value);
         }
         // Tuple struct constructor syntax for a transparent loan wrapper is
         // the same construction as the braced literal: pass the single
@@ -9596,6 +9630,17 @@ impl<'a, 'tcx> Lower<'a, 'tcx> {
                             self.check.expr_ty_adjusted(field.expr),
                         )
                     {
+                        let mut element_ty = self.check.expr_ty_adjusted(field.expr);
+                        while let ty::Ref(_, inner, hir::Mutability::Not) = element_ty.kind() {
+                            element_ty = *inner;
+                        }
+                        let generic_element = matches!(
+                            element_ty.kind(),
+                            ty::Slice(element) if element.has_non_region_param()
+                        );
+                        if generic_element {
+                            return Err("generic slice snapshot field".into());
+                        }
                         format!("(({})[..]).to_vec()", self.expr(field.expr)?)
                     } else {
                         let adjusted = self.check.expr_ty_adjusted(field.expr);

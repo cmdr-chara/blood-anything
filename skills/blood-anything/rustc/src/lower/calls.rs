@@ -6191,10 +6191,18 @@ impl<'tcx> Lower<'_, 'tcx> {
                     value = inner;
                 }
                 let ty = self.check.expr_ty(value).peel_refs();
-                let string = ty
-                    .ty_adt_def()
-                    .is_some_and(|def| self.tcx.is_lang_item(def.did(), LangItem::String));
-                (ty.is_primitive() || ty.is_str() || string).then_some(value)
+                fn format_data(tcx: TyCtxt<'_>, ty: Ty<'_>) -> bool {
+                    let string = ty
+                        .ty_adt_def()
+                        .is_some_and(|def| tcx.is_lang_item(def.did(), LangItem::String));
+                    ty.is_primitive()
+                        || ty.is_str()
+                        || string
+                        || matches!(ty.kind(), ty::Tuple(fields) if fields.iter().all(|field| {
+                            format_data(tcx, field)
+                        }))
+                }
+                format_data(self.tcx, ty).then_some(value)
             })
             .collect()
     }
@@ -8969,18 +8977,27 @@ impl<'tcx> Lower<'_, 'tcx> {
                 ty::Adt(_, params) if vector => (params.type_at(0), "clone"),
                 _ => return Err("custom to_vec receiver".into()),
             };
-            if matches!(element.kind(), ty::Param(_)) {
+            if element.has_non_region_param() {
                 let mut base = receiver;
-                while let E::Index(inner, ..) = base.kind {
-                    base = inner;
+                loop {
+                    match base.kind {
+                        E::Index(inner, ..) | E::Field(inner, _) => base = inner,
+                        E::MethodCall(_, inner, [], _) => base = inner,
+                        E::Unary(UnOp::Deref, inner) => base = inner,
+                        _ => break,
+                    }
                 }
-                if !matches!(
-                    self.check.expr_ty(base).kind(),
-                    ty::Ref(_, _, hir::Mutability::Not)
-                ) || !tcx.type_is_copy_modulo_regions(
-                    ty::TypingEnv::post_analysis(tcx, self.id),
-                    element,
-                ) {
+                let base_ty = self.check.expr_ty(base);
+                let external_slice = matches!(
+                    base_ty.kind(),
+                    ty::Ref(_, inner, hir::Mutability::Not) if inner.is_slice()
+                ) || base_ty.is_slice();
+                if !external_slice
+                    || !tcx.type_is_copy_modulo_regions(
+                        ty::TypingEnv::post_analysis(tcx, self.id),
+                        element,
+                    )
+                {
                     return Err("generic to_vec requires a shared Copy slice".into());
                 }
             } else if !element.is_numeric()
