@@ -8327,7 +8327,7 @@ if {at} != 0u64 {{ {buf}.push(\", \") }}
                     .cloned()
                     .unwrap_or_else(|| self.local_name(id));
                 if self.own_text_views && self.text_view_local(id) {
-                    Ok(format!("({name}).to_owned()"))
+                    Ok(format!("({name}).clone()"))
                 } else {
                     Ok(name)
                 }
