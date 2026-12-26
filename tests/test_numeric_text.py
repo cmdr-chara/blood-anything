@@ -76,3 +76,25 @@ test "non-overlapping matches and empty pattern boundaries" {
     assert dots(".1.2.") == 3
 }
 """, ["callback", "consumed"])
+
+    def test_strip_prefix_sets(self):
+        self.translate(r"""
+pub fn strip<'a>(s: &'a str, set: &[char]) -> &'a str {
+    str::strip_prefix(s, set).unwrap_or(s)
+}
+pub fn probe(x: u32) -> u64 {
+    let s = match x % 7 {
+        0 => "", 1 => "++", 2 => "-42", 3 => "é.é", 4 => "𐀀𐀀", 5 => "a+", _ => "\0!"
+    };
+    let rest = s.strip_prefix(['+', '-']).unwrap_or(s);
+    let other = strip(s, &['é', '𐀀', '\0']);
+    (rest.len() + 16 * other.len() + 256 * s.strip_prefix("").is_some() as usize) as u64
+}
+pub fn callback(s: &str) -> Option<&str> { s.strip_prefix(|c| c == 'x') }
+""", """
+test "remove at most one leading scalar" {
+    assert strip("𐀀𐀀!", [65536]) == "𐀀!"
+    assert strip("aé", [233]) == "aé" && strip("é", []) == "é"
+    assert strip("", [0]) == ""
+}
+""", ["callback"])

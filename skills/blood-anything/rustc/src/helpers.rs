@@ -386,6 +386,12 @@ const STRIP_PREFIX: &str = "fn baStripPrefix(s: str, by: str) -> Option<str> {
     if s.starts_with(by) { .Some((s[by.len()..]).clone()) } else { .None }
 }";
 
+const STRIP_PREFIX_CHARS: &str = "fn baStripPrefixChars(s: str, set: [u32]) -> Option<str> {
+    if s.len() == 0 { return .None }
+    let c = std.text.scalar_at(s, 0)
+    if baCharIn(set, c) { .Some((s[baCharWidth(c)..]).clone()) } else { .None }
+}";
+
 const STRIP_SUFFIX: &str = "fn baStripSuffix(s: str, by: str) -> Option<str> {
     if s.ends_with(by) { .Some((s[0..s.len() - by.len()]).clone()) } else { .None }
 }";
@@ -634,6 +640,7 @@ fn fixed(name: &str) -> &'static [&'static str] {
         "baOptionSlice" => &[OPTION_SLICE],
         "baReplace" => &[REPLACE],
         "baStripPrefix" => &[STRIP_PREFIX],
+        "baStripPrefixChars" => &[CHAR_IN, CHAR_WIDTH, STRIP_PREFIX_CHARS],
         "baStripSuffix" => &[STRIP_SUFFIX],
         "baStripSuffixChars" => &[CHAR_IN, STRIP_SUFFIX_CHARS],
         "baFindChars" => &[CHAR_IN, CHAR_WIDTH, FIND_CHARS],
